@@ -29,6 +29,14 @@ import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
 import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
 import { stripBasePath } from "@/lib/basePath";
+import {
+  registerRateLimitRecovery,
+  resetRateLimitWindowForTests,
+  rateLimitRemainingMs,
+} from "@/lib/throttleWindow";
+import { observeServerResponse } from "@/lib/serverRestart";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
+import { RateLimitBanner } from "@/components/RateLimitBanner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
@@ -497,6 +505,8 @@ function renderHome(
     routing?: RoutingApi;
     /** History to start from, ending at the shown entry; replaces *entry*. */
     entries?: (string | { pathname: string; search?: string; state?: unknown })[];
+    /** Also mounts the page's rate-limit banner, which re-reads what a window held back. */
+    banner?: boolean;
   } = {},
 ) {
   const client =
@@ -542,6 +552,7 @@ function renderHome(
                   />
                 </Routes>
                 <LocationProbe sideChat={options.sideChat} />
+                {options.banner === true && <RateLimitBanner />}
               </InitialNavigationProvider>
             </MemoryRouter>
           </RoutingProvider>
@@ -700,6 +711,8 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+  // A test's 429 must not hold the next test's requests back.
+  resetRateLimitWindowForTests();
   useProjectBoardSearchStore.setState({ query: "" });
   // Ticket drafts outlive a render, so each test starts without another's.
   sessionStorage.clear();
@@ -4973,6 +4986,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
   });
@@ -5110,7 +5125,11 @@ describe("Set up my project", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
-    const pinned = { pinnedConversationId: "lead-1" };
+    const pinned = {
+      pinnedConversationId: "lead-1",
+      onError: expect.any(Function),
+      onDenied: expect.any(Function),
+    };
     if (sent === "skill") {
       await waitFor(() =>
         expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
@@ -5214,7 +5233,11 @@ describe("Set up my project", () => {
           "setup-project",
           BRIEF,
           "agent-lead",
-          { pinnedConversationId: "lead-1" },
+          {
+            pinnedConversationId: "lead-1",
+            onError: expect.any(Function),
+            onDenied: expect.any(Function),
+          },
         ),
       );
     },
@@ -5241,6 +5264,8 @@ describe("Set up my project", () => {
         "agent-lead",
         {
           pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
+          onDenied: expect.any(Function),
         },
       ),
     );
@@ -5313,7 +5338,11 @@ describe("Set up my project", () => {
           "setup-project",
           BRIEF,
           "agent-lead",
-          { pinnedConversationId: "lead-1" },
+          {
+            pinnedConversationId: "lead-1",
+            onError: expect.any(Function),
+            onDenied: expect.any(Function),
+          },
         );
         expect(error).not.toHaveBeenCalled();
       } else {
@@ -5488,6 +5517,8 @@ describe("Set up my project", () => {
         "agent-lead",
         {
           pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
+          onDenied: expect.any(Function),
         },
       ),
     );
@@ -5617,7 +5648,11 @@ describe("Set up my project", () => {
         "setup-project",
         BRIEF,
         "agent-lead",
-        { pinnedConversationId: "lead-1" },
+        {
+          pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
+          onDenied: expect.any(Function),
+        },
       ),
     );
     expect(send).not.toHaveBeenCalled();
@@ -5656,6 +5691,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
     // The view the viewer chose stays; the Lead's chat doesn't replace it.
@@ -5698,6 +5735,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
     expect(starts).toBe(1);
@@ -5729,6 +5768,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
@@ -5736,10 +5777,155 @@ describe("Set up my project", () => {
     fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
     await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
-    expect(await screen.findByRole("note", { name: "Project mandate" })).toHaveTextContent(
-      "No mandate yet. The team has no instructions.",
+    expect(await screen.findByRole("region", { name: "Project setup" })).toHaveTextContent(
+      "Setup in progress in the Lead’s chat.",
     );
+    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
   });
+
+  it.each([
+    { state: "setup has gone out with no mandate", step: "send", button: null },
+    { state: "a proposal arrives during setup", step: "propose", button: "Review" },
+    { state: "the prompt goes without setup running", step: "add role", button: "Write a mandate" },
+    { state: "the Lead's session ends during setup", step: "end", button: "Write a mandate" },
+    { state: "another session replaces the Lead's", step: "replace", button: "Write a mandate" },
+  ] as const)("shows the right prompt above the board once $state", async ({ step, button }) => {
+    let proposals: Record<string, unknown>[] = [];
+    let roles: Record<string, unknown>[] = [];
+    // The Lead as the roster lists it once setup has gone out, for rows that change its session.
+    let lead: Record<string, unknown> | null = null;
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`)
+          return [200, { items: proposals, next_cursor: null }];
+        if (lead !== null && path === `/v1/projects/${PROJECT_ID}/identities`)
+          return [
+            200,
+            {
+              object: "list",
+              data: [rosterIdentity(lead)],
+              next_cursor: null,
+              router_identity_id: null,
+            },
+          ];
+        return serveRoster(...roles)(method, path) ?? leadChat(method, path);
+      },
+    });
+    const client = renderHome(true);
+
+    const setUp = await screen.findByRole("button", { name: "Set up my project" });
+    if (step === "add role") {
+      // The team grows outside setup, so the prompt goes with no run ever sent.
+      roles = [{ id: "builder", name: "Builder" }];
+      await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
+    } else {
+      fireEvent.click(setUp);
+      await waitFor(() => expect(sendSlashCommand).toHaveBeenCalledOnce());
+      expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+      expect(await screen.findByRole("region", { name: "Project setup" })).toHaveTextContent(
+        "Setup in progress in the Lead’s chat.",
+      );
+      if (step === "propose") {
+        proposals = [{ id: "p1", text: "Ship daily.", source_session_id: "lead-1", updated_at: 1 }];
+        await act(() =>
+          client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+        );
+      }
+      if (step === "end" || step === "replace") {
+        // The run's session is no longer the Lead's live one.
+        lead = {
+          id: "orchestrator",
+          name: "Lead",
+          is_lead: true,
+          router: true,
+          ...(step === "end"
+            ? { active_session_id: "lead-1", active_session: null }
+            : { active_session_id: "lead-2" }),
+        };
+        await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
+      }
+    }
+    if (button === null) {
+      expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Write a mandate" })).toBeNull();
+      return;
+    }
+    const banner = await screen.findByRole("note", { name: "Project mandate" });
+    expect(within(banner).getByRole("button", { name: button })).toBeEnabled();
+    expect(screen.queryByRole("region", { name: "Project setup" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it.each([
+    [
+      "policy denies the skill",
+      ["setup-project"],
+      200,
+      { queued: false, denied: true },
+      { type: "slash_command", data: { name: "setup-project", arguments: BRIEF } },
+    ],
+    [
+      "policy denies the text",
+      [],
+      200,
+      { queued: false, denied: true },
+      {
+        type: "message",
+        data: { content: [{ type: "input_text", text: `/setup-project ${BRIEF}` }] },
+      },
+    ],
+    [
+      // A coded 4xx comes before the server forwards the command, so the runner never got it.
+      "a coded 400 refuses the skill",
+      ["setup-project"],
+      400,
+      { error: { code: "skill_not_found", message: "Skill setup-project is not available" } },
+      { type: "slash_command", data: { name: "setup-project", arguments: BRIEF } },
+    ],
+  ] as const)(
+    "ends the run and offers setup again with its brief when %s",
+    async (_case, skills, status, answer, body) => {
+      const error = vi.spyOn(toast, "error");
+      const roster = serveRoster();
+      const leadChat = serveLeadChat([...skills]);
+      const eventsPath = "/v1/sessions/lead-1/events";
+      const recorded = serve({
+        mandate: "",
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) =>
+          method === "POST" && path === eventsPath
+            ? [status, answer]
+            : (roster(method, path) ?? leadChat(method, path)),
+      });
+      // The real store sends, to a Lead chat whose stream is already live.
+      useChatStore.setState({ send: chat.send, sendSlashCommand: chat.sendSlashCommand });
+      conversationRegistry.acquire("lead-1").setState({ abortController: new AbortController() });
+      queueProjectSetup(PROJECT_ID, { leadSessionId: null, brief: BRIEF });
+      renderHome(true);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+      // The prompt comes back in the Lead's chat once that opens beside the board.
+      const panel = await screen.findByTestId("project-session-panel");
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again."),
+      );
+      const back = await within(panel).findByRole("region", { name: "Set up this project" });
+      expect(screen.queryByRole("region", { name: "Project setup" })).toBeNull();
+      // The retry sends the brief again.
+      fireEvent.click(within(back).getByRole("button", { name: "Set up my project" }));
+      const posts = () =>
+        recorded.filter(({ method, path }) => method === "POST" && path === eventsPath);
+      await waitFor(() => expect(posts()).toHaveLength(2));
+      for (const post of posts()) expect(post.body).toMatchObject(body);
+    },
+  );
 
   it.each([
     ["a project with a mandate", "Ship the board.", []],
@@ -5991,6 +6177,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
   });
@@ -7256,7 +7444,7 @@ describe("Factory ticket filters across navigation", () => {
       { id: LEDGER_ID, name: "Ledger", rows: LEDGER_ROWS },
     ];
     const roster = serveRoster();
-    serve({
+    const recorded = serve({
       owned: true,
       level,
       override: (method, path, _body, url) => {
@@ -7321,7 +7509,7 @@ describe("Factory ticket filters across navigation", () => {
         return undefined;
       },
     });
-    return state;
+    return Object.assign(state, { recorded });
   }
 
   const controls = () => within(screen.getByRole("region", { name: "Board controls" }));
@@ -7594,6 +7782,46 @@ describe("Factory ticket filters across navigation", () => {
     expect(paymentsBoard().queryByRole("link", { name: /Payments Sam quiet/ })).toBeNull();
     expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
   });
+
+  it("doesn't re-read a page that waited on a window before its filter changed", async () => {
+    const { recorded } = serveProjects();
+    // A refusal opens a three-second window before the board loads, so the first page waits.
+    await observeServerResponse(() =>
+      Promise.resolve(
+        new Response("{}", {
+          status: 429,
+          headers: { "content-type": "application/json", "Retry-After": "3" },
+        }),
+      ),
+    );
+    renderHome(true, "/projects/Payments", { banner: true });
+    await screen.findByRole("region", { name: "Payments ticket board" });
+    await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
+    const openReads = () =>
+      recorded.filter(
+        (request) =>
+          request.path.startsWith(`/v1/projects/${PROJECT_ID}/read-state`) &&
+          request.path.includes("stage_id=open"),
+      ).length;
+    expect(openReads()).toBe(0);
+
+    // The filter changes while the page still waits; the filtered view reads no markers.
+    await toggleFilter(/^Ticket action/, "Needs you");
+    await paymentsBoard().findByRole("link", { name: /Payments mine waiting/ });
+    expect(paymentsBoard().queryByRole("link", { name: /Payments mine quiet/ })).toBeNull();
+
+    // A sentinel registered after the filtered lane's recovery runs once the window's pass has
+    // gone through it; the unfiltered page must not have been read by then.
+    const passRan = new Promise<void>((resolve) => {
+      const unregister = registerRateLimitRecovery(async () => {
+        unregister();
+        resolve();
+        return false;
+      });
+    });
+    await passRan;
+    expect(openReads()).toBe(0);
+  }, 15_000);
 });
 
 describe("Factory project tools", () => {
@@ -8070,9 +8298,15 @@ describe("Factory project tools", () => {
     expect(await screen.findByRole("complementary", { name: "Designer chat" })).toHaveFocus();
   });
 
-  /** The roster with *initial* as the ordered reviewers (none for an older server), and writes. */
-  function serveReviewers(initial: string[] | undefined) {
-    const roster = serveRoster(rosterIdentity({ id: "reviewer", name: "Reviewer" }));
+  /**
+   * The roster (the Lead, then *roles*) with *initial* as the ordered reviewers (none for an
+   * older server), and writes.
+   */
+  function serveReviewers(
+    initial: string[] | undefined,
+    roles: Record<string, unknown>[] = [{ id: "reviewer", name: "Reviewer" }],
+  ) {
+    const roster = serveRoster(...roles);
     let ids = initial;
     return {
       written: () => ids,
@@ -8325,14 +8559,32 @@ describe("Factory project tools", () => {
       ids: undefined,
       marked: false,
     },
-  ])("marks Team for $viewer: $marked", async ({ owned, stage, ids, marked }) => {
+    {
+      viewer: "the owner of a new project, with no mandate and only the Lead",
+      owned: true,
+      stage: "open",
+      ids: [],
+      mandate: "",
+      roles: [],
+      marked: false,
+    },
+    {
+      viewer: "the owner, with a mandate and only the Lead",
+      owned: true,
+      stage: "open",
+      ids: [],
+      roles: [],
+      marked: true,
+    },
+  ])("marks Team for $viewer: $marked", async ({ owned, stage, ids, mandate, roles, marked }) => {
     const recorded = serve({
       owned,
       level: LEVEL_MANAGE,
+      mandate,
       extraSettings: () => ({
         ...(stage !== undefined && { review_stage: stage }),
       }),
-      override: serveReviewers(ids).override,
+      override: serveReviewers(ids, roles).override,
     });
     renderHome(true);
     const rail = await screen.findByRole("tablist", { name: "Project tools" });
@@ -8702,6 +8954,533 @@ describe("Factory board background refresh", () => {
     if (status === 404) expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
     else expect(screen.getByRole("alert")).toBeInTheDocument();
   });
+});
+
+describe("Factory board under a rate limit", () => {
+  const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+  const refused = { error: { message: "Too many requests. Please wait a moment and try again." } };
+  const attachment = {
+    event_id: "original-output",
+    position: 1,
+    output: { type: "file", file_id: "original-file", title: "Original attachment" },
+    file: {
+      id: "original-file",
+      filename: "notes.txt",
+      title: "Original attachment",
+      description: "",
+      kind: "artifact",
+      content_type: "text/plain",
+      bytes: 12,
+      created_at: 0,
+      ticket_id: TICKET_ID,
+      folder: "",
+      user_id: null,
+      session_id: "lead-1",
+      url: `/v1/projects/${PROJECT_ID}/files/original-file/content`,
+    },
+  };
+
+  it("waits out Retry-After before retrying a refused attachments read", async () => {
+    let attachmentReads = 0;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) => {
+        if (path !== `${ticketPath}/attachments`) return undefined;
+        attachmentReads += 1;
+        if (attachmentReads === 1) return [429, refused, { "Retry-After": "2" }];
+        return [200, { object: "list", data: [attachment], next_cursor: null }];
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: APP_QUERY_DEFAULTS } });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`, { client });
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    // Well inside the 2 s Retry-After, the refused read has not been sent again.
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 500);
+      });
+    });
+    expect(attachmentReads).toBe(1);
+    expect(
+      await within(panel).findByText("Original attachment", {}, { timeout: 8_000 }),
+    ).toBeInTheDocument();
+    expect(attachmentReads).toBe(2);
+  }, 15_000);
+
+  it("keeps cached unread markers while the window is open and reads them again after", async () => {
+    let refuseSummary = false;
+    let ticketRead = false;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path, _body, url) => {
+        if (refuseSummary && path === `/v1/projects/${PROJECT_ID}/tickets/summary`)
+          return [429, refused, { "Retry-After": "2" }];
+        if (
+          ticketRead &&
+          path === `/v1/projects/${PROJECT_ID}/read-state` &&
+          url.searchParams.get("stage_id") === "open"
+        )
+          return [
+            200,
+            {
+              object: "list",
+              data: [{ ticket_id: TICKET_ID, last_position: 1, seen_position: 1, unread: false }],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    // The first load is not refused, so the markers are read and cached before the window.
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
+    const readStateReads = () =>
+      recorded.filter((request) => request.path.includes("/read-state")).length;
+    const ticketListReads = () =>
+      recorded.filter((request) => request.path.includes("/tickets?")).length;
+
+    // A refused summary read opens the page's window.
+    refuseSummary = true;
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("summary") });
+    });
+    await waitFor(() => expect(rateLimitRemainingMs()).toBeGreaterThan(0));
+    refuseSummary = false;
+    expect(marker()).toHaveAttribute("data-unread");
+
+    // The lanes reload while the window is open: the tickets load, the cached markers stay,
+    // and no read-state is sent. Meanwhile the ticket is read elsewhere.
+    ticketRead = true;
+    const readsBeforeRefresh = readStateReads();
+    const listsBeforeRefresh = ticketListReads();
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+    });
+    await waitFor(() => expect(ticketListReads()).toBeGreaterThan(listsBeforeRefresh));
+    expect(readStateReads()).toBe(readsBeforeRefresh);
+    expect(marker()).toHaveAttribute("data-unread");
+    expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
+
+    // Once the window ends, the page's cached markers are read again and the stale dot clears.
+    await waitFor(() => expect(marker()).not.toHaveAttribute("data-unread"), { timeout: 5_000 });
+    expect(readStateReads()).toBeGreaterThan(readsBeforeRefresh);
+  }, 15_000);
+
+  it("keeps a recovered marker when a lane reload from inside the window lands after it", async () => {
+    let refuseSummary = false;
+    let ticketRead = false;
+    let holdTickets = false;
+    let releaseTickets: () => void = () => {};
+    const ticketsHeld = new Promise<void>((resolve) => {
+      releaseTickets = resolve;
+    });
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (_method, path, _body, url) => {
+        if (refuseSummary && path === `/v1/projects/${PROJECT_ID}/tickets/summary`)
+          return [429, refused, { "Retry-After": "2" }];
+        const openStage = url.searchParams.get("stage_id") === "open";
+        if (holdTickets && openStage && path === `/v1/projects/${PROJECT_ID}/tickets`)
+          await ticketsHeld;
+        if (ticketRead && openStage && path === `/v1/projects/${PROJECT_ID}/read-state`)
+          return [
+            200,
+            {
+              object: "list",
+              data: [{ ticket_id: TICKET_ID, last_position: 1, seen_position: 1, unread: false }],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
+
+    refuseSummary = true;
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("summary") });
+    });
+    await waitFor(() => expect(rateLimitRemainingMs()).toBeGreaterThan(0));
+    refuseSummary = false;
+
+    // The lanes reload inside the window, but their tickets arrive only after the recovery.
+    ticketRead = true;
+    holdTickets = true;
+    act(() => {
+      void client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+    });
+    await waitFor(() => expect(marker()).not.toHaveAttribute("data-unread"), { timeout: 5_000 });
+
+    // The reload's markers were cached before the recovery; the recovered ones win.
+    act(() => releaseTickets());
+    const settledCard = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    await waitFor(() =>
+      expect(client.isFetching({ predicate: (query) => query.queryKey.includes("lane") })).toBe(0),
+    );
+    expect(
+      within(settledCard.parentElement!).getByTestId("factory-card-comments"),
+    ).not.toHaveAttribute("data-unread");
+  }, 15_000);
+
+  it("reads a page's markers again once the rate-limit window ends", async () => {
+    // Another panel's refused request opens a one-second window before this board loads,
+    // so the first page has no cached markers to show.
+    await observeServerResponse(() =>
+      Promise.resolve(
+        new Response("{}", {
+          status: 429,
+          headers: { "content-type": "application/json", "Retry-After": "1" },
+        }),
+      ),
+    );
+    // The page's tickets arrive only after its markers have been recovered.
+    let releaseTickets: () => void = () => {};
+    const ticketsHeld = new Promise<void>((resolve) => {
+      releaseTickets = resolve;
+    });
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (_method, path, _body, url) => {
+        if (
+          path === `/v1/projects/${PROJECT_ID}/tickets` &&
+          url.searchParams.get("stage_id") === "open"
+        )
+          await ticketsHeld;
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { banner: true });
+    const openStageReads = () =>
+      recorded.filter(
+        (request) => request.path.includes("/read-state") && request.path.includes("stage_id=open"),
+      ).length;
+    expect(openStageReads()).toBe(0);
+    // When the window ends, the recovery reads the page once and stores its markers.
+    const storedMarkers = () =>
+      client.getQueryData([...factoryKeys.boardReadState(PROJECT_ID, identity.owner), "open"]);
+    await waitFor(() => expect(storedMarkers()).toBeDefined(), { timeout: 5_000 });
+    expect(openStageReads()).toBe(1);
+
+    // The tickets arrive after the recovery: their card still shows the unread marker.
+    releaseTickets();
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    expect(within(card.parentElement!).getByTestId("factory-card-comments")).toHaveAttribute(
+      "data-unread",
+    );
+    expect(openStageReads()).toBe(1);
+  });
+
+  it("keeps a newer marker read when an older recovery read lands after it", async () => {
+    // Another panel's refused request opens a one-second window before this board loads.
+    await observeServerResponse(() =>
+      Promise.resolve(
+        new Response("{}", {
+          status: 429,
+          headers: { "content-type": "application/json", "Retry-After": "1" },
+        }),
+      ),
+    );
+    // The recovery's read (the first one sent) is held and answers with the ticket already read.
+    let releaseRecovery: () => void = () => {};
+    const recoveryHeld = new Promise<void>((resolve) => {
+      releaseRecovery = resolve;
+    });
+    let recoveryParsed = false;
+    let markerReads = 0;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (_method, path, _body, url) => {
+        if (
+          path !== `/v1/projects/${PROJECT_ID}/read-state` ||
+          url.searchParams.get("stage_id") !== "open"
+        )
+          return undefined;
+        markerReads += 1;
+        if (markerReads > 1) return undefined;
+        await recoveryHeld;
+        // Flags once the client has parsed the recovery's answer, so its outcome is settled.
+        const answer = new Response(
+          JSON.stringify({
+            object: "list",
+            data: [{ ticket_id: TICKET_ID, last_position: 1, seen_position: 1, unread: false }],
+            next_cursor: null,
+          }),
+          { headers: { "Content-Type": "application/json" } },
+        );
+        const parse = answer.json.bind(answer);
+        answer.json = async () => {
+          const value = await parse();
+          recoveryParsed = true;
+          return value;
+        };
+        return [200, answer];
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    await waitFor(() => expect(markerReads).toBe(1), { timeout: 5_000 });
+
+    // A board refresh reads the page while the recovery is held, and its newer answer is unread.
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+    });
+    await waitFor(() => expect(markerReads).toBe(2));
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
+
+    // The older recovery answer lands last and must not clear the newer unread marker.
+    releaseRecovery();
+    await waitFor(() => expect(recoveryParsed).toBe(true));
+    expect(marker()).toHaveAttribute("data-unread");
+    expect(markerReads).toBe(2);
+  }, 15_000);
+
+  it("keeps a recovery read's markers when the newer read of the page fails", async () => {
+    await observeServerResponse(() =>
+      Promise.resolve(
+        new Response("{}", {
+          status: 429,
+          headers: { "content-type": "application/json", "Retry-After": "1" },
+        }),
+      ),
+    );
+    // The recovery's read is held; the board refresh's read fails while it waits.
+    let releaseRecovery: () => void = () => {};
+    const recoveryHeld = new Promise<void>((resolve) => {
+      releaseRecovery = resolve;
+    });
+    let markerReads = 0;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (_method, path, _body, url) => {
+        if (
+          path !== `/v1/projects/${PROJECT_ID}/read-state` ||
+          url.searchParams.get("stage_id") !== "open"
+        )
+          return undefined;
+        markerReads += 1;
+        if (markerReads > 1) return [500, { error: { message: "unavailable" } }];
+        await recoveryHeld;
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    await waitFor(() => expect(markerReads).toBe(1), { timeout: 5_000 });
+
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+    });
+    await waitFor(() => expect(markerReads).toBe(2));
+
+    // With the newer read failed, the recovery's answer is the page's only markers.
+    releaseRecovery();
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
+    expect(markerReads).toBe(2);
+  }, 15_000);
+
+  it("keeps a recovery read's markers when the newer read's tickets fail after its markers", async () => {
+    await observeServerResponse(() =>
+      Promise.resolve(
+        new Response("{}", {
+          status: 429,
+          headers: { "content-type": "application/json", "Retry-After": "1" },
+        }),
+      ),
+    );
+    // The recovery's read is held. The board refresh's markers arrive read, but its tickets
+    // fail on every try, so nothing it read reaches the page.
+    let releaseRecovery: () => void = () => {};
+    const recoveryHeld = new Promise<void>((resolve) => {
+      releaseRecovery = resolve;
+    });
+    let ticketsDown = false;
+    let ticketTries = 0;
+    let markerReads = 0;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (_method, path, _body, url) => {
+        const openStage = url.searchParams.get("stage_id") === "open";
+        if (ticketsDown && openStage && path === `/v1/projects/${PROJECT_ID}/tickets`) {
+          ticketTries += 1;
+          return [500, { error: { message: "unavailable" } }];
+        }
+        if (path !== `/v1/projects/${PROJECT_ID}/read-state` || !openStage) return undefined;
+        markerReads += 1;
+        if (markerReads === 1) {
+          await recoveryHeld;
+          return undefined;
+        }
+        return [
+          200,
+          {
+            object: "list",
+            data: [{ ticket_id: TICKET_ID, last_position: 1, seen_position: 1, unread: false }],
+            next_cursor: null,
+          },
+        ];
+      },
+    });
+    // Three retries, so a failing ticket list is tried four times before the lane gives up.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 0 } } });
+    renderHome(true, "/projects/Payments", { client, banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    await waitFor(() => expect(markerReads).toBe(1), { timeout: 5_000 });
+
+    ticketsDown = true;
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+    });
+    await waitFor(() => expect(markerReads).toBe(5));
+    expect(ticketTries).toBe(4);
+    await waitFor(() =>
+      expect(
+        client.getQueryCache().findAll({
+          predicate: (query) =>
+            query.queryKey.includes("lane") &&
+            query.queryKey.at(-1) === "open" &&
+            query.state.status === "error",
+        }),
+      ).toHaveLength(1),
+    );
+
+    // Only the recovery's answer can reach the page now, and it is unread.
+    releaseRecovery();
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
+  }, 15_000);
+
+  it("reads a page's markers again after its own refused marker read", async () => {
+    let markerReads = 0;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path, _body, url) => {
+        if (
+          path !== `/v1/projects/${PROJECT_ID}/read-state` ||
+          url.searchParams.get("stage_id") !== "open"
+        )
+          return undefined;
+        markerReads += 1;
+        return markerReads === 1 ? [429, refused, { "Retry-After": "1" }] : undefined;
+      },
+    });
+    renderHome(true, "/projects/Payments", { banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"), { timeout: 5_000 });
+    // Exactly two reads: the refused one, then the recovery's.
+    expect(
+      recorded.filter(
+        (request) => request.path.includes("/read-state") && request.path.includes("stage_id=open"),
+      ),
+    ).toHaveLength(2);
+  });
+
+  it.each([
+    ["a cached page", false],
+    ["a cold page", true],
+  ])(
+    "keeps %s read when the ticket is marked seen while its recovered markers load",
+    async (_page, cold) => {
+      // A cold page waits on a window opened before the board loads; a cached page reads its
+      // markers first, and its reload's refused read opens the window.
+      if (cold) {
+        await observeServerResponse(() =>
+          Promise.resolve(
+            new Response("{}", {
+              status: 429,
+              headers: { "content-type": "application/json", "Retry-After": "1" },
+            }),
+          ),
+        );
+      }
+      let releaseSeen: () => void = () => {};
+      const seenHeld = new Promise<void>((resolve) => {
+        releaseSeen = resolve;
+      });
+      let releaseRecovery: () => void = () => {};
+      const recoveryHeld = new Promise<void>((resolve) => {
+        releaseRecovery = resolve;
+      });
+      let markerReads = 0;
+      const recovery = cold ? 1 : 3;
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: async (method, path, _body, url) => {
+          if (method === "POST" && path === `${ticketPath}/seen`) {
+            await seenHeld;
+            return undefined;
+          }
+          if (
+            path !== `/v1/projects/${PROJECT_ID}/read-state` ||
+            url.searchParams.get("stage_id") !== "open"
+          )
+            return undefined;
+          markerReads += 1;
+          if (!cold && markerReads === 2) return [429, refused, { "Retry-After": "1" }];
+          // The recovery's answer was read before the ticket was marked seen: still unread.
+          if (markerReads === recovery) await recoveryHeld;
+          return undefined;
+        },
+      });
+      const client = renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`, { banner: true });
+      const lane = await screen.findByRole("region", { name: "Open" });
+      const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+      const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+      await waitFor(() =>
+        expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
+      );
+      if (!cold) {
+        await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
+        await act(async () => {
+          await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+        });
+      }
+      await waitFor(() => expect(markerReads).toBe(recovery), { timeout: 5_000 });
+
+      // The server acknowledges the ticket as read while the recovery's read is in flight.
+      releaseSeen();
+      await waitFor(() => expect(marker()).not.toHaveAttribute("data-unread"));
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      });
+
+      // The earlier answer lands after the acknowledgement and must not restore the dot.
+      const markerUpdates = () =>
+        client.getQueryState([...factoryKeys.boardReadState(PROJECT_ID, identity.owner), "open"])
+          ?.dataUpdateCount ?? 0;
+      const beforeRecovery = markerUpdates();
+      releaseRecovery();
+      await waitFor(() => expect(markerUpdates()).toBeGreaterThan(beforeRecovery));
+      expect(marker()).not.toHaveAttribute("data-unread");
+      expect(markerReads).toBe(recovery);
+    },
+    15_000,
+  );
 });
 
 describe("Factory board groups", () => {
@@ -10697,6 +11476,98 @@ describe("Factory board retained state", () => {
       "bg-brand-accent/5!",
       "ring-brand-accent/15",
     );
+  });
+
+  it("shows a ticket kind's name on its board card", async () => {
+    const kind = { key: "kind", value: "kind-41c18e70" };
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      extraSettings: () => ({
+        work_rules: { format: 3, approvals: [], kinds: [{ id: "kind-41c18e70", name: "SEV" }] },
+      }),
+      override: (_method, path, _body, url) => {
+        if (path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`)
+          return [200, ticket({ labels: [kind] })];
+        if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
+          return [200, { data: [ticket({ labels: [kind] })], next_cursor: null }];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    fireEvent.click(card);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    expect(await within(panel).findByText("kind: SEV")).toBeVisible();
+    const chips = card.parentElement!.querySelector('[data-slot="ticket-card-label-rows"]')!;
+    expect(chips.textContent).toBe("SEV");
+    expect(card).toHaveAccessibleDescription(/Kind: SEV/);
+    expect(card).not.toHaveAccessibleDescription(/kind-41c18e70/);
+    fireEvent.pointerMove(chips.querySelector('[data-slot="tooltip-trigger"]')!, {
+      pointerType: "mouse",
+    });
+    expect((await screen.findByRole("tooltip")).textContent).toBe("kind: SEV");
+  });
+
+  it("lists a card's other labels in its overflow popover beside the kind's name", async () => {
+    installResizableWidth(100);
+    const kind = { key: "kind", value: "kind-41c18e70" };
+    const labels = [
+      kind,
+      { key: "priority", value: "Check the redirect before the next release" },
+      { key: "context", value: "" },
+    ];
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      extraSettings: () => ({
+        work_rules: { format: 3, approvals: [], kinds: [{ id: "kind-41c18e70", name: "SEV" }] },
+      }),
+      override: (_method, path, _body, url) => {
+        if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
+          return [200, { data: [ticket({ labels })], next_cursor: null }];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const labelRows = card.parentElement!.querySelector('[data-slot="ticket-card-label-rows"]')!;
+    expect(labelRows.firstElementChild).toHaveTextContent("SEV");
+    const labelsTrigger = within(card.parentElement!).getByRole("button", { name: "+2 labels" });
+    fireEvent.mouseEnter(labelsTrigger);
+    const labelsList = await screen.findByRole("dialog", { name: "Ticket labels" });
+    const items = within(labelsList).getAllByRole("listitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "priority: Check the redirect before the next release",
+      "context",
+    ]);
+    expect(card.parentElement).not.toHaveTextContent("kind-41c18e70");
+  });
+
+  it("keeps a ticket kind's id on its card when the work rules don't name it", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      extraSettings: () => ({
+        work_rules: { format: 3, approvals: [], kinds: [{ id: "kind-41c18e70", name: "SEV" }] },
+      }),
+      override: (_method, path, _body, url) => {
+        if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
+          return [
+            200,
+            {
+              data: [ticket({ labels: [{ key: "kind", value: "kind-retired" }] })],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const chips = card.parentElement!.querySelector('[data-slot="ticket-card-label-rows"]')!;
+    expect(chips.textContent).toBe("kind-retired");
+    expect(card).toHaveAccessibleDescription(/Kind: kind-retired/);
   });
 
   it("truncates a long panel label and exposes its full text on keyboard focus", async () => {
