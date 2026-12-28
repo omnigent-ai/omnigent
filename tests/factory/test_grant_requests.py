@@ -483,7 +483,7 @@ def test_commit_races_have_no_second_lookup_or_delivery(boundary, fault):
     assert boundary.sink_calls == 0
 
 
-def test_refusals_and_explicit_revoke_preserve_pending_state(boundary):
+def test_outside_limit_refusal_and_denial_create_no_intent(boundary):
     with pytest.raises(GrantOperationError, match="outside_owner_limits"):
         boundary.adapter.invoke(
             boundary.request_fields(expires_at=boundary.store.current.now + timedelta(seconds=60))
@@ -496,9 +496,21 @@ def test_refusals_and_explicit_revoke_preserve_pending_state(boundary):
 
 
 @pytest.mark.parametrize(
-    "fault", [None, "pending", "missing", "deadline", "session", "scope", "generation"]
+    "fault,expected_confirmation",
+    [
+        (None, "confirmed"),
+        ("pending", "pending"),
+        ("missing", "unknown"),
+        ("deadline", "unknown"),
+        ("session", "unknown"),
+        ("scope", "unknown"),
+        ("generation", "unknown"),
+    ],
 )
-def test_inspection_requires_current_exact_confirmed_enforcement(boundary, fault):
+def test_inspection_requires_current_exact_confirmed_enforcement(
+    boundary, fault, expected_confirmation
+):
+    """Synthetic evidence exercises inspection without real host delivery."""
     boundary.approve()
     record = boundary.store.record
     intent = record.intent
@@ -547,6 +559,8 @@ def test_inspection_requires_current_exact_confirmed_enforcement(boundary, fault
         )
     writes, reads = boundary.store.commit_calls, len(boundary.store.lookups)
     result = boundary.adapter.invoke({"action": "inspect", "grant_id": "grant"})
+    assert result.inspection is not None
+    assert result.inspection.confirmation == expected_confirmation
     assert result.retry_recommended is (fault is None)
     assert boundary.store.commit_calls == writes and len(boundary.store.lookups) == reads + 1
 
