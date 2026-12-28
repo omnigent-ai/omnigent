@@ -1955,11 +1955,61 @@ def test_profile_auth_snapshots_and_protects_selected_databricks_config(
 def test_gateway_override_never_mints_the_profile_owner_token(
     gateway_url: str, helper: str
 ) -> None:
-    with pytest.raises(ClaudeCredentialConfigurationError):
+    with pytest.raises(ClaudeCredentialConfigurationError, match="renewable shell auth helper"):
         resolve_claude_model_access(
             {HELPER_ENV: helper, "ANTHROPIC_BASE_URL": gateway_url},
             databricks_profile="selected-profile",
         )
+
+
+def test_recorded_workspace_command_mints_the_profile_token_and_overrides_fail_closed(
+    auth_runtime: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner import claude_model_access as module
+    from omnigent.runtime import workflow
+
+    recorded = {
+        "HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL": "https://model.test/ai-gateway/anthropic",
+        "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND": (
+            "/opt/tools/token-cli auth-token --host https://model.test --profile oauth-profile"
+        ),
+    }
+    mint = AsyncMock(return_value="parent-bearer")
+    monkeypatch.setattr(module, "mint_profile_token", mint)
+
+    def resolve(**overrides: str) -> ClaudeModelAccess:
+        launch = {**recorded, **overrides}
+        return resolve_claude_model_access(
+            {
+                HELPER_ENV: launch["HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"],
+                "ANTHROPIC_BASE_URL": launch["HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"],
+            },
+            databricks_profile="selected-profile",
+        )
+
+    with monkeypatch.context() as configured:
+        configured.setattr(module, "_profile_launch_env", lambda profile: dict(recorded))
+        assert resolve().credential() == "parent-bearer"
+        assert mint.call_args.kwargs["host"] == "https://model.test"
+        assert mint.call_args.kwargs["profile"] == "selected-profile"
+        for key, value in (
+            ("HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND", "factory-token-command"),
+            (
+                "HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL",
+                "https://factory-host.test/ai-gateway/anthropic",
+            ),
+        ):
+            with pytest.raises(
+                ClaudeCredentialConfigurationError, match="renewable shell auth helper"
+            ):
+                resolve(**{key: value})
+    # The real derivation: a profile with no workspace setup records nothing to accept.
+    monkeypatch.setattr(workflow, "get_workspace_url_for_profile", lambda profile: None)
+    assert "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND" not in module._profile_launch_env(
+        "selected-profile"
+    )
+    with pytest.raises(ClaudeCredentialConfigurationError, match="renewable shell auth helper"):
+        resolve()
 
 
 @pytest.mark.parametrize("host", ["https://MODEL.test", "https://model.test:443"])

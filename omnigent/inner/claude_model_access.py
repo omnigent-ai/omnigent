@@ -899,6 +899,33 @@ class _ClaudeRelay(_SignerRelay):
         await super()._handle_http(writer, reader, method, url, request_line, headers_raw)
 
 
+def _profile_launch_env(profile: str) -> dict[str, str]:
+    """Re-derive the gateway launch values the profile's own configuration yields."""
+    from omnigent.runtime.workflow import (
+        _synthesize_databricks_provider,
+        configure_agent_harness_with_provider,
+    )
+
+    # A model is preset so the derivation never consults the model catalog.
+    env = {"HARNESS_CLAUDE_SDK_MODEL": ""}
+    configure_agent_harness_with_provider(
+        env, _synthesize_databricks_provider(profile), harness_type="claude-sdk"
+    )
+    return env
+
+
+def _is_profile_launch_gateway(profile: str, base_url: str, helper: str) -> bool:
+    """Whether the profile's workspace setup recorded exactly this gateway and command.
+
+    A configured workspace launches with its recorded auth command, not the
+    generated one. It names the same workspace identity, so it is not an override.
+    """
+    launch_env = _profile_launch_env(profile)
+    return helper == launch_env.get(
+        "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"
+    ) and base_url == launch_env.get("HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL")
+
+
 def resolve_claude_model_access(
     env: Mapping[str, str],
     *,
@@ -964,8 +991,12 @@ def resolve_claude_model_access(
         # auth-command override names a different identity, so fail closed below.
         # The helper embeds the profile host as written (case, explicit :443), so
         # rebuild it from the base URL's origin as written, not the parsed hostname.
-        if databricks_profile and helper == databricks_bearer_token_command(
-            base_url[: len(base_url) - len(endpoint.path)], databricks_profile
+        if databricks_profile and (
+            helper
+            == databricks_bearer_token_command(
+                base_url[: len(base_url) - len(endpoint.path)], databricks_profile
+            )
+            or _is_profile_launch_gateway(databricks_profile, base_url, helper)
         ):
             executable = _pin_auth_python_runtime(_resolve_auth_executable())
             config_source = (
