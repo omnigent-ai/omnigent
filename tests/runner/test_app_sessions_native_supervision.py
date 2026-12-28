@@ -1576,6 +1576,29 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         # When set, the next message waits for it and is then refused.
         self.refuse_after: asyncio.Event | None = None
         self.refusal_held = asyncio.Event()
+        # Written labels, and each finished child's last reply, as restart recovery reads them.
+        self.labels: dict[str, dict[str, Any]] = {}
+        self.replies: dict[str, str] = {}
+
+    async def get(self, url: str, **kwargs: Any) -> Any:
+        """Serve restart recovery a finished child's labels and reply, else like the base.
+
+        :param url: Request URL, e.g. ``"/v1/sessions/<id>/child_sessions"``.
+        :param kwargs: Request kwargs.
+        :returns: The recovery page, else the base response.
+        """
+        if url.endswith("/child_sessions"):
+            children = [
+                {"id": child, "current_task_status": "completed", "labels": self.labels[child]}
+                for child in self.replies
+            ]
+            return httpx.Response(200, json={"data": children, "has_more": False})
+        child = url.removeprefix("/v1/sessions/").removesuffix("/items")
+        if url.endswith("/items") and child in self.replies:
+            content = [{"type": "output_text", "text": self.replies[child]}]
+            item = {"type": "message", "role": "assistant", "content": content}
+            return httpx.Response(200, json={"data": [item], "has_more": False})
+        return await super().get(url, **kwargs)
 
     async def post(self, url: str, **kwargs: Any) -> Any:
         """Queue a message to another session, else record wakes like the base.
@@ -1601,6 +1624,7 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         :returns: The base response.
         """
         self.patched.append((url, kwargs.get("params")))
+        self.labels.setdefault(url.rsplit("/", 1)[-1], {}).update(kwargs["json"]["labels"])
         return await super().patch(url, **kwargs)
 
 
@@ -1614,6 +1638,7 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         "message-to-undelivered-child",
         "message-beside-refused-message",
         "refused-message-to-busy-child",
+        "refused-message-before-drain",
     ],
 )
 async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
@@ -1633,7 +1658,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     in the child lets that turn settle the dispatch, which the launch reaper leaves,
     and one after a finished turn whose result is not yet in the inbox keeps that result.
     A message that joins another message's dispatch keeps it when that one is refused,
-    and a refused message leaves a result its dispatch's turn already finished with.
+    and a refused message leaves a result its dispatch's turn already finished with,
+    whether or not it reached the inbox, so recovery after a restart still replays it.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
@@ -1732,14 +1758,23 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         title="initial",
                     )
                     await finish_while_inbox_away()
-                if followup in ("message-to-busy-child", "refused-message-to-busy-child"):
+                if followup in (
+                    "message-to-busy-child",
+                    "refused-message-to-busy-child",
+                    "refused-message-before-drain",
+                ):
                     # Another sender's message already started the child's next turn.
                     running_resp = await client.post(
                         f"/v1/sessions/{first_child_id}/events",
                         json={"type": "external_session_status", "data": {"status": "running"}},
                     )
                     assert running_resp.status_code == 204, running_resp.text
-                if followup in ("message-beside-refused-message", "refused-message-to-busy-child"):
+                refused = (
+                    "message-beside-refused-message",
+                    "refused-message-to-busy-child",
+                    "refused-message-before-drain",
+                )
+                if followup in refused:
                     # Another message opens the dispatch and is still unanswered.
                     server_client.refuse_after = refusal_release
                     refused_send = asyncio.ensure_future(
@@ -1758,6 +1793,17 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     # The turn it joined finishes before every message to the child is refused.
                     await finish_while_inbox_away()
                     targets.remove(first_child_id)
+                if followup == "refused-message-before-drain":
+                    # That turn's result reaches the inbox before the message is refused.
+                    second_resp = await client.post(
+                        f"/v1/sessions/{first_child_id}/events",
+                        json={
+                            "type": "external_session_status",
+                            "data": {"status": "idle", "output": "SECOND_DONE"},
+                        },
+                    )
+                    assert second_resp.status_code == 204, second_resp.text
+                    targets.remove(first_child_id)
                 for target in targets:
                     sent = await tool_dispatch.execute_tool(
                         tool_name="sys_session_message",
@@ -1766,9 +1812,19 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         conversation_id=parent_id,
                     )
                     assert json.loads(sent) == {"queued": True}
-                if followup in ("message-beside-refused-message", "refused-message-to-busy-child"):
+                if followup in refused:
                     refusal_release.set()
                     assert json.loads(await refused_send)["delivery"] == "refused"
+                if followup == "refused-message-before-drain":
+                    # A restart before the parent drains loses the inbox; recovery replays it.
+                    subagent_work.unregister_subagent_work(first_child_id)
+                    subagent_work._subagent_recovery_done.discard(parent_id)
+                    replayed: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                    subagent_work._session_inboxes_ref[parent_id] = replayed
+                    server_client.replies[first_child_id] = "SECOND_DONE"
+                    await app.state.recover_undrained_subagent_results(parent_id)
+                    assert replayed.get_nowait()["output"] == "SECOND_DONE"
+                    subagent_work._session_inboxes_ref[parent_id] = session_inbox
                 assert subagent_work.get_subagent_work(other_id) is None
                 if followup == "message-to-busy-child":
                     reaped = subagent_work.reap_stalled_subagent_launches(
@@ -1781,7 +1837,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                 # The parent's inbox returns, and the result kept for it is handed over.
                 subagent_work._session_inboxes_ref[parent_id] = session_inbox
                 await app.state.recover_undrained_subagent_results(parent_id)
-            else:
+            elif followup != "refused-message-before-drain":
                 second_resp = await client.post(
                     f"/v1/sessions/{finished_child_id}/events",
                     json={
@@ -1800,6 +1856,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
         subagent_work.unregister_child_session(first_child_id)
         subagent_work.note_subagent_child_turn_settled(first_child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
+        subagent_work._subagent_recovery_done.discard(parent_id)
 
     assert session_inbox.qsize() == 2, (
         f"Expected both completions in the parent inbox, got {session_inbox.qsize()}."

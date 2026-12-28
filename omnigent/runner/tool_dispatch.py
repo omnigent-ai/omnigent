@@ -3702,16 +3702,17 @@ async def _execute_session_message(
     The dispatch makes the turn the message starts report back, as a by-id
     ``sys_session_send`` does. Parentage is the runner's own child registry, so a
     message to any other session reads nothing more, and delivery and the result
-    stay the peer message's.
+    stay the peer message's. A message the runner refuses itself, as when messaging
+    is disabled, makes no request.
     """
     from omnigent.runner import subagent_work as _subagent_work
-    from omnigent.runner.session_message import execute_message_tool
-    from omnigent.session_host import normalize_session_id
+    from omnigent.runner.session_message import check_message, send_checked_message
 
-    try:
-        child_id = normalize_session_id(args.get("session_id"))
-    except ValueError:
-        child_id = None
+    checked = check_message(args, server_client, conversation_id)
+    if isinstance(checked, str):
+        return checked
+    server_client, conversation_id = checked.client, checked.source_id
+    child_id = None if checked.alias else checked.target
     parent = _subagent_work._child_session_parents.get(child_id) if child_id else None
 
     def opens(entry: _SubagentWorkEntry | None) -> bool:
@@ -3723,13 +3724,7 @@ async def _execute_session_message(
 
     # The dispatch this send opened or joined while another message's send is unanswered.
     held: _SubagentWorkEntry | None = None
-    if (
-        child_id is not None
-        and conversation_id is not None
-        and parent is not None
-        and parent.parent_id == conversation_id
-        and server_client is not None
-    ):
+    if child_id is not None and parent is not None and parent.parent_id == conversation_id:
         if opens(_subagent_work.get_subagent_work(child_id)):
             created_by = await _session_turn_actor(
                 server_client=server_client, conversation_id=conversation_id
@@ -3775,8 +3770,14 @@ async def _execute_session_message(
             held = current
         if held is not None:
             held.unconfirmed_message_sends += 1
-    output = await execute_message_tool(args, server_client, conversation_id)
-    if child_id is None or server_client is None or held is None:
+    try:
+        output = await send_checked_message(checked)
+    except BaseException:
+        if held is not None:
+            # It may have been queued, so no later refusal drops the dispatch.
+            held.unconfirmed_message_sends = 0
+        raise
+    if child_id is None or held is None:
         return output
     try:
         refused = json.loads(output).get("delivery") == "refused"
@@ -3791,8 +3792,8 @@ async def _execute_session_message(
     held.unconfirmed_message_sends -= 1
     if held.unconfirmed_message_sends:
         return output
-    if held.status in _subagent_work._SUBAGENT_TERMINAL_STATUSES and not held.delivered:
-        # The turn it joined finished first; recovery still delivers that result.
+    if held.status in _subagent_work._SUBAGENT_TERMINAL_STATUSES:
+        # The turn it joined finished first; the parent's drain acknowledges that result.
         return output
     # No send to it was queued, so no turn will settle this dispatch.
     _subagent_work.unregister_subagent_work(child_id, work_id=held.work_id)
