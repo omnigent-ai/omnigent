@@ -55,6 +55,7 @@ from omnigent.inner.egress.http2 import (
     host_policy_allows,
     parse_h2_authority,
 )
+from omnigent.inner.egress.relay import _pipe
 from omnigent.inner.egress.rules import (
     EgressRule,
     check_host,
@@ -800,6 +801,23 @@ class EgressProxy:
                         tls_reader.readexactly(content_length), timeout=30
                     )
 
+                if (
+                    not body
+                    and self._is_websocket_upgrade(inner_method, inner_headers_raw)
+                    and self._allows_websocket(host, port, inner_path)
+                ):
+                    await self._forward_websocket(
+                        tls_reader,
+                        tls_writer,
+                        host,
+                        port,
+                        inner_method,
+                        inner_path,
+                        inner_request_line,
+                        inner_headers_raw,
+                    )
+                    return
+
                 keep_alive = await self._forward_https(
                     tls_writer,
                     host,
@@ -1005,34 +1023,29 @@ class EgressProxy:
             host_policy_check=self._host_policy_check,
         )
 
-    async def _forward_https(
+    async def _open_https_upstream(
         self,
         client_writer: asyncio.StreamWriter,
         host: str,
         port: int,
         method: str,
         path: str,
-        request_line: bytes,
         headers_raw: bytes,
-        body: bytes,
-    ) -> bool:
-        """Open a real TLS connection to the target and relay."""
-        headers_raw, body = self._transform_request_body(
-            method, host, port, path, headers_raw, body
-        )
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes] | None:
+        """Connect to the checked destination; answer the client and return None on failure."""
         try:
             pinned_ip = await self._assert_destination_allowed(host, port)
         except PermissionError as exc:
             logger.warning("BLOCKED-DEST https://%s:%d - %s", host, port, exc)
             await self._send_forbidden(client_writer, str(exc))
-            return False
+            return None
         # Reuse the pinned upstream context (or per-(host, port) mTLS context).
         try:
             ssl_ctx = await self._get_upstream_ssl_context(host, port, alpn_h2=False)
         except CredentialSourceUnavailable:
             logger.warning("MTLS-CREDENTIAL-UNAVAILABLE https://%s:%d", host, port)
             await self._send_bad_gateway(client_writer, "mTLS credential source unavailable")
-            return False
+            return None
         # Connect to the IP pinned by the destination check (or the
         # hostname when private-destination blocking is disabled and
         # ``pinned_ip`` is None). Connecting to the pinned IP removes
@@ -1049,17 +1062,12 @@ class EgressProxy:
         if rewrite.error is not None:
             if rewrite.status_code == 502:
                 await self._send_bad_gateway(client_writer, rewrite.error)
-                return False
+                return None
             logger.warning(
                 "BLOCKED-CREDENTIAL %s https://%s%s — %s", method, host, path, rewrite.error
             )
             await self._send_forbidden(client_writer, rewrite.error)
-            return False
-        # Single-shot the upstream so ``_relay_response`` gets a prompt EOF
-        # instead of blocking on a keep-alive socket — and so pipelining
-        # clients (git's libcurl) don't stall waiting to reuse a tunnel the
-        # proxy only services once. See ``_force_connection_close``.
-        headers_raw = self._force_connection_close(rewrite.headers)
+            return None
         try:
             upstream_reader, upstream_writer = await asyncio.wait_for(
                 _open_upstream(host, connect_host, port, ssl_ctx),
@@ -1068,8 +1076,44 @@ class EgressProxy:
         except Exception as exc:  # noqa: BLE001 — upstream connect failure maps to 502
             logger.warning("Cannot connect to %s:%d - %s", host, port, exc)
             await self._send_bad_gateway(client_writer, str(exc))
-            return False
+            return None
+        return upstream_reader, upstream_writer, rewrite.headers
 
+    @staticmethod
+    async def _close_upstream(upstream_writer: asyncio.StreamWriter) -> None:
+        """Close an upstream connection, ignoring teardown errors."""
+        try:
+            upstream_writer.close()
+            await upstream_writer.wait_closed()
+        except Exception:  # noqa: BLE001 — upstream close is best-effort
+            pass
+
+    async def _forward_https(
+        self,
+        client_writer: asyncio.StreamWriter,
+        host: str,
+        port: int,
+        method: str,
+        path: str,
+        request_line: bytes,
+        headers_raw: bytes,
+        body: bytes,
+    ) -> bool:
+        """Open a real TLS connection to the target and relay."""
+        headers_raw, body = self._transform_request_body(
+            method, host, port, path, headers_raw, body
+        )
+        upstream = await self._open_https_upstream(
+            client_writer, host, port, method, path, headers_raw
+        )
+        if upstream is None:
+            return False
+        upstream_reader, upstream_writer, headers_raw = upstream
+        # Single-shot the upstream so ``_relay_response`` gets a prompt EOF
+        # instead of blocking on a keep-alive socket — and so pipelining
+        # clients (git's libcurl) don't stall waiting to reuse a tunnel the
+        # proxy only services once. See ``_force_connection_close``.
+        headers_raw = self._force_connection_close(headers_raw)
         try:
             upstream_writer.write(request_line)
             upstream_writer.write(headers_raw)
@@ -1103,12 +1147,84 @@ class EgressProxy:
                     f"upstream {host}:{port} closed without response (cause={cause})",
                 )
         finally:
-            try:
-                upstream_writer.close()
-                await upstream_writer.wait_closed()
-            except Exception:  # noqa: BLE001 — upstream close is best-effort
-                pass
+            await self._close_upstream(upstream_writer)
         return False
+
+    @staticmethod
+    def _is_websocket_upgrade(method: str, headers_raw: bytes) -> bool:
+        """Return whether an inner request asks to switch the connection to a WebSocket."""
+        if method != "GET":
+            return False
+        msg = _parse_http_headers(headers_raw)
+        connection_tokens = {
+            token.strip().lower()
+            for value in msg.get_all("Connection") or []
+            for token in value.split(",")
+        }
+        upgrades = msg.get_all("Upgrade") or []
+        return (
+            "upgrade" in connection_tokens
+            and len(upgrades) == 1
+            and upgrades[0].strip().lower() == "websocket"
+            and msg.get("Transfer-Encoding") is None
+        )
+
+    def _allows_websocket(self, host: str, port: int, path: str) -> bool:
+        """Return whether *path* may carry an upgraded stream of uninspected client frames."""
+        # Frames reach the server unchecked, so the path must also accept POST.
+        return self._allows_http2(host) and check_request(
+            self._rules, "POST", host, path, port=port
+        )
+
+    async def _forward_websocket(
+        self,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+        host: str,
+        port: int,
+        method: str,
+        path: str,
+        request_line: bytes,
+        headers_raw: bytes,
+    ) -> None:
+        """Relay a WebSocket handshake, then both directions once the upstream switches."""
+        upstream = await self._open_https_upstream(
+            client_writer, host, port, method, path, headers_raw
+        )
+        if upstream is None:
+            return
+        upstream_reader, upstream_writer, headers_raw = upstream
+        headers_raw = self._replace_connection_headers(headers_raw, "Upgrade")
+        try:
+            upstream_writer.write(request_line + headers_raw)
+            await upstream_writer.drain()
+            try:
+                head = await asyncio.wait_for(upstream_reader.readuntil(b"\r\n\r\n"), timeout=60)
+            except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
+                logger.warning("Upstream %s:%d sent no upgrade response - %r", host, port, exc)
+                await self._send_bad_gateway(
+                    client_writer, f"upstream {host}:{port} sent no upgrade response"
+                )
+                return
+            client_writer.write(head)
+            await client_writer.drain()
+            if head.split(b"\r\n", 1)[0].split(b" ", 2)[:2] != [b"HTTP/1.1", b"101"]:
+                # A refused upgrade is an ordinary response; later client bytes are never sent.
+                await self._relay_response(upstream_reader, client_writer)
+                return
+            logger.info("WEBSOCKET https://%s%s", host, path)
+            pumps = {
+                asyncio.ensure_future(_pipe(client_reader, upstream_writer)),
+                asyncio.ensure_future(_pipe(upstream_reader, client_writer)),
+            }
+            try:
+                await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for pump in pumps:
+                    pump.cancel()
+                await asyncio.gather(*pumps, return_exceptions=True)
+        finally:
+            await self._close_upstream(upstream_writer)
 
     # ------------------------------------------------------------------
     # Plain HTTP handling
@@ -1875,13 +1991,18 @@ class EgressProxy:
             ``Proxy-Connection`` / ``Keep-Alive`` headers dropped and a
             single ``Connection: close`` appended in the header section.
         """
+        return EgressProxy._replace_connection_headers(headers_raw, "close")
+
+    @staticmethod
+    def _replace_connection_headers(headers_raw: bytes, connection: str) -> bytes:
+        """Replace the request's hop-by-hop connection headers with one ``Connection`` value."""
         msg = _parse_http_headers(headers_raw)
         # ``del`` removes every instance of each hop-by-hop header
         # (RFC 7230 §6.1) before we substitute our own single directive.
         del msg["Connection"]
         del msg["Proxy-Connection"]
         del msg["Keep-Alive"]
-        msg["Connection"] = "close"
+        msg["Connection"] = connection
         return msg.as_bytes(policy=email.policy.HTTP)
 
     @staticmethod

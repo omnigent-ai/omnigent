@@ -15,6 +15,8 @@ Examples:
 - **Host**: exact match, or ``*.domain`` for wildcard subdomains.
 - **Path**: glob — ``*`` matches one segment, ``**`` matches any depth.
 - Default deny: requests not matching any rule are blocked.
+- **WebSocket**: the upgrade is a ``GET``; its upgraded stream is relayed only
+  when the same path also allows ``POST``, because frames are not inspected.
 """
 
 from __future__ import annotations

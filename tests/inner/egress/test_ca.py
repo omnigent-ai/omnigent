@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import datetime
 import ssl
+import stat
+import threading
 from pathlib import Path
 
+import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -150,3 +153,51 @@ def test_system_ca_bundle_skips_non_pem_in_capath(tmp_path: Path, monkeypatch) -
 
     assert real_ca in bundle
     assert b"not a certificate" not in bundle
+
+
+def test_rewriting_ca_bundle_never_exposes_a_partial_bundle(tmp_path: Path, monkeypatch) -> None:
+    """A process loading the bundle while another proxy start rewrites it sees a complete file."""
+    system_bundle = _make_ca_pem("System Root") * 400
+    monkeypatch.setattr(ca_module, "_system_ca_bundle", lambda: system_bundle)
+    cert_path, _key_path = ensure_ca(cache_dir=tmp_path)
+    bundle_path = ensure_ca_bundle(cert_path, cache_dir=tmp_path)
+    stop = threading.Event()
+
+    def rewrite_until_stopped() -> None:
+        while not stop.is_set():
+            ensure_ca_bundle(cert_path, cache_dir=tmp_path)
+
+    writer = threading.Thread(target=rewrite_until_stopped)
+    writer.start()
+    failures: list[str] = []
+    try:
+        for _ in range(200):
+            try:
+                ssl.create_default_context(cafile=str(bundle_path))
+            except ssl.SSLError as exc:
+                failures.append(str(exc))
+    finally:
+        stop.set()
+        writer.join()
+
+    assert failures == []
+
+
+@pytest.mark.parametrize("failing_step", ["chmod", "replace"])
+def test_ensure_ca_bundle_keeps_published_bundle_when_publication_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_step: str
+) -> None:
+    cert_path, _key_path = ensure_ca(cache_dir=tmp_path)
+    bundle_path = ensure_ca_bundle(cert_path, cache_dir=tmp_path)
+    published = bundle_path.read_bytes()
+    assert stat.S_IMODE(bundle_path.stat().st_mode) == 0o644
+
+    def fail_step(*args: object) -> None:
+        raise OSError(f"{failing_step} failed")
+
+    monkeypatch.setattr(ca_module.os, failing_step, fail_step)
+    with pytest.raises(OSError, match=f"{failing_step} failed"):
+        ensure_ca_bundle(cert_path, cache_dir=tmp_path)
+
+    assert bundle_path.read_bytes() == published
+    assert list(tmp_path.glob(f".{bundle_path.name}.*")) == []
