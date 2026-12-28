@@ -5,7 +5,6 @@ import {
   applySuggestionUpdate,
   reconcileMarkAllRead,
   reconcileSuggestion,
-  repliesToSourceSession,
   statusAfterUpdate,
   suggestionFromWire,
   suggestionLinkTarget,
@@ -279,12 +278,5 @@ describe("action targets", () => {
       { label: "D", prompt: "d" },
       { label: "E", prompt: "e" },
     ]);
-  });
-
-  it("replies in place only for non-Advisor items", () => {
-    const action = { label: "A", prompt: "a", target: "source_session" as const };
-    expect(repliesToSourceSession(action, false)).toBe(true);
-    expect(repliesToSourceSession(action, true)).toBe(false);
-    expect(repliesToSourceSession({ label: "A", prompt: "a" }, false)).toBe(false);
   });
 });

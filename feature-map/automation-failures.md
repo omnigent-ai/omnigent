@@ -29,6 +29,13 @@ and Kanban card instead.
   failed item, then choose Open automation or Mark as read. Agent-posted
   suggestion items offer a split Dismiss control: **Dismiss** closes the item
   right away, and **More dismiss options** opens a menu of dismissal reasons.
+  An action with `target: "source_session"` is a reply: the card lists its prompt
+  under "Sent as your message to <session>" before any click, and the button sends
+  that prompt to the posting session without leaving the Inbox. The item closes and
+  a "Sent to <session>" toast shows only after the send is accepted. A failed send
+  keeps the card with the reason; if only closing the item fails, retrying the
+  button retries the close and never resends. Other actions, and every action on an
+  Omni Advisor item, open the new-session composer.
   These automation-failure suggestions appear in
   All, and do not appear in Awaiting response or, where the server
   offers Omni Advisor, in its Omni Advisor filter, which lists only that agent's

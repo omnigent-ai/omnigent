@@ -58,6 +58,14 @@ def test_tools_register_unless_the_spec_opts_out() -> None:
     assert parse_tool_groups(None, spawn=False).user_inbox is True
     assert _USER_INBOX_TOOLS <= _ALL_LOCAL_TOOLS
     assert _USER_INBOX_TOOLS <= _NATIVE_RELAY_BUILTIN_TOOLS
+    # The post tool offers each action target without requiring one.
+    from omnigent.tools.builtins.user_inbox import SysUserInboxPostTool
+
+    action = SysUserInboxPostTool().get_schema()["function"]["parameters"]["properties"][
+        "actions"
+    ]["items"]
+    assert action["properties"]["target"]["enum"] == ["source_session", "new_session"]
+    assert action["required"] == ["label", "prompt"]
 
 
 @pytest.mark.asyncio
@@ -187,16 +195,6 @@ async def test_a_second_target_422_is_returned_not_retried_again() -> None:
 
     assert len(client.calls) == 2
     assert out["error"] == "server returned 422"
-
-
-def test_post_schema_offers_the_action_target() -> None:
-    from omnigent.tools.builtins.user_inbox import SysUserInboxPostTool
-
-    action = SysUserInboxPostTool().get_schema()["function"]["parameters"]["properties"][
-        "actions"
-    ]["items"]
-    assert action["properties"]["target"]["enum"] == ["source_session", "new_session"]
-    assert action["required"] == ["label", "prompt"]
 
 
 @pytest.mark.parametrize(

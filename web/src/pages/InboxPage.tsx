@@ -117,6 +117,7 @@ import {
   suggestionPreview,
   unreadCountText,
   type Suggestion,
+  type SuggestionAction,
   type SuggestionUpdate,
 } from "@/lib/proactiveInbox";
 import { isEditorLevel } from "@/lib/permissionsApi";
@@ -160,10 +161,10 @@ const REPLY_SESSION_UNAVAILABLE_MESSAGE =
 type ResumeStatus =
   { state: "sending" } | { state: "failed"; message: string; retryStableId: string };
 
-/** Per-suggestion reply state; absent means idle. A retry of the same action reuses `retryStableId`. */
+/** Per-suggestion reply state; absent means idle. Stable ids live apart, per item and action. */
 type ReplyStatus =
   | { state: "sending"; index: number }
-  | { state: "failed"; index: number; message: string; retryStableId: string }
+  | { state: "failed"; index: number; message: string }
   // The message was delivered but closing the item failed: never send it again.
   | { state: "delivered"; index: number; message: string };
 
@@ -308,6 +309,13 @@ export function InboxPage() {
   const advisorOnly = filter === "advisor";
   const isAdvisorItem = (item: Suggestion) =>
     advisorSettings !== undefined && item.agentId === advisorSettings.agent_id;
+  // Whether an item's agent is known to be Omni Advisor or not. While the server
+  // info or the Advisor's settings are unresolved, any item could be the
+  // Advisor's, whose hidden session must not receive a reply.
+  const advisorClassified =
+    serverInfo !== "loading" && (!advisorAvailable || advisorSettings !== undefined);
+  const repliesInPlace = (item: Suggestion, action: SuggestionAction) =>
+    repliesToSourceSession(action, isAdvisorItem(item) || !advisorClassified);
   const proactiveInbox = useProactiveInbox(identityReady, OPEN_SUGGESTION_STATUSES);
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
@@ -320,6 +328,9 @@ export function InboxPage() {
   const [replyStatuses, setReplyStatuses] = useState<Record<string, ReplyStatus>>({});
   // Items with a reply on the wire; state alone lags a second click in the same tick.
   const replyInFlight = useRef(new Set<string>());
+  // A send's stable id per item and action, kept until the item is delivered and
+  // closed, so a retry of one action reuses its own id however many others failed since.
+  const replyStableIds = useRef(new Map<string, string>());
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = conversationsQuery;
   // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
@@ -649,11 +660,12 @@ export function InboxPage() {
       if (previous.index === index) closeDeliveredReply(item, index);
       return;
     }
-    // The same text may reuse a failed send's id; a different action is a different message.
-    const stableId =
-      previous?.state === "failed" && previous.index === index
-        ? previous.retryStableId
-        : randomUUID().replace(/-/g, "");
+    const idKey = `${item.id}:${index}`;
+    let stableId = replyStableIds.current.get(idKey);
+    if (stableId === undefined) {
+      stableId = randomUUID().replace(/-/g, "");
+      replyStableIds.current.set(idKey, stableId);
+    }
     replyInFlight.current.add(item.id);
     setReplyStatuses((prev) => ({ ...prev, [item.id]: { state: "sending", index } }));
     void sendUserMessage(item.sourceSessionId, action.prompt, stableId, {
@@ -665,7 +677,7 @@ export function InboxPage() {
       if (!outcome.ok) {
         setReplyStatuses((prev) => ({
           ...prev,
-          [item.id]: { state: "failed", index, message: outcome.message, retryStableId: stableId },
+          [item.id]: { state: "failed", index, message: outcome.message },
         }));
         return;
       }
@@ -687,6 +699,11 @@ export function InboxPage() {
       )
       .then((closed) => {
         replyInFlight.current.delete(item.id);
+        if (closed) {
+          for (const key of [...replyStableIds.current.keys()]) {
+            if (key.startsWith(`${item.id}:`)) replyStableIds.current.delete(key);
+          }
+        }
         setReplyStatuses((prev) => {
           const { [item.id]: _status, ...rest } = prev;
           return closed
@@ -722,7 +739,7 @@ export function InboxPage() {
       const takeAction = (index: number) => {
         const action = item.actions[index];
         if (!action) return;
-        if (repliesToSourceSession(action, fromAdvisor)) {
+        if (repliesInPlace(item, action)) {
           replyToSourceSession(item, index, sourceTitle);
           return;
         }
@@ -731,7 +748,7 @@ export function InboxPage() {
         navigate(newSessionLocation(action.prompt, []));
       };
       const replyActions = item.actions.flatMap((action, index) =>
-        repliesToSourceSession(action, fromAdvisor) ? [{ action, index }] : [],
+        repliesInPlace(item, action) ? [{ action, index }] : [],
       );
       return (
         <InboxCard
@@ -827,9 +844,7 @@ export function InboxPage() {
                   replying || (replyStatus?.state === "delivered" && replyStatus.index !== index)
                 }
                 aria-describedby={
-                  repliesToSourceSession(action, fromAdvisor)
-                    ? replyPromptId(item.id, index)
-                    : undefined
+                  repliesInPlace(item, action) ? replyPromptId(item.id, index) : undefined
                 }
                 onClick={() => takeAction(index)}
                 componentId="inbox.suggestion.action"
