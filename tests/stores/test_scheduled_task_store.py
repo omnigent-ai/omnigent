@@ -32,7 +32,6 @@ from omnigent.server.scheduled.schedule import (
 )
 from omnigent.stores.scheduled_task_store import LatestRunSummary, ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
-    _OFFLINE_RETRY_LOOKBACK,
     SqlAlchemyScheduledTaskStore,
     SqlScheduledTask,
 )
@@ -3164,14 +3163,14 @@ def test_an_offline_skipped_retry_stays_the_latest_run_once_a_later_retry_is_pau
 @pytest.mark.parametrize(
     ("newer_skipped_retries", "expected"),
     [
-        # Still among the newest skipped retries, so the offline skip is the latest run.
+        # Still among the newest 20 skipped retries, so the offline skip is the latest run.
         (
-            _OFFLINE_RETRY_LOOKBACK - 1,
+            19,
             LatestRunSummary(status="skipped", error_code="host_offline"),
         ),
-        # Past the lookback, so the latest run is the failure the offline skip retried.
+        # Past the 20-retry lookback, so the latest run is the failure the skip retried.
         (
-            _OFFLINE_RETRY_LOOKBACK,
+            20,
             LatestRunSummary(status="failed", error_code="launch_failed"),
         ),
     ],
