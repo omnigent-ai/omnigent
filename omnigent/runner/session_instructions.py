@@ -110,12 +110,13 @@ def latest_session_skills(session_id: str) -> frozenset[str]:
     return _latest_skills.get(session_id, frozenset())
 
 
-def remember_given_instructions(
-    session_id: str, text: str | None, *, launched: bool = False
-) -> None:
+def restore_publication_authority(session_id: str) -> None:
+    """Allow instruction updates after a session's Claude terminal launches successfully."""
+    _retired.discard(session_id)
+
+
+def remember_given_instructions(session_id: str, text: str | None) -> None:
     """Record launch or completed delivery text, kept until the session is deleted."""
-    if launched:
-        _retired.discard(session_id)
     _given[session_id] = text
     _pending.pop(session_id, None)
 

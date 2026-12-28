@@ -10,16 +10,19 @@ import sys
 import threading
 import traceback
 import types
+from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from omnigent.harnesses.claude_native import bridge, hook
+from omnigent.inner.datamodel import TerminalEnvSpec
 from omnigent.runner import create_runner_app
 from omnigent.runner import session_instructions as instructions
-from omnigent.runner.resource_registry import SessionResourceRegistry
+from omnigent.runner.resource_registry import CLAUDE_NATIVE_TERMINAL_ROLE, SessionResourceRegistry
 from omnigent.runner.session_instructions_refresh import refresh_only
 from omnigent.runtime.project_instructions_notice import (
     PROJECT_INSTRUCTIONS_REMOVED_NOTICE,
@@ -139,6 +142,7 @@ def test_removal_delivery_stays_retryable_until_completed(
         "restart",
         "clear",
         "retired-before-claim",
+        "registry-relaunch",
         "relaunch",
         "revert",
         "revert-after-consumed",
@@ -218,6 +222,27 @@ async def test_hidden_update_lifecycle(
 
             instructions.remember_session_instructions(session_id, old_text)
             instructions.remember_given_instructions(session_id, old_text)
+            if mode == "registry-relaunch":
+                instructions.transfer_session_instructions(session_id, "conv_replacement")
+                instance = make_test_terminal_instance("claude", "main", tmp_path)
+                launch = AsyncMock(return_value=instance)
+                monkeypatch.setattr(registry.terminal_registry, "launch", launch)
+                monkeypatch.setattr(instance, "start_idle_watcher_thread", lambda **_kwargs: None)
+                launch_terminal = partial(
+                    registry.launch_required_terminal,
+                    session_id=session_id,
+                    terminal_name="claude",
+                    session_key="main",
+                    spec=TerminalEnvSpec(command="claude"),
+                    resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
+                )
+                for error in (RuntimeError("Launch failed."), asyncio.CancelledError()):
+                    launch.side_effect = error
+                    with pytest.raises(type(error)):
+                        await launch_terminal()
+                    assert instructions.claim_instructions_publication(session_id) == 0
+                launch.side_effect = None
+                await launch_terminal()
             if mode == "retired-before-claim":
                 from omnigent.runtime.host_restart import HostRestartNotices
 

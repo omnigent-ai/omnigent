@@ -1672,7 +1672,7 @@ class SessionResourceRegistry:
         essential part of that runtime. This is agent-independent: callers
         declare a lifecycle relationship, not a vendor or harness type.
         """
-        return await self._launch_terminal_with_lifecycle(
+        terminal_view = await self._launch_terminal_with_lifecycle(
             TerminalLifecycle.REQUIRED,
             session_id=session_id,
             terminal_name=terminal_name,
@@ -1684,6 +1684,11 @@ class SessionResourceRegistry:
             resource_role=resource_role,
             prepare_terminal=prepare_terminal,
         )
+        if resource_role == CLAUDE_NATIVE_TERMINAL_ROLE:
+            from omnigent.runner.session_instructions import restore_publication_authority
+
+            restore_publication_authority(session_id)
+        return terminal_view
 
     async def launch_auxiliary_terminal(
         self,

@@ -1918,12 +1918,13 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
 ) -> None:
     """A launch logs its stages, fences stale writes and restores publication authority."""
     import logging
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock, Mock
 
-    from omnigent.entities.session_resources import SessionResourceView
     from omnigent.harnesses.claude_native import bridge
     from omnigent.runner import session_instructions as instructions
     from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.terminals import TerminalRegistry
+    from tests.runner.helpers import make_test_terminal_instance
 
     session_id = "conv_timed_launch"
     for state in ("_latest", "_given", "_pending"):
@@ -1947,21 +1948,16 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
         return prepared
 
     monkeypatch.setattr(bridge, "prepare_bridge_dir", prepare_with_delayed_write)
-    registry = Mock(spec=SessionResourceRegistry)
+    terminals = TerminalRegistry()
+    registry = SessionResourceRegistry(terminal_registry=terminals)
 
     async def launch(**kwargs):
         nonlocal delayed
         if publication_stage == "during-launch":
             delayed = instructions.claim_instructions_publication()
-        return SessionResourceView(
-            id="terminal_claude_main",
-            type="terminal",
-            session_id=session_id,
-            name="claude:main",
-            metadata={"running": True},
-        )
+        return make_test_terminal_instance("claude", "main", bridge_dir)
 
-    registry.launch_required_terminal.side_effect = launch
+    monkeypatch.setattr(terminals, "launch", AsyncMock(side_effect=launch))
     # Stop right after the launch row: the steps past it need a live pane.
     publish_event = Mock(side_effect=RuntimeError("stop after launch"))
     # Keep the real trust seeder away from the developer's ~/.claude.json.
