@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -170,6 +171,26 @@ describe("createListReconcileScheduler", () => {
     await vi.advanceTimersByTimeAsync(RECONCILE_DEBOUNCE_MS);
     expect(run).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["all", new Set(["a"])] as const)(
+    "still runs an explicit %s request while the activity round is paused",
+    async (scope) => {
+      const run = vi.fn(async (_scope: ReconcileScope) => {});
+      const scheduler = createListReconcileScheduler(run);
+      await vi.advanceTimersByTimeAsync(RECONCILE_WHILE_ACTIVE_MS);
+      scheduler.schedule(scope);
+      scheduler.noteActivity();
+      scheduler.setActivityPaused(true);
+      await vi.advanceTimersByTimeAsync(RECONCILE_DEBOUNCE_MS);
+      expect(run).toHaveBeenCalledExactlyOnceWith(scope);
+
+      // Only an explicit full read covers the missed periodic round.
+      scheduler.setActivityPaused(false);
+      await vi.advanceTimersByTimeAsync(RECONCILE_MIN_GAP_MS);
+      expect(run).toHaveBeenCalledTimes(scope === "all" ? 1 : 2);
+      expect(run).toHaveBeenLastCalledWith("all");
+    },
+  );
 
   it("never runs a round requested before disposal", async () => {
     const run = vi.fn(async () => {});

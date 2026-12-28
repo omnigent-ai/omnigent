@@ -34,6 +34,7 @@ from unittest.mock import patch
 
 import pytest
 
+from omnigent.inner import seatbelt_sandbox
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.sandbox import SandboxPolicy, with_denied_unix_sockets
 from omnigent.inner.seatbelt_sandbox import (
@@ -2005,6 +2006,42 @@ def test_m6_wrap_launcher_argv_uses_absolute_sandbox_exec_path(
     assert wrapped[0] == _SANDBOX_EXEC_PATH
 
 
+def test_sandbox_exec_path_ignores_earlier_path_entries(tmp_path: Path) -> None:
+    """The wrapper is the system ``sandbox-exec`` whatever PATH the importer has.
+
+    A ``sandbox-exec`` placed first on PATH (as a project ``.venv/bin``
+    could be) must not be picked up when the module is imported.
+    """
+    import os
+    import shutil
+    import subprocess
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shadow = bin_dir / "sandbox-exec"
+    shadow.write_text("#!/bin/sh\nexit 0\n")
+    shadow.chmod(0o755)
+    path = os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
+    # Control: a PATH lookup would pick the earlier entry.
+    assert shutil.which("sandbox-exec", path=path) == str(shadow)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from omnigent.inner import seatbelt_sandbox as s; print(s._SANDBOX_EXEC_PATH)",
+        ],
+        env={**os.environ, "PATH": path},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+
+    assert result.stdout.strip().splitlines()[-1] == "/usr/bin/sandbox-exec"
+    assert _SANDBOX_EXEC_PATH == "/usr/bin/sandbox-exec"
+
+
 def test_s1_default_read_subpaths_omits_broad_private_var_folders(
     tmp_path: Path,
 ) -> None:
@@ -2878,3 +2915,77 @@ def test_seatbelt_grant_inside_cwd_resolves_through_contained_symlink(tmp_path: 
     target.mkdir(parents=True)
     (cwd / "linked").symlink_to(target, target_is_directory=True)
     assert _resolve_grant(cwd, "linked/secret") == target / "secret"
+
+
+_SINGLE_GRANT_SWITCH = "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_seatbelt_relative_grant_uses_checked_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """A symlink swapped after the first resolution does not pick the granted path."""
+    if enabled:
+        monkeypatch.delenv(_SINGLE_GRANT_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(_SINGLE_GRANT_SWITCH, "0")
+    work = (tmp_path / "work").resolve()
+    outside = (tmp_path / "outside").resolve()
+    work.mkdir()
+    outside.mkdir()
+    link = work / "grant"
+    link.symlink_to(outside, target_is_directory=True)
+    original = seatbelt_sandbox._resolve_root
+
+    def resolve_then_replace(cwd: Path, root: str) -> Path:
+        resolved = original(cwd, root)
+        if link.is_symlink():
+            link.unlink()
+            link.mkdir()
+        return resolved
+
+    monkeypatch.setattr(seatbelt_sandbox, "_resolve_root", resolve_then_replace)
+
+    resolved = _resolve_grant(work, "grant")
+
+    if enabled:
+        assert resolved == work / "grant"
+        assert outside not in (resolved, *resolved.parents)
+    else:
+        assert resolved == outside
+
+
+def test_seatbelt_relative_grant_escaping_cwd_is_refused_with_switch_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(_SINGLE_GRANT_SWITCH, raising=False)
+    work = (tmp_path / "work").resolve()
+    outside = (tmp_path / "outside").resolve()
+    work.mkdir()
+    outside.mkdir()
+    (work / "grant").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="outside its working directory"):
+        _resolve_grant(work, "grant")
+
+
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_seatbelt_grant_resolution_accepts_ordinary_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: str | None
+) -> None:
+    if switch is None:
+        monkeypatch.delenv(_SINGLE_GRANT_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(_SINGLE_GRANT_SWITCH, switch)
+    work = (tmp_path / "work").resolve()
+    outside = (tmp_path / "outside").resolve()
+    (work / "inner").mkdir(parents=True)
+    outside.mkdir()
+    (work / "alias").symlink_to(work / "inner", target_is_directory=True)
+
+    assert _resolve_grant(work, ".") == work
+    assert _resolve_grant(work, "inner") == work / "inner"
+    assert _resolve_grant(work, "alias") == work / "inner"
+    assert _resolve_grant(work, "missing/dir") == work / "missing" / "dir"
+    assert _resolve_grant(work, str(outside)) == outside
+    assert _resolve_grant(work, "../outside") == outside

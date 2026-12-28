@@ -222,6 +222,25 @@ def test_duplicate_mcp_names() -> None:
     assert any("duplicate MCP server name" in e.message for e in result.errors)
 
 
+@pytest.mark.parametrize(
+    ("transport", "name", "reserved"),
+    [
+        ("http", "_omnigent_factory", True),
+        ("registry", "_Omnigent_Factory", True),
+        ("http", "omnigent_factory", False),
+        ("registry", "omnigent_factory", False),
+    ],
+)
+def test_mcp_servers_cannot_take_the_reserved_factory_name(
+    transport: str, name: str, reserved: bool
+) -> None:
+    url = "http://localhost:9000" if transport == "http" else None
+    server = MCPServerConfig(name=name, transport=transport, url=url)
+    result = validate(_minimal_spec(mcp_servers=[server]))
+    assert result.valid is not reserved
+    assert any("is reserved" in e.message for e in result.errors) is reserved
+
+
 def test_duplicate_tool_names_across_mcp_and_local() -> None:
     spec = _minimal_spec(
         mcp_servers=[MCPServerConfig(name="search", url="http://localhost:9000")],

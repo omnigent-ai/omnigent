@@ -14,7 +14,10 @@ and magic-link mint + redeem.
 
 from __future__ import annotations
 
+import asyncio
 import secrets
+import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from urllib.parse import urlparse
@@ -24,6 +27,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.auth import create_auth_provider
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
@@ -158,6 +162,34 @@ async def setup_client(setup_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
 # ── Helpers ───────────────────────────────────────────────
 
 
+@pytest.fixture()
+def off_loop_account_calls(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    loop_thread = threading.get_ident()
+    calls: set[str] = set()
+
+    def checked(operation):
+        def invoke(*args, **kwargs):
+            assert threading.get_ident() != loop_thread, operation.__name__
+            calls.add(operation.__name__)
+            return operation(*args, **kwargs)
+
+        return invoke
+
+    for name in (
+        "login_snapshot",
+        "get_user",
+        "accepts_generation",
+        "mark_logged_in",
+        "create_user_with_password",
+        "redeem_token",
+        "list_users",
+    ):
+        monkeypatch.setattr(
+            SqlAlchemyAccountStore, name, checked(getattr(SqlAlchemyAccountStore, name))
+        )
+    return calls
+
+
 async def _login(
     client: httpx.AsyncClient,
     username: str,
@@ -189,6 +221,7 @@ def _cookie_header(cookies: dict[str, str]) -> dict[str, str]:
 
 async def test_setup_creates_first_admin(
     setup_client: httpx.AsyncClient,
+    off_loop_account_calls: set[str],
 ) -> None:
     """POST /auth/setup creates the first admin and returns a session."""
     resp = await setup_client.post(
@@ -203,6 +236,7 @@ async def test_setup_creates_first_admin(
     assert "expires_in" in body
     # A session cookie was set.
     assert any("session" in h.lower() for h in resp.headers.get_list("set-cookie"))
+    assert {"list_users", "create_user_with_password", "mark_logged_in"} <= off_loop_account_calls
 
 
 async def test_setup_409_after_first_admin(
@@ -222,11 +256,58 @@ async def test_setup_409_after_first_admin(
     assert second.status_code == 409
 
 
+@pytest.mark.parametrize("cancel_first", [False, True])
+async def test_concurrent_setup_claims_only_one_admin(
+    setup_client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_first: bool,
+) -> None:
+    store = SqlAlchemyAccountStore(f"sqlite:///{tmp_path}/test.db")
+    original = SqlAlchemyAccountStore.create_user_with_password
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_create(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyAccountStore, "create_user_with_password", blocked_create)
+    first = asyncio.create_task(
+        setup_client.post("/auth/setup", json={"username": "alice", "password": "alice-pw-12345"})
+    )
+    second = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        if cancel_first:
+            first.cancel()
+        second = asyncio.create_task(
+            setup_client.post("/auth/setup", json={"username": "bob", "password": "bob-pw-123456"})
+        )
+        await asyncio.wait([first, second], timeout=0.1)
+        assert not first.done()
+        assert not second.done()
+    finally:
+        release.set()
+        results = await asyncio.gather(
+            first, *([second] if second is not None else []), return_exceptions=True
+        )
+    if cancel_first:
+        assert isinstance(results[0], asyncio.CancelledError)
+    else:
+        assert results[0].status_code == 200
+    assert results[1].status_code == 409
+    assert results[1].json() == {"error": "setup already completed"}
+    users = [user for user in store.list_users() if user.has_password]
+    assert [(user.id, user.is_admin) for user in users] == [("alice", True)]
+
+
 # ── 2. Login (success) ───────────────────────────────────
 
 
 async def test_login_returns_session_cookie(
     client: httpx.AsyncClient,
+    off_loop_account_calls: set[str],
 ) -> None:
     """POST /auth/login with valid creds returns 200 and sets a cookie."""
     resp = await client.post(
@@ -241,6 +322,55 @@ async def test_login_returns_session_cookie(
     # Session cookie present.
     set_cookie_headers = resp.headers.get_list("set-cookie")
     assert any("session" in h.lower() for h in set_cookie_headers)
+    assert {
+        "login_snapshot",
+        "get_user",
+        "mark_logged_in",
+        "accepts_generation",
+    } <= off_loop_account_calls
+
+
+async def test_concurrent_logins_verify_one_password_at_a_time(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent logins never run password verification in parallel.
+
+    Verification moved off the event loop, but its admission stays
+    single-flight — exactly one worker at a time, the concurrency the loop
+    itself ever gave it — so unauthenticated parallel requests cannot
+    multiply the deliberately expensive verification work.
+    """
+    from omnigent.server.routes import accounts_auth as accounts_auth_routes
+
+    original = accounts_auth_routes.verify_password
+    in_flight = threading.Lock()
+    state = {"now": 0, "peak": 0}
+
+    def slow_verify(password: str, password_hash: str) -> None:
+        with in_flight:
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+        time.sleep(0.05)
+        try:
+            return original(password, password_hash)
+        finally:
+            with in_flight:
+                state["now"] -= 1
+
+    monkeypatch.setattr(accounts_auth_routes, "verify_password", slow_verify)
+    responses = await asyncio.gather(
+        client.post(
+            "/auth/login",
+            json={"username": _ADMIN_USERNAME, "password": _ADMIN_PASSWORD},
+        ),
+        client.post(
+            "/auth/login",
+            json={"username": _ADMIN_USERNAME, "password": _ADMIN_PASSWORD},
+        ),
+    )
+    assert all(resp.status_code == 200 for resp in responses)
+    assert state["peak"] == 1
 
 
 # ── 3. Login failure ─────────────────────────────────────
@@ -298,6 +428,7 @@ async def test_me_without_cookie_returns_401(
 
 async def test_invite_and_register_flow(
     client: httpx.AsyncClient,
+    off_loop_account_calls: set[str],
 ) -> None:
     """Admin creates an invite, then a new user registers with it."""
     # Login as admin.
@@ -316,6 +447,7 @@ async def test_invite_and_register_flow(
     assert "register_url" in invite_body
 
     # Register a new user with the invite token.
+    off_loop_account_calls.clear()
     reg_resp = await client.post(
         "/auth/register",
         json={
@@ -329,6 +461,12 @@ async def test_invite_and_register_flow(
     assert reg_body["user"]["id"] == "bob"
     assert reg_body["user"]["is_admin"] is False
     assert "token" in reg_body
+    assert {
+        "get_user",
+        "redeem_token",
+        "create_user_with_password",
+        "mark_logged_in",
+    } <= off_loop_account_calls
 
 
 async def test_invite_requires_admin(

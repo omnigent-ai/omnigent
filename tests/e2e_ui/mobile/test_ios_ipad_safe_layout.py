@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Locator, Page, ViewportSize, expect
 
 _IPAD_VIEWPORT = {"width": 1366, "height": 1024}
 _IPAD_SAFE_AREA = {"top": 24, "left": 0, "bottom": 20, "right": 0}
@@ -24,6 +24,35 @@ window.omnigentNative = {
   setSidebarOpen: function () {},
 };
 """
+
+
+def _settle_composer(page: Page, composer: Locator) -> None:
+    """Wait for finite animations and a stable, actionable composer box."""
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    page.wait_for_function("""() => document.getAnimations().every(animation =>
+        animation.effect?.getComputedTiming().endTime === Infinity ||
+        animation.playState === 'finished' || animation.playState === 'idle'
+    )""")
+    # Trial action checks stable geometry across frames without clicking.
+    composer.click(trial=True)
+
+
+def test_settle_composer_waits_for_finite_animation(page: Page) -> None:
+    page.set_content('<textarea aria-label="Composer"></textarea>')
+    composer = page.get_by_role("textbox", name="Composer")
+    before = composer.bounding_box()
+    assert before is not None
+    composer.evaluate("""element => {
+        element.animate([{transform: 'translateX(0px)'}, {transform: 'translateX(100px)'}],
+                        {duration: 500, fill: 'forwards'});
+        document.body.animate([{opacity: 1}, {opacity: 0.9}],
+                              {duration: 100, iterations: Infinity});
+    }""")
+
+    _settle_composer(page, composer)
+    after = composer.bounding_box()
+    assert after is not None
+    assert after["x"] == pytest.approx(before["x"] + 100, abs=0.1)
 
 
 def test_ios_ipad_keeps_header_and_composer_in_visible_viewport(
@@ -78,7 +107,7 @@ def test_ios_ipad_keeps_header_and_composer_in_visible_viewport(
     ids=["portrait", "landscape"],
 )
 def test_ios_ipad_uses_docked_keyboard_geometry(
-    page: Page, seeded_session: tuple[str, str], viewport: dict[str, int]
+    page: Page, seeded_session: tuple[str, str], viewport: ViewportSize
 ) -> None:
     """Floating keyboard controls leave the shell full-height; docked keys do not."""
     base_url, session_id = seeded_session
@@ -108,12 +137,13 @@ def test_ios_ipad_uses_docked_keyboard_geometry(
     composer = page.get_by_role("textbox", name="Message the agent")
     expect(composer).to_be_visible()
     composer.fill("Keyboard layout regression")
+    _settle_composer(page, composer)
     before = composer.bounding_box()
     assert before is not None
 
     page.evaluate("setKeyboardGeometry(149, 0)")
-    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
     expect(shell).to_have_css("height", f"{viewport['height']}px")
+    _settle_composer(page, composer)
     after = composer.bounding_box()
     assert after is not None
     assert abs(after["y"] - before["y"]) <= 1
@@ -121,6 +151,7 @@ def test_ios_ipad_uses_docked_keyboard_geometry(
     keyboard_top = viewport["height"] - 370
     page.evaluate("setKeyboardGeometry(370, 370)")
     expect(shell).to_have_css("height", f"{keyboard_top}px")
+    _settle_composer(page, composer)
     above_keyboard = composer.bounding_box()
     assert above_keyboard is not None
     assert above_keyboard["y"] + above_keyboard["height"] <= keyboard_top

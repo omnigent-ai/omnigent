@@ -1,5 +1,11 @@
 import Foundation
 
+enum WorkspaceRootAction: Equatable {
+  case none
+  case bounce(URL)
+  case recover
+}
+
 enum WorkspaceURLExpander {
   /// Path the Omnigent SPA is mounted at inside a Databricks workspace. Matches
   /// Android and Electron's `WORKSPACE_UI_PATH`.
@@ -60,6 +66,16 @@ enum WorkspaceURLExpander {
       return nil
     }
     return mounted(url)
+  }
+
+  /// Classify a root landing without spending the caller's bounce budget.
+  static func rootAction(for url: URL, pinnedOrigin: String?, bounceSpent: Bool)
+    -> WorkspaceRootAction
+  {
+    guard let pinnedOrigin, url.omnigentOrigin == pinnedOrigin,
+      let target = workspaceUIURL(forBareRoot: url)
+    else { return .none }
+    return bounceSpent ? .recover : .bounce(target)
   }
 
   /// `url` with its path replaced by ``workspaceUIPath``, preserving scheme, host,

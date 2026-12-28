@@ -32,13 +32,21 @@ function awaitingTooltip(count: number, terminalReason: string | undefined): str
   return count === 1 ? "1 approval prompt waiting" : `${count} approval prompts waiting`;
 }
 
+export function awaitingStateCopy(state: Extract<SessionState, { kind: "awaiting" }>): {
+  label: string;
+  tooltip: string;
+} {
+  const label =
+    state.terminalReason === TERMINAL_PROMPT_BLOCKED_ON ? "May need input" : "Needs response";
+  const tooltip = awaitingTooltip(state.count, state.terminalReason);
+  return { label, tooltip };
+}
+
 function describe(state: SessionState, inSidebar: boolean): Visual {
   switch (state.kind) {
     case "awaiting": {
-      const tooltip = awaitingTooltip(state.count, state.terminalReason);
       // The runner infers this reason from the terminal's screen, so stay tentative.
-      const label =
-        state.terminalReason === TERMINAL_PROMPT_BLOCKED_ON ? "May need input" : "Needs response";
+      const { label, tooltip } = awaitingStateCopy(state);
       return {
         kind: state.kind,
         ariaLabel: tooltip,
@@ -49,7 +57,7 @@ function describe(state: SessionState, inSidebar: boolean): Visual {
               "border-transparent",
               inSidebar
                 ? "bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)]"
-                : "bg-warning/15 text-warning",
+                : "bg-warning/15 text-[#8f5c0a] dark:text-warning",
             )}
           >
             {label}

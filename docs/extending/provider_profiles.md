@@ -131,6 +131,7 @@ The frozen, strict `ProviderSandboxProfile` model contains public metadata only:
 | `name` | Nonempty display name, maximum 100 characters. |
 | `description` | Optional description, maximum 500 characters. |
 | `revision` | Nonempty opaque string, maximum 64 characters. |
+| `harnesses` | Optional list of harness ids the profile's image ships, at most 64 ids of up to 100 characters each. When set, the new-chat picker marks other harnesses "Not installed" and session create rejects them with `harness_not_configured` (HTTP 412). Omit it to leave harness choice ungated. Discovery metadata only: saved session references don't carry it. |
 
 Keep launch configuration, credentials, directory membership and access lists out
 of this model. Change the revision whenever effective configuration changes;

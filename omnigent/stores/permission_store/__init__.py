@@ -1,17 +1,20 @@
 """Permission store — manages session-level access grants.
 
 Each grant is a ``(user_id, conversation_id, level)`` triple where
-level is an integer: 1=read, 2=edit, 3=manage. The ``"__public__"``
+level is an integer: 1=read, 2=edit, 3=manage, 4=owner, 5=comment (ranked
+between read and edit; see :func:`omnigent.server.auth.level_rank`). The ``"__public__"``
 sentinel user ID represents public link access, capped by the live server policy.
 
 Scheduled tasks (automations) have grants of the same shape, keyed by
 ``scheduled_task_id``. Stores opt in through
 :attr:`PermissionStore.supports_scheduled_task_grants`. Saved workflows have them
-too, keyed by ``workflow_id``, behind :attr:`PermissionStore.supports_workflow_grants`.
+too, keyed by ``workflow_id``, behind :attr:`PermissionStore.supports_workflow_grants`,
+and so do spaces, keyed by ``space_id``, behind
+:attr:`PermissionStore.supports_space_grants`.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TypeVar
 
 from omnigent.entities import (
@@ -19,6 +22,7 @@ from omnigent.entities import (
     ResolvedAccess,
     ScheduledTaskPermission,
     SessionPermission,
+    SpacePermission,
     WorkflowPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
@@ -29,6 +33,8 @@ MAX_GRANTS_PAGE_SIZE = 1000
 MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE = 100
 # Largest page of workflows shared with a caller; each is loaded and serialized.
 MAX_SHARED_WORKFLOWS_PAGE_SIZE = 100
+# Largest page of space IDs shared with a caller.
+MAX_SHARED_SPACES_PAGE_SIZE = 100
 # Widest grantee ID: the width of users.id and of the grant tables' user_id.
 MAX_GRANTEE_ID_CHARS = 128
 
@@ -73,6 +79,14 @@ def workflow_sharing_unsupported() -> OmnigentError:
     """The error for sharing a workflow where the server cannot store its grants."""
     return OmnigentError(
         "Sharing workflows is not supported by this server.",
+        code=ErrorCode.FORBIDDEN,
+    )
+
+
+def space_sharing_unsupported() -> OmnigentError:
+    """The error for sharing a space where the server cannot store its grants."""
+    return OmnigentError(
+        "Sharing spaces is not supported by this server.",
         code=ErrorCode.FORBIDDEN,
     )
 
@@ -251,7 +265,11 @@ class PermissionStore(ABC):
 
     @abstractmethod
     def list_for_sessions(
-        self, conversation_ids: list[str], *, user_id: str | None = None
+        self,
+        conversation_ids: list[str],
+        *,
+        user_id: str | None = None,
+        after_user_ids: Mapping[str, str] | None = None,
     ) -> dict[str, list[SessionPermission]]:
         """Return all grants for multiple sessions in one batched query.
 
@@ -260,6 +278,10 @@ class PermissionStore(ABC):
         Without that filter, it includes all users, including
         the ``"__public__"`` sentinel. Callers filter in memory
         for the specific user or owner they care about.
+
+        :param after_user_ids: Per-session exclusive user-id bounds from ordered
+            grant prefixes. Other sessions are unrestricted; callers merge
+            their prefixes with the returned grants.
 
         :param conversation_ids: List of conversation IDs to fetch,
             e.g. ``["conv_abc123", "conv_def456"]``.  An empty list
@@ -300,6 +322,10 @@ class PermissionStore(ABC):
         """Read the target account and generation before an operation on another user."""
         ...
 
+    def validate_account_authority(self, user_id: str | None) -> None:
+        """Reject a revoked captured account before returning a retained operation."""
+        raise NotImplementedError("This store cannot validate captured account authority")
+
     def deleted_accounts(self, user_ids: Sequence[str]) -> set[str]:  # noqa: ARG002
         """Return those of *user_ids* that name a deleted account, read in one batch.
 
@@ -311,6 +337,47 @@ class PermissionStore(ABC):
         :returns: The deleted ones.
         """
         return set()
+
+    def outlived_accounts(self, user_ids: Sequence[str]) -> set[str]:  # noqa: ARG002
+        """Which of *user_ids* this request authenticated as an account that is gone:
+        deleted, or replaced by another registration of the name (its account generation
+        differs from the one the request captured). An identity with no generation captured
+        (an SSO-supplied one) or no account row never outlived it. The default knows of none.
+
+        :returns: The outlived ones.
+        """
+        return set()
+
+    def account_registrations(self, user_ids: Sequence[str]) -> dict[str, str]:  # noqa: ARG002
+        """Name the current registration of each live account among *user_ids*, in one batch.
+
+        A registration (:func:`omnigent.db.account_authority.account_registration`) outlives
+        password changes and ends with the account, so a username registered again gets a
+        new one. Spaces belong to a registration. IDs with no live account row, or a row
+        without a registration (an SSO-supplied identity), are left out. The default knows
+        of none, so every owner is the same ``None`` registration.
+
+        :param user_ids: User IDs, e.g. a viewer and the owners of a page of spaces.
+        :returns: e.g. ``{"alice": "r1767225600"}``.
+        """
+        return {}
+
+    def account_registration_state(self, user_id: str) -> tuple[str | None, bool]:
+        """One account's registration, and whether the account is gone, from one lookup.
+
+        The registration is what :meth:`account_registrations` names for it. It is gone
+        when it has no registration and :meth:`deleted_accounts` or :meth:`outlived_accounts`
+        names it. The default composes those three batch reads; a store that can answer
+        from one row overrides it.
+
+        :returns: ``(registration, gone)``, e.g. ``("r1767225600", False)``.
+        """
+        registration = self.account_registrations([user_id]).get(user_id)
+        gone = registration is None and (
+            user_id in self.outlived_accounts([user_id])
+            or user_id in self.deleted_accounts([user_id])
+        )
+        return registration, gone
 
     @abstractmethod
     def user_exists(self, user_id: str) -> bool:
@@ -585,6 +652,19 @@ class PermissionStore(ABC):
         """
         return [], None
 
+    def scheduled_task_ids_with_grants(
+        self, scheduled_task_ids: Collection[str]
+    ) -> frozenset[str]:
+        """Return the ids among *scheduled_task_ids* that anyone holds a grant on.
+
+        This default reads each task's first grant; stores override it with one query.
+        """
+        return frozenset(
+            task_id
+            for task_id in dict.fromkeys(scheduled_task_ids)
+            if self.list_for_scheduled_task(task_id, limit=1)[0]
+        )
+
     def resolve_scheduled_task_access(
         self,
         principals: Sequence[str],  # noqa: ARG002
@@ -791,6 +871,118 @@ class PermissionStore(ABC):
         a deleted workflow, and calling again finishes.
 
         :param workflow_id: The deleted workflow.
+        :returns: The number of grants deleted.
+        """
+        return 0
+
+    # ── Space grants ─────────────────────────────────────────────────────
+    # Spaces live in a SpaceStore, not in this database, so these grants name a
+    # space ID the store cannot check: callers authorize against the space first,
+    # and grants left on a deleted space are inert because IDs are never reused.
+    # A grant names a username, not one registration of it: a store that keeps grants
+    # must make sure a username registered again after its account was deleted does
+    # not inherit them, for example by removing them with the account and refusing the
+    # new registration while any remain.
+
+    @property
+    def supports_space_grants(self) -> bool:
+        """Whether this store persists space grants.
+
+        Callers keep spaces private to their owners when this is ``False``, the
+        default.
+        """
+        return False
+
+    def grant_for_space(
+        self,
+        user_id: str,  # noqa: ARG002
+        space_id: str,  # noqa: ARG002
+        level: int,  # noqa: ARG002
+        *,
+        ensure_minimum: bool = False,  # noqa: ARG002
+    ) -> SpacePermission:
+        """Upsert a grant on a space, as :meth:`grant` does on a session.
+
+        The caller authorizes the request, refuses the space's owner and calls
+        :meth:`ensure_user` first. Spaces are never public.
+
+        :param user_id: The grantee, a user or group, e.g. ``"alice@example.com"``.
+        :param space_id: The space, 32 lowercase hex characters.
+        :param level: A level in
+            :data:`~omnigent.server.session_sharing.SPACE_GRANT_LEVELS`.
+        :param ensure_minimum: Keep a higher existing level instead of replacing it.
+        :returns: The resulting :class:`SpacePermission`.
+        :raises OmnigentError: ``INVALID_INPUT`` for a reserved grantee or a level
+            outside the allowlist; ``FORBIDDEN`` when the store does not support
+            these grants.
+        """
+        raise space_sharing_unsupported()
+
+    def revoke_for_space(
+        self,
+        user_id: str,  # noqa: ARG002
+        space_id: str,  # noqa: ARG002
+    ) -> bool:
+        """Remove a grant on a space.
+
+        :returns: ``True`` if a grant was deleted, ``False`` if none existed.
+        """
+        return False
+
+    def list_for_space(
+        self,
+        space_id: str,  # noqa: ARG002
+        *,
+        limit: int = 100,  # noqa: ARG002
+        after_user_id: str | None = None,  # noqa: ARG002
+    ) -> tuple[list[SpacePermission], str | None]:
+        """Return a space's grants with cursor pagination, like :meth:`list_for_session`.
+
+        :param limit: Max grants to return, 1 to :data:`MAX_GRANTS_PAGE_SIZE`.
+        :param after_user_id: Exclusive cursor, a previous page's ``next_cursor``.
+        :returns: ``(grants ordered by user_id, next_cursor)``.
+        :raises OmnigentError: ``INVALID_INPUT`` when *limit* is out of range.
+        """
+        return [], None
+
+    def resolve_space_access(
+        self,
+        principals: Sequence[str],  # noqa: ARG002
+        space_id: str,  # noqa: ARG002
+    ) -> int | None:
+        """Return the highest level any of *principals* holds on a space.
+
+        Reads grants only: owner rules are the caller's.
+
+        :param principals: The caller's ID and groups, from :meth:`caller_principals`.
+        :returns: The highest granted level, or ``None`` when no principal has a grant.
+        """
+        return None
+
+    def list_spaces_shared_with(
+        self,
+        principals: Sequence[str],  # noqa: ARG002
+        *,
+        limit: int = 50,  # noqa: ARG002
+        after_space_id: str | None = None,  # noqa: ARG002
+    ) -> tuple[list[str], str | None]:
+        """Return one page of the space IDs shared with any of *principals*.
+
+        Ordered by ID, each space once however many principals hold a grant on it.
+        The IDs may name deleted spaces; callers resolve them in the space store.
+
+        :param principals: The caller's ID and groups, from :meth:`caller_principals`.
+        :param limit: Max IDs to return, 1 to :data:`MAX_SHARED_SPACES_PAGE_SIZE`.
+        :param after_space_id: Exclusive cursor, a previous page's ``next_cursor``.
+        :returns: ``(space IDs, next_cursor)``, next_cursor ``None`` on the last page.
+        :raises OmnigentError: ``INVALID_INPUT`` when *limit* is out of range, from a
+            store that keeps these grants.
+        """
+        return [], None
+
+    def delete_for_space(self, space_id: str) -> int:  # noqa: ARG002
+        """Delete every grant on a space, after the space is deleted.
+
         :returns: The number of grants deleted.
         """
         return 0

@@ -201,11 +201,11 @@ class GitHubPullRequests:
 
         return github_resource._pr_status_before(root, reference, deadline)
 
-    def verify_accessible(self, root: str, reference: PullRequestRef) -> None:
-        """Raise unless ``gh`` on the host can read the PR."""
+    def verify_accessible(self, root: str, reference: PullRequestRef) -> PullRequestStatus:
+        """Raise unless ``gh`` on the host can read the PR; return its title and state."""
         from omnigent.runner import github_resource
 
-        github_resource._verify_pr_access(root, reference)
+        return github_resource._verify_pr_access(root, reference)
 
     def on_inferred_pr(self, root: str, reference: PullRequestRef) -> None:
         """Give a branch-inferred PR the workspace's account preference."""
@@ -284,11 +284,13 @@ class GitHubPullRequests:
 
         github_resource._set_preference(root, reference, account=account, remote=remote)
 
-    def repo_labels(self, root: str, reference: PullRequestRef) -> dict[str, Any]:
-        """List the repository's labels with ``gh label list``."""
+    def repo_labels(
+        self, root: str, reference: PullRequestRef, *, text: str = ""
+    ) -> dict[str, Any]:
+        """List the repository's labels, or those matching ``text``, with ``gh label list``."""
         from omnigent.runner import github_resource
 
-        return github_resource._repo_labels(root, reference)
+        return github_resource._repo_labels(root, reference, text=text)
 
     def edit_labels(
         self,

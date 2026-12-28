@@ -5,6 +5,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type * as xyflow from "@xyflow/react";
+import type { CreatedProject } from "@/shell/NewProjectButton";
 import { MemoryRouter, Route, Routes, useLocation, useMatch, useNavigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
@@ -13,7 +14,6 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation, ProjectSummary } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
 import * as canvasSessions from "@/canvas/canvasSessions";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import {
   activeCanvasStorageKey,
   canvasLayoutStorageKey,
@@ -86,10 +86,27 @@ vi.mock("@/hooks/useConversations", async (importActual) => ({
 vi.mock("@/canvas/canvasSessions", () => ({ useCanvasSessions: vi.fn() }));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => viewerIdRef.current }));
 vi.mock("@/shell/NewProjectButton", () => ({
-  NewProjectButton: ({ onCreated }: { onCreated: (name: string) => void }) => (
-    <button type="button" onClick={() => onCreated("Release")}>
-      New project
-    </button>
+  NewProjectButton: ({
+    onCreated,
+  }: {
+    onCreated: (name: string, created: CreatedProject) => void;
+  }) => (
+    <>
+      <button
+        type="button"
+        onClick={() => onCreated("Release", { id: "proj_release", factory: false })}
+      >
+        New project
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          onCreated("Release", { id: "proj_release", factory: true, leadSessionId: "conv_lead" })
+        }
+      >
+        New Factory project
+      </button>
+    </>
   ),
 }));
 
@@ -185,7 +202,7 @@ function renderPage(initialEntry = "/canvas") {
 
 const PROJECTS: ProjectSummary[] = [
   { id: "proj_a", name: "Alpha", icon: "🔥" },
-  { id: null, name: "Legacy" },
+  { id: "Legacy", name: "Legacy" },
 ];
 
 beforeEach(() => {
@@ -275,7 +292,7 @@ describe("CanvasPage", () => {
       sessionsStub([
         conversation("conv_loose", 3),
         conversation("conv_alpha", 2, { project_id: "proj_a" }),
-        conversation("conv_legacy", 1, { labels: { [PROJECT_LABEL_KEY]: "Legacy" } }),
+        conversation("conv_legacy", 1, { project_id: "Legacy", labels: {} }),
       ]),
     );
     renderPage();
@@ -288,12 +305,14 @@ describe("CanvasPage", () => {
     ).toEqual(["Main", "🔥Alpha", "Legacy"]);
     expect(screen.getByTestId("flow-node-conv_loose")).toBeInTheDocument();
     expect(screen.queryByTestId("flow-node-conv_alpha")).toBeNull();
+    expect(document.title).toBe("Canvas");
 
     fireEvent.click(within(tabs).getByRole("tab", { name: "Alpha" }));
     expect(within(tabs).getByRole("tab", { name: "Alpha" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
+    expect(document.title).toBe("Alpha · Canvas");
     expect(screen.getByTestId("flow-node-conv_alpha")).toBeInTheDocument();
     expect(screen.queryByTestId("flow-node-conv_loose")).toBeNull();
     expect(screen.getByText("1 session")).toBeInTheDocument();
@@ -313,7 +332,7 @@ describe("CanvasPage", () => {
     expect(screen.getByTestId("flow-node-conv_alpha")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: "Legacy" }));
-    expect(screen.getByTestId("location")).toHaveTextContent("/canvas?canvas=name%3ALegacy");
+    expect(screen.getByTestId("location")).toHaveTextContent("/canvas?canvas=Legacy");
 
     fireEvent.click(screen.getByRole("tab", { name: "Main" }));
     expect(screen.getByTestId("location")).toHaveTextContent(/^\/canvas$/);
@@ -332,7 +351,7 @@ describe("CanvasPage", () => {
     revisit.unmount();
 
     // An explicit URL still wins over the remembered canvas.
-    renderPage("/canvas?canvas=name%3ALegacy");
+    renderPage("/canvas?canvas=Legacy");
     expect(screen.getByRole("tab", { name: "Legacy" })).toHaveAttribute("aria-selected", "true");
     cleanup();
     renderPage();
@@ -342,7 +361,7 @@ describe("CanvasPage", () => {
   it("waits for viewer identity before restoring a remembered canvas", async () => {
     vi.mocked(conversationsHook.useProjects).mockReturnValue(projectsStub(PROJECTS));
     window.localStorage.setItem(activeCanvasStorageKey(null), "proj_a");
-    window.localStorage.setItem(activeCanvasStorageKey("me"), "name:Legacy");
+    window.localStorage.setItem(activeCanvasStorageKey("me"), "Legacy");
     const { rerender } = renderPage();
 
     expect(screen.getByRole("tab", { name: "Main" })).toHaveAttribute("aria-selected", "true");
@@ -354,8 +373,8 @@ describe("CanvasPage", () => {
     await waitFor(() =>
       expect(screen.getByRole("tab", { name: "Legacy" })).toHaveAttribute("aria-selected", "true"),
     );
-    expect(screen.getByTestId("location")).toHaveTextContent("/canvas?canvas=name%3ALegacy");
-    expect(window.localStorage.getItem(activeCanvasStorageKey("me"))).toBe("name:Legacy");
+    expect(screen.getByTestId("location")).toHaveTextContent("/canvas?canvas=Legacy");
+    expect(window.localStorage.getItem(activeCanvasStorageKey("me"))).toBe("Legacy");
   });
 
   it("falls back to Main when the URL names a canvas that no longer exists", () => {
@@ -413,6 +432,8 @@ describe("CanvasPage", () => {
     render(pageTree("/canvas"));
     fireEvent.click(screen.getByTestId("flow-node-first"));
     expect(screen.getByTestId("flow-node-first")).toHaveAttribute("data-selected", "true");
+    // The open conversation titles the tab, so the canvas beside it leaves it.
+    expect(document.title).toBe("Omnigent");
     const onNodesChange = flowProps.current!.onNodesChange as (changes: unknown[]) => void;
     act(() => onNodesChange([{ id: "first", type: "select", selected: false }]));
     expect(screen.getByTestId("flow-node-first")).toHaveAttribute("data-selected", "true");
@@ -421,6 +442,7 @@ describe("CanvasPage", () => {
     expect(screen.getByTestId("flow-node-second")).toHaveAttribute("data-selected", "true");
     fireEvent.click(screen.getByRole("button", { name: "Close session" }));
     expect(screen.getByTestId("flow-node-second")).toHaveAttribute("data-selected", "false");
+    expect(document.title).toBe("Canvas");
   });
 
   it("restores the project and selected card through browser Back and Forward", () => {
@@ -773,6 +795,12 @@ describe("CanvasPage", () => {
     );
     renderPage();
     expect(readCanvasLayout(null).positions).toEqual({ conv_1: { x: 7, y: 7 } });
+  });
+
+  it("opens the Lead chat for a Factory project created from the tab strip", () => {
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "New Factory project" }));
+    expect(screen.getByTestId("location")).toHaveTextContent("/c/conv_lead");
   });
 
   it("selects a project created from the tab strip once the list includes it", () => {

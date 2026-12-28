@@ -29,13 +29,22 @@ Read the notes. Never change, move or delete the original files.
 
 ### Codex
 
-- Read `MEMORY.md` and `memory_summary.md` in the directory the offer named.
-  Without an offer, that is `<Codex home>/memories/`; the Codex home is
-  `$CODEX_HOME` when that is set, otherwise `~/.codex`.
+- Check the directories named in the offer. For a manual import, check both
+  `memories/` and `memories_v2/` under the user's Codex home. Use `$CODEX_HOME`
+  if set, otherwise `~/.codex`. In an Omnigent private session home such as
+  `~/.omnigent/codex-native/<session>/codex-home`, use the source home recorded
+  in `.omnigent-codex-source` or the directory its bridged config symlink
+  points into. Fall back to `~/.codex` for a private home with neither.
+- Read `MEMORY.md` and `memory_summary.md` wherever present in those directories.
 - `MEMORY.md` holds the notes, in one block per group of related tasks.
   `memory_summary.md` is a digest of them that opens with what Codex learned
   about the user.
-- Leave out the rest of the directory. `raw_memories.md` and
+- Also read `memories_v2/extensions/ad_hoc/notes/*.md`. These files can
+  record a user's addition, correction, or request to forget something before
+  consolidation. Reconcile them with both sets of notes when proposing the
+  import. Propose each fact once, use the corrected version, and omit facts
+  the user withdrew.
+- Leave out extension instructions and the rest of each directory. `raw_memories.md` and
   `rollout_summaries/` are the working material the notes were distilled from.
   `skills/` holds procedures, not notes; if it has any, say so in your plan.
 

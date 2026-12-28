@@ -12,6 +12,7 @@
 import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
+import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
   useWorkspaceChangedFiles,
@@ -37,15 +38,6 @@ export interface FileDiffResponse {
   requestedAt?: number;
 }
 
-class FileDiffError extends Error {
-  readonly status: number;
-
-  constructor(message: string, status: number) {
-    super(message);
-    this.status = status;
-  }
-}
-
 /** Fetch one file's before/after content. Throws with the server's reason on failure. */
 export async function fetchFileDiff(
   conversationId: string,
@@ -59,19 +51,7 @@ export async function fetchFileDiff(
     `/resources/environments/${DEFAULT_ENVIRONMENT_ID}/diff/${encodedPath}`;
   const requestedAt = Date.now();
   const res = await authenticatedFetch(url, signal ? { signal } : undefined);
-  if (!res.ok) {
-    // Surface the server's reason (e.g. "git status timed out after 5.0s")
-    // so the diff view shows what actually went wrong rather than a bare
-    // status code — mirroring the changed-files panel.
-    let message = `${res.status} ${res.statusText}`;
-    try {
-      const body = (await res.json()) as { error?: { message?: string } };
-      if (body?.error?.message) message = body.error.message;
-    } catch {
-      // Non-JSON body (gateway/front-door error) — keep the status line.
-    }
-    throw new FileDiffError(message, res.status);
-  }
+  if (!res.ok) throw await apiErrorFromResponse(res);
   return { ...((await res.json()) as FileDiffResponse), requestedAt };
 }
 
@@ -127,7 +107,7 @@ export function useFileDiff(
     // An old diff link may point to a now-unchanged file; don't retry its expected 404.
     ...(requestedBeforeDiscovery && {
       retry: (failureCount: number, error: Error) =>
-        !(error instanceof FileDiffError && error.status === 404) && failureCount < 3,
+        !(error instanceof ApiError && error.status === 404) && failureCount < 3,
     }),
     staleTime: 5_000,
   });

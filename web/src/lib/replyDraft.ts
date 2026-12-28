@@ -128,3 +128,17 @@ export function removeReplyQuote(draft: ReplyDraft, id: string): ReplyDraft {
   }
   return { quotes, text: joinParagraphs([removed!.before, draft.text]) };
 }
+
+/** `draft` with the text before quote `id`, or after every quote when `id` is null, set to `text`. */
+export function withReplyText(draft: ReplyDraft, id: string | null, text: string): ReplyDraft {
+  if (id === null) return { ...draft, text };
+  return {
+    ...draft,
+    quotes: draft.quotes.map((quote) => (quote.id === id ? { ...quote, before: text } : quote)),
+  };
+}
+
+/** The text the user wrote in `draft`, without its quotes. */
+export function authoredReplyText(draft: ReplyDraft): string {
+  return [...draft.quotes.map((quote) => quote.before), draft.text].join("\n");
+}

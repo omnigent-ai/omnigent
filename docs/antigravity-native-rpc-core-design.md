@@ -22,7 +22,7 @@ A spike found agy exposes a **structured connect-RPC surface** that replaces all
 
 ## 2. Validated RPC surface
 
-connect-RPC service `exa.language_server_pb.LanguageServerService`, TLS HTTP/2 on a loopback port, self-signed (`verify=False`), JSON accepted (`Content-Type: application/json`). All of the following are live-verified except where noted.
+connect-RPC service `exa.language_server_pb.LanguageServerService` on a loopback port: TLS with a self-signed cert (`verify=False`) on older agy, plain HTTP on agy 1.5.32, JSON accepted (`Content-Type: application/json`). All of the following are live-verified except where noted.
 
 - **Identity:** `cascadeId == conversationId == brain-dir UUID` (one id). `GetCascadeId`/`GetCascadeStatus`/`ListCascadeIds` do **not** exist (404).
 - **Port discovery:** reuse `omnigent/antigravity_native_rpc.py` — `discover_language_server_port(pid)` / `_candidate_agy_rpc_ports()` + `_conversation_matches` (Heartbeat → 200; `GetConversationMetadata` echoes `rootConversationId`).

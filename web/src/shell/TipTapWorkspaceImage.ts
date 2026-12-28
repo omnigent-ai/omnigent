@@ -64,7 +64,8 @@ export const ImageAwareLink = Link.extend({
     const text = helpers.renderChildren(node);
     const suffix = referenceSuffix(node.attrs ?? {});
     if (suffix !== null) return `[${text}]${suffix}`;
-    const href = node.attrs?.href ?? "";
+    // A destination with spaces, such as a typed `my notes.md`, needs `<…>`.
+    const href = formatMarkdownDestination(String(node.attrs?.href ?? ""));
     const title = node.attrs?.title ?? "";
     return title ? `[${text}](${href} "${title}")` : `[${text}](${href})`;
   },

@@ -40,9 +40,12 @@ export type WorkspacePlace =
       range?: ExplicitRange;
       /** The session's comparison this visit showed; showing the visit again applies it. */
       comparison?: ComparisonChoice;
+      /** The folder, absolute, whose review showed `comparison`; absent for the workspace. */
+      comparisonRoot?: string;
       fileTab?: true;
     }
-  | { kind: "pulls" }
+  /** `chosen`: the person asked for the list, so it stays the list even with one PR. */
+  | { kind: "pulls"; chosen?: true }
   | {
       kind: "pull";
       url: string;
@@ -51,6 +54,13 @@ export type WorkspacePlace =
       commit?: string;
       path?: string;
       line?: LineRange;
+      /** The session's pull requests show beside it, and choosing one shows it in this tab. */
+      list?: true;
+      /**
+       * The Pull Requests app, which opened on the session's only pull request: opening the app
+       * again finds this tab, as it would its list.
+       */
+      app?: true;
     }
   | { kind: "terminal"; key: string }
   | { kind: "agents" }
@@ -61,7 +71,11 @@ export type WorkspacePlace =
   | { kind: "chat"; id?: string }
   | { kind: "search"; query?: string }
   /** An embedded browser page; no `url` is a blank page. */
-  | { kind: "web"; url?: string };
+  | { kind: "web"; url?: string }
+  /** The session's host Chrome browser, one tab for all of its own tabs; sidebar only. */
+  | { kind: "chrome" }
+  /** A space shown beside the session; no `id` is the session's New space draft. */
+  | { kind: "space"; id?: string };
 
 export type WorkspacePlaceKind = WorkspacePlace["kind"];
 
@@ -86,13 +100,15 @@ export interface Visit {
 
 /**
  * The key a tab is reused by when something opens this place, or null when the
- * place is never reused by identity (the new-tab page, a draft chat, a web page).
+ * place is never reused by identity (the new-tab page, a draft chat, a web page, the
+ * Chrome browser, whose one tab is reused by its binding).
  * Pull request URLs must already be canonical.
  */
 export function placeIdentity(place: WorkspacePlace): string | null {
   switch (place.kind) {
     case "new":
     case "web":
+    case "chrome":
       return null;
     case "files":
       return place.path === undefined ? "files" : `files:${place.path}`;
@@ -107,7 +123,9 @@ export function placeIdentity(place: WorkspacePlace): string | null {
     case "pulls":
       return "pulls";
     case "pull":
-      return `pull:${place.url}`;
+      if (place.app) return "pulls";
+      // A pull request beside the list never stands in for its own tab, nor it for the list.
+      return place.list ? `pull-list:${place.url}` : `pull:${place.url}`;
     case "terminal":
       return `terminal:${place.key}`;
     case "agents":
@@ -120,5 +138,7 @@ export function placeIdentity(place: WorkspacePlace): string | null {
       return place.id === undefined ? null : `chat:${place.id}`;
     case "search":
       return "search";
+    case "space":
+      return place.id === undefined ? "space-draft" : `space:${place.id}`;
   }
 }

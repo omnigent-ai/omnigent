@@ -67,13 +67,14 @@ YAML usage::
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from omnigent.policies.builtins._shell import (
     MAX_SHELL_NESTING,
@@ -135,6 +136,7 @@ _BRANCH_ARG_KEYS: tuple[str, ...] = (
     "base_branch",
     "target_branch",
     "baseRefName",
+    "base_ref_name",
     "ref_name",
 )
 # Nested arg containers (the layered wrapper nests REST params under these).
@@ -323,6 +325,8 @@ def _first_str(args: dict[str, Any], keys: tuple[str, ...]) -> str | None:  # ty
 def _extract_repos_from_args(  # type: ignore[explicit-any]
     args: dict[str, Any],
     _depth: int = 0,
+    *,
+    include_urls: bool = True,
 ) -> set[str]:
     """
     Pull every candidate target repo out of a tool call's arguments.
@@ -354,7 +358,7 @@ def _extract_repos_from_args(  # type: ignore[explicit-any]
             if normalized:
                 repos.add(normalized)
 
-    for value in args.values():
+    for value in args.values() if include_urls else ():
         if isinstance(value, str):
             normalized = _repo_from_url(value)
             if normalized:
@@ -364,9 +368,23 @@ def _extract_repos_from_args(  # type: ignore[explicit-any]
         for key in _NESTED_ARG_KEYS:
             nested = args.get(key)
             if isinstance(nested, dict):
-                repos |= _extract_repos_from_args(nested, _depth + 1)
+                repos |= _extract_repos_from_args(nested, _depth + 1, include_urls=include_urls)
 
     return repos
+
+
+def _own_branch_arg(args: dict[str, Any]) -> set[str]:  # type: ignore[explicit-any]
+    """
+    The single branch a per-operation file writer targets: its own ``branch`` argument.
+
+    :param args: The tool's ``arguments`` dict, e.g. ``{"branch": "main", "path": "a.txt"}``.
+    :returns: ``{branch}``, or the missing-branch placeholder when ``branch`` is absent or
+        empty, since the tool then writes to the default branch and the call fails closed.
+    """
+    value = args.get("branch")
+    if isinstance(value, str) and (branch := _normalize_branch(value)):
+        return {branch}
+    return {_MISSING_BRANCH}
 
 
 def _extract_branches_from_args(  # type: ignore[explicit-any]
@@ -518,6 +536,10 @@ _MCP_BRANCH_WRITE_TOOLS: frozenset[str] = frozenset(
         "update_pull_request_branch",
     }
 )
+# Per-operation file writers use only their own ``branch`` argument.
+_MCP_OWN_BRANCH_WRITE_TOOLS: frozenset[str] = frozenset(
+    {"create_or_update_file", "push_files", "delete_file"}
+)
 
 
 def _mcp_base(canonical: str) -> str:
@@ -567,6 +589,399 @@ def _classify_mcp_tool(canonical: str, use_verb_heuristic: bool) -> str:
         if base.startswith(_READ_VERB_PREFIXES):
             return "read"
     return "unknown"
+
+
+# Proxy writes must use recognized endpoint shapes and branch fields.
+_API_ENDPOINT_KEYS: tuple[str, ...] = ("endpoint", "path", "url", "route")
+# Accepted hosts for the proxy hostname and URL endpoints.
+_API_HOSTNAME_ARG = re.compile(r"^(?:api\.)?github\.com$", re.IGNORECASE)
+# Sentinel repo for an endpoint whose real destination cannot be established; it is
+# never in an allowlist, so the repo gate denies the call.
+_AMBIGUOUS_ENDPOINT_REPO = "?ambiguous-endpoint"
+# Placeholder branch that no allowlist contains, used to force a deny.
+_MISSING_BRANCH = "?missing-branch"
+
+# REST shapes, relative to ``repos/<owner>/<repo>/``.
+_API_CONTENTS_PATH = re.compile(r"^contents/.+$")
+_API_REF_HEAD_PATH = re.compile(r"^git/refs?/(?:refs/)?heads/(.+)$")
+# Release creation and tag-changing updates write tag refs.
+_API_RELEASE_CREATE_PATH = re.compile(r"^releases$")
+_API_RELEASE_UPDATE_PATH = re.compile(r"^releases/\d+$")
+_API_RELEASE_CREATE_OPS: frozenset[str] = frozenset({"repos.create_release", "releases.create"})
+_API_RELEASE_UPDATE_OPS: frozenset[str] = frozenset({"repos.update_release", "releases.update"})
+_API_REF_TAG_PATH = re.compile(r"^git/refs?/(?:refs/)?tags/.+$")
+_API_RENAME_PATH = re.compile(r"^branches/(.+)/rename$")
+_API_PROTECTION_PATH = re.compile(r"^branches/(.+)/protection(?:/.*)?$")
+_API_NON_BRANCH_PATHS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^issues(?:/.*)?$"),
+    re.compile(r"^pulls$"),
+    re.compile(r"^pulls/\d+$"),
+    re.compile(r"^pulls/\d+/(?:comments|reviews|requested_reviewers)$"),
+    re.compile(r"^pulls/\d+/reviews/\d+/events$"),
+    re.compile(r"^pulls/\d+/comments/\d+/replies$"),
+)
+# Dotted operation names -> the body fields that name the branch(es) written.
+_API_BRANCH_OPS: dict[str, tuple[str, ...]] = {
+    "contents.create_or_update": ("branch",),
+    "contents.create": ("branch",),
+    "contents.update": ("branch",),
+    "contents.delete": ("branch",),
+    "repos.create_or_update_file": ("branch",),
+    "repos.delete_file": ("branch",),
+    "branches.rename": ("branch", "new_name"),
+    "repos.merge_upstream": ("branch",),
+    "repos.merge": ("base",),
+    "merges.create": ("base",),
+    "git.create_ref": ("ref",),
+    "git.update_ref": ("ref",),
+    "git.delete_ref": ("ref",),
+}
+# Dotted operations known to write no branch.
+_API_NON_BRANCH_OPS: frozenset[str] = frozenset(
+    {
+        "issues.create",
+        "issues.update",
+        "issues.add_comment",
+        "pull_requests.create",
+        "pull_requests.update",
+        "pull_requests.close",
+        "pull_requests.add_labels",
+        "pull_requests.assign_reviewers",
+        "pull_requests.add_comment",
+        "pull_requests.add_inline_comment",
+        "pull_requests.create_review",
+        "pull_requests.reply_to_review_comment",
+        "pull_requests.resolve_review_thread",
+        "pull_requests.unresolve_review_thread",
+        "pulls.create",
+        "pulls.update",
+        "attachments.upload_image",
+    }
+)
+
+
+def _api_endpoint(args: dict[str, Any]) -> str | None:  # type: ignore[explicit-any]
+    """Return the unique endpoint or None for conflicting endpoint keys."""
+    values: set[str] = set()
+    for key in _API_ENDPOINT_KEYS:
+        if key not in args:
+            continue
+        value = args[key]
+        if not isinstance(value, str):
+            return None
+        if value.strip():
+            values.add(value.strip())
+    if len(values) > 1:
+        return None
+    return next(iter(values), "")
+
+
+def _api_body_parsed(body: Any) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+    """Parse a serialized JSON object from a request body."""
+    if not isinstance(body, str):
+        return None
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _api_request_candidates(args: dict[str, Any]) -> list[dict[str, Any]] | None:  # type: ignore[explicit-any]
+    """Return possible request objects, or None if they cannot be inspected."""
+    params = args.get("params")
+    if params is None:
+        return []
+    if not isinstance(params, dict):
+        return None
+    candidates: list[dict[str, Any]] = [params]  # type: ignore[explicit-any]
+    body = params.get("body")
+    if isinstance(body, dict):
+        candidates.append(body)
+    elif (parsed := _api_body_parsed(body)) is not None:
+        candidates.append(parsed)
+    return candidates
+
+
+def _api_named_branches(args: dict[str, Any]) -> set[str]:  # type: ignore[explicit-any]
+    """Collect branch names from all inspectable request objects."""
+    candidates = _api_request_candidates(args)
+    if candidates is None:
+        return {_MISSING_BRANCH}
+    names: set[str] = set()
+    for container in [args, *candidates]:
+        for key in _BRANCH_ARG_KEYS:
+            value = container.get(key)
+            if isinstance(value, str) and (branch := _normalize_branch(value)):
+                names.add(branch)
+    return names
+
+
+def _sets_tag_name(args: dict[str, Any]) -> bool:  # type: ignore[explicit-any]
+    """Return whether a release request names a tag."""
+    candidates = _api_request_candidates(args)
+    if candidates is None:
+        return True
+    for container in [args, *candidates]:
+        value = container.get("tag_name")
+        if isinstance(value, str) and value.strip():
+            return True
+    return False
+
+
+def _resolve_api_endpoint(  # type: ignore[explicit-any]
+    args: dict[str, Any],
+    *,
+    strict: bool = True,
+) -> tuple[set[str], str, bool] | None:
+    """Resolve an endpoint into its repositories, operation and authority status."""
+    endpoint = _api_endpoint(args)
+    if not endpoint:
+        return None
+    resolved = _canonical_api_path(endpoint, strict=strict)
+    if resolved is None:
+        return None
+    path, recognized = resolved
+    repos: set[str] = set()
+    if path.startswith("repos/"):
+        match = _REPO_API_PATH_PATTERN.match(path)
+        if not match:
+            return None
+        repos.add(f"{match.group(1)}/{match.group(2)}".lower())
+        path = path[match.end() :].strip("/")
+    return repos, path, recognized
+
+
+def _is_destructive_api_call(canonical: str, args: dict[str, Any]) -> bool:  # type: ignore[explicit-any]
+    """Identify a delete operation in a proxied write request."""
+    if not canonical.endswith("write_api_call"):
+        return False
+    candidates = _api_request_candidates(args)
+    if candidates is None:
+        # The request cannot be inspected: a method field could hide in it.
+        return True
+    for container in [args, *candidates]:
+        for key in ("method", "http_method"):
+            value = container.get(key)
+            if isinstance(value, str) and value.strip().upper() == "DELETE":
+                return True
+    resolved = _resolve_api_endpoint(args, strict=False)
+    if resolved is not None and "/" not in resolved[1]:
+        return resolved[1].lower().rsplit(".", 1)[-1].startswith("delete")
+    return False
+
+
+def _canonical_api_path(endpoint: str, *, strict: bool = True) -> tuple[str, bool] | None:
+    """Canonicalize an endpoint and identify whether its authority is recognized."""
+    raw = endpoint.split("?", 1)[0].split("#", 1)[0]
+    recognized = True
+    if "://" in raw:
+        try:
+            parts = urlsplit(raw)
+        except ValueError:
+            return None
+        if parts.scheme not in ("http", "https"):
+            return None
+        if not _API_HOSTNAME_ARG.match(parts.netloc):
+            if strict:
+                return None
+            recognized = False
+        raw = parts.path
+    path = unquote(raw)
+    if "%" in path or "\\" in path or "\x00" in path:
+        return None
+    segments = path.strip("/").split("/")
+    if len(segments) > 1 and "." in segments[0]:
+        # Scheme-less host form: only the bare API hosts are understood.
+        if not _API_HOSTNAME_ARG.match(segments[0]):
+            if strict:
+                return None
+            recognized = False
+        segments = segments[1:]
+    for prefix in (["api", "v3"], ["v3"]):
+        if segments[: len(prefix)] == prefix:
+            segments = segments[len(prefix) :]
+            break
+    if segments and segments[0] == "repositories":
+        # Repository IDs cannot be checked against the repo allowlist.
+        if strict:
+            return None
+        recognized = False
+        if len(segments) > 1 and re.fullmatch(r"\d+", segments[1]):
+            segments = segments[2:]
+    if len(segments) > 1 and any(seg in ("", ".", "..") for seg in segments):
+        return None
+    return "/".join(segments), recognized
+
+
+def _api_branch_fields(  # type: ignore[explicit-any]
+    args: dict[str, Any],
+    keys: tuple[str, ...],
+    *,
+    ref_prefixes: tuple[str, ...] = ("refs/heads/",),
+) -> tuple[set[str], bool]:
+    """Extract the branches and tag status from request fields."""
+    candidates = _api_request_candidates(args)
+    if candidates is None:
+        return {_MISSING_BRANCH}, False
+    params = args.get("params")
+    body = params.get("body") if isinstance(params, dict) else None
+    # The forwarded request whose fields must be present: ``params.body`` when it
+    # is an object, else ``params``; a non-object body is opaque, never a fallback.
+    forwarded: dict[str, Any] | None  # type: ignore[explicit-any]
+    if isinstance(body, dict):
+        forwarded = body
+    elif body is None:
+        forwarded = params if isinstance(params, dict) else {}
+    else:
+        forwarded = None
+    branches: set[str] = set()
+    is_tag = False
+    for key in keys:
+        value = forwarded.get(key) if forwarded is not None else None
+        if not isinstance(value, str) or not value.strip():
+            branches.add(_MISSING_BRANCH)
+        for container in candidates:
+            candidate = container.get(key)
+            if not isinstance(candidate, str) or not candidate.strip():
+                continue
+            candidate = candidate.strip()
+            if key == "ref":
+                # A tag ref in any candidate makes this a tag write.
+                if candidate.startswith(("refs/tags/", "tags/")):
+                    is_tag = True
+                    continue
+                prefix = next((p for p in ref_prefixes if candidate.startswith(p)), None)
+                if prefix is None or not candidate[len(prefix) :]:
+                    branches.add(_MISSING_BRANCH)
+                    continue
+                candidate = candidate[len(prefix) :]
+            branches.add(candidate)
+        # A flat top-level selector is never forwarded; a disagreeing one denies.
+        flat = args.get(key)
+        if (
+            isinstance(flat, str)
+            and flat.strip()
+            and not any(
+                isinstance(value := c.get(key), str) and value.strip() == flat.strip()
+                for c in candidates
+            )
+        ):
+            branches.add(_MISSING_BRANCH)
+    return branches, is_tag
+
+
+def _is_force_ref_update(args: dict[str, Any]) -> bool:  # type: ignore[explicit-any]
+    """Identify forced or uninspectable ref updates."""
+    resolved = _resolve_api_endpoint(args, strict=False)
+    if resolved is None:
+        return False
+    path = resolved[1].lower()
+    if path != "git.update_ref" and not re.match(r"^git/refs?/", path):
+        return False
+    candidates = _api_request_candidates(args)
+    if candidates is None:
+        # The request cannot be inspected: a ``force`` field could hide in it.
+        return True
+    params = args.get("params")
+    body = params.get("body") if isinstance(params, dict) else None
+    if body is not None and not isinstance(body, dict) and _api_body_parsed(body) is None:
+        # An opaque request body on a ref update could carry ``force``: fail closed.
+        return True
+    for container in [args, *candidates]:
+        if "force" not in container:
+            continue
+        force = container.get("force")
+        if force is None or force is False:
+            continue
+        if isinstance(force, str):
+            if force.strip().lower() in ("", "false", "0", "no", "off", "f"):
+                continue
+            return True
+        if force != 0:
+            # ``true``, any nonzero number, or an ambiguous value (a list, a
+            # map): treat as force rather than guess the proxy's coercion.
+            return True
+    return False
+
+
+def _write_api_target(  # type: ignore[explicit-any]
+    args: dict[str, Any],
+    *,
+    strict: bool = True,
+) -> tuple[set[str], set[str], bool, bool]:
+    """Determine the repositories, branches and tag status of a proxied write."""
+    hostname = args.get("hostname")
+    if (
+        "hostname" in args
+        and hostname is not None
+        and (not isinstance(hostname, str) or not _API_HOSTNAME_ARG.match(hostname.strip()))
+    ):
+        # The proxy would send the request to an authority we do not recognise.
+        return {_AMBIGUOUS_ENDPOINT_REPO}, {_MISSING_BRANCH}, True, False
+    if _api_endpoint(args) is None:
+        return {_AMBIGUOUS_ENDPOINT_REPO}, {_MISSING_BRANCH}, True, False
+    resolved = _resolve_api_endpoint(args, strict=strict)
+    if resolved is None:
+        ambiguous = {_AMBIGUOUS_ENDPOINT_REPO} if _api_endpoint(args) else set()
+        return ambiguous, {_MISSING_BRANCH}, True, False
+    repos, path, recognized = resolved
+    if not recognized:
+        # Unrecognized destinations cannot satisfy the repo allowlist.
+        repos = {_AMBIGUOUS_ENDPOINT_REPO}
+
+    def non_branch() -> tuple[set[str], set[str], bool, bool]:
+        # All named branches must be allowlisted.
+        return repos, _api_named_branches(args), False, False
+
+    if path.lower() in _API_RELEASE_CREATE_OPS or _API_RELEASE_CREATE_PATH.match(path):
+        # Creating a release creates the tag it names: a tag write, and unknown
+        # for branches so write_branches fails closed.
+        return repos, {_MISSING_BRANCH}, True, True
+    if (
+        path.lower() in _API_RELEASE_UPDATE_OPS or _API_RELEASE_UPDATE_PATH.match(path)
+    ) and _sets_tag_name(args):
+        # An update creates a tag only when it names one (moving the release to
+        # it); a notes-only edit writes no tag and no branch, and falls through.
+        return repos, {_MISSING_BRANCH}, True, True
+
+    if "/" not in path and "." in path:
+        name = path.lower()
+        if name in _API_NON_BRANCH_OPS:
+            return non_branch()
+        keys = _API_BRANCH_OPS.get(name)
+        if keys is None:
+            return repos, {_MISSING_BRANCH}, True, False
+        branches, is_tag = _api_branch_fields(args, keys, ref_prefixes=("refs/heads/", "heads/"))
+        return repos, branches, not is_tag, is_tag
+
+    if _API_CONTENTS_PATH.match(path):
+        branches, _ = _api_branch_fields(args, ("branch",))
+        return repos, branches, True, False
+    if _API_REF_TAG_PATH.match(path):
+        return repos, set(), False, True
+    ref_head = _API_REF_HEAD_PATH.match(path)
+    if ref_head:
+        return repos, {ref_head.group(1).strip()}, True, False
+    if path in ("git/refs", "git/ref"):
+        branches, is_tag = _api_branch_fields(args, ("ref",))
+        return repos, branches, not is_tag, is_tag
+    rename = _API_RENAME_PATH.match(path)
+    if rename:
+        branches, _ = _api_branch_fields(args, ("new_name",))
+        return repos, branches | {rename.group(1).strip()}, True, False
+    protection = _API_PROTECTION_PATH.match(path)
+    if protection:
+        return repos, {protection.group(1).strip()}, True, False
+    if path == "merges":
+        branches, _ = _api_branch_fields(args, ("base",))
+        return repos, branches, True, False
+    if path == "merge-upstream":
+        branches, _ = _api_branch_fields(args, ("branch",))
+        return repos, branches, True, False
+    if any(pattern.match(path) for pattern in _API_NON_BRANCH_PATHS):
+        return non_branch()
+    return repos, {_MISSING_BRANCH}, True, False
 
 
 # ── Shell command classification ─────────────────────────────────────────────
@@ -1422,10 +1837,14 @@ def _classify_shell_command(command: str, _depth: int = 0) -> list[_ShellOp]:
                 )
             )
             continue
-        if tokens[0] == "git":
-            op = _classify_git(tokens)
-        elif tokens[0] == "gh":
-            op = _classify_gh(tokens)
+        # Path-qualified and ``.exe`` heads (``/usr/bin/git``) are the same command.
+        executable = (
+            tokens[0].replace("\\", "/").rsplit("/", 1)[-1].casefold().removesuffix(".exe")
+        )
+        if executable == "git":
+            op = _classify_git(["git", *tokens[1:]])
+        elif executable == "gh":
+            op = _classify_gh(["gh", *tokens[1:]])
         else:
             op = None
         if op is not None:
@@ -1467,9 +1886,13 @@ def github_policy(
         to let destructive operations through normal write gating.
     :param deny_tag_push: When ``True`` (default), pushing tags to remotes via
         ``git push --tags``, ``git push --follow-tags``, or explicit
-        ``refs/tags/`` refspecs is denied. Tags are immutable references that
-        downstream CI/CD and release tooling depend on; an agent pushing a tag
-        can trigger releases, deployments, or break semver expectations.
+        ``refs/tags/`` refspecs is denied, and so is creating one through the
+        GitHub tools: writing a tag ref, creating a release (which creates the
+        tag it names), updating a release that names a tag, and the MCP
+        ``create_release`` / ``update_release`` tools under the same rule.
+        Tags are immutable references that downstream CI/CD and release tooling
+        depend on; an agent pushing a tag can trigger releases, deployments, or
+        break semver expectations.
     :param deny_force_push: When ``True`` (default), ``git push`` with force
         flags (``--force``, ``-f``, ``--force-with-lease``,
         ``--force-if-includes``), bundled short flags containing ``f``
@@ -1601,11 +2024,47 @@ def github_policy(
                 ),
             )
         # cls == "write"
-        branches = _extract_branches_from_args(args)
+        if (
+            deny_tag_push
+            and _mcp_base(canonical) in ("create_release", "update_release")
+            and (_mcp_base(canonical) == "create_release" or _sets_tag_name(args))
+        ):
+            return _deny(
+                f"{deny_reason} Release writes that create a tag are blocked "
+                "(deny_tag_push is enabled)."
+            )
+        if _mcp_base(canonical) in _MCP_OWN_BRANCH_WRITE_TOOLS:
+            branches = _own_branch_arg(args)
+        else:
+            branches = _extract_branches_from_args(args)
+        branch_targeted = _mcp_base(canonical) in _MCP_BRANCH_WRITE_TOOLS
+        if canonical.endswith("write_api_call"):
+            # The proxy hides the operation in ``endpoint``: derive branch writes from it.
+            api_repos, api_branches, api_targeted, api_tag = _write_api_target(
+                args, strict=bool(allowed_write_branches)
+            )
+            if deny_force_push and _is_force_ref_update(args):
+                return _deny(
+                    f"{deny_reason} Force-updating a ref is blocked by policy "
+                    f"(deny_force_push is enabled)."
+                )
+            if api_tag and deny_tag_push:
+                return _deny(
+                    f"{deny_reason} Writing tag refs is blocked by policy "
+                    "(deny_tag_push is enabled)."
+                )
+            arg_repos = _extract_repos_from_args(args, include_urls=False)
+            if api_repos and arg_repos and api_repos != arg_repos:
+                # The path and the arguments name different repos: ambiguous.
+                api_repos = api_repos | {_AMBIGUOUS_ENDPOINT_REPO}
+            repos = repos | api_repos
+            # Judged only by the operation's own branch fields; unrelated keys are ignored.
+            branches = api_branches
+            branch_targeted = branch_targeted or api_targeted
         write_result = _gate_write(
             repos,
             branches,
-            branch_targeted=_mcp_base(canonical) in _MCP_BRANCH_WRITE_TOOLS,
+            branch_targeted=branch_targeted,
             no_repo=_deny(f"{deny_reason} Write call carries no identifiable target repo."),
             no_branch=_deny(
                 f"{deny_reason} Write is restricted to branches "
@@ -1617,7 +2076,10 @@ def github_policy(
             return write_result
         # Destructive check fires after the repo allowlist so a destructive op
         # on a non-allowed repo still gets the repo DENY, not this one.
-        if not allow_destructive and _mcp_base(canonical) in _MCP_DESTRUCTIVE_TOOLS:
+        if not allow_destructive and (
+            _mcp_base(canonical) in _MCP_DESTRUCTIVE_TOOLS
+            or _is_destructive_api_call(canonical, args)
+        ):
             return _deny(
                 f"{deny_reason} Destructive operation {raw_tool!r} is blocked by default. "
                 f"Set allow_destructive=true to permit deletes."
