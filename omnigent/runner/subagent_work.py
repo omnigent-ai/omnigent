@@ -220,9 +220,9 @@ class _SubagentWorkEntry:
     :param corrected_status: The provisional status this terminal report
         overturned, e.g. ``"cancelled"`` when a confirmed completion
         corrected an optimistic cancellation. ``None`` for a direct report.
-    :param launch_timed_out: Whether the recorded ``failed`` came from the
-        launch-liveness reaper rather than from the child itself. Such a
-        failure is a guess ("no start acknowledgment"), so a genuine
+    :param provisional_failure: Whether the recorded ``failed`` came from the
+        launch-liveness reaper or the server's lost-runner report rather than
+        from the child itself. Such a failure is a guess, so a genuine
         terminal edge from the child afterwards must replace it.
     :param child_start_reported: Whether the child itself reported a
         running/waiting edge for this dispatch, or the dispatch joined a turn
@@ -248,7 +248,7 @@ class _SubagentWorkEntry:
     delivered: bool = False
     cancellation_confirmed: bool = False
     corrected_status: str | None = None
-    launch_timed_out: bool = False
+    provisional_failure: bool = False
     child_start_reported: bool = False
     child_start_response_id: str | None = None
     awaiting_child_start_since: float | None = None
@@ -936,6 +936,7 @@ async def _recover_subagent_results_from_server(
     server_client: httpx.AsyncClient,
     parent_id: str,
     schedule_wake: Callable[[_SubagentWorkEntry], None],
+    resolve_work_names: Callable[[str], Awaitable[tuple[str, str] | None]],
 ) -> None:
     """
     Re-queue terminal child results whose delivery receipt is missing.
@@ -950,6 +951,8 @@ async def _recover_subagent_results_from_server(
     :param parent_id: Parent session whose inbox was recreated, e.g.
         ``"conv_parent123"``.
     :param schedule_wake: Callback that posts the parent wake notice.
+    :param resolve_work_names: Returns the live-delivery ``(agent, title)``
+        of a child whose summary has no dispatch instance name, or ``None``.
     :raises _SubagentRecoveryReadError: When a server read returns a
         non-200; the caller retries on the next drain.
     """
@@ -984,18 +987,25 @@ async def _recover_subagent_results_from_server(
             output = message if isinstance(message, str) else None
         elif not interrupted:
             output = await _fetch_latest_assistant_text(server_client, child_id)
-        # A forwarded completion or newer dispatch may arrive during the history read.
+        # A child created without a dispatch title is named as live delivery names it.
+        untitled = not child.get("session_name") or child.get("title") == f"untitled:{child_id}"
+        names = await resolve_work_names(child_id) if existing is None and untitled else None
+        # A forwarded completion or newer dispatch may arrive during these reads.
         if (
             get_subagent_work(child_id) is not existing
             or (existing is not None and existing.status != "waiting")
             or child_id in _drained_delivered_subagent_children
         ):
             continue
+        agent, title = names or (
+            str(child.get("tool") or child.get("agent_name") or "sub-agent"),
+            str(child.get("session_name") or ""),
+        )
         entry = existing or register_subagent_work(
             parent_session_id=parent_id,
             child_session_id=child_id,
-            agent=str(child.get("tool") or child.get("agent_name") or "sub-agent"),
-            title=str(child.get("session_name") or ""),
+            agent=agent,
+            title=title,
             wrapper_label=wrapper_label_from_labels(labels),
             work_id=dispatch_id,
         )
@@ -1125,13 +1135,13 @@ def mark_subagent_work_terminal(
             entry.completed_at = time.time()
             entry.delivered = False
             return _deliver_subagent_completion(entry)
-        # A child-reported terminal state supersedes the reaper's provisional failure.
-        if entry.launch_timed_out and status in ("completed", "failed"):
+        # A child-reported terminal state supersedes a provisional failure.
+        if entry.provisional_failure and status in ("completed", "failed"):
             entry.status = status
             entry.output = output
             entry.completed_at = time.time()
             entry.delivered = False
-            entry.launch_timed_out = False
+            entry.provisional_failure = False
             return _deliver_subagent_completion(entry)
         if entry.delivered:
             return _SubagentDeliveryAck(
@@ -1201,7 +1211,7 @@ def release_evicted_subagent_completion(item: _JsonObject) -> None:
     Unregister a sub-agent completion that a full inbox pushed out unread.
 
     Mirrors what draining it does, so the dispatch's output is not retained
-    after its inbox item is gone. A provisional launch failure is kept so the
+    after its inbox item is gone. A provisional failure is kept so the
     child's real terminal edge can still replace it.
 
     :param item: The evicted inbox payload.
@@ -1214,7 +1224,7 @@ def release_evicted_subagent_completion(item: _JsonObject) -> None:
     if not isinstance(child_session_id, str) or not isinstance(work_id, str):
         return
     entry = _subagent_work_by_child.get(child_session_id)
-    if entry is None or entry.work_id != work_id or entry.launch_timed_out:
+    if entry is None or entry.work_id != work_id or entry.provisional_failure:
         return
     # A correction clears ``delivered`` and re-queues its replacement; releasing
     # then would detach that replacement. Only the delivery that queued the item
@@ -1350,7 +1360,7 @@ def reap_stalled_subagent_launches(
             entry.parent_session_id,
             entry.child_session_id,
         )
-        entry.launch_timed_out = True
+        entry.provisional_failure = True
         entry.awaiting_child_start_since = None
         deliver(
             entry.child_session_id,
@@ -1643,7 +1653,7 @@ def _subagent_delivery_not_confirmed_response(
     an untracked status remains a no-op unless the runner knows this session
     was created as a sub-agent. For known sub-agents, Omnigent must not receive a
     2xx acknowledgement unless the terminal payload is confirmed in the
-    parent's inbox — except a tracked entry whose parent is itself a
+    parent's inbox — except a tracked entry whose parent is a mirrored
     sub-agent, which ``post_session_events`` acknowledges before calling here;
     the entry is retained and delivered only if this runner ever creates that
     parent's inbox.

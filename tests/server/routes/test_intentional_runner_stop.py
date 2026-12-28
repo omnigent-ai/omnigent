@@ -267,6 +267,92 @@ async def test_disconnect_sweep_settles_children_without_relays_and_consumes_int
     )
 
 
+@pytest.fixture
+def parent_runner_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, dict[str, object], str | None]]:
+    """Record each outcome delivered to a sub-agent's parent runner, which accepts it."""
+    reports: list[tuple[str, dict[str, object], str | None]] = []
+
+    async def deliver(child, _store, _router, data, *, unavailable_runner_id):
+        reports.append((child.id, dict(data), unavailable_runner_id))
+        return helpers._RunnerForwardResult(status_code=204, body="")
+
+    router = SimpleNamespace(runner_is_online=lambda _runner_id: False)
+    monkeypatch.setattr(orchestration, "_post_subagent_status_to_parent_runner", deliver)
+    monkeypatch.setattr(orchestration, "get_server_runner_router", lambda: router)
+    return reports
+
+
+async def _finish_parent_runner_reports() -> None:
+    await asyncio.gather(*list(orchestration._subagent_parent_reports.values()))
+
+
+@pytest.mark.parametrize("ending", ["stop", "runner_lost"])
+@pytest.mark.parametrize("apart", [True, False])
+async def test_subagent_turn_ended_with_its_runner_is_reported_to_its_parent_runner(
+    family: tuple[SqlAlchemyConversationStore, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    parent_runner_reports: list[tuple[str, dict[str, object], str | None]],
+    ending: str,
+    apart: bool,
+) -> None:
+    """Only a child running apart from its parent has an outcome no runner would report."""
+    store, ids = family
+    child_id, runner_id = (ids["elsewhere"], "runner-other") if apart else (ids["active"], _RUNNER)
+    error = ErrorDetail(code="runner_disconnected", message="Runner disconnected unexpectedly.")
+    if ending == "stop":
+
+        async def teardown(*_args, **_kwargs):
+            return True
+
+        monkeypatch.setattr(sessions, "_stop_session_host_runner", teardown)
+        assert await orchestration._stop_host_runner_intentionally(
+            child_id, "host", runner_id, None, store
+        )
+    else:
+        await sessions._mark_runner_sessions_offline(
+            [store.get_conversation(child_id)], error, store
+        )
+    await _finish_parent_runner_reports()
+
+    outcome = (
+        {"status": "idle", "turn_outcome": "cancelled"}
+        if ending == "stop"
+        else {"status": "failed", "output": f"Error: {error.message}", "provisional": True}
+    )
+    assert parent_runner_reports == ([(child_id, outcome, runner_id)] if apart else [])
+
+
+async def test_subagent_outcome_report_waits_for_its_parent_runner(
+    family: tuple[SqlAlchemyConversationStore, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The report is retried while the parent's runner relaunches, then stops."""
+    store, ids = family
+    answers: list[helpers._RunnerForwardResult | None] = [None, None]
+
+    async def deliver(*_args, **_kwargs):
+        return answers.pop(0) if answers else helpers._RunnerForwardResult(204, "")
+
+    monkeypatch.setattr(orchestration, "_post_subagent_status_to_parent_runner", deliver)
+    monkeypatch.setattr(orchestration, "get_server_runner_router", lambda: object())
+    monkeypatch.setattr(orchestration, "_SUBAGENT_PARENT_REPORT_DELAYS_S", (0.0,) * 4)
+    sessions._session_status_cache[ids["elsewhere"]] = "idle"
+    for _ in range(2):
+        orchestration._report_subagent_outcome_to_parent_runner(
+            ids["elsewhere"],
+            store,
+            orchestration._STOPPED_SUBAGENT_STATUS,
+            lost_runner_id="runner-other",
+        )
+    assert len(orchestration._subagent_parent_reports) == 1
+    await _finish_parent_runner_reports()
+
+    assert answers == []
+    assert not orchestration._subagent_parent_reports
+
+
 async def test_sweep_leaves_intent_for_a_matching_live_relay(
     family: tuple[SqlAlchemyConversationStore, dict[str, str]],
 ) -> None:

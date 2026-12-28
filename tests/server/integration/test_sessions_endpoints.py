@@ -7473,8 +7473,19 @@ async def _post_terminal_status_to_runner_without_parent_inbox(
     parent_runner_id: str | None,
     db_uri: str,
     reason: str = "missing_parent_inbox",
+    status_data: dict[str, Any] | None = None,
+    parent_runner_requests: list[httpx.Request] | None = None,
 ) -> tuple[dict[str, Any], httpx.Response]:
-    """Post a child's terminal status while its runner can't confirm delivery for *reason*."""
+    """Post a child's terminal status while its runner can't confirm delivery for *reason*.
+
+    With *parent_runner_requests*, the parent runs on a separate runner that
+    accepts and records what it receives.
+    """
+
+    def _parent_handler(request: httpx.Request) -> httpx.Response:
+        assert parent_runner_requests is not None
+        parent_runner_requests.append(request)
+        return httpx.Response(204)
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/v1/sessions":
@@ -7486,17 +7497,30 @@ async def _post_terminal_status_to_runner_without_parent_inbox(
             json={"error": "subagent_delivery_not_confirmed", "reason": reason},
         )
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(_handler),
-        base_url="http://runner",
-    ) as fake_runner:
-        _route_to_runner(monkeypatch, fake_runner)
+    parent_ids: set[str] = set()
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler),
+            base_url="http://runner",
+        ) as fake_runner,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(_parent_handler),
+            base_url="http://parent-runner",
+        ) as parent_runner,
+    ):
+
+        async def resolve(session_id: str, *_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+            return parent_runner if session_id in parent_ids else fake_runner
+
+        if parent_runner_requests is None:
+            _route_to_runner(monkeypatch, fake_runner)
+        else:
+            monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", resolve)
         agent = await create_test_agent(client, sub_agents=[{"name": "worker"}])
         parent = await _create_session(client, agent["id"])
+        store = SqlAlchemyConversationStore(db_uri)
         if parent_runner_id is not None:
-            assert SqlAlchemyConversationStore(db_uri).set_runner_id(
-                parent["id"], parent_runner_id
-            )
+            assert store.set_runner_id(parent["id"], parent_runner_id)
         child_resp = await client.post(
             "/v1/sessions",
             json={
@@ -7508,9 +7532,15 @@ async def _post_terminal_status_to_runner_without_parent_inbox(
         )
         assert child_resp.status_code == 201, child_resp.text
         child = child_resp.json()
+        if parent_runner_requests is not None:
+            parent_ids.add(parent["id"])
+            store.replace_runner_id(child["id"], "runner-child")
         status_resp = await client.post(
             f"/v1/sessions/{child['id']}/events",
-            json={"type": "external_session_status", "data": {"status": "idle"}},
+            json={
+                "type": "external_session_status",
+                "data": status_data or {"status": "idle"},
+            },
         )
     return child, status_resp
 
@@ -7586,6 +7616,60 @@ async def test_post_external_session_status_propagates_runner_delivery_failure(
         for _ in range(forwarder._SUBAGENT_DELIVERY_NOT_CONFIRMED_MAX_ATTEMPTS)
     ]
     assert decisions[-1].exhausted, decisions[-1]
+
+
+@pytest.mark.parametrize(
+    "status_data",
+    [
+        {"status": "idle", "turn_completed": True},
+        {"status": "idle", "turn_outcome": "cancelled"},
+        {"status": "failed", "output": "Error: boom"},
+    ],
+)
+async def test_post_external_session_status_delivers_a_finished_turn_to_the_parent_runner(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    status_data: dict[str, Any],
+) -> None:
+    """A child on its own runner reports a finished turn to the parent's separate runner."""
+    parent_runner_requests: list[httpx.Request] = []
+    child, status_resp = await _post_terminal_status_to_runner_without_parent_inbox(
+        client,
+        monkeypatch,
+        parent_runner_id="runner-parent",
+        db_uri=db_uri,
+        status_data=status_data,
+        parent_runner_requests=parent_runner_requests,
+    )
+
+    assert status_resp.status_code == 202, status_resp.text
+    assert status_resp.json() == {"queued": False}
+    [delivered] = parent_runner_requests
+    assert delivered.url.path == f"/v1/sessions/{child['id']}/events"
+    body = json.loads(delivered.content)
+    assert body["type"] == "external_session_status"
+    assert {key: body["data"][key] for key in status_data} == status_data
+
+
+async def test_post_external_session_status_does_not_deliver_a_bare_idle_to_the_parent_runner(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """An idle edge without a finished turn proves no result, so the parent is not woken."""
+    parent_runner_requests: list[httpx.Request] = []
+    _child, status_resp = await _post_terminal_status_to_runner_without_parent_inbox(
+        client,
+        monkeypatch,
+        parent_runner_id="runner-parent",
+        db_uri=db_uri,
+        parent_runner_requests=parent_runner_requests,
+    )
+
+    assert status_resp.status_code == 503, status_resp.text
+    assert "missing_parent_inbox" in status_resp.json()["error"]["message"]
+    assert parent_runner_requests == []
 
 
 async def test_post_external_output_text_delta_publishes_transient_delta(
@@ -11793,6 +11877,87 @@ async def test_stop_session_forwards_stop_session_event_to_runner(
     assert events_forwards[0].body == {"type": "stop_session"}, (
         f"AP must forward a bare stop_session control event to the "
         f"runner; got {events_forwards[0].body!r}"
+    )
+
+
+@pytest.mark.parametrize("mid_turn", [True, False])
+async def test_stop_session_reports_a_stopped_subagent_turn_to_the_parent_runner(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    mid_turn: bool,
+) -> None:
+    """Stopping a child mid-turn on its own runner tells the parent's separate runner."""
+    from types import SimpleNamespace
+
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+
+    parent_runner_requests: list[httpx.Request] = []
+    child_id = ""
+
+    def _child_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            return httpx.Response(201, json={"id": json.loads(request.content)["session_id"]})
+        # Killing the pane ends the turn without a finished-turn report.
+        sessions_module._session_status_cache[child_id] = "idle"
+        return httpx.Response(204)
+
+    def _parent_handler(request: httpx.Request) -> httpx.Response:
+        parent_runner_requests.append(request)
+        return httpx.Response(204)
+
+    parent_ids: set[str] = set()
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(_child_handler), base_url="http://runner"
+        ) as child_runner,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(_parent_handler), base_url="http://parent-runner"
+        ) as parent_runner,
+    ):
+
+        async def resolve(session_id: str, *_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+            return parent_runner if session_id in parent_ids else child_runner
+
+        monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", resolve)
+        monkeypatch.setattr(orchestration, "get_server_runner_router", SimpleNamespace)
+        agent = await create_test_agent(client, sub_agents=[{"name": "worker"}])
+        parent = await _create_session(client, agent["id"])
+        child_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": parent["id"],
+                "sub_agent_name": "worker",
+                "title": "worker:native",
+            },
+        )
+        assert child_resp.status_code == 201, child_resp.text
+        child_id = child_resp.json()["id"]
+        parent_ids.add(parent["id"])
+        store = SqlAlchemyConversationStore(db_uri)
+        assert store.set_runner_id(parent["id"], "runner-parent")
+        store.replace_runner_id(child_id, "runner-child")
+        sessions_module._session_status_cache[child_id] = "running" if mid_turn else "idle"
+        try:
+            resp = await client.post(
+                f"/v1/sessions/{child_id}/events", json={"type": "stop_session", "data": {}}
+            )
+            assert resp.status_code == 202, resp.text
+            await asyncio.gather(*list(orchestration._subagent_parent_reports.values()))
+        finally:
+            sessions_module._session_status_cache.pop(child_id, None)
+            sessions_module._interrupt_fenced_sessions.discard(child_id)
+
+    delivered = [
+        json.loads(request.content)
+        for request in parent_runner_requests
+        if request.url.path == f"/v1/sessions/{child_id}/events"
+    ]
+    expected = {"status": "idle", "turn_outcome": "cancelled"}
+    assert delivered == (
+        [{"type": "external_session_status", "data": expected}] if mid_turn else []
     )
 
 

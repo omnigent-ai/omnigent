@@ -305,6 +305,7 @@ from omnigent.server.routes._sessions.helpers import (
     require_filesystem_attachment_runtime,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    _STOPPED_SUBAGENT_STATUS,
     _await_exit_report,
     _best_effort_stop,
     _cancel_runner_relays,
@@ -319,6 +320,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _evaluate_tool_call_policy,
     _heal_subagent_runner_binding_via_parent,
     _host_launch_failure_message,
+    _is_missing_parent_inbox,
     _mark_dispatch_in_flight,
     _maybe_relaunch_managed_sandbox,
     _maybe_wake_stale_resumable_managed_sandbox,
@@ -333,7 +335,9 @@ from omnigent.server.routes._sessions.orchestration import (
     _persist_external_session_usage,
     _persist_host_launch_failure_turn,
     _persist_native_terminal_failure,
+    _post_subagent_status_to_parent_runner,
     _recover_side_chat_runner_via_source,
+    _report_subagent_outcome_to_parent_runner,
     _resolve_elicitation,
     _runner_live_on_another_replica_from_conversations,
     _session_is_moving,
@@ -540,18 +544,7 @@ async def _parent_has_no_runner_to_notify(
     :returns: ``True`` only for a ``missing_parent_inbox`` answer about a
         parent with no runner binding.
     """
-    if runner_result is None or runner_result.status_code != 503:
-        return False
-    try:
-        answer = json.loads(runner_result.body)
-    except ValueError:
-        return False
-    if (
-        not isinstance(answer, dict)
-        or answer.get("error") != "subagent_delivery_not_confirmed"
-        or answer.get("reason") != "missing_parent_inbox"
-        or child.parent_conversation_id is None
-    ):
+    if not _is_missing_parent_inbox(runner_result) or child.parent_conversation_id is None:
         return False
     # Only the binding is needed, so skip the parent's labels.
     parent = await asyncio.to_thread(
@@ -3192,6 +3185,9 @@ def register_events_routes(
             else:
                 _interrupt_fence_runners.pop(session_id, None)
             _interrupt_fenced_sessions.add(session_id)
+            stopped_mid_turn = (
+                _session_status_from_cache(session_id, conv.live_status) == "running"
+            )
             # Harness-agnostic forward: the runner kills the external
             # process for harnesses that have one (claude-native
             # hard-kills its tmux pane) and 204s otherwise. Unlike the
@@ -3387,6 +3383,14 @@ def register_events_routes(
                 )
             except Exception:
                 pass
+            if stopped_mid_turn and stop_confirmed:
+                # Killing the pane ends the turn before the runner can report it.
+                _report_subagent_outcome_to_parent_runner(
+                    session_id,
+                    conversation_store,
+                    _STOPPED_SUBAGENT_STATUS,
+                    lost_runner_id=conv.runner_id,
+                )
             activity.attributes["outcome"] = "accepted"
             return {"queued": False}
         if body.type == _APPROVAL_TYPE:
@@ -4139,6 +4143,22 @@ def register_events_routes(
                     )
                     if recovered is not None:
                         runner_result = recovered
+                elif _is_missing_parent_inbox(runner_result) and (
+                    status == "failed"
+                    or data.get("turn_completed") is True
+                    or data.get("turn_outcome") in {"completed", "cancelled", "failed"}
+                ):
+                    # The child ran on its own runner, which holds no inbox for a
+                    # parent running elsewhere. A bare idle proves no outcome there.
+                    rerouted = await _post_subagent_status_to_parent_runner(
+                        conv,
+                        conversation_store,
+                        runner_router,
+                        data,
+                        unavailable_runner_id=conv.runner_id,
+                    )
+                    if rerouted is not None:
+                        runner_result = rerouted
                 if await _parent_has_no_runner_to_notify(conv, runner_result, conversation_store):
                     # The status is stored above; the child's runner keeps the result.
                     _logger.info(

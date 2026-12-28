@@ -417,7 +417,7 @@ async def test_real_completion_replaces_a_launch_timeout_failure(
             cancel = subagent_work.mark_subagent_work_terminal(
                 child_id, status="cancelled", output=None
             )
-            assert not cancel.delivered_now and entry.launch_timed_out
+            assert not cancel.delivered_now and entry.provisional_failure
 
         ack = subagent_work.mark_subagent_work_terminal(
             child_id, status="completed", output="Both assessments are in. Full report: ..."
@@ -591,7 +591,7 @@ def _drive_steer_lifecycle(
                     timeout_s=_START_BUDGET_S,
                 ) == [fresh]
                 assert fresh.status == "failed"
-                assert fresh.launch_timed_out
+                assert fresh.provisional_failure
                 inbox = subagent_work._session_inboxes_ref[parent_id]
                 notice = inbox.get_nowait()
                 assert notice["work_id"] == fresh.work_id

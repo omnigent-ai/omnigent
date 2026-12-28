@@ -1396,8 +1396,11 @@ async def test_runner_recovery_clears_persisted_disconnect_error_labels(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mid_turn", [False, True])
 async def test_relay_suppresses_disconnect_error_on_intentional_stop(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    mid_turn: bool,
 ) -> None:
     """
     A user-initiated Stop drops the tunnel quietly, not as a failure.
@@ -1407,11 +1410,21 @@ async def test_relay_suppresses_disconnect_error_on_intentional_stop(
     genuine runner death takes. The Stop handler marks the session in
     ``_intentional_stop_sessions`` first, so the relay must resolve to a
     quiet ``idle`` (no ``runner_disconnected`` status, no persisted error
-    labels) rather than rendering "Error · runner_disconnected".
+    labels) rather than rendering "Error · runner_disconnected". A turn the
+    Stop cut short is reported as cancelled to a sub-agent's parent.
     """
     from omnigent.runtime import session_stream
     from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
 
+    reports: list[tuple[str, dict[str, Any], str | None]] = []
+    monkeypatch.setattr(
+        orchestration,
+        "_report_subagent_outcome_to_parent_runner",
+        lambda child_id, _store, data, *, lost_runner_id: reports.append(
+            (child_id, dict(data), lost_runner_id)
+        ),
+    )
     sessions_module._runner_relay_tasks.clear()
     gate = asyncio.Event()
     fake_runner = _TunnelCloseRunnerClient(gate)
@@ -1423,6 +1436,8 @@ async def test_relay_suppresses_disconnect_error_on_intentional_stop(
         # Simulate the Stop handler: mark the intentional teardown before
         # the tunnel drops.
         sessions_module._intentional_stop_sessions[session_id] = "runner_intentional_stop"
+        if mid_turn:
+            sessions_module._session_status_cache[session_id] = "running"
 
         handle = await sessions_module._ensure_runner_relay_ready(
             session_id,
@@ -1451,8 +1466,19 @@ async def test_relay_suppresses_disconnect_error_on_intentional_stop(
         )
         assert record.session_id == session_id
         assert record.attributes["intentional_stop"] is True
-        assert record.attributes["cached_session_status"] is None
+        assert record.attributes["cached_session_status"] == ("running" if mid_turn else None)
         assert record.attributes["decision"] == "intentional_stop"
+        assert reports == (
+            [
+                (
+                    session_id,
+                    {"status": "idle", "turn_outcome": "cancelled"},
+                    "runner_intentional_stop",
+                )
+            ]
+            if mid_turn
+            else []
+        )
 
         # No durable runner_disconnected label persists, so snapshots and
         # child summaries stay clean.

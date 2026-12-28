@@ -304,7 +304,7 @@ async def test_reaped_native_launch_must_not_discard_childs_real_completion(
         )
         assert reaped == [entry]
         assert entry.status == "failed"
-        assert entry.launch_timed_out
+        assert entry.provisional_failure
         await _wait_until(
             lambda: any("finished (failed)" in notice for notice in server_client.wakes()),
             "the reaper's failure never woke the parent",
@@ -330,7 +330,7 @@ async def test_reaped_native_launch_must_not_discard_childs_real_completion(
             "draining the reaper's guess unregistered the dispatch, so the child's "
             "real completion can no longer replace it"
         )
-        assert entry.launch_timed_out
+        assert entry.provisional_failure
         assert server_client.label_patches == prior_receipts, (
             "draining the reaper's guess wrote a delivered receipt, so a runner "
             "restart would never recover the child's real result either"
@@ -633,7 +633,7 @@ async def test_bare_native_idle_does_not_respend_the_reapers_guess(
                 timeout_s=180.0,
                 mark_terminal=app.state.mark_subagent_terminal_and_wake,
             ) == [entry]
-            assert entry.status == "failed" and entry.launch_timed_out
+            assert entry.status == "failed" and entry.provisional_failure
             if inbox_present_at_reap:
                 # The parent is woken, reads the notice through the production
                 # drain, and its wake turn goes idle again.
@@ -707,7 +707,7 @@ async def test_bare_native_idle_does_not_respend_the_reapers_guess(
                 # forwarder is told to try again later.
                 assert resp.status_code in (204, 503), resp.text
                 assert not entry.delivered
-            assert entry.status == "failed" and entry.launch_timed_out, (
+            assert entry.status == "failed" and entry.provisional_failure, (
                 "a bare quiescence idle spent the provisional launch-timeout flag"
             )
             assert len(server_client.wakes()) == wakes_before

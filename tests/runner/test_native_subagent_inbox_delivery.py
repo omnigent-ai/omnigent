@@ -170,6 +170,7 @@ class _RecoveryServerClient(NullServerClient):
         *,
         child_items: list[dict[str, Any]] | None = None,
         failed_item_sessions: set[str] | None = None,
+        snapshots: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """
         Configure the child list and transcript returned by the fake server.
@@ -177,8 +178,10 @@ class _RecoveryServerClient(NullServerClient):
         :param children: Parent's child-session summaries.
         :param child_items: Child transcript, newest first.
         :param failed_item_sessions: Session ids whose item read returns 503.
+        :param snapshots: Session snapshots by id.
         """
         self.children = children
+        self.snapshots = snapshots or {}
         self.child_items = [_CHILD_RESULT_ITEM] if child_items is None else child_items
         self.failed_item_sessions = failed_item_sessions or set()
         self.requests: list[tuple[str, dict[str, Any]]] = []
@@ -217,6 +220,9 @@ class _RecoveryServerClient(NullServerClient):
             if session_id in self.failed_item_sessions:
                 return self._Resp({}, status_code=503)
             return self._Resp({"data": self.child_items, "has_more": False})
+        snapshot = self.snapshots.get(url.rstrip("/").rsplit("/", 1)[-1])
+        if snapshot is not None:
+            return self._Resp(snapshot)
         return self._Resp({"data": [], "has_more": False})
 
 
@@ -238,8 +244,8 @@ def _child_snapshot(
     }
 
 
-def _parent_snapshot(*, parent_session_id: str | None) -> dict[str, Any]:
-    """Build the parent's ``SessionResponse``-shaped body."""
+def _parent_snapshot(*, parent_session_id: str | None, mirrored: bool = False) -> dict[str, Any]:
+    """Build the parent's ``SessionResponse``-shaped body; ``mirrored`` marks a native mirror."""
     return {
         "id": PARENT_SESSION_ID,
         "agent_id": "ag_orchestrator",
@@ -248,6 +254,7 @@ def _parent_snapshot(*, parent_session_id: str | None) -> dict[str, Any]:
         "parent_session_id": parent_session_id,
         "created_at": 0,
         "workspace": None,
+        "labels": {"omnigent.wrapper": "claude-code-native-ui-subagent"} if mirrored else {},
     }
 
 
@@ -258,6 +265,7 @@ async def _post_native_idle(
     register_work: bool,
     output: str = "review complete: LGTM",
     parent_body: dict[str, Any] | None = None,
+    data: dict[str, Any] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """POST a native ``external_session_status: idle`` and return (http, inbox items).
 
@@ -267,6 +275,7 @@ async def _post_native_idle(
     the dispatch never registered. ``seed_parent_inbox`` controls whether the
     parent's inbox queue is present on this runner. ``parent_body`` is the
     parent's session snapshot; when omitted the parent reads as top-level.
+    ``data`` replaces the posted status data.
     """
     if seed_parent_inbox:
         subagent_work._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
@@ -299,7 +308,7 @@ async def _post_native_idle(
             f"/v1/sessions/{CHILD_SESSION_ID}/events",
             json={
                 "type": "external_session_status",
-                "data": {"status": "idle", "output": output},
+                "data": data or {"status": "idle", "output": output},
             },
         )
 
@@ -550,10 +559,10 @@ async def test_undeliverable_native_completion_returns_503_not_silent_204(
 
 
 @pytest.mark.asyncio
-async def test_nested_subagent_parent_without_inbox_is_acked(
+async def test_mirrored_subagent_parent_without_inbox_is_acked(
     _clean_subagent_registry: None,
 ) -> None:
-    """A completion whose parent is itself a sub-agent is ACKed without an inbox.
+    """A completion whose parent is a mirrored sub-agent is ACKed without an inbox.
 
     Claude Code sub-agents can fan out further, and the forwarder mirrors the
     grandchildren under the mid-level child. That parent is never initialized
@@ -566,10 +575,33 @@ async def test_nested_subagent_parent_without_inbox_is_acked(
         child_body=_child_snapshot(sub_agent_name="reviewer", parent_session_id=PARENT_SESSION_ID),
         seed_parent_inbox=False,
         register_work=False,
-        parent_body=_parent_snapshot(parent_session_id="conv_top_level"),
+        parent_body=_parent_snapshot(parent_session_id="conv_top_level", mirrored=True),
     )
 
     assert http == 204
+    assert items == []
+    entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
+    assert entry is not None
+    assert entry.status == "completed"
+    assert entry.delivered is False
+
+
+@pytest.mark.asyncio
+async def test_nested_parent_with_own_runtime_without_inbox_returns_503(
+    _clean_subagent_registry: None,
+) -> None:
+    """A nested parent that runs its own session elsewhere keeps the retry contract.
+
+    Its inbox lives on its own runner, so the 503 lets the server deliver there.
+    """
+    http, items = await _post_native_idle(
+        child_body=_child_snapshot(sub_agent_name="reviewer", parent_session_id=PARENT_SESSION_ID),
+        seed_parent_inbox=False,
+        register_work=False,
+        parent_body=_parent_snapshot(parent_session_id="conv_top_level"),
+    )
+
+    assert http == 503
     assert items == []
     entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
     assert entry is not None
@@ -583,7 +615,7 @@ async def test_retained_result_is_delivered_when_parent_inbox_is_created(
 ) -> None:
     """A result acknowledged without a parent inbox is delivered once the inbox exists.
 
-    After the nested-parent 204 the forwarder never resends, so the runner must
+    After the mirrored-parent 204 the forwarder never resends, so the runner must
     hand the retained result over itself when it creates the parent's inbox
     (session init or a drain), the way the pending retry used to the moment
     the inbox appeared. Delivered exactly once.
@@ -603,7 +635,7 @@ async def test_retained_result_is_delivered_when_parent_inbox_is_created(
         process_manager=pm,  # type: ignore[arg-type]
         spec_resolver=_resolver,
         server_client=_SnapshotServerClient(  # type: ignore[arg-type]
-            child_body, _parent_snapshot(parent_session_id="conv_top_level")
+            child_body, _parent_snapshot(parent_session_id="conv_top_level", mirrored=True)
         ),
     )
     async with _runner_client(app) as client:
@@ -626,6 +658,76 @@ async def test_retained_result_is_delivered_when_parent_inbox_is_created(
     entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
     assert entry is not None
     assert entry.delivered is True
+
+
+_LOST_RUNNER_FAILURE = {
+    "status": "failed",
+    "output": "Error: runner disconnected",
+    "provisional": True,
+}
+
+
+@pytest.mark.asyncio
+async def test_lost_runner_failure_wakes_parent_until_the_child_reports(
+    _clean_subagent_registry: None,
+) -> None:
+    """The server's lost-runner failure wakes the parent; the child's own report replaces it."""
+    child_body = _child_snapshot(sub_agent_name="reviewer", parent_session_id=PARENT_SESSION_ID)
+    http, items = await _post_native_idle(
+        child_body=child_body,
+        seed_parent_inbox=True,
+        register_work=False,
+        data=_LOST_RUNNER_FAILURE,
+    )
+
+    assert http == 204
+    [failure] = items
+    assert failure["status"] == "failed"
+    assert failure["output"] == "Error: runner disconnected"
+
+    http, items = await _post_native_idle(
+        child_body=child_body,
+        seed_parent_inbox=False,
+        register_work=False,
+        data={"status": "idle", "output": "review complete: LGTM", "turn_completed": True},
+    )
+
+    assert http == 204
+    [replacement] = items
+    assert replacement["status"] == "completed"
+    assert replacement["output"] == "review complete: LGTM"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drained", [False, True])
+async def test_lost_runner_failure_keeps_a_settled_result(
+    _clean_subagent_registry: None,
+    drained: bool,
+) -> None:
+    """A lost-runner failure arriving after the child's own result changes nothing."""
+    child_body = _child_snapshot(sub_agent_name="reviewer", parent_session_id=PARENT_SESSION_ID)
+    _http, items = await _post_native_idle(
+        child_body=child_body,
+        seed_parent_inbox=True,
+        register_work=True,
+        data={"status": "idle", "output": "review complete: LGTM", "turn_completed": True},
+    )
+    assert [item["status"] for item in items] == ["completed"]
+    if drained:
+        subagent_work.unregister_subagent_work(CHILD_SESSION_ID, remember_drained_delivery=True)
+
+    http, items = await _post_native_idle(
+        child_body=child_body,
+        seed_parent_inbox=False,
+        register_work=False,
+        data=_LOST_RUNNER_FAILURE,
+    )
+
+    assert http == 204
+    assert items == []
+    entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
+    assert (entry is None) is drained
+    assert entry is None or entry.status == "completed"
 
 
 @pytest.mark.asyncio
@@ -753,6 +855,55 @@ async def test_runner_restart_recovers_undrained_terminal_child(
     request_count = len(server_client.requests)
     await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
     assert len(server_client.requests) == request_count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "title_fields",
+    [
+        {
+            "title": f"untitled:{CHILD_SESSION_ID}",
+            "tool": "untitled",
+            "session_name": CHILD_SESSION_ID,
+        },
+        {"title": "reviewer", "tool": "reviewer", "session_name": None},
+    ],
+)
+async def test_runner_restart_names_an_untitled_child_as_live_delivery_does(
+    _clean_subagent_registry: None,
+    title_fields: dict[str, Any],
+) -> None:
+    """A child created without a dispatch title is recovered under its live-delivery name."""
+    pm = _FakeProcessManager(_ScriptedHarnessClient([]))
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return AgentSpec(spec_version=1, name="orchestrator")
+
+    server_client = _RecoveryServerClient(
+        [_child_summary(**title_fields)],
+        snapshots={
+            CHILD_SESSION_ID: _child_snapshot(
+                sub_agent_name="release-worker", parent_session_id=PARENT_SESSION_ID
+            )
+        },
+    )
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions",
+            json={"session_id": PARENT_SESSION_ID, "agent_id": "ag_orchestrator"},
+        )
+
+    assert response.status_code == 201
+    payload = subagent_work._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
+    assert (payload["agent"], payload["title"]) == ("release-worker", "release-worker")
+    assert payload["work_id"] == DISPATCH_ID
 
 
 @pytest.mark.asyncio

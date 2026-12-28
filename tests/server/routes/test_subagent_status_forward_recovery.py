@@ -572,3 +572,73 @@ def test_runner_owner_uses_the_launch_session_and_not_colocated_children() -> No
     store.shares.update({"root": "editor", "separate": "editor"})
     assert _runner_owner_from_bound_sessions(store, "live") == "editor"
     assert _runner_owner_from_bound_sessions(store, "separate-runner") is None
+
+
+_MISSING_PARENT_INBOX = _RunnerForwardResult(
+    status_code=503,
+    body='{"error": "subagent_delivery_not_confirmed", "reason": "missing_parent_inbox"}',
+)
+
+
+@pytest.mark.parametrize(
+    ("parent_runner_answer", "kept_for_recovery"),
+    [
+        (_RunnerForwardResult(status_code=204, body=""), False),
+        (_MISSING_PARENT_INBOX, False),
+        (None, True),
+    ],
+)
+@pytest.mark.parametrize("prior_dispatch", [None, "delivered", "undelivered"])
+async def test_launch_failure_reaches_the_parent_when_the_child_runner_cannot(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    parent_runner_answer: _RunnerForwardResult | None,
+    kept_for_recovery: bool,
+    prior_dispatch: str | None,
+) -> None:
+    """A child that failed to launch tells its parent's runner, or keeps the result for it."""
+    from omnigent.entities import ErrorData
+    from omnigent.runner import subagent_work
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(kind="sub_agent", parent_conversation_id=parent.id)
+    if prior_dispatch is not None:
+        labels = {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: "subagent_prior"}
+        if prior_dispatch == "delivered":
+            labels[subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY] = "subagent_prior"
+        store.set_labels(child.id, labels)
+    delivered: list[dict[str, Any]] = []
+
+    async def child_runner(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def parent_runner(_child: Any, _store: Any, _router: Any, data: Any, **_kwargs: Any):
+        delivered.append(dict(data))
+        return parent_runner_answer
+
+    monkeypatch.setattr(orchestration, "_forward_session_change_to_runner", child_runner)
+    monkeypatch.setattr(orchestration, "_post_subagent_status_to_parent_runner", parent_runner)
+
+    await orchestration._forward_native_subagent_terminal_failure(
+        child.id,
+        store.get_conversation(child.id),
+        ErrorData(source="execution", code="workspace_missing", message="Workspace gone."),
+        None,
+        store,
+    )
+
+    assert delivered == [{"status": "failed", "output": "Workspace gone."}]
+    dispatch_id = subagent_work.undelivered_subagent_dispatch_id(
+        store.get_conversation(child.id).labels
+    )
+    if prior_dispatch == "undelivered":
+        assert dispatch_id == "subagent_prior"
+    elif kept_for_recovery:
+        assert dispatch_id is not None and dispatch_id != "subagent_prior"
+    else:
+        assert dispatch_id is None
