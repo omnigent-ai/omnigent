@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.datastructures import Headers
 
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
@@ -23,9 +24,12 @@ from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON, WSTunnelTransport
 
 NETWORK_CHANGE_PATH = "/internal/v1/sandbox-network-changes"
-NETWORK_CHANGE_CAPABILITY = "sandbox_network_change_v1"
+NETWORK_CHANGE_CAPABILITY = "sandbox_network_change_v2"
 NETWORK_CHANGE_BYTES = 128 * 1024
 NETWORK_CHANGE_TIMEOUT = 5.0
+MAX_CLOCK_TOLERANCE_US = 2_000_000
+_MAX_WIRE_US = 2**63 - 1
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def _now() -> datetime:
@@ -36,6 +40,98 @@ def _utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() != timedelta(0):
         raise ValueError("UTC required")
     return value
+
+
+def _utc_us(value: datetime) -> int:
+    return (_utc(value) - _EPOCH) // timedelta(microseconds=1)
+
+
+def utc_microsecond_interval(earliest_ns: int, latest_ns: int) -> tuple[int, int]:
+    """Round already trusted UTC nanosecond endpoints outwards, without floats."""
+    if (
+        type(earliest_ns) is not int
+        or type(latest_ns) is not int
+        or earliest_ns > latest_ns
+        or not -_MAX_WIRE_US * 1000 <= earliest_ns <= latest_ns <= _MAX_WIRE_US * 1000
+    ):
+        raise ValueError("Invalid UTC interval")
+    return earliest_ns // 1000, -(-latest_ns // 1000)
+
+
+@dataclass(frozen=True)
+class TrustedClockGuarantee:
+    """Validated runtime assurance, supplied outside JSON by the clock owner.
+
+    The error includes correlation, sampling, drift, corrections and suspension
+    throughout this UTC validity window. Constructing this value proves nothing.
+    """
+
+    error_us: int
+    valid_from_us: int
+    valid_until_us: int
+
+
+def _valid_guarantee(guarantee: TrustedClockGuarantee | None) -> bool:
+    return (
+        isinstance(guarantee, TrustedClockGuarantee)
+        and all(
+            type(value) is int and -_MAX_WIRE_US <= value <= _MAX_WIRE_US
+            for value in (guarantee.error_us, guarantee.valid_from_us, guarantee.valid_until_us)
+        )
+        and guarantee.error_us >= 0
+        and guarantee.valid_from_us <= guarantee.valid_until_us
+    )
+
+
+def _call_window(
+    start: datetime, end: datetime, guarantee: TrustedClockGuarantee | None
+) -> tuple[int, int] | None:
+    if not _valid_guarantee(guarantee) or guarantee is None:
+        return None
+    try:
+        first, last = _utc_us(start), _utc_us(end)
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return None
+    lower, upper = first - guarantee.error_us, last + guarantee.error_us
+    if first > last or not guarantee.valid_from_us <= lower <= upper <= guarantee.valid_until_us:
+        return None
+    return lower, upper
+
+
+def _clock_sample(
+    clock: Callable[[], datetime], guarantee: TrustedClockGuarantee | None
+) -> datetime | None:
+    if not _valid_guarantee(guarantee):
+        return None
+    try:
+        reading = clock()
+        return reading if _call_window(reading, reading, guarantee) is not None else None
+    except (
+        ArithmeticError,
+        AttributeError,
+        LookupError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+
+
+class UnsupportedNetworkChangeVersion(ValueError):
+    """An unmounted ingress must map this refusal to unsupported, never downgrade."""
+
+
+def _require_wire_version(body: bytes | bytearray) -> None:
+    payload = json.loads(body)
+    envelopes = [payload]
+    if isinstance(payload, dict) and "request" in payload:
+        envelopes.append(payload["request"])
+    for envelope in envelopes:
+        if not isinstance(envelope, dict) or type(envelope.get("version")) is not int:
+            raise ValueError("Missing or malformed network change version")
+        if envelope["version"] != 2:
+            raise UnsupportedNetworkChangeVersion("Unsupported network change version")
 
 
 def _bounded_intent(intent: NetworkIntent) -> NetworkIntent:
@@ -96,7 +192,7 @@ class _WireValue(BaseModel):
 
 
 class NetworkChangeRequest(_WireValue):
-    version: Literal[1] = 1
+    version: Literal[2] = 2
     attempt_id: str = Field(min_length=1, max_length=256)
     action: Literal["apply", "inspect"]
     intent: NetworkIntent
@@ -109,13 +205,19 @@ class NetworkChangeEvidence(_WireValue):
 
     accepted: NetworkIntent
     resulting_version: int = Field(ge=1, le=2**63 - 1)
-    observed_at: datetime
+    observed_earliest: int = Field(ge=-_MAX_WIRE_US, le=_MAX_WIRE_US)
+    observed_latest: int = Field(ge=-_MAX_WIRE_US, le=_MAX_WIRE_US)
     remaining_access: Literal["none", "grant", "independent", "unknown"]
     effective_expires_at: datetime | None
     affected_traffic_stopped: bool
 
     _validate_intent = field_validator("accepted")(_bounded_intent)
-    _validate_observed_at = field_validator("observed_at")(_utc)
+
+    @model_validator(mode="after")
+    def ordered_interval(self) -> NetworkChangeEvidence:
+        if self.observed_earliest > self.observed_latest:
+            raise ValueError("Reversed observation interval")
+        return self
 
     @field_validator("effective_expires_at")
     @classmethod
@@ -124,9 +226,16 @@ class NetworkChangeEvidence(_WireValue):
 
 
 class NetworkChangeReply(_WireValue):
-    version: Literal[1] = 1
+    version: Literal[2] = 2
     request: NetworkChangeRequest
-    outcome: Literal["observed", "unsupported", "rejected", "no_tunnel", "unconfirmed"]
+    outcome: Literal[
+        "observed",
+        "unsupported",
+        "rejected",
+        "no_tunnel",
+        "unconfirmed",
+        "clock_bound_unavailable",
+    ]
     evidence: NetworkChangeEvidence | None = None
 
 
@@ -135,17 +244,22 @@ def _checked_reply(
     reply: NetworkChangeReply,
     not_before: datetime,
     now: datetime,
+    clock_guarantee: TrustedClockGuarantee | None,
 ) -> NetworkChangeReply:
+    if reply.version != 2 or reply.request.version != 2:
+        return _reply(request, "unsupported")
     if reply.request != request:
         return _reply(request, "unconfirmed")
     evidence = reply.evidence
     if reply.outcome != "observed":
         return reply if evidence is None else _reply(request, "unconfirmed")
+    window = _call_window(not_before, now, clock_guarantee)
     if (
         evidence is None
         or replace(request.intent, expires_at=evidence.accepted.expires_at) != evidence.accepted
         or evidence.resulting_version != request.intent.expected_version + 1
-        or not _utc(not_before) <= evidence.observed_at <= _utc(now)
+        or window is None
+        or not window[0] <= evidence.observed_earliest <= evidence.observed_latest <= window[1]
     ):
         return _reply(request, "unconfirmed")
     deadline = request.intent.expires_at
@@ -153,7 +267,7 @@ def _checked_reply(
     if deadline is not None:
         valid = (
             accepted is not None
-            and now < accepted <= deadline
+            and window[1] < _utc_us(accepted) <= _utc_us(deadline)
             and evidence.effective_expires_at == accepted
             and evidence.remaining_access == "grant"
         )
@@ -176,6 +290,7 @@ def confirms_network_change(
     *,
     not_before: datetime,
     now: datetime,
+    clock_guarantee: TrustedClockGuarantee | None,
 ) -> bool:
     """Check exact fresh evidence; the project must separately recheck authority."""
     evidence = reply.evidence
@@ -183,7 +298,7 @@ def confirms_network_change(
         request.intent == current
         and evidence is not None
         and evidence.accepted == current
-        and _checked_reply(request, reply, not_before, now).outcome == "observed"
+        and _checked_reply(request, reply, not_before, now, clock_guarantee).outcome == "observed"
     )
 
 
@@ -191,9 +306,12 @@ def _reply(request: NetworkChangeRequest, outcome: str) -> NetworkChangeReply:
     return NetworkChangeReply.model_validate({"request": request, "outcome": outcome})
 
 
-def _expired(request: NetworkChangeRequest, now: datetime) -> bool:
+def _expired(
+    request: NetworkChangeRequest, now: datetime, guarantee: TrustedClockGuarantee | None
+) -> bool:
     deadline = request.intent.expires_at
-    return deadline is not None and _utc(now) >= deadline
+    window = _call_window(now, now, guarantee)
+    return window is None or (deadline is not None and window[1] >= _utc_us(deadline))
 
 
 async def _send_once(
@@ -203,8 +321,13 @@ async def _send_once(
     headers: dict[str, str] | None = None,
     extensions: dict[str, object] | None = None,
     clock: Callable[[], datetime] = _now,
+    clock_guarantee: TrustedClockGuarantee | None = None,
 ) -> NetworkChangeReply:
-    not_before = clock()
+    not_before = _clock_sample(clock, clock_guarantee)
+    if not_before is None and request.intent.expires_at is not None:
+        return _reply(request, "clock_bound_unavailable")
+    if not_before is not None and _expired(request, not_before, clock_guarantee):
+        return _reply(request, "rejected")
     body = request.model_dump_json().encode()
     if len(body) > NETWORK_CHANGE_BYTES:
         return _reply(request, "rejected")
@@ -229,9 +352,15 @@ async def _send_once(
                     if len(received) + len(chunk) > NETWORK_CHANGE_BYTES:
                         return _reply(request, "unconfirmed")
                     received.extend(chunk)
+                _require_wire_version(received)
                 reply = NetworkChangeReply.model_validate_json(received)
-                return _checked_reply(request, reply, not_before, clock())
-    except NotImplementedError:
+                if not_before is None:
+                    return _reply(request, "unconfirmed")
+                now = _clock_sample(clock, clock_guarantee)
+                if now is None or _expired(request, now, clock_guarantee):
+                    return _reply(request, "unconfirmed")
+                return _checked_reply(request, reply, not_before, now, clock_guarantee)
+    except (NotImplementedError, UnsupportedNetworkChangeVersion):
         return _reply(request, "unsupported")
     except (httpx.RequestError, TimeoutError, ConnectionError, ValueError):
         return _reply(request, "unconfirmed")
@@ -247,20 +376,20 @@ class HttpNetworkChanges(_HttpPlaneClient):
         base_url: str = "http://session-plane",
         transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], datetime] = _now,
+        clock_guarantee: TrustedClockGuarantee | None = None,
     ) -> None:
         super().__init__(token=token, base_url=base_url, transport=transport)
         self._wall_clock = clock
+        self._clock_guarantee = clock_guarantee
 
     async def send(self, request: NetworkChangeRequest) -> NetworkChangeReply:
-        if _expired(request, self._wall_clock()):
-            return _reply(request, "rejected")
-        reply = await _send_once(
+        return await _send_once(
             self._client,
             request,
             headers={OMNIGENT_SLICE_KEY_HEADER: request.intent.destination.host_launch.host_id},
             clock=self._wall_clock,
+            clock_guarantee=self._clock_guarantee,
         )
-        return _reply(request, "unconfirmed") if _expired(request, self._wall_clock()) else reply
 
 
 @dataclass(frozen=True)
@@ -290,8 +419,10 @@ class SessionNetworkChangeReceiver:
         lookup: Callable[[NetworkIntent], RunnerNetworkTarget | None],
         *,
         clock: Callable[[], datetime] = _now,
+        clock_guarantee: TrustedClockGuarantee | None = None,
     ) -> None:
         self._auth, self._registry, self._lookup, self._clock = auth, registry, lookup, clock
+        self._clock_guarantee = clock_guarantee
 
     async def receive(
         self, context: AuthenticatedProjectService, headers: Headers, body: bytes
@@ -300,13 +431,18 @@ class SessionNetworkChangeReceiver:
             raise PermissionError("Service authentication required")
         if len(body) > NETWORK_CHANGE_BYTES:
             raise ValueError("Network change too large")
+        _require_wire_version(body)
         request = NetworkChangeRequest.model_validate_json(body)
         intent = request.intent
+        now = _clock_sample(self._clock, self._clock_guarantee)
         if (
             context.workspace_id != intent.key.workspace_id
             or context.project_id != intent.key.project_id
-            or _expired(request, self._clock())
         ):
+            return _reply(request, "rejected")
+        if now is None and intent.expires_at is not None:
+            return _reply(request, "clock_bound_unavailable")
+        if now is not None and _expired(request, now, self._clock_guarantee):
             return _reply(request, "rejected")
         target = self._lookup(intent)
         if target is None or target.key != intent.key or target.destination != intent.destination:
@@ -335,12 +471,64 @@ class SessionNetworkChangeReceiver:
                     CANCEL_ON_ABANDON: True,
                 },
                 clock=self._clock,
+                clock_guarantee=self._clock_guarantee,
             )
-        if self._registry.get(connection.runner_id) is not connection or _expired(
-            request, self._clock()
-        ):
+        if self._registry.get(connection.runner_id) is not connection:
             return _reply(request, "unconfirmed")
         return reply
+
+
+@dataclass(frozen=True)
+class TrustedLaunchTiming:
+    """No-I/O preflight from the retained local binding, never decoded from JSON.
+
+    Expiry bounds enclose the actual retained host deadline in UTC nanoseconds.
+    The project guarantee comes from authenticated runtime assurance metadata.
+    """
+
+    intent: NetworkIntent
+    project_clock: TrustedClockGuarantee
+    expiry_earliest_ns: int | None
+    expiry_latest_ns: int | None
+
+
+def _launch_expiry(
+    request: NetworkChangeRequest,
+    timing: TrustedLaunchTiming,
+    host_clock: TrustedClockGuarantee | None,
+    now: datetime,
+) -> tuple[bool, int | None]:
+    window = _call_window(now, now, host_clock)
+    project_clock = timing.project_clock
+    if timing.intent != request.intent or window is None or host_clock is None:
+        return False, None
+    deadline = request.intent.expires_at
+    if deadline is None:
+        return timing.expiry_earliest_ns is None and timing.expiry_latest_ns is None, None
+    if (
+        not _valid_guarantee(project_clock)
+        or not project_clock.valid_from_us
+        <= window[0]
+        <= window[1]
+        <= project_clock.valid_until_us
+    ):
+        return False, None
+    try:
+        if timing.expiry_earliest_ns is None or timing.expiry_latest_ns is None:
+            return False, None
+        earliest, latest = utc_microsecond_interval(
+            timing.expiry_earliest_ns, timing.expiry_latest_ns
+        )
+    except ValueError:
+        return False, None
+    approved = _utc_us(deadline)
+    tolerance = min(MAX_CLOCK_TOLERANCE_US, 2 * (host_clock.error_us + project_clock.error_us))
+    valid = (
+        window[1] < earliest <= latest <= approved
+        and latest <= host_clock.valid_until_us
+        and (request.action == "inspect" or approved - earliest <= tolerance)
+    )
+    return valid, earliest
 
 
 class NetworkChangeLaunchOwner(Protocol):
@@ -356,9 +544,20 @@ class NetworkChangeLaunchOwner(Protocol):
     Inspect is one explicit read of the same command, never a resend or polling.
     Keep provider identities and monotonic times local; validate clock correlation,
     effective access and stream closure before returning conservative UTC evidence.
+    Without trusted UTC, allow only an exact authorized withdrawal once under the
+    existing operation/version deduplication. Preserve the original local expiry;
+    return pending without inventing UTC evidence or acknowledging closed state.
     """
 
     target: RunnerNetworkTarget
+
+    def timing_for(self, request: NetworkChangeRequest) -> TrustedLaunchTiming | None:
+        """Return existing binding/clock metadata with no I/O or deadline reset.
+
+        Serialize the same retained binding with apply, inspection and retirement.
+        Missing or unsafe guarantees must fail before any provider mutation.
+        """
+        ...
 
     async def receive(self, request: NetworkChangeRequest) -> NetworkChangeReply:
         """Apply once; called only for an explicit apply request."""
@@ -379,20 +578,53 @@ class LaunchNetworkChangeReceiver:
         owner: NetworkChangeLaunchOwner,
         *,
         clock: Callable[[], datetime] = _now,
+        clock_guarantee: TrustedClockGuarantee | None = None,
     ) -> None:
         self._owner, self._clock = owner, clock
+        self._clock_guarantee = clock_guarantee
 
     async def receive(
         self, authenticated_launch: RunnerNetworkTarget, request: NetworkChangeRequest
     ) -> NetworkChangeReply:
+        if request.version != 2:
+            return _reply(request, "unsupported")
+        now = _clock_sample(self._clock, self._clock_guarantee)
         if (
             authenticated_launch != self._owner.target
             or request.intent.key != authenticated_launch.key
             or request.intent.destination != authenticated_launch.destination
-            or _expired(request, self._clock())
         ):
             return _reply(request, "rejected")
-        not_before = self._clock()
+        if now is None and request.intent.expires_at is not None:
+            return _reply(request, "clock_bound_unavailable")
+        if now is not None and _expired(request, now, self._clock_guarantee):
+            return _reply(request, "rejected")
+        if now is None and request.action == "inspect":
+            return _reply(request, "unconfirmed")
+        not_before = now
+        try:
+            if not callable(getattr(self._owner, "timing_for", None)):
+                return _reply(request, "rejected")
+            timing = self._owner.timing_for(request)
+            if not isinstance(timing, TrustedLaunchTiming):
+                return _reply(request, "rejected")
+            if now is None:
+                valid, expiry = (
+                    (
+                        timing.intent == request.intent
+                        and timing.expiry_earliest_ns is None
+                        and timing.expiry_latest_ns is None
+                    ),
+                    None,
+                )
+            else:
+                valid, expiry = _launch_expiry(request, timing, self._clock_guarantee, now)
+            if not valid:
+                return _reply(request, "rejected")
+        except NotImplementedError:
+            return _reply(request, "unsupported")
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            return _reply(request, "rejected")
         try:
             if request.action == "inspect":
                 if not callable(getattr(self._owner, "inspect_sandbox_network_change", None)):
@@ -402,6 +634,16 @@ class LaunchNetworkChangeReceiver:
                 reply = await self._owner.receive(request)
         except NotImplementedError:
             return _reply(request, "unsupported")
-        except (TimeoutError, ConnectionError):
+        except (TimeoutError, ConnectionError, ValueError, TypeError):
             return _reply(request, "unconfirmed")
-        return _checked_reply(request, reply, not_before, self._clock())
+        if not_before is None:
+            return _reply(request, "unconfirmed")
+        after = _clock_sample(self._clock, self._clock_guarantee)
+        if after is None or not isinstance(reply, NetworkChangeReply):
+            return _reply(request, "unconfirmed")
+        checked = _checked_reply(request, reply, not_before, after, self._clock_guarantee)
+        if checked.outcome == "observed" and checked.evidence is not None:
+            accepted = checked.evidence.accepted.expires_at
+            if (None if accepted is None else _utc_us(accepted)) != expiry:
+                return _reply(request, "unconfirmed")
+        return checked

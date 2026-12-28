@@ -21,7 +21,7 @@ captures the connection capability and pins its generation on dispatch. Missing
 tunnels return `no_tunnel` with no forwarding. Missing capability returns
 `unsupported`; generic TCP support does not imply network-change support.
 
-Version 1 carries the existing `NetworkIntent`, a bounded attempt ID and `apply`
+Version 2 carries the existing `NetworkIntent`, a bounded attempt ID and `apply`
 or `inspect`. Each explicit attempt must use a new attempt ID while preserving
 the intent. The wire limit is 128 KiB; identifiers, rules and route fields also
 have fixed bounds. HTTP/JSON between planes becomes framed HTTP on the existing
@@ -38,14 +38,63 @@ refuse elapsed deadlines and retire before replacement. This slice supplies a
 Protocol and contract fixtures, not another local provider adapter.
 
 The reply echoes the request and reports `observed`, `unsupported`, `rejected`,
-`no_tunnel` or `unconfirmed`. Observed evidence includes the accepted intent,
-resulting version, UTC observation/expiry and effective access/closure evidence.
+`no_tunnel`, `unconfirmed` or `clock_bound_unavailable`. Observed evidence includes
+the accepted intent, resulting version, an ordered UTC observation interval and
+effective access/closure evidence. `observed_earliest` and `observed_latest` are
+signed integer Unix microseconds, inclusive, in the range
+`[-9223372036854775807, 9223372036854775807]`. The earliest endpoint rounds down
+and the latest rounds up from already trusted UTC nanoseconds, using integers.
+The previous scalar `observed_at` has no fallback and version 1 is unsupported.
 Opaque Python generations and host monotonic times never cross the wire. The
 launch owner must validate fresh local observations and clock correlation before
 exporting conservative UTC values. Unsynchronised clocks may refuse confirmation.
-The project validates fresh exact evidence against its still-current intent and
-separately rechecks current authority. Shorter accepted expiry is reported but
-cannot acknowledge the original longer permission. A receipt is no traffic grant.
+The whole observation interval must fit in `[call_start - local_error,
+call_end + local_error]`; clipping an interval to that window is forbidden.
+Each hop supplies its own explicit trusted clock guarantee covering the whole
+widened call window. No default zero-error guarantee exists. The transport's
+exact-evidence predicate does not implement bounded effective acknowledgement.
+The project separately checks current authority, pending operation and the later
+verifier's policy. Shorter accepted expiry is reported without attesting longer
+permission. A receipt is no traffic grant.
+
+## Trusted clock inputs and local preflight
+
+`TrustedClockGuarantee(error_us, valid_from_us, valid_until_us)` is in-process
+runtime metadata, not a wire field. All three values must be genuine integers
+in the signed range above; error is nonnegative and the validity window ordered.
+Both local samples and their full uncertainty must fit that window, without
+regression. The guarantee must cover offset, correlation, sampling, drift,
+corrections and suspend behavior. A plausible sample or constructing this value
+does not establish that guarantee. A live caller must establish its own source.
+
+`timing_for` consumes already retained launch/binding metadata with **no I/O**.
+It supplies the exact intent, a trusted project clock guarantee and the earliest
+and latest actual expiry in UTC nanoseconds, or two nulls for withdrawal. Resolve
+this from the same immutable local binding used by apply/inspection; never from
+caller-supplied bounds or a freshly computed duration. The owner must serialize
+that association with provider CAS, operation deduplication and retirement.
+
+Before a grant or renewal reaches apply, the earliest expiry rounds down and
+the latest up to microseconds. The earliest must remain live past the host's
+latest possible current time; the latest must not exceed the approved deadline
+or the host guarantee's validity. The shortfall from approval to conservative
+earliest expiry must be at most `min(2_000_000,
+2 * (host_error_us + project_error_us))`. Two seconds is a provisional inactive
+cap. Beyond it, reject before local dispatch. Already applied narrower remote
+evidence can still be inspected for withdrawal, without effective confirmation.
+Duplicates retain their original deadline. Return the conservative expiry in
+both `accepted.expires_at` and `effective_expires_at`, never the longer approval.
+
+Missing/invalid current clock assurance refuses grants and renewals with
+`clock_bound_unavailable`, before dispatch. An explicitly authorized withdrawal
+pinned to the same trusted grant, launch, operation and conditional version may
+reach apply once under existing deduplication without UTC. It does not recalibrate
+or extend the retained monotonic expiry. With no trusted UTC, inspection does no
+provider work and the withdrawal receipt is `unconfirmed`, with null evidence.
+Even a closed response with a matching nonce is discarded; no synthetic UTC or
+replayed closure can acknowledge it. Effective grant access is never claimed
+during withdrawal. The project keeps the intent pending and recovers through
+explicit authorized withdrawal, without an automatic retry.
 
 ## Delivery, budget and compatibility
 
@@ -72,8 +121,9 @@ distinct from rejection. No mixed-fleet rollout depends on new peer support.
 an in-memory service transport and one injected launch-owner contract fixture.
 Two simulated pods share that owner and apply a duplicate only once. Coverage
 includes tenant/launch rejection, replacement, capability absence, lost response,
-cancellation, expiry narrowing, conflicting reuse, bounded history and uncertain
-closure. These fixtures do not prove production provider enforcement.
+cancellation, interval edges/rounding, expiry narrowing, conflicting reuse,
+bounded history, lost UTC and uncertain closure. These fixtures do not prove
+production provider enforcement or establish a production clock guarantee.
 
 Run `uv run --no-sync pytest --confcutdir=tests/planes
 tests/planes/test_network_changes.py --reruns 0 -n 0`. The configuration boundary
@@ -88,7 +138,7 @@ separate work. No production permission or expiry behavior changes in this slice
 
 ## Recovery compatibility and proposed binding mapping
 
-The immutable `NetworkIntent` and wire version remain unchanged. An initial
+The immutable `NetworkIntent` remains unchanged. An initial
 explicit delivery maps to `apply`; `apply_pending(..., retry=True)` must map to
 `inspect` with the unchanged intent and a new attempt ID. The latter reaches
 the launch owner's inspection method once and cannot invoke its apply callback.
@@ -125,3 +175,62 @@ connecting acknowledgement or recovery. No such verifier, authority decision,
 project write, route or additional lookup is implemented here. The launch owner
 must separately validate deadline attestation and inspection-only behavior;
 these fixtures do not validate a production binding adapter.
+
+## Managed mapping handoff
+
+The upstream implementation is private HTTP/JSON at
+`/internal/v1/sandbox-network-changes`, then framed HTTP on the runner tunnel;
+the required unadvertised runner capability is `sandbox_network_change_v2`.
+Service authentication precedes parsing, including old-version refusal.
+`AuthenticatedProjectService` is trusted workspace/project ingress context,
+not something constructed from unverified routing headers or request JSON.
+The committed host ID is the routing key; it confers no authority. Plane all
+invokes the same receiver in process with the same trust checks.
+
+Request fields are `version` (2), `attempt_id` (1..256 characters), `action`
+(`apply`/`inspect`) and `intent` (the immutable upstream `NetworkIntent`). Reply
+fields are `version` (2), the full echoed `request`, `outcome`, and nullable
+`evidence` (omitted evidence also defaults to null). Evidence fields are
+`accepted`, `resulting_version`, `observed_earliest`, `observed_latest`,
+`remaining_access`, `effective_expires_at`, and `affected_traffic_stopped`.
+Both version envelopes must be explicit JSON integers on the HTTP boundary.
+All object fields are strict; extra fields, malformed/missing/reversed intervals,
+nonintegers, nonce mismatches and unrelated accepted commands cannot confirm.
+Keep the complete nested intent types and their existing limits; do not reduce
+the target to host/session IDs or discard HTTP rules or named TCP restrictions.
+
+Map an authenticated old-version request refusal to unsupported/UNIMPLEMENTED;
+the unmounted receiver raises `UnsupportedNetworkChangeVersion`. Authentication
+failure raises `PermissionError`; oversized or malformed ingress raises
+`ValueError`/validation errors. The client maps HTTP 404/405/501 or UNIMPLEMENTED
+to `unsupported`, 401/403/422 to `rejected`, and other statuses, oversized or
+malformed replies, transport errors and timeouts to `unconfirmed`. Cancellation
+propagates without acknowledgement. A failure before apply dispatch can be
+rejected; after possible mutation, lost clock trust or inconsistent evidence
+stays unconfirmed. No error implies permission was removed in an earlier call.
+
+Preserve operation ID and full intent across both actions. Every new explicit
+call must have a fresh attempt ID, echoed exactly by its reply. The transport
+compares the expected current call; it does not maintain a historical nonce
+registry or generate caller nonces. Duplicate delivery is deduplicated by
+operation ID at the launch owner, never by a session pod. No automatic resend,
+polling, redirect, downgrade or fallback is permitted.
+
+Neither clock error nor guarantee validity is transmitted in request or evidence.
+The later verifier needs an independently validated host-clock assurance tied
+to the authenticated exact host/runner/launch lifetime, obtained from trusted
+launch/runtime control metadata already available at the integration boundary.
+Do not trust an agent or arbitrary numeric bound in a reply. The source and
+managed propagation of that assurance are **not implemented or established by
+this slice**; choosing a verified assurance reference versus trusted injected
+metadata remains an integration decision. Without such a source, live callers
+must refuse grant confirmation. No new lookup or assurance RPC is added here.
+
+Any proto numbering, enum numbers, explicit union tags or timestamp conversions
+are proposed managed mappings, not part of this HTTP implementation. Preserve
+nullable-versus-required expiry: null intent expiry means withdrawal. JSON
+workspace IDs are nonnegative Python integers without an explicit upper bound;
+mapping them to a fixed-width proto integer would introduce a new constraint.
+The later project verifier owns equal-or-shorter effective acknowledgement
+within the clock tolerance and must report conservative expiry. This module
+adds no acknowledgement authority, durable intent, storage or live registration.
