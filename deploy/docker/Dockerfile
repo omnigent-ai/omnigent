@@ -322,8 +322,8 @@ RUN set -eu; \
 #
 # Version + integrity pin: the native harness is behaviorally coupled to a
 # specific agy build (out-of-order transcript writes, connect-RPC quirks, and TUI
-# injection are all verified against 1.1.16 — grep ``agy 1.1.16`` under
-# omnigent/antigravity_native*). The official ``install.sh`` bootstrapper has NO
+# injection; see omnigent/harnesses/antigravity_native/).
+# The official ``install.sh`` bootstrapper has NO
 # version flag — it always fetches the LATEST build from an auto-updater manifest
 # and old builds are not retained at any stable, reconstructable URL — so it
 # cannot pin anything. Instead we fetch the exact, immutable per-arch release
@@ -331,10 +331,11 @@ RUN set -eu; \
 # AND fails the build if the bytes ever change underneath us, which is the actual
 # supply-chain control (a version-string check alone is not). To adopt a new agy:
 # re-verify the coupled behavior, then bump AGY_VERSION and both SHA256s (from
-# https://github.com/google-antigravity/antigravity-cli/releases).
-ARG AGY_VERSION=1.1.16
-ARG AGY_SHA256_AMD64=7742953b7835b457e9102f1357a493913657dfd147435584f609d58356ec085a
-ARG AGY_SHA256_ARM64=c71599bb548cf72dfe7a8f6c411b3c7a3623cd4b0f6276bae89c69f769d6c92d
+# https://github.com/google-antigravity/antigravity-cli/releases), here, in
+# Dockerfile.ubi, and in .github/actions/setup-harness-cli/manifest.json.
+ARG AGY_VERSION=1.6.2
+ARG AGY_SHA256_AMD64=5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a
+ARG AGY_SHA256_ARM64=857296f25ea145a2f435690a67bb9b5ffabcf1d6d9841be3d03a3a0cd0b25a69
 # Exported for install-harness-cli.sh's agy row, so a build that adds
 # EXTRA_HARNESS_CLIS=agy pins the same version + sha256 as the install above
 # (and UBI — which has no baked agy — pins the same values).
@@ -401,7 +402,8 @@ RUN set -eu; \
 # arg list (npm specs may contain *). The script is removed after use.
 ARG EXTRA_HARNESS_CLIS=
 COPY deploy/docker/install-harness-cli.sh /tmp/install-harness-cli.sh
-RUN if [ -n "${EXTRA_HARNESS_CLIS}" ]; then \
+RUN set -eu; \
+    if [ -n "${EXTRA_HARNESS_CLIS}" ]; then \
         set -f; \
         bash /tmp/install-harness-cli.sh ${EXTRA_HARNESS_CLIS}; \
     fi; \

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ import omnigent.runner._entry as runner_entry
 import omnigent.runner.native.orchestration as orchestration
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec import AgentSpec, MCPServerConfig
+from omnigent.spec.parser import parse
 
 
 class _StopBeforeBoot(Exception):
@@ -408,3 +410,219 @@ async def test_cancelled_launch_publishes_its_bridge_state_before_closing_the_se
     assert servers[0].closed
     state = bridge.read_bridge_state(bridge_dir)
     assert state is not None and state.server_pid == 4242
+
+
+class _StopAfterBridgeState(Exception):
+    pass
+
+
+async def _launch_until_bridge_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    executor: dict[str, object],
+    session_model_override: str | None,
+) -> tuple[object, str | None]:
+    """Parse a bundle and launch it; return the opencode.json model and the bridge-state model."""
+    from types import SimpleNamespace
+
+    import yaml
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "config.yaml").write_text(
+        yaml.dump({"spec_version": 1, "name": "variant-pin", "executor": executor}),
+        encoding="utf-8",
+    )
+
+    class _BootedServer(_FakeStartedServer):
+        base_url = "http://127.0.0.1:4096"
+        auth_secret = "secret"
+        xdg_data_home = tmp_path / "data"
+        xdg_config_home = tmp_path / "config"
+        process = SimpleNamespace(pid=4242)
+        opencode_path = "opencode"
+
+    async def _launch_config(**kwargs: Any) -> Any:
+        return orchestration._OpenCodeNativeLaunchConfig(
+            workspace=tmp_path,
+            policy_server_url="http://omnigent.test",
+            terminal_launch_args=[],
+            model_override=session_model_override,
+            external_session_id=None,
+            fork_carry_history=False,
+        )
+
+    async def _no_keys(client: Any, *, stored: Any = ()) -> list[str]:
+        return []
+
+    async def _resolve(**kwargs: Any) -> str:
+        return "ses_launch"
+
+    def _stop(*args: Any, **kwargs: Any) -> list[str]:
+        raise _StopAfterBridgeState
+
+    monkeypatch.setattr(orchestration, "_opencode_native_launch_config", _launch_config)
+    monkeypatch.setattr(app_server, "OpenCodeNativeServer", _BootedServer)
+    monkeypatch.setattr(app_server, "build_tui_command", _stop)
+    monkeypatch.setattr(bridge, "seeded_provider_ids", lambda bridge_dir: frozenset())
+    monkeypatch.setattr(bridge, "connect_env_provider_keys", _no_keys)
+    monkeypatch.setattr(orchestration, "_resolve_opencode_session", _resolve)
+    monkeypatch.setattr(orchestration, "_AUTO_OPENCODE_SERVERS", {})
+    with pytest.raises(_StopAfterBridgeState):
+        await orchestration._auto_create_opencode_terminal(
+            "conv_launch",
+            SessionResourceRegistry(),
+            lambda *a: None,
+            agent_spec=parse(bundle_dir, expand_env=False),
+        )
+    bridge_dir = bridge.bridge_dir_for_bridge_id("conv_launch")
+    written = json.loads(
+        (bridge_dir / "xdg-config" / "opencode" / "opencode.json").read_text(encoding="utf-8")
+    )
+    state = bridge.read_bridge_state(bridge_dir)
+    assert state is not None
+    return written.get("model"), state.model_override
+
+
+@pytest.mark.parametrize(
+    ("executor_model", "session_model_override", "user_model", "expected"),
+    [
+        ("opencode-go/deepseek-v4.1-flash", None, None, "opencode-go/deepseek-v4.1-flash#max"),
+        (None, None, "anthropic/claude-opus-4", "anthropic/claude-opus-4#max"),
+        ("opencode-go/muse", "anthropic/claude-sonnet-4-5", None, "anthropic/claude-sonnet-4-5"),
+    ],
+    ids=[
+        "bundle-model",
+        "variant-only-user-default",
+        "session-override-drops-pin",
+    ],
+)
+async def test_launch_pins_executor_variant_on_the_launch_model(
+    launch_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    executor_model: str | None,
+    session_model_override: str | None,
+    user_model: str | None,
+    expected: str | None,
+) -> None:
+    """``executor.variant`` reaches opencode.json and the bridge-state model sent to OpenCode."""
+    if user_model is not None:
+        user_config = tmp_path / "user-config"
+        (user_config / "opencode").mkdir(parents=True)
+        (user_config / "opencode" / "opencode.json").write_text(
+            json.dumps({"model": user_model}), encoding="utf-8"
+        )
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(user_config))
+    executor: dict[str, object] = {
+        "type": "omnigent",
+        "variant": "max",
+        "config": {"harness": "opencode-native"},
+    }
+    if executor_model is not None:
+        executor["model"] = executor_model
+    config_model, state_model = await _launch_until_bridge_state(
+        monkeypatch, tmp_path, executor=executor, session_model_override=session_model_override
+    )
+    assert config_model == expected
+    assert state_model == expected
+
+
+async def test_launch_drops_executor_variant_when_managed_connect_replaces_the_model(
+    launch_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import omnigent.host.databricks_credential as databricks_credential
+
+    managed = {
+        "providers": {"databricks-ws": {"models": {"served-model": {"name": "served-model"}}}},
+        "model": "databricks-ws/served-model",
+    }
+    monkeypatch.setattr(provider, "managed_connect_opencode_config", lambda *a: managed)
+    monkeypatch.setattr(
+        databricks_credential, "_read_sidecar", lambda path: {"workspace_host": "https://ws"}
+    )
+    monkeypatch.setattr(databricks_credential, "broker_token_command", lambda host: "mint-token")
+    config_model, state_model = await _launch_until_bridge_state(
+        monkeypatch,
+        tmp_path,
+        executor={
+            "type": "omnigent",
+            "model": "opencode-go/muse",
+            "variant": "max",
+            "config": {"harness": "opencode-native"},
+        },
+        session_model_override=None,
+    )
+    assert config_model == "databricks-ws/served-model"
+    assert state_model == "databricks-ws/served-model"
+
+
+async def test_launch_drops_executor_variant_when_a_gateway_replaces_the_model(
+    launch_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    gateway = provider.OpenCodeGatewayResolution(
+        base_url="https://ws/serving-endpoints",
+        api_key="key",
+        model_id="databricks-claude-sonnet-4-6",
+    )
+    monkeypatch.setattr(provider, "resolve_bound_opencode_gateway", lambda **k: gateway)
+    config_model, state_model = await _launch_until_bridge_state(
+        monkeypatch,
+        tmp_path,
+        executor={
+            "type": "omnigent",
+            "model": "databricks-claude-sonnet-4-6",
+            "variant": "max",
+            "config": {"harness": "opencode-native"},
+        },
+        session_model_override=None,
+    )
+    assert config_model == gateway.qualified_model
+    assert state_model == gateway.qualified_model
+
+
+async def test_launch_variant_replaces_and_logs_a_different_model_suffix(
+    launch_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="omnigent.runner.app"):
+        config_model, state_model = await _launch_until_bridge_state(
+            monkeypatch,
+            tmp_path,
+            executor={
+                "type": "omnigent",
+                "model": "opencode-go/muse#low",
+                "variant": "max",
+                "config": {"harness": "opencode-native"},
+            },
+            session_model_override=None,
+        )
+    assert config_model == "opencode-go/muse#max"
+    assert state_model == "opencode-go/muse#max"
+    assert any(
+        "overrides" in r.getMessage() and "conv_launch" in r.getMessage() for r in caplog.records
+    )
+
+
+async def test_launch_warns_when_a_variant_only_bundle_has_no_default_model(
+    launch_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="omnigent.runner.app"):
+        config_model, state_model = await _launch_until_bridge_state(
+            monkeypatch,
+            tmp_path,
+            executor={
+                "type": "omnigent",
+                "variant": "max",
+                "config": {"harness": "opencode-native"},
+            },
+            session_model_override=None,
+        )
+    assert (config_model, state_model) == (None, None)
+    assert any("not applied" in r.getMessage() for r in caplog.records)

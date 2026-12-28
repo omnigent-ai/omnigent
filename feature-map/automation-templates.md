@@ -28,8 +28,11 @@ to customize.
   events this client doesn't offer. Its list row, its page and a workflow's
   automations list read "Runs on <events>" with no next run. On a sandbox, Save
   needs Continue one session.
-- `factory-intake`: a Factory project's Connections menu offers Jira, Linear,
-  GitHub and PagerDuty intake presets with the project and initial stage filled in.
+- `factory-intake`: open a Factory project's **Connections**, choose **Open**
+  for Jira, Linear, GitHub or PagerDuty, then **Set up automation** on its provider
+  page. Owners with source capabilities get the project and initial stage filled in;
+  without a stage the button is disabled with a reason. **Account settings** opens
+  the provider's available personal settings. Readers get no setup controls.
   A generated title follows the provider; a custom title carries into new provider
   drafts, and a revisited provider restores its draft's title. Instructions
   ask for a bounded, best-effort search by source key/title and matching output
