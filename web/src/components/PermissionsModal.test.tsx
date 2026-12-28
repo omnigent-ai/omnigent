@@ -2757,7 +2757,7 @@ describe("PermissionsModal", () => {
       expect(screen.queryByText(/Can view lets people use it/)).toBeNull();
       expect(screen.queryByText(/Can manage also lets/)).toBeNull();
       expect(
-        screen.getByText(/make a space of their own from its page and defaults/),
+        screen.getByText(/make a space of their own from its published page, guide and sample data/),
       ).toBeInTheDocument();
       fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
         target: { value: "carol@example.com" },
