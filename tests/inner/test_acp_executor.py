@@ -42,6 +42,7 @@ from omnigent.inner.acp_executor import (
 )
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
+    INTERRUPTION_MARKER_TEXT,
     ExecutorConfig,
     ExecutorError,
     ReasoningChunk,
@@ -3155,6 +3156,25 @@ async def test_start_process_guard_deleted_process_cwd_relative_cwd(
     assert "/workspace/project" in msg, f"expected path in: {msg!r}"
 
 
+def _live_executor_recording_prompts(
+    *, fresh_session: bool = False
+) -> tuple[AcpExecutor, list[dict[str, Any]]]:
+    """Return an executor on a stubbed live ACP session and the prompts it sends."""
+    executor = AcpExecutor(AcpAgentConfig(command="unused", omnigent_mcp=False))
+    executor._proc = Mock(returncode=None)
+    executor._initialized = True
+    executor._session_id = "acp-session"
+    executor._system_prompt_sent = not fresh_session
+    prompts: list[dict[str, Any]] = []
+
+    async def send(message):
+        prompts.append(message)
+        executor._pending[message["id"]].set_result({"result": {"stopReason": "end_turn"}})
+
+    executor._send = send
+    return executor, prompts
+
+
 @pytest.mark.parametrize("fresh_session", [False, True], ids=["warm", "history-replay"])
 @pytest.mark.parametrize(
     ("tail", "expected_id"),
@@ -3193,7 +3213,7 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
     """History filtering and replay must never select an older user's identity."""
     from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
 
-    executor = AcpExecutor(AcpAgentConfig(command="unused", omnigent_mcp=False))
+    executor, prompts = _live_executor_recording_prompts(fresh_session=fresh_session)
     messages = _translate_input_to_messages(
         [
             {"type": "message", "role": "user", "id": "msg_old", "content": "old"},
@@ -3202,17 +3222,6 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         ],
         preserve_empty_initiating_message=executor.preserves_empty_initiating_message(),
     )
-    executor._proc = Mock(returncode=None)
-    executor._initialized = True
-    executor._session_id = "acp-session"
-    executor._system_prompt_sent = not fresh_session
-    prompts = []
-
-    async def send(message):
-        prompts.append(message)
-        executor._pending[message["id"]].set_result({"result": {"stopReason": "end_turn"}})
-
-    executor._send = send
     events = [event async for event in executor.run_turn(messages, [], "system")]
     assert any(isinstance(event, TurnComplete) for event in events)
     assert len(prompts) == 1
@@ -3221,6 +3230,58 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+def _user_item(text: str) -> dict[str, Any]:
+    return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+
+
+async def _prompt_texts(executor: AcpExecutor, prompts: list, history: list) -> list[str]:
+    from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
+
+    messages = _translate_input_to_messages(
+        history, preserve_empty_initiating_message=executor.preserves_empty_initiating_message()
+    )
+    events = [event async for event in executor.run_turn(messages, [], "system")]
+    assert any(isinstance(event, TurnComplete) for event in events)
+    return [block["text"] for block in prompts[-1]["params"]["prompt"]]
+
+
+@pytest.mark.parametrize(
+    ("tail", "expected_text"),
+    [
+        (
+            ["First word: apple", "Second word: pear", "Third word: plum"],
+            "First word: apple\n\nSecond word: pear\n\nThird word: plum",
+        ),
+        (["abandoned request", INTERRUPTION_MARKER_TEXT, "next request"], "next request"),
+    ],
+    ids=["held-during-busy-turn", "after-interrupt"],
+)
+async def test_live_session_prompt_carries_every_undelivered_user_message(
+    tail: list[str], expected_text: str
+) -> None:
+    """The runner coalesces messages held during a busy turn; the agent must get them all."""
+    executor, prompts = _live_executor_recording_prompts()
+    history = [
+        _user_item("earlier request"),
+        {"type": "message", "role": "assistant", "content": "earlier reply"},
+        *(_user_item(text) for text in tail),
+    ]
+    assert await _prompt_texts(executor, prompts, history) == [expected_text]
+
+
+async def test_live_session_prompt_skips_a_message_already_delivered_without_reply() -> None:
+    """A turn whose agent only ran tools leaves no reply; its message is not sent again."""
+    executor, prompts = _live_executor_recording_prompts()
+    history = [
+        _user_item("earlier request"),
+        {"type": "message", "role": "assistant", "content": "earlier reply"},
+        _user_item("run the tools"),
+    ]
+    assert await _prompt_texts(executor, prompts, history) == ["run the tools"]
+    history += [_user_item("held one"), _user_item("held two")]
+    assert await _prompt_texts(executor, prompts, history) == ["held one\n\nheld two"]
 
 
 # ---------------------------------------------------------------------------

@@ -86,6 +86,7 @@ from omnigent.inner.executor import (
     ToolSpec,
     TurnComplete,
     describe_exception,
+    is_interruption_marker,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
 from omnigent.native.native_policy_hook import decode_json_object_arguments
@@ -1046,6 +1047,8 @@ class AcpExecutor(Executor):
         # actually reports that authentication is required.
         self._auth_advertisement: _AcpJsonObject = {}
         self._system_prompt_sent: bool = False
+        # Content of the last user message a ``session/prompt`` delivered to this session.
+        self._prompted_user_content: object = None
         # Model ids the agent listed in ``session/new.models.availableModels``.
         # Non-empty means the agent selects models through ``session/set_model``
         # rather than a ``model`` session config option.
@@ -2084,6 +2087,28 @@ class AcpExecutor(Executor):
                 parts.append(f"[attached image: {name}]" if name else "[attached image]")
         return "\n".join(parts)
 
+    def _first_undelivered_user_index(
+        self, messages: Sequence[object], latest_user_idx: int
+    ) -> int:
+        """Return where the user messages this live session has not received begin.
+
+        The runner sends messages held during a busy turn as one turn that ends with all
+        of them. The run stops at the agent's reply, an interruption marker, or the
+        message the previous prompt delivered, which a tool-only turn leaves unanswered.
+        """
+        start = latest_user_idx
+        while start > 0:
+            msg = messages[start - 1]
+            if (
+                not isinstance(msg, dict)
+                or msg.get("role") != "user"
+                or is_interruption_marker(msg)
+                or msg.get("content") == self._prompted_user_content
+            ):
+                break
+            start -= 1
+        return start
+
     @classmethod
     def _history_prefix(cls, prior: Sequence[object]) -> str:
         """Serialize prior conversation turns into a text prefix.
@@ -2224,6 +2249,7 @@ class AcpExecutor(Executor):
         self._session_id = None
         self._initial_model = None
         self._system_prompt_sent = False
+        self._prompted_user_content = None
         self._advertised_models = None
         self._tool_names.clear()
         self._tool_inputs.clear()
@@ -2743,26 +2769,36 @@ class AcpExecutor(Executor):
         # flips so we know whether to replay history into this turn.
         fresh_session = not self._system_prompt_sent
 
-        user_text = ""
         image_blocks: list[_AcpJsonObject] = []
         latest_user_idx: int | None = None
         candidate_id = messages[-1].get("input_item_id") if messages else None
         input_item_id = candidate_id if isinstance(candidate_id, str) else None
         for idx in range(len(messages) - 1, -1, -1):
             msg = messages[idx]
-            role = msg.get("role", "") if isinstance(msg, dict) else ""
-            if role == "user":
+            if isinstance(msg, dict) and msg.get("role", "") == "user":
                 latest_user_idx = idx
-                content = msg.get("content", "") if isinstance(msg, dict) else ""
+                break
+
+        user_texts: list[str] = []
+        if latest_user_idx is not None:
+            first_user_idx = latest_user_idx
+            if not fresh_session and latest_user_idx == len(messages) - 1:
+                first_user_idx = self._first_undelivered_user_index(messages, latest_user_idx)
+            for msg in messages[first_user_idx : latest_user_idx + 1]:
+                content = msg.get("content", "")
                 if isinstance(content, str):
-                    user_text = content
+                    text = content
                 elif isinstance(content, list):
                     if self._image_supported:
-                        image_blocks = self._image_blocks_from_content(content)
-                    user_text = self._text_from_blocks(
+                        image_blocks.extend(self._image_blocks_from_content(content))
+                    text = self._text_from_blocks(
                         content, emit_image_marker=not self._image_supported
                     )
-                break
+                else:
+                    text = ""
+                if text:
+                    user_texts.append(text)
+        user_text = "\n\n".join(user_texts)
 
         # On a fresh session, replay prior conversation so a subprocess restart
         # (after the agent process exits) or a session reset doesn't drop the
@@ -2811,6 +2847,8 @@ class AcpExecutor(Executor):
                 },
             }
         )
+        if latest_user_idx is not None:
+            self._prompted_user_content = messages[latest_user_idx].get("content")
 
         deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
         accumulated_text: list[str] = []
