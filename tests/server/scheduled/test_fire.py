@@ -5001,19 +5001,30 @@ async def test_continue_dispatch_failure_records_a_failed_run(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("online", "outcome"),
-    [(False, ("skipped", "host_offline")), (True, ("failed", "launch_failed"))],
+    ("host_state", "outcome"),
+    [
+        ("offline", ("skipped", "host_offline")),
+        ("online", ("failed", "launch_failed")),
+        ("lookup_fails", ("failed", "launch_failed")),
+    ],
 )
 async def test_continued_timer_on_an_offline_host_is_skipped(
-    online: bool, outcome: tuple[str, str], caplog: pytest.LogCaptureFixture
+    host_state: str, outcome: tuple[str, str], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A timer that can't reach its session is skipped only when the session's host is offline."""
+    """A timer that can't reach its session is skipped only when the session's host is offline.
+
+    A failed host lookup counts as not offline, so the firing still records its failure.
+    """
     conv_store = _ExistingConversationStore(_continued_session())
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(kind="timer")})
     hosts = FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)})
+    online = host_state == "online"
     registry = FakeHostRegistry(online={"host_1"} if online else set())
 
     async def _launch(conv: Any, task: Any) -> None:
+        if host_state == "lookup_fails":
+            # Only the offline check's read fails; the reads before the wake succeed.
+            hosts.get_host = Mock(side_effect=RuntimeError("store unavailable"))
         raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
 
     deps = _deps(store, conversation_store=conv_store, host_store=hosts, host_registry=registry)
@@ -5023,10 +5034,16 @@ async def test_continued_timer_on_an_offline_host_is_skipped(
 
     assert [(run["status"], run["error_code"]) for run in store.runs] == [outcome]
     records = [record for record in caplog.records if record.name == fire_mod._logger.name]
-    skipped = [record for record in records if "is offline" in record.getMessage()]
-    assert [record.levelno for record in skipped] == ([] if online else [logging.INFO])
-    if not online:
+    skipped = [record for record in records if "skipped: its host" in record.getMessage()]
+    assert [record.levelno for record in skipped] == (
+        [logging.INFO] if host_state == "offline" else []
+    )
+    if host_state == "offline":
         assert all(record.levelno < logging.WARNING for record in records)
+    lookup_warnings = [r for r in records if "could not check whether host" in r.getMessage()]
+    assert [(r.levelno, r.exc_info is not None) for r in lookup_warnings] == (
+        [(logging.WARNING, True)] if host_state == "lookup_fails" else []
+    )
 
 
 # Whether a runner that never connected makes its startup ``rate_limited``, by the

@@ -3739,7 +3739,13 @@ async def _is_offline_user_host(deps: FireDeps, host_id: str | None, exc: Except
         return False
     if deps.host_registry is not None and deps.host_registry.get(host_id) is not None:
         return False
-    host = await asyncio.to_thread(deps.host_store.get_host, host_id)
+    try:
+        host = await asyncio.to_thread(deps.host_store.get_host, host_id)
+    except Exception:
+        _logger.warning(
+            "scheduled fire: could not check whether host %s is offline", host_id, exc_info=True
+        )
+        return False
     return host is not None and host.sandbox_provider is None and not host_is_live(host)
 
 
