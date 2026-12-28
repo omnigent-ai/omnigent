@@ -3543,7 +3543,8 @@ async def _persist_external_permission_mode_change(
     identity_role = (
         PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None
     )
-    # A mode the server already recorded came from a picker switch; only its owner path pins flags.
+    # A mode already recorded as live (e.g. a picker switch) keeps stored flags;
+    # only the owner's picker pins them.
     if identity_role:
         if conv.labels.get(ROLE_PERMISSION_MODE_LABEL_KEY) == mode:
             merged_args = conv.terminal_launch_args
@@ -3637,7 +3638,8 @@ async def _persist_external_codex_approval_mode_change(
         ):
             raw_args = role_permission_args("codex-native", raw_mode)
 
-    # A mode the server already recorded came from a picker switch; only its owner path pins flags.
+    # A mode already recorded as live (e.g. a picker switch) keeps stored flags;
+    # only the owner's picker pins them.
     terminal_launch_args = conv.terminal_launch_args
     if raw_args is not None:
         if not isinstance(raw_args, list):

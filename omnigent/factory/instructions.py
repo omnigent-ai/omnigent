@@ -466,8 +466,8 @@ class FactoryInstructionsProvider:
                     )
                     if store is None:
                         raise conflict
-                    # Flags first, record last: a record never names flags narrower
-                    # than the stored ones.
+                    # Flags first, record last; stored flags wider than the record's applied_mode
+                    # never match, so a split or racing start re-resolves.
                     snapshot_args = conversation.terminal_launch_args
                     args_changed = args != snapshot_args
                     if args_changed and not store.set_labels_if_match(

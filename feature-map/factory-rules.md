@@ -85,10 +85,11 @@ kind an approval references become proposal cards only the owner can accept.
   selections and pending saves disable Start session. Saves recheck access and resources,
   reject stale settings with Reload. At each initialization, a role keeps its stored
   launch flags while the role's saved permission mode, or else the eligible project
-  default, matches the setting recorded at its last start; the record also notes the applied
-  mode. The owner's mode-picker switch inside the session lasts until that saved setting
-  changes; an admin's or an approval card's switch is live only. When it changes, or there is no record yet, the next start
-  applies the role's saved mode, then the eligible project default,
+  default, matches the setting recorded at its last start, and its stored flags are no
+  wider than the mode it applied. The owner's mode-picker switch inside the session lasts
+  until that saved setting changes; an admin's or an approval card's switch is live only.
+  When it changes, or there is no record yet, the next start applies the role's saved mode,
+  then the eligible project default,
   then the agent definition's harness-matched mode or launch settings, then the Factory
   default. A mode that skips approval is never used. An incompatible saved role mode or
   agent pin leaves the mode undecided until repaired. Team shows this saved order for a
