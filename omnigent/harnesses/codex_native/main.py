@@ -1867,10 +1867,8 @@ def _copy_rollout_with_cwd(
                 ) from exc
             record_type = record.get("type") if isinstance(record, dict) else None
             if record_type not in ("session_meta", "turn_context"):
-                # Historical record — write the original bytes back unchanged
-                # so message/tool bodies (and their incidental cwd mentions)
-                # are preserved exactly, including whitespace and key order,
-                # unless it replays a call id the model API would reject.
+                # Historical record: keep its original bytes, incidental cwd mentions
+                # included, unless it replays a call id the model API would reject.
                 replayable = (
                     _codex_rollout_record_with_replayable_call_ids(record)
                     if isinstance(record, dict)

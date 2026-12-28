@@ -204,13 +204,12 @@ def test_clone_codex_rollout_shortens_over_long_call_ids(
     assert result is not None
     clone_lines = result.read_text().splitlines()
     records = [json.loads(line) for line in clone_lines]
-    replayed_call_id = records[4]["payload"]["call_id"]
-    assert len(replayed_call_id) <= 64
-    assert records[5]["payload"]["call_id"] == replayed_call_id
-    assert [entry["call_id"] for entry in records[7]["payload"]["replacement_history"]] == [
-        replayed_call_id,
-        replayed_call_id,
+    replayed_call_ids = [
+        records[4]["payload"]["call_id"],
+        records[5]["payload"]["call_id"],
+        *(entry["call_id"] for entry in records[7]["payload"]["replacement_history"]),
     ]
+    assert replayed_call_ids == [_GEMINI_SIGNED_REPLAYED_CALL_ID] * 4
     assert records[4]["payload"]["arguments"] == long_call["arguments"]
     source_lines = source_rollout.read_text().splitlines()
     assert clone_lines[6] == source_lines[6], "a short call id's line must stay byte-identical"
@@ -722,12 +721,7 @@ def test_rollout_records_replay_arguments_at_the_limit_verbatim(compacted: bool)
 
 # Shaped like a Gemini call id that carries the call's thought signature.
 _GEMINI_SIGNED_CALL_ID = "call_0f3a9c2d__gsig_" + "Q" * 10_846
-
-
-def _replayable_call_id(call_id: str) -> str:
-    """Return the call id a rebuilt rollout replays for ``call_id``."""
-    call, _output = _replayed_function_calls("{}", call_id=call_id)
-    return call["call_id"]
+_GEMINI_SIGNED_REPLAYED_CALL_ID = "call_3756df8c85ff64cb75d7d7b41a319d46"
 
 
 @pytest.mark.parametrize("compacted", [False, True])
@@ -736,13 +730,12 @@ def test_rollout_records_replay_over_long_call_id_as_one_short_id(compacted: boo
     call, output = _replayed_function_calls(
         "{}", compacted=compacted, call_id=_GEMINI_SIGNED_CALL_ID
     )
-
-    assert len(call["call_id"]) <= 64
-    assert output["call_id"] == call["call_id"]
-    assert call["call_id"] == _replayable_call_id(_GEMINI_SIGNED_CALL_ID), (
-        "every rebuild must replay the same id"
+    other_call, _other_output = _replayed_function_calls(
+        "{}", compacted=compacted, call_id=_GEMINI_SIGNED_CALL_ID + "x"
     )
-    assert _replayable_call_id(_GEMINI_SIGNED_CALL_ID + "x") != call["call_id"]
+
+    assert call["call_id"] == output["call_id"] == _GEMINI_SIGNED_REPLAYED_CALL_ID
+    assert other_call["call_id"] != call["call_id"]
 
 
 @pytest.mark.parametrize("compacted", [False, True])
@@ -1729,10 +1722,14 @@ def test_rollout_records_replay_displaced_tool_output_next_to_its_call(
     assert replayed == expected
 
 
-@pytest.mark.parametrize("call_id", ["call_long", _GEMINI_SIGNED_CALL_ID])
+@pytest.mark.parametrize(
+    ("call_id", "replayed_call_id"),
+    [("call_long", "call_long"), (_GEMINI_SIGNED_CALL_ID, _GEMINI_SIGNED_REPLAYED_CALL_ID)],
+    ids=["short-id", "gemini-signed-id"],
+)
 @pytest.mark.parametrize("compactions", [1, 2])
 def test_rollout_records_replay_open_call_output_before_post_compaction_messages(
-    compactions: int, call_id: str
+    compactions: int, call_id: str, replayed_call_id: str
 ) -> None:
     """A call carried into a snapshot keeps its late output ahead of later messages."""
     history: list[dict[str, Any]] = [
@@ -1767,7 +1764,6 @@ def test_rollout_records_replay_open_call_output_before_post_compaction_messages
         *compacted["payload"]["replacement_history"],
         *(record["payload"] for record in records if record["type"] == "response_item"),
     ]
-    replayed_call_id = _replayable_call_id(call_id)
     assert [(payload["type"], payload.get("call_id")) for payload in replayed] == [
         ("message", None),
         ("function_call", replayed_call_id),
