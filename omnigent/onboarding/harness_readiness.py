@@ -311,9 +311,10 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         # A selected provider is what launches, so a GitHub token can't stand in for it.
         if copilot_backend() == COPILOT_BACKEND_PROVIDER:
             try:
-                return copilot_selected_provider() is not None
+                selected = copilot_selected_provider()
             except OmnigentError:
                 return False
+            return selected is not None and copilot_provider_locally_credentialed(selected)
         if copilot_github_token_configured() or any(
             os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS
         ):
@@ -451,6 +452,22 @@ def _provider_entry_locally_credentialed(
                 type(exc).__name__,
             )
     return False
+
+
+def copilot_provider_locally_credentialed(provider: ProviderEntry) -> bool:
+    """Whether Copilot could launch through *provider* on this host.
+
+    True when any of the provider's Copilot-compatible families resolves its credential
+    locally. Readiness is host-wide and cannot know an agent's model, so a missing
+    credential on one family must not block a model that launches through another.
+    Launch still picks the family by model and fails clearly if that one has no
+    credential, so an unpinned agent whose default family has none reads ready here
+    and fails on its first turn. No authentication command or network call runs.
+
+    :param provider: The key, gateway or local provider Copilot is pointed at.
+    :returns: ``True`` when a family's credential resolves locally.
+    """
+    return _provider_entry_locally_credentialed(provider, None, _SDK_UNUSABLE_PROVIDER_KINDS)
 
 
 def _family_provider_configured(harness: str) -> bool:
