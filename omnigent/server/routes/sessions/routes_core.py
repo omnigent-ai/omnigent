@@ -8,6 +8,8 @@ import dataclasses
 import functools
 import hashlib
 import json
+import math
+import numbers
 import re
 import secrets
 import time
@@ -159,6 +161,7 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
+from omnigent.server.project_session_cleanup import project_fence_options
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -384,6 +387,7 @@ from omnigent.stores.conversation_store import (
     BoundedSessionOwner,
     ConversationNotFoundError,
     SessionListCursor,
+    family_representative,
     muted_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -619,6 +623,14 @@ async def _require_role_sessions_stay(
         )
 
 
+def _heads_family(members: list[Conversation], session_id: str) -> bool:
+    """Whether *session_id* moves and pins the family *members* make up, by the listing rule."""
+    if not members:
+        return True
+    representative = family_representative(members, members[0].family_id or session_id)
+    return representative is not None and representative.id == session_id
+
+
 async def _refuse_role_project_move(
     request: Request,
     session_id: str,
@@ -645,8 +657,7 @@ async def _refuse_role_project_move(
         return None
     members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
     # The move path's own representative check, first as there, so a member gets that error.
-    active = [member for member in members if not member.archived]
-    if members and (active or members)[0].id != session_id:
+    if not _heads_family(members, session_id):
         raise OmnigentError(
             "Only the family representative can move or pin the family",
             code=ErrorCode.CONFLICT,
@@ -1018,9 +1029,18 @@ def _forget_unattended(done: asyncio.Task[Any]) -> None:
         )
 
 
-async def _finish_despite_cancellation[T](work: Coroutine[Any, Any, T], *, name: str) -> T:
-    """Await *work*, letting it run to its end if the request is cancelled."""
-    task = asyncio.create_task(work, name=name)
+async def _finish_despite_cancellation[T](
+    work: Coroutine[Any, Any, T], *, name: str, store: ConversationStore | None = None
+) -> T:
+    """Await *work*, letting it run to its end if the request is cancelled.
+
+    *store*, when given, starts the task (:meth:`ConversationStore.create_background_task`).
+    """
+    task = (
+        store.create_background_task(work, name=name)
+        if store is not None
+        else asyncio.create_task(work, name=name)
+    )
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -1069,6 +1089,41 @@ def _grant_continuation(permission_store: Any, session_id: str, grants: dict[str
     """Give *session_id* each of *grants* (grantee to level), in one worker call."""
     for user_id, level in grants.items():
         permission_store.grant(user_id, session_id, level)
+
+
+def _session_updates_rescan_interval_s(app_state: object) -> float:
+    """The ``WS /sessions/updates`` rescan cadence, from the optional hook.
+
+    A deployment may set ``app.state.session_updates_rescan_interval_s`` to a
+    callable returning seconds. Each open stream reads it before every rescan, so
+    it must be cheap and must not block, and a change applies without a restart.
+    A hook that raises, or returns anything but a positive finite number (a string
+    or a bool doesn't count), logs a warning and uses
+    ``_SESSION_UPDATES_RESCAN_INTERVAL_S``. A rescan slower than the heartbeat
+    interval still sends an idle stream's heartbeat on time.
+
+    :param app_state: The app's ``state``, e.g. ``websocket.app.state``.
+    :returns: The interval in seconds, e.g. ``4.0``.
+    """
+    from omnigent.server.routes import sessions as _sf
+
+    interval_fn = getattr(app_state, "session_updates_rescan_interval_s", None)
+    if interval_fn is None:
+        return _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+    try:
+        value = interval_fn()
+        # Only a number counts; float() would also take "5", b"5" or True.
+        is_number = isinstance(value, numbers.Real) and not isinstance(value, bool)
+        interval_s = float(value) if is_number else math.nan
+    except Exception:  # A deployment hook must not stop the stream.
+        _logger.warning(
+            "session_updates_rescan_interval_s raised; using the default", exc_info=True
+        )
+        return _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+    if not math.isfinite(interval_s) or interval_s <= 0:
+        _logger.warning("session_updates_rescan_interval_s returned %r; using the default", value)
+        return _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+    return interval_s
 
 
 def register_core_routes(
@@ -3427,6 +3482,9 @@ def register_core_routes(
                         parsed_metadata.sibling_source_id,
                         result.session_id,
                         user_id=user_id,
+                        **project_fence_options(
+                            getattr(request.app.state, "factory", None), user_id
+                        ),
                     )
                 await record_profile(
                     request, result.session_id, sandbox_profile, conversation_store
@@ -4925,11 +4983,29 @@ def register_core_routes(
                             await _emit_extension(snapshot=True)
 
         async def _ticker() -> None:
-            """Emit deltas / heartbeats on a fixed interval."""
-            while True:
-                from omnigent.server.routes import sessions as _sf
+            """Emit deltas / heartbeats each rescan interval.
 
-                await asyncio.sleep(_sf._SESSION_UPDATES_RESCAN_INTERVAL_S)
+            A rescan slower than the heartbeat interval also wakes when an idle
+            stream's heartbeat falls due before it, a heartbeat interval after the
+            last frame, and sends that heartbeat without reading any session, so a
+            client's liveness check doesn't drop the socket.
+            """
+            from omnigent.server.routes import sessions as _sf
+
+            while True:
+                wait_s = _session_updates_rescan_interval_s(websocket.app.state)
+                heartbeat_s = _sf._SESSION_UPDATES_HEARTBEAT_INTERVAL_S
+                if wait_s > heartbeat_s:
+                    rescan_at = time.monotonic() + wait_s
+                    while last_send_monotonic + heartbeat_s < rescan_at:
+                        await asyncio.sleep(
+                            max(last_send_monotonic + heartbeat_s - time.monotonic(), 0)
+                        )
+                        async with emit_lock:
+                            if time.monotonic() - last_send_monotonic >= heartbeat_s:
+                                await _send({"type": "heartbeat"})
+                    wait_s = max(rescan_at - time.monotonic(), 0)
+                await asyncio.sleep(wait_s)
                 async with emit_lock:
                     try:
                         await _emit_deltas()
@@ -5672,9 +5748,7 @@ def register_core_routes(
                 members = await asyncio.to_thread(
                     conversation_store.get_session_family, session_id
                 )
-                active = [member for member in members if not member.archived]
-                retained = active or members
-                if retained and retained[0].id == session_id:
+                if members and _heads_family(members, session_id):
                     family_pin_value = labels_to_set.pop(PINNED_LABEL_KEY)
                     if not family_pin_value:
                         labels_to_set[pinned_label_key(user_id)] = ""
@@ -6240,8 +6314,7 @@ def register_core_routes(
             )
             if family_pin_value is not None and (conv is None or conv.family_id is None):
                 raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
-            active = [member for member in members if not member.archived]
-            if members and (active or members)[0].id != session_id:
+            if not _heads_family(members, session_id):
                 raise OmnigentError(
                     "Only the family representative can move or pin the family",
                     code=ErrorCode.CONFLICT,
@@ -6306,6 +6379,7 @@ def register_core_routes(
                 session_id,
                 body.nest_source_id,
                 user_id=user_id,
+                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
             )
         # Revoke first; an incomplete metadata write cannot grant a launch mode.
         if launch_memory_mode is not None:
@@ -6677,7 +6751,10 @@ def register_core_routes(
             )
         if set_project:
             filed = await asyncio.to_thread(
-                conversation_store.set_conversation_project, session_id, body.project_id or None
+                conversation_store.set_conversation_project,
+                session_id,
+                body.project_id or None,
+                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
             )
             if not filed:
                 raise _session_not_found()
@@ -7694,6 +7771,7 @@ def register_core_routes(
                 continue_source=continue_source,
                 conversation_id=fork_id,
                 project_id=fork_project_id,
+                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
                 file_id_map=fork_file_id_map,
                 created_by=user_id,
                 side_chat_parent_id=source.id if body.side_chat else None,
@@ -8678,7 +8756,23 @@ def register_core_routes(
         # back) even if the request is cancelled, e.g. by a client disconnect,
         # so a cancellation never strands a half-made successor; meanwhile the
         # move guard refuses a retry.
-        return await _finish_despite_cancellation(move(), name=f"continue-{source.id}")
+        return await _finish_despite_cancellation(
+            move(), name=f"continue-{source.id}", store=conversation_store
+        )
+
+    async def _join_source_family(fork_id: str, source_id: str, user_id: str) -> None:
+        """Seat a role's replacement in its source's family, beside the role's workers."""
+        try:
+            await asyncio.to_thread(
+                conversation_store.set_session_nest, fork_id, source_id, user_id=user_id
+            )
+        except Exception:
+            # The replacement already holds the work; it then lists on its own.
+            _logger.warning(
+                "Replacement role session did not join its source's family",
+                exc_info=True,
+                extra={"session_id": source_id, "replacement_session_id": fork_id},
+            )
 
     async def replace_role_session(
         request: Request,
@@ -8737,6 +8831,8 @@ def register_core_routes(
                         source_agent=source_agent,
                     )
                     activity.session_id = fork_id
+                    if source.family_id is not None:
+                        await _join_source_family(fork_id, source.id, user_id)
                     try:
                         archived = await archive_session_for_person(request, user_id, source.id)
                     except Exception:

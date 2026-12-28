@@ -44,6 +44,7 @@ def _isolate_detection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     home = tmp_path / "gemini-home"
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(
         ga,
         "GEMINI_OAUTH_CRED_PATHS",
@@ -182,7 +183,7 @@ def test_keyring_login_detected_via_cli(monkeypatch: pytest.MonkeyPatch) -> None
     """A signed-in CLI detects a keyring login even when no token file exists."""
     seen_keys: list[str] = []
 
-    def _fake_logged_in(key: str, *, timeout: float) -> bool:
+    def _fake_logged_in(key: str, *, timeout: float, **kwargs: object) -> bool:
         seen_keys.append(key)
         return True
 
@@ -211,6 +212,30 @@ def test_omnigent_written_settings_json_is_not_a_login(
     assert ga.gemini_login_detected() is False
 
 
+def test_macos_keyring_readiness_rejects_login_only_available_in_real_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", harness_cli_logged_in)
+    monkeypatch.setattr(harness_install, "_LOGIN_PROBE_CACHE", {})
+    monkeypatch.setattr(harness_install, "resolve_cli_binary", lambda name: "/mock/bin/agy")
+    real = tmp_path / ".gemini"
+    real.mkdir()
+    (real / "antigravity-unified-session").touch()
+
+    def probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv == ["/mock/bin/agy", "models"]:
+            return subprocess.CompletedProcess(argv, 0)
+        isolated = Path(argv[1].removeprefix("--gemini_dir="))
+        assert isolated != real
+        assert (isolated / "antigravity-unified-session").is_file()
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(harness_install, "run_isolated", probe)
+    assert harness_cli_logged_in("gemini")
+    assert not ga.gemini_login_detected()
+
+
 @pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 @pytest.mark.parametrize("outcome", ["success", "failure", "timeout", "missing"])
 def test_keyring_login_uses_bounded_cli_probe(
@@ -231,8 +256,14 @@ def test_keyring_login_uses_bounded_cli_probe(
     monkeypatch.setattr(harness_install, "run_isolated", run)
 
     assert ga.gemini_login_detected() is (outcome == "success")
+    args = ["/mock/bin/agy", "models"]
+    if platform == "darwin":
+        flag = run.call_args.args[0][1]
+        assert flag.startswith("--gemini_dir=")
+        assert not Path(flag.split("=", 1)[1]).exists()
+        args.insert(1, flag)
     run.assert_called_once_with(
-        ["/mock/bin/agy", "models"],
+        args,
         timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -348,7 +379,7 @@ def test_cli_fallback_failure_reads_as_no_credential(
     turn a probe failure into a crashed readiness poll.
     """
 
-    def _raise(key: str, *, timeout: float) -> bool:
+    def _raise(key: str, *, timeout: float, **kwargs: object) -> bool:
         raise error
 
     monkeypatch.setattr(harness_install, "harness_cli_logged_in", _raise)
