@@ -83,7 +83,7 @@ function measureTextarea(
   ta: HTMLTextAreaElement,
   maxRows: number,
   onGrowth?: (px: number) => void,
-  edit?: "append" | "replace",
+  edit?: "append" | "replace" | "unchanged",
 ): string | null {
   // Pinning the wrapper or hiding overflow can already clamp the scroll offset.
   const restoreScrollTop = ta.scrollTop;
@@ -102,7 +102,8 @@ function measureTextarea(
   let growth = 0;
   let sizedBox: string | null = null;
   try {
-    if (edit !== "append") {
+    // Unchanged text (a maxRows change) keeps the old skip: the content height is the same.
+    if (edit !== "append" && edit !== "unchanged") {
       restoreAncestorScrollTops = cacheAncestorScrollTops(ta);
       ta.style.height = "auto";
     }
@@ -117,7 +118,9 @@ function measureTextarea(
       // A resize alone must leave a scrolled-up reader where they were.
       const bottom = maxScrollTop(ta);
       ta.scrollTop =
-        edit && bottom > 0 && hasFocusedEndCaret(ta) ? bottom : Math.min(restoreScrollTop, bottom);
+        edit && edit !== "unchanged" && bottom > 0 && hasFocusedEndCaret(ta)
+          ? bottom
+          : Math.min(restoreScrollTop, bottom);
       // Layout is clean here, so reading the box costs nothing.
       sizedBox = boxKey(getComputedStyle(ta));
       if (restoreAncestorScrollTops) {
@@ -210,15 +213,16 @@ export function useAutoGrowTextarea(
     if (!ta || !isComposerTextarea(ta)) return;
 
     // Fresh textareas and placeholders need a full measure even on append.
-    const valueChanged = ta === measuredRef.current && value !== prev;
-    const editKind = prev !== "" && value.startsWith(prev) ? "append" : "replace";
+    const editKind =
+      ta !== measuredRef.current
+        ? undefined
+        : value === prev
+          ? "unchanged"
+          : prev !== "" && value.startsWith(prev)
+            ? "append"
+            : "replace";
     measuredRef.current = ta;
-    sizedBoxRef.current = measureTextarea(
-      ta,
-      maxRows,
-      onGrowthRef.current,
-      valueChanged ? editKind : undefined,
-    );
+    sizedBoxRef.current = measureTextarea(ta, maxRows, onGrowthRef.current, editKind);
   }, [ref, value, maxRows]);
 
   // One observer per element, so a 0-height mount recovers once layout settles. Newly

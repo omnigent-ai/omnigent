@@ -29,9 +29,17 @@ function stubScrollHeight(el: HTMLElement, px: number): void {
   });
 }
 
-function Harness({ value, onGrowth }: { value: string; onGrowth?: (px: number) => void }) {
+function Harness({
+  value,
+  onGrowth,
+  maxRows = 10,
+}: {
+  value: string;
+  onGrowth?: (px: number) => void;
+  maxRows?: number;
+}) {
   const ref = useRef<HTMLTextAreaElement>(null);
-  useAutoGrowTextarea(ref, value, 10, onGrowth);
+  useAutoGrowTextarea(ref, value, maxRows, onGrowth);
   // Inline line-height/padding so getComputedStyle returns real numbers
   // (jsdom reflects inline styles), letting the maxHeight math run. The
   // wrapper mirrors both composers, where the textarea sits in a box of its
@@ -548,6 +556,31 @@ describe("useAutoGrowTextarea", () => {
     roCallback?.([], {} as ResizeObserver);
     expect(ta.style.height).toBe("40px");
     expect(parentScrollTop).toBe(150);
+  });
+
+  it("keeps a scrolled-up draft in place when only maxRows changes", () => {
+    const { ta, rerender } = renderCappedDraft();
+    let collapses = 0;
+    // Simulate Gecko dropping the offset if the textarea collapses to measure.
+    Object.defineProperty(ta, "scrollHeight", {
+      configurable: true,
+      get: () => {
+        if (ta.style.height === "auto") {
+          collapses++;
+          ta.scrollTop = 0;
+        }
+        return 800;
+      },
+    });
+
+    // A quote added above the composer lowers maxRows; removing it raises it back.
+    rerender(<Harness value="long draft" maxRows={8} />);
+    expect(ta.style.height).toBe("160px");
+    expect(ta.scrollTop).toBe(120);
+    rerender(<Harness value="long draft" maxRows={10} />);
+    expect(ta.style.height).toBe("200px");
+    expect(ta.scrollTop).toBe(120);
+    expect(collapses).toBe(0);
   });
 
   it("skips style.height = auto collapse when text is appending", () => {
