@@ -8918,8 +8918,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._profile_label_session(
             metadata, operation="record_cleared_runner_receipt"
         ) as labels:
+            # A current read: the plain project read above fixes a MySQL snapshot, and a
+            # start going pending commits under the conversation lock, not this one.
             stored = _fetch_labels(
-                labels, meta.id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY, STARTUP_LABEL)
+                labels,
+                meta.id,
+                keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY, STARTUP_LABEL),
+                for_update=True,
             )
             previous = stored.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
             withdrawn = previous is not None and not is_live_cleared_runner_receipt(previous)

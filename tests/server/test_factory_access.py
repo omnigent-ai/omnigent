@@ -859,6 +859,39 @@ async def _receipt_project(
 
 
 @pytest.mark.asyncio
+async def test_cleared_runner_receipt_reads_its_labels_as_a_current_read(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """A placement locks the receipt and startup labels it decides from, so a MySQL
+    snapshot can't hide a start gone pending. Compiled for MySQL only: SQLite runs none."""
+    from sqlalchemy.dialects import mysql
+    from sqlalchemy.orm import Session
+
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+        has_cleared_runner_receipt,
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    project_id, host_id, _ = await _receipt_project(db_uri, tmp_path, "owner-on", store)
+    session_id = store.create_conversation(project_id=project_id).id
+    reads: list[str] = []
+
+    def record_receipt_read(execution) -> None:
+        keys = (execution.parameters or {}).get("keys", ())
+        if execution.is_select and PROJECT_CLEANUP_CLEARED_LABEL_KEY in keys:
+            reads.append(str(execution.statement.compile(dialect=mysql.dialect())))
+
+    sa.event.listen(Session, "do_orm_execute", record_receipt_read)
+    try:
+        store.set_host_id(session_id, host_id, "/work")
+    finally:
+        sa.event.remove(Session, "do_orm_execute", record_receipt_read)
+    assert reads and all(sql.endswith("FOR UPDATE") for sql in reads), reads
+    assert has_cleared_runner_receipt(store.get_conversation(session_id))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["gate-off", "owner-off", "owner-on"])
 async def test_cleared_runner_receipts_record_in_each_sites_transaction(
     runtime_init: None, db_uri: str, tmp_path: Path, state: str
