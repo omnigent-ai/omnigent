@@ -28,6 +28,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 #: Generic config writes ignore a client-supplied value and keep the stored one.
 FACTORY_CONFIG_KEY = "factory"
 PROJECT_FILES_DELETING = "files_deleting"
+PROJECT_SESSION_CLEANUP_STARTED = "session_cleanup_started"
 # Kept outside the seal so membership changes need no encryption key.
 APPROVAL_MEMBERSHIP = "factory_approval_membership"
 

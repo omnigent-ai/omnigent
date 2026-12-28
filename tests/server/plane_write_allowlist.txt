@@ -546,6 +546,9 @@ POST /v1/sessions/{source_id}/fork [omnigent.server.routes.sessions.routes_core:
 POST /v1/sessions/{source_id}/fork [omnigent.server.routes.sessions.routes_core:register_core_routes.fork_session] | omnigent.stores.scheduled_task_store.sqlalchemy_store:_purge_finished_deleted_task | scheduled_tasks
 PUT /v1/projects/order [omnigent.server.routes.projects:create_projects_router.save_project_order] | omnigent.db.preference_rows:upsert_preference_row | preferences
 PUT /v1/projects/order [omnigent.server.routes.projects:create_projects_router.save_project_order] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.save_order.write | preferences
+PUT /v1/projects/{project_id}/connections/rules/{rule_id}/reply-settings [omnigent.factory.beta.connection_rule_reads:add_routes.put_connection_rule_reply_settings] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
+PUT /v1/projects/{project_id}/connections/rules/{rule_id}/reply-settings [omnigent.factory.beta.connection_rule_reads:add_routes.put_connection_rule_reply_settings] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
+PUT /v1/projects/{project_id}/connections/rules/{rule_id}/reply-settings [omnigent.factory.beta.connection_rule_reads:add_routes.put_connection_rule_reply_settings] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 PUT /v1/projects/{project_id}/factory [omnigent.factory.module:create_factory_router.set_factory] | omnigent.factory.identity_store:insert_lead_if_missing | project_identities
 PUT /v1/projects/{project_id}/factory [omnigent.factory.module:create_factory_router.set_factory] | omnigent.factory.project_settings:SqlAlchemyFactorySettingsStore.update.write | projects
 PUT /v1/projects/{project_id}/factory [omnigent.factory.module:create_factory_router.set_factory] | omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.create_user_agent.write | agents
@@ -569,6 +572,9 @@ PUT /v1/projects/{project_id}/kpis [omnigent.factory.beta.kpis:add_routes.replac
 PUT /v1/projects/{project_id}/kpis [omnigent.factory.beta.kpis:add_routes.replace] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 PUT /v1/projects/{project_id}/memory/entry [omnigent.factory.beta.routes:memory_routes.memory_write] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 PUT /v1/projects/{project_id}/memory/entry [omnigent.factory.beta.routes:memory_routes.memory_write] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
+PUT /v1/projects/{project_id}/slack/links/{binding_id}/reply-settings [omnigent.factory.beta.slack_link:add_routes.put_slack_reply_settings] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
+PUT /v1/projects/{project_id}/slack/links/{binding_id}/reply-settings [omnigent.factory.beta.slack_link:add_routes.put_slack_reply_settings] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
+PUT /v1/projects/{project_id}/slack/links/{binding_id}/reply-settings [omnigent.factory.beta.slack_link:add_routes.put_slack_reply_settings] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 PUT /v1/sessions/{session_id}/codex_goal [omnigent.server.routes.codex.sessions:register_codex_session_routes.set_codex_goal] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.clear_runner_liveness.write | omnigent_conversation_metadata[project_id]
 PUT /v1/sessions/{session_id}/codex_goal [omnigent.server.routes.codex.sessions:register_codex_session_routes.set_codex_goal] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.replace_runner_id.write | omnigent_conversation_metadata[project_id]
 PUT /v1/sessions/{session_id}/codex_goal [omnigent.server.routes.codex.sessions:register_codex_session_routes.set_codex_goal] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.update_conversation_with_changes.update_metadata | omnigent_conversation_metadata[project_id]
@@ -578,6 +584,7 @@ PUT /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem
 PUT /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem/{relative_path:path} [omnigent.server.routes.sessions.routes_resources:register_resources_routes.write_environment_file] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.update_conversation_with_changes.update_metadata | omnigent_conversation_metadata[project_id]
 PUT /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem/{relative_path:path} [omnigent.server.routes.sessions.routes_resources:register_resources_routes.write_environment_file] | omnigent.stores.scheduled_task_store.sqlalchemy_store:_purge_finished_deleted_task | scheduled_tasks
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.acquire_lease.write | beta_factory_queue
+worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_event.write | project_tickets
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_ticket_events
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_tickets
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:_append | project_ticket_events
@@ -623,6 +630,7 @@ worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.s
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.sweep_claims.write | beta_factory_docs
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.identity_store:SqlAlchemyProjectIdentityStore.release_active_session.write | project_identities
+worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_event.write | project_tickets
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_ticket_events
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_tickets
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.ticket_store:_append | project_ticket_events

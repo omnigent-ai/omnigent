@@ -23,13 +23,10 @@ export function factoryWatcherMessage(
   provider: VerifiedScheduledTaskManagedBy["provider"],
   readOnly = false,
 ): string {
-  const subject =
-    provider === "slack" ? "Slack link" : `${triggerServiceName(provider)} connection`;
+  const subject = `${triggerServiceName(provider)} connection`;
   return (
     `This automation is run by the project's ${subject}. ` +
-    (readOnly
-      ? ASK_PROJECT_OWNER
-      : `Use Connections to pause, resume, repair or ${provider === "slack" ? "unlink" : "disconnect"} it.`)
+    (readOnly ? ASK_PROJECT_OWNER : "Use Connections to pause, resume, repair or disconnect it.")
   );
 }
 
@@ -69,6 +66,7 @@ export function factoryWatcherValue(task?: ScheduledTask | null) {
   }
   return {
     ...value,
+    managedBy,
     lock: value.restricted
       ? {
           message: value.message,

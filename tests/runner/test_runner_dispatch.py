@@ -2608,6 +2608,79 @@ def test_build_spawn_env_applies_model_override(
     assert unknown["OMNIGENT_CLIENT_SURFACE"] == "unknown"
 
 
+@pytest.mark.parametrize(
+    ("override", "wire_model"),
+    [("sonnet", "claude-sonnet-4-6"), ("vendor/unlisted-model", "vendor/unlisted-model")],
+    ids=["provider-alias", "unknown-concrete-id"],
+)
+async def test_copilot_model_override_reaches_the_sdk_as_the_providers_model_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str, wire_model: str
+) -> None:
+    """``/model <alias>`` on a compatible provider sends the concrete model id.
+
+    Drives the runner's spawn env and the turn request through the harness
+    adapter into the SDK session: the alias must resolve in the spawn env and
+    survive the per-turn override, while an id the provider does not alias is
+    sent unchanged.
+    """
+    from unittest.mock import AsyncMock
+
+    from omnigent.inner.copilot_harness import _build_copilot_executor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload, TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+    from omnigent.spec.types import ProviderAuth
+    from tests.inner.test_copilot_executor import _ev, _install_fake_copilot
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    (tmp_path / "config.yaml").write_text(
+        "providers:\n"
+        "  router:\n"
+        "    kind: gateway\n"
+        "    anthropic:\n"
+        "      base_url: https://llm.example.com\n"
+        "      api_key_ref: env:ROUTER_KEY\n"
+        "      models:\n"
+        "        default: sonnet\n"
+        "        sonnet: claude-sonnet-4-6\n"
+        "    openai:\n"
+        "      base_url: https://llm.example.com/v1\n"
+        "      api_key_ref: env:ROUTER_KEY\n"
+    )
+    state = _install_fake_copilot(monkeypatch, [[_ev("ASSISTANT_MESSAGE", content="ok")]])
+    spec = AgentSpec(
+        spec_version=1,
+        name="x",
+        executor=ExecutorSpec(
+            type="omnigent", config={"harness": "copilot"}, auth=ProviderAuth(name="router")
+        ),
+    )
+    env = _build_spawn_env_from_spec(spec, "copilot", model_override=override)
+    assert env is not None
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    adapter = ExecutorAdapter(executor_factory=_build_copilot_executor, harness_label="Copilot")
+    ctx = TurnContext(
+        response_id="resp_alias", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+    )
+    monkeypatch.setattr(
+        ctx,
+        "evaluate_policy",
+        AsyncMock(return_value=PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")),
+    )
+    try:
+        await adapter.run_turn(
+            CreateResponseRequest(model="x", input="hi", model_override=override), ctx
+        )
+    finally:
+        await adapter.on_shutdown()
+    assert env["HARNESS_COPILOT_MODEL"] == wire_model
+    assert [kwargs["model"] for kwargs in state["create_kwargs"]] == [wire_model]
+
+
 def test_build_spawn_env_routes_hermes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The dispatch chain routes ``hermes`` to its builder.
 
@@ -16791,6 +16864,82 @@ async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monke
     assert "mcp__tracker__ping" in after_legacy and "mcp__tracker__ping" in after_old_server
     assert "sys_advise_models" not in after_old_server
     assert len(discoveries) > discoveries_before_flip
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness", "stream"), [("claude-sdk", False), ("claude-sdk", True), ("pi", False)]
+)
+async def test_claude_sdk_turns_add_only_the_sdk_part_of_the_saved_text(harness, stream):
+    """The init's SDK part follows a claude-sdk session's instructions; nothing else does.
+
+    Without that part, as with Factory off, every harness gets what it does on main.
+    """
+    from omnigent.entities import Conversation
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PAYLOAD_KEY,
+        build_runner_session_init_payload,
+    )
+    from omnigent.runner.session_instructions import forget_session_instructions
+    from omnigent.runtime.prompt import build_instructions
+    from omnigent.server.fork_environment_instructions import FORK_ENVIRONMENT_INSTRUCTIONS
+
+    sid = f"conv_sdk_part_{harness}_{stream}"
+    spec = AgentSpec(
+        spec_version=1,
+        name="role",
+        instructions="Review the change.",
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+    )
+
+    async def resolver(agent_id, session_id=None):
+        return spec
+
+    recording = _RecordingHarnessClient(_INSTRUCTION_WARN_CHUNKS)
+    app = create_runner_app(
+        process_manager=cast(HarnessProcessManager, _FakeProcessManager(recording)),
+        spec_resolver=resolver,
+        server_client=NullServerClient(),
+    )
+    conv = Conversation(
+        id=sid,
+        agent_id="ag_role",
+        runner_id="runner_test",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=sid,
+    )
+
+    async def turn(http: Any, **saved: str) -> str:
+        """Initialize the session with the *saved* text, then run one turn."""
+        payload = build_runner_session_init_payload(conv, server_version="t")
+        payload[SESSION_INIT_PAYLOAD_KEY].update(saved)
+        response = await http.post("/v1/sessions", json=payload)
+        assert response.status_code in (200, 201), response.text
+        response = await http.post(
+            f"/v1/sessions/{sid}/events?stream={str(stream).lower()}",
+            json={"type": "message", "role": "user", "agent_id": "ag_role", "harness": harness},
+        )
+        assert response.status_code == (200 if stream else 202), response.text
+        if not stream:
+            await _await_bg_turn_task(sid)
+        return recording.posted_bodies[-1]["instructions"]
+
+    factory_text = "## Factory project notice\nShip weekly."
+    try:
+        async with _runner_test_client(app) as http:
+            with_part = await turn(
+                http,
+                session_instructions=f"{FORK_ENVIRONMENT_INSTRUCTIONS}\n\n{factory_text}",
+                sdk_session_instructions=factory_text,
+            )
+            # Factory off, or an older server: the init carries no SDK part.
+            without_part = await turn(http, session_instructions=FORK_ENVIRONMENT_INSTRUCTIONS)
+    finally:
+        forget_session_instructions(sid)
+    on_main = build_instructions(spec, None, [])
+    assert with_part == (f"{on_main}\n\n{factory_text}" if harness == "claude-sdk" else on_main)
+    assert without_part == on_main
 
 
 @pytest.mark.asyncio

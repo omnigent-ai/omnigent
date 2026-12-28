@@ -106,6 +106,7 @@ class Feature(StrEnum):
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_AGENT_ROLE_MENTIONS = "factory_agent_role_mentions"
+    FACTORY_UNDELIVERED_NOTICES = "factory_undelivered_notices"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_TICKET_ACTIVITY_FORWARD = "factory_ticket_activity_forward"
@@ -805,6 +806,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         follows=Feature.FACTORY,
     ),
     FeatureDefinition(
+        feature=Feature.FACTORY_UNDELIVERED_NOTICES,
+        description="Show confirmed missed role notifications on tickets and in router digests",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY_OUTBOX_ELECTION,
         description="Elect a timed notification scanner where replicas can save remote turns",
         owner="server",
@@ -1147,6 +1155,21 @@ def github_etag_reads_stamp() -> bool | None:
         return current().enabled(Feature.GITHUB_ETAG_READS)
     except Exception:  # off is the safe side: it adds no calls
         _logger.warning("Couldn't read github_etag_reads; stamping off", exc_info=True)
+        return False
+
+
+def working_copy_snapshot_stamp() -> bool | None:
+    """
+    Whether ``working_copy_snapshot`` is on right now, stamped on the workspace calls that
+    read snapshots. ``None`` outside a server; a failing provider stamps off, the default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.WORKING_COPY_SNAPSHOT)
+    except Exception:  # off is the safe side: the host then keeps its own flag
+        _logger.warning("Couldn't read working_copy_snapshot; stamping off", exc_info=True)
         return False
 
 
