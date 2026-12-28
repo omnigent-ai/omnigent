@@ -788,15 +788,41 @@ def test_reconnect_with_rotated_host_id_repoints_bound_conversations(
     )
 
 
+def _scheduled_task_store(db_uri: str) -> Any:
+    """A scheduled-task store over the test database that accepts host pins."""
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+        SqlAlchemyScheduledTaskStore,
+    )
+
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)
+    return tasks
+
+
+def _create_pinned_task(
+    tasks: Any, user_id: str | None, host_id: str, *, task_id: str | None = None, **fields: Any
+) -> str:
+    """Create a daily task owned by *user_id* and pinned to *host_id*; returns its id."""
+    fields.setdefault("rrule", "FREQ=DAILY;BYHOUR=9;BYMINUTE=0")
+    task = tasks.create(
+        scheduled_task_id=task_id or uuid.uuid4().hex,
+        name="Nightly triage",
+        prompt="Triage the inbox",
+        user_id=user_id,
+        agent_id=uuid.uuid4().hex,
+        timezone="UTC",
+        host_id=host_id,
+        **fields,
+    )
+    return task.id
+
+
 def test_reconnect_with_rotated_host_id_repoints_pinned_scheduled_tasks(
     host_store: HostStore, db_uri: str
 ) -> None:
     """A machine that lost its identity file keeps its automations and timers on reconnect."""
     from omnigent.server.scheduled.fire import _require_pinned_host
     from omnigent.server.scheduled.schedule import timer_rule
-    from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
-        SqlAlchemyScheduledTaskStore,
-    )
 
     old_host_id, new_host_id = uuid.uuid4().hex, uuid.uuid4().hex
     owner = "dana@example.com"
@@ -804,22 +830,10 @@ def test_reconnect_with_rotated_host_id_repoints_pinned_scheduled_tasks(
     conversation = SqlAlchemyConversationStore(db_uri).create_conversation(
         host_id=old_host_id, workspace="/work/proj"
     )
-    tasks = SqlAlchemyScheduledTaskStore(db_uri)
-    tasks.configure_dispatch(True)
+    tasks = _scheduled_task_store(db_uri)
 
     def pinned(user_id: str | None, **fields: Any) -> str:
-        fields.setdefault("rrule", "FREQ=DAILY;BYHOUR=9;BYMINUTE=0")
-        task = tasks.create(
-            scheduled_task_id=uuid.uuid4().hex,
-            name="Nightly triage",
-            prompt="Triage the inbox",
-            user_id=user_id,
-            agent_id=uuid.uuid4().hex,
-            timezone="UTC",
-            host_id=old_host_id,
-            **fields,
-        )
-        return task.id
+        return _create_pinned_task(tasks, user_id, old_host_id, **fields)
 
     automation = pinned(owner)
     ownerless = pinned(None)
@@ -847,11 +861,59 @@ def test_reconnect_with_rotated_host_id_repoints_pinned_scheduled_tasks(
         host = _require_pinned_host(
             host_store.get_host(task.host_id),
             task.user_id,
-            rotated.account_generation,
+            task.account_generation,
             task.host_id,
         )
         assert host.host_id == new_host_id
     assert tasks.get(foreign).host_id == old_host_id
+
+
+@pytest.mark.parametrize(
+    ("scan_budget", "moved", "ownerless_moved"),
+    [(100, 5, True), (3, 3, False)],
+    ids=["within_budget", "stops_at_budget"],
+)
+def test_rotated_host_moves_its_tasks_in_bounded_pages(
+    host_store: HostStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    scan_budget: int,
+    moved: int,
+    ownerless_moved: bool,
+) -> None:
+    """A rotation reads tasks in capped pages, writes them by key, and stops at its budget."""
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr("omnigent.stores.host_store._ROTATION_TASK_PAGE_SIZE", 2)
+    monkeypatch.setattr("omnigent.stores.host_store._ROTATION_TASK_SCAN_BUDGET", scan_budget)
+    old_host_id, other_host_id, new_host_id = (uuid.uuid4().hex for _ in range(3))
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    tasks = _scheduled_task_store(db_uri)
+    # Ids rise in creation order, so the scan reads the five pinned tasks first.
+    task_ids = [f"{index:02x}{uuid.uuid4().hex[2:]}" for index in range(6)]
+    owned = [_create_pinned_task(tasks, owner, old_host_id, task_id=tid) for tid in task_ids[:5]]
+    elsewhere = _create_pinned_task(tasks, owner, other_host_id, task_id=task_ids[5])
+    ownerless = _create_pinned_task(tasks, None, old_host_id)
+
+    with recorded_statements(engines=[host_store._engine]) as statements:
+        host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    owned_hosts = [tasks.get(task_id).host_id for task_id in owned]
+    assert owned_hosts.count(new_host_id) == moved
+    assert owned_hosts.count(old_host_id) == 5 - moved
+    assert tasks.get(elsewhere).host_id == other_host_id
+    assert tasks.get(ownerless).host_id == (new_host_id if ownerless_moved else old_host_id)
+    task_statements = [sql for sql in statements if "scheduled_tasks" in sql]
+    reads = [sql for sql in task_statements if sql.lstrip().startswith("SELECT")]
+    writes = [sql for sql in task_statements if sql.lstrip().startswith("UPDATE")]
+    assert reads and all("LIMIT" in sql for sql in reads)
+    assert writes and all(re.search(r"scheduled_tasks\.id IN", sql) for sql in writes)
+    # Six owned rows in pages of two plus one owner-less page, or two pages up to the budget.
+    assert len(reads) == (4 + 1 if ownerless_moved else 2)
+    stopped = [record for record in caplog.records if "stopped after examining" in record.message]
+    assert bool(stopped) is not ownerless_moved
 
 
 def test_reown_host_id_across_owner_change_preserves_conversation_binding(

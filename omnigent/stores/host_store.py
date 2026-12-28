@@ -64,6 +64,10 @@ HOST_LIVENESS_TTL_S = 90
 
 # Expire recovery ownership after a minute without renewal.
 _MANAGED_RECOVERY_LEASE_S = 60
+# A host-id rotation reads its owner's scheduled tasks in pages of this many rows,
+# examines at most the budget in total, and leaves any task past it on the old id.
+_ROTATION_TASK_PAGE_SIZE = 500
+_ROTATION_TASK_SCAN_BUDGET = 10_000
 # Lifecycle lease kinds, keyed by host: a sandbox relaunch, or an in-place resume.
 MANAGED_RECOVERY_LEASE = "recovery"
 MANAGED_RESUME_LEASE = "resume"
@@ -689,25 +693,81 @@ class HostStore:
             )
             session.flush()
 
-        # A task's run only accepts a host its owner owns, so this owner's tasks are all
-        # that can be pinned here; owner-less tasks come from servers without accounts.
-        # One UPDATE per owner value keeps each on the (workspace_id, user_id) index.
-        for task_owner in (
-            SqlScheduledTask.user_id == user_id,
-            SqlScheduledTask.user_id.is_(None),
-        ):
-            session.execute(
-                update(SqlScheduledTask)
-                .where(
-                    SqlScheduledTask.workspace_id == current_workspace_id(),
-                    task_owner,
-                    SqlScheduledTask.host_id == old_host_id,
-                )
-                .values(host_id=new_host_id)
-            )
-        session.flush()
-
+        HostStore._repoint_rotated_scheduled_tasks(
+            session, user_id=user_id, old_host_id=old_host_id, new_host_id=new_host_id
+        )
         return new_row
+
+    @staticmethod
+    def _repoint_rotated_scheduled_tasks(
+        session: Session, *, user_id: str | None, old_host_id: str, new_host_id: str
+    ) -> None:
+        """Move the scheduled tasks pinned to a rotated host onto its new host_id.
+
+        A task's run only accepts a host its owner owns, so only this owner's tasks
+        and owner-less ones (from servers without accounts) can be pinned here. Each
+        owner value is read in keyset pages on its (workspace_id, user_id) index,
+        filtered by host here, and written by primary key. At most
+        ``_ROTATION_TASK_SCAN_BUDGET`` rows are examined; tasks past that stay on the
+        old id and fail as before.
+
+        :param session: The rotation's active session.
+        :param user_id: The host's owner, or ``None`` for an owner-less host.
+        :param old_host_id: The host_id being retired, e.g. ``"3f2a..."``.
+        :param new_host_id: The host_id the host reconnected with.
+        """
+        dialect_name = session.get_bind().dialect.name
+        workspace_id = current_workspace_id()
+        sort_key = (SqlScheduledTask.created_at, SqlScheduledTask.id)
+        owners = (user_id, None) if user_id is not None else (None,)
+        examined = 0
+        for owner in owners:
+            owner_match = (
+                SqlScheduledTask.user_id.is_(None)
+                if owner is None
+                else SqlScheduledTask.user_id == owner
+            )
+            cursor: tuple[int, str] | None = None
+            while True:
+                page_limit = min(_ROTATION_TASK_PAGE_SIZE, _ROTATION_TASK_SCAN_BUDGET - examined)
+                if page_limit <= 0:
+                    _logger.warning(
+                        "host %s rotated to %s: stopped after examining %d scheduled tasks; "
+                        "any later task pinned to the old host id stays there",
+                        old_host_id,
+                        new_host_id,
+                        examined,
+                    )
+                    return
+                page_query = (
+                    select(
+                        SqlScheduledTask.created_at,
+                        SqlScheduledTask.id,
+                        SqlScheduledTask.host_id,
+                    )
+                    .where(SqlScheduledTask.workspace_id == workspace_id, owner_match)
+                    .order_by(*sort_key)
+                    .limit(page_limit)
+                )
+                if cursor is not None:
+                    page_query = page_query.where(keyset_after(dialect_name, sort_key, cursor))
+                page = session.execute(page_query).all()
+                examined += len(page)
+                pinned_ids = sorted(row.id for row in page if row.host_id == old_host_id)
+                if pinned_ids:
+                    session.execute(
+                        update(SqlScheduledTask)
+                        .where(
+                            SqlScheduledTask.workspace_id == workspace_id,
+                            SqlScheduledTask.id.in_(pinned_ids),
+                            SqlScheduledTask.host_id == old_host_id,
+                        )
+                        .values(host_id=new_host_id)
+                    )
+                if len(page) < page_limit:
+                    break
+                cursor = (page[-1].created_at, page[-1].id)
+        session.flush()
 
     def _reown_host_id(
         self,
