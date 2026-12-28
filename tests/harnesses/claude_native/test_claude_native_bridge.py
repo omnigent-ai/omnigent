@@ -20472,15 +20472,74 @@ def test_sandboxed_bridge_stays_confined_when_its_bridge_files_are_replaced(
     assert read_transcript_path(bridge_dir) is None
 
 
-def test_sandboxed_cursor_fingerprint_does_not_read_through_a_symlink(tmp_path: Path) -> None:
-    from omnigent.harnesses.claude_native.forwarder import _jsonl_cursor_fingerprint
+# Two turns, then a prompt continuing from the first reply, as a ``/rewind`` leaves them.
+_REWOUND_TRANSCRIPT = "".join(
+    json.dumps({"type": kind, "uuid": uuid, "parentUuid": parent, "message": message}) + "\n"
+    for kind, uuid, parent, message in (
+        ("user", "p1", None, {"role": "user", "content": "first"}),
+        (
+            "assistant",
+            "a1",
+            "p1",
+            {"role": "assistant", "content": [{"type": "text", "text": "x"}]},
+        ),
+        ("user", "p2", "a1", {"role": "user", "content": "second"}),
+        (
+            "assistant",
+            "a2",
+            "p2",
+            {"role": "assistant", "content": [{"type": "text", "text": "y"}]},
+        ),
+        ("user", "p3", "a1", {"role": "user", "content": "second, reworded"}),
+    )
+)
+
+
+@pytest.mark.parametrize(
+    "reader",
+    ["cursor-fingerprint", "poll-snapshot", "rewind-examined-end", "rewind-branched-prompt"],
+)
+def test_sandboxed_transcript_readers_do_not_read_through_a_symlink(
+    tmp_path: Path, reader: str
+) -> None:
+    from omnigent.harnesses.claude_native import forwarder, rewind
 
     _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    outside.write_text(_REWOUND_TRANSCRIPT, encoding="utf-8")
     link = root / "session-1.jsonl"
     link.symlink_to(outside)
-    assert _jsonl_cursor_fingerprint(link, 10) is not None
+    # Each reader, and what it returns when its read is refused.
+    readers: dict[str, tuple[Callable[[Path | None], object], object]] = {
+        "cursor-fingerprint": (
+            lambda root: forwarder._jsonl_cursor_fingerprint(link, 10, transcript_root=root),
+            None,
+        ),
+        "poll-snapshot": (
+            lambda root: forwarder._poll_snapshot(tmp_path / "hooks.jsonl", link, root)[1],
+            0,
+        ),
+        # An end past the scan window makes the check read for a record boundary.
+        "rewind-examined-end": (
+            lambda root: rewind.examined_end(
+                link, cursor=0, end=rewind._TAIL_SCAN_BYTES + 1, transcript_root=root
+            ),
+            0,
+        ),
+        "rewind-branched-prompt": (
+            lambda root: rewind.find_branched_prompt(
+                link,
+                cursor=0,
+                end=len(_REWOUND_TRANSCRIPT),
+                agent_name="claude-native-ui",
+                transcript_root=root,
+            ),
+            None,
+        ),
+    }
+    read, refused = readers[reader]
+    assert read(None) != refused
 
-    assert _jsonl_cursor_fingerprint(link, 10, transcript_root=root) is None
+    assert read(root) == refused
 
 
 def test_unsandboxed_bridge_reads_reported_transcripts_as_before(

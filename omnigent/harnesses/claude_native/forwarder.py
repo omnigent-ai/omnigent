@@ -1924,8 +1924,12 @@ async def forward_claude_transcript_to_session(
                             session_id=current_session_id,
                             start_at_offset=start_at_offset,
                         )
+                        transcript_root = sandboxed_transcript_root(bridge_dir)
                         hooks_cutoff_byte_offset, snapshot_end = await asyncio.to_thread(
-                            _poll_snapshot, bridge_dir / _HOOKS_FILE, transcript_path
+                            _poll_snapshot,
+                            bridge_dir / _HOOKS_FILE,
+                            transcript_path,
+                            transcript_root,
                         )
                         if state.byte_offset is not None:
                             # Nothing is forwarded past what the rewind checks looked at; a
@@ -1935,6 +1939,7 @@ async def forward_claude_transcript_to_session(
                                 transcript_path,
                                 cursor=state.byte_offset,
                                 end=snapshot_end,
+                                transcript_root=transcript_root,
                             )
                             if clipped_end < snapshot_end and hook_state is not None:
                                 # A Stop must not outrun the replies left for the next poll.
@@ -1956,6 +1961,7 @@ async def forward_claude_transcript_to_session(
                                 dedupe=dedupe,
                                 agent_name=agent_name,
                                 snapshot_end=snapshot_end,
+                                transcript_root=transcript_root,
                             )
                         if rewind_plan is not None:
                             if state.byte_offset is not None and (
@@ -4984,6 +4990,7 @@ async def _plan_session_rewind(
     dedupe: _ForwardDedupeState,
     agent_name: str,
     snapshot_end: int,
+    transcript_root: Path | None = None,
 ) -> _RewindPlan | None:
     """
     Decide from one transcript snapshot whether Claude's own ``/rewind`` rewound it.
@@ -4996,6 +5003,7 @@ async def _plan_session_rewind(
     :param dedupe: Per-session state holding the last rewind acted on.
     :param agent_name: Agent/model name the transcript parser stamps on items.
     :param snapshot_end: Byte offset after the last complete record this poll uses.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: The plan, or ``None`` when nothing rewound.
     """
     if state.byte_offset is None:
@@ -5011,6 +5019,7 @@ async def _plan_session_rewind(
         end=snapshot_end,
         agent_name=agent_name,
         mark=mark,
+        transcript_root=transcript_root,
     )
     if branched is None:
         return None
@@ -10319,7 +10328,9 @@ def _hook_end_offset(bridge_dir: Path) -> int:
     return _complete_jsonl_end_offset(bridge_dir / _HOOKS_FILE)
 
 
-def _poll_snapshot(hooks_file: Path, transcript_path: Path) -> tuple[int | None, int]:
+def _poll_snapshot(
+    hooks_file: Path, transcript_path: Path, transcript_root: Path | None = None
+) -> tuple[int | None, int]:
     """
     Fix what one poll treats as already written: the hooks file, then the transcript.
 
@@ -10328,11 +10339,14 @@ def _poll_snapshot(hooks_file: Path, transcript_path: Path) -> tuple[int | None,
 
     :param hooks_file: The bridge's ``hooks.jsonl``.
     :param transcript_path: Claude transcript path.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: ``(hooks cutoff, transcript snapshot end)`` byte offsets; the
         cutoff is ``None`` when there is no hooks file yet.
     """
     hooks_cutoff = hooks_file.stat().st_size if hooks_file.is_file() else None
-    return hooks_cutoff, _transcript_end_offset(transcript_path)
+    return hooks_cutoff, _transcript_end_offset(
+        transcript_path, *((transcript_root,) if transcript_root is not None else ())
+    )
 
 
 def _complete_jsonl_end_offset(path: Path, transcript_root: Path | None = None) -> int:

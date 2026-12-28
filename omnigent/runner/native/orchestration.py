@@ -11811,14 +11811,18 @@ async def _auto_create_claude_terminal(
             require_resolved=not resolve_mcp_inheritance("claude-native").inherit,
             sandbox_policy=terminal_policy,
         )
-        project_dir = _pin_sandboxed_claude_transcript_root(
-            bridge_dir,
-            preview_spec,
-            agent_os_env,
-            launch_cwd,
-            launch_env,
-            launch_env_resolved,
-            terminal_policy,
+        # The pin writes the session's root record, so it runs off the loop like other settings.
+        project_dir = await _run_claude_settings_step(
+            functools.partial(
+                _pin_sandboxed_claude_transcript_root,
+                bridge_dir,
+                preview_spec,
+                agent_os_env,
+                launch_cwd,
+                launch_env,
+                launch_env_resolved,
+                terminal_policy,
+            )
         )
         sandboxed_launch = _ClaudeTerminalLaunch(
             policy=terminal_policy,
