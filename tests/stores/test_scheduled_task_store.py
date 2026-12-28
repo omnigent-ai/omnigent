@@ -30,7 +30,7 @@ from omnigent.server.scheduled.schedule import (
     next_scheduled_time,
     timer_rule,
 )
-from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+from omnigent.stores.scheduled_task_store import LatestRunSummary, ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
     SqlAlchemyScheduledTaskStore,
     SqlScheduledTask,
@@ -2006,6 +2006,7 @@ def test_list_latest_run_status_work_stays_flat_as_run_history_grows(
         scheduled_task_id=task.id,
         status="failed",
         scheduled_at=10_000,
+        error_code="host_offline",
     )
 
     def measure() -> tuple[int, str]:
@@ -2018,8 +2019,9 @@ def test_list_latest_run_status_work_stays_flat_as_run_history_grows(
 
         event.listen(store._engine, "before_cursor_execute", capture)
         try:
-            assert store.list_latest_run_status_for_tasks([task.id, idle.id]) == {
-                task.id: "failed"
+            # The error code comes from the same statement as the status.
+            assert store.list_latest_runs_for_tasks([task.id, idle.id]) == {
+                task.id: LatestRunSummary(status="failed", error_code="host_offline")
             }
         finally:
             event.remove(store._engine, "before_cursor_execute", capture)
@@ -2785,8 +2787,9 @@ def _failed_claim(
     retryable: bool = True,
     after: int = 30,
     error_code: str = "host_offline",
+    status: str = "failed",
 ):
-    """Claim *task*'s due occurrence and fail its startup *after* seconds later."""
+    """Claim *task*'s due occurrence and fail (or skip) its startup *after* seconds later."""
     now = task.next_run_at
     run = store.claim_scheduled_run(
         task, now=now, next_run_at=now + 3600, host_id=task.host_id, lease_seconds=after + 90
@@ -2794,7 +2797,7 @@ def _failed_claim(
     return store.transition_starting_run(
         run,
         now=lambda: now + after,
-        status="failed",
+        status=status,
         error_code=error_code,
         retryable=retryable,
     )
@@ -3108,6 +3111,25 @@ def test_the_next_occurrence_supersedes_a_pending_retry(
         "retry_superseded",
         None,
     )
+
+
+@pytest.mark.parametrize("retryable", [True, False])
+def test_a_startup_skipped_for_an_offline_host_is_retried_and_stays_the_latest_run(
+    store: SqlAlchemyScheduledTaskStore, retryable: bool
+) -> None:
+    task = store.update(_due_task(store).id, max_retries=1)
+    _failed_claim(store, task, status="skipped", retryable=retryable)
+
+    retries = _pending_retries(store, task.id)
+    assert [retry.trigger_key for retry in retries] == (
+        [f"retry:1:schedule:{task.next_run_at}"] if retryable else []
+    )
+    # Turning retries off drops the waiting one; the skip it followed is the latest run.
+    store.update(task.id, max_retries=0)
+    assert store.list_latest_runs_for_tasks([task.id]) == {
+        task.id: LatestRunSummary(status="skipped", error_code="host_offline")
+    }
+    assert store.list_inbox_failures(owner_user_id=None)[0] == []
 
 
 @pytest.mark.parametrize(

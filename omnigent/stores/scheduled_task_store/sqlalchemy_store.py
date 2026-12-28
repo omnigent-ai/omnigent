@@ -118,6 +118,7 @@ from omnigent.stores.scheduled_task_store import (
     AdoptOutcome,
     AutomationFailure,
     EventRunOutcome,
+    LatestRunSummary,
     ScheduledTaskFirstRunMismatchError,
     ScheduledTaskStore,
     decode_mcp_services,
@@ -2646,15 +2647,15 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         rows.sort(key=lambda row: (row.scheduled_at, row.id), reverse=True)
         return [_run_to_entity(r) for r in rows]
 
-    def list_latest_run_status_for_tasks(
+    def list_latest_runs_for_tasks(
         self,
         scheduled_task_ids: builtins.list[str],
-    ) -> dict[str, str]:
-        """Return ``{task_id: latest_run_status}`` for the given tasks.
+    ) -> dict[str, LatestRunSummary]:
+        """Return ``{task_id: summary}`` of each given task's latest run.
 
         One query per 500 requested tasks selects each in the current workspace with
-        a correlated ``LIMIT 1`` lookup of its newest run, ordered ``scheduled_at
-        DESC, id DESC`` like :meth:`list_runs`. That lookup seeks
+        correlated ``LIMIT 1`` lookups of its newest run's columns, ordered ``scheduled_at
+        DESC, id DESC`` like :meth:`list_runs`. Each lookup seeks
         ``ix_scheduled_task_runs_scheduled_task_id``, so each task reads one run
         however long its history. A task whose newest run is a retry that never
         started is read again for its newest run that is not one, in a fixed number
@@ -2699,23 +2700,25 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                         SqlScheduledTask.id,
                         newest(SqlScheduledTaskRun.status),
                         newest(SqlScheduledTaskRun.trigger_kind),
+                        newest(SqlScheduledTaskRun.error_code),
                     ).where(
                         SqlScheduledTask.workspace_id == workspace_id,
                         SqlScheduledTask.id.in_(task_ids),
                     )
                 )
             ]
-            statuses = {}
-            for task_id, status, kind in rows:
-                if status is not None and _is_skipped_retry(status, kind):
+            latest = {}
+            for task_id, status, kind, error_code in rows:
+                if status is None:
+                    continue
+                if _is_skipped_retry(status, kind):
                     run = _latest_run(session, workspace_id, task_id)
-                    status = run.status if run is not None else status
-                statuses[task_id] = status
-            return {
-                task_id: decode_scheduled_task_run_status(status)
-                for task_id, status in statuses.items()
-                if status is not None
-            }
+                    if run is not None:
+                        status, error_code = run.status, run.error_code
+                latest[task_id] = LatestRunSummary(
+                    status=decode_scheduled_task_run_status(status), error_code=error_code
+                )
+            return latest
 
     # ── Database scheduler ───────────────────────────────────────
 
@@ -3659,9 +3662,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
     ) -> ScheduledTaskRun | None:
         """Transition only a matching startup lease.
 
-        A ``failed`` transition with *retryable* records the occurrence's next retry,
-        when the task has one left, in the same write. The runs claimed with this one
-        (*followers*) get the same outcome; see the protocol.
+        A ``failed`` or ``skipped`` transition with *retryable* records the occurrence's
+        next retry, when the task has one left, in the same write. The runs claimed with
+        this one (*followers*) get the same outcome; see the protocol.
         """
         if status not in {"starting", "running", "succeeded", "failed", "skipped"}:
             raise ValueError(
@@ -3709,7 +3712,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.error_code = error_code
             result = _run_to_entity(row)
             retried = False
-            if retryable and outcome == "failed" and task is not None:
+            if retryable and outcome in {"failed", "skipped"} and task is not None:
                 retried = _schedule_retry(session, task, row, timestamp)
             _mirror_on_followers(
                 session,
