@@ -9902,7 +9902,7 @@ async def test_role_new_session_automation_defaults_to_its_project_through_mcp_d
     activation_reads = []
     if caller == "lead":
         # A native CLI's PreToolUse hook reviews the same arguments before its MCP call.
-        with recorded_statements(db_uri) as reads:
+        with recorded_statements(db_uri, own_work_only=True) as reads:
             verdict = await asyncio.wait_for(
                 auth_client.post(
                     f"/v1/sessions/{source}/policies/evaluate",
@@ -9972,7 +9972,7 @@ async def test_role_new_session_automation_defaults_to_its_project_through_mcp_d
             asked = False
             try:
                 for rpc_id in (1, 2):
-                    with recorded_statements(db_uri) as reads:
+                    with recorded_statements(db_uri, own_work_only=True) as reads:
                         response = await auth_client.post(
                             f"/v1/sessions/{source}/mcp",
                             headers=headers,
