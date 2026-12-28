@@ -9,6 +9,7 @@ Ported from MLflow AI Gateway's Bedrock provider.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import time
 from collections.abc import AsyncIterator
@@ -328,10 +329,8 @@ def _translate_part_to_converse(part: dict[str, Any]) -> dict[str, Any]:
     Converse format.
 
     - ``text`` → ``{"text": "..."}``
-    - ``image_url`` with data URI → ``{"image": {"format": "...",
-      "source": {"bytes": "..."}}}``
-    - ``input_file`` with file_data → ``{"document": {"format": "...",
-      "name": "...", "source": {"bytes": "..."}}}``
+    - ``image_url`` and ``input_file`` data URIs → image and document
+      blocks with raw bytes. Botocore base64-encodes blobs on the wire.
     - Unrecognized → rendered as text placeholder.
 
     :param part: A Chat Completions content part dict.
@@ -352,7 +351,7 @@ def _translate_part_to_converse(part: dict[str, Any]) -> dict[str, Any]:
             return {
                 "image": {
                     "format": fmt,
-                    "source": {"bytes": parsed.data},
+                    "source": {"bytes": base64.b64decode(parsed.data)},
                 },
             }
         # Bedrock does not support external URLs in image blocks.
@@ -369,7 +368,7 @@ def _translate_part_to_converse(part: dict[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] = {
             "document": {
                 "format": _bedrock_document_format(file_uri.media_type),
-                "source": {"bytes": file_uri.data},
+                "source": {"bytes": base64.b64decode(file_uri.data)},
             },
         }
         if filename := part.get("filename"):

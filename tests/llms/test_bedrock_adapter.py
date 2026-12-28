@@ -240,7 +240,7 @@ def test_user_message_with_image_data_uri() -> None:
                 {"type": "text", "text": "Describe this"},
                 {
                     "type": "image_url",
-                    "image_url": {"url": "data:image/png;base64,abc123"},
+                    "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="},
                 },
             ],
         },
@@ -253,7 +253,7 @@ def test_user_message_with_image_data_uri() -> None:
     assert blocks[1] == {
         "image": {
             "format": "png",
-            "source": {"bytes": "abc123"},
+            "source": {"bytes": b"\x89PNG\r\n\x1a\n"},
         },
     }
 
@@ -285,7 +285,7 @@ def test_user_message_with_file_data() -> None:
         "document": {
             "format": "pdf",
             "name": "report.pdf",
-            "source": {"bytes": "JVBERi0xLjQK"},
+            "source": {"bytes": b"%PDF-1.4\n"},
         },
     }
 
@@ -362,7 +362,7 @@ def test_user_message_with_text_plain_file_data_uses_txt_format() -> None:
         "document": {
             "format": "txt",
             "name": "config.yaml",
-            "source": {"bytes": "SGVsbG8sIFdvcmxkIQ=="},
+            "source": {"bytes": b"Hello, World!"},
         },
     }
 
@@ -383,7 +383,7 @@ def test_user_message_with_markdown_file_data_uses_md_format() -> None:
         "document": {
             "format": "md",
             "name": "README.md",
-            "source": {"bytes": "IyBIZWxsbwo="},
+            "source": {"bytes": b"# Hello\n"},
         },
     }
 
