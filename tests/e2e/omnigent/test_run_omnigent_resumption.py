@@ -236,6 +236,12 @@ def _isolated_env(
     env["HOME"] = str(home)
     env["OMNIGENT_CONFIG_HOME"] = str(home / ".omnigent")
     env["OMNIGENT_DATA_DIR"] = str(home / ".omnigent")
+    # The fresh config home drops the shared opt-out, so interactive runs here
+    # would open each conversation in the developer's browser.
+    (home / ".omnigent").mkdir(parents=True, exist_ok=True)
+    (home / ".omnigent" / "config.yaml").write_text(
+        "auto_open_conversation: false\n", encoding="utf-8"
+    )
     return env
 
 
