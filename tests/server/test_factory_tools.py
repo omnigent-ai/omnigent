@@ -78,6 +78,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
     IDENTITY_AGENT_ID,
     NATIVE_AGENT_ID,
+    NATIVE_PARENT_AGENT_ID,
     PROJECT_AGENT_ID,
     SDK_BYPASS_AGENT_ID,
     _agent_in,
@@ -187,6 +188,119 @@ async def test_tool_names_fit_native_harnesses_and_leave_owner_actions_out() -> 
             assert "project-specific instructions" in text.lower(), tool.name
 
 
+@pytest.mark.parametrize("grant_count", [100, 101])
+async def test_gateway_owner_read_uses_one_bounded_select(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    grant_count: int,
+) -> None:
+    """A returned-row limit alone must not leave the owner's input scan unbounded."""
+    import sqlalchemy as sa
+    from fastapi import Request
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    session_id, _ = _session_of(agent)
+    app = client._transport.app
+    for index in range(grant_count - 1):
+        app.state.permission_store.grant(f"reader-{index:03}@example.test", session_id, LEVEL_READ)
+    store = app.state.factory.conversation_store
+    source = store.get_conversation(session_id)
+    assert source is not None
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b'{"method":"tools/list"}'}
+
+    request = Request(
+        {
+            "type": "http",
+            "app": app,
+            "headers": [(key.lower(), value) for key, value in httpx.Headers(agent).raw],
+        },
+        receive=receive,
+    )
+    adapter = McpPolicyAdapter(
+        store,
+        app.state.agent_store,
+        None,
+        app.state.permission_store,
+    )
+    bounds: list[tuple[int, int]] = []
+
+    def record_bound(_connection, _cursor, statement, parameters, *_args):
+        if "FROM session_permissions" in statement and "deleted_at" in statement:
+            limit_index = statement[: statement.index("LIMIT ? OFFSET ?")].count("?")
+            bounds.append(tuple(parameters[limit_index : limit_index + 2]))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_bound)
+    try:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            if grant_count > 100:
+                with pytest.raises(OmnigentError, match="within the grant limit") as refused:
+                    await adapter._authorize_factory(request, source, ALICE)
+                assert refused.value.code == ErrorCode.FORBIDDEN
+            else:
+                context = await adapter._authorize_factory(request, source, ALICE)
+                assert context.tool_error is None
+                assert request.state.factory_credential_owner == ALICE
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_bound)
+
+    selects = [sql for sql in statements if sql.lstrip().startswith("SELECT")]
+    owner_reads = [sql for sql in selects if "FROM session_permissions" in sql]
+    assert len(owner_reads) == 1, statements
+    assert "FROM (SELECT session_permissions.user_id AS user_id" in owner_reads[0]
+    assert "ORDER BY session_permissions.user_id" in owner_reads[0]
+    assert "LIMIT ? OFFSET ?" in owner_reads[0]
+    assert "CASE" not in owner_reads[0]
+    assert bounds == [(101, 0)]
+    if grant_count > 100:
+        assert len(selects) == 1, statements
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/factory/mcp", f"/v1/mcp/{FACTORY_MCP_SERVICE}"])
+async def test_gateway_denies_a_child_when_its_root_exceeds_the_owner_grant_limit(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    endpoint: str,
+) -> None:
+    """Both MCP routes must refuse oversized root grants before a child can write."""
+    from tests._helpers.statements import is_write_statement
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    parent = _agent_in(db_uri, project_id)
+    root_id, _ = _session_of(parent)
+    child = _agent_in(db_uri, project_id, parent_session_id=root_id, sub_agent_name="worker")
+    permissions = client._transport.app.state.permission_store
+    for index in range(100):
+        permissions.grant(f"reader-{index:03}@example.test", root_id, LEVEL_READ)
+
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await _rpc(
+            client,
+            child,
+            "tools/call",
+            {"name": "ticket_create", "arguments": {"title": "Must be refused"}},
+            endpoint=endpoint,
+        )
+    assert response.status_code == 403, response.text
+    assert response.json() == {
+        "error": {
+            "code": "forbidden",
+            "message": "The session owner cannot be resolved within the grant limit",
+        },
+    }
+    assert not any(map(is_write_statement, statements)), statements
+
+
 @pytest.mark.parametrize(
     ("features", "factory_on"),
     [("", True), ("factory", False)],
@@ -219,6 +333,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             ("file_view", {"file_id": "0" * 32}),
             ("file_comments", {"action": "list", "file_id": "0" * 32}),
             ("home_space_set", {"space_id": "overview_1"}),
+            ("home_space_suggest", {"space_id": "overview_1"}),
         ):
             called = await _rpc(
                 client, agent, "tools/call", {"name": name, "arguments": arguments}
@@ -321,6 +436,8 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "slack_thread_reply_slot",
         "slack_thread_reply_record",
         "line_stats_record",
+        "work_rules_get",
+        "work_rules_set",
         "kpis_get",
         "kpi_values_get",
         "spend_attribution_get",
@@ -1450,7 +1567,7 @@ def restart_case(client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("asker_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
 async def test_restart_preserves_work_and_owner_before_archiving(
-    restart_case, db_uri: str, asker_level: int
+    restart_case, db_uri: str, asker_level: int, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Editor and Manager asks keep the Lead's owner authority through real Stop/fork."""
     from omnigent.factory.identity_sessions import _identity_lifecycle_lock
@@ -1479,6 +1596,8 @@ async def test_restart_preserves_work_and_owner_before_archiving(
             await resume.wait()
 
         case.on_stop = stop
+        caplog.set_level("INFO")
+        caplog.clear()
         replacing = asyncio.create_task(case.replace())
         await poll_until_async(
             lambda: stopped.is_set() or replacing.done(), timeout_s=5, interval_s=0.01
@@ -1532,10 +1651,103 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         )
         paths = [path for path, _ in case.wire]
         assert paths.index(f"/v1/sessions/{old.id}/events") < paths.index("/v1/sessions")
+        # The restart reports its successor once; the Start that waited for it resumes it.
+        assert sorted(
+            (record.event_name, getattr(record, "session_id", None))
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ) == [
+            ("factory_role_session_resumed", successor.id),
+            ("factory_role_session_started", successor.id),
+        ]
+        caplog.clear()
         failed, error = await case.replace()
         assert (
             failed and "current session ID" in error and case.ids() - case.before == {successor.id}
         )
+        # A refused restart never reports the caller's unvalidated session id.
+        [record] = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ]
+        assert record.event_name == "factory_role_session_start_failed"
+        assert getattr(record, "session_id", None) is None
+
+
+async def test_restarted_role_takes_its_source_place_beside_its_workers(restart_case) -> None:
+    """The replacement joins the role's family, so no worker stands for it in the project."""
+    from omnigent.server.session_families import project_families
+
+    async with restart_case() as case:
+        source = case.store.get_conversation(case.source)
+        worker = case.store.create_conversation(
+            title="Worker",
+            project_id=source.project_id,
+            labels={CREATED_BY_SESSION_LABEL_KEY: case.source},
+        )
+        case.store.add_new_sibling(case.source, worker.id, user_id=ALICE)
+        case.app.state.permission_store.grant(ALICE, worker.id, LEVEL_OWNER)
+
+        failed, result = await case.replace()
+
+        assert not failed, result
+        old = case.store.get_conversation(case.source)
+        successor = case.store.get_conversation(result["session_id"])
+        assert old.archived and successor.family_id == old.family_id == case.source
+        rows = [case.store.get_conversation(worker.id), successor]
+        _, families = project_families(case.store, None, rows, None)
+        assert families[worker.id].representative_id == successor.id
+        # The head moves and pins its family by the same rule; a worker can't.
+        moves = [
+            await case.client.patch(
+                f"/v1/sessions/{session_id}",
+                json={"project_id": source.project_id},
+                headers=HEADERS,
+            )
+            for session_id in (worker.id, successor.id)
+        ]
+        assert [response.status_code for response in moves] == [409, 200], moves[0].text
+        pinned = await case.client.patch(
+            f"/v1/sessions/{successor.id}",
+            json={"labels": {"omnigent.pinned": "1721760000000"}},
+            headers=HEADERS,
+        )
+        assert pinned.status_code == 200, pinned.text
+        assert pinned.json()["family"]["pinned"] is True
+
+
+async def test_restart_completes_when_the_replacement_cannot_join_the_family(
+    restart_case,
+) -> None:
+    """The replacement keeps the work and lists on its own; the worker marks the role's family."""
+    from omnigent.server.session_families import project_families
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+    async with restart_case() as case:
+        source = case.store.get_conversation(case.source)
+        # A family full of active workers has no room to admit the replacement.
+        workers = [
+            case.store.create_conversation(
+                title="Worker",
+                project_id=source.project_id,
+                labels={CREATED_BY_SESSION_LABEL_KEY: case.source},
+            )
+            for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1)
+        ]
+        for worker in workers:
+            case.store.add_new_sibling(case.source, worker.id, user_id=ALICE)
+        failed, result = await case.replace()
+
+        assert not failed, result
+        successor = case.store.get_conversation(result["session_id"])
+        assert case.store.get_conversation(case.source).archived
+        assert successor.family_id is None
+        rows = [case.store.get_conversation(worker.id) for worker in workers]
+        _, families = project_families(case.store, None, rows, None)
+        (family,) = {info.representative_id: info for info in families.values()}.values()
+        assert family.representative_id in {worker.id for worker in workers}
+        assert family.role_created is True
 
 
 @pytest.mark.parametrize(
@@ -1549,6 +1761,8 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         "automatic-copy",
         "managed-automatic",
         "legacy-wrapper",
+        "own-claude-codex-project",
+        "own-claude-saved-codex",
     ],
 )
 async def test_restart_uses_current_model(
@@ -1562,7 +1776,8 @@ async def test_restart_uses_current_model(
             IDENTITY_AGENT_ID,
             (CLAUDE_NATIVE_AGENT_NAME, "harness: claude-sdk\n    permission_mode: default"),
         )
-    if model_source == "automatic-copy":
+    own_claude = model_source.startswith("own-claude")
+    if model_source == "automatic-copy" or own_claude:
         codex_agent_id = uuid.uuid4().hex
         monkeypatch.setitem(
             AGENT_SPECS,
@@ -1578,16 +1793,37 @@ async def test_restart_uses_current_model(
     async with restart_case(
         model="example-model-b" if model_source.startswith("role") else None,
         harness="claude-native" if model_source == "harness-change" else None,
+        agent_id=NATIVE_PARENT_AGENT_ID if own_claude else None,
         automatic_copy=model_source == "automatic-copy" or managed,
         host_harnesses={"claude-native": False, "codex-native": True} if managed else None,
     ) as case:
         if model_source.startswith("role"):
             assert case.store.get_conversation(case.source).model_override == "example-model-b"
+        unset_source_model = model_source in {"role-null", "own-claude-codex-project"}
         case.store.update_conversation(
             case.source,
-            model_override="example-model-b" if model_source != "role-null" else None,
-            _unset_model_override=model_source == "role-null",
+            model_override=None if unset_source_model else "example-model-b",
+            _unset_model_override=unset_source_model,
         )
+        if own_claude:
+            project = case.app.state.factory.project(case.project)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}",
+                json={
+                    "config": {
+                        **project.config,
+                        "agent_id": codex_agent_id,
+                        "model": "example-project-model",
+                        **(
+                            {"harness": "codex-native"}
+                            if model_source == "own-claude-saved-codex"
+                            else {}
+                        ),
+                    }
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
         if model_source == "legacy-wrapper":
             source = case.store.get_conversation(case.source)
             assert source.harness_override is None
@@ -1653,7 +1889,11 @@ async def test_restart_uses_current_model(
                     "model": "example-codex-model",
                 },
             )
-        elif model_source.startswith("role") or model_source == "legacy-wrapper" or managed:
+        elif (
+            model_source.startswith("role")
+            or model_source in {"legacy-wrapper", "own-claude-saved-codex"}
+            or managed
+        ):
             identity = case.app.state.factory.identities.get_identity(case.project, case.role)
             response = await case.client.patch(
                 f"/v1/projects/{case.project}/identities/{case.role}",
@@ -1720,7 +1960,9 @@ async def test_restart_uses_current_model(
         assert not failed, result
         successor = case.store.get_conversation(result["session_id"])
         expected_model = (
-            "example-model-b"
+            None
+            if model_source == "own-claude-codex-project"
+            else "example-model-b"
             if model_source in {"inherit", "harness-change", "automatic-copy"}
             else "example-model-c"
         )
@@ -1906,7 +2148,7 @@ def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
     return fake
 
 
-@pytest.mark.parametrize("state", ["pending", "failed"])
+@pytest.mark.parametrize("state", ["pending", "failed", "inflight-only", "startup-only"])
 async def test_restart_before_managed_role_binds(
     restart_case, db_uri: str, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
@@ -1968,7 +2210,14 @@ async def test_restart_before_managed_role_binds(
                     await asyncio.wait_for(launches[1], timeout=5)
                     next_launch.clear()
             labels = case.store.get_conversation(source).labels
-            assert labels[STARTUP_LABEL] == state
+            assert labels[STARTUP_LABEL] == ("failed" if state == "failed" else "pending")
+            if state == "inflight-only":
+                case.store.delete_label(source, STARTUP_LABEL)
+            elif state == "startup-only":
+                # A different replica has the persisted startup label but no local launch.
+                monkeypatch.setattr(
+                    case.app.state, "managed_launches", managed_hosts.ManagedLaunchTracker()
+                )
             assert not launches[0].done()
             failed, result = await asyncio.wait_for(
                 _call(
@@ -2007,6 +2256,7 @@ async def test_restart_before_managed_role_binds(
             assert old.labels[STARTUP_LABEL] == "failed"
             assert old.labels[STARTUP_SETTLED_BY_LABEL] == labels[STARTUP_SETTLED_BY_LABEL]
         else:
+            # Archiving the replaced session withdraws its startup unless it failed.
             assert old.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
 
 
@@ -2329,7 +2579,9 @@ async def test_restart_reports_failure_without_partial_successor(
 
 
 @pytest.mark.parametrize("binding", ["bound", "unbound"])
-async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, binding: str) -> None:
+async def test_cancelled_restart_finishes_once(
+    restart_case, db_uri: str, binding: str, caplog: pytest.LogCaptureFixture
+) -> None:
     """A cancelled caller cannot abandon replacement or make a stale retry replace it again."""
     import threading
 
@@ -2341,6 +2593,8 @@ async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, bindin
 
     async with restart_case() as case:
         before = routes_core._unattended_work.copy()
+        caplog.set_level("INFO")
+        caplog.clear()
         fake = None
         if binding == "unbound":
             fake = _configure_managed_project(case, db_uri)
@@ -2385,6 +2639,12 @@ async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, bindin
             case.project, case.role
         ).active_session_id
         assert case.ids() - case.before == {active} and active != case.source
+        # The restart outlives its cancelled caller and reports its replacement once.
+        assert [
+            (record.event_name, record.session_id)
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ] == [("factory_role_session_started", active)]
         if fake is not None:
             launch = case.app.state.managed_launches.get(active)
             if launch is not None:

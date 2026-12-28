@@ -50,6 +50,8 @@ import {
   within,
 } from "@testing-library/react";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
+import { resetDesktopHostIdForTests } from "@/lib/desktopHostId";
+import type * as ServerOriginModule from "@/lib/serverOrigin";
 import { type ComponentType, type ContextType, type ReactNode, useEffect, useMemo } from "react";
 import { FileViewerContext } from "./FileViewerContext";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
@@ -4685,6 +4687,80 @@ describe("Sidebar project Show more", () => {
     },
   );
 
+  it.each([
+    ...(["project", "sessions"] as const).flatMap((scope) =>
+      [false, true].map((initiallyCollapsed) => ({ scope, initiallyCollapsed, exactFit: false })),
+    ),
+    { scope: "project" as const, initiallyCollapsed: true, exactFit: true },
+  ])(
+    "keeps a session family together at the display page boundary ($scope, collapsed: $initiallyCollapsed, exact fit: $exactFit)",
+    async ({ scope, initiallyCollapsed, exactFit }) => {
+      if (scope === "project") projectsMock.push("Customer X");
+      const family = { id: "family", representative_id: "conv_parent", pinned: false };
+      if (initiallyCollapsed) {
+        localStorage.setItem(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY, JSON.stringify([family.id]));
+      }
+      const sessions = [
+        ...filedSessions(4),
+        conv("conv_parent", "Claude Code", {
+          project_id: "p_Customer X",
+          updated_at: 50,
+          family,
+        }),
+        conv("conv_nested", "Claude Code", {
+          project_id: "p_Customer X",
+          updated_at: 49,
+          created_at: 1,
+          family,
+        }),
+        ...filedSessions(exactFit ? 4 : 12)
+          .slice(4)
+          .map((row, index) => ({ ...row, updated_at: 40 - index })),
+      ];
+      mockConversations(
+        scope === "project" ? sessions : sessions.map((row) => ({ ...row, project_id: null })),
+      );
+      renderSidebar(true, "/", undefined, undefined, [], vi.fn(), {
+        ...sidebarConfig,
+        displayPageSize: 5,
+      });
+      if (scope === "project") toggleFolder();
+
+      const parent = screen.getByText("conv_parent").closest("li")!;
+      const rowIds = () =>
+        Array.from(
+          parent.closest("section")!.querySelectorAll("[data-sidebar-session-id]"),
+          (row) => row.getAttribute("data-sidebar-session-id"),
+        );
+      const moreLabel = scope === "project" ? "Show more" : "Load more";
+      if (initiallyCollapsed) {
+        expect(rowIds()).toEqual([...filedIds(4), "conv_parent"]);
+        fireEvent.click(within(parent).getByRole("button", { name: "Expand session family" }));
+      }
+      expect(rowIds()).toEqual([...filedIds(4), "conv_parent", "conv_nested"]);
+      expect(screen.getByText("conv_nested").closest("li")).toHaveAttribute(
+        "data-sibling-session",
+        "true",
+      );
+      fireEvent.click(within(parent).getByRole("button", { name: "Collapse session family" }));
+      expect(screen.queryByText("conv_nested")).toBeNull();
+      fireEvent.click(within(parent).getByRole("button", { name: "Expand session family" }));
+      expect(rowIds()).toEqual([...filedIds(4), "conv_parent", "conv_nested"]);
+      if (!exactFit) {
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: moreLabel })));
+        expect(rowIds()).toEqual([
+          ...filedIds(4),
+          "conv_parent",
+          "conv_nested",
+          ...filedIds(9).slice(4),
+        ]);
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: moreLabel })));
+        expect(rowIds()).toHaveLength(14);
+      }
+      expect(screen.queryByRole("button", { name: moreLabel })).toBeNull();
+    },
+  );
+
   it("lists a full page of visible sessions per Show more past a collapsed family", () => {
     projectsMock.push("Customer X");
     mockConversations([
@@ -6406,6 +6482,31 @@ describe("Sidebar view options", () => {
     expect(meta).toHaveTextContent(/^This /);
     expect(within(meta).getByText(/^This /)).toHaveClass("sr-only");
     expect(meta).not.toHaveTextContent("Build Mac");
+  });
+
+  it("labels the only online host Remote when the desktop shell has no host for this machine", async () => {
+    const getHostIdentity = vi.fn(async () => ({ cliInstalled: true, hostId: null }));
+    vi.stubGlobal("omnigentDesktop", { kind: "electron", getHostIdentity });
+    resetDesktopHostIdForTests();
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      resetDesktopHostIdForTests();
+    });
+    localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ show: ["environment"] }));
+    const serverOrigin = await vi.importActual<typeof ServerOriginModule>("@/lib/serverOrigin");
+    isServerLocalMock.mockImplementation(serverOrigin.isCurrentServerLocal);
+    useHostsMock.mockReturnValue({
+      data: [{ host_id: "host_remote", name: "dev-box", sandbox_provider: null, status: "online" }],
+    });
+    mockConversations([conv("conv_remote", "Codex", { status: "idle", host_id: "host_remote" })]);
+    renderGroupingSidebar();
+    await act(async () => {});
+    const meta = within(screen.getByText("conv_remote").closest("li")!).getByTestId(
+      "session-row-meta",
+    );
+    expect(getHostIdentity).toHaveBeenCalled();
+    expect(meta).toHaveTextContent(/^Remote/);
+    expect(meta).not.toHaveTextContent(/^This /);
   });
 
   it("shows a managed-sandbox session's repo name from its label when Property visibility → Repo is on", () => {

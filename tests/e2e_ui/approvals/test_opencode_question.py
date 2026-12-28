@@ -37,7 +37,11 @@ def test_opencode_question_round_trips_through_web(
     page: Page,
     seeded_session: tuple[str, str],
 ) -> None:
-    """form.created (multiselect) -> web checkboxes -> reply_form option values."""
+    """form.created (multiselect) -> web checkboxes -> reply_form option values.
+
+    The blank-label option is one OpenCode's question tool accepts; the card shows it
+    under its description and the reply carries its original value.
+    """
     base_url, session_id = seeded_session
     opencode = _RecordingOpenCodeClient()
     result: dict[str, object] = {}
@@ -70,6 +74,7 @@ def test_opencode_question_round_trips_through_web(
                                         {"value": "Tests", "label": "Tests"},
                                         {"value": "Lint", "label": "Lint"},
                                         {"value": "Build", "label": "Build"},
+                                        {"value": "", "label": "", "description": "Format"},
                                     ],
                                     "custom": True,
                                 }
@@ -97,6 +102,7 @@ def test_opencode_question_round_trips_through_web(
         expect(form).to_be_visible(timeout=15_000)
         form.get_by_role("checkbox", name="Tests").check()
         form.get_by_role("checkbox", name="Lint").check()
+        form.get_by_role("checkbox", name="Format").check()
         form.locator(_SUBMIT).click()
     finally:
         thread.join(timeout=5)
@@ -115,4 +121,4 @@ def test_opencode_question_round_trips_through_web(
     assert not thread.is_alive(), "OpenCode form hook did not receive the web verdict"
     if "error" in result:
         raise AssertionError(f"forwarder failed: {result['error']}") from result["error"]
-    assert opencode.replies == [("ses_e2e", "frm_e2e", {"q0": ["Tests", "Lint"]})]
+    assert opencode.replies == [("ses_e2e", "frm_e2e", {"q0": ["Tests", "Lint", ""]})]

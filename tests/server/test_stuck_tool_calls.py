@@ -211,7 +211,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
     wake_starts: list[str] = []
     if scenario == "destination-race-asleep-router":
         monkeypatch.setattr(
-            "omnigent.server.startup_inputs.start_session_wake",
+            "omnigent.server.startup_inputs.start_held_turn_wake",
             lambda conv, *_args, **_kwargs: wake_starts.append(conv.id),
         )
     if sleeping_router:
