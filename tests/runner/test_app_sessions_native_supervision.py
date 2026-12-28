@@ -1574,9 +1574,12 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         """
         super().__init__(parent_id)
         self.patched: list[tuple[str, Any]] = []
-        # When set, the next message waits for it and is then refused.
+        # When set, the next message waits for it and is then refused, or accepted.
         self.refuse_after: asyncio.Event | None = None
-        self.refusal_held = asyncio.Event()
+        self.accept_after: asyncio.Event | None = None
+        self.message_held = asyncio.Event()
+        # Session snapshots by id, as a by-id send reads its target.
+        self.sessions: dict[str, dict[str, Any]] = {}
         # When set, the next message is rate limited once before it is queued.
         self.throttle_next = False
         # Written labels, and each finished child's last reply, as restart recovery reads them.
@@ -1590,6 +1593,9 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         :param kwargs: Request kwargs.
         :returns: The recovery page, else the base response.
         """
+        snapshot = self.sessions.get(url.removeprefix("/v1/sessions/"))
+        if snapshot is not None:
+            return httpx.Response(200, json=snapshot)
         if url.endswith("/child_sessions"):
             children = [
                 {"id": child, "current_task_status": "completed", "labels": self.labels[child]}
@@ -1615,10 +1621,12 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
                 self.throttle_next = False
                 request = httpx.Request("POST", f"http://server{url}")
                 return httpx.Response(429, headers={"Retry-After": "1"}, request=request)
-            release, self.refuse_after = self.refuse_after, None
+            release, refused = self.refuse_after or self.accept_after, self.refuse_after
+            self.refuse_after = self.accept_after = None
             if release is not None:
-                self.refusal_held.set()
+                self.message_held.set()
                 await release.wait()
+            if refused is not None:
                 return httpx.Response(400, json={"error": {"message": "Not accepted."}})
             return httpx.Response(202, json={"queued": True})
         return await super().post(url, **kwargs)
@@ -1674,11 +1682,13 @@ class _ChildTurnHarnessClient(_BlockingHarnessClient):
         "message-to-busy-child",
         "message-to-undelivered-child",
         "message-beside-refused-message",
+        "send-beside-refused-message",
         "refused-message-to-busy-child",
         "refused-message-before-drain",
         "message-retried-past-turn-end",
         "message-to-busy-sdk-child",
         "message-to-waiting-sdk-child",
+        "message-accepted-after-sdk-turn",
     ],
 )
 async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
@@ -1697,12 +1707,14 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     the parent's child opens no dispatch. A message while another sender's turn runs
     in the child lets that turn settle the dispatch, which the launch reaper leaves,
     and one after a finished turn whose result is not yet in the inbox keeps that result.
-    A message that joins another message's dispatch keeps it when that one is refused,
-    and a refused message leaves a result its dispatch's turn already finished with,
-    whether or not it reached the inbox, so recovery after a restart still replays it.
+    A message or ``sys_session_send`` that joins another message's dispatch keeps it
+    when that one is refused, and a refused message leaves a result its dispatch's turn
+    already finished with, whether or not it reached the inbox, so recovery after a
+    restart still replays it.
     A message accepted after the turn it joined ended opens a dispatch for its own turn,
     and one to a child running an SDK turn leaves that turn to settle it, as one to a
-    child whose SDK turn ended waiting on its own sub-agent leaves its next turn.
+    child whose SDK turn ended waiting on its own sub-agent leaves its next turn. One
+    accepted only after the SDK turn it joined has reported opens no launching dispatch.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
@@ -1710,11 +1722,17 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     second_child_id = "e3099fa95ced5bb8786b79a131429c78"
     other_id = "5c1d0e2f3a4b5c6d7e8f9a0b1c2d3e4f"
     grandchild_id = "7b2e9c4d1f0a3b6c8d5e2f9a4c7b0d3e"
-    sdk_turn_cases = ("message-to-busy-sdk-child", "message-to-waiting-sdk-child")
+    # The child's own SDK turn ends with its reply in these cases.
+    sdk_reply_cases = ("message-to-busy-sdk-child", "send-beside-refused-message")
+    sdk_turn_cases = (
+        *sdk_reply_cases,
+        "message-to-waiting-sdk-child",
+        "message-accepted-after-sdk-turn",
+    )
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     server_client = _MessageAckingWakeRecordingServerClient(parent_id)
     gate = asyncio.Event()
-    refusal_release = asyncio.Event()
+    held_release = asyncio.Event()
     child_gate = asyncio.Event()
     harness_client = _ChildTurnHarnessClient(
         [
@@ -1877,13 +1895,17 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     await poll_until_async(child_turn_ended_waiting, timeout_s=5.0)
                 refused = (
                     "message-beside-refused-message",
+                    "send-beside-refused-message",
                     "refused-message-to-busy-child",
                     "refused-message-before-drain",
                 )
-                if followup in refused:
+                if followup in (*refused, "message-accepted-after-sdk-turn"):
                     # Another message opens the dispatch and is still unanswered.
-                    server_client.refuse_after = refusal_release
-                    refused_send = asyncio.ensure_future(
+                    if followup in refused:
+                        server_client.refuse_after = held_release
+                    else:
+                        server_client.accept_after = held_release
+                    held_send = asyncio.ensure_future(
                         tool_dispatch.execute_tool(
                             tool_name="sys_session_message",
                             arguments=json.dumps(
@@ -1893,8 +1915,26 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                             conversation_id=parent_id,
                         )
                     )
-                    await asyncio.wait_for(server_client.refusal_held.wait(), timeout=5.0)
+                    await asyncio.wait_for(server_client.message_held.wait(), timeout=5.0)
                 targets = [other_id, first_child_id]
+                if followup == "send-beside-refused-message":
+                    # An accepted sys_session_send steers into the dispatch the message opened.
+                    server_client.sessions[first_child_id] = {"parent_session_id": parent_id}
+                    steered = await tool_dispatch.execute_tool(
+                        tool_name="sys_session_send",
+                        arguments=json.dumps({"session_id": first_child_id, "args": "Also."}),
+                        server_client=server_client,  # type: ignore[arg-type]
+                        conversation_id=parent_id,
+                    )
+                    assert json.loads(steered)["status"] == "running", steered
+                    targets.remove(first_child_id)
+                if followup == "message-accepted-after-sdk-turn":
+                    # The SDK turn the message joined reports before the message is accepted.
+                    child_gate.set()
+                    await asyncio.wait_for(server_client.wake_seen.wait(), timeout=5.0)
+                    held_release.set()
+                    assert json.loads(await held_send) == {"queued": True}
+                    targets.remove(first_child_id)
                 if followup == "refused-message-to-busy-child":
                     # The turn it joined finishes before every message to the child is refused.
                     await finish_while_inbox_away()
@@ -1919,8 +1959,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     )
                     assert json.loads(sent) == {"queued": True}
                 if followup in refused:
-                    refusal_release.set()
-                    assert json.loads(await refused_send)["delivery"] == "refused"
+                    held_release.set()
+                    assert json.loads(await held_send)["delivery"] == "refused"
                 if followup == "refused-message-before-drain":
                     # A restart before the parent drains loses the inbox; recovery replays it.
                     subagent_work.unregister_subagent_work(first_child_id)
@@ -1943,10 +1983,12 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                 # The parent's inbox returns, and the result kept for it is handed over.
                 subagent_work._session_inboxes_ref[parent_id] = session_inbox
                 await app.state.recover_undrained_subagent_results(parent_id)
-            elif followup == "message-to-busy-sdk-child":
-                # The child's own SDK turn ends with its reply.
+            elif followup in sdk_reply_cases:
                 child_gate.set()
-            elif followup != "refused-message-before-drain":
+            elif followup not in (
+                "refused-message-before-drain",
+                "message-accepted-after-sdk-turn",
+            ):
                 second_resp = await client.post(
                     f"/v1/sessions/{finished_child_id}/events",
                     json={
@@ -1960,7 +2002,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     finally:
         gate.set()
         child_gate.set()
-        refusal_release.set()
+        held_release.set()
         subagent_work.unregister_subagent_work(first_child_id)
         subagent_work.unregister_subagent_work(second_child_id)
         subagent_work.unregister_subagent_work(grandchild_id)
@@ -1982,10 +2024,12 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     title = "followup" if followup == "second-child" else "initial"
     assert f"sub-agent codex/{title} finished (completed)" in followup_text
     assert "sys_read_inbox" in followup_text
-    # The only label write is a message's dispatch stamp, which skips the spawn-tree usage read.
-    stamped = followup not in ("second-child", "message-to-undelivered-child")
+    # The only label writes are message dispatch stamps, which skip the spawn-tree usage read.
+    stamps = {"second-child": 0, "message-to-undelivered-child": 0}.get(followup, 1)
+    if followup == "message-accepted-after-sdk-turn":
+        stamps = 2  # The joined dispatch, then the one opened after acceptance.
     assert server_client.patched == (
-        [(f"/v1/sessions/{first_child_id}", {"include_usage": "false"})] if stamped else []
+        [(f"/v1/sessions/{first_child_id}", {"include_usage": "false"})] * stamps
     )
 
 

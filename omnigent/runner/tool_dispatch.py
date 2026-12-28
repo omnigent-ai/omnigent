@@ -2177,6 +2177,8 @@ async def _send_to_in_flight_child(
             # Reuse the one entry so its single completion delivers under it;
             # re-stamping/replacing here is what would orphan that completion.
             work_id = entry.work_id
+            # This accepted send now depends on the entry, so no refused message removes it.
+            entry.unconfirmed_message_sends = 0
         else:
             # No active tracked turn: the old turn ended and a fresh one started,
             # or the in-flight turn was untracked locally (post-restart). Track
@@ -3714,6 +3716,7 @@ async def _open_message_dispatch(
     conversation_id: str,
     wrapper_hint: str | None,
     publish_event: Callable[[str, _JsonObject], None] | None,
+    running: bool = False,
 ) -> _SubagentWorkEntry | None:
     """
     Open a dispatch for a message's turn unless one is live, re-checked under the send lock.
@@ -3724,6 +3727,7 @@ async def _open_message_dispatch(
     :param conversation_id: The caller, the child's parent.
     :param wrapper_hint: The child's wrapper label when known without its entry.
     :param publish_event: Parent stream publisher for the launching update.
+    :param running: Open it running with no reported start, as an in-flight send does.
     :returns: The opened entry, or ``None`` when one is live or the stamp failed.
     """
     from omnigent.runner import subagent_work as _subagent_work
@@ -3755,7 +3759,7 @@ async def _open_message_dispatch(
             created_by=created_by,
             publish_event=publish_event,
             # A reported, unsettled start: the child is mid-turn with no live dispatch.
-            running=child_id in _subagent_work._children_reporting_start,
+            running=running or child_id in _subagent_work._children_reporting_start,
         )
     if isinstance(opened, str):
         _logger.warning(
@@ -3842,7 +3846,9 @@ async def _execute_session_message(
             and joined.status in terminal
             and _message_may_open_dispatch(_subagent_work.get_subagent_work(child_id))
         ):
-            # The turn it joined ended before it was accepted, so it starts the next one.
+            # The turn it joined ended before it was accepted, so it may start the next one.
+            # That turn may instead have taken the message, so no start may come: open
+            # running, as an in-flight send does, never launching for the reaper to fail.
             await _open_message_dispatch(
                 child_id,
                 parent,
@@ -3850,8 +3856,11 @@ async def _execute_session_message(
                 conversation_id=conversation_id,
                 wrapper_hint=joined.wrapper_label,
                 publish_event=publish_event,
+                running=True,
             )
         return output
+    # No await runs from here to the removal, so a send adopting the dispatch under the
+    # send lock has either cleared the count already or finds it gone and tracks afresh.
     if held is None or held.unconfirmed_message_sends == 0:
         return output
     held.unconfirmed_message_sends -= 1
