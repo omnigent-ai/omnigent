@@ -435,27 +435,12 @@ def test_is_disabled_github_actions(monkeypatch: pytest.MonkeyPatch) -> None:
     assert is_disabled() is True
 
 
-def test_is_disabled_none_set(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_is_disabled_none_set(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """When none of the opt-out vars are set, telemetry is enabled."""
-    _ci_vars = [
-        "OMNIGENT_ANALYTICS",
-        "OMNIGENT_DISABLE_TELEMETRY",
-        "DO_NOT_TRACK",
-        "CI",
-        "GITHUB_ACTIONS",
-        "PYTEST_CURRENT_TEST",
-        "CIRCLECI",
-        "JENKINS_URL",
-        "TRAVIS",
-        "GITLAB_CI",
-        "TF_BUILD",
-        "BITBUCKET_BUILD_NUMBER",
-        "CODEBUILD_BUILD_ARN",
-        "BUILDKITE",
-        "TEAMCITY_VERSION",
-    ]
-    for var in _ci_vars:
+    for var in _ALL_OPT_OUT_VARS:
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
     from omnigent.telemetry.client import is_disabled
 
     assert is_disabled() is False
