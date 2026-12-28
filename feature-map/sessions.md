@@ -1086,7 +1086,11 @@ browser.
   the status on the name's line, with the description below. Wide layouts use name,
   description, and right-aligned status columns. **Needs response** means a real
   question or approval is waiting; **May need input** means a wait
-  inferred only from the terminal. Clicking the whole row opens the full session
+  inferred only from the terminal. The session that raised the ticket's open
+  question shows **Asked you a question** when the question waits on the viewer,
+  and **Asked a question** otherwise, unhighlighted. Its own wait or other status
+  (such as Error, Disconnected or Loading) replaces that label. The question is
+  answered on the ticket. Clicking the whole row opens the full session
   page at every screen size; browser Back returns to the selected ticket. A
   `?ticket=<ticket-id>&chat=<session-id>` URL opens the project side pane; Escape or
   **Close** returns to the ticket. The link button

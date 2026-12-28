@@ -610,8 +610,21 @@ export interface SlackManagerRecovery {
   failed: string[];
 }
 
+/** A connection's Lead reply settings, as the server reads and saves them. */
+export interface ReplySettings {
+  allow_lead_reply: boolean;
+  ask_ticket_link: boolean;
+  /** Slack only. */
+  post_as_bot?: boolean;
+}
+
+/** Every Slack link and rule view carries its reply settings, for every reader. */
+export interface ReplySettingsView extends ReplySettings {
+  post_as_bot_available: boolean;
+}
+
 /** One Slack channel link; private watcher fields are present only for the project owner. */
-export interface SlackLink {
+export interface SlackLink extends ReplySettingsView {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
   created_manager_task_id?: string | null;
@@ -680,7 +693,7 @@ export function watcherActionLabel(action: WatcherAction | null | undefined): st
 export const CONNECTION_RULE_PROVIDERS = ["jira", "linear", "github", "pagerduty"] as const;
 export type ConnectionRuleProvider = (typeof CONNECTION_RULE_PROVIDERS)[number];
 
-interface ConnectionRuleRead {
+interface ConnectionRuleRead extends ReplySettingsView {
   object: "project.connection_rule";
   id: string;
   project_id: string;
@@ -1063,6 +1076,34 @@ export async function listConnectionRules(
       throw new Error("Unexpected connection rule");
   }
   return page;
+}
+
+/** Replace a rule's reply settings (owner only); rules have no Post as @omni. */
+export async function saveConnectionRuleReplySettings(
+  projectId: string,
+  ruleId: string,
+  { allow_lead_reply, ask_ticket_link }: ReplySettings,
+): Promise<ConnectionRule> {
+  return validateConnectionRule(
+    await send(
+      projectPath(projectId, `/connections/rules/${encodeURIComponent(ruleId)}/reply-settings`),
+      "PUT",
+      { allow_lead_reply, ask_ticket_link },
+    ),
+  );
+}
+
+/** Replace a Slack link's reply settings (owner only). */
+export function saveSlackReplySettings(
+  projectId: string,
+  linkId: string,
+  { allow_lead_reply, ask_ticket_link, post_as_bot }: ReplySettings,
+): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/reply-settings`),
+    "PUT",
+    { allow_lead_reply, ask_ticket_link, post_as_bot },
+  );
 }
 
 /** Link a Slack channel to a Factory project (owner only). */

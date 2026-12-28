@@ -116,6 +116,7 @@ from omnigent.entities import (
     MessageData,
     NewConversationItem,
     PagedList,
+    Project,
     SessionPermission,
     SlashCommandData,
     parse_item_data,
@@ -247,6 +248,7 @@ from omnigent.stores.host_store import (
 from omnigent.stores.project_store import ProjectAdmissionError, require_project_admission
 from omnigent.stores.project_store.sqlalchemy_store import (
     decode_config,
+    project_entity,
     require_project_for_filing,
 )
 from omnigent.stores.sandbox_profile_store import (
@@ -906,7 +908,9 @@ def _factory_bind_refusal(
     key = (
         PROJECT_CLEANUP_COMPLETED_LABEL_KEY if launch_archived else ROLE_LAUNCH_WITHDRAWN_LABEL_KEY
     )
-    labels = _fetch_labels(session, conversation_id, keys=(key,))
+    # A current read: under REPEATABLE READ, the bind's earlier project read fixed a snapshot
+    # that predates cleanup's label.
+    labels = _fetch_labels(session, conversation_id, keys=(key,), for_update=True)
     # An owner's archive binds as on main. A resume is refused by a certificate from this
     # project's cleanup; any other launch by cleanup's withdrawal for this session.
     if launch_archived:
@@ -8865,9 +8869,19 @@ class SqlAlchemyConversationStore(ConversationStore):
             return None
         return self.get_conversation(conversation_id)
 
-    def _live_binding_project(self, conversation: Conversation | None) -> str | None:
+    def _live_binding_project(
+        self, conversation: Conversation | None, session: Session
+    ) -> str | None:
+        """Resolve a launch's Factory project, reading its row on the bind's own session."""
         resolve = self.runner_binding_project
-        return resolve(conversation) if conversation is not None and resolve is not None else None
+        if conversation is None or resolve is None:
+            return None
+
+        def read_project(project_id: str) -> Project | None:
+            row = session.get(SqlProject, (current_workspace_id(), project_id))
+            return project_entity(row) if row is not None else None
+
+        return resolve(conversation, read_project)
 
     @contextmanager
     def _runner_binding_scope(
@@ -8918,11 +8932,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``False`` if the row was already pinned or doesn't
             exist.
         """
-        expected_project_id = self._live_binding_project(launch_binding)
-
         from sqlalchemy import update
 
         def write(session: Session) -> bool:
+            expected_project_id = self._live_binding_project(launch_binding, session)
             if expected_project_id is not None:
                 meta = session.get(
                     SqlConversationMetadata,
@@ -9281,9 +9294,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
 
         previous = expected_binding or expected_runner
-        expected_project_id = self._live_binding_project(previous)
 
         def write(session: Session) -> SqlConversationMetadata:
+            expected_project_id = self._live_binding_project(previous, session)
             meta = session.get(
                 SqlConversationMetadata,
                 (current_workspace_id(), conversation_id),
@@ -9796,10 +9809,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         launch_binding: Conversation | None = None,
     ) -> None:
         """Validate the source before accepting labels and transferring its binding."""
-        expected_project_id = self._live_binding_project(launch_binding)
         host_id = uuid_to_bytes(host_id).hex()
 
         def write(session: Session) -> None:
+            expected_project_id = self._live_binding_project(launch_binding, session)
             host = session.get(SqlHost, (current_workspace_id(), host_id), with_for_update=True)
             if host is None or host.deleted_at is not None:
                 raise ValueError("The runner's host is no longer available")
@@ -9895,10 +9908,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         launch_binding: Conversation | None = None,
     ) -> ProfileHostBinding:
         """Check a host pin under the metadata lock before accepting any profile labels."""
-        expected_project_id = self._live_binding_project(launch_binding)
         host_id = uuid_to_bytes(host_id).hex()
 
         def write(session: Session) -> ProfileHostBinding:
+            expected_project_id = self._live_binding_project(launch_binding, session)
             lock_host_for_binding(session, host_id)
             meta = session.get(
                 SqlConversationMetadata,

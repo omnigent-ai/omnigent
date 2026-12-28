@@ -20,6 +20,7 @@ from omnigent.entities import (
     ConversationItem,
     NewConversationItem,
     PagedList,
+    Project,
     SessionPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
@@ -1168,7 +1169,11 @@ class ConversationStore(ABC):
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
         self.saved_message_delivery_enabled: Callable[[], bool] | None = None
-        self.runner_binding_project: Callable[[Conversation], str | None] | None = None
+        # Maps a launch's session to its Factory project, reading rows through the bind's own
+        # session.
+        self.runner_binding_project: (
+            Callable[[Conversation, Callable[[str], Project | None]], str | None] | None
+        ) = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:

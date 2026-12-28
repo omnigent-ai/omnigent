@@ -657,6 +657,60 @@ def test_parse_boxlite_without_section_defaults_local(
     assert fake.disk_size_gb is None
 
 
+def test_parse_boxlite_resources_reach_launcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    `sandbox.boxlite.cpus` / `memory_mib` reach the launcher.
+
+    These were module constants, so a workload that needed more than the
+    built-in 4096 MiB had no way to ask for it: the guest kernel OOM-killed it
+    and the host saw only a stalled session.
+    """
+    cfg = parse_sandbox_config(
+        {
+            "provider": "boxlite",
+            "server_url": "https://s.example.com",
+            "boxlite": {"cpus": 4, "memory_mib": 8192},
+        }
+    )
+    assert cfg is not None
+    cfg = cfg.default
+    fake = FakeSandboxLauncher()
+    install_fake_boxlite_launcher(monkeypatch, fake)
+    assert cfg.launcher_factory() is fake
+    assert fake.cpus == 4
+    assert fake.memory_mib == 8192
+
+
+def test_parse_boxlite_resources_default_to_none_when_omitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitting them keeps the launcher's own defaults — None, not 0."""
+    cfg = parse_sandbox_config({"provider": "boxlite", "server_url": "https://s.example.com"})
+    assert cfg is not None
+    cfg = cfg.default
+    fake = FakeSandboxLauncher()
+    install_fake_boxlite_launcher(monkeypatch, fake)
+    assert cfg.launcher_factory() is fake
+    assert fake.cpus is None
+    assert fake.memory_mib is None
+
+
+@pytest.mark.parametrize("key", ["cpus", "memory_mib"])
+@pytest.mark.parametrize("bad", [0, -1, "8192", 1.5, True])
+def test_parse_boxlite_resources_reject_non_positive_integers(key: str, bad: object) -> None:
+    """A bad value fails loudly at config load, naming the field."""
+    with pytest.raises(ValueError, match=f"sandbox.boxlite.{key}"):
+        parse_sandbox_config(
+            {
+                "provider": "boxlite",
+                "server_url": "https://s.example.com",
+                "boxlite": {key: bad},
+            }
+        )
+
+
 def test_parse_boxlite_local_customization_reaches_launcher(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7271,7 +7325,7 @@ async def test_kick_managed_wake_defers_the_classifier_to_the_wake_task(
             return super().get(agent_id)
 
     store = _RecordingStore({builtin.id: builtin})
-    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id)
+    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id, project_id=None)
     before = set(orchestration._managed_launch_tasks)
     orchestration._kick_managed_wake_impl(
         session_id="conv_1",
@@ -7328,7 +7382,7 @@ async def test_relaunch_and_wake_seed_the_launch_status_with_the_host_provider(
     )
     orchestration._kick_managed_wake_impl(
         session_id="conv_wake",
-        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None),
+        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None, project_id=None),
         tracker=ManagedLaunchTracker(),
         provider="arclet",
         **shared,

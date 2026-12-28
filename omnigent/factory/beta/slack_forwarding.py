@@ -7,10 +7,12 @@ side of the association stops delivery until the owner repairs the link.
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.reply_settings import REPLIES_OFF, reply_settings
+from omnigent.factory.connection_deliveries import ConnectionDelivery
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, ProjectIdentity
 from omnigent.factory.managed_tasks import SLACK
@@ -202,4 +204,7 @@ def forwarding_destination(
         )
         if instructions:
             context += "\n" + instructions
-    return ForwardingDestination(router.id, context)
+    delivery = ConnectionDelivery(
+        SLACK.source, str(binding.get("team_id") or ""), binding_id, project.id, uuid.uuid4().hex
+    )
+    return ForwardingDestination(router.id, context, delivery)
