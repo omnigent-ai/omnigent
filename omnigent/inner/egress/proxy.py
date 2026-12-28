@@ -35,7 +35,7 @@ import socket
 import ssl
 import urllib.request
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from email.message import Message
 from email.parser import BytesParser
@@ -78,6 +78,7 @@ from omnigent.inner.tcp_egress_policy import (
 logger = logging.getLogger(__name__)
 
 RequestBodyTransform = Callable[[str, str, int, str, bytes], bytes]
+_BASELINE_SCOPE = nullcontext()
 
 
 @dataclass(frozen=True)
@@ -490,9 +491,11 @@ class EgressProxy:
 
     async def stop(self) -> None:
         """Stop all proxy listeners and drain in-flight handlers."""
-        servers = self._servers[:]
+        servers = self._servers if self._grant_lifecycle is None else self._servers[:]
         for server in servers:
             server.close()
+            if self._grant_lifecycle is None:
+                await server.wait_closed()
         self._servers.clear()
         self._tcp_port = None
         if self._grant_lifecycle is not None:
@@ -511,18 +514,27 @@ class EgressProxy:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._client_tasks.clear()
-        # Some asyncio versions wait for accepted transports as well as listeners.
-        for server in servers:
-            await server.wait_closed()
+        if self._grant_lifecycle is not None:
+            # Some asyncio versions also wait for accepted transports to close.
+            for server in servers:
+                await server.wait_closed()
         logger.info("Egress proxy stopped")
 
-    @contextmanager
-    def _grant_scope(self, host: str, port: int, *, baseline: bool) -> Iterator[None]:
+    def _grant_scope(
+        self, host: str, port: int, *, baseline: bool
+    ) -> AbstractContextManager[None]:
         if self._grant_lifecycle is None or baseline:
-            yield
-            return
+            return _BASELINE_SCOPE
+        return self._optional_grant_scope(host, port)
+
+    @contextmanager
+    def _optional_grant_scope(self, host: str, port: int) -> Iterator[None]:
         task = asyncio.current_task()
-        assert task is not None and self._grant_scopes is not None
+        assert (
+            task is not None
+            and self._grant_scopes is not None
+            and self._grant_lifecycle is not None
+        )
 
         def retire_request() -> None:
             task.cancel()
@@ -595,6 +607,9 @@ class EgressProxy:
         """
         task = asyncio.ensure_future(self._handle_client(reader, writer))
         self._client_tasks.add(task)
+        if self._grant_lifecycle is None:
+            task.add_done_callback(self._client_tasks.discard)
+            return
 
         def finished(_future: asyncio.Future[None]) -> None:
             self._client_tasks.discard(task)

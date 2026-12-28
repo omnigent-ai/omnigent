@@ -18,7 +18,7 @@ class GrantAccessDenied(PermissionError):
 
 @dataclass(eq=False)
 class GrantAdmission:
-    """One request's uninterrupted optional access, independent of renewals."""
+    """One resource's uninterrupted optional access, independent of renewals."""
 
     owner: ProxyGrantLifecycle
     destination: tuple[str, int]
@@ -46,8 +46,8 @@ class GrantAdmission:
 class ProxyGrantLifecycle:
     """Own one state, one coalesced update callback and one expiry timer.
 
-    Timers exist only while optional requests are active. All admission and
-    retirement work runs on the proxy loop; only trusted updates cross threads.
+    Timers exist only while optional requests or pooled transports remain owned.
+    Admission and retirement run on the proxy loop; trusted updates cross threads.
     """
 
     def __init__(self, grants: SandboxNetworkGrants) -> None:

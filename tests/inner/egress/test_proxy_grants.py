@@ -66,6 +66,8 @@ class _Origin:
     port: int = 0
     received: list[str] = field(default_factory=list)
     resets: asyncio.Queue[str] = field(default_factory=asyncio.Queue)
+    connections: list[asyncio.StreamWriter] = field(default_factory=list)
+    closed_connections: asyncio.Queue[asyncio.StreamWriter] = field(default_factory=asyncio.Queue)
     pending: dict[str, tuple[asyncio.StreamWriter, h2.connection.H2Connection | None, int]] = (
         field(default_factory=dict)
     )
@@ -93,6 +95,7 @@ async def _local_origin(ca_paths, protocol: str) -> AsyncIterator[_Origin]:
 
     async def serve(reader, writer):
         writers.add(writer)
+        origin.connections.append(writer)
         try:
             if protocol != "h2":
                 head = await reader.readuntil(b"\r\n\r\n")
@@ -135,6 +138,7 @@ async def _local_origin(ca_paths, protocol: str) -> AsyncIterator[_Origin]:
         finally:
             writer.close()
             writers.discard(writer)
+            origin.closed_connections.put_nowait(writer)
 
     def connected(reader, writer):
         task = asyncio.create_task(serve(reader, writer))
@@ -712,8 +716,10 @@ async def test_racing_connect_is_denied_before_tls(ca_paths, local_destination, 
         await proxy.stop()
 
 
-async def test_stop_closes_an_accepted_socket_before_its_handler_starts(ca_paths, monkeypatch):
-    proxy = EgressProxy([], *ca_paths[:2])
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_pre_entry_writer_cleanup_requires_grants(ca_paths, monkeypatch, enabled):
+    grants = SandboxNetworkGrants(set(), max_duration=30) if enabled else None
+    proxy = EgressProxy([], *ca_paths[:2], network_grants=grants)
     handle = AsyncMock(side_effect=AssertionError("handler must not start"))
     monkeypatch.setattr(proxy, "_handle_client", handle)
     writer = Mock(spec=asyncio.StreamWriter)
@@ -723,5 +729,151 @@ async def test_stop_closes_an_accepted_socket_before_its_handler_starts(ca_paths
     await proxy.stop()
     assert task.cancelled()
     handle.assert_not_awaited()
-    writer.close.assert_called_once_with()
+    assert writer.close.call_count == int(enabled)
+    assert writer.is_closing.call_count == int(enabled)
     assert not proxy._client_tasks
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_listener_wait_order_requires_grants(ca_paths, enabled):
+    grants = SandboxNetworkGrants(set(), max_duration=30) if enabled else None
+    proxy = EgressProxy([], *ca_paths[:2], network_grants=grants)
+    order = []
+    entered = asyncio.Event()
+
+    async def handler():
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            order.append("handler finished")
+
+    async def wait_closed():
+        order.append("listener closed")
+
+    server = Mock(spec=asyncio.AbstractServer)
+    server.close.side_effect = lambda: order.append("listener closing")
+    server.wait_closed = AsyncMock(side_effect=wait_closed)
+    proxy._servers.append(server)
+    task = asyncio.create_task(handler())
+    proxy._client_tasks.add(task)
+    await entered.wait()
+    await proxy.stop()
+    assert order == [
+        "listener closing",
+        *(
+            ["handler finished", "listener closed"]
+            if enabled
+            else ["listener closed", "handler finished"]
+        ),
+    ]
+
+
+@pytest.mark.parametrize("ending", ["revoke", "expiry", "fast-regrant"])
+async def test_idle_optional_h2_upstream_is_withdrawn_and_reopened(
+    ca_paths, local_destination, ending
+):
+    async with (
+        _local_origin(ca_paths, "h2") as origin,
+        _local_origin(ca_paths, "h2") as unrelated_origin,
+        AsyncExitStack() as stack,
+    ):
+        grants = SandboxNetworkGrants(
+            {(_HOST, origin.port), (_HOST, unrelated_origin.port)}, max_duration=60
+        )
+        other_grants = SandboxNetworkGrants({(_HOST, origin.port)}, max_duration=60)
+        _approve(grants, _HOST, origin.port)
+        _approve(grants, _HOST, origin.port, approval_id="review")
+        _approve(grants, _HOST, unrelated_origin.port)
+        _approve(other_grants, _HOST, origin.port)
+        proxy = EgressProxy(
+            parse_rules([f"GET {_HOST}:{origin.port}/baseline/**"]),
+            *ca_paths[:2],
+            upstream_ca_bundle=ca_paths[2],
+            network_grants=grants,
+            optional_rules=parse_rules(
+                [
+                    f"GET {_HOST}:{port}/optional/**"
+                    for port in (origin.port, unrelated_origin.port)
+                ]
+            ),
+        )
+        await proxy.start_tcp()
+        stack.push_async_callback(proxy.stop)
+        other_proxy = await _proxy(stack, ca_paths, _HOST, origin.port, other_grants)
+        client = await stack.enter_async_context(
+            _client(proxy, _HOST, origin.port, "h2", ca_paths[2])
+        )
+        unrelated = await stack.enter_async_context(
+            _client(proxy, _HOST, unrelated_origin.port, "h2", ca_paths[2])
+        )
+        other_client = await stack.enter_async_context(
+            _client(other_proxy, _HOST, origin.port, "h2", ca_paths[2])
+        )
+        for current in (client, unrelated, other_client):
+            assert await current.result(await current.send("/optional/ok")) == 200
+        owned_connection, other_connection = origin.connections
+        _revoke(grants, _HOST, origin.port)
+        assert await client.result(await client.send("/optional/ok")) == 200
+        assert len(origin.connections) == 2
+        assert origin.closed_connections.empty()
+        if ending == "expiry":
+            _approve(grants, _HOST, origin.port, approval_id="review", duration=0.05)
+        else:
+            _revoke(grants, _HOST, origin.port, approval_id="review")
+        if ending == "fast-regrant":
+            # Coalesce withdrawal and restoration before the loop can run a notification.
+            _approve(grants, _HOST, origin.port, approval_id="review")
+            assert await client.result(await client.send("/optional/ok")) == 200
+            assert len(origin.connections) == 3
+        assert await asyncio.wait_for(origin.closed_connections.get(), 5) is owned_connection
+        for current in (unrelated, other_client):
+            assert await current.result(await current.send("/optional/ok")) == 200
+        assert not other_connection.is_closing()
+        assert len(unrelated_origin.connections) == 1
+        assert unrelated_origin.closed_connections.empty()
+        assert origin.closed_connections.empty()
+        if ending != "fast-regrant":
+            _approve(grants, _HOST, origin.port, approval_id="review")
+            assert await client.result(await client.send("/optional/ok")) == 200
+        assert len(origin.connections) == 3
+        assert origin.connections[-1] is not owned_connection
+
+
+@pytest.mark.parametrize("first_path", ["/baseline/ok", "/optional/ok"])
+async def test_baseline_use_preserves_shared_h2_upstream_after_withdrawal(
+    ca_paths, local_destination, first_path
+):
+    async with _local_origin(ca_paths, "h2") as origin, AsyncExitStack() as stack:
+        grants = SandboxNetworkGrants({(_HOST, origin.port)}, max_duration=60)
+        _approve(grants, _HOST, origin.port)
+        proxy = await _proxy(stack, ca_paths, _HOST, origin.port, grants)
+        async with _client(proxy, _HOST, origin.port, "h2", ca_paths[2]) as client:
+            for path in [first_path, "/optional/ok", "/baseline/ok"]:
+                assert await client.result(await client.send(path)) == 200
+            _revoke(grants, _HOST, origin.port)
+            assert await client.result(await client.send("/optional/ok")) == 403
+            assert await client.result(await client.send("/baseline/ok")) == 200
+            assert len(origin.connections) == 1
+            assert origin.closed_connections.empty()
+
+
+async def test_baseline_cannot_adopt_an_idle_h2_transport_across_withdrawal(
+    ca_paths, local_destination, monkeypatch
+):
+    async with _local_origin(ca_paths, "h2") as origin, AsyncExitStack() as stack:
+        grants = SandboxNetworkGrants({(_HOST, origin.port)}, max_duration=60)
+        _approve(grants, _HOST, origin.port)
+        proxy = await _proxy(stack, ca_paths, _HOST, origin.port, grants)
+        async with _client(proxy, _HOST, origin.port, "h2", ca_paths[2]) as client:
+            assert await client.result(await client.send("/optional/ok")) == 200
+            original_connection = origin.connections[0]
+            # Delay notification delivery so pool reuse must validate continuity itself.
+            monkeypatch.setattr(grants, "_on_change", lambda: None)
+            _revoke(grants, _HOST, origin.port)
+            _approve(grants, _HOST, origin.port)
+            assert await client.result(await client.send("/baseline/ok")) == 200
+            assert len(origin.connections) == 2
+            assert (
+                await asyncio.wait_for(origin.closed_connections.get(), 5) is original_connection
+            )

@@ -455,6 +455,7 @@ class _UpstreamH2Conn:
     c2u_states: dict[int, _OutboundStreamState] = field(default_factory=dict)
     draining: bool = False
     task: asyncio.Task[None] | None = None
+    grant_admission: GrantAdmission | None = None
 
     async def flush(self) -> None:
         async with self.write_lock:
@@ -657,7 +658,8 @@ async def forward_http2_tunnel(
             _safe_ack(conn.h2_conn, u2c.pending_ack, up_stream_id)
             u2c.pending_ack = 0
         if conn.draining and not conn.up_to_client:
-            draining_upstreams.discard(conn)
+            if conn.grant_admission is None:
+                draining_upstreams.discard(conn)
             if (
                 conn.task is not None
                 and not conn.task.done()
@@ -958,7 +960,8 @@ async def forward_http2_tunnel(
         finally:
             if active_upstream is conn:
                 active_upstream = None
-            draining_upstreams.discard(conn)
+            if conn.grant_admission is None:
+                draining_upstreams.discard(conn)
             for up_sid, client_sid in list(conn.up_to_client.items()):
                 u2c = u2c_states.get(client_sid)
                 if u2c is not None and (u2c.ended or u2c.end_stream_pending):
@@ -978,6 +981,8 @@ async def forward_http2_tunnel(
             conn.writer.close()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(conn.writer.wait_closed(), timeout=2)
+            if conn.grant_admission is not None:
+                _release_optional_upstream(conn)
 
     async def _forward_h2_stream_over_http1(
         stream_id: int, pending_stream: _Http1FallbackStream
@@ -1339,6 +1344,24 @@ async def forward_http2_tunnel(
         limit = conn.h2_conn.remote_settings.max_concurrent_streams
         return conn.h2_conn.open_outbound_streams < limit
 
+    def _retire_optional_upstream(conn: _UpstreamH2Conn) -> None:
+        nonlocal active_upstream
+        if active_upstream is conn:
+            active_upstream = None
+        conn.draining = True
+        draining_upstreams.add(conn)
+        conn.writer.close()
+        if conn.task is not None:
+            conn.task.cancel()
+
+    def _release_optional_upstream(conn: _UpstreamH2Conn) -> None:
+        if conn.grant_admission is not None:
+            conn.grant_admission.close()
+            conn.grant_admission = None
+        draining_upstreams.discard(conn)
+        if not conn.writer.is_closing():
+            conn.writer.close()
+
     async def _ensure_upstream(
         *, force_new: bool = False, admission: GrantAdmission | None = None
     ) -> tuple[
@@ -1351,6 +1374,11 @@ async def forward_http2_tunnel(
                 admission.require_active()
             if upstream_is_http1:
                 return None, None
+            if active_upstream is not None and active_upstream.grant_admission is not None:
+                try:
+                    active_upstream.grant_admission.require_active()
+                except PermissionError:
+                    _retire_optional_upstream(active_upstream)
             if (
                 active_upstream is not None
                 and not active_upstream.draining
@@ -1358,6 +1386,9 @@ async def forward_http2_tunnel(
                 and not active_upstream.task.done()
             ):
                 if not force_new and _upstream_has_capacity(active_upstream):
+                    if admission is None and active_upstream.grant_admission is not None:
+                        active_upstream.grant_admission.close()
+                        active_upstream.grant_admission = None
                     return active_upstream, None
                 # Upstream reached MAX_CONCURRENT_STREAMS (or caller forced a fresh
                 # connection): let its in-flight streams drain cleanly and open a new one.
@@ -1388,13 +1419,23 @@ async def forward_http2_tunnel(
             )
             conn = _UpstreamH2Conn(h2_conn=up_h2, reader=reader, writer=writer)
             try:
+                if admission is not None:
+                    assert grant_lifecycle is not None
+                    conn.grant_admission = grant_lifecycle.admit(
+                        host, port, lambda: _retire_optional_upstream(conn)
+                    )
                 await conn.flush()
                 if admission is not None:
                     admission.require_active()
             except BaseException:
                 writer.close()
+                if conn.grant_admission is not None:
+                    conn.grant_admission.close()
+                draining_upstreams.discard(conn)
                 raise
             conn.task = asyncio.create_task(_upstream_read_loop(conn))
+            if conn.grant_admission is not None:
+                conn.task.add_done_callback(lambda _: _release_optional_upstream(conn))
             active_upstream = conn
             return conn, None
 
