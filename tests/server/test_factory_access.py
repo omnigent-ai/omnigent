@@ -706,7 +706,7 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
 ) -> None:
     from omnigent.server.project_session_cleanup import (
         project_fence_options,
-        runner_binding_project,
+        runner_binding_options,
     )
     from omnigent.stores.conversation_store import (
         PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
@@ -716,50 +716,72 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
         project_cleanup_launch_withdrawn,
     )
 
+    owner_reads: list[str | None] = []
+
     class OwnerFlags(FeatureFlags):
         def enabled(self, feature: Feature) -> bool:
             return self.enabled_for(feature, current_user_id())
 
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
-            return feature is Feature.FACTORY and user_id == (
-                ALICE if state == "owner-on" else BOB
+            if feature is Feature.FACTORY:
+                owner_reads.append(user_id)
+            return (
+                feature is Feature.FACTORY
+                and state != "gate-off"
+                and user_id == (ALICE if state == "owner-on" else BOB)
             )
 
-    app, _ = _app(db_uri, tmp_path, "" if state == "gate-off" else OwnerFlags())
+        def may_be_enabled(self, feature: Feature) -> bool:
+            # The deployment gate: off answers every flag off, as an empty flag set does.
+            return state != "gate-off" and super().may_be_enabled(feature)
+
+    store = SqlAlchemyConversationStore(db_uri)
+    app, _ = _app(db_uri, tmp_path, OwnerFlags(), conversation_store=store)
     async with _client(app) as client:
         session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
         other = await client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE)
     other_id = other.json()["id"]
     _set_opt_in(db_uri, other_id, enabled=True)
     factory = app.state.factory
-    store = SqlAlchemyConversationStore(db_uri)
-    observed: dict[bool, list[str]] = {}
+    installed = store.runner_binding_project
+    assert installed is not None
+    captured: dict[bool, list[list[str]]] = {}
     for wired in (False, True):
-        # Unwired is main's store; wired is the resolver the app installs for bind sites.
-        store.runner_binding_project = (
-            (lambda member: runner_binding_project(factory, member)) if wired else None
-        )
+        # Main's store has no resolver; the app installs one for every runner bind.
+        store.runner_binding_project = installed if wired else None
         member = store.get_conversation(session_id)
-        with recorded_statements(db_uri, own_work_only=True) as statements:
+        with recorded_statements(db_uri, own_work_only=True) as first_bind:
             assert store.set_runner_id(session_id, str(int(wired)) * 32, launch_binding=member)
-            bound = store.get_conversation(session_id)
+        bound = store.get_conversation(session_id)
+        with recorded_statements(db_uri, own_work_only=True) as second_bind:
             store.replace_runner_id(session_id, "f" * 32, expected_runner=bound)
-        observed[wired] = statements
+        captured[wired] = [first_bind, second_bind]
         store.clear_runner_id(session_id)
-    project_reads = [sql for sql in observed[True] if "FROM projects" in sql]
+    store.runner_binding_project = installed
+    for main, ours in zip(captured[False], captured[True], strict=True):
+        if state == "gate-off":
+            assert ours == main
+            continue
+        # Main's statements plus one projects primary-key read on the bind's own connection.
+        (project_read,) = [sql for sql in ours if "FROM projects" in sql]
+        assert project_read.endswith("WHERE projects.workspace_id = ? AND projects.id = ?")
+        if state == "owner-off":
+            assert [sql for sql in ours if sql != project_read] == main
+    # A project this request already read lets its owner's flag skip the guard; the guard
+    # itself still reads the row on the bind's connection and decides from it.
+    loaded = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert loaded is not None
+    member = store.get_conversation(session_id)
+    owner_reads.clear()
+    options = await runner_binding_options(factory, member, project=loaded)
     if state == "gate-off":
-        assert observed[True] == observed[False]
-        return
-    # One projects primary-key read per bind of a project-filed session.
-    assert len(project_reads) == 2, observed[True]
-    if state == "owner-off":
-        # Besides those reads, only SQLite's per-connection setup differs from main.
-        def queries(statements: list[str]) -> list[str]:
-            return [sql for sql in statements if not sql.startswith("PRAGMA")]
-
-        assert [sql for sql in queries(observed[True]) if "FROM projects" not in sql] == queries(
-            observed[False]
-        )
+        # An inline create's launch reads no owner's flag and passes main's options.
+        assert owner_reads == [] and options == {"launch_binding": member}
+    with recorded_statements(db_uri, own_work_only=True) as reused:
+        assert store.set_runner_id(session_id, "9" * 32, **options)
+    store.clear_runner_id(session_id)
+    assert reused == captured[state == "owner-on"][0]
+    if state != "owner-on":
         return
 
     # Cleanup's certificate refuses a resume only while the session stays in its project.

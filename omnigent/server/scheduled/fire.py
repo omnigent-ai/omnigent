@@ -128,7 +128,10 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
-from omnigent.server.project_session_cleanup import project_fence_options
+from omnigent.server.project_session_cleanup import (
+    guarded_launch_read,
+    project_fence_options,
+)
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
@@ -4135,6 +4138,9 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     else None,
                     sandbox_profiles=getattr(deps.app_state, "sandbox_profiles", None),
                     adopt_default_profile=True,
+                    original_launch=guarded_launch_read(
+                        getattr(deps.app_state, "factory", None), conv
+                    ),
                 )
             except Exception as exc:
                 reason = f"managed sandbox failed to launch: {exc}"
