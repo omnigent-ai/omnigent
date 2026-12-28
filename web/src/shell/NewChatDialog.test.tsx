@@ -681,6 +681,19 @@ describe("resolveThisMachineHostId", () => {
     expect(resolveThisMachineHostId(null, true, ["host_online"])).toBe("host_online");
     expect(resolveThisMachineHostId(null, true, ["host_a", "host_b"])).toBeNull();
     expect(resolveThisMachineHostId(null, false, ["host_online"])).toBeNull();
+
+    vi.mocked(isElectronShell).mockReturnValue(true);
+    onTestFinished(() => {
+      vi.mocked(isElectronShell).mockReturnValue(false);
+    });
+    expect(resolveThisMachineHostId(null, true, ["host_online"])).toBeNull();
+    vi.mocked(isElectronShell).mockReturnValue(false);
+    vi.stubEnv("VITE_OMNIGENT_REMOTE_DEV_PROXY", "true");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    expect(resolveThisMachineHostId(null, true, ["host_online"])).toBeNull();
+    expect(resolveThisMachineHostId("host_shell", true, ["host_online"])).toBe("host_shell");
   });
 });
 
@@ -3766,6 +3779,23 @@ describe("Run on this machine (desktop host enrollment)", () => {
 
     expect(screen.queryByTestId("new-chat-landing-run-on-this-machine")).toBeNull();
     expect(screen.queryByTestId("new-chat-landing-use-this-machine")).toBeNull();
+  });
+
+  it("lists the only online host by its own name when the shell has no host for this Mac", async () => {
+    const userAgent = vi
+      .spyOn(navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
+    onTestFinished(() => userAgent.mockRestore());
+    vi.mocked(getHostIdentity).mockResolvedValue({ cliInstalled: true, hostId: null });
+    mockHosts([host("online", 2)]);
+    renderLanding();
+    await act(async () => {});
+    await openHostMenu();
+
+    expect(await screen.findByTestId("new-chat-landing-host-host_2")).toHaveTextContent(
+      /^machine-2/,
+    );
+    expect(screen.getByTestId("new-chat-landing-host-menu")).not.toHaveTextContent("This Mac");
   });
 
   it("shows Use this machine on a known local host after it disconnects", async () => {
@@ -10507,18 +10537,27 @@ describe("NewChatLandingScreen skills menu", () => {
   });
 
   it.each(["click", "Tab"])(
-    "completes an inline skill via %s and keeps surrounding text",
+    "completes an inline skill via %s and keeps the first line of a long draft in view",
     async (method) => {
       mockAgents([skilledAgent()]);
       renderLanding();
-      typeMessage("please /rev this change");
+      const rest = "this change\n".repeat(20);
+      typeMessage(`please /rev ${rest}`);
       const input = screen.getByTestId("new-chat-landing-input") as HTMLTextAreaElement;
       await userEvent.click(input);
       fireEvent.select(input, { target: { selectionStart: 11, selectionEnd: 11 } });
+      // jsdom has no layout. Give the draft a scrollable nine-row viewport.
+      input.style.lineHeight = "20px";
+      input.style.padding = "0px";
+      Object.defineProperties(input, {
+        scrollHeight: { value: 420 },
+        clientHeight: { value: 180 },
+      });
       if (method === "click") fireEvent.click(screen.getByTestId("slash-menu-item-review-pr"));
       else fireEvent.keyDown(input, { key: method });
-      expect(input).toHaveValue("please /review-pr this change");
+      expect(input).toHaveValue(`please /review-pr ${rest}`);
       await waitFor(() => expect(input.selectionStart).toBe(18));
+      expect(input.scrollTop).toBe(0);
     },
   );
 
@@ -15872,8 +15911,8 @@ describe("starter card project mode", () => {
       "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
     );
     // Another card keeps the swap, and its explanation.
-    fireEvent.click(screen.getByRole("button", { name: /^Ticket-to-PR delivery line/ }));
-    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Ticket-to-PR delivery line");
+    fireEvent.click(screen.getByRole("button", { name: /^Feature development/ }));
+    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Feature development");
     expect(screen.getByTestId("home-project-note")).toHaveTextContent(
       "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
     );

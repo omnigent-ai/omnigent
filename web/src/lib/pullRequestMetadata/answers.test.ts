@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { answerRows, answerStamp, metadataFields, recordRevalidateRow } from "./answers";
+import type { PullRequestAssociation } from "@/newPullRequestPage/hooks/usePullRequests";
+import { catalogListRow } from "@/shell/pullRequestListCatalog";
+
+import {
+  answerRows,
+  answerStamp,
+  metadataFields,
+  recordColdFillRow,
+  recordRevalidateRow,
+} from "./answers";
 import { PullRequestMetadataClient } from "./client";
 
 const HEAD = "a".repeat(40);
@@ -128,5 +137,108 @@ describe("requested reviewers", () => {
       { login: "example-org/core", kind: "team" },
       { login: "example-org/docs", kind: "team" },
     ]);
+  });
+});
+
+describe("a cold fill's review decision", () => {
+  const stamp = { readAt: 10, hostId: "host-1", bootId: "boot-1" };
+  const association: PullRequestAssociation = {
+    url: URL,
+    host: "github.com",
+    repository: "example-org/example-repo",
+    number: 7,
+    relationship: "created",
+  };
+  const coldFill = (
+    client: PullRequestMetadataClient,
+    extra: Record<string, unknown>,
+    readAt = 10,
+  ) =>
+    recordColdFillRow(
+      client,
+      "conv_1",
+      "github.com",
+      stamp,
+      {
+        url: URL,
+        status: "found",
+        login: "active-user",
+        read_at: readAt,
+        fields: {
+          state: "OPEN",
+          is_draft: false,
+          head_sha: HEAD,
+          requested_reviewers: [],
+          requested_teams: [],
+          reviews: [{ login: "approver-user", state: "APPROVED" }],
+          ...extra,
+        },
+      },
+      false,
+    );
+  const review = (client: PullRequestMetadataClient) =>
+    catalogListRow(association, client.lookup("conv_1", "github.com", URL)!).review;
+
+  it("keeps one approval from reading as approved while GitHub requires more", () => {
+    const client = new PullRequestMetadataClient({ namespace: null, enabled: () => true });
+
+    coldFill(client, { review_decision: "REVIEW_REQUIRED" });
+
+    expect(review(client)).toBe("review_required");
+    client.close();
+  });
+
+  it("shows approved where GitHub's decision says so", () => {
+    const client = new PullRequestMetadataClient({ namespace: null, enabled: () => true });
+
+    coldFill(client, { review_decision: "APPROVED" });
+
+    expect(review(client)).toBe("approved");
+    expect(client.lookup("conv_1", "github.com", URL)?.reviewDecision).toEqual({
+      decision: "APPROVED",
+      headSha: HEAD,
+    });
+    client.close();
+  });
+
+  it("isn't trusted once a revalidation moves the head, nor set or cleared by one", () => {
+    const client = new PullRequestMetadataClient({ namespace: null, enabled: () => true });
+    coldFill(client, { review_decision: "REVIEW_REQUIRED" });
+
+    recordRevalidateRow(
+      client,
+      "conv_1",
+      "github.com",
+      { ...stamp, readAt: 20 },
+      {
+        url: URL,
+        status: "found",
+        login: "active-user",
+        pull: { read_at: 20, etag: 'W/"p"', fields: { head_sha: "b".repeat(40) } },
+      },
+      {},
+      false,
+    );
+
+    const entry = client.lookup("conv_1", "github.com", URL);
+    expect(entry?.reviewDecision).toEqual({ decision: "REVIEW_REQUIRED", headSha: HEAD });
+    // The review-count rule, as for a row with no decision.
+    expect(review(client)).toBe("approved");
+    client.close();
+  });
+
+  it("from an older host, which reads none, leaves the row as it was", () => {
+    const client = new PullRequestMetadataClient({ namespace: null, enabled: () => true });
+
+    coldFill(client, {});
+    expect(client.lookup("conv_1", "github.com", URL)?.reviewDecision).toBeUndefined();
+    expect(review(client)).toBe("approved");
+
+    // A host rolled back: its newer reviews leave no decision to qualify them.
+    coldFill(client, { review_decision: "REVIEW_REQUIRED" }, 20);
+    coldFill(client, {}, 30);
+    expect(client.lookup("conv_1", "github.com", URL)?.reviewDecision).toBeUndefined();
+    expect(review(client)).toBe("approved");
+    client.close();
   });
 });
