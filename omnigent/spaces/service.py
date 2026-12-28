@@ -30,6 +30,7 @@ user files, never a space's::
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -39,6 +40,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, cast
@@ -142,6 +144,8 @@ DRAFTS_ROOT = "drafts"
 # Their space session and its open actions.
 USER_SESSION_ROOT = "session"
 SHARE_MODES = ("space", "template")
+# Spaces one listing reads at once: enough to flatten a page, few enough for a store's limits.
+_LIST_CONCURRENCY = 8
 MAX_PINNED_SPACES = 50
 # Other people's spaces the viewer opened, newest first: "Shared with you" where the store
 # can't list shares. Reopening one within the interval doesn't rewrite the list.
@@ -1470,10 +1474,31 @@ class SpaceService:
         )
         # One batched lookup for the page, not one per space.
         permissions = self.access.permissions_many(self.viewer.user_id, owned)
-        return {
-            "items": [self._app(space, permissions[space.id]) for space in owned],
-            "next_cursor": next_cursor,
-        }
+        return {"items": self._apps(owned, permissions), "next_cursor": next_cursor}
+
+    def _apps(
+        self, spaces: Sequence[Space], permissions: dict[str, SpacePermissions]
+    ) -> list[dict]:
+        """:meth:`_app` for each of *spaces*, in their order, a few at a time: on a remote
+        store each is several round trips. The first failure in that order is raised, as one
+        at a time; spaces not started by then are not read."""
+        if len(spaces) < 2:
+            return [self._app(space, permissions[space.id]) for space in spaces]
+        with ThreadPoolExecutor(
+            max_workers=min(len(spaces), _LIST_CONCURRENCY), thread_name_prefix="space-list"
+        ) as pool:
+            # Each in a copy of the request's context: its write fence, workspace and caller.
+            futures = [
+                pool.submit(
+                    contextvars.copy_context().run, self._app, space, permissions[space.id]
+                )
+                for space in spaces
+            ]
+            try:
+                return [future.result() for future in futures]
+            finally:
+                for future in futures:
+                    future.cancel()
 
     def get(self, app_id: str) -> dict:
         return self._app(*self._resolve(app_id))
