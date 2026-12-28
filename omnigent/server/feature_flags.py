@@ -97,6 +97,7 @@ class Feature(StrEnum):
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SPACE_OWNER_CACHE = "space_owner_cache"
+    SPACE_OPERATION_HISTORY = "space_operation_history"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
@@ -104,6 +105,8 @@ class Feature(StrEnum):
     PULL_REQUEST_METADATA_SDK = "pull_request_metadata_sdk"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_AGENT_ROLE_MENTIONS = "factory_agent_role_mentions"
+    FACTORY_UNDELIVERED_NOTICES = "factory_undelivered_notices"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_TICKET_ACTIVITY_FORWARD = "factory_ticket_activity_forward"
@@ -682,6 +685,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.SPACE_OPERATION_HISTORY,
+        description=(
+            "Each new Space document revision lists the operations of the revisions before it, "
+            "so a write checks for a retry from the newest revision alone. Turn on only once "
+            "every server reads that list"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.SPACE_SHARING,
         description=(
             "Sharing spaces and their templates with people and groups. Off refuses new grants "
@@ -781,6 +796,21 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.30.0",
         frontend_visible=False,
         follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_AGENT_ROLE_MENTIONS,
+        description="Relay ticket comments from agents to the project roles they mention",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+        follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_UNDELIVERED_NOTICES,
+        description="Show confirmed missed role notifications on tickets and in router digests",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_OUTBOX_ELECTION,
@@ -973,8 +1003,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.MANAGED_RESUME_SINGLE_FLIGHT,
         description=(
             "Resume a dormant managed host once across server replicas: each resume claims "
-            "a shared lease, and a wake no request started skips a running sandbox whose "
-            "host is live on another replica"
+            "a shared lease and compatible same-session wakes share a task. Automatic "
+            "wakes with provider status for that sandbox leave running sandboxes alone and defer "
+            "when status is unknown or lookup fails; only confirmed stopped status "
+            "permits restart. Sandboxes without a status hook resume as before. Automatic "
+            "wakes do not repair a dead host process in a running sandbox; explicit "
+            "repair and host-preserving resumes keep their existing behavior"
         ),
         owner="server",
         review_by_release="0.34.0",
@@ -1184,6 +1218,15 @@ def bounded_store_reads_enabled() -> bool:
     existing SQL statements unchanged.
     """
     return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
+def space_operation_history_enabled() -> bool:
+    """
+    Whether a new Space document revision lists the operations of the revisions before it.
+
+    Read on each revision write; off, revisions are written exactly as before.
+    """
+    return _serving_feature_enabled(Feature.SPACE_OPERATION_HISTORY)
 
 
 def managed_resume_single_flight_enabled() -> bool:

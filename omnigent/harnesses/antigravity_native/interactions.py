@@ -92,6 +92,9 @@ _INPUT_NOT_REGISTERED = "input not registered"
 # the loop terminates even if every delivery keeps racing a fresh ERROR step.
 _DEFAULT_MAX_RETRIES = 5
 
+# Spec fields that make a permission card offer agy's saved always-allow rule.
+_PERSIST_SUGGESTION_KEYS = frozenset({"persistSuggestionType", "suggestedPersistPattern"})
+
 
 # A re-reader of the freshest trajectory steps (production wraps
 # ``get_trajectory_steps(port, cascade_id)``).
@@ -128,6 +131,9 @@ class Deliver(Protocol):
         """Deliver one interaction answer to agy (see ``handle_user_interaction``)."""
         ...
 
+
+# Told each interaction and the id of the card about to be posted for it.
+OnCard = Callable[[PendingInteraction, str], None]
 
 # Types the verdict's tmux key sequence into the agy TUI pane to dismiss its
 # in-process prompt (see ``_inject_via_tui`` / the module's "attended TUI" note).
@@ -187,6 +193,21 @@ async def _inject_via_tui(keys: list[str]) -> None:
 
     bridge_dir = _bridge_dir_from_env()
     await asyncio.to_thread(send_interaction_keys_via_tui, bridge_dir, *keys)
+
+
+def _without_saved_rule_offer(pending: PendingInteraction) -> dict[str, object]:
+    """
+    Drop agy's always-allow suggestion from a cascade that has no native menu.
+
+    Only that menu can save the rule, so the card must not offer it.
+
+    :param pending: The interaction to surface.
+    :returns: The interaction dict, its spec without the persist suggestion.
+    """
+    spec = {
+        key: value for key, value in pending["spec"].items() if key not in _PERSIST_SUGGESTION_KEYS
+    }
+    return {**pending, "spec": spec}
 
 
 def agy_elicitation_id(cascade_id: str, trajectory_id: str, step_index: int) -> str:
@@ -360,8 +381,9 @@ async def bridge_interaction(
     get_steps: GetSteps,
     request_elicitation: RequestElicitation,
     deliver: Deliver = _deliver_via_rpc,
-    inject_tui: InjectTui = _inject_via_tui,
+    inject_tui: InjectTui | None = _inject_via_tui,
     max_retries: int = _DEFAULT_MAX_RETRIES,
+    on_card: OnCard | None = None,
 ) -> None:
     """
     Surface an agy WAITING interaction, await the verdict, and deliver it.
@@ -402,16 +424,24 @@ async def bridge_interaction(
         delivery channel for persistent approvals; other verdicts use it after
         RPC delivery only while the step is still WAITING, to dismiss legacy prompts.
         Failures are logged without retrying or falling back to RPC, since keys
-        may have partially arrived.
+        may have partially arrived. ``None`` for a cascade with no pane of its
+        own (a sub-agent): the card offers no saved rule and every verdict goes
+        over RPC.
     :param max_retries: Upper bound on detect→deliver iterations.
+    :param on_card: Told about every card before it is posted, including one asked
+        again for agy's retry of a timed-out step, so the caller can withdraw it.
     :returns: None. Never raises on the expected timeout/cancel/RPC-error paths —
         all are logged and end the loop so the long-lived caller stays alive.
     """
     current: PendingInteraction = pending
     for attempt in range(max_retries):
         eid = agy_elicitation_id(cascade_id, current["trajectory_id"], current["step_index"])
-        params = to_elicitation_params(dict(current))
+        params = to_elicitation_params(
+            dict(current) if inject_tui is not None else _without_saved_rule_offer(current)
+        )
 
+        if on_card is not None:
+            on_card(current, eid)
         result = await request_elicitation(eid, params)
         if result is None:
             # No verdict. Usually a human timeout/cancel (agy's own WAITING
@@ -467,9 +497,14 @@ async def bridge_interaction(
             current = fresh
             continue
 
-        keys = to_tui_selection_keys(fresh["kind"], result, fresh["spec"])
+        keys = (
+            to_tui_selection_keys(fresh["kind"], result, fresh["spec"])
+            if inject_tui is not None
+            else []
+        )
         if (
-            fresh["kind"] == "permission"
+            inject_tui is not None
+            and fresh["kind"] == "permission"
             and result.action == "accept"
             and result.meta is not None
             and result.meta.get("persist") in ("session", "always")
@@ -499,7 +534,7 @@ async def bridge_interaction(
             )
             # Dismiss only an unchanged WAITING interaction; DONE does not prove
             # the terminal still has a menu that can safely consume these keys.
-            if keys and await _step_still_waiting(get_steps, fresh):
+            if keys and inject_tui is not None and await _step_still_waiting(get_steps, fresh):
                 try:
                     await inject_tui(keys)
                 except Exception as tui_exc:
