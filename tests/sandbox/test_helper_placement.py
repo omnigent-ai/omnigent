@@ -5,7 +5,8 @@ from typing import Literal
 
 import pytest
 
-from omnigent.inner.datamodel import OSEnvSandboxSpec
+from omnigent.inner.datamodel import HostWritePathSpec, OSEnvSandboxSpec, WritePathSpec
+from omnigent.inner.os_env_serialization import encode_sandbox_spec
 from omnigent.inner.sandbox import HarnessSandboxValidationError
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 from omnigent.sandbox.helper_placement import (
@@ -84,6 +85,33 @@ def test_placement_and_revalidation(workload, placement, host) -> None:
         plan.binding.scope_id = "scope-other"
 
 
+@pytest.mark.parametrize("refresh_evidence", [False, True], ids=["stale-evidence", "prior-plan"])
+def test_write_grant_provenance(refresh_evidence: bool) -> None:
+    request, evidence = _inputs()
+    directory = "/workspace/private"
+    original = replace(
+        request.sandbox,
+        write_paths=[WritePathSpec(directory, copy_on_write=True), HostWritePathSpec(directory)],
+    )
+    request = replace(request, sandbox=original)
+    evidence = replace(evidence, sandbox_fingerprint=request.sandbox_fingerprint)
+    plan = plan_helper_placement(request, evidence, now=105)
+    changed = replace(
+        original,
+        write_paths=[HostWritePathSpec(directory, copy_on_write=True), WritePathSpec(directory)],
+    )
+    # Transport fields match; runtime distinguishes host-added and authored grants.
+    assert encode_sandbox_spec(original) == encode_sandbox_spec(changed)
+    request = replace(request, sandbox=changed)
+    if refresh_evidence:
+        evidence = replace(evidence, sandbox_fingerprint=request.sandbox_fingerprint)
+    with pytest.raises(HarnessSandboxValidationError) as refusal:
+        plan_helper_placement(
+            request, evidence, now=106, previous_plan=plan if refresh_evidence else None
+        )
+    assert refusal.value.reason == ("placement_plan" if refresh_evidence else "placement_evidence")
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -99,14 +127,14 @@ def test_placement_and_revalidation(workload, placement, host) -> None:
         "missing-identity",
         "unknown-workload",
         "changed-policy",
+        "changed-policy-plan",
         "unsupported-backend",
         "expired",
         "future",
-        "nonfinite-time",
+        "nonfinite-expiry",
         "validation-missing",
         "validation-refused",
         "validation-conflict",
-        "current-native-parent",
         "native-unenforced",
         "private_workspace",
         "separate_process",
@@ -115,6 +143,8 @@ def test_placement_and_revalidation(workload, placement, host) -> None:
         "protected_relay",
         "capacity_available",
         "missing-host",
+        "missing-parent-host",
+        "missing-capabilities",
         "wrong-parent",
         "lightweight-fresh-conflict",
         "unsupported-parent",
@@ -136,32 +166,39 @@ def test_placement_and_revalidation(workload, placement, host) -> None:
 def test_placement_refusals(case: str) -> None:
     request, evidence = _inputs(
         "heavy_build"
-        if case.startswith("build-") or case == "unsupported-build"
+        if case.startswith("build-")
+        or case in {"unsupported-build", "missing-host", "missing-parent-host", "unknown-workload"}
         else "lightweight"
     )
     now = 105.0
     previous = None
-    reason = None
+    reason = "placement_evidence"
     if case == "missing-evidence":
         evidence = None
     elif case in HelperPlacementBinding.__dataclass_fields__:
         evidence = replace(evidence, binding=replace(evidence.binding, **{case: "other"}))
     elif case == "missing-identity":
         request = replace(request, binding=replace(request.binding, job_id=""))
+        evidence = replace(evidence, binding=request.binding)
+        reason = "placement_identity"
     elif case == "unknown-workload":
         request = replace(request, binding=replace(request.binding, workload="unknown"))
+        evidence = replace(evidence, binding=request.binding)
+        reason = "placement_identity"
     elif case in {"changed-policy", "unsupported-backend"}:
         if case == "changed-policy":
-            previous = plan_helper_placement(request, evidence, now=now)
             assert request.sandbox.write_paths is not None
             request.sandbox.write_paths.append("/workspace/other")
-            assert previous.sandbox_fingerprint == evidence.sandbox_fingerprint
         else:
             request.sandbox.type = "none"
             evidence = replace(evidence, sandbox_fingerprint=request.sandbox_fingerprint)
             reason = "sandbox"
-    elif case in {"expired", "future", "nonfinite-time"}:
-        now = {"expired": 120, "future": 99, "nonfinite-time": float("nan")}[case]
+    elif case in {"expired", "future", "nonfinite-expiry"}:
+        reason = "placement_expiry"
+        if case == "nonfinite-expiry":
+            evidence = replace(evidence, expires_at=float("inf"))
+        else:
+            now = {"expired": 120, "future": 99}[case]
     elif case.startswith("validation-"):
         reason = "credential_proxy" if case != "validation-missing" else "invalid"
         evidence = replace(
@@ -169,13 +206,15 @@ def test_placement_refusals(case: str) -> None:
             validation_succeeded=case == "validation-conflict",
             validation_reason=None if case == "validation-missing" else reason,
         )
-    elif case in {"current-native-parent", "native-unenforced"}:
+        if case == "validation-refused":
+            request = replace(request, binding=replace(request.binding, harness="codex-native"))
+            evidence = replace(evidence, binding=request.binding, validation_reason="sandbox")
+            reason = "sandbox"
+    elif case == "native-unenforced":
         request = replace(request, binding=replace(request.binding, harness="codex-native"))
         evidence = replace(
             evidence,
             binding=request.binding,
-            validation_succeeded=case != "current-native-parent",
-            validation_reason="sandbox" if case == "current-native-parent" else None,
             harness_sandbox_enforced=False,
         )
         reason = "sandbox"
@@ -188,14 +227,23 @@ def test_placement_refusals(case: str) -> None:
         "capacity_available",
     }:
         evidence = replace(evidence, **{case: False})
-    elif case == "missing-host":
-        evidence = replace(evidence, host_id="")
+        reason = "placement_capacity" if case == "capacity_available" else "placement_isolation"
+    elif case in {"missing-host", "missing-parent-host"}:
+        evidence = replace(
+            evidence, **{"host_id" if case == "missing-host" else "parent_host_id": ""}
+        )
+        reason = "placement_host"
+    elif case == "missing-capabilities":
+        request = replace(request, capabilities=None)
+        reason = "placement_capabilities"
     elif case in {"wrong-parent", "build-reuses-parent"}:
         evidence = replace(
             evidence, parent_host_id="host-other" if case == "wrong-parent" else evidence.host_id
         )
+        reason = "placement_conflict"
     elif case in {"lightweight-fresh-conflict", "build-not-fresh"}:
         evidence = replace(evidence, fresh_job_host=case == "lightweight-fresh-conflict")
+        reason = "placement_conflict"
     elif case in {"unsupported-parent", "unsupported-build", "build-no-cleanup"}:
         capability = {
             "unsupported-parent": "streaming_exec",
@@ -205,8 +253,10 @@ def test_placement_refusals(case: str) -> None:
         request = replace(
             request, capabilities=replace(request.capabilities, **{capability: False})
         )
+        reason = "placement_capabilities"
     elif case.endswith("-plan") or case == "plan-is-not-evidence":
         previous = plan_helper_placement(request, evidence, now=now)
+        reason = "placement_plan"
         if case in {
             "cross-job-plan",
             "changed-scope-plan",
@@ -228,14 +278,17 @@ def test_placement_refusals(case: str) -> None:
         elif case == "expired-plan":
             now = 125
             evidence = replace(evidence, observed_at=121, expires_at=140)
+        elif case == "changed-policy-plan":
+            request = replace(request, sandbox=replace(request.sandbox, allow_network=True))
+            evidence = replace(evidence, sandbox_fingerprint=request.sandbox_fingerprint)
         elif case == "plan-is-not-evidence":
             evidence = previous
+            reason = "placement_evidence"
         else:
             evidence = replace(evidence, protected_relay=False)
+            reason = "placement_isolation"
     else:
         raise AssertionError(case)
-    with pytest.raises(ValueError) as refusal:
+    with pytest.raises(HarnessSandboxValidationError) as refusal:
         plan_helper_placement(request, evidence, now=now, previous_plan=previous)
-    if reason is not None:
-        assert isinstance(refusal.value, HarnessSandboxValidationError)
-        assert refusal.value.reason == reason
+    assert refusal.value.reason == reason

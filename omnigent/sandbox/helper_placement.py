@@ -12,6 +12,7 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from omnigent.inner.datamodel import HostWritePathSpec
 from omnigent.inner.os_env_serialization import encode_sandbox_spec
 from omnigent.inner.sandbox import HarnessSandboxValidationError
 
@@ -43,12 +44,24 @@ class HelperPlacementRequest:
 
     binding: HelperPlacementBinding
     sandbox: OSEnvSandboxSpec
-    capabilities: SandboxCapabilities
+    capabilities: SandboxCapabilities | None
 
     @property
     def sandbox_fingerprint(self) -> str:
         """Bind all requested sandbox fields without retaining a spec in the plan."""
-        encoded = json.dumps(encode_sandbox_spec(self.sandbox), sort_keys=True, allow_nan=False)
+        # Transport encoding omits the host marker used by runtime grant filtering.
+        policy = {
+            "sandbox": encode_sandbox_spec(self.sandbox),
+            "write_grants": [
+                {
+                    "path": grant.path,
+                    "copy_on_write": grant.copy_on_write,
+                    "host_added": isinstance(grant, HostWritePathSpec),
+                }
+                for grant in self.sandbox.write_path_specs
+            ],
+        }
+        encoded = json.dumps(policy, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(encoded.encode()).hexdigest()
 
 
@@ -103,6 +116,8 @@ def plan_helper_placement(
     Time and current evidence come from the caller. This neither invokes sandbox
     validation nor reads activation switches. Revalidation also rejects a plan
     from another job, scope, authority, launch, policy, host or validity window.
+    Explicit placement refusals use placement_* reasons; sandbox reasons retain
+    the shared validation vocabulary. Malformed caller inputs still need validation.
     """
     binding = request.binding
     if not all(
@@ -117,19 +132,25 @@ def plan_helper_placement(
             binding.harness,
         )
     ) or binding.workload not in ("lightweight", "heavy_build"):
-        raise ValueError("Missing or unsupported placement identity")
+        raise HarnessSandboxValidationError(
+            "Missing or unsupported placement identity", reason="placement_identity"
+        )
     fingerprint = request.sandbox_fingerprint
     if (
         not isinstance(evidence, HelperPlacementEvidence)
         or evidence.binding != binding
         or evidence.sandbox_fingerprint != fingerprint
     ):
-        raise ValueError("Missing or mismatched placement evidence")
+        raise HarnessSandboxValidationError(
+            "Missing or mismatched placement evidence", reason="placement_evidence"
+        )
     if not (
         all(math.isfinite(value) for value in (now, evidence.observed_at, evidence.expires_at))
         and evidence.observed_at <= now < evidence.expires_at
     ):
-        raise ValueError("Stale or expired placement evidence")
+        raise HarnessSandboxValidationError(
+            "Stale or expired placement evidence", reason="placement_expiry"
+        )
     if evidence.validation_succeeded is not True or evidence.validation_reason is not None:
         raise HarnessSandboxValidationError(
             "Prior sandbox validation did not succeed",
@@ -150,28 +171,42 @@ def plan_helper_placement(
             evidence.protected_relay,
         )
     ):
-        raise ValueError("Helper isolation is unproven")
+        raise HarnessSandboxValidationError(
+            "Helper isolation is unproven", reason="placement_isolation"
+        )
     if evidence.capacity_available is not True:
-        raise ValueError("Helper capacity is unavailable")
+        raise HarnessSandboxValidationError(
+            "Helper capacity is unavailable", reason="placement_capacity"
+        )
     if not evidence.host_id.strip() or not evidence.parent_host_id.strip():
-        raise ValueError("Missing placement host identity")
+        raise HarnessSandboxValidationError(
+            "Missing placement host identity", reason="placement_host"
+        )
     capabilities = request.capabilities
+    if capabilities is None:
+        raise HarnessSandboxValidationError(
+            "Missing sandbox capabilities", reason="placement_capabilities"
+        )
+    supported = (
+        capabilities.streaming_exec is True
+        if binding.workload == "lightweight"
+        else capabilities.managed_launch is True and capabilities.programmatic_terminate is True
+    )
+    if not supported:
+        raise HarnessSandboxValidationError(
+            "Required placement capabilities are unavailable", reason="placement_capabilities"
+        )
     if binding.workload == "lightweight":
-        if (
-            evidence.host_id != evidence.parent_host_id
-            or evidence.fresh_job_host is not False
-            or capabilities.streaming_exec is not True
-        ):
-            raise ValueError("Parent host placement is unsupported or conflicting")
+        if evidence.host_id != evidence.parent_host_id or evidence.fresh_job_host is not False:
+            raise HarnessSandboxValidationError(
+                "Parent host placement is conflicting", reason="placement_conflict"
+            )
         placement: Literal["parent_host", "fresh_job_host"] = "parent_host"
     else:
-        if (
-            evidence.host_id == evidence.parent_host_id
-            or evidence.fresh_job_host is not True
-            or capabilities.managed_launch is not True
-            or capabilities.programmatic_terminate is not True
-        ):
-            raise ValueError("Fresh job host placement is unsupported or conflicting")
+        if evidence.host_id == evidence.parent_host_id or evidence.fresh_job_host is not True:
+            raise HarnessSandboxValidationError(
+                "Fresh job host placement is conflicting", reason="placement_conflict"
+            )
         placement = "fresh_job_host"
     decision = HelperPlacementDecision(
         binding,
@@ -182,5 +217,7 @@ def plan_helper_placement(
         evidence.expires_at,
     )
     if previous_plan is not None and previous_plan != decision:
-        raise ValueError("Previous plan no longer matches current placement evidence")
+        raise HarnessSandboxValidationError(
+            "Previous plan no longer matches current placement evidence", reason="placement_plan"
+        )
     return decision
