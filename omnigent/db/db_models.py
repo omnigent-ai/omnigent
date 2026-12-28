@@ -637,8 +637,10 @@ class SqlSessionPermission(OmnigentBase):
     :param conversation_id: The session being shared, e.g.
         ``"conv_e4f5a6b7..."``.
     :param level: Numeric permission level: ``1`` = read,
-        ``2`` = edit, ``3`` = manage. Each level subsumes the
-        ones below it (comparison is ``>=``).
+        ``2`` = edit, ``3`` = manage, ``4`` = owner, ``5`` = comment.
+        Each level subsumes the ones ranked below it; ``5`` ranks between
+        read and edit, so compare levels by rank, never by their stored
+        integers.
     """
 
     __tablename__ = "session_permissions"
@@ -662,7 +664,7 @@ class SqlSessionPermission(OmnigentBase):
     level: Mapped[int] = mapped_column(Integer, nullable=False)
 
     __table_args__ = (
-        CheckConstraint("level IN (1, 2, 3, 4)", name="ck_session_permissions_level"),
+        CheckConstraint("level IN (1, 2, 3, 4, 5)", name="ck_session_permissions_level"),
         # Lookups by conversation (get_session_owner) filter workspace_id +
         # conversation_id; user_id trails to complete the PK.
         Index(
@@ -2348,6 +2350,8 @@ class SqlScheduledTask(OmnigentBase):
         ),
         # Pages one agent's tasks across owners, e.g. every proactive-agent task.
         Index("ix_scheduled_tasks_agent", "workspace_id", "agent_id", "id"),
+        # Finds the tasks pinned to one host without scanning the workspace's tasks.
+        Index("ix_scheduled_tasks_host_id", "workspace_id", "host_id", "id"),
     )
 
 

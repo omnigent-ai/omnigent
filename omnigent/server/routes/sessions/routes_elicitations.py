@@ -11,6 +11,7 @@ from fastapi import (
     HTTPException,
     Request,
 )
+from starlette.responses import JSONResponse
 
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
@@ -54,6 +55,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import (
     ElicitationResult,
 )
+from omnigent.server.session_live_state import settle_pending_count_writes
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
@@ -92,7 +94,7 @@ def register_elicitations_routes(
         session_id: str,
         elicitation_id: str,
         body: ElicitationResult,
-    ) -> dict[str, bool]:
+    ) -> dict[str, bool] | JSONResponse:
         """
         Resolve an outstanding elicitation by its URL (URL-based
         elicitation).
@@ -139,13 +141,18 @@ def register_elicitations_routes(
             if conv is None:
                 raise _session_not_found()
         _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
-        await _resolve_elicitation(
+        resolution = await _resolve_elicitation(
             session_id,
             _resolve_data,
             runner_router,
             conversation_store,
             resolved_by=_attribution_user(user_id),
         )
+        if resolution == "in_flight":
+            return {"queued": False, "already_answered": True}
+        if resolution in ("stale", "expired"):
+            return {"queued": False}
+        await settle_pending_count_writes()
         # Apply any policy writes deferred by the relay tool-call ASK gate
         # (e.g. a cost-budget checkpoint) now that the verdict is in.
         await _apply_pending_policy_ask_writes(

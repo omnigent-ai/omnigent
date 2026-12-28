@@ -40,6 +40,7 @@ from tests.spaces.conftest import (
     READ,
     Fixture,
     HookedFiles,
+    OperationHistory,
     delivered,
     person,
     watch,
@@ -3608,6 +3609,50 @@ def test_finding_the_rule_epoch_stays_bounded_while_retirement_is_held_up(
     assert len(left) <= 4
 
 
+_HISTORY_FILE = re.compile(r"data/(cards/a|_guard/epochs/e000001)/([0-9]{8})\.json")
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["flag_on", "flag_off"])
+def test_a_ruled_write_checks_its_record_and_the_rule_state_for_retries_from_their_heads(
+    spaces: Fixture,
+    monkeypatch: pytest.MonkeyPatch,
+    operation_history: OperationHistory,
+    listed: bool,
+) -> None:
+    # The card and the rule state's epoch record both pass 20 revisions, written with the
+    # flag on (each revision lists the operations before it) or off.
+    operation_history.on = listed
+    service = spaces.service()
+    app = publish_ruled_board(service, [{**WIP_LIMIT, "max": 3}])
+    document = card(service, app, "a", "todo")
+    for n in range(20):
+        document = move(service, app, document, "doing" if n % 2 == 0 else "todo", f"m-{n}")
+    files = spaces.store.space_files(app["id"])
+    heads = {
+        "cards/a": len(files.list_paths("data/cards/a")),
+        "_guard/epochs/e000001": len(files.list_paths("data/_guard/epochs/e000001")),
+    }
+    assert min(heads.values()) > 20
+    reads: list[tuple[str, int]] = []
+    original_read = LocalSpaceFiles.read_json
+
+    def counting_read(self, path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if (match := _HISTORY_FILE.fullmatch(path)) is not None:
+            reads.append((match.group(1), int(match.group(2))))
+        return original_read(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting_read)
+
+    move(service, app, document, "doing", "m-probe")
+
+    # Older than each record's head and its predecessor (revision 1 is a segment probe).
+    history = [(record, n) for record, n in reads if 1 < n < heads[record] - 1]
+    if listed:
+        assert history == []
+    else:
+        assert {record for record, _ in history} == set(heads)
+
+
 def test_the_rule_state_rotates_without_losing_counts(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3824,6 +3869,7 @@ REFRESH_AUTOMATION = {
 }
 
 
+@pytest.mark.usefixtures("frozen_recurrence_clock")
 def test_a_suggested_automation_reaches_viewers_agents_and_later_revisions(
     spaces: Fixture,
 ) -> None:
@@ -5178,3 +5224,33 @@ def test_data_list_rides_the_batch_reads_and_the_other_reads_do_not(
         "late",
     ]
     assert batched == []
+
+
+def test_space_state_heads_are_read_once_per_call(spaces: Fixture, monkeypatch) -> None:
+    """A space's metadata, publication and settings heads are each read once per call:
+    on a remote store every read is a round trip. ``data.v1.create`` reads the space and its
+    publication once, and listing one's spaces reads each space's settings head once, though
+    the listing needs it for both its share mode and its pending draft."""
+    app = publish_board(spaces.service())
+    read: list[str] = []
+    original = LocalSpaceFiles.read_json
+
+    def counting_read(self, path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        read.append(path)
+        return original(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting_read)
+
+    def heads(state: str) -> int:
+        # A head is read as one file per segment it spans; count the reads of its first.
+        return sum(path.endswith(f"code/state/{state}/current/00000001.json") for path in read)
+
+    rpc(spaces.service(), app, "create", value={"title": "Task"}, operation_id="create:one")
+    assert read.count("space.json") == 1
+    assert heads("publication") == 1
+
+    read.clear()
+    assert [item["id"] for item in spaces.service().list_owned()["items"]] == [app["id"]]
+    assert read.count("space.json") == 1
+    assert heads("publication") == 1
+    assert heads("settings") == 1

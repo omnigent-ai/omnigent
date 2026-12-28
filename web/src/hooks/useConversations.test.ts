@@ -58,8 +58,9 @@ import {
   PROJECTS_REFETCH_INTERVAL_MS,
   type Conversation,
   type PinnedConversationsResult,
+  type SessionSortBy,
 } from "./useConversations";
-import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
+import { PINNED_LABEL_KEY, recentlyCreatedSessions } from "@/lib/sessionListCache";
 import { isConversationMuted, MUTE_REINDEX_GRACE_MS, MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import {
   isExplicitlyUnread,
@@ -1500,6 +1501,370 @@ describe("recently-created keep-alive", () => {
     });
     await waitFor(() => expect(r2.current.data).toBeDefined());
     expect(r2.current.data!.pages[0].data.map((c) => c.id)).toEqual(["conv_new", "conv_old"]);
+  });
+
+  it("does not inject a sub-agent session after an undo re-arms it", async () => {
+    // Undo arms the keep-alive with every row it restores, a sub-agent session
+    // included; the list fetch must still leave it out of the sidebar.
+    const parent = conversation({ id: "conv_parent", archived: true, updated_at: 9 });
+    const child = conversation({
+      id: "conv_child",
+      archived: true,
+      updated_at: 9,
+      parent_session_id: "conv_parent",
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return Promise.resolve(listResponse(["conv_old"]));
+      const id = String(input).split("/").at(-1);
+      return Promise.resolve(
+        mockResponse({ ...(id === "conv_child" ? child : parent), archived: false }),
+      );
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(() => undoArchiveConversations(queryClient, [parent, child]));
+    expect(recentlyCreatedSessions.has("conv_child")).toBe(true);
+
+    const page = await fetchConversationsPage({
+      searchQuery: "",
+      includeArchived: false,
+      queryClient,
+    });
+    expect(page.data.map((c) => c.id)).toEqual(["conv_parent", "conv_old"]);
+    queryClient.clear();
+  });
+});
+
+describe("recently-created keep-alive (project folders)", () => {
+  const listResponse = (ids: string[]) =>
+    mockResponse({
+      object: "list",
+      data: ids.map((id) => ({
+        id,
+        object: "conversation",
+        title: id,
+        created_at: 0,
+        updated_at: 1,
+        project_id: "p_sprint",
+      })),
+      first_id: ids[0] ?? null,
+      last_id: ids.at(-1) ?? null,
+      has_more: false,
+    });
+
+  // A session just created in (or forked into) the "Sprint 42" folder.
+  const created = (overrides: Partial<Conversation> = {}): Conversation => ({
+    id: "conv_new",
+    object: "conversation",
+    title: "New",
+    created_at: 0,
+    updated_at: 9,
+    labels: {},
+    permission_level: null,
+    project_id: "p_sprint",
+    ...overrides,
+  });
+
+  // A client whose cached projects list resolves the folders' ids.
+  const clientWithProjects = (
+    projects = [
+      { id: "p_sprint", name: "Sprint 42" },
+      { id: "p_other", name: "Other" },
+    ],
+  ) => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(["projects"], projects);
+    return queryClient;
+  };
+
+  // The ids on the first page of a folder's own list once it has fetched.
+  const folderIds = async (
+    project: string,
+    queryClient: QueryClient,
+    sortBy: SessionSortBy = "updated_at",
+  ) => {
+    const { result } = renderHook(() => useProjectSessions(project, true, sortBy), {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children),
+    });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    return result.current.data!.pages[0].data.map((c) => c.id);
+  };
+
+  it("keeps a just-created member in the folder's fetch until that fetch catches up", async () => {
+    markRecentlyCreated(created());
+    // The folder's own ?project= fetch lags and comes back without it.
+    fetchMock.mockResolvedValueOnce(listResponse(["conv_old"]));
+
+    expect(await folderIds("Sprint 42", clientWithProjects())).toEqual(["conv_new", "conv_old"]);
+  });
+
+  it("injects nothing while the folder's project id is not cached", async () => {
+    markRecentlyCreated(created());
+    fetchMock.mockResolvedValueOnce(listResponse(["conv_old"]));
+
+    expect(await folderIds("Sprint 42", clientWithProjects([]))).toEqual(["conv_old"]);
+  });
+
+  it("does not inject a session filed under a different folder", async () => {
+    markRecentlyCreated(created({ project_id: "p_other" }));
+    fetchMock.mockResolvedValueOnce(listResponse(["conv_old"]));
+
+    expect(await folderIds("Sprint 42", clientWithProjects())).toEqual(["conv_old"]);
+  });
+
+  it.each([
+    ["injects the viewer's own", "me", ["conv_new", "conv_old"]],
+    ["does not inject another user's", "alice", ["conv_old"]],
+  ])("%s session filed under the folder", async (_case, owner, expected) => {
+    const viewer = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("me");
+    onTestFinished(() => viewer.mockRestore());
+    markRecentlyCreated(created({ owner, permission_level: 2 }));
+    fetchMock.mockResolvedValueOnce(listResponse(["conv_old"]));
+
+    expect(await folderIds("Sprint 42", clientWithProjects())).toEqual(expected);
+  });
+
+  it("does not inject a sub-agent session filed under the folder", async () => {
+    markRecentlyCreated(created({ parent_session_id: "conv_parent" }));
+    fetchMock.mockResolvedValueOnce(listResponse(["conv_old"]));
+
+    expect(await folderIds("Sprint 42", clientWithProjects())).toEqual(["conv_old"]);
+  });
+
+  it("doesn't duplicate a member the folder fetch already returns", async () => {
+    markRecentlyCreated(created());
+    fetchMock.mockResolvedValueOnce(listResponse(["conv_new", "conv_old"]));
+
+    expect(await folderIds("Sprint 42", clientWithProjects())).toEqual(["conv_new", "conv_old"]);
+  });
+
+  it.each([
+    ["between the rows it sorts between", 20, false, ["conv_30", "conv_new", "conv_10"]],
+    ["last on a page nothing follows", 5, false, ["conv_30", "conv_10", "conv_new"]],
+    ["nowhere when it sorts below a page more follow", 5, true, ["conv_30", "conv_10"]],
+  ])("places a kept-alive member %s", async (_case, updatedAt, hasMore, expected) => {
+    // A session moved into the folder keeps its age, so it goes where the folder sorts it.
+    markRecentlyCreated(created({ updated_at: updatedAt }));
+    const rows = [
+      created({ id: "conv_30", updated_at: 30 }),
+      created({ id: "conv_10", updated_at: 10 }),
+    ];
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ data: rows, first_id: "conv_30", last_id: "conv_10", has_more: hasMore }),
+    );
+
+    expect(await folderIds("Sprint 42", clientWithProjects())).toEqual(expected);
+  });
+
+  it("places a kept-alive member by the folder's own sort order", async () => {
+    markRecentlyCreated(created({ created_at: 20, updated_at: 40 }));
+    const rows = [
+      created({ id: "conv_30", created_at: 30, updated_at: 10 }),
+      created({ id: "conv_10", created_at: 10, updated_at: 30 }),
+    ];
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ data: rows, first_id: "conv_30", last_id: "conv_10", has_more: false }),
+    );
+
+    expect(await folderIds("Sprint 42", clientWithProjects(), "created_at")).toEqual([
+      "conv_30",
+      "conv_new",
+      "conv_10",
+    ]);
+  });
+
+  it("does not inject into the Archived view's per-project filter", async () => {
+    markRecentlyCreated(created());
+    fetchMock.mockResolvedValueOnce(listResponse(["conv_archived"]));
+
+    const queryClient = clientWithProjects();
+    // useConversations(search, includeArchived, options, project): the Archived
+    // view's per-project filter, where a fresh live session doesn't belong.
+    const { result } = renderHook(() => useConversations("", true, {}, "Sprint 42"), {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children),
+    });
+
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.data!.pages[0].data.map((c) => c.id)).toEqual(["conv_archived"]);
+  });
+
+  describe("drops the keep-alive entry", () => {
+    const updated = (id: string, archived: boolean) =>
+      mockResponse({ ...created({ id, updated_at: 20 }), archived });
+
+    const wrapperFor = (queryClient: QueryClient) =>
+      function Wrapper({ children }: { children: ReactNode }) {
+        return createElement(QueryClientProvider, { client: queryClient }, children);
+      };
+
+    it("when the session is archived, and keeps it when one is unarchived", async () => {
+      markRecentlyCreated(created({ id: "conv_a" }));
+      markRecentlyCreated(created({ id: "conv_b" }));
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== "PATCH") return Promise.resolve(listResponse([]));
+        const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+        return Promise.resolve(updated(String(input).split("/").at(-1)!, archived));
+      });
+      const queryClient = clientWithProjects();
+      const { result } = renderHook(() => useArchiveConversation(), {
+        wrapper: wrapperFor(queryClient),
+      });
+
+      await act(() => result.current.mutateAsync({ id: "conv_a", archived: true }));
+      await act(() => result.current.mutateAsync({ id: "conv_b", archived: false }));
+
+      expect(recentlyCreatedSessions.has("conv_a")).toBe(false);
+      expect(recentlyCreatedSessions.has("conv_b")).toBe(true);
+      queryClient.clear();
+    });
+
+    it("for each session a bulk archive archived", async () => {
+      for (const id of ["conv_a", "conv_b", "conv_c"]) markRecentlyCreated(created({ id }));
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== "PATCH") return Promise.resolve(listResponse([]));
+        return Promise.resolve(updated(String(input).split("/").at(-1)!, true));
+      });
+      const queryClient = clientWithProjects();
+      const { result } = renderHook(() => useBulkArchiveConversations(), {
+        wrapper: wrapperFor(queryClient),
+      });
+
+      await act(() => result.current.mutateAsync({ ids: ["conv_a", "conv_b"], archived: true }));
+
+      expect(recentlyCreatedSessions.has("conv_a")).toBe(false);
+      expect(recentlyCreatedSessions.has("conv_b")).toBe(false);
+      // A session outside the batch keeps its entry.
+      expect(recentlyCreatedSessions.has("conv_c")).toBe(true);
+      queryClient.clear();
+    });
+
+    it("but keeps it for each session a bulk unarchive unarchived", async () => {
+      markRecentlyCreated(created({ id: "conv_a" }));
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== "PATCH") return Promise.resolve(listResponse([]));
+        return Promise.resolve(updated(String(input).split("/").at(-1)!, false));
+      });
+      const queryClient = clientWithProjects();
+      const { result } = renderHook(() => useBulkArchiveConversations(), {
+        wrapper: wrapperFor(queryClient),
+      });
+
+      await act(() => result.current.mutateAsync({ ids: ["conv_a"], archived: false }));
+
+      expect(recentlyCreatedSessions.has("conv_a")).toBe(true);
+      queryClient.clear();
+    });
+
+    type Wrapper = ReturnType<typeof wrapperFor>;
+    it.each([
+      [
+        "an archive",
+        (wrapper: Wrapper) => {
+          const { result } = renderHook(() => useArchiveConversation(), { wrapper });
+          return () => result.current.mutateAsync({ id: "conv_a", archived: true });
+        },
+      ],
+      [
+        "a bulk archive",
+        (wrapper: Wrapper) => {
+          const { result } = renderHook(() => useBulkArchiveConversations(), { wrapper });
+          return () => result.current.mutateAsync({ ids: ["conv_a"], archived: true });
+        },
+      ],
+    ])("but not the one an Undo re-armed before %s's response landed", async (_case, mount) => {
+      const row = created({ id: "conv_a" });
+      markRecentlyCreated(row);
+      let releaseArchive: (() => void) | undefined;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== "PATCH") return Promise.resolve(listResponse([]));
+        const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+        const response = updated(String(input).split("/").at(-1)!, archived);
+        if (!archived) return Promise.resolve(response);
+        return new Promise<Response>((resolve) => {
+          releaseArchive = () => resolve(response);
+        });
+      });
+      const queryClient = clientWithProjects();
+      const archive = mount(wrapperFor(queryClient));
+
+      let archiving: Promise<unknown> | undefined;
+      act(() => {
+        archiving = archive();
+      });
+      await waitFor(() => expect(releaseArchive).toBeDefined());
+      await act(() => undoArchiveConversations(queryClient, [row]));
+      releaseArchive!();
+      await act(async () => {
+        await archiving;
+      });
+
+      // The restored session survives a folder fetch that still lags the Undo.
+      expect(await folderIds("Sprint 42", queryClient)).toEqual(["conv_a"]);
+      queryClient.clear();
+    });
+
+    it("nor the one an Undo re-armed before a newer archive that then failed", async () => {
+      const row = created({ id: "conv_a" });
+      markRecentlyCreated(row);
+      const archives: ((response: Response) => void)[] = [];
+      fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== "PATCH") return Promise.resolve(listResponse([]));
+        const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+        if (!archived) return Promise.resolve(updated("conv_a", false));
+        return new Promise<Response>((resolve) => {
+          archives.push(resolve);
+        });
+      });
+      const queryClient = clientWithProjects();
+      const { result } = renderHook(() => useArchiveConversation(), {
+        wrapper: wrapperFor(queryClient),
+      });
+
+      let first: Promise<unknown> | undefined;
+      let second: Promise<unknown> | undefined;
+      act(() => {
+        first = result.current.mutateAsync({ id: "conv_a", archived: true });
+      });
+      await waitFor(() => expect(archives).toHaveLength(1));
+      await act(() => undoArchiveConversations(queryClient, [row]));
+      act(() => {
+        second = result.current
+          .mutateAsync({ id: "conv_a", archived: true })
+          .catch(() => undefined);
+      });
+      await waitFor(() => expect(archives).toHaveLength(2));
+      // The first archive lands while the second still owns the session...
+      archives[0](updated("conv_a", true));
+      await act(async () => {
+        await first;
+      });
+      // ...and the second fails, so the session stays in the list.
+      archives[1](mockResponse({ detail: "boom" }, { ok: false, status: 400 }));
+      await act(async () => {
+        await second;
+      });
+
+      expect(await folderIds("Sprint 42", queryClient)).toEqual(["conv_a"]);
+      queryClient.clear();
+    });
+
+    it("when the session is deleted", async () => {
+      markRecentlyCreated(created({ id: "conv_a" }));
+      // stop_session, then the DELETE.
+      fetchMock.mockResolvedValueOnce(mockResponse({ queued: false }));
+      fetchMock.mockResolvedValueOnce(mockResponse({ deleted: true }));
+      fetchMock.mockResolvedValue(listResponse([]));
+      const queryClient = clientWithProjects();
+      const { result } = renderHook(() => useStopAndDeleteConversation(), {
+        wrapper: wrapperFor(queryClient),
+      });
+
+      await act(() => result.current.mutateAsync({ id: "conv_a" }));
+
+      expect(recentlyCreatedSessions.has("conv_a")).toBe(false);
+      queryClient.clear();
+    });
   });
 });
 
@@ -3322,6 +3687,8 @@ describe("useBulkArchiveConversations", () => {
     expect(
       queryClient.getQueryData<Conversation>(["conversation-backfill", "conv_a"])?.archived,
     ).toBe(false);
+    // ...and the keep-alive entry the Undo re-armed.
+    expect(recentlyCreatedSessions.has("conv_a")).toBe(true);
   });
 
   it("doesn't report an Undo a newer archive superseded while it waited out a 429 as failed", async () => {

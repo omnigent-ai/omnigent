@@ -49,7 +49,7 @@ export interface PullRequestMetadataSessionCatalog extends PullRequestMetadataCa
   asks: boolean;
   /** Whether the catalog has loaded what this device kept, so a missing entry means none. */
   hydrated: boolean;
-  /** The host the session is bound to now, or null while that isn't known. */
+  /** The host the session is bound to now, or null while that isn't known or it has none. */
   hostId: string | null;
 }
 
