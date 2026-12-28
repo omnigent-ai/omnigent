@@ -41,7 +41,7 @@ from omnigent.server.auth import LEVEL_EDIT, level_satisfies
 MAX_REQUEST_IDS = 32
 MAX_REVIEWERS = 6
 type GrantStatus = Literal["requested", "approved", "denied", "revoking", "revoked"]
-type GrantAction = Literal["request", "approve", "deny", "revoke", "ack"]
+type GrantAction = Literal["request", "approve", "deny", "revoke", "recover_revoke", "ack"]
 
 
 class GrantOperationError(ValueError):
@@ -94,6 +94,28 @@ class TrustedHostBinding:
 
     intent: NetworkIntent
     change: NetworkGrantChange
+    # Launch-owner attestation of the actual host deadline in project time.
+    bound_expires_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class TrustedRevokeEvidence:
+    """Fresh launch-owner observation obtained outside the store transaction.
+
+    Bind the probe to this pending revision/operation and the original approval.
+    Host clock values and object identities remain transient, never persisted.
+    """
+
+    revision: int
+    pending_operation: str
+    approval: TrustedHostBinding
+    observation: NetworkGrantObservation
+
+
+@dataclass(frozen=True)
+class GrantInspection(AccessAssessment):
+    confirmation: Literal["pending", "unknown", "confirmed"] = "unknown"
+    pending_operation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +130,7 @@ class GrantRecord:
     latest: GrantApproval | None = None
     intent: NetworkIntent | None = None
     pending_operation: str | None = None
+    approval_intent: NetworkIntent | None = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +142,8 @@ class GrantCommand:
     expected_revision: int
     request: GrantRequest | None = None
     confirmed_intent: NetworkIntent | None = None
+    expected_pending_operation: str | None = None
+    expected_provider_version: int | None = None
 
 
 @dataclass(frozen=True)
@@ -195,6 +220,12 @@ class ApplySandboxNetworkChange(Protocol):
         self, intent: NetworkIntent, binding: TrustedHostBinding
     ) -> NetworkGrantObservation | None:
         """One explicit attempt; at most one inspection, with no automatic retries."""
+        ...
+
+    def inspect_sandbox_network_change(
+        self, intent: NetworkIntent, binding: TrustedHostBinding
+    ) -> NetworkGrantObservation | None:
+        """One explicit retry inspection; never mutate or retarget the saved intent."""
         ...
 
 
@@ -277,20 +308,44 @@ def _receipt(found: GrantLookup, command: GrantCommand) -> GrantReceipt | None:
     return found.receipt
 
 
+def _binding_matches(
+    binding: TrustedHostBinding, intent: NetworkIntent, *, exact_deadline: bool = True
+) -> bool:
+    change = binding.change
+    return (
+        binding.intent == intent
+        and change.launch == intent.destination.host_launch
+        and change.destination == intent.destination.destination
+        and change.expected_version == intent.expected_version
+        and (change.expires_at is None) == (intent.expires_at is None)
+        and (binding.bound_expires_at is None) == (intent.expires_at is None)
+        and (not exact_deadline or binding.bound_expires_at == intent.expires_at)
+    )
+
+
 class GrantOperations:
     def __init__(self, store: GrantStore) -> None:
         self._store = store
 
-    def execute(self, actor: AuthenticatedGrantActor, command: GrantCommand) -> GrantReceipt:
+    def execute(
+        self,
+        actor: AuthenticatedGrantActor,
+        command: GrantCommand,
+        *,
+        recovery: TrustedRevokeEvidence | None = None,
+    ) -> GrantReceipt:
         """Request, approve, deny or revoke; acknowledgements require host evidence."""
-        _require(command.action in ("request", "approve", "deny", "revoke"), "invalid_action")
+        _require(
+            command.action in ("request", "approve", "deny", "revoke", "recover_revoke"),
+            "invalid_action",
+        )
         _require(command.confirmed_intent is None, "unverified_confirmation")
         found = _lookup(self._store, actor, command.key, command.operation_id)
         _require(command.actor == actor.actor.key, "actor_mismatch")
         retry = _receipt(found, command)
         if retry:
             return retry
-        record = self._transition(found, command)
+        record = self._transition(found, command, recovery)
         return self._commit(actor, found, command, record)
 
     def _commit(
@@ -311,6 +366,8 @@ class GrantOperations:
         )
         if self._store.commit(found, record, receipt, audit):
             return receipt
+        # Recovery has one lookup/CAS budget; a loser needs another explicit attempt.
+        _require(command.action != "recover_revoke", "conditional_conflict")
         # A loser reads only the keyed receipt in a fresh authority-checked attempt.
         fresh = _lookup(self._store, actor, command.key, command.operation_id)
         retry = _receipt(fresh, command)
@@ -318,9 +375,21 @@ class GrantOperations:
         assert retry is not None
         return retry
 
-    def _transition(self, found: GrantLookup, command: GrantCommand) -> GrantRecord:
+    def _transition(
+        self,
+        found: GrantLookup,
+        command: GrantCommand,
+        recovery: TrustedRevokeEvidence | None = None,
+    ) -> GrantRecord:
         current, prior = found.current, found.record
         _require(command.expected_revision == (prior.revision if prior else 0), "stale_revision")
+        if command.action != "recover_revoke":
+            _require(
+                recovery is None
+                and command.expected_pending_operation is None
+                and command.expected_provider_version is None,
+                "unexpected_recovery",
+            )
         if command.action == "request":
             request = command.request
             _require(request is not None, "missing_request")
@@ -361,23 +430,30 @@ class GrantOperations:
                 prior.first_requested_at if prior else request.requested_at,
                 ids | {request.request_id},
                 prior.latest if prior else None,
+                approval_intent=prior.approval_intent if prior else None,
             )
         _require(prior is not None, "missing_grant")
         assert prior is not None
         _require(command.request is None, "unexpected_request")
-        _require(prior.status not in ("denied", "revoked", "revoking"), "terminal_grant")
+        _require(
+            prior.status not in ("denied", "revoked")
+            and (prior.status != "revoking" or command.action == "recover_revoke"),
+            "terminal_grant",
+        )
         _require(
             found.destination == (prior.intent.destination if prior.intent else found.destination)
             and prior.request.launch == current.provider.launch
             and prior.request.capability == current.provider.capability,
             "lineage_mismatch",
         )
-        if command.action == "revoke":
+        if command.action in ("revoke", "recover_revoke"):
             owner = (
                 is_project_owner(current.project, command.actor.principal_id)
                 and command.actor.session_id is None
             )
             _require(owner or command.actor == prior.request.requester, "cannot_revoke")
+            if command.action == "recover_revoke":
+                self._require_recovery(found, command, recovery)
             status: GrantStatus = "revoking"
             latest = prior.latest
         else:
@@ -407,7 +483,12 @@ class GrantOperations:
                 command.operation_id,
                 prior.request.request_id,
                 found.destination,
-                current.provider.version,
+                (
+                    command.expected_provider_version
+                    if command.action == "recover_revoke"
+                    and command.expected_provider_version is not None
+                    else current.provider.version
+                ),
                 prior.request.expires_at if status == "approved" else None,
             )
         return replace(
@@ -417,6 +498,54 @@ class GrantOperations:
             latest=latest,
             intent=intent,
             pending_operation=command.operation_id if intent else None,
+            approval_intent=intent if status == "approved" else prior.approval_intent,
+        )
+
+    @staticmethod
+    def _require_recovery(
+        found: GrantLookup, command: GrantCommand, proof: TrustedRevokeEvidence | None
+    ) -> None:
+        record = found.record
+        _require(
+            record is not None
+            and record.status == "revoking"
+            and record.pending_operation is not None
+            and record.intent is not None,
+            "no_pending_withdrawal",
+        )
+        assert record is not None and record.intent is not None
+        approval = record.approval_intent
+        _require(proof is not None and approval is not None, "unverified_recovery")
+        assert proof is not None and approval is not None
+        _require(
+            proof.revision == record.revision
+            and proof.pending_operation
+            == command.expected_pending_operation
+            == record.pending_operation
+            == record.intent.operation_id,
+            "stale_recovery",
+        )
+        _require(
+            approval.key == command.key
+            and approval.destination == found.destination
+            and record.latest is not None
+            and approval.request_id == record.latest.request.request_id
+            and _binding_matches(proof.approval, approval, exact_deadline=False),
+            "unrelated_recovery",
+        )
+        deadline = proof.approval.bound_expires_at
+        _require(
+            deadline is not None
+            and approval.expires_at is not None
+            and found.current.now < deadline <= approval.expires_at,
+            "unverified_deadline",
+        )
+        _require(
+            command.expected_provider_version == proof.observation.grant.version
+            and found.current.provider.version <= proof.observation.grant.version
+            and record.intent.expected_version <= proof.observation.grant.version
+            and change_confirmed(proof.approval.change, proof.observation),
+            "unverified_provider_version",
         )
 
     def inspect(
@@ -425,24 +554,40 @@ class GrantOperations:
         key: GrantKey,
         binding: TrustedHostBinding | None = None,
         observation: NetworkGrantObservation | None = None,
-    ) -> AccessAssessment:
+    ) -> GrantInspection:
         """Fresh evidence only; stored receipts and approved status confer no access."""
         found = _lookup(self._store, actor, key, "inspect")
         record = found.record
         if record is None:
-            return AccessAssessment()
+            return GrantInspection()
         evidence = self._evidence(found, binding, observation) if binding else None
         current = replace(
             found.current, revocation_requested=record.status in ("revoking", "revoked")
         )
         assessment = assess_access(current, evidence)
+        if record.pending_operation is not None:
+            return GrantInspection(
+                authorized=assessment.authorized,
+                revoke=assessment.revoke,
+                confirmation="unknown"
+                if observation is not None and evidence is None
+                else "pending",
+                pending_operation=record.pending_operation,
+            )
         if record.status in ("revoking", "revoked") and evidence and evidence.state == "removed":
-            return replace(
+            assessment = replace(
                 assessment,
                 revocation_complete=True,
                 independently_authorized=evidence.independently_authorized,
             )
-        return assessment
+        return GrantInspection(
+            **vars(assessment),
+            confirmation=(
+                "confirmed"
+                if assessment.effective or assessment.revocation_complete
+                else "unknown"
+            ),
+        )
 
     @staticmethod
     def _evidence(
@@ -455,12 +600,8 @@ class GrantOperations:
             return None
         intent, change = record.intent, binding.change
         if not (
-            binding.intent == intent
+            _binding_matches(binding, intent)
             and found.destination == intent.destination
-            and change.launch == intent.destination.host_launch
-            and change.destination == intent.destination.destination
-            and change.expected_version == intent.expected_version
-            and (change.expires_at is None) == (intent.expires_at is None)
             and change_confirmed(change, observation)
             and observation is not None
             and observation.grant.version == found.current.provider.version
@@ -488,6 +629,8 @@ class GrantOperations:
         ack_operation_id: str,
         binding: TrustedHostBinding | None,
         transport: ApplySandboxNetworkChange,
+        *,
+        retry: bool = False,
     ) -> GrantReceipt | None:
         """Explicit post-commit call. Ambiguity leaves the committed intent pending."""
         found = _lookup(self._store, actor, key, ack_operation_id)
@@ -505,6 +648,8 @@ class GrantOperations:
         record, receipt = found.record, found.pending_receipt
         _require(record is not None and receipt is not None, "uncommitted_intent")
         assert record is not None and receipt is not None
+        if retry and record.pending_operation != operation_id:
+            return None
         _require(receipt.command.actor == actor.actor.key, "actor_mismatch")
         _require(
             record.pending_operation == operation_id and record.intent is not None, "stale_intent"
@@ -517,18 +662,18 @@ class GrantOperations:
         )
         assert binding is not None
         assert record.intent is not None
-        change = binding.change
         _require(
-            change.launch == binding.intent.destination.host_launch
-            and change.destination == binding.intent.destination.destination
-            and change.expected_version == binding.intent.expected_version
-            and (change.expires_at is None) == (binding.intent.expires_at is None),
+            _binding_matches(binding, record.intent),
             "unverified_binding",
         )
         if record.status == "approved":
             _require(assess_access(found.current, None).authorized, "authority_lost")
         try:
-            observation = transport.apply_sandbox_network_change(record.intent, binding)
+            observation = (
+                transport.inspect_sandbox_network_change(record.intent, binding)
+                if retry
+                else transport.apply_sandbox_network_change(record.intent, binding)
+            )
         except (TimeoutError, ConnectionError, NotImplementedError):
             return None
         # Re-read authority after network I/O; never reuse a caller saved with the intent.

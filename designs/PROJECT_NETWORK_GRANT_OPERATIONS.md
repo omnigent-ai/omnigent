@@ -35,6 +35,47 @@ object-identity generation or host monotonic time to durable IDs/timestamps is
 defined here. Receipts never report effective permission; inspection requires a
 fresh exact provider observation and current authority and expiry checks.
 
+## Conflicted withdrawal recovery
+
+`recover_revoke` is an explicitly authorized withdrawal action, available only
+while the same lineage is already revoking. It compares the grant revision and
+pending operation, retains the original approval intent and all receipts, and
+creates a new withdrawal intent at an exact trusted provider version. It cannot
+renew access, reopen the lineage or retarget the prior intent. A capped approval
+can supply removal evidence but cannot confirm the original longer approval.
+
+The caller supplies transient `TrustedRevokeEvidence` captured outside the
+transaction, bound to the pending revision/operation, original approval, exact
+launch, generation and destination. The observation must confirm that original
+provider command; its version must not regress the pending withdrawal's fence
+or be older than the project's current snapshot. Unknown, unrelated,
+expired or missing proof fails closed. A lagging project snapshot need not be
+rewritten just to select the observed version for this new conditional revoke.
+After an ambiguous delivery, fresh proof may authorize a new operation at the
+same exact version; it never authorizes resending or retargeting the old retry.
+
+Each recovery execution uses one bounded lookup and at most one conditional
+mutation plus receipt/audit. A conflict gets no receipt or dispatch and requires
+another explicit attempt; there is no automatic second lookup. Exact recorded
+retries still return their receipt after current authorization checks. Reserve
+receipt capacity for a correction independently of the 32 request-ID bound.
+
+Downstream adapters must supply `TrustedHostBinding.bound_expires_at`, the launch
+owner's attestation of the actual host deadline in project time. Grant
+confirmation requires it to equal the approved deadline; no clock conversion is
+invented here. Missing attestations leave grants unconfirmed. Explicit retries
+call `apply_pending(..., retry=True)` and implement
+`inspect_sandbox_network_change`: one inspection, never another mutation or a
+retargeted old command. Superseded retries do no host work. Late replies and
+acknowledgements cannot replace a newer pending operation under the CAS.
+
+`GrantInspection` preserves the access fields and adds `confirmation` and
+`pending_operation`. Pending intents never report effective permission or
+confirmed closure, even with raw provider evidence. Confirmed closure requires
+the current withdrawal acknowledgement and fresh matching evidence; missing or
+unrelated observations remain pending/unknown. No transport or storage adapter
+is implemented in this slice.
+
 ## Separate storage approval and rollout
 
 Existing projects, identities and shares supply authority primitives, not network

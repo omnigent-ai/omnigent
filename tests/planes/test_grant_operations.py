@@ -30,6 +30,7 @@ from omnigent.planes.grant_operations import (
     GrantOperationError,
     GrantOperations,
     TrustedHostBinding,
+    TrustedRevokeEvidence,
 )
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from tests.planes.test_grant_decisions import HTTP as HTTP_CAPABILITY
@@ -112,6 +113,7 @@ class MemoryGrantStore:
         self.in_transaction = False
         self.before_commit: Callable[[], None] | None = None
         self.fail_audit = False
+        self.commit_calls = 0
 
     def _snapshot(self, key, actor, operation_id):
         assert key == self.key
@@ -132,6 +134,7 @@ class MemoryGrantStore:
             return deepcopy(self._snapshot(key, actor, operation_id))
 
     def commit(self, expected, record, receipt, audit):
+        self.commit_calls += 1
         if self.before_commit:
             self.before_commit()
         with self.lock:
@@ -161,6 +164,7 @@ class HostService:
         self.store = store
         self.provider = provider
         self.calls = []
+        self.inspection_calls = []
         self.mode = "normal"
 
     def apply_sandbox_network_change(self, intent, binding):
@@ -175,6 +179,22 @@ class HostService:
         if self.mode == "connection":
             raise ConnectionError
         observed = self.provider.change(binding.change)
+        return self._reply(observed)
+
+    def inspect_sandbox_network_change(self, intent, binding):
+        assert not self.store.in_transaction
+        self.inspection_calls.append(binding.change)
+        if self.mode == "unimplemented":
+            raise NotImplementedError("UNIMPLEMENTED")
+        if self.mode == "timeout_before":
+            raise TimeoutError
+        if self.mode == "connection":
+            raise ConnectionError
+        return self._reply(
+            self.provider.inspect(binding.change.launch, binding.change.destination)
+        )
+
+    def _reply(self, observed):
         assert observed is not None
         self.store.current = replace(
             self.store.current,
@@ -249,6 +269,7 @@ def binding_for(store, host, deadline=110.0):
             intent.expected_version,
             deadline if intent.expires_at else None,
         ),
+        bound_expires_at=intent.expires_at,
     )
 
 
@@ -436,13 +457,20 @@ def test_ambiguous_host_outcome_stays_pending_and_retries_exact_command(scenario
     assert not operations.inspect(authenticated(reviewer), store.key).effective
     host.mode = "normal"
     inspections = host.provider.inspections
-    assert (
-        operations.apply_pending(
-            authenticated(reviewer), store.key, approval.operation_id, "ack-op", binding, host
-        ).status
-        == "approved"
+    retried = operations.apply_pending(
+        authenticated(reviewer),
+        store.key,
+        approval.operation_id,
+        "ack-op",
+        binding,
+        host,
+        retry=True,
     )
-    assert host.calls == [binding.change, binding.change]
+    if mode in ("unimplemented", "timeout_before", "connection"):
+        assert retried is None and store.record.pending_operation == approval.operation_id
+    else:
+        assert retried.status == "approved"
+    assert host.calls == [binding.change] and host.inspection_calls == [binding.change]
     assert host.provider.inspections == inspections + 1
 
 
@@ -601,7 +629,8 @@ def test_unverifiable_inputs_fail_closed(scenario, fault):
     assert store.record is None and not store.receipts and not host.calls
 
 
-def test_32_requests_keep_history_and_reserve_revoke_and_ack(scenario):
+@pytest.mark.parametrize("recover", [False, True])
+def test_32_requests_keep_history_and_reserve_revoke_and_ack(scenario, recover):
     store, operations, request, host, owner = scenario
     store.current = replace(
         store.current, limits=replace(store.current.limits, max_duration=timedelta(seconds=60))
@@ -630,14 +659,17 @@ def test_32_requests_keep_history_and_reserve_revoke_and_ack(scenario):
             authenticated(reviewer), command(store, reviewer, "approve", f"approve-op-{index}")
         )
         binding = binding_for(store, host, 110.0 + index * 0.5)
-        operations.apply_pending(
-            authenticated(reviewer),
-            store.key,
-            f"approve-op-{index}",
-            f"ack-op-{index}",
-            binding,
-            host,
-        )
+        if recover and index == MAX_REQUEST_IDS - 1:
+            host.provider.change(binding.change)
+        else:
+            operations.apply_pending(
+                authenticated(reviewer),
+                store.key,
+                f"approve-op-{index}",
+                f"ack-op-{index}",
+                binding,
+                host,
+            )
         assert store.record.first_requested_at == first_requested_at
         assert len(store.record.request_ids) == index + 1
     before = (store.record, dict(store.receipts), list(store.audit), list(host.calls))
@@ -649,15 +681,37 @@ def test_32_requests_keep_history_and_reserve_revoke_and_ack(scenario):
             expected_version=store.current.provider.version,
             expires_at=request.expires_at + timedelta(seconds=1),
         )
-        with pytest.raises(GrantOperationError, match=r"request_history_full|used_request_id"):
+        with pytest.raises(
+            GrantOperationError, match=r"request_history_full|used_request_id|terminal_or_pending"
+        ):
             operations.execute(
                 authenticated(requester),
                 command(store, requester, "request", f"overflow-{request_id}", overflow),
             )
     assert (store.record, store.receipts, store.audit, host.calls) == before
     operations.execute(authenticated(owner), command(store, owner, "revoke", "revoke-op"))
+    if recover:
+        assert (
+            operations.apply_pending(
+                authenticated(owner), store.key, "revoke-op", "ack", binding_for(store, host), host
+            )
+            is None
+        )
+        observed = host.provider.inspect(binding.change.launch, binding.change.destination)
+        proof = TrustedRevokeEvidence(store.record.revision, "revoke-op", binding, observed)
+        corrected = replace(
+            command(store, owner, "recover_revoke", "recovery"),
+            expected_pending_operation="revoke-op",
+            expected_provider_version=observed.grant.version,
+        )
+        operations.execute(authenticated(owner), corrected, recovery=proof)
     operations.apply_pending(
-        authenticated(owner), store.key, "revoke-op", "revoke-ack", binding_for(store, host), host
+        authenticated(owner),
+        store.key,
+        "recovery" if recover else "revoke-op",
+        "revoke-ack",
+        binding_for(store, host),
+        host,
     )
     assert store.record.status == "revoked"
     assert len(store.record.request_ids) == 32
@@ -808,3 +862,427 @@ def test_unapproved_request_can_be_revoked_and_confirmed(scenario):
     observed = host.provider.inspect(binding.change.launch, binding.change.destination)
     result = operations.inspect(authenticated(owner), store.key, binding, observed)
     assert result.revocation_complete and not result.effective and not result.authorized
+
+
+@pytest.mark.parametrize("deadline", [105.0, 110.0], ids=["capped", "original"])
+def test_recovery_of_host_v1_project_v0_withdrawal(scenario, deadline):
+    store, operations, _, host, owner = scenario
+    request_and_approve(scenario)
+    approval_binding = binding_for(store, host, deadline)
+    if deadline == 105.0:
+        approval_binding = replace(
+            approval_binding, bound_expires_at=store.current.now + timedelta(seconds=5)
+        )
+    host.provider.change(approval_binding.change)
+    assert store.current.provider.version == 0
+    operations.execute(authenticated(owner), command(store, owner, "revoke", "stale-revoke"))
+    stale_binding = binding_for(store, host)
+    assert (
+        operations.apply_pending(
+            authenticated(owner), store.key, "stale-revoke", "stale-ack", stale_binding, host
+        )
+        is None
+    )
+    assert store.current.provider.version == 1 and store.record.status == "revoking"
+    corrected = command(store, owner, "revoke", "corrected-revoke")
+    observed = host.provider.inspect(
+        approval_binding.change.launch, approval_binding.change.destination
+    )
+    proof = TrustedRevokeEvidence(
+        store.record.revision, store.record.pending_operation, approval_binding, observed
+    )
+    store.current = replace(store.current, provider=replace(store.current.provider, version=0))
+    corrected = replace(
+        corrected,
+        action="recover_revoke",
+        expected_pending_operation="stale-revoke",
+        expected_provider_version=1,
+    )
+    lookups, commits = len(store.lookups), store.commit_calls
+    assert operations.execute(authenticated(owner), corrected, recovery=proof).status == "revoking"
+    assert len(store.lookups) == lookups + 1 and store.commit_calls == commits + 1
+    assert store.record.intent.expected_version == 1
+    assert store.record.pending_operation == "corrected-revoke"
+    assert "stale-revoke" in store.receipts and "stale-ack" not in store.receipts
+    ids = store.record.request_ids
+    with pytest.raises(GrantOperationError, match="terminal_or_pending"):
+        operations.execute(
+            authenticated(store.current.requester),
+            command(
+                store,
+                store.current.requester,
+                "request",
+                "new-request",
+                replace(
+                    store.record.request,
+                    request_id="new",
+                    previous_request_id=store.record.request.request_id,
+                ),
+            ),
+        )
+    assert store.record.request_ids == ids
+    lookups, commits = len(store.lookups), store.commit_calls
+    again = replace(
+        corrected,
+        operation_id="another-correction",
+        expected_revision=store.record.revision,
+        expected_pending_operation=store.record.pending_operation,
+    )
+    with pytest.raises(GrantOperationError, match="stale_recovery"):
+        operations.execute(authenticated(owner), again, recovery=proof)
+    assert len(store.lookups) == lookups + 1 and store.commit_calls == commits
+    assert (
+        operations.apply_pending(
+            authenticated(owner),
+            store.key,
+            "stale-revoke",
+            "stale-ack",
+            stale_binding,
+            host,
+            retry=True,
+        )
+        is None
+    )
+    assert host.calls == [stale_binding.change]
+    corrected_binding = binding_for(store, host)
+    host.mode = "timeout_after"
+    assert (
+        operations.apply_pending(
+            authenticated(owner), store.key, "corrected-revoke", "ack", corrected_binding, host
+        )
+        is None
+    )
+    assert store.record.status == "revoking"
+    pending = operations.inspect(authenticated(owner), store.key)
+    assert pending.confirmation == "pending" and not pending.revocation_complete
+    raw = host.provider.inspect(
+        corrected_binding.change.launch, corrected_binding.change.destination
+    )
+    pending = operations.inspect(authenticated(owner), store.key, corrected_binding, raw)
+    assert pending.confirmation == "pending" and not pending.revocation_complete
+    host.mode = "normal"
+    assert (
+        operations.apply_pending(
+            authenticated(owner),
+            store.key,
+            "corrected-revoke",
+            "ack",
+            corrected_binding,
+            host,
+            retry=True,
+        ).status
+        == "revoked"
+    )
+    assert host.calls == [stale_binding.change, corrected_binding.change]
+    observed = host.provider.inspect(
+        corrected_binding.change.launch, corrected_binding.change.destination
+    )
+    final = operations.inspect(authenticated(owner), store.key, corrected_binding, observed)
+    assert final.confirmation == "confirmed" and final.revocation_complete and not final.effective
+
+
+@pytest.mark.parametrize("deadline", [105.0, 110.0], ids=["capped", "original"])
+def test_unacknowledged_provider_grant_never_reports_effective(scenario, deadline):
+    store, operations, _, host, _ = scenario
+    reviewer, _, _ = request_and_approve(scenario)
+    binding = binding_for(store, host, deadline)
+    if deadline == 105.0:
+        binding = replace(binding, bound_expires_at=store.current.now + timedelta(seconds=5))
+    observed = host.provider.change(binding.change)
+    store.current = replace(store.current, provider=replace(store.current.provider, version=1))
+    assert store.record.pending_operation is not None
+    result = operations.inspect(authenticated(reviewer), store.key, binding, observed)
+    assert not result.effective and not result.provider_enforced
+
+
+@pytest.fixture
+def pending_recovery(scenario):
+    store, operations, _, host, owner = scenario
+    request_and_approve(scenario)
+    approval = binding_for(store, host)
+    host.provider.change(approval.change)
+    operations.execute(authenticated(owner), command(store, owner, "revoke", "withdraw"))
+    observed = host.provider.inspect(approval.change.launch, approval.change.destination)
+    proof = TrustedRevokeEvidence(store.record.revision, "withdraw", approval, observed)
+    corrected = replace(
+        command(store, owner, "recover_revoke", "recovery"),
+        expected_pending_operation="withdraw",
+        expected_provider_version=1,
+    )
+    return corrected, proof
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "grant",
+        "launch",
+        "generation",
+        "destination",
+        "revision",
+        "pending",
+        "version",
+        "newer_project",
+        "unknown",
+        "deadline",
+        "expired",
+        "unbound_deadline",
+    ],
+)
+def test_recovery_refuses_missing_stale_or_unrelated_evidence(scenario, pending_recovery, fault):
+    store, operations, _, host, owner = scenario
+    corrected, proof = pending_recovery
+    if fault == "missing":
+        proof = None
+    elif fault == "grant":
+        intent = replace(proof.approval.intent, key=replace(store.key, grant_id="other"))
+        proof = replace(proof, approval=replace(proof.approval, intent=intent))
+    elif fault == "launch":
+        proof = replace(
+            proof,
+            observation=replace(
+                proof.observation, launch=replace(proof.observation.launch, runner_id="other")
+            ),
+        )
+    elif fault == "generation":
+        proof = replace(
+            proof,
+            observation=replace(
+                proof.observation, grant=replace(proof.observation.grant, generation=object())
+            ),
+        )
+    elif fault == "destination":
+        proof = replace(proof, observation=replace(proof.observation, destination=TCP))
+    elif fault == "revision":
+        proof = replace(proof, revision=proof.revision - 1)
+    elif fault == "pending":
+        corrected = replace(corrected, expected_pending_operation="old")
+    elif fault == "version":
+        corrected = replace(corrected, expected_provider_version=0)
+    elif fault == "newer_project":
+        store.current = replace(store.current, provider=replace(store.current.provider, version=2))
+    elif fault == "unknown":
+        proof = replace(proof, observation=replace(proof.observation, remaining_access="unknown"))
+    else:
+        deadline = {
+            "deadline": store.record.request.expires_at + timedelta(seconds=1),
+            "expired": store.current.now,
+            "unbound_deadline": None,
+        }[fault]
+        proof = replace(proof, approval=replace(proof.approval, bound_expires_at=deadline))
+    before = (store.record, dict(store.receipts), list(store.audit), list(host.calls))
+    lookups, commits = len(store.lookups), store.commit_calls
+    with pytest.raises(GrantOperationError):
+        operations.execute(authenticated(owner), corrected, recovery=proof)
+    assert (store.record, store.receipts, store.audit, host.calls) == before
+    assert len(store.lookups) == lookups + 1 and store.commit_calls == commits
+
+
+@pytest.mark.parametrize("fault", ["level", "account", "policy"])
+def test_recovery_rechecks_authority_at_commit_with_one_lookup(scenario, pending_recovery, fault):
+    store, operations, _, host, owner = scenario
+    corrected, proof = pending_recovery
+
+    def revoke_authority():
+        store.before_commit = None
+        if fault == "level":
+            store.actors[owner.key] = replace(
+                owner, caller=replace(owner.caller, level=LEVEL_READ)
+            )
+        elif fault == "account":
+            store.generations[owner.key.principal_id] = "new"
+        else:
+            store.current = replace(
+                store.current, limits=replace(store.current.limits, revision="new")
+            )
+
+    store.before_commit = revoke_authority
+    before = (store.record, dict(store.receipts), list(store.audit))
+    lookups, commits = len(store.lookups), store.commit_calls
+    with pytest.raises(GrantOperationError, match="conditional_conflict"):
+        operations.execute(authenticated(owner), corrected, recovery=proof)
+    assert (store.record, store.receipts, store.audit) == before and not host.calls
+    assert len(store.lookups) == lookups + 1 and store.commit_calls == commits + 1
+
+
+def test_competing_corrections_fence_revision_and_pending_operation(scenario, pending_recovery):
+    store, operations, _, host, owner = scenario
+    corrected, proof = pending_recovery
+    before = (len(store.receipts), len(store.audit), len(store.lookups), store.commit_calls)
+    barrier = Barrier(2)
+    store.before_commit = lambda: barrier.wait(timeout=5)
+
+    def correct(operation_id):
+        try:
+            return operations.execute(
+                authenticated(owner), replace(corrected, operation_id=operation_id), recovery=proof
+            )
+        except GrantOperationError as error:
+            return str(error)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(correct, ("first", "second")))
+    assert sum(result == "conditional_conflict" for result in results) == 1
+    assert len(store.receipts) == before[0] + 1 and len(store.audit) == before[1] + 1
+    assert len(store.lookups) == before[2] + 2 and store.commit_calls == before[3] + 2
+    winner = store.receipts[store.record.pending_operation]
+    assert operations.execute(authenticated(owner), winner.command) == winner
+    assert store.record.intent.expected_version == 1 and not host.calls
+
+
+def test_ambiguous_correction_needs_fresh_explicit_authorization(scenario, pending_recovery):
+    store, operations, _, host, owner = scenario
+    corrected, proof = pending_recovery
+    operations.execute(authenticated(owner), corrected, recovery=proof)
+    first_binding = binding_for(store, host)
+    host.mode = "timeout_before"
+    assert (
+        operations.apply_pending(
+            authenticated(owner), store.key, "recovery", "first-ack", first_binding, host
+        )
+        is None
+    )
+    host.mode = "normal"
+    assert (
+        operations.apply_pending(
+            authenticated(owner),
+            store.key,
+            "recovery",
+            "first-ack",
+            first_binding,
+            host,
+            retry=True,
+        )
+        is None
+    )
+    assert host.calls == [first_binding.change]
+    observed = host.provider.inspect(
+        proof.approval.change.launch, proof.approval.change.destination
+    )
+    fresh = TrustedRevokeEvidence(store.record.revision, "recovery", proof.approval, observed)
+    second = replace(
+        command(store, owner, "recover_revoke", "second"),
+        expected_pending_operation="recovery",
+        expected_provider_version=1,
+    )
+    lookups, commits = len(store.lookups), store.commit_calls
+    operations.execute(authenticated(owner), second, recovery=fresh)
+    assert len(store.lookups) == lookups + 1 and store.commit_calls == commits + 1
+    assert store.record.intent.expected_version == first_binding.intent.expected_version == 1
+    assert store.record.intent.operation_id == "second"
+    assert (
+        operations.apply_pending(
+            authenticated(owner),
+            store.key,
+            "recovery",
+            "late-ack",
+            first_binding,
+            host,
+            retry=True,
+        )
+        is None
+    )
+    assert "late-ack" not in store.receipts and host.calls == [first_binding.change]
+    second_binding = binding_for(store, host)
+    assert (
+        operations.apply_pending(
+            authenticated(owner), store.key, "second", "second-ack", second_binding, host
+        ).status
+        == "revoked"
+    )
+    assert "recovery" in store.receipts and "second" in store.receipts
+
+
+@pytest.mark.parametrize("phase", ["reply", "commit"])
+def test_late_approval_proof_cannot_ack_new_withdrawal(scenario, monkeypatch, phase):
+    store, operations, _, host, owner = scenario
+    reviewer, approval, _ = request_and_approve(scenario)
+    binding = binding_for(store, host)
+    apply = host.apply_sandbox_network_change
+
+    observations = []
+
+    def withdraw(observed):
+        store.before_commit = None
+        store.current = replace(store.current, provider=replace(store.current.provider, version=0))
+        operations.execute(authenticated(owner), command(store, owner, "revoke", "withdraw"))
+        proof = TrustedRevokeEvidence(store.record.revision, "withdraw", binding, observed)
+        corrected = replace(
+            command(store, owner, "recover_revoke", "recovery"),
+            expected_pending_operation="withdraw",
+            expected_provider_version=1,
+        )
+        operations.execute(authenticated(owner), corrected, recovery=proof)
+
+    def withdraw_before_reply(intent, bound):
+        observed = apply(intent, bound)
+        observations.append(observed)
+        if phase == "reply":
+            withdraw(observed)
+        return observed
+
+    monkeypatch.setattr(host, "apply_sandbox_network_change", withdraw_before_reply)
+    if phase == "commit":
+        store.before_commit = lambda: withdraw(observations[0])
+        with pytest.raises(GrantOperationError, match="conditional_conflict"):
+            operations.apply_pending(
+                authenticated(reviewer),
+                store.key,
+                approval.operation_id,
+                "late-ack",
+                binding,
+                host,
+            )
+    else:
+        assert (
+            operations.apply_pending(
+                authenticated(reviewer),
+                store.key,
+                approval.operation_id,
+                "late-ack",
+                binding,
+                host,
+            )
+            is None
+        )
+    assert "late-ack" not in store.receipts and store.record.pending_operation == "recovery"
+    observed = host.provider.inspect(binding.change.launch, binding.change.destination)
+    status = operations.inspect(authenticated(owner), store.key, binding, observed)
+    assert (
+        status.confirmation == "unknown"
+        and not status.effective
+        and not status.revocation_complete
+    )
+
+
+@pytest.mark.parametrize("deadline", [None, 5, 31], ids=["missing", "capped", "extended"])
+def test_capped_or_unbound_deadline_cannot_ack_longer_approval(scenario, deadline):
+    store, operations, _, host, _ = scenario
+    reviewer, approval, _ = request_and_approve(scenario)
+    binding = binding_for(store, host, 105.0 if deadline == 5 else 110.0)
+    binding = replace(
+        binding,
+        bound_expires_at=(
+            None if deadline is None else store.current.now + timedelta(seconds=deadline)
+        ),
+    )
+    observed = host.provider.change(binding.change)
+    store.current = replace(store.current, provider=replace(store.current.provider, version=1))
+    with pytest.raises(GrantOperationError, match="unverified_binding"):
+        operations.apply_pending(
+            authenticated(reviewer),
+            store.key,
+            approval.operation_id,
+            "ack",
+            binding,
+            host,
+            retry=True,
+        )
+    result = operations.inspect(authenticated(reviewer), store.key, binding, observed)
+    assert result.confirmation == "unknown" and not result.effective
+    assert "ack" not in store.receipts and not host.calls and not host.inspection_calls
+    assert (
+        host.provider.inspect(binding.change.launch, binding.change.destination).grant.expires_at
+        == binding.change.expires_at
+    )
