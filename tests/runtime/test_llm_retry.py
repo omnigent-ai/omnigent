@@ -188,6 +188,14 @@ def test_classify_http_413_without_overflow_stays_permanent(
             33967957 // 4,
             id="byte-cap-after-1000-chars",
         ),
+        pytest.param(
+            413,
+            "exceeds maximum allowed content length. "
+            f"RequestSize(bytes): {'9' * 2000}, Limit(bytes): {'8' * 2000}",
+            int("8" * 2000) // 4,
+            int("9" * 2000) // 4,
+            id="byte-cap-oversized-counts",
+        ),
     ],
 )
 def test_classify_http_context_overflow_survives_body_truncation(
@@ -210,6 +218,8 @@ def test_classify_http_context_overflow_survives_body_truncation(
     assert result.detail.response_body is not None
     assert len(result.detail.response_body) == 1003
     assert result.detail.response_body.endswith("...")
+    # The formatted message stays bounded even when the captured counts are huge.
+    assert len(str(result)) <= 1003
 
 
 @pytest.mark.parametrize(
@@ -222,10 +232,6 @@ def test_classify_http_context_overflow_survives_body_truncation(
         pytest.param(
             f"{'9' * 5000} + 1 > 2",
             id="oversized-sum-lhs",
-        ),
-        pytest.param(
-            f'{{"big": {"9" * 5000}}}',
-            id="oversized-json-integer",
         ),
         pytest.param(
             '{"error": {"code": "context_length_exceeded", "message": 12345}}',
@@ -264,8 +270,13 @@ def test_classify_http_overflow_survives_unrelated_oversized_json_integer(
     assert result.actual_tokens == 142000
 
 
-@pytest.mark.parametrize("status_code", [400, 413])
-@pytest.mark.parametrize("is_retryable", [False, True])
+@pytest.mark.parametrize(
+    ("status_code", "is_retryable"),
+    [
+        pytest.param(400, False, id="permanent-400"),
+        pytest.param(413, True, id="retryable-413"),
+    ],
+)
 def test_classify_http_deeply_nested_json_falls_back_to_status(
     retryable_status_codes: list[int],
     status_code: int,

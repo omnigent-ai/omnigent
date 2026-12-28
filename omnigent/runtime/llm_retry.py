@@ -200,8 +200,9 @@ def _classify_http_error(
 
     Overflow detection runs synchronously over the full response body
     (display truncation does not bound detection work). Callers on a
-    shared async event loop should offload classification or cap error
-    body sizes upstream before enabling retries on untrusted responses.
+    shared async event loop should cap error body sizes upstream before
+    enabling retries on untrusted responses; thread offloading alone does
+    not bound the work, since a large C-level JSON parse can hold the GIL.
 
     :param exc: The HTTP status error from httpx.
     :param retryable_status_codes: Status codes that trigger retry.
@@ -211,7 +212,7 @@ def _classify_http_error(
     """
     status = exc.response.status_code
     # Parse the full body before truncating so large JSON or prefixed messages still match.
-    raw_body = _safe_response_text(exc.response, max_chars=None)
+    raw_body = _safe_response_text(exc.response)
     body = _truncate_response_text(raw_body)
     detail = LLMErrorDetail(status_code=status, response_body=body)
     code = str(status)
@@ -222,10 +223,13 @@ def _classify_http_error(
     if status in (400, 413):
         overflow = _detect_context_overflow(raw_body)
         if overflow is not None:
+            # Bound the message too: full-body detection can capture huge counts.
             return ContextWindowExceededError(
-                f"Context window exceeded: "
-                f"{overflow.actual_tokens} tokens "
-                f"> {overflow.max_context_tokens} max",
+                _truncate_response_text(
+                    f"Context window exceeded: "
+                    f"{overflow.actual_tokens} tokens "
+                    f"> {overflow.max_context_tokens} max"
+                ),
                 code="context_length_exceeded",
                 detail=detail,
                 max_context_tokens=overflow.max_context_tokens,
@@ -273,25 +277,19 @@ def _truncate_response_text(
     return text
 
 
-def _safe_response_text(
-    response: httpx.Response,
-    *,
-    max_chars: int | None = _MAX_ERROR_BODY_CHARS,
-) -> str:
+def _safe_response_text(response: httpx.Response) -> str:
     """
-    Safely extract response body text, optionally truncating for display.
+    Safely extract the full response body text.
+
+    Callers truncate for display with :func:`_truncate_response_text`.
 
     :param response: The httpx response object.
-    :param max_chars: Maximum characters to keep, or ``None`` for the full body.
-    :returns: Response body text, truncated with ``"..."`` when *max_chars* is exceeded.
+    :returns: Response body text, or a placeholder when it cannot be read.
     """
     try:
-        text = response.text
+        return response.text
     except Exception:
         return "<unreadable response body>"
-    if max_chars is not None:
-        return _truncate_response_text(text, max_chars)
-    return text
 
 
 def detail_to_dict(
