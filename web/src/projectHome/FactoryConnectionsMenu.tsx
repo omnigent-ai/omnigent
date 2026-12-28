@@ -22,7 +22,7 @@ import {
   triggerServiceName,
 } from "@/components/scheduled/triggerTemplates";
 import { useAutomationsEnabled } from "@/hooks/useConversations";
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { factoryConnectionProviders, isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link, useRebasePath, useSearchParams, useReplaceSearchParams } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
@@ -367,20 +367,27 @@ function RuleSetup({
         ? "/settings/mcp"
         : null;
   const reasonId = useId();
+  // An unoffered provider loses setup but keeps its account link.
+  const canCreate = factoryConnectionProviders(info).includes(provider);
+  if (!canCreate && !accountPath) return null;
   return (
     <div className="space-y-2 border-t pt-3 text-sm">
-      {!initialStage && <p id={reasonId}>Add a project stage before setting up intake.</p>}
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={!initialStage}
-        aria-describedby={initialStage ? undefined : reasonId}
-        onClick={onSetup}
-      >
-        Set up automation
-      </Button>
+      {canCreate && !initialStage && (
+        <p id={reasonId}>Add a project stage before setting up intake.</p>
+      )}
+      {canCreate && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!initialStage}
+          aria-describedby={initialStage ? undefined : reasonId}
+          onClick={onSetup}
+        >
+          Set up automation
+        </Button>
+      )}
       {accountPath && (
-        <Link to={accountPath} className="ml-3 underline">
+        <Link to={accountPath} className={canCreate ? "ml-3 underline" : "underline"}>
           Account settings
         </Link>
       )}

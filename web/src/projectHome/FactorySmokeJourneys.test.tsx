@@ -4752,3 +4752,65 @@ it("hides unknown rule codes and uses the shared repair sentence for Slack", asy
     screen.getByText("Connect a host, then repair the watcher. Repair keeps it paused or active."),
   ).toBeVisible();
 });
+
+const PROVIDER_ROWS = ["GitHub", "Jira", "Linear", "PagerDuty", "Slack"];
+
+// Every provider keeps its row; unoffered providers lose setup but keep saved connections.
+it.each<{ mode: string; providers?: string[] }>([
+  { mode: "old server" },
+  { mode: "nothing saved", providers: ["linear"] },
+  { mode: "saved", providers: ["linear", "<b>jira</b>"] },
+  { mode: "deep link", providers: [] },
+])("gates Connections setup on advertised providers: $mode", async ({ mode, providers }) => {
+  const server = serve();
+  server.info = { ...CONNECTIONS_INFO, factory_connection_providers: providers };
+  if (mode === "saved") {
+    Object.assign(server.connections, {
+      configured_count: 2,
+      sources: [{ provider: "jira", automation_count: 1, states: ["paused"] }],
+      slack_count: 1,
+    });
+    server.ruleRows = [connectionRule("jira")];
+    server.links = [{ ...slackLink("saved", "C0SAVED", "saved"), manager_state: "needs_repair" }];
+  }
+  // A fresh capability module parses this case's answer, whatever an earlier case cached.
+  vi.resetModules();
+  const { resolveServerInfo: readServerInfo } = await import("@/lib/capabilities");
+  const deepLink = mode === "deep link";
+  const view = mount(
+    <ConnectionsView />,
+    deepLink ? "/projects/Payments?connections=jira" : undefined,
+    await readServerInfo(),
+  );
+  const offered = providers ?? ["slack", "jira", "linear", "github", "pagerduty"];
+  if (!deepLink) {
+    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(
+      screen.queryAllByRole("region").map((region) => region.getAttribute("aria-label")),
+    ).toEqual(PROVIDER_ROWS);
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Jira" })).getByRole("button", { name: "Open" }),
+    );
+  }
+  const jira = await screen.findByRole("dialog", { name: "Connections · Jira" });
+  await within(jira).findByText(
+    mode === "saved" ? "Demo jira connection-1" : "No connections configured.",
+  );
+  expect(within(jira).getByRole("link", { name: "Account settings" })).toBeVisible();
+  expect(!!within(jira).queryByRole("button", { name: "Set up automation" })).toBe(
+    offered.includes("jira"),
+  );
+  if (deepLink) return;
+  fireEvent.keyDown(jira, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const slack = await openSlackConnections();
+  await within(slack).findByText(mode === "saved" ? "#saved" : "No connections configured.");
+  if (mode === "saved")
+    expect(within(slack).getByRole("button", { name: "Repair #saved" })).toBeEnabled();
+  expect(!!within(slack).queryByRole("button", { name: "Link channel" })).toBe(
+    offered.includes("slack"),
+  );
+  if (!offered.includes("slack"))
+    expect(within(slack).queryByRole("textbox", { name: "Channel link or ID" })).toBeNull();
+});
