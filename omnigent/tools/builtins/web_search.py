@@ -24,8 +24,8 @@ Usage in config.yaml::
     tools:
       builtins:
         - name: web_search
-          search_provider: duckduckgo   # a keyless backend, as an example
-          # api_key: ${PERPLEXITY_API_KEY}   # required for keyed backends
+          search_provider: contextdev   # a keyless structured-API backend, as an example
+          # api_key: ${CONTEXT_DEV_API_KEY}  # optional; lifts rate limits & enables >10 results
 """
 
 from __future__ import annotations
@@ -316,6 +316,25 @@ def _run_duckduckgo(query: str, config: dict[str, str]) -> str:
     return _search_duckduckgo(query, config)
 
 
+def _run_contextdev(query: str, config: dict[str, str]) -> str:
+    """
+    Run a Context.dev web search query.
+
+    Keyless by default: ``api_key`` is optional. Without it, requests use
+    Context.dev's keyless web index (up to 10 results); with it,
+    ``Authorization: Bearer <api_key>`` is sent and rate limits are lifted.
+
+    :param query: The search query.
+    :param config: May contain ``api_key`` and ``max_results`` (both optional).
+    :returns: Formatted results or an error message.
+    """
+    from omnigent.tools.builtins.web_search_contextdev import (
+        _search_contextdev,
+    )
+
+    return _search_contextdev(query, config)
+
+
 def _run_keenable(query: str, config: dict[str, str]) -> str:
     """
     Run a Keenable web search query.
@@ -360,6 +379,7 @@ def _run_webrouter(query: str, config: dict[str, str]) -> str:
 # the error hint below both derive from this map, so nothing else needs editing.
 # ``keyless`` drives only the hint wording (which engines need no ``api_key``).
 _BACKENDS: dict[str, _Backend] = {
+    "contextdev": _Backend(_run_contextdev, keyless=True),
     "duckduckgo": _Backend(_run_duckduckgo, keyless=True),
     "keenable": _Backend(_run_keenable, keyless=True),
     "webrouter": _Backend(_run_webrouter, keyless=True),

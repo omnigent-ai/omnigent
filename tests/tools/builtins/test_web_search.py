@@ -861,6 +861,27 @@ def test_perplexity_spec_config_used_in_http_call(tool_ctx: ToolContext) -> None
     )
 
 
+def test_contextdev_spec_config_used_in_http_call(tool_ctx: ToolContext) -> None:
+    """``search_provider: contextdev`` dispatches to Context.dev with ``api_key``."""
+    fake_response = MagicMock()
+    fake_response.json.return_value = {"results": []}
+
+    tool = WebSearchTool(
+        config={
+            "search_provider": "contextdev",
+            "api_key": "spec-ctx",
+        },
+        llm_provider="anthropic",
+    )
+    with patch("omnigent.tools.builtins.web_search_contextdev.httpx.post") as mock_post:
+        mock_post.return_value = fake_response
+        result = tool.invoke(json.dumps({"query": "test"}), tool_ctx)
+
+    assert result == "No results found."
+    headers = mock_post.call_args.kwargs["headers"]
+    assert headers["Authorization"] == "Bearer spec-ctx"
+
+
 def test_tool_name_is_web_search() -> None:
     """Tool name is 'web_search' regardless of mode."""
     assert WebSearchTool.name() == "web_search"
