@@ -3381,7 +3381,9 @@ def _claim_timer(
     host_id: str | None = _HOST_ID,
 ) -> _Claimed:
     """Save a timer due now for the test session, then claim it as a poll would."""
-    task = _set_timer(store, repeat=repeat, loop_prompt=loop_prompt, seconds=seconds, host_id=host_id)
+    task = _set_timer(
+        store, repeat=repeat, loop_prompt=loop_prompt, seconds=seconds, host_id=host_id
+    )
     now = task.next_run_at
     assert now is not None
     clock = FakeClock(now)
@@ -3481,8 +3483,8 @@ def test_only_a_one_shot_timer_retries_its_identity(store) -> None:
 
 
 def _timer_host_retries(enabled: bool = True) -> SimpleNamespace:
-    """An app state whose ``timer_host_retries`` release feature is *enabled* or not."""
-    features = "timer_host_retries" if enabled else ""
+    """An app state whose ``timer_host_retries`` release feature is on by default or turned off."""
+    features = "" if enabled else "-timer_host_retries"
     return SimpleNamespace(feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}))
 
 
@@ -3661,9 +3663,10 @@ async def test_with_timer_host_retries_off_a_refused_wake_fails_without_another_
     retried = _claim_deferred_timer(store, claimed)
     await executor.fire(retried.task, retried.lease)
 
+    # Off, the refusal fails as any other wake failure does.
     assert _startup_outcomes(caplog) == [
         ("skipped", "host_on_another_replica"),
-        ("failed", "host_on_another_replica"),
+        ("failed", "launch_failed"),
     ]
     saved = store.get(claimed.task.id)
     if not repeat:

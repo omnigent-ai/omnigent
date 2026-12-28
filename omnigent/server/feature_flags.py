@@ -437,7 +437,9 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "database schedulers: one fires a waiting retry as it does any due timer"
         ),
         owner="server",
+        # On by default; remove the flag and its off path in 0.34.0.
         review_by_release="0.34.0",
+        default_enabled=True,
         frontend_visible=False,
     ),
     FeatureDefinition(

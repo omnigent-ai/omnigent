@@ -959,9 +959,9 @@ whether new loops are enabled. Cancellation remains available when creation is o
   managed host whose provider reports its sandbox stopped is still woken, and so is any
   managed host in a deployment that doesn't shard host traffic. A refusal that may have
   come after the runner took the prompt fails (`host_on_another_replica`) and is never
-  resent, so a wake can't arrive twice. The `timer_host_retries` release feature is on
-  by default; turning it off (`-timer_host_retries`) skips the early refusal and fails
-  such a firing instead.
+  resent, so a wake can't arrive twice. The `timer_host_retries` release feature is on by default;
+  turning it off (`-timer_host_retries`) skips the early refusal and fails such a
+  firing (`launch_failed`) instead.
 - **History.** A timer claims one firing at a time and keeps only its newest run. It
   never stamps `last_run_at`, and a spent one-shot is deleted. The automations list
   (unless `kind=all`) and the Inbox leave timers out, and PATCH, Run now, clone and

@@ -5157,7 +5157,7 @@ async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
     tunnels = TunnelRegistry()
     app_state = SimpleNamespace(
         feature_flags=resolve_feature_flags(
-            {"OMNIGENT_FEATURES": "timer_host_retries" if retries else ""}
+            {"OMNIGENT_FEATURES": "" if retries else "-timer_host_retries"}
         ),
         host_store=hosts,
         host_registry=host_registry,
@@ -5281,7 +5281,7 @@ async def test_a_timer_never_wakes_a_managed_host_connected_to_another_replica(
     tunnels = TunnelRegistry()
     app_state = SimpleNamespace(
         feature_flags=resolve_feature_flags(
-            {"OMNIGENT_FEATURES": "timer_host_retries" if retries else ""}
+            {"OMNIGENT_FEATURES": "" if retries else "-timer_host_retries"}
         ),
         host_store=hosts,
         host_registry=host_registry,
