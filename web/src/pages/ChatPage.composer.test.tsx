@@ -912,16 +912,17 @@ describe("Composer Escape interrupt", () => {
     },
   );
 
-  it.each([{ permissionLevel: 1 }, { readOnlyReason: "Session is read-only" }])(
-    "does not interrupt a read-only session: %j",
-    (overrides) => {
-      const props = composerProps({ status: "streaming", isWorking: true, ...overrides });
-      render(<Composer {...props} />);
-      expect(screen.getByRole("button", { name: "Interrupt" })).toBeDisabled();
-      fireEvent.keyDown(textarea(), { key: "Escape" });
-      expect(props.onStop).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    { permissionLevel: 1 },
+    { permissionLevel: 5 },
+    { readOnlyReason: "Session is read-only" },
+  ])("does not interrupt a read-only session: %j", (overrides) => {
+    const props = composerProps({ status: "streaming", isWorking: true, ...overrides });
+    render(<Composer {...props} />);
+    expect(screen.getByRole("button", { name: "Interrupt" })).toBeDisabled();
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    expect(props.onStop).not.toHaveBeenCalled();
+  });
 
   it("dismisses slash suggestions before interrupting", () => {
     const props = composerProps({ isWorking: true });
@@ -7567,6 +7568,19 @@ describe("Composer placeholder", () => {
     expect(input).toHaveValue("queue this next");
   });
 
+  it.each([
+    [1, "You have read-only access to this session"],
+    [5, "You have comment-only access to this session"],
+  ])("locks the composer for below-edit level %d", (permissionLevel, placeholder) => {
+    // Comment-only collaborators review files but must not message the agent.
+    const props = composerProps({ permissionLevel });
+    render(<Composer {...props} />);
+    expect(textarea().placeholder).toBe(placeholder);
+    fireEvent.change(textarea(), { target: { value: "hello agent" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).not.toHaveBeenCalled();
+  });
+
   it("a structural read-only reason wins over the normal placeholder", () => {
     // readOnlyReason captures a session that can't take input at all, so it
     // must not be overridden by the default prompt.
@@ -10175,6 +10189,25 @@ describe("Composer file-attachment focus", () => {
     if (!el) throw new Error("file input not found");
     return el;
   }
+
+  it("keeps the file input laid out inside the + trigger's wrapper, invisible and out of the way", async () => {
+    render(<Composer {...composerProps()} />);
+    const trigger = screen.getByRole("button", { name: "Add" });
+    const input = fileInput();
+    expect(input).not.toHaveClass("hidden");
+    expect(input).not.toHaveAttribute("hidden");
+    expect(input).toHaveClass("absolute", "inset-0", "opacity-0", "pointer-events-none");
+    expect(input).toHaveAttribute("tabindex", "-1");
+    expect(input).toHaveAttribute("aria-hidden", "true");
+    expect(input.parentElement).toHaveClass("relative");
+    expect(input.parentElement).toContainElement(trigger);
+
+    const clicked = vi.fn();
+    input.addEventListener("click", clicked);
+    fireEvent.pointerDown(trigger, { button: 0 });
+    fireEvent.click(await screen.findByText("Files and images"));
+    expect(clicked).toHaveBeenCalledTimes(1);
+  });
 
   it("offers and accepts any file when the server delivers all types as files", () => {
     render(

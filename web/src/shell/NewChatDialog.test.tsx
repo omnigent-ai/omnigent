@@ -1630,6 +1630,7 @@ function landingInfo(infoOverrides: Partial<ServerInfo>): ServerInfo {
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     // Default stub: the external AI-Gateway router alone, which is the world the
@@ -15893,8 +15894,8 @@ describe("starter card project mode", () => {
       "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
     );
     // Another card keeps the swap, and its explanation.
-    fireEvent.click(screen.getByRole("button", { name: /^Ticket-to-PR delivery line/ }));
-    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Ticket-to-PR delivery line");
+    fireEvent.click(screen.getByRole("button", { name: /^Feature development/ }));
+    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Feature development");
     expect(screen.getByTestId("home-project-note")).toHaveTextContent(
       "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
     );
