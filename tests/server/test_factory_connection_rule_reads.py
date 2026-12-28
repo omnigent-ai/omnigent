@@ -7,6 +7,7 @@ from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -73,6 +74,10 @@ READER_KEYS = {
     "post_ticket_link",
     "health",
     "can_manage",
+    "allow_lead_reply",
+    "ask_ticket_link",
+    "post_as_bot",
+    "post_as_bot_available",
 }
 OWNER_KEYS = READER_KEYS | {
     "provider_instance",
@@ -218,6 +223,8 @@ def _assert_view(item: dict[str, Any], *, owner: bool) -> None:
     assert all(isinstance(event, str) for event in item["events"])
     assert item["can_manage"] is owner
     assert item["post_ticket_link"] is False
+    # No rule provider has a bot sender.
+    assert item["post_as_bot"] is item["post_as_bot_available"] is False
     assert item["destination"] == (
         {"kind": "lead", "stage_id": None} if owner else {"kind": "lead"}
     )
@@ -238,15 +245,21 @@ def _assert_view(item: dict[str, Any], *, owner: bool) -> None:
 async def test_each_role_gets_its_exact_view(rule_server: Any, user: str) -> None:
     rules = [_seed(rule_server, provider) for provider in PROVIDERS]
     project = rule_server[2]
-    # Removed settings stored on a rule never reach the fixed deprecated view keys.
+    # Removed settings never reach the deprecated keys or turn Ask on, which needs Allow;
+    # a non-boolean Allow reads as off and leaves its rule readable.
     beta = rule_server[0].state.factory.beta
-    stored = beta.get_doc_after_gate(project.id, "connection_rule", rules[0].id).payload
-    legacy = {
-        "post_ticket_link": True,
-        "destination": {"kind": "factory_ticket", "stage_id": "stage"},
-        "destination_project_id": uuid4().hex,
-    }
-    assert beta.put_doc(project.id, "connection_rule", rules[0].id, {**stored, **legacy})
+    saved = [
+        {
+            "post_ticket_link": True,
+            "destination": {"kind": "factory_ticket", "stage_id": "stage"},
+            "destination_project_id": uuid4().hex,
+        },
+        {"allow_lead_reply": "true", "ask_ticket_link": True},
+        {"ask_ticket_link": True},
+    ]
+    for rule, settings in zip(rules, saved, strict=False):
+        stored = beta.get_doc_after_gate(project.id, "connection_rule", rule.id).payload
+        assert beta.put_doc(project.id, "connection_rule", rule.id, {**stored, **settings})
     response = await _get(rule_server, _url(project), user)
     assert response.status_code == 200, response.text
     page = response.json()
@@ -256,6 +269,10 @@ async def test_each_role_gets_its_exact_view(rule_server: Any, user: str) -> Non
     for item in page["data"]:
         # Only the project's owner gets the full view, though a Manager has the same level.
         _assert_view(item, owner=user == OWNER)
+        assert (item["allow_lead_reply"], item["ask_ticket_link"]) == (
+            item["id"] != rules[1].id,
+            item["id"] == rules[2].id,
+        )
         individual = await _get(rule_server, _url(project) + "/" + item["id"], user)
         assert individual.status_code == 200
         assert individual.json() == item
@@ -742,6 +759,6 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
 @pytest.mark.parametrize("label", [OWNER, "https://example.test/account", "example"])
 def test_source_labels_omit_account_data(label: str) -> None:
     rule = replace(_rule(uuid4().hex, None, "jira", "missing"), source_scope={}, scope_key=label)
-    view = rule_view(rule, WatcherHealth("needs_repair"), can_manage=False)
+    view = rule_view(rule, WatcherHealth("needs_repair"), can_manage=False, factory=Mock())
     assert view["source_label"] == "Jira"
     assert "account_ref" not in view and "account_user_id" not in view

@@ -521,6 +521,10 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
         "desired_state": "active",
         "manager_operation_pending": False,
         "manager_state": "active",
+        "allow_lead_reply": True,
+        "ask_ticket_link": False,
+        "post_as_bot": True,
+        "post_as_bot_available": False,
     }
     # Linking the same channel again returns the link it has, and an id that isn't a
     # channel's is refused.
@@ -682,6 +686,8 @@ async def test_project_members_read_only_sanitized_connection_details(
     assert entity is not None
     SqlProjectShareProvider(db_uri).grant(entity, BOB, level, actor=ALICE)
 
+    # Every reader learns whether this deployment can post as the bot.
+    app.state.factory.slack_reply_instructions = lambda *_: None
     listed = (await client.get(_links(project), headers=BOB_HEADERS)).json()
     assert listed["object"] == "list" and listed["next_cursor"] is None
     assert {item["channel_id"]: item for item in listed["data"]} == {
@@ -694,6 +700,10 @@ async def test_project_members_read_only_sanitized_connection_details(
             "linked_at": linked["linked_at"],
             "desired_state": "active",
             "manager_state": "active",
+            "allow_lead_reply": True,
+            "ask_ticket_link": False,
+            "post_as_bot": True,
+            "post_as_bot_available": True,
         },
     }
     summary = (

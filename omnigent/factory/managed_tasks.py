@@ -43,6 +43,8 @@ class ConnectionProvider:
     audit_stream: str | None
     #: Has a Repair route in Connections.
     repairable: bool = False
+    #: Whether its replies can post as the Omnigent bot instead of the Lead's account.
+    bot_sender: bool = False
 
     def owner(self, payload: Mapping[str, Any]) -> str | None:
         """The account a document's watcher runs as, or None when it isn't a string."""
@@ -79,6 +81,7 @@ PROVIDERS = {
             ("linked_by",),
             "slack_audit",
             repairable=True,
+            bot_sender=True,
         ),
         _rule("jira", "Jira"),
         _rule("linear", "Linear"),
