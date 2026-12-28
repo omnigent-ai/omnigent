@@ -21,6 +21,7 @@ from omnigent.harnesses.claude_native.bridge import (
 from omnigent.runner import app as runner_app
 from omnigent.runner import create_runner_app, subagent_work, tool_dispatch
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.util import http_retry
 from tests._helpers.polling import poll_until_async
 from tests._helpers.providers import isolate_provider_resolution
 from tests.runner.conftest import (
@@ -1576,6 +1577,8 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         # When set, the next message waits for it and is then refused.
         self.refuse_after: asyncio.Event | None = None
         self.refusal_held = asyncio.Event()
+        # When set, the next message is rate limited once before it is queued.
+        self.throttle_next = False
         # Written labels, and each finished child's last reply, as restart recovery reads them.
         self.labels: dict[str, dict[str, Any]] = {}
         self.replies: dict[str, str] = {}
@@ -1608,6 +1611,10 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         :returns: A queued acknowledgement for another session, else the base response.
         """
         if url.endswith("/events") and url != self._parent_events_path:
+            if self.throttle_next:
+                self.throttle_next = False
+                request = httpx.Request("POST", f"http://server{url}")
+                return httpx.Response(429, headers={"Retry-After": "1"}, request=request)
             release, self.refuse_after = self.refuse_after, None
             if release is not None:
                 self.refusal_held.set()
@@ -1628,6 +1635,36 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         return await super().patch(url, **kwargs)
 
 
+class _ChildTurnHarnessClient(_BlockingHarnessClient):
+    """Streams one child's turn from its own frames and gate, else blocks like the base."""
+
+    def __init__(
+        self,
+        sse_frames: list[str],
+        gate: asyncio.Event,
+        *,
+        child_id: str,
+        child_frames: list[str],
+        child_gate: asyncio.Event,
+    ) -> None:
+        """
+        :param sse_frames: Frames of every other session's turn.
+        :param gate: Releases every other session's turn after its first frame.
+        :param child_id: Child session whose turn streams ``child_frames``.
+        :param child_frames: Frames of that child's turn.
+        :param child_gate: Releases that child's turn after its first frame.
+        """
+        super().__init__(sse_frames, gate)
+        self._child_path = f"/v1/sessions/{child_id}/events"
+        self._child = _BlockingHarnessClient(child_frames, child_gate)
+
+    def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+        """Stream the child's turn from its own script, else like the base."""
+        if url == self._child_path:
+            return self._child.stream(method, url, json=json, timeout=timeout)
+        return super().stream(method, url, json=json, timeout=timeout)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "followup",
@@ -1639,10 +1676,12 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         "message-beside-refused-message",
         "refused-message-to-busy-child",
         "refused-message-before-drain",
+        "message-retried-past-turn-end",
+        "message-to-busy-sdk-child",
     ],
 )
 async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
-    followup: str,
+    followup: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
     A child finishing during the parent's wake turn posts the next wake.
@@ -1660,6 +1699,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     A message that joins another message's dispatch keeps it when that one is refused,
     and a refused message leaves a result its dispatch's turn already finished with,
     whether or not it reached the inbox, so recovery after a restart still replays it.
+    A message accepted after the turn it joined ended opens a dispatch for its own turn,
+    and one to a child running an SDK turn leaves that turn to settle it.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
@@ -1670,12 +1711,20 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     server_client = _MessageAckingWakeRecordingServerClient(parent_id)
     gate = asyncio.Event()
     refusal_release = asyncio.Event()
-    harness_client = _BlockingHarnessClient(
+    child_gate = asyncio.Event()
+    harness_client = _ChildTurnHarnessClient(
         [
             _sse({"type": "response.created", "response": {"id": "resp_wake_turn"}}),
             _sse({"type": "response.completed", "response": {"id": "resp_wake_turn"}}),
         ],
         gate,
+        child_id=first_child_id,
+        child_frames=[
+            _sse({"type": "response.created", "response": {"id": "resp_child_turn"}}),
+            _sse({"type": "response.output_text.delta", "delta": "SECOND_DONE"}),
+            _sse({"type": "response.completed", "response": {"id": "resp_child_turn"}}),
+        ],
+        child_gate=child_gate,
     )
     pm = _FakeProcessManager(harness_client)  # type: ignore[arg-type]
     app = create_runner_app(
@@ -1702,14 +1751,32 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
 
     try:
         async with _runner_client(app) as client:
-            first_resp = await client.post(
-                f"/v1/sessions/{first_child_id}/events",
-                json={
-                    "type": "external_session_status",
-                    "data": {"status": "idle", "output": "FIRST_DONE"},
-                },
-            )
-            assert first_resp.status_code == 204, first_resp.text
+
+            async def post_child_status(data: dict[str, Any]) -> None:
+                resp = await client.post(
+                    f"/v1/sessions/{first_child_id}/events",
+                    json={"type": "external_session_status", "data": data},
+                )
+                assert resp.status_code == 204, resp.text
+
+            async def finish_first_turn(_delay: float = 0.0) -> None:
+                await post_child_status({"status": "idle", "output": "FIRST_DONE"})
+
+            if followup == "message-retried-past-turn-end":
+                # The parent's message to the running first turn is rate limited, and that
+                # turn ends, its result reaching the inbox, before the retry is accepted.
+                await post_child_status({"status": "running"})
+                monkeypatch.setattr(http_retry, "_sleep", finish_first_turn)
+                server_client.throttle_next = True
+                sent = await tool_dispatch.execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": first_child_id, "message": "Next."}),
+                    server_client=server_client,  # type: ignore[arg-type]
+                    conversation_id=parent_id,
+                )
+                assert json.loads(sent) == {"queued": True}
+            else:
+                await finish_first_turn()
             await asyncio.wait_for(server_client.wake_seen.wait(), timeout=5.0)
             assert len(server_client.wake_posts) == 1
             server_client.wake_seen.clear()
@@ -1748,7 +1815,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     agent="codex",
                     title="followup",
                 )
-            else:
+            elif followup != "message-retried-past-turn-end":
                 if followup == "message-to-undelivered-child":
                     # A continued turn's result is held for the parent.
                     subagent_work.register_subagent_work(
@@ -1769,6 +1836,20 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         json={"type": "external_session_status", "data": {"status": "running"}},
                     )
                     assert running_resp.status_code == 204, running_resp.text
+                if followup == "message-to-busy-sdk-child":
+                    # Another sender's message started an SDK turn in the child.
+                    sdk_resp = await client.post(
+                        f"/v1/sessions/{first_child_id}/events",
+                        json={
+                            "type": "message",
+                            "role": "user",
+                            "agent_id": "3006a2a399391aa72a65a507ff92dae3",
+                            "model": "test-agent",
+                            "harness": "openai-agents",
+                            "content": [{"type": "input_text", "text": "other work"}],
+                        },
+                    )
+                    assert sdk_resp.status_code == 202, sdk_resp.text
                 refused = (
                     "message-beside-refused-message",
                     "refused-message-to-busy-child",
@@ -1826,7 +1907,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     assert replayed.get_nowait()["output"] == "SECOND_DONE"
                     subagent_work._session_inboxes_ref[parent_id] = session_inbox
                 assert subagent_work.get_subagent_work(other_id) is None
-                if followup == "message-to-busy-child":
+                if followup in ("message-to-busy-child", "message-to-busy-sdk-child"):
                     reaped = subagent_work.reap_stalled_subagent_launches(
                         now=time.time() + 181.0,
                         timeout_s=180.0,
@@ -1837,6 +1918,9 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                 # The parent's inbox returns, and the result kept for it is handed over.
                 subagent_work._session_inboxes_ref[parent_id] = session_inbox
                 await app.state.recover_undrained_subagent_results(parent_id)
+            elif followup == "message-to-busy-sdk-child":
+                # The child's own SDK turn ends with its reply.
+                child_gate.set()
             elif followup != "refused-message-before-drain":
                 second_resp = await client.post(
                     f"/v1/sessions/{finished_child_id}/events",
@@ -1850,6 +1934,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
             gate.set()
     finally:
         gate.set()
+        child_gate.set()
         refusal_release.set()
         subagent_work.unregister_subagent_work(first_child_id)
         subagent_work.unregister_subagent_work(second_child_id)

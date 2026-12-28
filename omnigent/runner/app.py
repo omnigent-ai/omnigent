@@ -2666,6 +2666,13 @@ def create_runner_app(
                     event_body.get("blocked_on"),
                     inferred=event_body.get("inferred"),
                 )
+                # A child this runner runs reports its turns only here; a native child's
+                # own edges keep its start evidence instead.
+                if session_id in _child_session_parents and not _is_native_harness(session_id):
+                    if _status_value in ("running", "waiting"):
+                        note_subagent_child_start_reported(session_id)
+                    elif _status_value in ("idle", "failed"):
+                        note_subagent_child_turn_settled(session_id)
         _fan_out_child_delta_to_parent(session_id, event_body)
 
     def _child_preview_from_status(

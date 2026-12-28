@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from omnigent.inner.os_env import OSEnvironment
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.resource_registry import SessionResourceRegistry, ToolEnvironmentLease
-    from omnigent.runner.subagent_work import _SubagentWorkEntry
+    from omnigent.runner.subagent_work import _ChildParentMeta, _SubagentWorkEntry
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
     from omnigent.spec.types import AgentSpec, SkillSpec
     from omnigent.terminals.registry import TerminalRegistry
@@ -3689,6 +3689,85 @@ async def _open_child_dispatch(
     return entry
 
 
+def _message_may_open_dispatch(entry: _SubagentWorkEntry | None) -> bool:
+    """
+    Whether a message to a child may open a dispatch for the turn it starts.
+
+    A launching or running dispatch reports the turn the message joins, and a finished
+    result not yet in the inbox must stay to be delivered.
+
+    :param entry: The child's current work entry, or ``None`` when it has none.
+    :returns: ``True`` when the child has no entry or its last result reached the inbox.
+    """
+    from omnigent.runner import subagent_work as _subagent_work
+
+    return entry is None or (
+        entry.status in _subagent_work._SUBAGENT_TERMINAL_STATUSES and entry.delivered
+    )
+
+
+async def _open_message_dispatch(
+    child_id: str,
+    parent: _ChildParentMeta,
+    *,
+    server_client: httpx.AsyncClient,
+    conversation_id: str,
+    wrapper_hint: str | None,
+    publish_event: Callable[[str, _JsonObject], None] | None,
+) -> _SubagentWorkEntry | None:
+    """
+    Open a dispatch for a message's turn unless one is live, re-checked under the send lock.
+
+    :param child_id: The caller's direct child, e.g. ``"conv_child456"``.
+    :param parent: The child's registered parentage.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :param conversation_id: The caller, the child's parent.
+    :param wrapper_hint: The child's wrapper label when known without its entry.
+    :param publish_event: Parent stream publisher for the launching update.
+    :returns: The opened entry, or ``None`` when one is live or the stamp failed.
+    """
+    from omnigent.runner import subagent_work as _subagent_work
+
+    created_by = await _session_turn_actor(
+        server_client=server_client, conversation_id=conversation_id
+    )
+    # Held across the check and the registration, as a steer's is; never the post.
+    async with _subagent_work.in_flight_send_lock(child_id):
+        current = _subagent_work.get_subagent_work(child_id)
+        if not _message_may_open_dispatch(current):
+            return None
+        wrapper_label = current.wrapper_label if current is not None else wrapper_hint
+        if current is None and wrapper_label is None:
+            # A drained result leaves no entry; read the wrapper a hard-stop needs.
+            with contextlib.suppress(httpx.HTTPError, ValueError):
+                snap = await _get_session_metadata(server_client, child_id, timeout=10.0)
+                payload = _string_object_dict(snap.json()) if snap.is_success else None
+                if payload is not None:
+                    wrapper_label = _session_wrapper_label(payload)
+        opened = await _open_child_dispatch(
+            child_id,
+            server_client=server_client,
+            parent_session_id=conversation_id,
+            agent=parent.tool,
+            title=parent.session_name,
+            display_title=parent.title,
+            wrapper_label=wrapper_label,
+            created_by=created_by,
+            publish_event=publish_event,
+            # A reported, unsettled start: the child is mid-turn with no live dispatch.
+            running=child_id in _subagent_work._children_reporting_start,
+        )
+    if isinstance(opened, str):
+        _logger.warning(
+            "sys_session_message to child %s opened no dispatch (stamp failed: %s); "
+            "its next turn will not report back",
+            child_id,
+            opened,
+        )
+        return None
+    return opened
+
+
 async def _execute_session_message(
     args: _JsonObject,
     *,
@@ -3714,60 +3793,29 @@ async def _execute_session_message(
     server_client, conversation_id = checked.client, checked.source_id
     child_id = None if checked.alias else checked.target
     parent = _subagent_work._child_session_parents.get(child_id) if child_id else None
-
-    def opens(entry: _SubagentWorkEntry | None) -> bool:
-        # A launching or running dispatch reports the turn this message joins, and a
-        # finished result not yet in the inbox must stay to be delivered.
-        return entry is None or (
-            entry.status in _subagent_work._SUBAGENT_TERMINAL_STATUSES and entry.delivered
-        )
+    terminal = _subagent_work._SUBAGENT_TERMINAL_STATUSES
 
     # The dispatch this send opened or joined while another message's send is unanswered.
     held: _SubagentWorkEntry | None = None
+    # The live dispatch whose turn this message joins; if that turn ends before the
+    # message is accepted, the message starts the next one.
+    joined: _SubagentWorkEntry | None = None
     if child_id is not None and parent is not None and parent.parent_id == conversation_id:
-        if opens(_subagent_work.get_subagent_work(child_id)):
-            created_by = await _session_turn_actor(
-                server_client=server_client, conversation_id=conversation_id
+        if _message_may_open_dispatch(_subagent_work.get_subagent_work(child_id)):
+            held = await _open_message_dispatch(
+                child_id,
+                parent,
+                server_client=server_client,
+                conversation_id=conversation_id,
+                wrapper_hint=None,
+                publish_event=publish_event,
             )
-            # Held across the check and the registration, as a steer's is; never the post.
-            async with _subagent_work.in_flight_send_lock(child_id):
-                current = _subagent_work.get_subagent_work(child_id)
-                if opens(current):
-                    wrapper_label = current.wrapper_label if current is not None else None
-                    if current is None:
-                        # A drained result leaves no entry; read the wrapper a hard-stop needs.
-                        with contextlib.suppress(httpx.HTTPError, ValueError):
-                            snap = await _get_session_metadata(
-                                server_client, child_id, timeout=10.0
-                            )
-                            payload = _string_object_dict(snap.json()) if snap.is_success else None
-                            if payload is not None:
-                                wrapper_label = _session_wrapper_label(payload)
-                    opened = await _open_child_dispatch(
-                        child_id,
-                        server_client=server_client,
-                        parent_session_id=conversation_id,
-                        agent=parent.tool,
-                        title=parent.session_name,
-                        display_title=parent.title,
-                        wrapper_label=wrapper_label,
-                        created_by=created_by,
-                        publish_event=publish_event,
-                        # A reported, unsettled start: the child is mid-turn with no live dispatch.
-                        running=child_id in _subagent_work._children_reporting_start,
-                    )
-                    if isinstance(opened, str):
-                        _logger.warning(
-                            "sys_session_message to child %s opened no dispatch "
-                            "(stamp failed: %s); its next turn will not report back",
-                            child_id,
-                            opened,
-                        )
-                    else:
-                        held = opened
+            # Opened as running, it adopted the child's in-flight turn.
+            joined = held if held is not None and held.status == "running" else None
         current = _subagent_work.get_subagent_work(child_id)
-        if held is None and current is not None and current.unconfirmed_message_sends:
-            held = current
+        if held is None and current is not None:
+            joined = current if current.status not in terminal else None
+            held = current if current.unconfirmed_message_sends else None
         if held is not None:
             held.unconfirmed_message_sends += 1
     try:
@@ -3777,22 +3825,39 @@ async def _execute_session_message(
             # It may have been queued, so no later refusal drops the dispatch.
             held.unconfirmed_message_sends = 0
         raise
-    if child_id is None or held is None:
+    if child_id is None or parent is None or (held is None and joined is None):
         return output
     try:
-        refused = json.loads(output).get("delivery") == "refused"
-    except (ValueError, AttributeError):
-        refused = False
-    if not refused:
-        # This send may have started the turn, so no later refusal drops the dispatch.
-        held.unconfirmed_message_sends = 0
+        result = json.loads(output)
+    except ValueError:
+        result = None
+    if not isinstance(result, dict) or result.get("delivery") != "refused":
+        if held is not None:
+            # This send may have started the turn, so no later refusal drops the dispatch.
+            held.unconfirmed_message_sends = 0
+        if (
+            joined is not None
+            and isinstance(result, dict)
+            and "error" not in result
+            and joined.status in terminal
+            and _message_may_open_dispatch(_subagent_work.get_subagent_work(child_id))
+        ):
+            # The turn it joined ended before it was accepted, so it starts the next one.
+            await _open_message_dispatch(
+                child_id,
+                parent,
+                server_client=server_client,
+                conversation_id=conversation_id,
+                wrapper_hint=joined.wrapper_label,
+                publish_event=publish_event,
+            )
         return output
-    if held.unconfirmed_message_sends == 0:
+    if held is None or held.unconfirmed_message_sends == 0:
         return output
     held.unconfirmed_message_sends -= 1
     if held.unconfirmed_message_sends:
         return output
-    if held.status in _subagent_work._SUBAGENT_TERMINAL_STATUSES:
+    if held.status in terminal:
         # The turn it joined finished first; the parent's drain acknowledges that result.
         return output
     # No send to it was queued, so no turn will settle this dispatch.
