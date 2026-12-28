@@ -283,6 +283,10 @@ export const NewProjectButton = memo(function NewProjectButton({
     repositoryCreation && serverInfo.managed_sandboxes_enabled === true
       ? sandboxProviderOptions(serverInfo)
       : [];
+  // Start on the first online host; once hosts have loaded without one, on the first sandbox.
+  const firstSandboxChoice =
+    sandboxProviders.length > 0 ? sandboxHostChoice(sandboxProviders[0]) : null;
+  const defaultRunOn = hostId ?? (hostsLoading ? null : firstSandboxChoice);
   const { data: projects = [] } = useProjects();
   const createFactoryProject = useCreateFactoryProject();
   const createDirectory = useCreateHostDirectory();
@@ -351,16 +355,23 @@ export const NewProjectButton = memo(function NewProjectButton({
   const nameFolderPath = workingDirectoryRequired
     ? `${PROJECT_FOLDER_PARENT}/${projectFolderSlug(name)}`
     : joinPath("~", name.trim() || "Project name");
+  // Editing a sandbox's repository keeps the sandbox, as picking it would.
+  const keepSandboxRunOn = () => {
+    if (runsOnSandbox) runOnPicked.current = true;
+  };
 
   useEffect(() => {
     if (open && workingDirectoryRequired) setWorkingDirectoryOpen(true);
   }, [open, workingDirectoryRequired]);
 
   useEffect(() => {
-    if (open && runOn === null && hostId !== null) {
-      setRunOn(hostId);
+    if (!open || runOnPicked.current || runOn === defaultRunOn) return;
+    // A sandbox chosen by default gives way to a host that comes online, unless a save is running.
+    const defaultSandbox = runOn !== null && sandboxHostChoiceProvider(runOn) !== undefined;
+    if (runOn === null || (defaultSandbox && !isPending && !configurationDisabled)) {
+      setRunOn(defaultRunOn);
     }
-  }, [runOn, hostId, open]);
+  }, [runOn, defaultRunOn, open, isPending, configurationDisabled]);
 
   useEffect(() => {
     // Only replaces the Factory project-named default; plain projects stay folder-free.
@@ -690,7 +701,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     agentPickerOpen.current = false;
     agentPickerClosedAt.current = 0;
     setIcon(undefined);
-    setRunOn(hostId);
+    setRunOn(defaultRunOn);
     runOnPicked.current = false;
     setSourceMode("folder");
     setWorkspace(null);
@@ -947,6 +958,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   value={repoUrl || draftRepositoryUrl || NO_RUN_ON_TARGET}
                   disabled={configurationDisabled}
                   onValueChange={(value) => {
+                    keepSandboxRunOn();
                     setRepositories(value === NO_RUN_ON_TARGET ? [] : [{ url: value, branch: "" }]);
                     setPendingRepoUrl("");
                     setPendingRepoBranch("");
@@ -977,6 +989,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                 <SandboxRepositoryPicker
                   selections={repositories}
                   onChange={(next) => {
+                    keepSandboxRunOn();
                     // The picker adds a URL with a blank branch; keep the branch typed for it.
                     const typedBranch = pendingRepoBranch.trim();
                     if (repositories.length === 0) {
@@ -996,6 +1009,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   maxRepos={1}
                   pendingUrl={pendingRepoUrl}
                   onPendingUrlChange={(url) => {
+                    keepSandboxRunOn();
                     setPendingRepoUrl(url);
                     setSubmitError(null);
                   }}
@@ -1008,6 +1022,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   placeholder="Default branch"
                   value={pendingRepoBranch}
                   onChange={(event) => {
+                    keepSandboxRunOn();
                     setPendingRepoBranch(event.target.value);
                     setSubmitError(null);
                   }}

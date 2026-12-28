@@ -63,6 +63,9 @@ export function ApprovePage() {
     elicitationId: string;
   }>();
   const [state, setState] = useState<PageState>({ kind: "loading" });
+  const [refreshAttempt, setRefreshAttempt] = useState(0);
+  const [answerInFlight, setAnswerInFlight] = useState(false);
+  useEffect(() => setAnswerInFlight(false), [sessionId, elicitationId]);
   // Whether the session takes a verdict; no verdict is offered until the read says so.
   const [sessionCheck, setSessionCheck] = useState<
     "checking" | "answerable" | "read-only" | "unavailable"
@@ -189,7 +192,7 @@ export function ApprovePage() {
       clearTimeout(timer);
       stopRecovery?.();
     };
-  }, [sessionId, elicitationId]);
+  }, [sessionId, elicitationId, refreshAttempt]);
 
   const submit = useCallback(
     async (
@@ -232,8 +235,21 @@ export function ApprovePage() {
             }),
           },
         );
+        const reply = res.ok
+          ? await res.json()
+          : res.status === 409
+            ? await res.json().catch(() => null)
+            : null;
         if (submission.current === submitted) {
-          if (!res.ok) setState({ kind: "error", message: `Resolve failed: ${res.status}` });
+          if (
+            reply?.already_answered === true ||
+            (res.status === 409 && reply?.error?.code === "parent_answer_in_flight")
+          ) {
+            submitted.pending = false;
+            if (state.kind === "pending") setState({ kind: "pending", data: state.data });
+            setAnswerInFlight(true);
+            setRefreshAttempt((attempt) => attempt + 1);
+          } else if (!res.ok) setState({ kind: "error", message: `Resolve failed: ${res.status}` });
           else
             setState((current) =>
               current.kind === "submitted"
@@ -295,6 +311,14 @@ export function ApprovePage() {
           <AlertDescription className="text-sm">
             This approval request is no longer pending. It may have been resolved, timed out, or
             cancelled.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {state.kind === "pending" && answerInFlight && (
+        <Alert>
+          <AlertDescription>
+            Another answer to this prompt is being delivered. Reload if it's still pending.
           </AlertDescription>
         </Alert>
       )}

@@ -1135,6 +1135,79 @@ async def test_relay_executor_routes_through_omnigent_in_omnigent_mode(
 
 
 @pytest.mark.asyncio
+async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
+    relay_env: _RelayEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex side chat on its parent's relay sends ``sys_session_message`` as itself."""
+    from omnigent.harnesses.codex_native import forwarder, side_chat
+
+    mcp_calls: list[tuple[str, str]] = []
+    null_post = NullServerClient.post
+
+    async def record_mcp_post(client: NullServerClient, url: str, **kwargs: Any) -> Any:
+        if not url.endswith("/mcp"):
+            return await null_post(client, url, **kwargs)
+        mcp_calls.append((kwargs["json"]["params"]["name"], url))
+        result = {"content": [{"type": "text", "text": "{}"}], "isError": False}
+        request = httpx.Request("POST", f"http://server{url}")
+        return httpx.Response(200, json={"result": result}, request=request)
+
+    monkeypatch.setattr(NullServerClient, "post", record_mcp_post)
+    resp = await _launch_terminal(relay_env.client, relay_env.session_id, bridge_inject_dir=True)
+    assert resp.status_code == 200, resp.text
+    parent = relay_env.session_id
+    side_chat_row = {
+        "kind": "sub_agent",
+        "parent_session_id": parent,
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": "thread_side",
+            "omnigent.codex_native.agent_nickname": "Side chat",
+        },
+    }
+    state = forwarder._CodexForwarderState(parent_session_id=parent)
+    state.note_child_thread("thread_side", "conv_side")
+    state.note_side_chat_thread("thread_side")
+    codex_client = Mock()
+
+    async def call_from(thread_id: str | None, name: str) -> None:
+        params: dict[str, Any] = {"name": name, "arguments": {"session_id": parent}}
+        if thread_id is not None:
+            params["_meta"] = {"threadId": thread_id}
+        result = await asyncio.to_thread(bridge._call_mcp_tool, params, relay_env.bridge_dir)
+        assert "isError" not in result, result
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=side_chat_row)),
+        base_url="http://server",
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            relay_env.bridge_dir,
+            codex_client=codex_client,
+            ap_client=ap_client,
+            forwarder_state=state,
+        )
+        try:
+            for thread_id, name in (
+                ("thread_side", "sys_session_message"),
+                (None, "sys_session_message"),
+                ("thread_parent", "sys_session_message"),
+                ("thread_side", "list_comments"),
+            ):
+                await call_from(thread_id, name)
+        finally:
+            side_chat.unregister_side_chat_forwarder(relay_env.bridge_dir, codex_client)
+
+    parent_mcp = f"/v1/sessions/{parent}/mcp"
+    assert mcp_calls == [
+        ("sys_session_message", "/v1/sessions/conv_side/mcp"),
+        ("sys_session_message", parent_mcp),
+        ("sys_session_message", parent_mcp),
+        ("list_comments", parent_mcp),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_terminal_launch_writes_session_id_into_tool_relay_json(
     relay_env: _RelayEnv,
 ) -> None:
