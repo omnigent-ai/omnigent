@@ -3879,6 +3879,37 @@ it("saves Slack reply settings and shows what the server stored", async () => {
   expect(server.linkQueries).toHaveLength(1);
 });
 
+it("hides reply settings when an older server omits them", async () => {
+  const link = slackLink("channel-link", "C0123ABCD", "project-updates");
+  const rule = connectionRule("jira");
+  for (const row of [link, rule]) {
+    for (const key of ["allow_lead_reply", "ask_ticket_link", "post_as_bot"]) {
+      Reflect.deleteProperty(row, key);
+    }
+  }
+  const server = serve({ links: [link] });
+  server.ruleRows = [rule];
+  mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+  const slack = await openSlackConnections();
+  fireEvent.click(await within(slack).findByText("Connection details", { exact: true }));
+  expect(within(slack).queryByRole("group", { name: "Lead replies" })).toBeNull();
+  expect(within(slack).queryByRole("button", { name: /Save reply settings/ })).toBeNull();
+  fireEvent.keyDown(screen.getByRole("dialog", { name: "Connections · Slack" }), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  fireEvent.click(
+    await within(await screen.findByRole("region", { name: "Jira" })).findByRole("button", {
+      name: "Open",
+    }),
+  );
+  const jira = await screen.findByRole("dialog", { name: "Connections · Jira" });
+  await within(jira).findByText(rule.source_label);
+  fireEvent.click(within(jira).getByText("Connection details", { exact: true }));
+  expect(within(jira).queryByRole("group", { name: "Lead replies" })).toBeNull();
+  expect(within(jira).queryByRole("button", { name: /Save reply settings/ })).toBeNull();
+  expect(server.calls.filter((call) => call.method === "PUT")).toEqual([]);
+});
+
 // A failed provision must remain repairable without losing an accepted Pause.
 it("repairs failed provisioning without losing Pause", async () => {
   const current = {

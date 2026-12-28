@@ -101,6 +101,8 @@ export function ReplySettingsSection<Row extends ReplySettingsView & { id: strin
     // A failed save leaves the server's last values showing.
     onSettled: () => setDraft(null),
   });
+  // A server that predates reply settings sends none, so show no group rather than guess.
+  if (typeof row.allow_lead_reply !== "boolean") return null;
   return (
     <div className="space-y-2 pt-2">
       <ReplySettingsFields
