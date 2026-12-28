@@ -23,6 +23,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import functools
 import io
 import json
 import logging
@@ -6605,6 +6606,45 @@ _USER_INBOX_LIST_PAGE = 100
 _USER_INBOX_LIST_MAX_PAGES = 3
 
 
+# Told to the agent when an older server could not take ``target`` on actions.
+_USER_INBOX_TARGET_UNSUPPORTED_NOTE = (
+    "This server does not support action targets, so the item was posted without them: "
+    "every action button opens a new session prefilled with its prompt instead of replying "
+    "to this session."
+)
+
+
+def _rejects_action_target_only(resp: httpx.Response) -> bool:
+    """
+    Return whether every 422 validation error rejects only an action's ``target`` field.
+
+    :param resp: The server's response to the post.
+    :returns: ``True`` when every validation error is the ``target`` extra field.
+    """
+    if resp.status_code != 422:
+        return False
+    try:
+        detail = resp.json().get("detail")
+    except (ValueError, AttributeError):
+        return False
+    if not isinstance(detail, list) or not detail:
+        return False
+    for error in detail:
+        loc = error.get("loc") if isinstance(error, dict) else None
+        if not (
+            isinstance(error, dict)
+            and error.get("type") == "extra_forbidden"
+            and isinstance(loc, list)
+            and len(loc) == 4
+            and loc[0] == "body"
+            and loc[1] == "actions"
+            and isinstance(loc[2], int)
+            and loc[3] == "target"
+        ):
+            return False
+    return True
+
+
 async def _execute_user_inbox_tool(
     tool_name: str,
     arguments: str,
@@ -6653,15 +6693,40 @@ async def _execute_user_inbox_tool(
         if tool_name == "sys_user_inbox_post":
             if conversation_id is None:
                 return json.dumps({"error": f"{tool_name} requires a session"})
-            resp = await server_client.post(
-                "/v1/inbox/items",
-                json=args,
-                headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
-                timeout=30.0,
+            post_headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id}
+            resp = await wait_out_rate_limits(
+                lambda: server_client.post(
+                    "/v1/inbox/items", json=args, headers=post_headers, timeout=30.0
+                )
             )
+            note: str | None = None
+            actions = args.get("actions")
+            if (
+                resp.status_code == 422
+                and isinstance(actions, list)
+                and any(isinstance(a, dict) and "target" in a for a in actions)
+                and _rejects_action_target_only(resp)
+            ):
+                # An older server: retry once with plain new-session buttons.
+                stripped = {
+                    **args,
+                    "actions": [
+                        {k: v for k, v in a.items() if k != "target"} if isinstance(a, dict) else a
+                        for a in actions
+                    ],
+                }
+                resp = await wait_out_rate_limits(
+                    lambda: server_client.post(
+                        "/v1/inbox/items", json=stripped, headers=post_headers, timeout=30.0
+                    )
+                )
+                note = _USER_INBOX_TARGET_UNSUPPORTED_NOTE
             if resp.status_code >= 400:
                 return _server_error(resp)
-            return json.dumps(resp.json())
+            reply = resp.json()
+            if note is not None and isinstance(reply, dict):
+                reply = {**reply, "note": note}
+            return json.dumps(reply)
         created_after = int(time.time()) - USER_INBOX_LIST_WINDOW_DAYS * 86_400
         items: list[_JsonObject] = []
         cursor: str | None = None
@@ -6672,7 +6737,11 @@ async def _execute_user_inbox_tool(
             }
             if cursor is not None:
                 params["after"] = cursor
-            resp = await server_client.get("/v1/inbox/items", params=params, timeout=30.0)
+            resp = await wait_out_rate_limits(
+                functools.partial(
+                    server_client.get, "/v1/inbox/items", params=params, timeout=30.0
+                )
+            )
             if resp.status_code >= 400:
                 return _server_error(resp)
             page = resp.json()

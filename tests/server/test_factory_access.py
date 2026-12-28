@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -30,12 +32,14 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
     SharingMode,
 )
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.permissions import check_session_access, project_session_access_scope
 from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 from omnigent.server.session_orchestration import require_owned_session
+from omnigent.server.session_sharing import project_policy_read_scope
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store import factory_config_enabled
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
@@ -159,6 +163,26 @@ def _statements(db_uri: str) -> Iterator[list[tuple[str | None, str]]]:
         yield statements
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
+
+
+@dataclass(frozen=True)
+class _FactoryFor(FeatureFlags):
+    """The deployment's Factory gate on, with the flag live only for *users*."""
+
+    users: frozenset[str] = frozenset()
+
+    def enabled(self, feature: Feature) -> bool:
+        return self.enabled_for(feature, current_user_id())
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        if feature is Feature.FACTORY:
+            return user_id in self.users
+        return feature in self.enabled_features
+
+
+def _factory_for(users: set[str], features: str = "") -> FeatureFlags:
+    flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+    return _FactoryFor(enabled_features=flags.enabled_features, users=frozenset(users))
 
 
 async def _level(client: httpx.AsyncClient, session_id: str) -> int | None:
@@ -372,6 +396,7 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
         levels = [await _level(client, session_id)]
         assert app.state.permission_store._resolve_cache
 
+        watched = [levels[0]]
         for change in (
             lambda: _shares(db_uri, project_id, None),
             lambda: _shares(db_uri, project_id, LEVEL_EDIT),
@@ -379,9 +404,12 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
         ):
             change()
             levels.append(await _level(client, session_id))
-            assert watched_level() == levels[-1]
+            watched.append(watched_level())
     fallback = LEVEL_READ if direct_read else None
-    assert levels == [LEVEL_EDIT, fallback, LEVEL_EDIT, fallback]
+    # A live Factory project ignores the direct grant; it counts again once the project opts out.
+    assert levels == [LEVEL_EDIT, None, LEVEL_EDIT, fallback]
+    # The session-updates watch still lists by stored grants.
+    assert watched == [LEVEL_EDIT, fallback, LEVEL_EDIT, fallback]
 
 
 @pytest.mark.asyncio
@@ -460,6 +488,116 @@ async def test_a_project_grant_lets_its_editors_comment(
                     BOB, session_id, LEVEL_COMMENT, permissions, conversations
                 )
             assert refused.value.code == ErrorCode.FORBIDDEN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
+async def test_an_access_check_shares_one_connection_only_for_a_caller_with_factory(
+    runtime_init: None, db_uri: str, tmp_path: Path, caller_on: bool
+) -> None:
+    """With the caller's own flag off, each store call has its own connection, as on main."""
+    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE, BOB} if caller_on else {ALICE}))
+    try:
+        async with _client(app) as client:
+            session_id, _ = await _seed(db_uri, client, opted_in=True, level=LEVEL_READ)
+        permissions = SqlAlchemyPermissionStore(db_uri)
+        conversations = SqlAlchemyConversationStore(db_uri)
+        engine = get_or_create_engine(db_uri)
+        checkouts: list[object] = []
+
+        def count(dbapi_connection: object, *_args: object) -> None:
+            checkouts.append(dbapi_connection)
+
+        sa.event.listen(engine, "checkout", count)
+        try:
+            with project_session_access_scope(app.state.factory):
+                allowed = check_session_access(
+                    BOB, session_id, LEVEL_READ, permissions, conversations
+                )
+        finally:
+            sa.event.remove(engine, "checkout", count)
+        assert allowed
+        assert (len(checkouts) == 1) is caller_on, len(checkouts)
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_on", [True, False], ids=["owner-on", "owner-off"])
+async def test_one_access_check_reads_its_project_row_once_whatever_the_owners_flag(
+    runtime_init: None, db_uri: str, tmp_path: Path, owner_on: bool
+) -> None:
+    """Bob's stale grant costs the policy a project read; his project level reuses that row
+    whether or not Alice has Factory on, and still reads her flag live."""
+    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE} if owner_on else set()))
+    async with _client(app) as client:
+        session_id, _ = await _seed(db_uri, client, opted_in=True, level=LEVEL_READ)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.grant(BOB, session_id, LEVEL_READ)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    with project_session_access_scope(app.state.factory), _statements(db_uri) as statements:
+        access = require_access_and_level_sync(
+            BOB, session_id, LEVEL_READ, permissions, conversations
+        )
+    assert access.level == LEVEL_READ
+    assert sum("FROM projects" in sql for _, sql in statements) == 1
+    app.state.factory.close()
+
+
+@pytest.mark.asyncio
+async def test_two_runtime_project_reads_in_one_scope_each_select(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """With the gate on and the owner's flag off, every runtime read selects, as on main."""
+    app, _ = _app(db_uri, tmp_path, _factory_for(set()))
+    async with _client(app) as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+    factory = app.state.factory
+    with project_session_access_scope(factory), project_policy_read_scope():
+        with _statements(db_uri) as statements:
+            first = factory.project(project_id, refresh_gate=False)
+            second = factory.project(project_id, refresh_gate=False)
+    assert first is not None and second == first
+    assert sum("FROM projects" in sql for _, sql in statements) == 2
+    factory.close()
+
+
+@pytest.mark.asyncio
+async def test_a_request_sees_another_threads_opt_out_on_its_next_read(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """No reuse spans a request: another thread's opt-out shows on the next runtime read and
+    lets Bob's stale grant count again on the next access check, as on main."""
+    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE}))
+    seen: list[tuple[bool, bool]] = []
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        permissions = SqlAlchemyPermissionStore(db_uri)
+        permissions.grant(BOB, session_id, LEVEL_READ)
+        conversations = SqlAlchemyConversationStore(db_uri)
+
+        def read() -> None:
+            project = app.state.factory.project(project_id, refresh_gate=False)
+            assert project is not None
+            allowed = check_session_access(BOB, session_id, LEVEL_READ, permissions, conversations)
+            seen.append((factory_config_enabled(project.config), allowed))
+
+        async def probe() -> dict[str, bool]:
+            read()
+            other = threading.Thread(
+                target=_set_opt_in, args=(db_uri, project_id), kwargs={"enabled": False}
+            )
+            other.start()
+            other.join()
+            read()
+            return {"read": True}
+
+        app.add_api_route("/project-read-probe", probe)
+        app.router.routes.insert(0, app.router.routes.pop())
+        response = await client.get("/project-read-probe", headers=AS_ALICE)
+    assert response.status_code == 200, response.text
+    assert seen == [(True, False), (False, True)]
+    app.state.factory.close()
 
 
 @pytest.mark.asyncio
@@ -568,7 +706,7 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
 ) -> None:
     from omnigent.server.project_session_cleanup import (
         project_fence_options,
-        runner_binding_project,
+        runner_binding_options,
     )
     from omnigent.stores.conversation_store import (
         PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
@@ -578,50 +716,72 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
         project_cleanup_launch_withdrawn,
     )
 
+    owner_reads: list[str | None] = []
+
     class OwnerFlags(FeatureFlags):
         def enabled(self, feature: Feature) -> bool:
             return self.enabled_for(feature, current_user_id())
 
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
-            return feature is Feature.FACTORY and user_id == (
-                ALICE if state == "owner-on" else BOB
+            if feature is Feature.FACTORY:
+                owner_reads.append(user_id)
+            return (
+                feature is Feature.FACTORY
+                and state != "gate-off"
+                and user_id == (ALICE if state == "owner-on" else BOB)
             )
 
-    app, _ = _app(db_uri, tmp_path, "" if state == "gate-off" else OwnerFlags())
+        def may_be_enabled(self, feature: Feature) -> bool:
+            # The deployment gate: off answers every flag off, as an empty flag set does.
+            return state != "gate-off" and super().may_be_enabled(feature)
+
+    store = SqlAlchemyConversationStore(db_uri)
+    app, _ = _app(db_uri, tmp_path, OwnerFlags(), conversation_store=store)
     async with _client(app) as client:
         session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
         other = await client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE)
     other_id = other.json()["id"]
     _set_opt_in(db_uri, other_id, enabled=True)
     factory = app.state.factory
-    store = SqlAlchemyConversationStore(db_uri)
-    observed: dict[bool, list[str]] = {}
+    installed = store.runner_binding_project
+    assert installed is not None
+    captured: dict[bool, list[list[str]]] = {}
     for wired in (False, True):
-        # Unwired is main's store; wired is the resolver the app installs for bind sites.
-        store.runner_binding_project = (
-            (lambda member: runner_binding_project(factory, member)) if wired else None
-        )
+        # Main's store has no resolver; the app installs one for every runner bind.
+        store.runner_binding_project = installed if wired else None
         member = store.get_conversation(session_id)
-        with recorded_statements(db_uri, own_work_only=True) as statements:
+        with recorded_statements(db_uri, own_work_only=True) as first_bind:
             assert store.set_runner_id(session_id, str(int(wired)) * 32, launch_binding=member)
-            bound = store.get_conversation(session_id)
+        bound = store.get_conversation(session_id)
+        with recorded_statements(db_uri, own_work_only=True) as second_bind:
             store.replace_runner_id(session_id, "f" * 32, expected_runner=bound)
-        observed[wired] = statements
+        captured[wired] = [first_bind, second_bind]
         store.clear_runner_id(session_id)
-    project_reads = [sql for sql in observed[True] if "FROM projects" in sql]
+    store.runner_binding_project = installed
+    for main, ours in zip(captured[False], captured[True], strict=True):
+        if state == "gate-off":
+            assert ours == main
+            continue
+        # Main's statements plus one projects primary-key read on the bind's own connection.
+        (project_read,) = [sql for sql in ours if "FROM projects" in sql]
+        assert project_read.endswith("WHERE projects.workspace_id = ? AND projects.id = ?")
+        if state == "owner-off":
+            assert [sql for sql in ours if sql != project_read] == main
+    # A project this request already read lets its owner's flag skip the guard; the guard
+    # itself still reads the row on the bind's connection and decides from it.
+    loaded = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert loaded is not None
+    member = store.get_conversation(session_id)
+    owner_reads.clear()
+    options = await runner_binding_options(factory, member, project=loaded)
     if state == "gate-off":
-        assert observed[True] == observed[False]
-        return
-    # One projects primary-key read per bind of a project-filed session.
-    assert len(project_reads) == 2, observed[True]
-    if state == "owner-off":
-        # Besides those reads, only SQLite's per-connection setup differs from main.
-        def queries(statements: list[str]) -> list[str]:
-            return [sql for sql in statements if not sql.startswith("PRAGMA")]
-
-        assert [sql for sql in queries(observed[True]) if "FROM projects" not in sql] == queries(
-            observed[False]
-        )
+        # An inline create's launch reads no owner's flag and passes main's options.
+        assert owner_reads == [] and options == {"launch_binding": member}
+    with recorded_statements(db_uri, own_work_only=True) as reused:
+        assert store.set_runner_id(session_id, "9" * 32, **options)
+    store.clear_runner_id(session_id)
+    assert reused == captured[state == "owner-on"][0]
+    if state != "owner-on":
         return
 
     # Cleanup's certificate refuses a resume only while the session stays in its project.

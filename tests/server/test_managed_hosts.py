@@ -428,7 +428,7 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     The documented daytona YAML shape parses into a config whose
     factory constructs Daytona launchers carrying the configured image
     and env-passthrough names, sizing, auto-delete and named secrets,
-    with the daytona token TTL (no platform lifetime cap; 7-day policy bound).
+    with the daytona token TTL (keepalives extend sandboxes; 7-day policy bound).
     """
     cfg = parse_sandbox_config(
         {
@@ -462,17 +462,14 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     assert fake.daytona_secrets == {"MY_API_KEY": "my-secret-name"}
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [("image", "example.com/host:latest"), ("cpu", 2), ("memory", 4), ("disk", 10)],
-)
-def test_daytona_snapshot_conflicts_with_image_settings(field: str, value: object) -> None:
-    with pytest.raises(ValueError, match=rf"sandbox\.daytona\.snapshot.*{field}"):
+def test_daytona_snapshot_conflicts_with_image() -> None:
+    """A snapshot names the image to boot, so a registry image as well is ambiguous."""
+    with pytest.raises(ValueError, match=r"sandbox\.daytona\.snapshot.*image"):
         parse_sandbox_config(
             {
                 "provider": "daytona",
                 "server_url": "https://server.example.com",
-                "daytona": {"snapshot": "host-release", field: value},
+                "daytona": {"snapshot": "omnigent-host", "image": "example.com/host:latest"},
             }
         )
 
@@ -504,8 +501,8 @@ def test_daytona_auto_stop_must_outlast_the_keepalive(
     monkeypatch: pytest.MonkeyPatch, minutes: int, ok: bool
 ) -> None:
     """
-    A positive idle auto-stop shorter than twice the 600 s keepalive could
-    stop a sandbox whose runner is still working; ``0`` keeps it disabled.
+    A positive auto-stop shorter than twice the 600 s keepalive could
+    stop a sandbox whose runner is still working; ``0`` uses the default.
     """
     monkeypatch.delenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", raising=False)
     raw = {
@@ -7325,7 +7322,7 @@ async def test_kick_managed_wake_defers_the_classifier_to_the_wake_task(
             return super().get(agent_id)
 
     store = _RecordingStore({builtin.id: builtin})
-    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id)
+    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id, project_id=None)
     before = set(orchestration._managed_launch_tasks)
     orchestration._kick_managed_wake_impl(
         session_id="conv_1",
@@ -7382,7 +7379,7 @@ async def test_relaunch_and_wake_seed_the_launch_status_with_the_host_provider(
     )
     orchestration._kick_managed_wake_impl(
         session_id="conv_wake",
-        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None),
+        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None, project_id=None),
         tracker=ManagedLaunchTracker(),
         provider="arclet",
         **shared,

@@ -4241,30 +4241,55 @@ async def test_a_timer_firing_is_skipped_only_when_its_own_host_is_offline(
     assert (run.status, run.error_code) == outcome
 
 
-@pytest.mark.parametrize("one_time", [False, True], ids=["repeating", "one_time"])
-async def test_a_continued_automation_on_an_offline_host_is_skipped_unless_one_time(
-    store, one_time
+@pytest.mark.parametrize(
+    ("one_time", "host_status", "outcome"),
+    [
+        (
+            False,
+            "offline",
+            ("skipped", "host_offline", "The host was offline, so this run was skipped."),
+        ),
+        (
+            True,
+            "offline",
+            (
+                "failed",
+                "host_offline",
+                "Reconnect the session's host and run the automation again.",
+            ),
+        ),
+        (
+            False,
+            "online",
+            ("failed", "launch_failed", "The session's runner could not be reached or restarted."),
+        ),
+    ],
+    ids=["repeating_offline", "one_time_offline", "repeating_online"],
+)
+async def test_a_continued_automation_whose_runner_is_unreachable_says_why(
+    store, one_time, host_status, outcome
 ) -> None:
-    """A repeating automation's run is skipped like a timer's; a one-time task's still fails."""
+    """A repeating automation skips while its host is offline; otherwise the failure says why."""
     claimed = _claim(store, one_time=one_time, session_mode="continue", session_id=_CONV_ID)
     conversations = _ExistingConversationStore(
         _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo")
     )
-    hosts = FakeHostStore({_HOST_ID: _FakeHost(_HOST_ID, None)})
+    hosts = FakeHostStore(
+        {_HOST_ID: _FakeHost(_HOST_ID, None, status=host_status, updated_at=int(time.time()))}
+    )
+    registry = FakeHostRegistry()
     deps = _deps(
         store,
         conversation_store=conversations,
         host_store=hosts,
-        host_registry=FakeHostRegistry(),
-        app_state=_wake_app_state(hosts, FakeHostRegistry()),
+        host_registry=registry,
+        app_state=_wake_app_state(hosts, registry),
     )
 
     await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
 
     [run] = _runs(store, claimed.task)
-    assert (run.status, run.error_code) == (
-        ("failed", "launch_failed") if one_time else ("skipped", "host_offline")
-    )
+    assert (run.status, run.error_code, run.error, run.conversation_id) == (*outcome, _CONV_ID)
 
 
 # ── A new-session automation whose host is offline ───────────────────────────

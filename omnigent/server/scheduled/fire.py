@@ -128,7 +128,10 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
-from omnigent.server.project_session_cleanup import project_fence_options
+from omnigent.server.project_session_cleanup import (
+    guarded_launch_read,
+    project_fence_options,
+)
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
@@ -3752,8 +3755,11 @@ async def _stop_unused_runner(
     await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
 
 
-class _SessionUnreachableError(RuntimeError):
+class _SessionUnreachableError(_CannotLaunchScheduledFire):
     """A continued session's runner cannot be reached or woken for this automation."""
+
+    def __init__(self, message: str, *, error_code: str = "launch_failed") -> None:
+        super().__init__(message, error_code=error_code)
 
 
 def _is_unreachable_session(exc: Exception) -> bool:
@@ -3763,20 +3769,9 @@ def _is_unreachable_session(exc: Exception) -> bool:
     )
 
 
-async def _is_offline_user_host(deps: FireDeps, host_id: str | None, exc: Exception) -> bool:
-    """Whether a wake failed only because the session's own host is offline.
-
-    Counts only "no runner can be reached or woken"; see :func:`_host_is_offline`.
-    """
-    return isinstance(exc, _SessionUnreachableError) and await _host_is_offline(deps, host_id)
-
-
-async def _host_is_offline(deps: FireDeps, host_id: str | None) -> bool:
-    """Whether a user's host has no tunnel on this replica and its row, read now, isn't live.
-
-    A host live on another replica, one with no row, and a managed sandbox don't count:
-    their runs fail as before.
-    """
+async def _is_offline_user_host(deps: FireDeps, host_id: str | None) -> bool:
+    """Check both the local tunnel and persisted liveness of a connected host."""
+    from omnigent.server.routes._host_launch import host_liveness_ttl_s
     from omnigent.stores.host_store import host_is_live
 
     if host_id is None or deps.host_store is None:
@@ -3789,7 +3784,11 @@ async def _host_is_offline(deps: FireDeps, host_id: str | None) -> bool:
             return False
         # Read after the failure, not reused from before it, so a reconnect during it is seen.
         host = host_store.get_host(host_id)
-        return host is not None and host.sandbox_provider is None and not host_is_live(host)
+        return (
+            host is not None
+            and host.sandbox_provider is None
+            and not host_is_live(host, ttl_s=host_liveness_ttl_s())
+        )
 
     try:
         return await asyncio.to_thread(_check)
@@ -3827,7 +3826,7 @@ async def _offline_on_every_server(
 ) -> bool:
     """Whether the host *exc* found offline here, or every owner host, is offline everywhere."""
     if exc.error_code == "host_offline":
-        return await _host_is_offline(deps, exc.host_id)
+        return await _is_offline_user_host(deps, exc.host_id)
     return await _owner_hosts_are_offline(deps, task)
 
 
@@ -3895,7 +3894,9 @@ async def _skip_offline_host_run(
     """
     if not _skips_runs_while_host_offline(task, recorder):
         return False
-    if not await _is_offline_user_host(deps, host_id, exc):
+    if not isinstance(exc, _SessionUnreachableError) or not await _is_offline_user_host(
+        deps, host_id
+    ):
         return False
     await _record_offline_host_skip(
         task,
@@ -4091,8 +4092,17 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                     else None
                 )
                 await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
+                if (
+                    task.kind == "automation"
+                    and task.execution_target == "connected_host"
+                    and await _is_offline_user_host(deps, conv.host_id)
+                ):
+                    raise _SessionUnreachableError(
+                        "Reconnect the session's host and run the automation again.",
+                        error_code="host_offline",
+                    )
                 raise _SessionUnreachableError(
-                    f"no runner can be reached or woken for session {conv.id}"
+                    "The session's runner could not be reached or restarted."
                 )
         await _send_prompt(deps, conv, runner_client, task)
 
@@ -4256,6 +4266,9 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     else None,
                     sandbox_profiles=getattr(deps.app_state, "sandbox_profiles", None),
                     adopt_default_profile=True,
+                    original_launch=guarded_launch_read(
+                        getattr(deps.app_state, "factory", None), conv
+                    ),
                 )
             except Exception as exc:
                 reason = f"managed sandbox failed to launch: {exc}"
