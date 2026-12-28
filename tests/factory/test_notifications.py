@@ -3710,7 +3710,16 @@ async def test_reserved_review_refusal_is_final_per_session(
             assert all("PROJECT_TICKET_EVENTS" in sql for sql in locks)
             # Re-planning and locking the event must not re-read the specialist.
             if board.db_uri.startswith("sqlite"):
-                assert len(selects) == 18
+                # The message shows which event, if any, came due under the worker clock.
+                assert len(selects) == 18, (
+                    f"clock={worker._clock()} frozen={worker._clock is not time.time} events="
+                    + repr(
+                        [
+                            (e.kind, e.created_at, e.notification_state, e.actor)
+                            for e in store.list_events(project.id, ticket).items
+                        ]
+                    )
+                )
                 assert sum("FROM CONVERSATIONS" in sql for sql in selects) == 1
         return sum("PAYLOAD" in sql for sql in updates)
 
