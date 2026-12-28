@@ -48,10 +48,9 @@ import "./index.css";
 // (VITE_OTEL_EXPORTER_OTLP_ENDPOINT). Startup does not wait for the tracing
 // code, so requests sent before it loads are not traced from the browser.
 if (import.meta.env.VITE_OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) {
-  void import("./lib/telemetry").then(
-    ({ initBrowserTelemetry }) => initBrowserTelemetry(),
-    (error: unknown) => console.warn("Browser telemetry failed to load", error),
-  );
+  void import("./lib/telemetry")
+    .then(({ initBrowserTelemetry }) => initBrowserTelemetry())
+    .catch((error: unknown) => console.warn("Browser telemetry failed to start", error));
 }
 
 // Single client at module scope — shared across the whole app.

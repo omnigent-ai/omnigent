@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   type Space,
@@ -23,6 +23,10 @@ import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceView } from "./SpaceView";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+
+beforeAll(async () => {
+  await import("@/shell/CommentsPanel");
+});
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
