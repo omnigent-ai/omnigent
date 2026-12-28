@@ -13,7 +13,6 @@ import shlex
 import textwrap
 import urllib.error
 import urllib.request
-import uuid
 import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
@@ -81,7 +80,11 @@ from omnigent.harnesses.codex_native.elicitation import (
     is_codex_request_id as _is_codex_request_id,
 )
 from omnigent.inner.databricks_executor import DatabricksAuthError
-from omnigent.llms.codex_usage import token_counts
+from omnigent.llms.codex_usage import (
+    MAX_PRICING_UPDATES,
+    next_pricing_generation,
+    token_counts,
+)
 from omnigent.native._native_forwarder_health import (
     note_post_success as note_native_post_success,
 )
@@ -2404,7 +2407,7 @@ class _SessionUsageCoalescer:
         self._model: str | None = model
         self._baseline = baseline
         self._last_raw_usage = baseline
-        self._pricing_source = uuid.uuid4().hex
+        self._pricing_generation = next_pricing_generation()
         self._pricing_sequence = 0
         self._pricing_updates: list[_JsonObject] = []
         self._pricing_seen: deque[tuple[object, ...]] = deque(maxlen=256)
@@ -2455,7 +2458,8 @@ class _SessionUsageCoalescer:
                 if key in data:
                     data[key] = max(0, data[key] - inherited)
         self._pending.update(data)
-        if total is not None and last is not None:
+        # A reset without ``last`` is still queued so its boundary reaches the server.
+        if total is not None and (last is not None or counter_reset):
             self._pricing_seen.append(frame)
             self._pricing_sequence += 1
             self._pricing_updates.append(
@@ -2470,9 +2474,21 @@ class _SessionUsageCoalescer:
                             strict=True,
                         )
                     ),
-                    "last": token_usage["last"],
+                    "last": token_usage["last"] if last is not None else None,
                 }
             )
+            self._drop_overflowing_pricing_updates()
+
+    def _drop_overflowing_pricing_updates(self) -> None:
+        """Drop the oldest snapshots past the cap; their tokens keep the flat estimate."""
+        overflow = len(self._pricing_updates) - MAX_PRICING_UPDATES
+        if overflow <= 0:
+            return
+        dropped = self._pricing_updates[:overflow]
+        del self._pricing_updates[:overflow]
+        if any(update["counter_reset"] for update in dropped):
+            # Carry a dropped reset forward so later growth isn't measured from pre-reset counters.
+            self._pricing_updates[0] = {**self._pricing_updates[0], "counter_reset": True}
 
     async def flush(self) -> None:
         """Serialize live and replay flushes so one cannot retire another's requests."""
@@ -2512,8 +2528,9 @@ class _SessionUsageCoalescer:
         # ``total_cost_usd`` per turn and needs the model each time.
         payload: _JsonObject = dict(data)
         pricing_updates = list(self._pricing_updates)
+        posted_through = self._pricing_sequence
         if pricing_updates:
-            payload["codex_pricing_source"] = self._pricing_source
+            payload["codex_pricing_generation"] = self._pricing_generation
             payload["codex_pricing_updates"] = pricing_updates
         if self._model:
             payload["model"] = self._model
@@ -2526,7 +2543,11 @@ class _SessionUsageCoalescer:
         _log_failed_session_event_post("external_session_usage", response)
         if response is not None and response.status_code < 400:
             self._last_posted.update(data)
-            del self._pricing_updates[: len(pricing_updates)]
+            # Keep only snapshots recorded during the post; overflow may have dropped others.
+            recorded_since = self._pricing_sequence - posted_through
+            self._pricing_updates = self._pricing_updates[
+                max(0, len(self._pricing_updates) - recorded_since) :
+            ]
             for key, value in pending.items():
                 if self._pending.get(key) == value:
                     self._pending.pop(key, None)

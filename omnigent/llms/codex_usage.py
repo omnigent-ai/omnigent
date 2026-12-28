@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -9,6 +10,29 @@ from omnigent.llms import context_window
 from omnigent.llms.context_window import ModelPricing
 
 TokenCounts = tuple[int, int, int]
+
+# Itemization beyond these caps keeps the flat estimate for the extra tokens.
+MAX_PRICING_REQUESTS = 256
+MAX_PRICING_UPDATES = 64
+
+_last_generation = 0
+
+
+def next_pricing_generation() -> int:
+    """Return a process-wide increasing producer generation for request snapshots.
+
+    Wall-clock based so a restarted forwarder supersedes the one it replaces.
+    """
+    global _last_generation
+    _last_generation = max(time.time_ns(), _last_generation + 1)
+    return _last_generation
+
+
+def bounded_pricing_requests(requests: object) -> list[Any] | None:
+    """Trim request itemization to :data:`MAX_PRICING_REQUESTS` entries."""
+    if not isinstance(requests, list):
+        return None
+    return requests[:MAX_PRICING_REQUESTS]
 
 
 def token_counts(value: object) -> TokenCounts | None:
@@ -76,7 +100,7 @@ def compute_itemized_cost(
     remainders or charging token buckets twice.
     """
     base = context_window.compute_llm_cost(usage, pricing)
-    if not isinstance(requests, list):
+    if not isinstance(requests, list) or len(requests) > MAX_PRICING_REQUESTS:
         return base
     remaining = {
         key: usage.get(key, 0) or 0
@@ -106,6 +130,22 @@ def compute_itemized_cost(
     return base + adjustment
 
 
+def _legacy_native_cost(current: dict[str, Any], fallback: float) -> float:
+    """Advance the counter checkpoint for a report without usable snapshots."""
+    prior = token_counts(current.get("codex_pricing_total"))
+    reported = {
+        "inputTokens": current.get("input_tokens", 0) + current.get("cache_read_input_tokens", 0),
+        "cachedInputTokens": current.get("cache_read_input_tokens", 0),
+        "outputTokens": current.get("output_tokens", 0),
+    }
+    counts = token_counts(reported)
+    if counts is not None and (
+        prior is None or all(new >= old for new, old in zip(counts, prior, strict=True))
+    ):
+        current["codex_pricing_total"] = reported
+    return fallback
+
+
 def native_cost_with_requests(
     data: dict[str, Any],
     current: dict[str, Any],
@@ -114,11 +154,11 @@ def native_cost_with_requests(
     pricing: ModelPricing,
     pricing_for_model: Callable[[str], ModelPricing | None] | None = None,
 ) -> float:
-    """Consume retry-safe native request snapshots, persisting their checkpoint.
+    """Consume retry-safe native request snapshots, persisting one checkpoint.
 
-    The coalescer sends every request since its last successful post. Persisted
-    source sequence numbers make retries harmless, including counter resets.
-    A new forwarder starts from persisted counters, not from zero.
+    Each forwarder posts every unacknowledged snapshot under an increasing
+    producer generation. Only the newest generation's sequence is kept: retries
+    and older generations are skipped, so their tokens keep the flat estimate.
     """
     base = context_window.compute_llm_cost(current, pricing)
     adjustment = float(current.get("codex_cost_adjustment", 0.0))
@@ -126,29 +166,31 @@ def native_cost_with_requests(
     # leave a negative adjustment that freezes cost below its flat growth.
     fallback = max(old_cost, base, base + adjustment)
     updates = data.get("codex_pricing_updates")
-    source = data.get("codex_pricing_source")
-    if not isinstance(updates, list) or not isinstance(source, str):
-        prior = token_counts(current.get("codex_pricing_total"))
-        reported = {
-            "inputTokens": current.get("input_tokens", 0)
-            + current.get("cache_read_input_tokens", 0),
-            "cachedInputTokens": current.get("cache_read_input_tokens", 0),
-            "outputTokens": current.get("output_tokens", 0),
-        }
-        counts = token_counts(reported)
-        if counts is not None and (
-            prior is None or all(new >= old for new, old in zip(counts, prior, strict=True))
-        ):
-            current["codex_pricing_total"] = reported
-        return fallback
-    checkpoints = dict(current.get("codex_pricing_sequences", {}))
-    sequence = checkpoints.get(source, 0)
-    baseline = (
+    generation = data.get("codex_pricing_generation")
+    checkpoint = current.get("codex_pricing_checkpoint")
+    stored_generation, sequence = 0, 0
+    if isinstance(checkpoint, dict):
+        stored_generation, sequence = (
+            value if type(value) is int else 0
+            for value in (checkpoint.get("generation"), checkpoint.get("sequence"))
+        )
+    if (
+        not isinstance(updates, list)
+        or not updates
+        or len(updates) > MAX_PRICING_UPDATES
+        or type(generation) is not int
+        or generation <= 0
+        or generation < stored_generation
+    ):
+        return _legacy_native_cost(current, fallback)
+    if generation > stored_generation:
+        sequence = 0
+    baseline = token_counts(current.get("codex_pricing_total")) or (
         old_usage.get("input_tokens", 0) + old_usage.get("cache_read_input_tokens", 0),
         old_usage.get("cache_read_input_tokens", 0),
         old_usage.get("output_tokens", 0),
     )
-    baseline = token_counts(current.get("codex_pricing_total")) or baseline
+    resolved: dict[str, ModelPricing | None] = {}
     cost = old_cost
     for update in updates:
         if not isinstance(update, dict):
@@ -157,19 +199,24 @@ def native_cost_with_requests(
         total = token_counts(update.get("total"))
         if type(next_sequence) is not int or next_sequence <= sequence or total is None:
             continue
+        counter_reset = update.get("counter_reset") is True
         last = token_counts(update.get("last"))
-        model = update.get("model")
-        request_pricing = (
-            pricing_for_model(model) if isinstance(model, str) and pricing_for_model else pricing
-        )
-        if request_pricing is None:
-            continue
-        parts = (
-            request_usage_delta(last, last, (0, 0, 0))
-            if update.get("counter_reset") is True and last is not None
-            else request_usage_delta(total, last, baseline)
-        )
-        cost += sum(context_window.compute_llm_cost(part, request_pricing) for part in parts)
+        # Duplicate counters and request-less resets only move the boundary.
+        if (last is not None) if counter_reset else total != baseline:
+            model = update.get("model")
+            request_pricing: ModelPricing | None = pricing
+            if isinstance(model, str) and pricing_for_model is not None:
+                if model not in resolved:
+                    resolved[model] = pricing_for_model(model)
+                request_pricing = resolved[model]
+            if request_pricing is None:
+                continue
+            parts = (
+                request_usage_delta(last, last, (0, 0, 0))
+                if counter_reset and last is not None
+                else request_usage_delta(total, last, baseline)
+            )
+            cost += sum(context_window.compute_llm_cost(part, request_pricing) for part in parts)
         baseline = total
         sequence = next_sequence
     final_total = (
@@ -186,8 +233,7 @@ def native_cost_with_requests(
     # Same floor as the legacy path: an overstated snapshot total can skip
     # request charges, but never hold cost below the reported tokens' flat price.
     cost = max(old_cost, cost, base)
-    checkpoints[source] = sequence
-    current["codex_pricing_sequences"] = checkpoints
+    current["codex_pricing_checkpoint"] = {"generation": generation, "sequence": sequence}
     current["codex_pricing_total"] = dict(
         zip(("inputTokens", "cachedInputTokens", "outputTokens"), baseline, strict=True)
     )

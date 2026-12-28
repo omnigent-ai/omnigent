@@ -1474,6 +1474,39 @@ async def test_codex_coalesced_request_cost_survives_replay_resume_and_reset(
 
 
 @pytest.mark.asyncio
+async def test_codex_reset_without_latest_request_keeps_its_boundary(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.harnesses.codex_native.forwarder import _SessionUsageCoalescer
+    from tests.harnesses.codex_native.forwarder._support import _RecordingClient, _usage_event
+
+    pricing = ModelPricing(
+        2e-6, 10e-6, 0.2e-6, long_context=((272_000, ModelPricing(4e-6, 15e-6, 0.4e-6)),)
+    )
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing_with_provider",
+        lambda *args, **kwargs: pricing,
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="codex-reset-gap", agent_id=_AGENT_ID)
+    client = _RecordingClient()
+    coalescer = _SessionUsageCoalescer(client, conv.id, model="gpt-6-sol")
+    reset = _usage_event("thread", (100_000, 0, 10), (0, 0, 0), "reset")["params"]
+    reset["tokenUsage"].pop("last")
+    for frame in (
+        _usage_event("thread", (500_000, 0, 100), (500_000, 0, 100))["params"],
+        reset,
+        _usage_event("thread", (600_000, 0, 110), (500_000, 0, 100), "after")["params"],
+    ):
+        coalescer.record(frame)
+        await coalescer.flush()
+        _persist_native_cumulative_usage(conv.id, client.posts[-1][1]["data"], store)
+    # Both 500K requests get the long tier; the request-less reset adds no guess.
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(4.003)
+
+
+@pytest.mark.asyncio
 async def test_codex_inherited_totals_and_missing_request_keep_flat_estimate(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -1544,7 +1577,7 @@ def test_codex_retry_with_incomplete_growth_and_stale_fallback(
         "cumulative_input_tokens": 300_000,
         "cumulative_cache_read_input_tokens": 0,
         "cumulative_output_tokens": 100,
-        "codex_pricing_source": "source",
+        "codex_pricing_generation": 1,
         "codex_pricing_updates": [{"sequence": 1, "total": request, "last": request}],
     }
     _persist_native_cumulative_usage(conv.id, payload, store)

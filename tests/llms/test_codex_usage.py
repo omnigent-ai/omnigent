@@ -3,7 +3,10 @@
 import pytest
 
 from omnigent.llms.codex_usage import (
+    MAX_PRICING_REQUESTS,
+    MAX_PRICING_UPDATES,
     compute_itemized_cost,
+    native_cost_with_requests,
     request_usage_delta,
     token_counts,
     usage_from_counts,
@@ -81,25 +84,24 @@ def test_malformed_itemization_keeps_flat_estimate():
         {**usage, "request_input_tokens": 20, "output_tokens": -1},
     ):
         assert compute_itemized_cost(usage, pricing, [item]) == 21
-
-
-def test_itemization_cannot_inject_unsanitized_cache_creation():
-    pricing = ModelPricing(1, 1, long_context=((10, ModelPricing(2, 2)),))
-    usage = {"input_tokens": 20, "cache_read_input_tokens": 0, "output_tokens": 1}
-    item = {**usage, "request_input_tokens": 20, "cache_creation_input_tokens": -1000}
-    assert compute_itemized_cost(usage, pricing, [item]) == 42
+    valid = {**usage, "request_input_tokens": 20}
+    # Unsanitized extra buckets are ignored rather than priced.
+    forged = {**valid, "cache_creation_input_tokens": -1000}
+    assert compute_itemized_cost(usage, pricing, [forged]) == 42
+    oversized = [valid] + [{**valid, **dict.fromkeys(usage, 0), "request_input_tokens": 0}] * (
+        MAX_PRICING_REQUESTS
+    )
+    assert compute_itemized_cost(usage, pricing, oversized) == 21
 
 
 def test_verified_child_reset_charges_equal_owned_totals_once():
-    from omnigent.llms.codex_usage import native_cost_with_requests
-
     pricing = ModelPricing(
         2e-6, 10e-6, 0.2e-6, long_context=((272_000, ModelPricing(4e-6, 15e-6, 0.4e-6)),)
     )
     raw = {"inputTokens": 300_000, "cachedInputTokens": 280_000, "outputTokens": 100}
     usage = usage_from_counts((300_000, 280_000, 100))
     data = {
-        "codex_pricing_source": "child",
+        "codex_pricing_generation": 1,
         "codex_pricing_updates": [
             {"sequence": 1, "total": raw, "last": raw},
         ],
@@ -115,8 +117,6 @@ def test_verified_child_reset_charges_equal_owned_totals_once():
 
 
 def test_overstated_snapshot_cannot_freeze_later_cost_growth():
-    from omnigent.llms.codex_usage import native_cost_with_requests
-
     pricing = ModelPricing(1e-6, 10e-6)
     stored = usage_from_counts((100_000, 0, 1_000))
     cost = native_cost_with_requests({}, stored, stored, 0, pricing)
@@ -132,7 +132,7 @@ def test_overstated_snapshot_cannot_freeze_later_cost_growth():
     cost = report(
         (100_000, 0, 1_000),
         {
-            "codex_pricing_source": "forged",
+            "codex_pricing_generation": 1,
             "codex_pricing_updates": [
                 {"sequence": 1, "counter_reset": True, "total": forged, "last": tiny},
             ],
@@ -146,8 +146,67 @@ def test_overstated_snapshot_cannot_freeze_later_cost_growth():
     cost = report(
         (1_200_000, 0, 12_000),
         {
-            "codex_pricing_source": "honest",
+            "codex_pricing_generation": 2,
             "codex_pricing_updates": [{"sequence": 1, "total": total, "last": request}],
         },
     )
     assert cost == pytest.approx(compute_llm_cost(stored, pricing))
+
+
+def test_checkpoint_keeps_one_generation_and_skips_retired_snapshots():
+    pricing = ModelPricing(1e-6, 1e-6, long_context=((10, ModelPricing(2e-6, 2e-6)),))
+    request = {"inputTokens": 20, "cachedInputTokens": 0, "outputTokens": 0}
+    usage = usage_from_counts((20, 0, 0))
+    replay = {"codex_pricing_updates": [{"sequence": 1, "total": request, "last": request}]}
+    cost = native_cost_with_requests(
+        {**replay, "codex_pricing_generation": 1_000}, usage, {}, 0, pricing
+    )
+    assert cost == pytest.approx(40e-6)
+    for generation in range(1_001, 2_001):
+        native_cost_with_requests(
+            {"codex_pricing_generation": generation, "codex_pricing_updates": [{}]},
+            usage,
+            usage,
+            cost,
+            pricing,
+        )
+    assert usage["codex_pricing_checkpoint"] == {"generation": 2_000, "sequence": 0}
+    # A retired generation's request is not repriced from a stale baseline.
+    usage.update(usage_from_counts((40, 0, 0)))
+    retired = native_cost_with_requests(
+        {**replay, "codex_pricing_generation": 1_000},
+        usage,
+        usage_from_counts((20, 0, 0)),
+        cost,
+        pricing,
+    )
+    # Its growth keeps the flat rate on top of the known long-request adjustment.
+    assert retired == pytest.approx(60e-6)
+    assert usage["codex_pricing_checkpoint"]["generation"] == 2_000
+
+
+@pytest.mark.parametrize("batch_size", [MAX_PRICING_UPDATES, MAX_PRICING_UPDATES + 1])
+def test_duplicate_and_oversized_batches_do_not_repeat_pricing_work(batch_size):
+    pricing = ModelPricing(1e-6, 1e-6)
+    resolved = []
+
+    def pricing_for_model(model):
+        resolved.append(model)
+        return pricing
+
+    counts = {"inputTokens": 20, "cachedInputTokens": 0, "outputTokens": 0}
+    usage = usage_from_counts((20, 0, 0))
+    updates = [
+        {"sequence": sequence, "model": "gpt-6-sol", "total": counts, "last": counts}
+        for sequence in range(1, batch_size + 1)
+    ]
+    cost = native_cost_with_requests(
+        {"codex_pricing_generation": 1, "codex_pricing_updates": updates},
+        usage,
+        {},
+        0,
+        pricing,
+        pricing_for_model,
+    )
+    assert cost == pytest.approx(20e-6)
+    assert len(resolved) == (1 if batch_size <= MAX_PRICING_UPDATES else 0)

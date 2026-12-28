@@ -280,3 +280,59 @@ def test_old_child_replay_does_not_replace_reset_checkpoint(tmp_path: Path) -> N
     )
     restarted = fwd._CodexForwarderState(child_usage_baseline_dir=tmp_path)
     assert restarted.child_usage_baselines["child"] == (0, 0, 0)
+
+
+class _StatusClient(_RecordingClient):
+    """Recording client whose responses use a status the test can change."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__()
+        self.status_code = status_code
+
+    async def post(self, url: str, *, json: dict, timeout: float | None = None) -> httpx.Response:
+        self.posts.append((url, json))
+        return httpx.Response(self.status_code, request=httpx.Request("POST", url))
+
+
+@pytest.mark.asyncio
+async def test_rejected_usage_posts_keep_a_bounded_snapshot_backlog() -> None:
+    from omnigent.llms.codex_usage import MAX_PRICING_UPDATES
+
+    client = _StatusClient(403)
+    coalescer = fwd._SessionUsageCoalescer(client, "conv", model="gpt-6-sol")
+    request = (1_000, 0, 10)
+    for index in range(1, 3 * MAX_PRICING_UPDATES + 1):
+        total = (1_000 * index, 0, 10 * index)
+        coalescer.record(_usage_event("thread", total, request, f"turn-{index}")["params"])
+        await coalescer.flush()
+    batch_sizes = [len(body["data"]["codex_pricing_updates"]) for _url, body in client.posts]
+    assert max(batch_sizes) == MAX_PRICING_UPDATES
+
+    client.status_code = 200
+    await coalescer.flush()
+    recovered = client.posts[-1][1]["data"]["codex_pricing_updates"]
+    assert [item["sequence"] for item in recovered] == list(
+        range(2 * MAX_PRICING_UPDATES + 1, 3 * MAX_PRICING_UPDATES + 1)
+    )
+    posts = len(client.posts)
+    await coalescer.flush()
+    assert len(client.posts) == posts
+
+
+@pytest.mark.asyncio
+async def test_dropped_reset_snapshot_still_marks_the_reset_boundary() -> None:
+    from omnigent.llms.codex_usage import MAX_PRICING_UPDATES
+
+    client = _StatusClient(403)
+    coalescer = fwd._SessionUsageCoalescer(client, "conv", model="gpt-6-sol")
+    coalescer.record(_usage_event("thread", (9_000, 0, 90), (9_000, 0, 90), "before")["params"])
+    # The first new frame resets the counters; one more frame pushes it past the cap.
+    for index in range(1, MAX_PRICING_UPDATES + 2):
+        total = (1_000 * index, 0, 10 * index)
+        coalescer.record(_usage_event("thread", total, (1_000, 0, 10), f"turn-{index}")["params"])
+    client.status_code = 200
+    await coalescer.flush()
+    updates = client.posts[-1][1]["data"]["codex_pricing_updates"]
+    assert len(updates) == MAX_PRICING_UPDATES
+    assert updates[0]["sequence"] == 3
+    assert updates[0]["counter_reset"] is True

@@ -1210,7 +1210,8 @@ class Usage(BaseModel):
     cache_creation_input_tokens: int = 0
     model: str | None = None
     cost_usd: float | None = None
-    pricing_requests: list[dict[str, int]] | None = None
+    # Matches ``omnigent.llms.codex_usage.MAX_PRICING_REQUESTS``.
+    pricing_requests: list[dict[str, int]] | None = Field(default=None, max_length=256)
 
 
 class ErrorDetail(BaseModel):

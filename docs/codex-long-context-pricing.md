@@ -48,7 +48,11 @@ marked as authoritative complete provider costs.
 
 Native forwarding batches request snapshots with retry checkpoints so intermediate
 requests survive latest-value coalescing. Persisted checkpoints prevent a retry or
-forwarder restart from charging the same snapshot twice. Child inherited totals
+forwarder restart from charging the same snapshot twice. The server keeps one
+checkpoint per session: the newest forwarder generation and its sequence, so
+older generations are skipped and priced flat. A forwarder retains at most 64
+unacknowledged snapshots and the server ignores larger batches; executor turns
+carry at most 256 itemized requests. Tokens beyond these limits keep flat estimates. Child inherited totals
 are removed before pricing. Executor completions carry request itemization alongside
 their turn totals; the server validates that itemized tokens fit those totals before
 applying tier adjustments. Older senders without itemization keep flat estimates;

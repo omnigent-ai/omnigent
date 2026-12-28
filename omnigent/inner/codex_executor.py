@@ -64,7 +64,11 @@ from omnigent.harnesses.codex_egress import (
 )
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
-from omnigent.llms.codex_usage import request_usage_delta, token_counts
+from omnigent.llms.codex_usage import (
+    MAX_PRICING_REQUESTS,
+    request_usage_delta,
+    token_counts,
+)
 from omnigent.models import model_catalog
 from omnigent.models.codex_model_vocabulary import (
     EXTENDED_CATALOG_MODELS,
@@ -4943,7 +4947,10 @@ class _CodexAppServerSession:
                                     self._turn_billing_usage[key] = (
                                         self._turn_billing_usage.get(key, 0) + part[key]
                                     )
-                                if "request_input_tokens" in part:
+                                if (
+                                    "request_input_tokens" in part
+                                    and len(self._turn_pricing_requests) < MAX_PRICING_REQUESTS
+                                ):
                                     self._turn_pricing_requests.append(part)
                         self._thread_usage_total_raw = total_raw
                         self._last_turn_usage = _codex_turn_usage_from_totals(
