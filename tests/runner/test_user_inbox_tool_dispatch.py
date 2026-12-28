@@ -78,6 +78,126 @@ async def test_post_forwards_the_body_with_the_source_session() -> None:
     assert call["headers"] == {ORCHESTRATION_SOURCE_HEADER: "conv_source"}
 
 
+def _target_422() -> _Resp:
+    """FastAPI's stock body from a server that forbids the unknown ``target`` field."""
+    return _Resp(
+        {
+            "detail": [
+                {
+                    "type": "extra_forbidden",
+                    "loc": ["body", "actions", 0, "target"],
+                    "msg": "Extra inputs are not permitted",
+                    "input": "source_session",
+                }
+            ]
+        },
+        status_code=422,
+    )
+
+
+def _post_arguments() -> dict[str, Any]:
+    return {
+        "kind": "info",
+        "title": "t",
+        "body_md": "b",
+        "topic": "x",
+        "actions": [
+            {"label": "Go on", "prompt": "yes", "target": "source_session"},
+            {"label": "Other", "prompt": "no"},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_post_retries_once_without_target_when_the_server_predates_it() -> None:
+    client = _RecordingClient(_target_422(), _Resp({"item": {"id": "i1"}, "duplicate": False}))
+
+    out = json.loads(
+        await execute_tool(
+            tool_name="sys_user_inbox_post",
+            arguments=json.dumps(_post_arguments()),
+            server_client=client,
+            conversation_id="conv_source",
+        )
+    )
+
+    assert len(client.calls) == 2
+    assert client.calls[0]["json"] == _post_arguments()
+    assert client.calls[1]["json"]["actions"] == [
+        {"label": "Go on", "prompt": "yes"},
+        {"label": "Other", "prompt": "no"},
+    ]
+    assert out["item"] == {"id": "i1"}
+    assert "new session" in out["note"]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        _Resp(
+            {
+                "detail": [
+                    {"type": "extra_forbidden", "loc": ["body", "actions", 0, "target"]},
+                    {"type": "string_too_long", "loc": ["body", "title"]},
+                ]
+            },
+            status_code=422,
+        ),
+        # The server's own refusal of a command-shaped reply prompt.
+        _Resp(
+            {
+                "detail": [
+                    {
+                        "type": "value_error",
+                        "loc": ["body", "actions", 0],
+                        "msg": "Value error, a source_session prompt must be a plain message",
+                    }
+                ]
+            },
+            status_code=422,
+        ),
+        # Right type, but a target path that is not under actions.
+        _Resp(
+            {"detail": [{"type": "extra_forbidden", "loc": ["body", "target"]}]},
+            status_code=422,
+        ),
+    ],
+    ids=["target-plus-other-error", "value-error", "wrong-location"],
+)
+@pytest.mark.asyncio
+async def test_other_422s_are_not_retried(response: _Resp) -> None:
+    client = _RecordingClient(response)
+
+    out = json.loads(
+        await execute_tool(
+            tool_name="sys_user_inbox_post",
+            arguments=json.dumps(_post_arguments()),
+            server_client=client,
+            conversation_id="conv_source",
+        )
+    )
+
+    assert len(client.calls) == 1
+    assert out["error"] == "server returned 422"
+
+
+@pytest.mark.asyncio
+async def test_a_second_target_422_is_returned_not_retried_again() -> None:
+    client = _RecordingClient(_target_422(), _target_422())
+
+    out = json.loads(
+        await execute_tool(
+            tool_name="sys_user_inbox_post",
+            arguments=json.dumps(_post_arguments()),
+            server_client=client,
+            conversation_id="conv_source",
+        )
+    )
+
+    assert len(client.calls) == 2
+    assert out["error"] == "server returned 422"
+
+
 @pytest.mark.parametrize(
     ("status", "message"),
     [(403, "server returned 403"), (404, "does not support Inbox items")],
