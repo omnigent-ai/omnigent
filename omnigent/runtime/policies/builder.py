@@ -181,16 +181,17 @@ _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC = FunctionPolicySpec(
 # Builtins that never read ``context.usage`` or ``subtree_usage``. An engine holding
 # only these skips the spawn-tree load that seeds usage; any other policy may read it.
 _USAGE_FREE_POLICY_PATHS = frozenset(
-    {
-        "omnigent.policies.builtins.safety.ask_on_add_policy",
-        "omnigent.policies.builtins.safety.ask_on_scheduled_task_change",
-        "omnigent.policies.builtins.safety.ask_on_scheduled_task_change_except_reminders",
-        "omnigent.policies.builtins.safety.check_scheduled_task_change",
-        "omnigent.policies.builtins.safety.ask_before_pi_changes",
-        "omnigent.policies.builtins.safety.ask_before_pi_bridged_changes",
-        "omnigent.policies.builtins.safety.block_skills",
-    }
-)
+    spec.function.path
+    for spec in (
+        _ASK_ON_ADD_POLICY_SPEC,
+        _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
+        _CHECK_SCHEDULED_TASK_CHANGE_SPEC,
+        _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC,
+        _ASK_BEFORE_PI_CHANGES_SPEC,
+        _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC,
+    )
+    if spec.function is not None
+) | {"omnigent.policies.builtins.safety.block_skills"}
 
 
 def pi_ask_path_required_policies(tool_name: str) -> tuple[str, ...]:

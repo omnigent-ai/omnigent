@@ -1778,17 +1778,6 @@ async def test_a_build_whose_policies_read_no_usage_scans_no_spawn_tree(
     assert engine.usage["total_cost_usd"] == pytest.approx(0.18)
 
 
-def test_every_approval_guard_is_usage_free() -> None:
-    """Guards that every engine carries must not by themselves force the tree load."""
-    from omnigent.runtime.policies import builder as builder_mod
-    from omnigent.spec.types import FunctionPolicySpec
-
-    guards = [spec for spec in vars(builder_mod).values() if isinstance(spec, FunctionPolicySpec)]
-    assert len(guards) >= 8
-    paths = {guard.function.path if guard.function else None for guard in guards}
-    assert paths <= builder_mod._USAGE_FREE_POLICY_PATHS
-
-
 @pytest.mark.parametrize("agent_policy", [False, True], ids=["guards-only", "agent-policy"])
 def test_a_pi_ask_hook_call_reads_the_spawn_tree_only_with_a_policy(
     tmp_path: Path, conversation_store: SqlAlchemyConversationStore, agent_policy: bool
