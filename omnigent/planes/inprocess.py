@@ -85,6 +85,7 @@ _ROLE_CREATE_FIELDS = frozenset(
         "mcp_registry_services",
         "host_type",
         "sandbox_provider",
+        "sandbox_profile_id",
         "workspaces",
     }
 )

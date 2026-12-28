@@ -8160,6 +8160,64 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
             assert session.reasoning_effort == "high"
 
 
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize("offered", [True, False])
+async def test_only_a_sandbox_router_asks_for_the_router_profile_while_it_is_offered(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, offered: bool, form: str
+) -> None:
+    """The router's create names the provider's router profile only while the owner is
+    offered it; other roles, and the router otherwise, leave the provider default."""
+    from omnigent.onboarding.sandboxes.profiles import ProviderSandboxProfile
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.sandbox_profiles import SandboxProfileCatalog
+    from tests.server.helpers import FakeSandboxLauncher
+
+    class ProfileLauncher(FakeSandboxLauncher):
+        manages_profiles = True
+
+        def list_profiles(self, context: Any) -> list[ProviderSandboxProfile]:
+            assert context.user_id == ALICE
+            ids = ["standard", "long"] if offered else ["standard"]
+            return [ProviderSandboxProfile(id=id_, name=id_.title(), revision="1") for id_ in ids]
+
+    client = client_for("factory")
+    app = client._transport.app
+    deployment = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            "https://sandbox.example.test",
+            ProfileLauncher,
+            3600,
+            provider="company",
+            manages_profiles=True,
+            default_profile_id="standard",
+            router_profile_id="long",
+        )
+    )
+    app.state.sandbox_config = deployment
+    app.state.sandbox_profiles = SandboxProfileCatalog(
+        app.state.factory.conversation_store, deployment, app.state.host_store
+    )
+    project_id, reviewer_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id, config={"host_type": "managed", "agent_id": PROJECT_AGENT_ID}, user_id=ALICE
+    )
+    _use_role_form(client, form)
+    bodies: dict[str, Any] = {}
+
+    async def stop_before_launch(context, user_id, body, *, role_session, **kwargs):
+        bodies[role_session.identity_id] = body
+        raise OmnigentError("Stopped before launch", code=ErrorCode.INVALID_INPUT)
+
+    monkeypatch.setattr(app.state, "session_create", stop_before_launch)
+    for identity_id in ("orchestrator", reviewer_id):
+        started = await _start(client, project_id, identity_id)
+        assert not started.is_success, started.text
+    assert set(bodies) == {LEAD_IDENTITY_UUID, reviewer_id}
+    assert {body.host_type for body in bodies.values()} == {"managed"}
+    assert bodies[LEAD_IDENTITY_UUID].sandbox_profile_id == ("long" if offered else None)
+    assert bodies[reviewer_id].sandbox_profile_id is None
+
+
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts
 # build their create fields apart from the project create that already does this.
 @pytest.mark.parametrize(

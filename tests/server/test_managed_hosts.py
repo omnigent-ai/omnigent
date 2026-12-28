@@ -8039,8 +8039,9 @@ def test_parse_contributed_provider_builds_registry_backed_factory(
     assert launcher.config.namespace == "sandboxes"
 
 
+@pytest.mark.parametrize("key", ["default_profile_id", "router_profile_id"])
 @pytest.mark.parametrize(
-    ("manages_profiles", "default_profile_id", "error"),
+    ("manages_profiles", "profile_id", "error"),
     [
         (True, "build", None),
         (True, None, None),
@@ -8049,14 +8050,15 @@ def test_parse_contributed_provider_builds_registry_backed_factory(
         (True, 7, "must be a profile id"),
     ],
 )
-def test_parse_default_profile_id(
+def test_parse_profile_ids(
     contributed_acme_provider: None,
     monkeypatch: pytest.MonkeyPatch,
+    key: str,
     manages_profiles: bool,
-    default_profile_id: object,
+    profile_id: object,
     error: str | None,
 ) -> None:
-    """`sandbox.default_profile_id` names a profile only for a profile-managing provider."""
+    """`sandbox.<key>` names a profile only for a profile-managing provider."""
     from omnigent.onboarding.sandboxes import registry
 
     metadata = registry.get_provider_metadata("acme")
@@ -8070,24 +8072,27 @@ def test_parse_default_profile_id(
         "provider": "acme",
         "server_url": "https://s.example.com",
         "acme": {"namespace": "sandboxes"},
-        "default_profile_id": default_profile_id,
+        key: profile_id,
     }
     if error is not None:
-        with pytest.raises(ValueError, match=error):
+        with pytest.raises(ValueError, match=rf"'sandbox\.{key}' {error}"):
             parse_sandbox_config(raw)
         return
     cfg = parse_sandbox_config(raw)
     assert cfg is not None
-    assert cfg.default.default_profile_id == default_profile_id
+    assert getattr(cfg.default, key) == profile_id
+    other = ({"default_profile_id", "router_profile_id"} - {key}).pop()
+    assert getattr(cfg.default, other) is None
 
 
-def test_default_profile_id_belongs_inside_a_provider_entry() -> None:
-    """Shared keys reach every listed provider, so a top-level default would mis-apply."""
+@pytest.mark.parametrize("key", ["default_profile_id", "router_profile_id"])
+def test_profile_ids_belong_inside_a_provider_entry(key: str) -> None:
+    """Shared keys reach every listed provider, so a top-level profile would mis-apply."""
     with pytest.raises(ValueError, match=r"inside that provider's 'sandbox\.providers' entry"):
         parse_sandbox_config(
             {
                 "server_url": "https://s.example.com",
-                "default_profile_id": "build",
+                key: "build",
                 "providers": [{"provider": "kubernetes"}],
             }
         )

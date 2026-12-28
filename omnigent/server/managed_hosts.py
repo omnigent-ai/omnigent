@@ -1033,6 +1033,10 @@ class ManagedSandboxConfig:
     :param default_profile_id: Profile a new managed session takes when its caller
         names none, from ``sandbox.default_profile_id``. Authorized and saved like an
         explicit selection. ``None`` keeps a selection mandatory.
+    :param router_profile_id: Profile a Factory project's router role (its Lead)
+        starts a new sandbox session on while the provider offers it to the
+        project's owner, from ``sandbox.router_profile_id``. Other roles, and the
+        router where it isn't offered, take ``default_profile_id``.
     :param stop_on_archive: Stop an archived session's sandbox, keeping it
         resumable, when no other session uses its host. The
         provider's launcher makes the final call through
@@ -1062,6 +1066,7 @@ class ManagedSandboxConfig:
     unprofiled_host_id: str | None = None
     manages_profiles: bool = False
     default_profile_id: str | None = None
+    router_profile_id: str | None = None
     stop_on_archive: bool = False
     mcp_selection: SessionMcpSelection | None = None
 
@@ -2072,11 +2077,12 @@ def _parse_multi_provider_sandbox_config(
             "server config 'sandbox.providers' must be a non-empty list of "
             "provider mappings, e.g. [{provider: modal}, {provider: e2b}]"
         )
-    if "default_profile_id" in raw:
-        raise ValueError(
-            "server config 'sandbox.default_profile_id' names one provider's profile; "
-            "set it inside that provider's 'sandbox.providers' entry"
-        )
+    for key in ("default_profile_id", "router_profile_id"):
+        if key in raw:
+            raise ValueError(
+                f"server config 'sandbox.{key}' names one provider's profile; "
+                "set it inside that provider's 'sandbox.providers' entry"
+            )
     # Shared keys describe THIS server, so they ride into every entry
     # instead of being repeated per entry.
     shared = {
@@ -2539,20 +2545,8 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                 "300 to 31536000 seconds (5 minutes to 365 days), or null for the provider default"
             )
         token_ttl_s = configured_token_ttl_s
-    default_profile_id = raw.get("default_profile_id")
-    if default_profile_id is not None:
-        if not manages_profiles:
-            raise ValueError(
-                "server config 'sandbox.default_profile_id' requires a provider that "
-                "manages sandbox profiles"
-            )
-        if not isinstance(default_profile_id, str) or not re.fullmatch(
-            PROFILE_ID_PATTERN, default_profile_id
-        ):
-            raise ValueError(
-                "server config 'sandbox.default_profile_id' must be a profile id: "
-                "lowercase letters, digits, '_' or '-', at most 64 characters"
-            )
+    default_profile_id = _parse_profile_id(raw, "default_profile_id", manages_profiles)
+    router_profile_id = _parse_profile_id(raw, "router_profile_id", manages_profiles)
     return ManagedSandboxConfig(
         server_url=server_url.strip().rstrip("/"),
         launcher_factory=launcher_factory,
@@ -2566,8 +2560,26 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         git_clone=git_clone,
         manages_profiles=manages_profiles,
         default_profile_id=default_profile_id,
+        router_profile_id=router_profile_id,
         stop_on_archive=stop_on_archive,
     )
+
+
+def _parse_profile_id(raw: dict[str, object], key: str, manages_profiles: bool) -> str | None:
+    """Validate the provider entry's profile id under ``sandbox.<key>``, if set."""
+    profile_id = raw.get(key)
+    if profile_id is None:
+        return None
+    if not manages_profiles:
+        raise ValueError(
+            f"server config 'sandbox.{key}' requires a provider that manages sandbox profiles"
+        )
+    if not isinstance(profile_id, str) or not re.fullmatch(PROFILE_ID_PATTERN, profile_id):
+        raise ValueError(
+            f"server config 'sandbox.{key}' must be a profile id: "
+            "lowercase letters, digits, '_' or '-', at most 64 characters"
+        )
+    return profile_id
 
 
 def _parse_modal_image(raw: dict[str, object]) -> str | None:

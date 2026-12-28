@@ -1202,7 +1202,23 @@ async def _start_identity_session(
         settings = settings_for(snapshot, validate_own_agent=True, prepared=prepared)
         if settings.agent is not None:
             require_agent_keeps_approval(factory, settings.agent, snapshot.name)
-        return settings
+        return with_router_profile(snapshot, settings)
+
+    def with_router_profile(identity: ProjectIdentity, settings: _RoleSettings) -> _RoleSettings:
+        """Ask for the provider's router profile when the router starts a sandbox the
+        owner may run it on; every other start takes the provider's default."""
+        fields = settings.start.fields
+        catalog = getattr(request.app.state, "sandbox_profiles", None)
+        if catalog is None or fields.get("host_type") != "managed":
+            return settings
+        choice = catalog.router_profile(fields.get("sandbox_provider"))
+        if choice is None or router_identity(factory, project) != identity.id:
+            return settings
+        provider, profile_id = choice
+        if not catalog.offers(profile_id, provider, user_id=caller.principal_id):
+            return settings
+        start = replace(settings.start, fields={**fields, "sandbox_profile_id": profile_id})
+        return settings._replace(start=start)
 
     def claim_role_copy(identity: ProjectIdentity, claim: _CopyClaim) -> ProjectIdentity | None:
         """Give the role its copy of *claim*'s source, or ``None`` when no copy is made.
