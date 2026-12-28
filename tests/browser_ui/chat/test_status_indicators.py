@@ -704,8 +704,13 @@ def test_background_task_popover_stays_interactive_and_within_viewport(
     expect(panel).to_have_attribute("data-state", "closed")
     activate(composer)
     expect(composer).to_be_focused()
-    exit_animation.evaluate("element => element.remove()")
+    # Radix checks the current animation name when the exit ends.
+    panel.evaluate(
+        "element => element.getAnimations()"
+        ".find(a => a.animationName === 'test-popover-exit').finish()"
+    )
     expect(panel).to_have_count(0)
+    exit_animation.evaluate("element => element.remove()")
     expect(composer).to_be_focused()
 
     draft = "Keep watching while I review."
