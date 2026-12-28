@@ -1598,7 +1598,13 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "followup", ["second-child", "message-to-own-child", "message-to-busy-child"]
+    "followup",
+    [
+        "second-child",
+        "message-to-own-child",
+        "message-to-busy-child",
+        "message-to-undelivered-child",
+    ],
 )
 async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     followup: str,
@@ -1614,7 +1620,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     completion is another child's, or the same child's next turn after the parent
     continued it with ``sys_session_message``; a message to a session that is not
     the parent's child opens no dispatch. A message while another sender's turn runs
-    in the child lets that turn settle the dispatch, which the launch reaper leaves.
+    in the child lets that turn settle the dispatch, which the launch reaper leaves,
+    and one after a finished turn whose result is not yet in the inbox keeps that result.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
@@ -1691,6 +1698,23 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     title="followup",
                 )
             else:
+                if followup == "message-to-undelivered-child":
+                    # A continued turn finishes while the parent's inbox is away from here.
+                    subagent_work.register_subagent_work(
+                        parent_session_id=parent_id,
+                        child_session_id=first_child_id,
+                        agent="codex",
+                        title="initial",
+                    )
+                    subagent_work._session_inboxes_ref.pop(parent_id)
+                    held = await client.post(
+                        f"/v1/sessions/{first_child_id}/events",
+                        json={
+                            "type": "external_session_status",
+                            "data": {"status": "idle", "output": "SECOND_DONE"},
+                        },
+                    )
+                    assert held.status_code == 503, held.text
                 if followup == "message-to-busy-child":
                     # Another sender's message already started the child's next turn.
                     running_resp = await client.post(
@@ -1715,14 +1739,19 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         mark_terminal=app.state.mark_subagent_terminal_and_wake,
                     )
                     assert reaped == []
-            second_resp = await client.post(
-                f"/v1/sessions/{finished_child_id}/events",
-                json={
-                    "type": "external_session_status",
-                    "data": {"status": "idle", "output": "SECOND_DONE"},
-                },
-            )
-            assert second_resp.status_code == 204, second_resp.text
+            if followup == "message-to-undelivered-child":
+                # The parent's inbox returns, and the result kept for it is handed over.
+                subagent_work._session_inboxes_ref[parent_id] = session_inbox
+                await app.state.recover_undrained_subagent_results(parent_id)
+            else:
+                second_resp = await client.post(
+                    f"/v1/sessions/{finished_child_id}/events",
+                    json={
+                        "type": "external_session_status",
+                        "data": {"status": "idle", "output": "SECOND_DONE"},
+                    },
+                )
+                assert second_resp.status_code == 204, second_resp.text
             await asyncio.wait_for(server_client.wake_seen.wait(), timeout=5.0)
             gate.set()
     finally:
@@ -1736,6 +1765,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     assert session_inbox.qsize() == 2, (
         f"Expected both completions in the parent inbox, got {session_inbox.qsize()}."
     )
+    outputs = [session_inbox.get_nowait()["output"] for _ in range(2)]
+    assert outputs == ["FIRST_DONE", "SECOND_DONE"]
     assert len(server_client.wake_posts) == 2, (
         f"Expected a follow-up wake after the parent turn started, got "
         f"{len(server_client.wake_posts)} wake posts."

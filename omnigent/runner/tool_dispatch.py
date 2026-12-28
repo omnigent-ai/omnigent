@@ -3711,7 +3711,14 @@ async def _execute_session_message(
     except ValueError:
         child_id = None
     parent = _subagent_work._child_session_parents.get(child_id) if child_id else None
-    current = _subagent_work.get_subagent_work(child_id) if child_id else None
+
+    def opens(entry: _SubagentWorkEntry | None) -> bool:
+        # A launching or running dispatch reports the turn this message joins, and a
+        # finished result not yet in the inbox must stay to be delivered.
+        return entry is None or (
+            entry.status in _subagent_work._SUBAGENT_TERMINAL_STATUSES and entry.delivered
+        )
+
     opened: _SubagentWorkEntry | str | None = None
     if (
         child_id is not None
@@ -3719,24 +3726,35 @@ async def _execute_session_message(
         and parent is not None
         and parent.parent_id == conversation_id
         and server_client is not None
-        # A launching or running dispatch already reports the turn this message joins.
-        and (current is None or current.status in _subagent_work._SUBAGENT_TERMINAL_STATUSES)
+        and opens(_subagent_work.get_subagent_work(child_id))
     ):
-        opened = await _open_child_dispatch(
-            child_id,
-            server_client=server_client,
-            parent_session_id=conversation_id,
-            agent=parent.tool,
-            title=parent.session_name,
-            display_title=parent.title,
-            wrapper_label=current.wrapper_label if current is not None else None,
-            created_by=await _session_turn_actor(
-                server_client=server_client, conversation_id=conversation_id
-            ),
-            publish_event=publish_event,
-            # A reported, unsettled start: the child is mid-turn with no live dispatch.
-            running=child_id in _subagent_work._children_reporting_start,
+        created_by = await _session_turn_actor(
+            server_client=server_client, conversation_id=conversation_id
         )
+        # Held across the check and the registration, as a steer's is; never the post.
+        async with _subagent_work.in_flight_send_lock(child_id):
+            current = _subagent_work.get_subagent_work(child_id)
+            if opens(current):
+                opened = await _open_child_dispatch(
+                    child_id,
+                    server_client=server_client,
+                    parent_session_id=conversation_id,
+                    agent=parent.tool,
+                    title=parent.session_name,
+                    display_title=parent.title,
+                    wrapper_label=current.wrapper_label if current is not None else None,
+                    created_by=created_by,
+                    publish_event=publish_event,
+                    # A reported, unsettled start: the child is mid-turn with no live dispatch.
+                    running=child_id in _subagent_work._children_reporting_start,
+                )
+        if isinstance(opened, str):
+            _logger.warning(
+                "sys_session_message to child %s opened no dispatch (stamp failed: %s); "
+                "its next turn will not report back",
+                child_id,
+                opened,
+            )
     output = await execute_message_tool(args, server_client, conversation_id)
     if child_id is None or server_client is None or opened is None or isinstance(opened, str):
         return output
