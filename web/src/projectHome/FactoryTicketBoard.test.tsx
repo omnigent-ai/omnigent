@@ -6826,6 +6826,30 @@ describe("Factory team session panel", () => {
         expect(currentView()).toBe("Board");
         expect(location()).toBe("/projects/Payments");
       });
+
+      it("reopens the next viewer's remembered view when the viewer switches", async () => {
+        const otherViewKey = viewStorageKey.replace("viewer@", "other@");
+        localStorage.setItem(otherViewKey, "home");
+        localStorage.setItem(ticketStorageKey.replace("viewer@", "other@"), `ticket=${TICKET_ID}`);
+        serveViews();
+        renderHome(true, undefined, withViews);
+        await screen.findByRole("link", { name: /Fix the login redirect/ });
+        await act(async () => {});
+        expect(currentView()).toBe("Board");
+
+        act(() => {
+          identity.owner = "other@example.test";
+          for (const listener of identity.listeners) listener();
+        });
+
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        await waitFor(() =>
+          expect(location()).toBe(`/projects/Payments?tab=home&ticket=${TICKET_ID}`),
+        );
+        expect(currentView()).toBe("Home");
+        expect(localStorage.getItem(otherViewKey)).toBe("home");
+        expect(localStorage.getItem(viewStorageKey)).toBeNull();
+      });
     });
 
     it("isolates a different viewer's and project's remembered session", async () => {

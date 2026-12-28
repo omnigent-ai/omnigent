@@ -399,8 +399,8 @@ function FactoryProjectHome({
       viewPreference: createStoredPreference(key("view"), projectViewTab, ""),
     };
   }, [viewerId, projectId]);
-  // Only the first settled arrival may reopen the view left last; any view change settles it.
-  const viewRestorePending = useRef(true);
+  // Only each viewer's first settled arrival may reopen the view left last; a view change settles it.
+  const viewRestore = useRef({ preference: viewPreference, pending: true });
   const ticketPanelSearch = new URLSearchParams();
   if (ticketId !== null && ticketId !== FACTORY_NEW_TICKET) {
     ticketPanelSearch.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
@@ -434,7 +434,7 @@ function FactoryProjectHome({
       requestedSessionId,
       canRestore: newArrival ? navigationType === "PUSH" : previous.canRestore,
     };
-    if (previous.tab !== tab) viewRestorePending.current = false;
+    if (previous.tab !== tab) viewRestore.current.pending = false;
     if (!sameScope) return;
     if (newArrival) panelRestore.current.handled = false;
     // Switching views hides panels without forgetting them.
@@ -472,6 +472,11 @@ function FactoryProjectHome({
         unavailableTicket: null,
       };
     }
+    // Another viewer starts unsettled; resolving the first viewer keeps the arrival's state.
+    if (viewRestore.current.preference !== viewPreference) {
+      const { preference, pending } = viewRestore.current;
+      viewRestore.current = { preference: viewPreference, pending: preference !== null || pending };
+    }
     if (sessionPreference === null || ticketPreference === null || viewPreference === null) return;
     // A close before identity resolved still forgets the viewer's saved panel.
     const pendingClear = pendingPanelClears.get(projectId);
@@ -499,8 +504,8 @@ function FactoryProjectHome({
       panelRestore.current.restoredTicket = rememberedId;
       return true;
     };
-    if (viewRestorePending.current) {
-      viewRestorePending.current = false;
+    if (viewRestore.current.pending) {
+      viewRestore.current.pending = false;
       const rememberedView = viewPreference.read();
       if (
         !searchParams.has("tab") &&
