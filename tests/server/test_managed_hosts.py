@@ -426,7 +426,7 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     The documented daytona YAML shape parses into a config whose
     factory constructs Daytona launchers carrying the configured image
     and env-passthrough names, sizing, auto-delete and named secrets,
-    with the daytona token TTL (no platform lifetime cap; 7-day policy bound).
+    with the daytona token TTL (keepalives extend sandboxes; 7-day policy bound).
     """
     cfg = parse_sandbox_config(
         {
@@ -460,17 +460,14 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     assert fake.daytona_secrets == {"MY_API_KEY": "my-secret-name"}
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [("image", "example.com/host:latest"), ("cpu", 2), ("memory", 4), ("disk", 10)],
-)
-def test_daytona_snapshot_conflicts_with_image_settings(field: str, value: object) -> None:
-    with pytest.raises(ValueError, match=rf"sandbox\.daytona\.snapshot.*{field}"):
+def test_daytona_snapshot_conflicts_with_image() -> None:
+    """A snapshot names the image to boot, so a registry image as well is ambiguous."""
+    with pytest.raises(ValueError, match=r"sandbox\.daytona\.snapshot.*image"):
         parse_sandbox_config(
             {
                 "provider": "daytona",
                 "server_url": "https://server.example.com",
-                "daytona": {"snapshot": "host-release", field: value},
+                "daytona": {"snapshot": "omnigent-host", "image": "example.com/host:latest"},
             }
         )
 
@@ -502,8 +499,8 @@ def test_daytona_auto_stop_must_outlast_the_keepalive(
     monkeypatch: pytest.MonkeyPatch, minutes: int, ok: bool
 ) -> None:
     """
-    A positive idle auto-stop shorter than twice the 600 s keepalive could
-    stop a sandbox whose runner is still working; ``0`` keeps it disabled.
+    A positive auto-stop shorter than twice the 600 s keepalive could
+    stop a sandbox whose runner is still working; ``0`` uses the default.
     """
     monkeypatch.delenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", raising=False)
     raw = {
@@ -653,6 +650,60 @@ def test_parse_boxlite_without_section_defaults_local(
     assert fake.image is None
     assert fake.env is None
     assert fake.disk_size_gb is None
+
+
+def test_parse_boxlite_resources_reach_launcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    `sandbox.boxlite.cpus` / `memory_mib` reach the launcher.
+
+    These were module constants, so a workload that needed more than the
+    built-in 4096 MiB had no way to ask for it: the guest kernel OOM-killed it
+    and the host saw only a stalled session.
+    """
+    cfg = parse_sandbox_config(
+        {
+            "provider": "boxlite",
+            "server_url": "https://s.example.com",
+            "boxlite": {"cpus": 4, "memory_mib": 8192},
+        }
+    )
+    assert cfg is not None
+    cfg = cfg.default
+    fake = FakeSandboxLauncher()
+    install_fake_boxlite_launcher(monkeypatch, fake)
+    assert cfg.launcher_factory() is fake
+    assert fake.cpus == 4
+    assert fake.memory_mib == 8192
+
+
+def test_parse_boxlite_resources_default_to_none_when_omitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitting them keeps the launcher's own defaults — None, not 0."""
+    cfg = parse_sandbox_config({"provider": "boxlite", "server_url": "https://s.example.com"})
+    assert cfg is not None
+    cfg = cfg.default
+    fake = FakeSandboxLauncher()
+    install_fake_boxlite_launcher(monkeypatch, fake)
+    assert cfg.launcher_factory() is fake
+    assert fake.cpus is None
+    assert fake.memory_mib is None
+
+
+@pytest.mark.parametrize("key", ["cpus", "memory_mib"])
+@pytest.mark.parametrize("bad", [0, -1, "8192", 1.5, True])
+def test_parse_boxlite_resources_reject_non_positive_integers(key: str, bad: object) -> None:
+    """A bad value fails loudly at config load, naming the field."""
+    with pytest.raises(ValueError, match=f"sandbox.boxlite.{key}"):
+        parse_sandbox_config(
+            {
+                "provider": "boxlite",
+                "server_url": "https://s.example.com",
+                "boxlite": {key: bad},
+            }
+        )
 
 
 def test_parse_boxlite_local_customization_reaches_launcher(
@@ -4983,29 +5034,35 @@ def _record_host_reads(monkeypatch: pytest.MonkeyPatch, host_store: HostStore) -
 @pytest.mark.parametrize(
     ("running", "row_online", "resumed"),
     [
-        # Only a running sandbox whose host is live on another replica is left alone.
+        # Automatic recovery requires a confirmed stopped sandbox, even with a stale row.
         (True, True, False),
-        # Running but online nowhere: the forced resume re-execs the host, as before.
-        (True, False, True),
-        # An idle-paused host can keep a fresh row after its tunnel drops, so only a
-        # provider that reports the sandbox running skips.
+        (True, False, False),
+        # A confirmed stop permits recovery despite a still-fresh heartbeat.
         (False, True, True),
-        (None, True, True),
-        (click.ClickException("status lookup failed"), True, True),
+        (None, True, False),
+        (click.ClickException("status lookup failed"), True, False),
     ],
     ids=[
         "running-online-skips",
-        "running-offline-resumes",
+        "running-offline-skips",
         "fresh-row-stopped-resumes",
-        "unknown-resumes",
-        "lookup-error-resumes",
+        "unknown-defers",
+        "lookup-error-defers",
     ],
 )
-@pytest.mark.usefixtures("resume_single_flight")
-async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_live(
-    db_uri: str, running: bool | Exception | None, row_online: bool, resumed: bool
+@pytest.mark.parametrize("single_flight", [False, True], ids=["legacy", "coordinated"])
+async def test_requestless_resume_requires_a_confirmed_stop_when_coordinated(
+    db_uri: str,
+    running: bool | Exception | None,
+    row_online: bool,
+    resumed: bool,
+    single_flight: bool,
+    resume_single_flight: set[Feature],
 ) -> None:
-    """A wake no request started leaves a host alone only while it is live on another replica."""
+    """Automatic recovery preserves running or unknown hosts only while coordination is on."""
+    if not single_flight:
+        resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+        resumed = True
     host_store = HostStore(db_uri)
     host = _register_sleeping_host(
         host_store, "7a1c0e44b2d94f6a8e3b5c7d9f1a2b3c", online=row_online
@@ -5254,6 +5311,7 @@ async def test_two_replicas_waking_one_host_resume_it_once(
     assert await asyncio.to_thread(winner.resume_entered.wait, 10)
     # The other replica has its own process-local resume lock.
     monkeypatch.setattr(managed, "_resume_locks", {})
+    managed._resume_tasks.clear()
     host_reads = _record_host_reads(monkeypatch, second_store)
     second = asyncio.create_task(
         resume_managed_host(
@@ -5345,6 +5403,7 @@ async def test_turning_single_flight_off_mid_resume_stops_renewals_and_further_c
     )
     assert await asyncio.to_thread(winner.resume_entered.wait, 10)
     monkeypatch.setattr(managed, "_resume_locks", {})
+    managed._resume_tasks.clear()
     second = asyncio.create_task(
         resume_managed_host(host.host_id, second_store, _injected_config(loser), force=True)
     )
@@ -7261,7 +7320,7 @@ async def test_kick_managed_wake_defers_the_classifier_to_the_wake_task(
             return super().get(agent_id)
 
     store = _RecordingStore({builtin.id: builtin})
-    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id)
+    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id, project_id=None)
     before = set(orchestration._managed_launch_tasks)
     orchestration._kick_managed_wake_impl(
         session_id="conv_1",
@@ -7318,7 +7377,7 @@ async def test_relaunch_and_wake_seed_the_launch_status_with_the_host_provider(
     )
     orchestration._kick_managed_wake_impl(
         session_id="conv_wake",
-        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None),
+        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None, project_id=None),
         tracker=ManagedLaunchTracker(),
         provider="arclet",
         **shared,
