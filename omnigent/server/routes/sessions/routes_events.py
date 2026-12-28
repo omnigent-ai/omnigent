@@ -225,6 +225,8 @@ from omnigent.server.routes._sessions.common import (
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
+    _stopped_turn_reports,
+    _StoppedTurnReport,
     get_server_runner_router,
     set_server_runner_router,
 )
@@ -3192,6 +3194,10 @@ def register_events_routes(
             stopped_mid_turn = (
                 _session_status_from_cache(session_id, conv.live_status) == "running"
             )
+            # Held until this request returns: the relay or host stop may report the turn first.
+            stopped_turn_report = _StoppedTurnReport() if stopped_mid_turn else None
+            if stopped_turn_report is not None:
+                _stopped_turn_reports[session_id] = stopped_turn_report
             # Harness-agnostic forward: the runner kills the external
             # process for harnesses that have one (claude-native
             # hard-kills its tmux pane) and 204s otherwise. Unlike the
@@ -3387,7 +3393,7 @@ def register_events_routes(
                 )
             except Exception:
                 pass
-            if stopped_mid_turn and stop_confirmed:
+            if stopped_turn_report is not None and stop_confirmed:
                 # Killing the pane ends the turn before the runner can report it.
                 await _report_subagent_outcome_to_parent_runner(
                     session_id,

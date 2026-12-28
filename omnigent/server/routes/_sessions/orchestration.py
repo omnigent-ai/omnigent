@@ -332,6 +332,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_status_cache,
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
+    _stopped_turn_reports,
     _unbound_managed_launch_tasks,
     genie_permission_turn_fields,
     get_caps,
@@ -6237,8 +6238,9 @@ async def _report_subagent_outcome_to_parent_runner(
 
     A child whose runner is lost or stopped mid-turn sends no terminal status,
     so a parent running on another runner would wait forever. The report is
-    sent once. A final outcome the parent's runner doesn't take is marked
-    undelivered, so the parent's next runner recovers it.
+    not retried, and the first path to report a Stop request's turn claims it.
+    A final outcome the parent's runner doesn't take is marked undelivered, so
+    the parent's next runner recovers it.
 
     :param child_id: Sub-agent session id, e.g. ``"conv_child123"``.
     :param conversation_store: Store used to read the child and its parent.
@@ -6251,6 +6253,13 @@ async def _report_subagent_outcome_to_parent_runner(
     runner_router = get_server_runner_router()
     if runner_router is None:
         return
+    stop_request = (
+        _stopped_turn_reports.get(child_id) if data == _STOPPED_SUBAGENT_STATUS else None
+    )
+    if stop_request is not None:
+        if stop_request.sent:
+            return
+        stop_request.sent = True
     try:
         if child is None:
             child = await asyncio.to_thread(
@@ -10186,11 +10195,22 @@ async def _forward_native_subagent_terminal_failure(
         forward_body,
     )
     if (
-        runner_result is None or runner_result.status_code >= 400
-    ) and conv.parent_conversation_id is not None:
-        parent = await asyncio.to_thread(
-            conversation_store.get_conversation, conv.parent_conversation_id, label_keys=()
-        )
+        (runner_result is None or runner_result.status_code >= 400)
+        and conv.parent_conversation_id is not None
+        and _subagent_has_parent_inbox_work(conv)
+    ):
+        try:
+            parent = await asyncio.to_thread(
+                conversation_store.get_conversation, conv.parent_conversation_id, label_keys=()
+            )
+        except Exception:  # noqa: BLE001
+            _logger.warning(
+                "Could not read the parent of sub-agent %s that failed to start",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            parent = None
         rerouted = await _post_subagent_status_to_parent_runner(
             conv,
             parent,

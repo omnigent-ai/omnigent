@@ -11884,28 +11884,45 @@ async def test_stop_session_forwards_stop_session_event_to_runner(
     )
 
 
-@pytest.mark.parametrize("mid_turn", [True, False])
+@pytest.mark.parametrize("stopped_by", ["runner", "host", "relay"])
+@pytest.mark.parametrize("live_status", ["running", "waiting", "idle"])
 async def test_stop_session_reports_a_stopped_subagent_turn_to_the_parent_runner(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     db_uri: str,
-    mid_turn: bool,
+    live_status: str,
+    stopped_by: str,
 ) -> None:
-    """Stopping a child mid-turn on its own runner tells the parent's separate runner."""
+    """Stopping a child mid-turn on its own runner tells the parent's separate runner once."""
     from types import SimpleNamespace
 
     from omnigent.server.routes import sessions as sessions_module
-    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions import common, orchestration
 
     parent_runner_requests: list[httpx.Request] = []
     child_id = ""
+    store = SqlAlchemyConversationStore(db_uri)
 
     def _child_handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/v1/sessions":
             return httpx.Response(201, json={"id": json.loads(request.content)["session_id"]})
-        # Killing the pane ends the turn without a finished-turn report.
-        sessions_module._session_status_cache[child_id] = "idle"
+        if stopped_by == "runner":
+            # Killing the pane ends the turn without a finished-turn report.
+            sessions_module._session_status_cache[child_id] = "idle"
         return httpx.Response(204)
+
+    async def _host_stopped_runner(*_args: Any, **_kwargs: Any) -> bool:
+        cached = sessions_module._session_status_cache.get(child_id)
+        if stopped_by == "relay" and cached in orchestration._MID_TURN_STATUSES:
+            # As the relay does when the stopped runner's tunnel drops before the host answers.
+            sessions_module._session_status_cache[child_id] = "idle"
+            await orchestration._report_subagent_outcome_to_parent_runner(
+                child_id,
+                store,
+                orchestration._STOPPED_SUBAGENT_STATUS,
+                lost_runner_id="runner-child",
+            )
+        return True
 
     def _parent_handler(request: httpx.Request) -> httpx.Response:
         parent_runner_requests.append(request)
@@ -11941,10 +11958,12 @@ async def test_stop_session_reports_a_stopped_subagent_turn_to_the_parent_runner
         assert child_resp.status_code == 201, child_resp.text
         child_id = child_resp.json()["id"]
         parent_ids.add(parent["id"])
-        store = SqlAlchemyConversationStore(db_uri)
         assert store.set_runner_id(parent["id"], "runner-parent")
+        if stopped_by != "runner":
+            store.set_host_id(child_id, "a" * 32, workspace="/workspace")
+            monkeypatch.setattr(sessions_module, "_stop_session_host_runner", _host_stopped_runner)
         store.replace_runner_id(child_id, "runner-child")
-        sessions_module._session_status_cache[child_id] = "running" if mid_turn else "idle"
+        sessions_module._session_status_cache[child_id] = live_status
         try:
             resp = await client.post(
                 f"/v1/sessions/{child_id}/events", json={"type": "stop_session", "data": {}}
@@ -11953,6 +11972,8 @@ async def test_stop_session_reports_a_stopped_subagent_turn_to_the_parent_runner
         finally:
             sessions_module._session_status_cache.pop(child_id, None)
             sessions_module._interrupt_fenced_sessions.discard(child_id)
+            common._intentional_stop_sessions.pop(child_id, None)
+            common._intentional_runner_stop_locks.pop("runner-child", None)
 
     delivered = [
         json.loads(request.content)
@@ -11961,7 +11982,7 @@ async def test_stop_session_reports_a_stopped_subagent_turn_to_the_parent_runner
     ]
     expected = {"status": "idle", "turn_outcome": "cancelled"}
     assert delivered == (
-        [{"type": "external_session_status", "data": expected}] if mid_turn else []
+        [{"type": "external_session_status", "data": expected}] if live_status != "idle" else []
     )
 
 

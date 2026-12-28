@@ -666,3 +666,78 @@ async def test_launch_failure_reaches_the_parent_when_the_child_runner_cannot(
         assert dispatch_id is not None and dispatch_id != "subagent_prior"
     else:
         assert dispatch_id is None
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "parent_readable", "kept_for_recovery"),
+    [
+        ("claude-code-native-ui-subagent", True, False),
+        ("devin-native-ui-subagent", True, False),
+        (None, False, True),
+    ],
+)
+async def test_launch_failure_keeps_only_results_bound_for_a_parent_inbox(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    wrapper: str | None,
+    parent_readable: bool,
+    kept_for_recovery: bool,
+) -> None:
+    """A mirrored child gets no recovered result, and an unreadable parent does not raise."""
+    from omnigent.entities import ErrorData
+    from omnigent.harness_plugins import WRAPPER_LABEL_KEY
+    from omnigent.runner import subagent_work
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(kind="sub_agent", parent_conversation_id=parent.id)
+    store.set_runner_id(parent.id, "runner-parent")
+    store.set_runner_id(child.id, "runner-child")
+    if wrapper is not None:
+        store.set_labels(child.id, {WRAPPER_LABEL_KEY: wrapper})
+    child_conv = store.get_conversation(child.id)
+    if not parent_readable:
+        read = store.get_conversation
+
+        def get_conversation(conversation_id: str, **kwargs: Any) -> Any:
+            if conversation_id == parent.id:
+                raise RuntimeError("store unavailable")
+            return read(conversation_id, **kwargs)
+
+        monkeypatch.setattr(store, "get_conversation", get_conversation)
+    parent_requests: list[httpx.Request] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "child-runner":
+            raise httpx.ConnectError("child runner unreachable", request=request)
+        parent_requests.append(request)
+        return httpx.Response(204)
+
+    router = types.SimpleNamespace(runner_is_online=lambda runner_id: runner_id == "runner-parent")
+    transport = httpx.MockTransport(runner)
+    async with (
+        httpx.AsyncClient(transport=transport, base_url="http://child-runner") as child_client,
+        httpx.AsyncClient(transport=transport, base_url="http://parent-runner") as parent_client,
+    ):
+
+        async def resolve(session_id: str, *_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+            return parent_client if session_id == parent.id else child_client
+
+        monkeypatch.setattr(sessions_mod, "_get_runner_client", resolve)
+        await orchestration._forward_native_subagent_terminal_failure(
+            child.id,
+            child_conv,
+            ErrorData(source="execution", code="workspace_missing", message="Workspace gone."),
+            router,
+            store,
+        )
+
+    assert parent_requests == []
+    dispatch_id = subagent_work.undelivered_subagent_dispatch_id(
+        store.get_conversation(child.id).labels
+    )
+    assert (dispatch_id is not None) is kept_for_recovery
