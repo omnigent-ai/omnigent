@@ -56,7 +56,7 @@ import shutil
 import tempfile
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, TypeAlias, cast
 
 import yaml
@@ -133,7 +133,7 @@ _COMPACTION_MAX_HEADROOM_TOKENS = 16384
 
 _DEFAULT_CONTEXT_WINDOW = 131072
 _DEFAULT_MAX_TOKENS = 32768
-_UNSET_CONFIG_MAX_TOKENS = ExecutorConfig.max_tokens
+_DEFAULT_CONFIG_OUTPUT_LIMIT = ExecutorConfig.max_tokens
 
 #: ``deepseek-official`` accepts off | low | high | max. Omnigent's OpenAI
 #: vocabulary is wider, so rungs resolve downward on the official route: asking
@@ -268,6 +268,7 @@ class DeepSeekRoute:
     :param wire_api: ``"openai-completions"`` or ``"openai-responses"``.
     :param context_window: Route context window, used for compaction headroom.
     :param max_tokens: Route output cap.
+    :param explicit_output_limit: Caller-pinned per-turn output cap, if any.
     """
 
     provider: str = _OFFICIAL_PROVIDER
@@ -277,7 +278,7 @@ class DeepSeekRoute:
     wire_api: str = "openai-completions"
     context_window: int = _DEFAULT_CONTEXT_WINDOW
     max_tokens: int = _DEFAULT_MAX_TOKENS
-    configured_max_tokens: int | None = None
+    explicit_output_limit: int | None = None
 
     @property
     def mounts_provider(self) -> bool:
@@ -288,16 +289,7 @@ class DeepSeekRoute:
         """This route with *model* applied when the caller pinned one."""
         if not model or model == self.model:
             return self
-        return DeepSeekRoute(
-            provider=self.provider,
-            model=model,
-            base_url=self.base_url,
-            api_key=self.api_key,
-            wire_api=self.wire_api,
-            context_window=self.context_window,
-            max_tokens=self.max_tokens,
-            configured_max_tokens=self.configured_max_tokens,
-        )
+        return replace(self, model=model)
 
 
 def resolve_route(
@@ -311,7 +303,7 @@ def resolve_route(
 ) -> DeepSeekRoute:
     """Pick the model route from what the spawn environment carries."""
     explicit_context = context_window if context_window and context_window > 0 else None
-    explicit_max_tokens = max_tokens if max_tokens and max_tokens > 0 else None
+    explicit_limit = max_tokens if max_tokens and max_tokens > 0 else None
     if base_url:
         return DeepSeekRoute(
             provider=_GATEWAY_PROVIDER,
@@ -320,15 +312,15 @@ def resolve_route(
             api_key=api_key,
             wire_api=wire_api or "openai-completions",
             context_window=explicit_context or _DEFAULT_CONTEXT_WINDOW,
-            max_tokens=explicit_max_tokens or _DEFAULT_MAX_TOKENS,
-            configured_max_tokens=explicit_max_tokens,
+            max_tokens=explicit_limit or _DEFAULT_MAX_TOKENS,
+            explicit_output_limit=explicit_limit,
         )
     return DeepSeekRoute(
         provider=_OFFICIAL_PROVIDER,
         model=model or _OFFICIAL_MODEL,
         context_window=explicit_context or _DEFAULT_CONTEXT_WINDOW,
-        max_tokens=explicit_max_tokens or _DEFAULT_MAX_TOKENS,
-        configured_max_tokens=explicit_max_tokens,
+        max_tokens=explicit_limit or _DEFAULT_MAX_TOKENS,
+        explicit_output_limit=explicit_limit,
     )
 
 
@@ -337,18 +329,18 @@ def _resolve_turn_max_tokens(config: ExecutorConfig | None, route: DeepSeekRoute
 
     Precedence: explicit non-default ``config.max_tokens`` ->
     ``config.extra["max_tokens"]`` (set by :class:`ExecutorAdapter` from
-    ``request.max_output_tokens``) -> ``route.configured_max_tokens`` (from
+    ``request.max_output_tokens``) -> ``route.explicit_output_limit`` (from
     ``HARNESS_DEEPSEEK_MAX_TOKENS`` or provider ``max_output_tokens``) ->
     ``None`` (defer to the route/catalog cap).
     """
     raw: object = None
     if config is not None:
-        if config.max_tokens is not None and config.max_tokens != _UNSET_CONFIG_MAX_TOKENS:
+        if config.max_tokens is not None and config.max_tokens != _DEFAULT_CONFIG_OUTPUT_LIMIT:
             raw = config.max_tokens
         elif config.extra and config.extra.get("max_tokens") is not None:
             raw = config.extra.get("max_tokens")
     if raw is None:
-        return route.configured_max_tokens
+        return route.explicit_output_limit
     if isinstance(raw, bool):
         raise ValueError(f"max_tokens must be a positive integer, got {raw!r}")
     try:
