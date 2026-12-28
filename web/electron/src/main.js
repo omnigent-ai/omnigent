@@ -171,6 +171,7 @@ const {
 const { createQuitConfirmation } = require("./quitConfirmation");
 const { createRightSidebarWindow } = require("./rightSidebarWindow");
 const { acceleratorLabel, createGlobalShortcuts } = require("./globalShowShortcut");
+const { installDockMenu } = require("./dockMenu");
 const {
   FLOATING_COMPOSER_PATH,
   FRAME_SETTINGS_KEY,
@@ -3796,13 +3797,12 @@ function isFindBarSender(event) {
 }
 
 /**
- * Open a new window cloning the focused window's current URL when it's a
- * loaded server page, so "New Window" lands on the same place (and the user
+ * Open a new window cloning `win`'s (by default the focused window's) current
+ * URL when it's a loaded server page, so "New Window" lands on the same place (and the user
  * can then navigate it to a different conversation). Falls back to a plain
  * new window on the saved server when there's no usable current URL.
  */
-function newWindow() {
-  const win = activeWindow();
+function newWindow(win = activeWindow()) {
   const current = withoutSessionWindowQuery(win?.webContents.getURL());
   // Cloning an ephemeral (multi-server) window keeps the clone
   // ephemeral, so Change Server… from it still won't touch saved settings.
@@ -3811,6 +3811,11 @@ function newWindow() {
     ephemeral: win ? windows.get(win)?.ephemeral === true : false,
     serverUrl: (win && windows.get(win)?.serverUrl) || undefined,
   });
+}
+
+/** The Dock menu's New Window clones the most recently used window; none has focus there. */
+function newWindowFromDock() {
+  newWindow(mainWindowsByRecency(mainWindowFocusOrder, mainWindows())[0] ?? null);
 }
 
 /**
@@ -7547,6 +7552,7 @@ if (!gotLock) {
     } else {
       createWindow();
     }
+    installDockMenu({ app, Menu, newWindow: newWindowFromDock });
     updater.init();
     // The menu reflects the focused window: Sign Out of Server, and the
     // commands (and Pin/Archive labels) its SPA reported.
