@@ -5,6 +5,17 @@
 @import "@fontsource-variable/geist-mono";
 @import "./themePalettes.generated.css";
 
+/* A panel resize rewrites these on every frame. Not inheriting keeps each write from
+ * restyling every element below its owner; an unset value still takes the var() fallback. */
+@property --omnigent-reserved-width {
+  syntax: "*";
+  inherits: false;
+}
+@property --workspace-panel-offset {
+  syntax: "*";
+  inherits: false;
+}
+
 /* Streamdown ships utility classes pre-compiled in its dist; this @source
  * pragma tells Tailwind v4 to scan those files so the classes survive the
  * production build. Required by ai-elements/MessageResponse, which uses
@@ -1927,7 +1938,14 @@ html[data-electron-mac] .breadcrumb-folder {
   .xterm {
     font-family: var(--font-mono);
   }
-  ::selection {
+  /* Standalone relies on highlight inheritance: only elements that set the tokens need the rule.
+   * The embed keeps it per element, where a host page's own tag rules (`strong::selection`)
+   * would otherwise beat inherited values. The gated form serves engines without inheritance. */
+  .omnigent-app ::selection,
+  :root::selection,
+  .dark::selection,
+  [data-highlight-root]::selection,
+  :root:where([data-no-highlight-inheritance]) ::selection {
     background: var(--selection-background);
     color: var(--selection-foreground);
   }
@@ -2081,6 +2099,17 @@ body {
   display: none;
 }
 
+/* The diff review overlays the chat's scrollbar (TranscriptScrollbar) on its
+ * right edge, shown only while the pointer is over the diff or it scrolls
+ * (DiffReview sets data-scrolling). Like the chat's, its track doesn't page on click. */
+.diff-review-scroll-host > [data-diff-review-scrollbar] {
+  transition: opacity 150ms;
+}
+.diff-review-scroll-host:not(:hover):not(:has(> .diff-review-scroll[data-scrolling]))
+  > [data-diff-review-scrollbar] {
+  opacity: 0;
+}
+
 /* The virtualized transcript holds its own read position across history
  * prepends, row re-measures and changes above the list (Transcript.tsx), so
  * native anchoring would double-count each of them. */
@@ -2183,6 +2212,13 @@ body {
 
 [data-streamdown="inline-code"][role="button"] {
   color: var(--link);
+}
+
+/* A file path clickable before its listing confirms it keeps the text colour, so it
+ * doesn't flash link-coloured while the check runs or the sandbox sleeps. */
+[data-streamdown="link"][data-unverified],
+[data-streamdown="inline-code"][role="button"][data-unverified] {
+  color: inherit;
 }
 
 /* Streamdown renders links with `wrap-anywhere` (overflow-wrap: anywhere),
@@ -2297,6 +2333,16 @@ body {
  * internally instead. */
 .turn-fold-content [data-streamdown="table-wrapper"] {
   max-width: 100%;
+}
+
+/* Full-width chat (Appearance setting / lib/fullWidthChatPreferences.ts).
+ * Unlayered, so it beats the column's Tailwind width utilities. */
+:root[data-full-width-chat] .chat-column {
+  --chat-column-width: 100%;
+}
+
+:root[data-full-width-chat] .is-assistant {
+  --chat-prose-width: none;
 }
 
 /* Prose shares one limit in ordinary replies and replies with wide content. */
@@ -2676,23 +2722,33 @@ body {
 /* Find-in-file matches in the rendered markdown / notebook preview. The preview
    is React-owned DOM, so matches are painted with the CSS Custom Highlight API
    (Range-based, no node mutation) rather than wrapper spans. */
-::highlight(md-preview-search) {
+:root::highlight(md-preview-search),
+.dark::highlight(md-preview-search),
+:root:where([data-no-highlight-inheritance]) ::highlight(md-preview-search) {
   background-color: color-mix(in oklch, var(--warning) 30%, transparent);
 }
-::highlight(md-preview-search-current) {
+:root::highlight(md-preview-search-current),
+.dark::highlight(md-preview-search-current),
+:root:where([data-no-highlight-inheritance]) ::highlight(md-preview-search-current) {
   background-color: color-mix(in oklch, var(--warning) 70%, transparent);
 }
 
 /* Review comments in the rendered markdown preview, matching .md-comment*. */
-::highlight(md-preview-comment) {
+:root::highlight(md-preview-comment),
+.dark::highlight(md-preview-comment),
+:root:where([data-no-highlight-inheritance]) ::highlight(md-preview-comment) {
   background-color: color-mix(in oklch, var(--warning) 30%, transparent);
   text-decoration: underline 2px color-mix(in oklch, var(--warning) 60%, transparent);
 }
-::highlight(md-preview-comment-active) {
+:root::highlight(md-preview-comment-active),
+.dark::highlight(md-preview-comment-active),
+:root:where([data-no-highlight-inheritance]) ::highlight(md-preview-comment-active) {
   background-color: color-mix(in oklch, var(--warning) 50%, transparent);
   text-decoration: underline 2px color-mix(in oklch, var(--warning) 90%, transparent);
 }
-::highlight(md-preview-comment-pending) {
+:root::highlight(md-preview-comment-pending),
+.dark::highlight(md-preview-comment-pending),
+:root:where([data-no-highlight-inheritance]) ::highlight(md-preview-comment-pending) {
   background-color: color-mix(in oklch, var(--primary) 20%, transparent);
   text-decoration: underline 2px color-mix(in oklch, var(--primary) 50%, transparent);
 }
@@ -3373,6 +3429,8 @@ main[data-shell-header="hidden"] .extension-view-status {
   color: var(--muted-foreground);
 }
 /* The rich diff renders outside CodeView's shadow roots, so find's current match is painted here too. */
-::highlight(diff-review-find-current) {
+:root::highlight(diff-review-find-current),
+.dark::highlight(diff-review-find-current),
+:root:where([data-no-highlight-inheritance]) ::highlight(diff-review-find-current) {
   background-color: color-mix(in oklch, var(--warning) 70%, transparent);
 }

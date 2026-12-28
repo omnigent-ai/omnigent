@@ -1,9 +1,16 @@
+// Guards label validation and distinct explicit-role versus unassigned picker writes.
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider, useMutation } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
-import { TICKET_LABELS_MAX, type TicketEdit, type TicketLabel } from "@/lib/factoryApi";
-import { TicketLabelEditor } from "./FactoryTicketLabelControls";
+import {
+  LEAD_IDENTITY_ID,
+  TICKET_LABELS_MAX,
+  type IdentityPage,
+  type TicketEdit,
+  type TicketLabel,
+} from "@/lib/factoryApi";
+import { TicketAssigneePicker, TicketLabelEditor } from "./FactoryTicketLabelControls";
 
 function setup(labels: TicketLabel[], save = vi.fn(async (_edit: TicketEdit) => {})) {
   function Editor() {
@@ -20,6 +27,73 @@ function setup(labels: TicketLabel[], save = vi.fn(async (_edit: TicketEdit) => 
 }
 
 afterEach(cleanup);
+
+it("lists the Lead once and allows clearing and explicitly assigning it", async () => {
+  const identities: IdentityPage = {
+    data: [
+      {
+        id: LEAD_IDENTITY_ID,
+        name: "Lead",
+        is_lead: true,
+        instructions: "Coordinate work.",
+        session_overrides: {},
+        active_session_id: null,
+        created_by_session_id: null,
+        router: true,
+        reviewer: false,
+        retired: null,
+      },
+    ],
+    next_cursor: null,
+    router_identity_id: LEAD_IDENTITY_ID,
+  };
+  const save = vi.fn(async (_edit: TicketEdit) => {});
+  function Picker({ labels }: { labels: TicketLabel[] }) {
+    const write = useMutation({ mutationFn: save, retry: false });
+    return (
+      <>
+        <span id="assignee-label">Assignee</span>
+        <TicketAssigneePicker
+          labelId="assignee-label"
+          labels={labels}
+          identities={identities}
+          canEdit
+          write={write}
+        />
+      </>
+    );
+  }
+  const client = new QueryClient();
+  const tree = (labels: TicketLabel[]) => (
+    <QueryClientProvider client={client}>
+      <Picker labels={labels} />
+    </QueryClientProvider>
+  );
+  const view = render(
+    tree([{ key: "assignee", value: "Lead", identity_id: "00000000000000000000000000000001" }]),
+  );
+  const user = userEvent.setup();
+  const trigger = screen.getByRole("combobox", { name: "Assignee" });
+  await user.click(trigger);
+  // The Lead is offered once, next to Unassigned.
+  expect(screen.getAllByRole("option")).toHaveLength(2);
+  expect(screen.getAllByRole("option", { name: /Lead/ })).toHaveLength(1);
+  expect(screen.getByRole("option", { name: "Unassigned" })).toBeVisible();
+  await user.click(screen.getByRole("option", { name: "Unassigned" }));
+  await waitFor(() =>
+    expect(save).toHaveBeenLastCalledWith({ remove_labels: ["assignee"] }, expect.anything()),
+  );
+  view.rerender(tree([]));
+  expect(trigger).toHaveTextContent("Unassigned");
+  await user.click(trigger);
+  await user.click(screen.getByRole("option", { name: "Lead" }));
+  await waitFor(() =>
+    expect(save).toHaveBeenLastCalledWith(
+      { add_labels: [{ key: "assignee", value: LEAD_IDENTITY_ID }] },
+      expect.anything(),
+    ),
+  );
+});
 
 it("enforces the label cap in the new form while allowing replacement", async () => {
   const labels = Array.from({ length: TICKET_LABELS_MAX }, (_, index) => ({

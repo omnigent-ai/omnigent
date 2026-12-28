@@ -83,39 +83,38 @@ export function TicketFilterMenu({
       checked: ownerIds.includes(id),
       disabled: ownerIds.length >= 100 && !ownerIds.includes(id),
     })),
-    note: !ownerCandidatesAvailable
-      ? "Other owners are unavailable for this account or server."
-      : (people.isFetching || people.isError || people.hasNextPage) && (
-          <>
-            {people.isFetching && <span role="status">Loading owners…</span>}
-            {people.isError ? (
-              <>
-                <p role="alert">Couldn’t load owners: {writeErrorMessage(people.error)}</p>
-                <DropdownMenuItem
-                  disabled={people.isFetching}
-                  onSelect={(event) => {
-                    event.preventDefault();
-                    void (people.isFetchNextPageError ? people.fetchNextPage() : people.refetch());
-                  }}
-                >
-                  Retry owners
-                </DropdownMenuItem>
-              </>
-            ) : (
-              people.hasNextPage && (
-                <DropdownMenuItem
-                  disabled={people.isFetching}
-                  onSelect={(event) => {
-                    event.preventDefault();
-                    void people.fetchNextPage();
-                  }}
-                >
-                  More owners
-                </DropdownMenuItem>
-              )
-            )}
-          </>
-        ),
+    note: ownerCandidatesAvailable &&
+      (people.isFetching || people.isError || people.hasNextPage) && (
+        <>
+          {people.isFetching && <span role="status">Loading owners…</span>}
+          {people.isError ? (
+            <>
+              <p role="alert">Couldn’t load owners: {writeErrorMessage(people.error)}</p>
+              <DropdownMenuItem
+                disabled={people.isFetching}
+                onSelect={(event) => {
+                  event.preventDefault();
+                  void (people.isFetchNextPageError ? people.fetchNextPage() : people.refetch());
+                }}
+              >
+                Retry owners
+              </DropdownMenuItem>
+            </>
+          ) : (
+            people.hasNextPage && (
+              <DropdownMenuItem
+                disabled={people.isFetching}
+                onSelect={(event) => {
+                  event.preventDefault();
+                  void people.fetchNextPage();
+                }}
+              >
+                More owners
+              </DropdownMenuItem>
+            )
+          )}
+        </>
+      ),
   };
   const action: FilterMenuCategory = {
     id: "needs",

@@ -147,6 +147,11 @@ async def resolve_project_session_create(
             project,
             identity_id,
             explicit=fields_set,
+            request_fields=(
+                {"harness_override": getattr(body, "harness_override", None)}
+                if "harness_override" in fields_set
+                else None
+            ),
             source_session_id=source_session_id,
             from_agent=from_agent,
             managed=managed,

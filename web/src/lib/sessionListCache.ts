@@ -9,10 +9,11 @@
 // useRenameConversation (overlaying the PATCH response after a rename), and
 // the chat store's `session.title` handler (a terminal-side `/rename`).
 
-import type { InfiniteData, QueryClient } from "@tanstack/react-query";
+import type { InfiniteData, QueryClient, QueryFilters } from "@tanstack/react-query";
 import { scopeBoundaryRow } from "@/lib/sidebarData";
 import type { Conversation, ConversationsPage, SessionSortBy } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
+import { getOmnigentSidebarCacheTtlSeconds } from "@/lib/host";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 
 /** Cache value shape for a `useConversations` infinite query. */
@@ -21,23 +22,13 @@ export type ConversationsInfiniteData = InfiniteData<ConversationsPage, string |
 export const sessionReadPatches = new WeakMap<object, Partial<Conversation> | undefined>();
 
 /**
- * The reserved `conversation_labels` key that stores a session's project
- * membership. Namespaced (`omni_*`) so it never collides with the user-facing
- * "project" term or other reserved keys. Defined in this leaf cache module so
- * membership checks can read it without importing back from the hooks layer
- * (which would create a value import cycle); `useConversations` re-exports it
- * for the existing consumers.
- */
-export const PROJECT_LABEL_KEY = "omni_project";
-
-/**
  * The reserved `conversation_labels` key that records whether a session is
  * pinned in the sidebar. The value is the epoch-ms timestamp of when it was
  * pinned (any non-empty value means pinned); the label is absent when unpinned
  * (the server deletes it on an empty-string PATCH). Storing the pin time lets
  * the Pinned section order by pin recency, stable when a new message bumps a
  * session's `updated_at`. Mirrors the server's `PINNED_LABEL_KEY`. Kept beside
- * `PROJECT_LABEL_KEY` in this leaf module so the sidebar can derive pin state
+ * the other session labels in this leaf module so the sidebar can derive pin state
  * without a hooks-layer import cycle.
  */
 export const PINNED_LABEL_KEY = "omnigent.pinned";
@@ -60,12 +51,14 @@ export interface ConversationListFilters {
   searchQuery: string;
   includeArchived: boolean;
   /**
-   * Project (``omni_project`` label) the list is scoped to. Present only on
+   * Project name the server list is scoped to. Present only on
    * the project-filtered variant (the Archived settings view's picker); the
    * default sidebar / search queries omit it entirely. ``undefined`` means
    * "all projects".
    */
   project?: string;
+  /** Resolved row id for exact local project membership checks. */
+  projectId?: string;
   /**
    * Ownership/archive scope for the sidebar tabs. ``"mine"`` holds only owned
    * sessions; ``"shared"`` holds accessible-but-not-owned; ``"archived"`` holds
@@ -96,14 +89,17 @@ export type SessionListWireItem = Partial<Conversation> & { id: string };
  * manage. Converting null → undefined here keeps streamed rows in the list's
  * shape, so a cleared field reads as empty and the sentinel is never tripped.
  *
+ * `host_online` keeps its `null`: it means "not host-bound", distinct from absent
+ * ("not observed"), and list reads fill the same `null` from the liveness ledger.
+ *
  * @param wire - A wire item from a snapshot/changed frame.
- * @returns A copy with every `null` value replaced by `undefined`; keys are
- *   kept (with `undefined` values) so the diff still sees a cleared field.
+ * @returns A copy with `null` values replaced by `undefined` (except
+ *   `host_online`); keys are kept so the diff still sees a cleared field.
  */
 export function nullsToUndefined(wire: SessionListWireItem): SessionListWireItem {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(wire)) {
-    out[key] = value === null ? undefined : value;
+    out[key] = value === null && key !== "host_online" ? undefined : value;
   }
   return out as SessionListWireItem;
 }
@@ -113,9 +109,8 @@ export function nullsToUndefined(wire: SessionListWireItem): SessionListWireItem
  *
  * Lets the merge skip rewriting rows that are already up to date, so a
  * snapshot frame (which restates the whole watch-set, mostly unchanged)
- * doesn't churn the cache and re-render the sidebar. `labels` and
- * `pull_request` are compared structurally because every parsed frame yields
- * a fresh object reference.
+ * doesn't churn the cache and re-render the sidebar. Compare nested fields
+ * structurally because every parsed frame yields a fresh object reference.
  *
  * @param conv - The cached conversation row.
  * @param wire - The incoming wire item overlaying it.
@@ -129,7 +124,12 @@ function changedWireFields(conv: Conversation, wire: SessionListWireItem): Set<s
   const row = conv as unknown as Record<string, unknown>;
   for (const [key, value] of Object.entries(wire)) {
     const current = row[key];
-    if (key === "labels" || key === "pull_request" || key === "family") {
+    if (
+      key === "labels" ||
+      key === "pull_request" ||
+      key === "additional_pull_request_numbers" ||
+      key === "family"
+    ) {
       if (JSON.stringify(current) !== JSON.stringify(value)) changed.add(key);
     } else if (current !== value) {
       changed.add(key);
@@ -155,7 +155,10 @@ function changedWireFields(conv: Conversation, wire: SessionListWireItem): Set<s
  * @returns Parsed list filters.
  * @throws Error if the key is not a conversations list key.
  */
-export function filtersFromConversationQueryKey(key: readonly unknown[]): ConversationListFilters {
+export function filtersFromConversationQueryKey(
+  key: readonly unknown[],
+  projects?: readonly { id: string; name: string }[],
+): ConversationListFilters {
   if (key.length < 3 || key.length > 6 || key[0] !== "conversations") {
     throw new Error("Invalid conversations query key");
   }
@@ -185,6 +188,7 @@ export function filtersFromConversationQueryKey(key: readonly unknown[]): Conver
     includeArchived,
     // Treat null (visibility-scoped key) the same as undefined (no project filter).
     project: project ?? undefined,
+    projectId: projects?.find((candidate) => candidate.name === project)?.id,
     visibility: visibility as ConversationListFilters["visibility"],
     ...(key[5] === "created_at" ? { sortBy: "created_at" as const } : {}),
   };
@@ -194,13 +198,7 @@ export function filtersFromConversationQueryKey(key: readonly unknown[]): Conver
  * Check membership rules the client can decide exactly from a patched row.
  *
  * - Archived rows never belong in default (non-includeArchived) queries.
- * - Project-filtered variants (the Archived picker's `["conversations","",true,
- *   name]` key) hold only rows whose `omni_project` label matches; a row
- *   relabeled out of that project — via a push-delta — is no longer a member.
- *   A falsy project (`undefined` or `""`) is the "all projects" list and
- *   applies no project constraint — consistent with the request (which omits
- *   `project=` for a falsy value) and the query key (which drops it). This list
- *   never requests the server's "unfiled" (`project=`) slice.
+ * - Project-filtered variants compare the resolved project id.
  *
  * @param conv - Cached row after applying the incoming wire item.
  * @param filters - Canonical filters for the query being patched.
@@ -219,7 +217,7 @@ function violatesKnownMembership(conv: Conversation, filters: ConversationListFi
     if (conv.archived === true) return true;
   }
   if (!filters.includeArchived && conv.archived === true) return true;
-  if (filters.project && conv.labels?.[PROJECT_LABEL_KEY] !== filters.project) return true;
+  if (filters.projectId && conv.project_id !== filters.projectId) return true;
   return false;
 }
 
@@ -235,7 +233,7 @@ export const SIDE_CHAT_LABEL_KEY = "omnigent.side_chat";
  *
  * - `archived`: the archive flag (and its `omnigent.archived_at` label).
  * - `title`: search lists match on it.
- * - `project`: `project_id` or the legacy `omni_project` label.
+ * - `project`: `project_id`.
  * - `hidden`: the side-chat label, which removes a row from every list.
  *
  * Any other change (status, error labels, an `updated_at` bump) is patched in
@@ -254,7 +252,6 @@ export const ALL_MEMBERSHIP_FIELDS: ReadonlySet<MembershipField> = new Set<Membe
 ]);
 
 const MEMBERSHIP_LABELS: readonly (readonly [string, MembershipField])[] = [
-  [PROJECT_LABEL_KEY, "project"],
   [ARCHIVED_AT_LABEL_KEY, "archived"],
   [SIDE_CHAT_LABEL_KEY, "hidden"],
 ];
@@ -300,9 +297,16 @@ export const LIST_ROW_QUERY_ROOTS = ["conversations", "project-sessions"] as con
  * @param queryClient - The app QueryClient.
  * @param id - Conversation id to find.
  */
-export function findCachedListRow(queryClient: QueryClient, id: string): Conversation | undefined {
+export function findCachedListRow(
+  queryClient: QueryClient,
+  id: string,
+  predicate?: QueryFilters["predicate"],
+): Conversation | undefined {
   for (const root of LIST_ROW_QUERY_ROOTS) {
-    const caches = queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: [root] });
+    const caches = queryClient.getQueriesData<ConversationsInfiniteData>({
+      queryKey: [root],
+      predicate,
+    });
     for (const [, data] of caches) {
       for (const page of data?.pages ?? []) {
         const row = page.data.find((c) => c.id === id);
@@ -371,7 +375,12 @@ export function mergeItemsIntoPages(
       const nextConv = { ...conv, ...wire };
       const fields = changedMembershipFields(conv, nextConv, changed);
       if (fields.size > 0) changes.set(conv.id, { row: nextConv, fields });
-      if (violatesKnownMembership(nextConv, filters)) {
+      // A loaded project row identifies its scope even before the project list loads.
+      const membershipFilters =
+        filters.project && !filters.projectId
+          ? { ...filters, projectId: conv.project_id ?? undefined }
+          : filters;
+      if (violatesKnownMembership(nextConv, membershipFilters)) {
         rowChanged = true;
         needsRefetch = true;
         continue;
@@ -409,27 +418,76 @@ export function mergeItemsIntoPages(
 // optimistic-create writer) can reach it without an import cycle.
 export const recentlyCreatedSessions = new Map<string, Conversation>();
 
-/** Grace window for the server's async create reindex. */
-const CREATED_KEEPALIVE_MS = 60_000;
+/** Grace window for the server's async create reindex when the host sets none. */
+const DEFAULT_KEEPALIVE_MS = 60_000;
+/** Upper bound, so a mis-set host window can't pin rows for hours. */
+const MAX_KEEPALIVE_MS = 3_600_000;
 
-/** Keep a just-created session in the first-page list fetch until it's indexed. */
-export function markRecentlyCreated(conv: Conversation): void {
-  recentlyCreatedSessions.set(conv.id, conv);
-  setTimeout(() => recentlyCreatedSessions.delete(conv.id), CREATED_KEEPALIVE_MS);
-}
-
-/** Clear the keep-alive map — exported for test cleanup (mirrors `unmarkSessionsDeleting`). */
-export function clearRecentlyCreated(): void {
-  recentlyCreatedSessions.clear();
+/**
+ * The keep-alive window (ms), read on each mark: a new host value applies
+ * without a reload, and rows already kept keep the expiry they were marked with.
+ */
+function keepAliveMs(): number {
+  const secs = getOmnigentSidebarCacheTtlSeconds();
+  if (typeof secs !== "number" || !Number.isFinite(secs) || secs < 0) return DEFAULT_KEEPALIVE_MS;
+  return Math.min(secs * 1000, MAX_KEEPALIVE_MS);
 }
 
 /**
- * Drop one row from the keep-alive map — e.g. an optimistic unarchive whose
+ * Ids this tab marked as created, for ordering only, each with the time its
+ * mark ends. A mark lasts as long as the keep-alive, or the default window
+ * while it's off, so an off window still orders a new row as new. Marking an
+ * id again never ends its mark sooner, and an older mark's timer can't end a
+ * newer one, so a kept row always counts as new.
+ */
+const markedNew = new Map<string, number>();
+
+function markNew(id: string, ms: number): void {
+  const until = Date.now() + ms;
+  if ((markedNew.get(id) ?? -Infinity) >= until) return;
+  markedNew.set(id, until);
+  setTimeout(() => {
+    if (markedNew.get(id) === until) markedNew.delete(id);
+  }, ms);
+}
+
+/** Whether this tab marked the session as just created, even with the keep-alive off. */
+export function isMarkedNew(id: string): boolean {
+  return markedNew.has(id);
+}
+
+/**
+ * Keep a just-created session in the first-page list fetch until it's indexed,
+ * for the {@link keepAliveMs} window. With the window off, the row isn't kept.
+ */
+export function markRecentlyCreated(conv: Conversation): void {
+  const ttlMs = keepAliveMs();
+  markNew(conv.id, ttlMs > 0 ? ttlMs : DEFAULT_KEEPALIVE_MS);
+  if (ttlMs <= 0) return;
+  recentlyCreatedSessions.set(conv.id, conv);
+  setTimeout(() => recentlyCreatedSessions.delete(conv.id), ttlMs);
+}
+
+/** Clear the keep-alive state — exported for test cleanup (mirrors `unmarkSessionsDeleting`). */
+export function clearRecentlyCreated(): void {
+  recentlyCreatedSessions.clear();
+  markedNew.clear();
+}
+
+/**
+ * Drop one row's keep-alive and new mark — e.g. an optimistic unarchive whose
  * PATCH failed, so the row must stop being re-injected and fall back to
  * archived. Safe to call for an id that isn't tracked.
  */
 export function unmarkRecentlyCreated(id: string): void {
   recentlyCreatedSessions.delete(id);
+  markedNew.delete(id);
+}
+
+/** Overlay a streamed copy onto a kept-alive row, keeping its original expiry. */
+export function refreshRecentlyCreated(item: SessionListWireItem): void {
+  const row = recentlyCreatedSessions.get(item.id);
+  if (row) recentlyCreatedSessions.set(item.id, { ...row, ...item });
 }
 
 /**
@@ -470,7 +528,7 @@ export function insertCreatedRowIntoCaches(queryClient: QueryClient, row: Conver
     const { data: next } = insertNewRowsIntoPages(
       data,
       candidates,
-      filtersFromConversationQueryKey(key),
+      filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"])),
     );
     if (next !== data) queryClient.setQueryData(key, next);
   }
@@ -483,7 +541,11 @@ export function insertCreatedRowIntoCaches(queryClient: QueryClient, row: Conver
  * is its home. Skips: search lists (membership unknown), archived/wrong-project
  * rows, sub-agent children (`parent_session_id` — they live off the sidebar),
  * and ids the caller excludes via `skip` (e.g. an optimistic delete in flight).
- * `candidates` should already exclude rows the list holds.
+ * `candidates` should already exclude rows the list holds. With `compare`, the
+ * list's sort order, rows go to their sort positions on page 0 instead (see
+ * {@link placeRowsInOrder}), for lists whose new members aren't all new sessions.
+ * The fetch keep-alive holds only page 0, so a row sorting below it is left out
+ * for the list's refetch to bring.
  */
 export function insertNewRowsIntoPages(
   data: ConversationsInfiniteData | undefined,
@@ -491,10 +553,12 @@ export function insertNewRowsIntoPages(
   filters: ConversationListFilters,
   skip?: (id: string) => boolean,
   viewerId?: string | null,
+  compare?: (a: Conversation, b: Conversation) => number,
 ): { data: ConversationsInfiniteData | undefined; inserted: Conversation[] } {
   // Archived caches hold only archived rows; new sessions are never archived.
   if (!data || candidates.size === 0 || filters.searchQuery) return { data, inserted: [] };
-  if (filters.visibility === "archived") return { data, inserted: [] };
+  if (filters.visibility === "archived" || (filters.project && !filters.projectId))
+    return { data, inserted: [] };
   const present = new Set<string>();
   for (const page of data.pages) for (const c of page.data) present.add(c.id);
   const rows: Conversation[] = [];
@@ -518,9 +582,44 @@ export function insertNewRowsIntoPages(
     rows.push(conv);
   }
   if (rows.length === 0) return { data, inserted: [] };
+  if (compare) {
+    const { pages, placed } = placeRowsInOrder(data.pages.slice(0, 1), rows, compare);
+    return placed.length > 0
+      ? { data: { ...data, pages: [...pages, ...data.pages.slice(1)] }, inserted: placed }
+      : { data, inserted: [] };
+  }
   const [first, ...rest] = data.pages;
   const nextFirst = { ...first, data: [...rows, ...first.data], first_id: rows[0].id };
   return { data: { ...data, pages: [nextFirst, ...rest] }, inserted: rows };
+}
+
+/**
+ * Splice rows into a sorted list's pages, each before the first loaded row that
+ * sorts after it. A row sorting below every loaded row while more pages remain
+ * belongs to a page not loaded yet, so it is left out.
+ */
+export function placeRowsInOrder(
+  pages: ConversationsPage[],
+  rows: Conversation[],
+  compare: (a: Conversation, b: Conversation) => number,
+): { pages: ConversationsPage[]; placed: Conversation[] } {
+  let next = pages;
+  const placed: Conversation[] = [];
+  for (const row of rows) {
+    const sortsBefore = (other: Conversation) => compare(row, other) < 0;
+    let index = next.findIndex((page) => page.data.some(sortsBefore));
+    let at = index < 0 ? -1 : next[index].data.findIndex(sortsBefore);
+    if (index < 0) {
+      index = next.length - 1;
+      if (index < 0 || next[index].has_more) continue;
+      at = next[index].data.length;
+    }
+    const page = next[index];
+    const data = [...page.data.slice(0, at), row, ...page.data.slice(at)];
+    next = next.map((p, i) => (i === index ? { ...page, data, first_id: data[0].id } : p));
+    placed.push(row);
+  }
+  return { pages: next, placed };
 }
 
 // Only known legacy row-ID cursors can be repaired after removing their anchor.
@@ -644,7 +743,7 @@ export function overlayTitleIntoCaches(
     const { data: next } = mergeItemsIntoPages(
       data,
       itemsById,
-      filtersFromConversationQueryKey(key),
+      filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"])),
     );
     if (next !== data) queryClient.setQueryData(key, next);
   }
@@ -691,7 +790,7 @@ export function overlayArchivedIntoCaches(
     const { data: next } = mergeItemsIntoPages(
       data,
       itemsById,
-      filtersFromConversationQueryKey(key),
+      filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"])),
     );
     if (next !== data) queryClient.setQueryData(key, next);
   }

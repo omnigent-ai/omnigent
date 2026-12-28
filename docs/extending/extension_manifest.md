@@ -60,6 +60,10 @@ def get_manifest() -> ExtensionManifest:
 - IDs are lowercase, publisher-qualified, immutable, and globally collision
   checked. Contribution IDs begin with the owning extension ID.
 - Page routes contain exactly one safe segment and are always namespaced.
+  A page's `view` reaches its bundle as `context.view`, so one bundle can
+  serve several pages.
+- A navigation `icon` is `dashboard`, `panels-top-left`, `puzzle` or `search`;
+  any other value shows `puzzle`.
 - The manifest distribution/version must match installed package metadata.
 - `requires_omnigent` is a PEP 440 release-line range.
 - Browser paths are fixed to `dist/extension.js` and optional

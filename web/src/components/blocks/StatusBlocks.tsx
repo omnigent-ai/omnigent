@@ -100,7 +100,23 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
   agent_startup_pending: "The agent is still starting in the session terminal.",
   databricks_sign_in_completed: "The Databricks sign-in completed and the agent is ready.",
   codex_thread_not_started: "Codex stopped before it could start, so this turn never ran.",
+  host_process_limit:
+    "The agent stopped because the host ran out of processes, so this turn never ran.",
   native_turn_error: "The agent ran into an error during this turn.",
+  claude_prompt_pending:
+    "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal.",
+  claude_terminal_dialog_open:
+    "Message not sent: a dialog in Claude Code's terminal is blocking its input box.",
+  claude_input_box_occupied: "Message not sent: Claude Code's input box is in use in its terminal.",
+  claude_composer_not_cleared:
+    "Message not sent: Claude Code's input box held a draft that couldn't be cleared.",
+  claude_message_not_accepted:
+    "Claude Code didn't accept the message; it may still be in the input box.",
+  claude_terminal_not_ready:
+    "Message not sent: Claude Code's terminal didn't become ready in time.",
+  claude_terminal_exited: "Message not sent: Claude Code's terminal had already exited.",
+  claude_terminal_not_advertised:
+    "Message not sent: Claude Code's terminal wasn't ready to receive input.",
   native_prompt_not_recorded: "Message not delivered. Try sending it again.",
   rate_limit_exceeded: "The model's rate limit was reached. You can retry this turn.",
   model_endpoint_disabled:
@@ -113,6 +129,9 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
     "Codex couldn't compact the conversation on the previous model, so this turn didn't run.",
   codex_provider_auth_failed:
     "Codex couldn't get a token from the model provider's sign-in command on the host.",
+  provider_auth_failed:
+    "The model provider didn't accept the agent's credentials. Sign in again on the host, then retry.",
+  provider_invalid_request: "The model provider rejected a request as invalid.",
   client_update_required:
     "The agent CLI on the host is too old for the selected model. Update it on the host, then start a new session.",
   content_policy_refusal:
@@ -127,6 +146,8 @@ const NEUTRAL_TONE_CODES = new Set(["budget_exhausted", COMPACTION_MODEL_FAILED_
 
 const RETRYABLE_ERROR_CODES = new Set([
   "required_terminal_exited",
+  // A terminal the host's process limit killed: Retry relaunches it, as the remediation says.
+  "host_process_limit",
   "terminal_launch_failed",
   "runner_disconnected",
   "runner_failed_to_start",

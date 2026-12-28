@@ -316,6 +316,18 @@ def test_security_gate_callers_grant_metadata_read_permission():
                 assert permissions["pull-requests"] in {"read", "write"}, path
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["doc-sync", "polly-review", "issue-triage", "issue-prioritization-v2", "security-triage"],
+)
+def test_privileged_automation_installs_fresh_dependencies(name: str) -> None:
+    workflow = yaml.safe_load((_ROOT / f".github/workflows/{name}.yml").read_text())
+    steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
+    setup = [step for step in steps if "/setup-uv" in step.get("uses", "")]
+    assert setup and all(step["with"]["enable-cache"] is False for step in setup)
+    assert not any(step.get("uses", "").startswith("actions/cache") for step in steps)
+
+
 @pytest.mark.parametrize("fault", ["head", "fork", "spoof", "inventory", "api"])
 def test_access_fails_closed_on_changed_or_incomplete_api_data(tmp_path, api, fault):
     pull = api["routes"][f"{PREFIX}/pulls/123"]

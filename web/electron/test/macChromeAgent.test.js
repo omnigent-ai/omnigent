@@ -28,14 +28,7 @@ const ADDRESSES = { "public.example": ["93.184.215.14"], "second.example": ["93.
 
 let nextAction = 1;
 
-function setup({
-  consentAnswers = [],
-  executablePath,
-  resolveHost,
-  resolveProxy,
-  launcher,
-  localhost,
-} = {}) {
+function setup({ consentAnswers = [], executablePath, resolveHost, resolveProxy, launcher } = {}) {
   const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-agent-"));
   const browsers = [];
   const dialogs = [];
@@ -70,7 +63,6 @@ function setup({
         return ADDRESSES[hostname] ?? [];
       }),
     resolveProxy,
-    localhost,
   });
   const event = (url = `${SERVER}/c/abc`, trusted = true) => {
     const mainFrame = { url };
@@ -172,7 +164,7 @@ describe("macChrome agent IPC — who may use it", () => {
 });
 
 describe("macChrome agent — actions in the session's own tabs", () => {
-  it("navigates, refusing private and the Mac's own addresses before Chrome is asked", async () => {
+  it("navigates, refusing private addresses before Chrome is asked", async () => {
     const { agent, allow, browsers } = setup();
     await allow("s1");
     assert.deepEqual(await agent("s1", "navigate", { url: "https://public.example/" }), {
@@ -180,13 +172,49 @@ describe("macChrome agent — actions in the session's own tabs", () => {
     });
     const [browser] = browsers;
     const navigations = () => browser.sent.filter((m) => m.method === "Page.navigate").length;
-    for (const url of ["http://localhost:8080/", "http://10.0.0.1/", "https://unknown.example/"]) {
+    for (const url of [
+      "http://10.0.0.1/",
+      "http://192.168.1.1/",
+      "http://169.254.169.254/latest/meta-data/",
+      "https://unknown.example/",
+    ]) {
       // oxlint-disable-next-line no-await-in-loop -- one refusal per case
       const result = await agent("s1", "navigate", { url });
       assert.equal(result.ok, false, url);
       assert.match(result.error, /blocked/, url);
     }
     assert.equal(navigations(), 1);
+  });
+
+  it("reports a history step only once the tab is at its entry, or a reload's new page, and loaded", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    await agent("s1", "navigate", { url: "https://second.example/" });
+    const [browser] = browsers;
+    // Chrome takes the commands, and the tab stays where it was.
+    browser.ignoreHistory = true;
+    for (const action of ["go_back", "reload"]) {
+      // oxlint-disable-next-line no-await-in-loop -- one step at a time
+      const stayed = await agent("s1", "perform", { action });
+      assert.deepEqual(
+        stayed,
+        { ok: false, error: "the page stayed where it was; take a snapshot to see where it is" },
+        action,
+      );
+    }
+    browser.ignoreHistory = false;
+    const back = await agent("s1", "perform", { action: "go_back" });
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(JSON.parse(back.result).url, "https://public.example/");
+    assert.equal((await agent("s1", "perform", { action: "reload" })).ok, true);
+    // A load that never finishes isn't a step that happened.
+    browser.hangLoads = true;
+    const slow = await agent("s1", "perform", { action: "reload", deadlineAt: Date.now() + 1500 });
+    assert.deepEqual(slow, {
+      ok: false,
+      error: "the page didn't finish loading in time; take a snapshot to see where it is",
+    });
   });
 
   it("brings the session's tab to the front only when it is hidden, as a hidden tab is throttled", async () => {
@@ -369,7 +397,7 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
       setTimeout(resolve, 20);
     });
 
-  it("holds a pop-up from an agent tab before its first request, so it can't reach the Mac's localhost", async () => {
+  it("holds a pop-up from an agent tab before its first request, so it can't reach a private address", async () => {
     const { agent, allow, browsers } = setup();
     await allow("s1");
     await agent("s1", "navigate", { url: "https://public.example/" });
@@ -383,7 +411,7 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
       decisions.push(method);
       return original(id, method, params, sessionId);
     };
-    for (const url of ["http://127.0.0.1:8080/form-post", "http://localhost:3000/link-blank"]) {
+    for (const url of ["http://192.168.1.1/form-post", "http://10.0.0.1/link-blank"]) {
       browser.openPopup(opener.targetId, url);
       // oxlint-disable-next-line no-await-in-loop -- one pop-up at a time
       await settle();
@@ -460,7 +488,8 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
         type,
       );
       for (const [url, expected] of [
-        ["http://127.0.0.1:9/", "Fetch.failRequest"],
+        ["http://192.168.1.1/", "Fetch.failRequest"],
+        ["http://127.0.0.1:65151/", "Fetch.continueRequest"],
         ["https://public.example/data", "Fetch.continueRequest"],
       ]) {
         // oxlint-disable-next-line no-await-in-loop -- one request at a time
@@ -990,301 +1019,145 @@ describe("macChrome agent IPC — leases, users and availability", () => {
   });
 });
 
-describe("macChrome agent — localhost, by the in-app browser's rule", () => {
-  // main.js's hooks, stubbed: the session's host is this Mac ("mac"), an SSH host the user
-  // allowed ("devbox"), a remote host the user trusts ("remote"), or another machine
-  // ("elsewhere").
-  function localhostHooks({ allowPreview = false } = {}) {
-    const calls = [];
-    return {
-      calls,
-      getAgentContextForEvent: (_event, opts) => ({
-        sourceHostId: opts?.sourceHostId ?? null,
-        ...(opts?.sourceHostId === "mac" ? { hostIsThisMachine: true } : {}),
-        ...(opts?.sourceHostId === "devbox" ? { hostIsSshPreview: true } : {}),
-        ...(opts?.sourceHostId === "remote" ? { hostIsTrustedRemotePreview: true } : {}),
-      }),
-      allowsLocalhost: (_event, context) =>
-        context.hostIsThisMachine === true ||
-        context.hostIsSshPreview === true ||
-        context.hostIsTrustedRemotePreview === true,
-      recoverAgentNavigationForEvent: async () => {
-        calls.push("recover");
-        return false;
-      },
-      requestPreviewHostForEvent: async () => {
-        calls.push("ask ssh");
-        return allowPreview;
-      },
-      requestTrustedRemoteHostForEvent: async () => {
-        calls.push("ask trust");
-        return false;
-      },
-      getAgentNavigationHintForEvent: () => "Trust the host in Settings, then retry.",
-    };
-  }
-  const hostOptions = (sourceHostId) => ({
-    sessionHostProtocol: 1,
-    sshPreviewProtocol: 1,
-    trustedRemotePreviewProtocol: 1,
-    sourceHostId,
+describe("macChrome agent — the Mac's own loopback, for any session", () => {
+  // The Mac resolves these to loopback (as Okta FastPass's name does) or to a private address.
+  const LOOPBACK_DNS = {
+    "fastpass.authenticatorlocalprod.com": ["127.0.0.1"],
+    "127.0.0.1.nip.io": ["127.0.0.1"],
+    "10.0.0.1.nip.io": ["10.0.0.1"],
+    "mixed.example": ["127.0.0.1", "10.0.0.1"],
+  };
+  const resolveHost = async (hostname) => LOOPBACK_DNS[hostname] ?? ADDRESSES[hostname] ?? [];
+  // A remote host's session (an SSH or managed host's): a newer web app sends main nothing of
+  // its host, whichever it is.
+  const remote = {};
+
+  it("grants Chrome's loopback permission, and no other local network one, before the agent loads anything", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const grants = browser.sent.filter((m) => m.method === "Browser.setPermission");
+    assert.deepEqual(
+      grants.map((m) => m.params),
+      [{ permission: { name: "loopback-network" }, setting: "granted" }],
+    );
+    const granted = browser.sent.indexOf(grants[0]);
+    assert.ok(granted < browser.sent.findIndex((m) => m.method === "Page.navigate"));
   });
 
-  it("opens this Mac's localhost, and an allowed SSH or trusted host's forwarded one", async () => {
-    const { agent, allow } = setup({ localhost: localhostHooks() });
+  it("runs an older web app's localhost navigation in its embedded browser, so it learns no host", async () => {
+    const { agent, allow, browsers } = setup();
     await allow("s1");
-    await allow("s2");
-    await allow("s3");
-    for (const [sessionId, host, markers] of [
-      ["s1", "mac", { hostIsThisMachine: true }],
-      // As the in-app browser reports it, so the relay doesn't remember it as a managed host.
-      ["s2", "devbox", { sshPreviewHost: true }],
-      ["s3", "remote", { trustedRemotePreviewHost: true }],
+    // An older web app sends the session's host; it would take a loaded localhost page as
+    // proof that host is its managed one.
+    const legacy = {
+      hostOptions: { sessionHostProtocol: 1, sourceHostId: "remote-host", rememberedHostId: "m" },
+    };
+    const refused = await agent("s1", "navigate", { url: "http://localhost:3000/", ...legacy });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.unavailable, true, "the relay runs it embedded");
+    assert.match(refused.error, /reload it to open localhost there/);
+    assert.equal(browsers[0]?.sent.filter((m) => m.method === "Page.navigate").length ?? 0, 0);
+    // Its other pages run on the Mac's Chrome; a newer web app's localhost does too.
+    assert.deepEqual(await agent("s1", "navigate", { url: "https://public.example/", ...legacy }), {
+      ok: true,
+    });
+    assert.deepEqual(await agent("s1", "navigate", { url: "http://localhost:3000/" }), {
+      ok: true,
+    });
+  });
+
+  it("opens the Mac's localhost for a remote host's session", async () => {
+    const { agent, allow, browsers } = setup({ resolveHost });
+    await allow("s1");
+    for (const url of [
+      "http://localhost:3000/",
+      "http://127.0.0.1:65151/",
+      "http://[::1]:8080/",
+      "https://fastpass.authenticatorlocalprod.com:65151/",
+      "http://127.0.0.1.nip.io/",
     ]) {
-      // oxlint-disable-next-line no-await-in-loop -- one session at a time
-      const opened = await agent(sessionId, "navigate", {
-        url: "http://localhost:3000/",
-        hostOptions: hostOptions(host),
-      });
-      assert.deepEqual(opened, { ok: true, ...markers }, host);
-      // oxlint-disable-next-line no-await-in-loop -- one session at a time
-      const snapshot = await agent(sessionId, "perform", {
-        action: "snapshot",
-        hostOptions: hostOptions(host),
-      });
-      assert.equal(snapshot.ok, true, host);
+      // oxlint-disable-next-line no-await-in-loop -- one navigation at a time
+      assert.deepEqual(await agent("s1", "navigate", { url, ...remote }), { ok: true }, url);
     }
+    const navigated = browsers[0].sent.filter((m) => m.method === "Page.navigate");
+    assert.equal(navigated.length, 5);
+    const snapshot = await agent("s1", "perform", { action: "snapshot", ...remote });
+    assert.equal(snapshot.ok, true);
+    const opened = await agent("s1", "tabs", {
+      params: { action: "new", url: "http://localhost:4000/" },
+      ...remote,
+    });
+    assert.equal(opened.ok, true, JSON.stringify(opened));
   });
 
-  it("refuses another machine's session the Mac's localhost, recovering as the in-app browser does", async () => {
-    const hooks = localhostHooks();
-    const { agent, allow, browsers } = setup({ localhost: hooks });
+  it("lets an agent tab's page and its worker fetch the Mac's loopback, by address or by a name that resolves only to it", async () => {
+    const { agent, allow, browsers } = setup({ resolveHost });
     await allow("s1");
-    const refused = await agent("s1", "navigate", {
-      url: "http://localhost:3000/",
-      hostOptions: hostOptions("elsewhere"),
-    });
-    assert.equal(refused.ok, false);
-    assert.match(refused.error, /localhost.*Trust the host in Settings, then retry\./);
-    assert.equal(refused.localhostBlocked, undefined, "not passed to the renderer");
-    assert.deepEqual(hooks.calls, ["recover", "ask ssh", "ask trust"]);
-    assert.equal(browsers[0].sent.filter((m) => m.method === "Page.navigate").length, 0);
-    // Other private addresses stay refused even for this Mac's own session.
-    const lan = await agent("s1", "navigate", {
-      url: "http://192.168.1.10/",
-      hostOptions: hostOptions("mac"),
-    });
-    assert.equal(lan.ok, false);
-  });
-
-  it("hands the session's managed-host hints to the in-app recovery and hint, as browserIpc does", async () => {
-    const hooks = localhostHooks();
-    const seen = [];
-    hooks.recoverAgentNavigationForEvent = async (_event, _url, ...hints) => {
-      seen.push(["recover", ...hints.slice(0, 3)]);
-      return false;
-    };
-    hooks.getAgentNavigationHintForEvent = (_event, _url, ...hints) => {
-      seen.push(["hint", ...hints.slice(0, 3)]);
-      return null;
-    };
-    const { agent, allow } = setup({ localhost: hooks });
-    await allow("s1");
-    const refused = await agent("s1", "navigate", {
-      url: "http://localhost:3000/",
-      hostOptions: {
-        ...hostOptions("elsewhere"),
-        rememberedHostId: "managed-1",
-        sourceIsManagedHost: true,
-      },
-    });
-    assert.equal(refused.ok, false);
-    assert.deepEqual(seen, [
-      ["recover", "elsewhere", "managed-1", true],
-      ["hint", "elsewhere", "managed-1", true],
-    ]);
-  });
-
-  it("tells the renderer to check the session's host again once the user allows the preview", async () => {
-    const { agent, allow } = setup({ localhost: localhostHooks({ allowPreview: true }) });
-    await allow("s1");
-    const answer = await agent("s1", "navigate", {
-      url: "http://localhost:3000/",
-      hostOptions: hostOptions("elsewhere"),
-    });
-    assert.equal(answer.ok, false);
-    assert.equal(answer.retryWithFreshHost, true);
-    assert.match(answer.navigationRetryToken, /^[0-9a-f-]{36}$/);
-  });
-
-  it("asks the localhost rule for every request, so a host no longer allowed is refused at once", async () => {
-    const hooks = localhostHooks();
-    let trusted = true;
-    hooks.allowsLocalhost = (_event, context) => trusted && context.hostIsSshPreview === true;
-    const { agent, allow, browsers } = setup({ localhost: hooks });
-    await allow("s1");
-    assert.deepEqual(
-      await agent("s1", "navigate", {
-        url: "http://localhost:3000/",
-        hostOptions: hostOptions("devbox"),
-      }),
-      { ok: true, sshPreviewHost: true },
-    );
+    await agent("s1", "navigate", { url: "https://public.example/", ...remote });
     const [browser] = browsers;
-    const tab = [...browser.targets.values()].find((p) => p.url === "http://localhost:3000/");
-    assert.equal(
-      (await browser.request(tab.targetId, "http://localhost:3000/poll")).method,
-      "Fetch.continueRequest",
-    );
-    // The user removes the host: the page's next request is refused, with no agent action between.
-    trusted = false;
-    assert.equal(
-      (await browser.request(tab.targetId, "http://localhost:3000/poll")).method,
-      "Fetch.failRequest",
-    );
-  });
-
-  it("lets a worker open localhost only for its own origin's pages, and only while they may", async () => {
-    const hooks = localhostHooks();
-    let trusted = true;
-    hooks.allowsLocalhost = (_event, context) => trusted && context.hostIsThisMachine === true;
-    const { agent, allow, browsers } = setup({ localhost: hooks });
-    await allow("s1");
-    await allow("s2");
-    await agent("s1", "navigate", {
-      url: "http://localhost:3000/",
-      hostOptions: hostOptions("mac"),
-    });
-    // Another session's page, which may not open localhost, doesn't change this worker's rule.
-    await agent("s2", "navigate", {
-      url: "https://public.example/",
-      hostOptions: hostOptions("elsewhere"),
-    });
-    const [browser] = browsers;
-    announceWorker(browser, "DEV-SW", { url: "http://localhost:3000/sw.js" });
-    announceWorker(browser, "OTHER-SW", { url: "https://other.example/sw.js" });
+    const tab = [...browser.targets.values()].find((p) => p.url === "https://public.example/");
+    for (const url of [
+      "http://127.0.0.1:65151/probe",
+      "http://localhost:65111/probe",
+      "https://fastpass.authenticatorlocalprod.com:65151/probe",
+      "ws://127.0.0.1:65151/socket",
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one request at a time
+      assert.equal((await browser.request(tab.targetId, url)).method, "Fetch.continueRequest", url);
+    }
+    // Its response from the Mac's loopback leaves the page readable.
+    const snapshot = await agent("s1", "perform", { action: "snapshot", ...remote });
+    assert.equal(snapshot.ok, true);
+    // Its worker's too, and no other private address.
+    announceWorker(browser, "SW", { url: "https://public.example/sw.js" });
     await tick();
     await tick();
-    const ask = async (sid, url) =>
-      (await browser.request(`${sid}-T`, url, { sessionId: sid })).method;
-    assert.equal(await ask("DEV-SW", "http://localhost:3000/api"), "Fetch.continueRequest");
-    assert.equal(
-      await ask("OTHER-SW", "http://localhost:3000/api"),
-      "Fetch.failRequest",
-      "no page of its own",
-    );
-    trusted = false;
-    assert.equal(await ask("DEV-SW", "http://localhost:3000/api"), "Fetch.failRequest", "at once");
+    const ask = async (url) => (await browser.request("SW-T", url, { sessionId: "SW" })).method;
+    assert.equal(await ask("http://127.0.0.1:65151/probe"), "Fetch.continueRequest");
+    assert.equal(await ask("http://192.168.1.1/"), "Fetch.failRequest");
   });
 
-  it("keeps refusing a tab whose previous host's page it couldn't clear", async () => {
-    const { agent, allow, browsers } = setup({ localhost: localhostHooks() });
+  it("refuses other private and metadata addresses, and names that resolve to them", async () => {
+    const { agent, allow, browsers } = setup({ resolveHost });
     await allow("s1");
-    await agent("s1", "navigate", {
-      url: "http://localhost:3000/",
-      hostOptions: hostOptions("mac"),
-    });
+    await agent("s1", "navigate", { url: "https://public.example/", ...remote });
     const [browser] = browsers;
-    browser.failNavigationTo = "about:blank";
-    const moved = await agent("s1", "perform", {
-      action: "snapshot",
-      hostOptions: hostOptions("elsewhere"),
-    });
-    assert.deepEqual(moved, { ok: false, error: "Unable to clear the previous browser page" });
-    const again = await agent("s1", "perform", {
-      action: "snapshot",
-      hostOptions: hostOptions("elsewhere"),
-    });
-    assert.deepEqual(again, {
-      ok: false,
-      error: "The previous browser page is no longer available",
-    });
-    // Its localhost is off meanwhile, whatever the host.
-    const tab = [...browser.targets.values()].find((p) => p.url === "http://localhost:3000/");
-    assert.equal(
-      (await browser.request(tab.targetId, "http://localhost:3000/x")).method,
-      "Fetch.failRequest",
-    );
-    // Once Chrome can clear it, a navigation goes on from the blank page.
-    browser.failNavigationTo = null;
-    assert.deepEqual(
-      await agent("s1", "navigate", {
-        url: "https://public.example/",
-        hostOptions: hostOptions("elsewhere"),
-      }),
-      { ok: true },
-    );
+    const tab = [...browser.targets.values()].find((p) => p.url === "https://public.example/");
+    const refused = [
+      "http://10.0.0.1/",
+      "http://192.168.1.1/",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://10.0.0.1.nip.io/",
+      "http://mixed.example/",
+    ];
+    for (const url of refused) {
+      // oxlint-disable-next-line no-await-in-loop -- one navigation at a time
+      const result = await agent("s1", "navigate", { url, ...remote });
+      assert.equal(result.ok, false, url);
+      // oxlint-disable-next-line no-await-in-loop -- one request at a time
+      assert.equal((await browser.request(tab.targetId, url)).method, "Fetch.failRequest", url);
+    }
+    assert.equal(browser.sent.filter((m) => m.method === "Page.navigate").length, 1);
   });
 
-  it("clears a page from the session's previous host's localhost when its host changes", async () => {
-    const { agent, allow, browsers } = setup({ localhost: localhostHooks() });
+  it("refuses a history move to a private address before Chrome loads it", async () => {
+    const { agent, allow, browsers } = setup();
     await allow("s1");
-    assert.deepEqual(
-      await agent("s1", "navigate", {
-        url: "http://localhost:3000/",
-        hostOptions: hostOptions("mac"),
-      }),
-      { ok: true, hostIsThisMachine: true },
-    );
-    const listTabs = async (host) =>
-      (await agent("s1", "tabs", { params: { action: "list" }, hostOptions: hostOptions(host) }))
-        .data.tabs;
-    assert.equal((await listTabs("mac"))[0].url, "http://localhost:3000/");
-    // Listed under the new host, the previous host's page isn't named either.
-    const [listed] = await listTabs("elsewhere");
-    assert.deepEqual(
-      { url: listed.url, title: listed.title, withheld: listed.withheld },
-      { url: "", title: "", withheld: true },
-    );
-    const moved = await agent("s1", "perform", {
-      action: "snapshot",
-      hostOptions: hostOptions("elsewhere"),
-    });
-    assert.deepEqual(moved, {
-      ok: false,
-      error: "Session host changed; the previous browser page is no longer available",
-    });
-    const blanked = browsers[0].sent.filter(
-      (m) => m.method === "Page.navigate" && m.params.url === "about:blank",
-    );
-    assert.equal(blanked.length, 1);
-    // A navigation goes on from there, under the new host's rule.
-    assert.deepEqual(
-      await agent("s1", "navigate", {
-        url: "https://public.example/",
-        hostOptions: hostOptions("elsewhere"),
-      }),
-      { ok: true },
-    );
-  });
-
-  it("refuses a history move to a page the session may no longer open, before Chrome loads it", async () => {
-    const hooks = localhostHooks();
-    let trusted = true;
-    hooks.allowsLocalhost = (_event, context) => trusted && context.hostIsSshPreview === true;
-    const { agent, allow, browsers } = setup({ localhost: hooks });
-    await allow("s1");
-    const devbox = { hostOptions: hostOptions("devbox") };
-    await agent("s1", "navigate", { url: "http://localhost:3000/", ...devbox });
-    await agent("s1", "navigate", { url: "https://public.example/", ...devbox });
+    await agent("s1", "navigate", { url: "https://public.example/" });
     const [browser] = browsers;
-    const historyMoves = () =>
-      browser.sent.filter((m) => ["Page.navigateToHistoryEntry", "Page.reload"].includes(m.method))
-        .length;
-    trusted = false;
-    const back = await agent("s1", "perform", { action: "go_back", ...devbox });
-    assert.equal(back.ok, false);
-    assert.match(back.error, /localhost/);
-    assert.equal(historyMoves(), 0, "Chrome was never asked");
-    // Allowed, it goes back; then a reload of that page is refused once it no longer is.
-    trusted = true;
-    const allowed = await agent("s1", "perform", { action: "go_back", ...devbox });
-    assert.equal(allowed.ok, true);
-    assert.equal(JSON.parse(allowed.result).url, "http://localhost:3000/");
-    trusted = false;
-    const reload = await agent("s1", "perform", { action: "reload", ...devbox });
-    assert.equal(reload.ok, false);
-    assert.equal(historyMoves(), 1);
+    const page = [...browser.targets.values()].find((p) => p.url === "https://public.example/");
+    // An entry Chrome holds that the agent never loaded, ahead of the current one.
+    page.history.push({ id: page.history.length + 1, url: "http://10.0.0.1/admin", title: "" });
+    const forward = await agent("s1", "perform", { action: "go_forward" });
+    assert.equal(forward.ok, false);
+    assert.match(forward.error, /blocked/);
+    assert.equal(
+      browser.sent.filter((m) => m.method === "Page.navigateToHistoryEntry").length,
+      0,
+      "Chrome was never asked",
+    );
   });
 });
 
@@ -1359,6 +1232,81 @@ describe("macChrome agent — page data only from a document the agent may read"
         `${name}: ${JSON.stringify(result)}`,
       );
     }
+  });
+
+  it("withholds what a read found when the page changed more than once during it", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const read = (navigations) => {
+      browser.evaluate = (expression, page) => {
+        // The snapshot's script, during which the page goes elsewhere.
+        if (expression.includes("__omni_snapshot_id__")) {
+          for (const url of navigations) browser.navigateTo(page, url);
+        }
+        return { result: { type: "string", value: JSON.stringify({ tree: SECRET }) } };
+      };
+      return agent("s1", "perform", { action: "snapshot" });
+    };
+    // Once: the documents before and after are both checked, and readable.
+    const once = await read(["https://second.example/"]);
+    assert.equal(once.ok, true, JSON.stringify(once));
+    // Twice: the one in between was never checked, whatever shape its answer takes (a page's
+    // script can make the snapshot's answer look like a bare acknowledgement).
+    browser.evaluate = (expression, page) => {
+      if (expression.includes("__omni_snapshot_id__")) {
+        browser.navigateTo(page, "https://public.example/w");
+        browser.navigateTo(page, "https://second.example/b2");
+      }
+      return { result: { type: "string", value: JSON.stringify({ ok: SECRET }) } };
+    };
+    const disguised = await agent("s1", "perform", { action: "snapshot" });
+    assert.equal(disguised.ok, false);
+    assert.equal(JSON.stringify(disguised).includes(SECRET), false);
+    // Even an exact acknowledgement from a page script is the page's: the action decides.
+    browser.evaluate = (expression, page) => {
+      if (expression.includes("__omni_snapshot_id__")) {
+        browser.navigateTo(page, "https://public.example/w3");
+        browser.navigateTo(page, "https://second.example/b3");
+      }
+      return { result: { type: "string", value: '{"ok":true}' } };
+    };
+    assert.equal((await agent("s1", "perform", { action: "snapshot" })).ok, false);
+    const twice = await read(["https://public.example/a", "https://second.example/b"]);
+    assert.deepEqual(twice, {
+      ok: false,
+      error:
+        "the page changed more than once while the action read it; take a snapshot to see where it is",
+    });
+  });
+
+  it("keeps an action done when the page changed twice after it, its result saying nothing of the page", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const page = [...browser.targets.values()].find((p) => p.url === "https://public.example/");
+    const handle = browser.handle.bind(browser);
+    let redirected = false;
+    browser.handle = (message) => {
+      // The key goes in; the page goes to one page, then by script to another.
+      if (
+        !redirected &&
+        message.method === "Input.dispatchKeyEvent" &&
+        message.params.type === "keyUp"
+      ) {
+        redirected = true;
+        const answer = handle(message);
+        browser.navigateTo(page, "https://public.example/next");
+        browser.navigateTo(page, "https://second.example/landed");
+        return answer;
+      }
+      return handle(message);
+    };
+    const pressed = await agent("s1", "perform", { action: "press_key", params: { key: "a" } });
+    assert.ok(redirected);
+    assert.deepEqual(pressed, { ok: true, result: '{"ok":true}' });
   });
 
   it("refuses a history move that loads a withheld page, naming nothing of it", async () => {
@@ -1571,39 +1519,79 @@ describe("macChrome agent — a step's guard, checked as each command goes out",
     assert.equal(sentOf(browsers[0], "Target.createTarget").length, before);
   });
 
-  it("sends no localhost retry revoked while the user's recovery dialog was open", async () => {
-    let answer;
-    const answered = new Promise((resolve) => {
-      answer = resolve;
-    });
-    let recovered = false;
-    let asking = false;
-    const localhost = {
-      getAgentContextForEvent: (_event, opts) => ({ sourceHostId: opts?.sourceHostId ?? null }),
-      allowsLocalhost: () => recovered,
-      recoverAgentNavigationForEvent: async () => {
-        asking = true;
-        await answered;
-        recovered = true;
-        return true;
-      },
-    };
-    const { agent, allow, invoke, browsers } = setup({ localhost });
+  it("still lets go of a key the step pressed when it's revoked mid-input, and presses nothing more", async () => {
+    const { agent, allow, invoke, browsers } = setup();
     await allow("s1");
     await agent("s1", "navigate", { url: "https://public.example/" });
-    const pending = agent("s1", "navigate", {
-      url: "http://localhost:3000/",
-      hostOptions: { sourceHostId: "elsewhere" },
-    });
-    await until(() => asking);
+    const [browser] = browsers;
+    const shiftDown = (params) => params.type === "rawKeyDown" && params.key === "Shift";
+    const release = browser.holdNext("Input.dispatchKeyEvent", shiftDown);
+    const pending = agent("s1", "perform", { action: "press_key", params: { key: "Shift+a" } });
+    await until(() => !browser.held.has("Input.dispatchKeyEvent"));
     await revoke(invoke);
-    answer();
+    const before = browser.sent.length;
+    release();
     assert.deepEqual(await pending, { ok: false, error: NO_CONSENT });
+    const after = browser.sent.slice(before).filter((m) => m.method.startsWith("Input."));
+    assert.ok(
+      after.some((m) => m.params.type === "keyUp" && m.params.key === "Shift"),
+      JSON.stringify(after.map((m) => m.params)),
+    );
     assert.equal(
-      browsers[0].sent.some(
-        (m) => m.method === "Page.navigate" && m.params.url.includes("localhost"),
-      ),
+      after.some((m) => m.params.key === "a" && m.params.type !== "keyUp"),
       false,
+      "the key itself is never pressed",
+    );
+    // A release of what the step never pressed is still refused.
+    assert.equal(
+      after.filter((m) => m.params.type === "keyUp" && m.params.key !== "Shift").length,
+      0,
+    );
+  });
+
+  it("lets go only of what the step still holds: a released key or button is the step's no more", async () => {
+    const browser = new FakeCdpBrowser();
+    const connection = new CdpConnection(browser.transport());
+    let refusal = null;
+    const mouse = (type) =>
+      connection.send("Input.dispatchMouseEvent", {
+        type,
+        x: 1,
+        y: 1,
+        button: "left",
+        clickCount: 1,
+      });
+    await runStep(
+      () => refusal,
+      async () => {
+        // A first click, pressed and released; then the step is revoked before its second.
+        await mouse("mousePressed");
+        await mouse("mouseReleased");
+        refusal = NO_CONSENT;
+        await assert.rejects(mouse("mousePressed"), { message: NO_CONSENT });
+        // The cleanup's release for that refused press: nothing of the step's is held.
+        await assert.rejects(mouse("mouseReleased"), { message: NO_CONSENT });
+      },
+    );
+    assert.deepEqual(
+      browser.sent.filter((m) => m.method === "Input.dispatchMouseEvent").map((m) => m.params.type),
+      ["mousePressed", "mouseReleased"],
+    );
+    // A release Chrome failed leaves the hold, for the cleanup to release again.
+    refusal = null;
+    browser.failOnce.add("Input.dispatchKeyEvent");
+    const key = (type) =>
+      connection.send("Input.dispatchKeyEvent", { type, key: "Shift", code: "ShiftLeft" });
+    await runStep(
+      () => refusal,
+      async () => {
+        await key("rawKeyDown").catch(() => {});
+        await key("rawKeyDown");
+        browser.failOnce.add("Input.dispatchKeyEvent");
+        await assert.rejects(key("keyUp"));
+        refusal = NO_CONSENT;
+        await key("keyUp");
+      },
     );
   });
 
@@ -1637,6 +1625,7 @@ describe("macChrome agent — a step's guard, checked as each command goes out",
       [
         "Browser.getVersion",
         "Browser.setDownloadBehavior",
+        "Browser.setPermission",
         "Fetch.continueRequest",
         "Fetch.enable",
         "Fetch.failRequest",
@@ -1649,6 +1638,7 @@ describe("macChrome agent — a step's guard, checked as each command goes out",
         "Page.getNavigationHistory",
         "Page.handleJavaScriptDialog",
         "Runtime.enable",
+        "Runtime.releaseObjectGroup",
         "ServiceWorker.enable",
         "ServiceWorker.stopAllWorkers",
         "ServiceWorker.stopWorker",

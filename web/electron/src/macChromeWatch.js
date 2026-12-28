@@ -4,8 +4,9 @@
 // the Mac's own network vantage point, by the in-app browser's rules
 // (browserViewRegistry.js), whose policy functions it calls. It fails closed:
 // - every request waits for the policy (browserUrlPolicy.js) before Chrome
-//   sends it: never private networks, and localhost only where the session's
-//   host may open it, as in the in-app browser (`setAllowLocalhost`);
+//   sends it: never private networks. The Mac's own loopback is always allowed
+//   (`allowLoopback`): a loopback name or address, or a name that resolves
+//   only to loopback, whichever host the session runs on;
 // - a frame or worker it can't hold is never resumed, and while it lives the
 //   page is not shown to the agent;
 // - a page Chrome fetched anything for from an address the policy refuses (a
@@ -15,7 +16,7 @@
 //   response reports where Chrome connected for it.
 //
 // Accepted residuals, for which it relies on Chrome's Local Network Access
-// checks (a public page can't reach private or local addresses without them):
+// checks (a public page can't reach private addresses without them):
 // - a WebSocket isn't interceptable, so one to a refused address is only
 //   detected (its page is withheld), not prevented;
 // - a DNS answer that changes between the check and the connection;
@@ -36,6 +37,7 @@ const {
   isDirectOnly,
   isLocalhostSubdomain,
   isProxyAddress,
+  relativeHostname,
 } = require("./browserUrlPolicy");
 const { withTimeout } = require("./withTimeout");
 
@@ -85,10 +87,9 @@ async function directLocalhostRoute(url, hostname, resolveProxy) {
 
 /**
  * The policy's verdict for a request to `url`, from the Mac's own name resolution, as the
- * in-app browser judges its agent views' requests: localhost only where the session's host
- * may use it (`allowLocalhost`).
+ * in-app browser judges its agent views' requests, but with the Mac's loopback allowed.
  */
-async function requestVerdict(url, { resolveHost, resolveProxy, allowLocalhost = false } = {}) {
+async function requestVerdict(url, { resolveHost, resolveProxy } = {}) {
   const protocol = protocolOf(url);
   if (LOCAL_SCHEMES.has(protocol)) return { ok: true };
   if (protocol !== "http:" && protocol !== "https:" && protocol !== "ws:" && protocol !== "wss:") {
@@ -98,11 +99,12 @@ async function requestVerdict(url, { resolveHost, resolveProxy, allowLocalhost =
   const hostname = hostnameOf(httpUrl);
   const tooLong = `navigation blocked: checking "${hostname}" took too long`;
   const verdict = await withTimeout(
-    checkAgentNavigation(httpUrl, { allowLocalhost, ...(resolveHost ? { resolveHost } : {}) }),
+    checkAgentNavigation(httpUrl, { allowLoopback: true, ...(resolveHost ? { resolveHost } : {}) }),
     VERDICT_TIMEOUT_MS,
     tooLong,
   ).catch((error) => ({ ok: false, error: error.message }));
-  if (verdict.ok && isLocalhostSubdomain(hostname)) {
+  // "app.localhost." is "app.localhost", whose route must be direct too.
+  if (verdict.ok && isLocalhostSubdomain(relativeHostname(hostname))) {
     return directLocalhostRoute(url, hostname, resolveProxy);
   }
   return verdict;
@@ -126,22 +128,19 @@ async function answerPausedRequest(send, { requestId, request }, verdictFor) {
  * Whether what came in `response` may reach the agent, by where Chrome connected for it, as
  * the in-app browser judges its agent views' responses: a response without an address is
  * refused (Chrome's own redirects, an HSTS upgrade, carry nothing and are judged by URL),
- * localhost only where allowed and `*.localhost` only on a direct route, and a proxy's own
- * address is allowed.
+ * loopback is allowed and `*.localhost` only on a direct route, and a proxy's own address is
+ * allowed.
  */
-async function responseVerdict(
-  response,
-  { hop = false, resolveProxy, resolveHost, allowLocalhost = false } = {},
-) {
+async function responseVerdict(response, { hop = false, resolveProxy, resolveHost } = {}) {
   const url = String(response?.url ?? "");
   const ip = response?.remoteIPAddress || null;
   const hostname = hostnameOf(url);
-  const localhostSubdomain = isLocalhostSubdomain(hostname);
+  const localhostSubdomain = isLocalhostSubdomain(relativeHostname(hostname));
   let verdict =
     hop && !ip && isInternalRedirect(response)
-      ? isAgentNavigationAllowed(url, { allowLocalhost })
-      : isAgentConnectionAllowed(url, ip, { allowLocalhost });
-  if (verdict.ok && allowLocalhost && localhostSubdomain) {
+      ? isAgentNavigationAllowed(url, { allowLoopback: true })
+      : isAgentConnectionAllowed(url, ip, { allowLoopback: true });
+  if (verdict.ok && localhostSubdomain) {
     verdict = await directLocalhostRoute(url, hostname, resolveProxy);
   }
   // A proxy would resolve `*.localhost` on its own network, so those must connect to loopback.
@@ -169,17 +168,10 @@ async function responseVerdict(
 async function guardBrowserWorker(
   connection,
   { sessionId, targetInfo = {}, waitingForDebugger = false },
-  {
-    resolveHost,
-    resolveProxy,
-    allowLocalhost = () => false,
-    onRefused = () => {},
-    log = () => {},
-  } = {},
+  { resolveHost, resolveProxy, onRefused = () => {}, log = () => {} } = {},
 ) {
   const send = (method, params) => connection.send(method, params, { sessionId });
-  // Asked per request: whether every agent tab may open localhost now.
-  const policy = () => ({ resolveHost, resolveProxy, allowLocalhost: allowLocalhost() === true });
+  const policy = () => ({ resolveHost, resolveProxy });
   const kind = targetInfo.type ?? "worker";
   let refused = false;
   const refuse = (error) => {
@@ -265,9 +257,6 @@ class MacChromeWatch {
     this.resolveProxy = resolveProxy;
     this.now = now;
     this.log = log;
-    // Whether the session's host may open localhost now, as the in-app browser decides it:
-    // asked for every request and response, so a host no longer allowed is refused at once.
-    this.allowsLocalhost = () => false;
     this.verdicts = new Map();
     this.documents = new Map();
     this.mainFrameId = null;
@@ -359,26 +348,8 @@ class MacChromeWatch {
     return false;
   }
 
-  /** Follow the session's localhost rule: a function asked live, or a fixed answer. */
-  setAllowLocalhost(allowsLocalhost) {
-    this.allowsLocalhost =
-      typeof allowsLocalhost === "function" ? allowsLocalhost : () => allowsLocalhost === true;
-  }
-
-  localhostAllowed() {
-    try {
-      return this.allowsLocalhost() === true;
-    } catch {
-      return false;
-    }
-  }
-
   policy() {
-    return {
-      resolveHost: this.resolveHost,
-      resolveProxy: this.resolveProxy,
-      allowLocalhost: this.localhostAllowed(),
-    };
+    return { resolveHost: this.resolveHost, resolveProxy: this.resolveProxy };
   }
 
   /** The policy's verdict for a URL, reused per origin for a while. */
@@ -388,8 +359,7 @@ class MacChromeWatch {
       return requestVerdict(url, this.policy());
     }
     const policy = this.policy();
-    // Kept per answer too: a host that may no longer open localhost gets no old verdict.
-    const key = `${policy.allowLocalhost ? "localhost" : "public"}|${new URL(url.replace(/^ws/i, "http")).origin}`;
+    const key = new URL(url.replace(/^ws/i, "http")).origin;
     const cached = this.verdicts.get(key);
     if (cached && this.now() - cached.at < VERDICT_TTL_MS) return cached.verdict;
     const verdict = await requestVerdict(url, policy);

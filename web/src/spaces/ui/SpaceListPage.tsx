@@ -2,6 +2,7 @@
  * Space page (`/space`): the viewer's spaces and those shared with them, laid out like the
  * Automations page. New opens the New space dialog; a row opens its space full screen.
  */
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { toast } from "sonner";
 import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
@@ -380,6 +381,7 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
 }
 
 export function SpaceListPage() {
+  useDocumentTitle("Spaces");
   const spaces = useSpaces();
   // A row's space opens beside a session, which must list it before the page moves there.
   useLinkedSpacesSync();

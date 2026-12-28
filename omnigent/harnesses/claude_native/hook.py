@@ -27,6 +27,7 @@ from omnigent.harnesses.claude_native.bridge import (
     CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
     _offset_after_last_main_reply,
     approval_wait_marker_path,
+    declined_project_mcp_warning,
     hold_approval_wait_marker,
     read_active_session_id,
     read_bridge_id,
@@ -44,6 +45,7 @@ from omnigent.native.elicitation_reattach import (
     HELD_POLL_READ_TIMEOUT_S,
     PRE_RESOLVED_ELICITATION_TTL_S,
 )
+from omnigent.util.json_serialization import json_value_is_unencodable
 
 # The observer path (the default, most frequent invocation — Claude blocks
 # on it per Stop/UserPromptSubmit/TaskCreated/...) must not pay the
@@ -277,10 +279,20 @@ def record_hook_payload(
             f"omnigent claude hook: failed to record hook: {exc}",
             file=sys.stderr if diagnostics is None else diagnostics,
         )
+    if payload.get("hook_event_name") != "SessionStart":
+        return None
+    # Claude Code shows a SessionStart systemMessage in the terminal, the only channel a daemon
+    # launch has.
+    notices: list[str] = []
     url = _conversation_url_for_active_session(bridge_dir, conversation_url)
-    if url and payload.get("hook_event_name") == "SessionStart":
-        return {"systemMessage": f"Open this session in Omnigent: {url}"}
-    return None
+    if url:
+        notices.append(f"Open this session in Omnigent: {url}")
+    declined = declined_project_mcp_warning(bridge_dir)
+    if declined:
+        notices.append(declined)
+    if not notices:
+        return None
+    return {"systemMessage": "\n".join(notices)}
 
 
 def _annotate_resume_session_context(bridge_dir: Path, payload: dict[str, object]) -> None:
@@ -651,6 +663,18 @@ def _create_fork_replacement_session(
     new_session_id = forked.get("id")
     if not isinstance(new_session_id, str) or not new_session_id:
         raise RuntimeError("fork replacement session response did not include id")
+
+    # The fork may carry no bridge id; without the live terminal's, binding the
+    # runner launches a second Claude beside it and the transfer is refused.
+    from omnigent.server_rejection import send_waiting_out_rate_limits
+
+    label_resp = send_waiting_out_rate_limits(
+        lambda: client.patch(
+            f"{ap_server_url}/v1/sessions/{url_component(new_session_id)}",
+            json={"labels": {BRIDGE_ID_LABEL_KEY: read_bridge_id(bridge_dir) or old_session_id}},
+        )
+    )
+    label_resp.raise_for_status()
 
     if isinstance(runner_id, str) and runner_id:
         bind_resp = client.patch(
@@ -1114,11 +1138,8 @@ def _payload_is_unencodable(payload: object) -> bool:
     :returns: ``True`` for a lone surrogate such as ``"\\ud800"`` or a
         non-finite number such as ``NaN`` anywhere in it.
     """
-    try:
-        json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except (UnicodeEncodeError, ValueError):
-        return True
-    return False
+    # Shared with the relay, so both routes refuse the same pre-execution input.
+    return json_value_is_unencodable(payload)
 
 
 def _main_permission_request(argv: list[str]) -> int:
@@ -1342,7 +1363,11 @@ def _main_evaluate_policy(argv: list[str]) -> int:
             sys.stdout.write(json.dumps(out))
         return 0
 
-    if _payload_is_unencodable(payload):
+    # Result-phase events go on to post_evaluate_with_retry, which replaces lone surrogates,
+    # so tool_result policies and state updates still see the result. Pre-execution input
+    # that cannot be sent faithfully is denied here. Judged on the request, not the hook
+    # payload: string arguments are decoded into it, and it drops fields such as transcript_path.
+    if hook_event in ("PreToolUse", "UserPromptSubmit") and _payload_is_unencodable(eval_request):
         # Deny rather than ask: asking falls back to Claude Code's terminal prompt.
         out = fail_closed_hook_output(hook_event, "tool input cannot be encoded")
         if out is not None:

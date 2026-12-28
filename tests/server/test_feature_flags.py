@@ -28,6 +28,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
 
     assert flags.enabled_features == frozenset(
         {
+            Feature.AUTOMATION_RANDOM_MINUTE,
             Feature.AUTOMATIONS,
             Feature.AUTOMATIONS_V2,
             Feature.CLAUDE_OSC_STATUS,
@@ -62,12 +63,14 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "grid_sessions_display_ui": True,
         "automations_v2": True,
         "automation_run_history_chart": False,
+        "automation_random_minute": True,
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": True,
         "sidebar_owner_filter_all_default": False,
         "chat_composer_codemirror": False,
         "workflows": True,
         "session_overview": False,
+        "side_chat_anchors": False,
         "project_kanban": True,
         "vega_lite_charts": False,
         "project_repository_creation": True,
@@ -79,6 +82,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "codex_plan_at_launch": True,
         "workspace_direct_access": False,
         "workspace_api_server_access": False,
+        "main_session": False,
         "floating_composer": False,
         "factory_home_ideas": False,
         "chrome_browser": False,
@@ -87,6 +91,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "reduced_ui_polling": True,
         "pull_requests_v2": False,
         "pull_request_open_in_omnigent": False,
+        "pull_request_metadata_sdk": False,
         "factory": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
@@ -102,6 +107,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
     assert flags.enabled(Feature.USAGE_PAGE)
     assert flags.enabled(Feature.HARNESS_INSTALL)
     assert flags.enabled_names() == (
+        "automation_random_minute",
         "automations",
         "automations_v2",
         "claude_osc_status",
@@ -139,6 +145,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
 @pytest.mark.parametrize(
     "feature",
     [
+        "automation_random_minute",
         "automations",
         "automations_v2",
         "claude_osc_status",
@@ -164,6 +171,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
     flags = resolve_feature_flags({FEATURES_ENV_VAR: f"usage_page,{features}"})
 
     assert set(flags.enabled_names()) == {
+        "automation_random_minute",
         "automations",
         "automations_v2",
         "claude_osc_status",
@@ -194,6 +202,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     flags = resolve_feature_flags({FEATURES_ENV_VAR: f"{feature},-{feature}"})
 
     assert flags.enabled_names() == (
+        "automation_random_minute",
         "automations",
         "automations_v2",
         "claude_osc_status",
@@ -223,6 +232,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     [
         "custom_agents_settings_ui",
         "-custom_agents_settings_ui",
+        "daytona_snapshot_reactivation",
         "floating_panes",
         "-floating_panes",
         "gadgets",
@@ -265,6 +275,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
     assert flags.enabled(Feature.CANVAS)
     assert flags.frontend_dict()["canvas"] is True
     assert flags.enabled_names() == (
+        "automation_random_minute",
         "automations",
         "automations_v2",
         "canvas",
@@ -472,6 +483,14 @@ def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
 @pytest.mark.parametrize(
     ("feature", "override", "enabled", "intent"),
     [
+        (Feature.FACTORY_AGENT_ROLE_MENTIONS, "", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_AGENT_ROLE_MENTIONS, "factory", True, FeatureIntent.AUTOMATIC),
+        (
+            Feature.FACTORY_AGENT_ROLE_MENTIONS,
+            "factory,-factory_agent_role_mentions",
+            False,
+            FeatureIntent.OFF,
+        ),
         (Feature.FACTORY_DIGEST_WRITES, "", False, FeatureIntent.AUTOMATIC),
         (Feature.FACTORY_DIGEST_WRITES, "factory", True, FeatureIntent.AUTOMATIC),
         (
@@ -482,6 +501,14 @@ def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
         ),
         (Feature.FACTORY_DIGEST_WRITES, "factory_digest_writes", True, FeatureIntent.ON),
         (Feature.FACTORY_DIGEST_WRITES, "factory,-factory", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_UNDELIVERED_NOTICES, "", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_UNDELIVERED_NOTICES, "factory", False, FeatureIntent.AUTOMATIC),
+        (
+            Feature.FACTORY_UNDELIVERED_NOTICES,
+            "factory_undelivered_notices",
+            True,
+            FeatureIntent.ON,
+        ),
         (Feature.FACTORY_OUTBOX_ELECTION, "", False, FeatureIntent.AUTOMATIC),
         (Feature.FACTORY_OUTBOX_ELECTION, "factory", False, FeatureIntent.AUTOMATIC),
         (Feature.FACTORY_OUTBOX_ELECTION, "factory_outbox_election", True, FeatureIntent.ON),
@@ -676,12 +703,33 @@ def test_the_etag_reads_stamp_is_off_unless_turned_on(monkeypatch: pytest.Monkey
     assert feature_flags.github_etag_reads_stamp() is False
 
 
+def test_the_working_copy_snapshot_stamp_is_off_unless_turned_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import feature_flags
+
+    assert feature_flags.working_copy_snapshot_stamp() is None
+    for environ, stamp in [({}, False), ({FEATURES_ENV_VAR: "working_copy_snapshot"}, True)]:
+        flags = resolve_feature_flags(environ)
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda flags=flags: flags)
+        assert feature_flags.working_copy_snapshot_stamp() is stamp
+
+    def failing() -> FeatureFlags:
+        raise RuntimeError("rollout service down")
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
+    assert feature_flags.working_copy_snapshot_stamp() is False
+
+
 def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:
     gates = {
         Feature.KMS_ENVELOPE_WRITES: feature_flags.kms_envelope_writes_enabled,
         Feature.IMPORT_PROGRESS: feature_flags.import_progress_enabled,
         Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,
         Feature.IMPORT_SKIP_KNOWN: feature_flags.import_skip_known_enabled,
+        Feature.BOUNDED_STORE_READS: feature_flags.bounded_store_reads_enabled,
+        Feature.SPACE_OPERATION_HISTORY: feature_flags.space_operation_history_enabled,
+        Feature.MANAGED_RESUME_SINGLE_FLIGHT: feature_flags.managed_resume_single_flight_enabled,
     }
     definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
     for feature in gates:

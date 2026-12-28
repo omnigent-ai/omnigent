@@ -43,6 +43,8 @@ def _decision(tool: str, **policy_arguments: Any) -> str:
         # What native Codex's hook reports for its shell.
         ("files_and_shell", "exec_command"),
         ("files_and_shell", "write_stdin"),
+        # The file write goose and qwen delegate to Omnigent over ACP.
+        ("files_and_shell", "write_text_file"),
         ("web", "WebFetch"),
         ("web", "web_search"),
         ("slack", "mcp__slack__slack_read_api_call"),

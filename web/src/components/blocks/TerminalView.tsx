@@ -177,9 +177,11 @@ interface TerminalViewProps {
   active?: boolean;
   /**
    * Whether the terminal is on screen, holding the keyboard or not: a split's other panes
-   * are shown but not active. Drops bind to a shown terminal. Defaults to ``active``.
+   * are shown but not active. Defaults to ``active``.
    */
   shown?: boolean;
+  /** Whether a file dropped on the terminal is taken, as on a grid's unselected cell. Defaults to ``shown``. */
+  takesDrops?: boolean;
   /**
    * Whether the terminal grabs keyboard focus when its WS connects. Defaults
    * to ``active`` — a foreground surface claims the keyboard as it comes up.
@@ -231,6 +233,7 @@ export function TerminalView({
   resumeGeneration,
   active = true,
   shown = active,
+  takesDrops = shown,
   focusOnConnect = active,
   directAttachUrl,
 }: TerminalViewProps) {
@@ -251,6 +254,15 @@ export function TerminalView({
     return true;
   }, []);
   const [state, setState] = useState<ConnectionState>({ kind: "connecting" });
+  // The connection state belongs to the session and terminal that produced it.
+  // A retarget resets it during render, so no effect sees the new target paired
+  // with the old target's close (a stale 4400 would mark the new host keyless).
+  const connectionTarget = `${sessionId}:${terminalId}`;
+  const [stateTarget, setStateTarget] = useState(connectionTarget);
+  if (stateTarget !== connectionTarget) {
+    setStateTarget(connectionTarget);
+    setState({ kind: "connecting" });
+  }
   const commandDrafts = useContext(ShellCommandDraftContext);
   const draftKey = `${sessionId}:${terminalId}`;
   const draft = commandDrafts?.drafts[draftKey];
@@ -360,8 +372,8 @@ export function TerminalView({
   onInputRef.current = onInput;
   const activeRef = useRef(active);
   activeRef.current = active;
-  const shownRef = useRef(shown);
-  shownRef.current = shown;
+  const takesDropsRef = useRef(takesDrops);
+  takesDropsRef.current = takesDrops;
   const focusOnConnectRef = useRef(focusOnConnect);
   focusOnConnectRef.current = focusOnConnect;
   useEffect(() => {
@@ -394,6 +406,11 @@ export function TerminalView({
   // 4400 wrong-replica close. If keyless still fails with 4400, the host is
   // genuinely unreachable — stop retrying.
   const keylessRef = useRef(false);
+  // Reset this view's keyless fallback on a retarget, before the deferred attach
+  // reads it. The shared host-level keyless mark is kept.
+  useLayoutEffect(() => {
+    keylessRef.current = false;
+  }, [sessionId, terminalId]);
   // Bumped by every attach so an in-flight attach can tell it has been
   // superseded — a ref callback can re-run for the *same* node, which
   // leaves no other way to retire the previous attempt's async work.
@@ -826,8 +843,8 @@ export function TerminalView({
     const session = sessionRef.current;
     const sessionHostId = getSessionHost(sessionId) ?? null;
     if (!session) return null;
-    // Shown is enough: a drop on a split's unfocused pane is meant for that pane.
-    if (!shownRef.current || stateRef.current.kind !== "connected" || readOnlyRef.current) {
+    // takesDrops, not focus: a drop on an unfocused pane or unselected grid cell is meant for it.
+    if (!takesDropsRef.current || stateRef.current.kind !== "connected" || readOnlyRef.current) {
       return null;
     }
     const generation = attachGenerationRef.current;
@@ -840,7 +857,7 @@ export function TerminalView({
       // Only this session's terminal: the server and its runner check that again.
       send: (file, guard) => sendTerminalFile(sessionId, terminalId, file, guard),
       isCurrent: () =>
-        shownRef.current &&
+        takesDropsRef.current &&
         sessionRef.current === session &&
         attachGenerationRef.current === generation &&
         stateRef.current.kind === "connected" &&

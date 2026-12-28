@@ -124,6 +124,18 @@ describe("ErrorBanner", () => {
     expect(screen.queryByText("Expand for details")).toBeNull();
   });
 
+  it("offers to resume a session whose terminal the host's process limit killed", () => {
+    render(
+      <ErrorBanner
+        message="The host ran out of processes"
+        source="execution"
+        code="host_process_limit"
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Resume session" })).toBeInTheDocument();
+  });
+
   it("offers Retry for a send refused while the sandbox started, but not on the chat's hold notice", () => {
     const { unmount } = render(
       <ErrorBanner
@@ -315,6 +327,10 @@ describe("ErrorBanner", () => {
     ["agent_startup_pending", "The agent is still starting in the session terminal."],
     ["codex_thread_not_started", "Codex stopped before it could start, so this turn never ran."],
     [
+      "host_process_limit",
+      "The agent stopped because the host ran out of processes, so this turn never ran.",
+    ],
+    [
       "transient_upstream_error",
       "The model service hit a temporary error mid-response; retrying usually continues the turn.",
     ],
@@ -326,6 +342,11 @@ describe("ErrorBanner", () => {
       "codex_provider_auth_failed",
       "Codex couldn't get a token from the model provider's sign-in command on the host.",
     ],
+    [
+      "provider_auth_failed",
+      "The model provider didn't accept the agent's credentials. Sign in again on the host, then retry.",
+    ],
+    ["provider_invalid_request", "The model provider rejected a request as invalid."],
     [
       "content_policy_refusal",
       "The model's safeguards refused this message. Start a new session and rephrase it without the flagged content.",
@@ -561,6 +582,19 @@ describe("ErrorBanner", () => {
     );
   });
 
+  it("names a refused Claude Code message in the headline", () => {
+    render(
+      <ErrorBanner
+        message="inner executor error: Answer the pending Claude question or permission request before sending a message."
+        source="harness"
+        code="claude_prompt_pending"
+      />,
+    );
+    expect(screen.getByTestId("error-headline")).toHaveTextContent(
+      "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal.",
+    );
+  });
+
   it("dismisses only the visible banner", () => {
     render(
       <div>
@@ -670,6 +704,14 @@ describe("ErrorBanner", () => {
   it.each([
     { code: "context_length_exceeded", message: "The conversation is too long." },
     { code: "content_policy_refusal", message: "The model's safeguards blocked this message." },
+    {
+      code: "provider_auth_failed",
+      message: "Your apiKeyHelper script is failing. Run /status to see the script's error output.",
+    },
+    {
+      code: "provider_invalid_request",
+      message: "default_model: Extra inputs are not permitted",
+    },
   ])("does not invent retry for the $code variant", ({ code, message }) => {
     render(<ErrorBanner message={message} source="llm" code={code} onRetry={vi.fn()} />);
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();

@@ -65,3 +65,25 @@ def test_native_message_phase_survives_snapshot_serialization() -> None:
         data=parsed.data,
     )
     assert persisted.to_api_dict()["phase"] == "commentary"
+
+
+def test_cancelled_tool_output_survives_snapshot_serialization() -> None:
+    parsed = _parse_external_conversation_item(
+        SessionEventInput(
+            type="external_conversation_item",
+            data={
+                "item_type": "function_call_output",
+                "item_data": {"call_id": "call_1", "output": "Interrupted", "cancelled": True},
+                "response_id": "turn_1",
+            },
+        )
+    )
+    persisted = ConversationItem(
+        id="item_1",
+        type=parsed.type,
+        status="completed",
+        response_id=parsed.response_id,
+        created_at=1,
+        data=parsed.data,
+    )
+    assert persisted.to_api_dict()["cancelled"] is True

@@ -242,6 +242,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 // here so exact create-POST call-count assertions only observe the POST.
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   useBrainHarnessLabels: () => ({
     "claude-sdk": "Claude SDK",
     codex: "Codex",
@@ -1217,6 +1219,25 @@ describe("NewChatLandingScreen in the floating panel", () => {
     expect(screen.getByTestId("new-chat-landing-submit")).not.toHaveAttribute("aria-keyshortcuts");
     typeMessage("/");
     expect(await screen.findByTestId("slash-command-menu")).toHaveClass("bottom-full");
+  });
+
+  it("keeps the file input laid out inside the + trigger's wrapper, invisible and out of the way", async () => {
+    renderLanding([]);
+    const trigger = screen.getByTestId("new-chat-landing-attach");
+    const input = screen.getByTestId("new-chat-landing-file-input");
+    expect(input).not.toHaveClass("hidden");
+    expect(input).not.toHaveAttribute("hidden");
+    expect(input).toHaveClass("absolute", "inset-0", "opacity-0", "pointer-events-none");
+    expect(input).toHaveAttribute("tabindex", "-1");
+    expect(input).toHaveAttribute("aria-hidden", "true");
+    expect(input.parentElement).toHaveClass("relative");
+    expect(input.parentElement).toContainElement(trigger);
+
+    const clicked = vi.fn();
+    input.addEventListener("click", clicked);
+    fireEvent.pointerDown(trigger, { button: 0 });
+    fireEvent.click(await screen.findByText("Files and images"));
+    expect(clicked).toHaveBeenCalledTimes(1);
   });
 
   it("tells the panel when the native file picker opens and closes", async () => {
