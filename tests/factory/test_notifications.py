@@ -2860,16 +2860,19 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
 @pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.parametrize(
     ("running_lead", "notice_deferred"),
-    [(False, False), (True, False), (True, True)],
-    ids=["no-router", "lead-router", "lead-router-retried"],
+    [(False, False), (True, False), (True, True), (True, "always")],
+    ids=["no-router", "lead-router", "lead-router-retried", "lead-router-expired"],
 )
 @pytest.mark.asyncio
 async def test_reviewer_mention_does_no_optional_work_while_worker_refuses(
-    board: _Board, monkeypatch: pytest.MonkeyPatch, running_lead: bool, notice_deferred: bool
+    board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
+    running_lead: bool,
+    notice_deferred: bool | str,
 ) -> None:
     """A held Reviewer comment retries only its worker route until a replacement accepts.
     A running router hears once that no linked session took it; a deferred notice is tried
-    again once its backoff ends."""
+    again once its backoff ends, until the event's deadline."""
     project, ticket, worker, reviewer = _legacy_review(board)
     lead = [board.lead(project)] if running_lead else []
     board.role(project, "QA")
@@ -2886,8 +2889,9 @@ async def test_reviewer_mention_does_no_optional_work_while_worker_refuses(
     for reads, writes in [(26, 2), (24, 0)]:
         with recorded_statements(board.db_uri, own_work_only=True) as statements:
             await board.worker.run_pass()
-        # The router's transport recovers after the first pass.
-        board.sent.deferred.clear()
+        # The router's transport recovers after the first pass, unless it never does.
+        if notice_deferred != "always":
+            board.sent.deferred.clear()
         _assert_mention_budget(board, statements, reads + router_reads, writes)
         saved = board.factory.tickets.notification_event(change.events[0])
         assert saved and saved.notification_state == NOTIFICATION_PENDING
@@ -2902,6 +2906,17 @@ async def test_reviewer_mention_does_no_optional_work_while_worker_refuses(
         monkeypatch.setattr(board.worker, "_clock", lambda: start + notifications.RETRY_SECONDS)
         await board.worker.run_pass()
         assert board.sent.attempts == [worker, *lead, *lead]
+        if notice_deferred == "always":
+            # Past the deadline the pass settles the event and sends nothing more.
+            expired = board.factory.tickets.notification_event(change.events[0])
+            assert expired is not None
+            deadline = expired.created_at + notifications.PENDING_MAX_AGE_SECONDS
+            monkeypatch.setattr(board.worker, "_clock", lambda: deadline)
+            await board.worker.run_pass()
+            assert board.sent.attempts == [worker, *lead, *lead] and board.sent.turns == []
+            expired = board.factory.tickets.notification_event(change.events[0])
+            assert expired and expired.notification_state == NOTIFICATION_SKIPPED
+            return
     if lead:
         [notice] = board.sent.turns
         event = change.events[0]
