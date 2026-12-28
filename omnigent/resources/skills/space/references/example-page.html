@@ -1,0 +1,145 @@
+<!--
+Upload this page as a revision with these declarations (the page depends on them):
+  capabilities: ["data.read", "data.write"]
+  collections: {"ideas": {"type": "object", "required": ["title"], "additionalProperties": false,
+    "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 200}}}}
+  actions: [{"name": "summarize", "description": "Summarize the ideas; put the summary on the action."}]
+-->
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  .idea-form { display: flex; gap: 0.5em; }
+  .idea-form .omni-input { flex: 1; }
+</style>
+</head>
+<body class="omni-page">
+<div class="omni-stack">
+<h1 class="omni-title">Ideas</h1>
+<div class="idea-form">
+<input id="title" class="omni-input" placeholder="New idea" data-omnigent-requires="write">
+<button type="button" id="add" class="omni-button omni-button--primary" data-omnigent-requires="write">Add</button>
+</div>
+<p id="error" class="omni-error" role="alert"></p>
+<ul id="list" class="omni-list"></ul>
+<div class="omni-cluster">
+<button type="button" id="summarize" class="omni-button omni-button--secondary" data-omnigent-requires="action">Summarize</button>
+<p id="status" class="omni-subtle" role="status"></p>
+</div>
+</div>
+<script>
+(async () => {
+  const $ = (id) => document.getElementById(id);
+  const OPEN = ["pending", "queued", "running", "needs_input"];
+  const client = await window.omnigent.connect();
+  const ideas = client.data.collection("ideas");
+  let docs = [];
+  const adding = [];
+
+  function render() {
+    const rows = docs.map((doc) => {
+      const li = document.createElement("li");
+      li.className = "omni-row";
+      li.textContent = doc.value.title;
+      li.dataset.omnigentRef = "ideas/" + doc.id;
+      li.dataset.omnigentLabel = doc.value.title;
+      return li;
+    });
+    for (const title of adding) {
+      const li = document.createElement("li");
+      li.className = "omni-row omni-working";
+      li.setAttribute("aria-busy", "true");
+      li.textContent = title + " (Adding…)";
+      rows.push(li);
+    }
+    $("list").replaceChildren(...rows);
+  }
+
+  ideas.watch((snapshot) => {
+    if (snapshot.status === "live") {
+      docs = snapshot.items;
+      render();
+    }
+  });
+
+  // Shows the status of one action and returns whether it is still open.
+  function showStatus(progress) {
+    const open = OPEN.includes(progress.status);
+    $("summarize").disabled = open;
+    $("summarize").ariaBusy = open ? "true" : "false";
+    $("status").textContent = open
+      ? progress.status + "…"
+      : progress.status + (progress.summary ? ": " + progress.summary : "");
+    return open;
+  }
+
+  // On load, show the last summary. Without actionIds the watch follows the viewer's
+  // recent actions, so a reloaded page shows them again. It stops once this page
+  // requests an action, and the request's own watch takes over.
+  let restore = client.agent.watch((snapshot) => {
+    const latest = snapshot.items
+      .filter((item) => item.action === "summarize")
+      .sort((a, b) => (b.requestedAt ?? "").localeCompare(a.requestedAt ?? ""))[0];
+    if (latest) showStatus(latest);
+  });
+
+  async function add() {
+    const title = $("title").value.trim();
+    if (!title) return;
+    $("title").value = "";
+    $("add").disabled = true;
+    $("add").ariaBusy = "true";
+    adding.push(title);
+    render();
+    try {
+      const doc = await ideas.create({ title });
+      docs = [...docs.filter((item) => item.id !== doc.id), doc];
+      $("error").textContent = "";
+    } catch (error) {
+      $("error").textContent = "Could not add “" + title + "”: " + error.message;
+    } finally {
+      adding.splice(adding.indexOf(title), 1);
+      $("add").disabled = false;
+      $("add").ariaBusy = "false";
+      render();
+    }
+  }
+  $("add").addEventListener("click", add);
+  $("title").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") add();
+  });
+
+  let following = null;
+  $("summarize").addEventListener("click", async () => {
+    if (restore) restore.dispose();
+    restore = null;
+    if (following) following.dispose();
+    following = null;
+    $("summarize").disabled = true;
+    $("summarize").ariaBusy = "true";
+    $("status").textContent = "Requesting…";
+    try {
+      const { actionId } = await client.agent.request("summarize", {});
+      // Follow this action by its ID: the ledger keeps it even after it leaves the
+      // recent actions, which an untargeted watch would drop.
+      const watch = client.agent.watch((snapshot) => {
+        const progress = snapshot.items.find((item) => item.id === actionId);
+        if (!progress) return;
+        if (!showStatus(progress)) {
+          watch.dispose();
+          if (following === watch) following = null;
+        }
+      }, { actionIds: [actionId] });
+      following = watch;
+    } catch (error) {
+      $("status").textContent = "Could not request it: " + error.message;
+      $("summarize").disabled = false;
+      $("summarize").ariaBusy = "false";
+    }
+  });
+})();
+</script>
+</div>
+</body>
+</html>

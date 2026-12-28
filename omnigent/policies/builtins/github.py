@@ -67,15 +67,19 @@ YAML usage::
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from omnigent.policies.builtins._shell import (
     MAX_SHELL_NESTING,
     SHELL_TOOLS,
+    UnsupportedShellSyntax,
     is_shell_interpreter,
     is_unresolved_invocation,
     real_invocation_tokens,
@@ -84,6 +88,8 @@ from omnigent.policies.builtins._shell import (
     unwrap_shell_command,
 )
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
+
+_log = logging.getLogger(__name__)
 
 # ── Shared constants ──────────────────────────────────────────────────────────
 
@@ -95,28 +101,18 @@ _DEFAULT_TOOL_PREFIXES: tuple[str, ...] = ("mcp__github__", "github__")
 # every harness's, since most ``git push`` runs on a native harness.
 _DEFAULT_SHELL_TOOLS: frozenset[str] = SHELL_TOOLS
 
-# Pulls ``owner/repo`` out of any GitHub URL (HTTPS, SSH, scp-style). The
-# ``[:/]+`` after the host matches both ``github.com/owner`` and the scp-style
-# ``github.com:owner``. A trailing ``.git`` and any path past the repo (``/pull/1``,
-# ``?tab=x``) are dropped. The ``(?<![A-Za-z0-9._-])`` guard anchors the host to a
-# DNS label boundary so a look-alike like ``notgithub.com`` / ``mygithub.com``
-# (alnum prefix) OR ``evil-github.com`` / ``evil_github.com`` (hyphen / underscore
-# prefix — both legal DNS-label characters) does NOT match and leak a foreign repo
-# into the allowlist check. The class MUST include ``-`` and ``_``: omitting them
-# let an attacker host whose name merely contains ``github.com`` after a label
-# separator be parsed as the real ``github.com`` and inherit an allowed repo's
-# verdict, so a ``git push`` to ``evil-github.com/<allowed-owner>/<allowed-repo>``
-# would exfiltrate to the attacker host while the policy returned ALLOW.
-_REPO_URL_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9._-])github\.com[:/]+([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?(?:[/?#]|$)"
-)
+# Owner/repo path after the URL authority has been validated. The authority is
+# checked separately, so a ``github.com`` segment inside another host's path is ignored.
+_REPO_PATH_PATTERN = re.compile(r"^([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?(?:/|$)")
+# scp-style ``[user@]github.com:owner/repo``.
+_REPO_SCP_PATTERN = re.compile(r"^(?:[^@/:]+@)?github\.com:(.+)$", re.IGNORECASE)
 
 # Bare ``owner/repo`` with nothing else around it (no scheme, no host, no extra
 # path). Used for allowlist entries and ``--repo owner/repo`` style args.
 _REPO_BARE_PATTERN = re.compile(r"^([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?$")
 
 # Pulls ``owner/repo`` out of a ``gh api`` REST path like ``repos/owner/repo/pulls``.
-_REPO_API_PATH_PATTERN = re.compile(r"(?:^|/)repos/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)")
+_REPO_API_PATH_PATTERN = re.compile(r"^repos/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)(?:/|$)")
 
 # Arg keys (MCP) that, combined, name the owning org of a repo.
 _OWNER_ARG_KEYS: tuple[str, ...] = ("owner", "org", "organization")
@@ -140,6 +136,7 @@ _BRANCH_ARG_KEYS: tuple[str, ...] = (
     "base_branch",
     "target_branch",
     "baseRefName",
+    "base_ref_name",
     "ref_name",
 )
 # Nested arg containers (the layered wrapper nests REST params under these).
@@ -198,56 +195,81 @@ def _normalize_repo(value: str) -> str:
     """
     Reduce a repo reference to a bare lowercase ``owner/repo``.
 
-    :param value: A bare ``owner/repo``, or a GitHub URL, e.g.
-        ``"https://github.com/Octo/Repo/pull/1"`` or ``"git@github.com:Octo/Repo.git"``.
+    :param value: A bare ``owner/repo``, a scheme-less ``github.com/owner/repo``,
+        or a GitHub URL, e.g. ``"https://github.com/Octo/Repo/pull/1"``,
+        ``"git@github.com:Octo/Repo.git"``, or ``"github.com:Octo/Repo"``.
     :returns: The lowercased ``owner/repo`` (``"octo/repo"``), or empty string
         when no repo can be extracted.
     """
     value = value.strip()
     if not value:
         return ""
-    url_match = _REPO_URL_PATTERN.search(value)
-    if url_match:
-        return f"{url_match.group(1)}/{url_match.group(2)}".lower()
     bare_match = _REPO_BARE_PATTERN.match(value)
     if bare_match:
         return f"{bare_match.group(1)}/{bare_match.group(2)}".lower()
-    return ""
+    repo = _repo_from_url(value)
+    if repo or "://" in value or "@" in value:
+        return repo
+    # Without a scheme the URL parser sees no host; retry with one so the host check applies.
+    return _repo_from_url(f"https://{value}")
 
 
-def _repo_from_url(value: str) -> str:
+def _repo_from_url(value: str, *, allow_subpath: bool = True) -> str:
     """
     Extract ``owner/repo`` from a GitHub URL/SCP ref, host-checked.
 
     Unlike :func:`_normalize_repo`, this never falls back to treating a bare
-    ``a/b`` string as a repo — it matches only when the value actually
-    references the ``github.com`` host. Host validation is done by
-    ``_REPO_URL_PATTERN``'s negative lookbehind, which rejects look-alike
-    hosts such as ``evil-github.com`` (a plain ``"github.com" in value``
-    substring test would not). Use this when scanning arbitrary argument
-    values or command tokens, where a bare ``a/b`` could be unrelated text.
+    ``a/b`` string as a repo. The URL scheme and host must name ``github.com``
+    exactly, and percent-encoded or dot-segment paths are rejected.
 
     :param value: A value that may contain a GitHub URL, e.g.
         ``"https://github.com/Octo/Repo/pull/1"`` or
         ``"git@github.com:Octo/Repo.git"``.
+    :param allow_subpath: Accept paths after the repository, such as a PR URL.
+        Git push destinations set this to ``False``.
     :returns: Lowercased ``owner/repo``, or empty string if the value does
         not reference a ``github.com`` repo.
     """
-    url_match = _REPO_URL_PATTERN.search(value)
-    if url_match:
-        return f"{url_match.group(1)}/{url_match.group(2)}".lower()
-    return ""
+    value = value.strip()
+    scp_match = _REPO_SCP_PATTERN.fullmatch(value)
+    if scp_match:
+        path = scp_match.group(1)
+    else:
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return ""
+        if parsed.scheme.lower() not in {"http", "https", "ssh", "git"}:
+            return ""
+        if parsed.hostname != "github.com":
+            return ""
+        path = parsed.path.lstrip("/")
+    if "%" in path or any(segment in {".", ".."} for segment in path.split("/")):
+        return ""
+    match = _REPO_PATH_PATTERN.match(path) if allow_subpath else _REPO_BARE_PATTERN.fullmatch(path)
+    return f"{match.group(1)}/{match.group(2)}".lower() if match else ""
 
 
 def _normalize_repos(values: list[str] | None) -> set[str]:
     """
     Normalize a list of repo references to a set of lowercase ``owner/repo``.
 
-    :param values: Repo IDs and/or GitHub URLs. ``None`` → empty list.
-    :returns: Set of normalized ``owner/repo``, un-parseable / empty entries
-        dropped.
+    :param values: Configured repo IDs and/or GitHub URLs. ``None`` → empty list.
+    :returns: Set of normalized ``owner/repo``. Entries that cannot be parsed
+        are dropped and logged as warnings.
     """
-    return {repo for value in (values or []) if (repo := _normalize_repo(value))}
+    repos: set[str] = set()
+    for value in values or []:
+        repo = _normalize_repo(value)
+        if repo:
+            repos.add(repo)
+        else:
+            _log.warning(
+                "GitHub policy ignores configured repo %r: expected owner/repo or a "
+                "github.com URL.",
+                value,
+            )
+    return repos
 
 
 def _normalize_branch(value: str) -> str:
@@ -303,6 +325,8 @@ def _first_str(args: dict[str, Any], keys: tuple[str, ...]) -> str | None:  # ty
 def _extract_repos_from_args(  # type: ignore[explicit-any]
     args: dict[str, Any],
     _depth: int = 0,
+    *,
+    include_urls: bool = True,
 ) -> set[str]:
     """
     Pull every candidate target repo out of a tool call's arguments.
@@ -334,7 +358,7 @@ def _extract_repos_from_args(  # type: ignore[explicit-any]
             if normalized:
                 repos.add(normalized)
 
-    for value in args.values():
+    for value in args.values() if include_urls else ():
         if isinstance(value, str):
             normalized = _repo_from_url(value)
             if normalized:
@@ -344,9 +368,23 @@ def _extract_repos_from_args(  # type: ignore[explicit-any]
         for key in _NESTED_ARG_KEYS:
             nested = args.get(key)
             if isinstance(nested, dict):
-                repos |= _extract_repos_from_args(nested, _depth + 1)
+                repos |= _extract_repos_from_args(nested, _depth + 1, include_urls=include_urls)
 
     return repos
+
+
+def _own_branch_arg(args: dict[str, Any]) -> set[str]:  # type: ignore[explicit-any]
+    """
+    The single branch a per-operation file writer targets: its own ``branch`` argument.
+
+    :param args: The tool's ``arguments`` dict, e.g. ``{"branch": "main", "path": "a.txt"}``.
+    :returns: ``{branch}``, or the missing-branch placeholder when ``branch`` is absent or
+        empty, since the tool then writes to the default branch and the call fails closed.
+    """
+    value = args.get("branch")
+    if isinstance(value, str) and (branch := _normalize_branch(value)):
+        return {branch}
+    return {_MISSING_BRANCH}
 
 
 def _extract_branches_from_args(  # type: ignore[explicit-any]
@@ -498,6 +536,10 @@ _MCP_BRANCH_WRITE_TOOLS: frozenset[str] = frozenset(
         "update_pull_request_branch",
     }
 )
+# Per-operation file writers use only their own ``branch`` argument.
+_MCP_OWN_BRANCH_WRITE_TOOLS: frozenset[str] = frozenset(
+    {"create_or_update_file", "push_files", "delete_file"}
+)
 
 
 def _mcp_base(canonical: str) -> str:
@@ -549,11 +591,461 @@ def _classify_mcp_tool(canonical: str, use_verb_heuristic: bool) -> str:
     return "unknown"
 
 
+# Proxy writes must use recognized endpoint shapes and branch fields.
+_API_ENDPOINT_KEYS: tuple[str, ...] = ("endpoint", "path", "url", "route")
+# Accepted hosts for the proxy hostname and URL endpoints.
+_API_HOSTNAME_ARG = re.compile(r"^(?:api\.)?github\.com$", re.IGNORECASE)
+# Sentinel repo for an endpoint whose real destination cannot be established; it is
+# never in an allowlist, so the repo gate denies the call.
+_AMBIGUOUS_ENDPOINT_REPO = "?ambiguous-endpoint"
+# Placeholder branch that no allowlist contains, used to force a deny.
+_MISSING_BRANCH = "?missing-branch"
+
+# REST shapes, relative to ``repos/<owner>/<repo>/``.
+_API_CONTENTS_PATH = re.compile(r"^contents/.+$")
+_API_REF_HEAD_PATH = re.compile(r"^git/refs?/(?:refs/)?heads/(.+)$")
+# Release creation and tag-changing updates write tag refs.
+_API_RELEASE_CREATE_PATH = re.compile(r"^releases$")
+_API_RELEASE_UPDATE_PATH = re.compile(r"^releases/\d+$")
+_API_RELEASE_CREATE_OPS: frozenset[str] = frozenset({"repos.create_release", "releases.create"})
+_API_RELEASE_UPDATE_OPS: frozenset[str] = frozenset({"repos.update_release", "releases.update"})
+_API_REF_TAG_PATH = re.compile(r"^git/refs?/(?:refs/)?tags/.+$")
+_API_RENAME_PATH = re.compile(r"^branches/(.+)/rename$")
+_API_PROTECTION_PATH = re.compile(r"^branches/(.+)/protection(?:/.*)?$")
+_API_NON_BRANCH_PATHS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^issues(?:/.*)?$"),
+    re.compile(r"^pulls$"),
+    re.compile(r"^pulls/\d+$"),
+    re.compile(r"^pulls/\d+/(?:comments|reviews|requested_reviewers)$"),
+    re.compile(r"^pulls/\d+/reviews/\d+/events$"),
+    re.compile(r"^pulls/\d+/comments/\d+/replies$"),
+)
+# Dotted operation names -> the body fields that name the branch(es) written.
+_API_BRANCH_OPS: dict[str, tuple[str, ...]] = {
+    "contents.create_or_update": ("branch",),
+    "contents.create": ("branch",),
+    "contents.update": ("branch",),
+    "contents.delete": ("branch",),
+    "repos.create_or_update_file": ("branch",),
+    "repos.delete_file": ("branch",),
+    "branches.rename": ("branch", "new_name"),
+    "repos.merge_upstream": ("branch",),
+    "repos.merge": ("base",),
+    "merges.create": ("base",),
+    "git.create_ref": ("ref",),
+    "git.update_ref": ("ref",),
+    "git.delete_ref": ("ref",),
+}
+# Dotted operations known to write no branch.
+_API_NON_BRANCH_OPS: frozenset[str] = frozenset(
+    {
+        "issues.create",
+        "issues.update",
+        "issues.add_comment",
+        "pull_requests.create",
+        "pull_requests.update",
+        "pull_requests.close",
+        "pull_requests.add_labels",
+        "pull_requests.assign_reviewers",
+        "pull_requests.add_comment",
+        "pull_requests.add_inline_comment",
+        "pull_requests.create_review",
+        "pull_requests.reply_to_review_comment",
+        "pull_requests.resolve_review_thread",
+        "pull_requests.unresolve_review_thread",
+        "pulls.create",
+        "pulls.update",
+        "attachments.upload_image",
+    }
+)
+
+
+def _api_endpoint(args: dict[str, Any]) -> str | None:  # type: ignore[explicit-any]
+    """Return the unique endpoint or None for conflicting endpoint keys."""
+    values: set[str] = set()
+    for key in _API_ENDPOINT_KEYS:
+        if key not in args:
+            continue
+        value = args[key]
+        if not isinstance(value, str):
+            return None
+        if value.strip():
+            values.add(value.strip())
+    if len(values) > 1:
+        return None
+    return next(iter(values), "")
+
+
+def _api_body_parsed(body: Any) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+    """Parse a serialized JSON object from a request body."""
+    if not isinstance(body, str):
+        return None
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _api_request_candidates(args: dict[str, Any]) -> list[dict[str, Any]] | None:  # type: ignore[explicit-any]
+    """Return possible request objects, or None if they cannot be inspected."""
+    params = args.get("params")
+    if params is None:
+        return []
+    if not isinstance(params, dict):
+        return None
+    candidates: list[dict[str, Any]] = [params]  # type: ignore[explicit-any]
+    body = params.get("body")
+    if isinstance(body, dict):
+        candidates.append(body)
+    elif (parsed := _api_body_parsed(body)) is not None:
+        candidates.append(parsed)
+    return candidates
+
+
+def _api_named_branches(args: dict[str, Any]) -> set[str]:  # type: ignore[explicit-any]
+    """Collect branch names from all inspectable request objects."""
+    candidates = _api_request_candidates(args)
+    if candidates is None:
+        return {_MISSING_BRANCH}
+    names: set[str] = set()
+    for container in [args, *candidates]:
+        for key in _BRANCH_ARG_KEYS:
+            value = container.get(key)
+            if isinstance(value, str) and (branch := _normalize_branch(value)):
+                names.add(branch)
+    return names
+
+
+def _sets_tag_name(args: dict[str, Any]) -> bool:  # type: ignore[explicit-any]
+    """Return whether a release request names a tag."""
+    candidates = _api_request_candidates(args)
+    if candidates is None:
+        return True
+    for container in [args, *candidates]:
+        value = container.get("tag_name")
+        if isinstance(value, str) and value.strip():
+            return True
+    return False
+
+
+def _resolve_api_endpoint(  # type: ignore[explicit-any]
+    args: dict[str, Any],
+    *,
+    strict: bool = True,
+) -> tuple[set[str], str, bool] | None:
+    """Resolve an endpoint into its repositories, operation and authority status."""
+    endpoint = _api_endpoint(args)
+    if not endpoint:
+        return None
+    resolved = _canonical_api_path(endpoint, strict=strict)
+    if resolved is None:
+        return None
+    path, recognized = resolved
+    repos: set[str] = set()
+    if path.startswith("repos/"):
+        match = _REPO_API_PATH_PATTERN.match(path)
+        if not match:
+            return None
+        repos.add(f"{match.group(1)}/{match.group(2)}".lower())
+        path = path[match.end() :].strip("/")
+    return repos, path, recognized
+
+
+def _is_destructive_api_call(canonical: str, args: dict[str, Any]) -> bool:  # type: ignore[explicit-any]
+    """Identify a delete operation in a proxied write request."""
+    if not canonical.endswith("write_api_call"):
+        return False
+    candidates = _api_request_candidates(args)
+    if candidates is None:
+        # The request cannot be inspected: a method field could hide in it.
+        return True
+    for container in [args, *candidates]:
+        for key in ("method", "http_method"):
+            value = container.get(key)
+            if isinstance(value, str) and value.strip().upper() == "DELETE":
+                return True
+    resolved = _resolve_api_endpoint(args, strict=False)
+    if resolved is not None and "/" not in resolved[1]:
+        return resolved[1].lower().rsplit(".", 1)[-1].startswith("delete")
+    return False
+
+
+def _canonical_api_path(endpoint: str, *, strict: bool = True) -> tuple[str, bool] | None:
+    """Canonicalize an endpoint and identify whether its authority is recognized."""
+    raw = endpoint.split("?", 1)[0].split("#", 1)[0]
+    recognized = True
+    if "://" in raw:
+        try:
+            parts = urlsplit(raw)
+        except ValueError:
+            return None
+        if parts.scheme not in ("http", "https"):
+            return None
+        if not _API_HOSTNAME_ARG.match(parts.netloc):
+            if strict:
+                return None
+            recognized = False
+        raw = parts.path
+    path = unquote(raw)
+    if "%" in path or "\\" in path or "\x00" in path:
+        return None
+    segments = path.strip("/").split("/")
+    if len(segments) > 1 and "." in segments[0]:
+        # Scheme-less host form: only the bare API hosts are understood.
+        if not _API_HOSTNAME_ARG.match(segments[0]):
+            if strict:
+                return None
+            recognized = False
+        segments = segments[1:]
+    for prefix in (["api", "v3"], ["v3"]):
+        if segments[: len(prefix)] == prefix:
+            segments = segments[len(prefix) :]
+            break
+    if segments and segments[0] == "repositories":
+        # Repository IDs cannot be checked against the repo allowlist.
+        if strict:
+            return None
+        recognized = False
+        if len(segments) > 1 and re.fullmatch(r"\d+", segments[1]):
+            segments = segments[2:]
+    if len(segments) > 1 and any(seg in ("", ".", "..") for seg in segments):
+        return None
+    return "/".join(segments), recognized
+
+
+def _api_branch_fields(  # type: ignore[explicit-any]
+    args: dict[str, Any],
+    keys: tuple[str, ...],
+    *,
+    ref_prefixes: tuple[str, ...] = ("refs/heads/",),
+) -> tuple[set[str], bool]:
+    """Extract the branches and tag status from request fields."""
+    candidates = _api_request_candidates(args)
+    if candidates is None:
+        return {_MISSING_BRANCH}, False
+    params = args.get("params")
+    body = params.get("body") if isinstance(params, dict) else None
+    # The forwarded request whose fields must be present: ``params.body`` when it
+    # is an object, else ``params``; a non-object body is opaque, never a fallback.
+    forwarded: dict[str, Any] | None  # type: ignore[explicit-any]
+    if isinstance(body, dict):
+        forwarded = body
+    elif body is None:
+        forwarded = params if isinstance(params, dict) else {}
+    else:
+        forwarded = None
+    branches: set[str] = set()
+    is_tag = False
+    for key in keys:
+        value = forwarded.get(key) if forwarded is not None else None
+        if not isinstance(value, str) or not value.strip():
+            branches.add(_MISSING_BRANCH)
+        for container in candidates:
+            candidate = container.get(key)
+            if not isinstance(candidate, str) or not candidate.strip():
+                continue
+            candidate = candidate.strip()
+            if key == "ref":
+                # A tag ref in any candidate makes this a tag write.
+                if candidate.startswith(("refs/tags/", "tags/")):
+                    is_tag = True
+                    continue
+                prefix = next((p for p in ref_prefixes if candidate.startswith(p)), None)
+                if prefix is None or not candidate[len(prefix) :]:
+                    branches.add(_MISSING_BRANCH)
+                    continue
+                candidate = candidate[len(prefix) :]
+            branches.add(candidate)
+        # A flat top-level selector is never forwarded; a disagreeing one denies.
+        flat = args.get(key)
+        if (
+            isinstance(flat, str)
+            and flat.strip()
+            and not any(
+                isinstance(value := c.get(key), str) and value.strip() == flat.strip()
+                for c in candidates
+            )
+        ):
+            branches.add(_MISSING_BRANCH)
+    return branches, is_tag
+
+
+def _is_force_ref_update(args: dict[str, Any]) -> bool:  # type: ignore[explicit-any]
+    """Identify forced or uninspectable ref updates."""
+    resolved = _resolve_api_endpoint(args, strict=False)
+    if resolved is None:
+        return False
+    path = resolved[1].lower()
+    if path != "git.update_ref" and not re.match(r"^git/refs?/", path):
+        return False
+    candidates = _api_request_candidates(args)
+    if candidates is None:
+        # The request cannot be inspected: a ``force`` field could hide in it.
+        return True
+    params = args.get("params")
+    body = params.get("body") if isinstance(params, dict) else None
+    if body is not None and not isinstance(body, dict) and _api_body_parsed(body) is None:
+        # An opaque request body on a ref update could carry ``force``: fail closed.
+        return True
+    for container in [args, *candidates]:
+        if "force" not in container:
+            continue
+        force = container.get("force")
+        if force is None or force is False:
+            continue
+        if isinstance(force, str):
+            if force.strip().lower() in ("", "false", "0", "no", "off", "f"):
+                continue
+            return True
+        if force != 0:
+            # ``true``, any nonzero number, or an ambiguous value (a list, a
+            # map): treat as force rather than guess the proxy's coercion.
+            return True
+    return False
+
+
+def _write_api_target(  # type: ignore[explicit-any]
+    args: dict[str, Any],
+    *,
+    strict: bool = True,
+) -> tuple[set[str], set[str], bool, bool]:
+    """Determine the repositories, branches and tag status of a proxied write."""
+    hostname = args.get("hostname")
+    if (
+        "hostname" in args
+        and hostname is not None
+        and (not isinstance(hostname, str) or not _API_HOSTNAME_ARG.match(hostname.strip()))
+    ):
+        # The proxy would send the request to an authority we do not recognise.
+        return {_AMBIGUOUS_ENDPOINT_REPO}, {_MISSING_BRANCH}, True, False
+    if _api_endpoint(args) is None:
+        return {_AMBIGUOUS_ENDPOINT_REPO}, {_MISSING_BRANCH}, True, False
+    resolved = _resolve_api_endpoint(args, strict=strict)
+    if resolved is None:
+        ambiguous = {_AMBIGUOUS_ENDPOINT_REPO} if _api_endpoint(args) else set()
+        return ambiguous, {_MISSING_BRANCH}, True, False
+    repos, path, recognized = resolved
+    if not recognized:
+        # Unrecognized destinations cannot satisfy the repo allowlist.
+        repos = {_AMBIGUOUS_ENDPOINT_REPO}
+
+    def non_branch() -> tuple[set[str], set[str], bool, bool]:
+        # All named branches must be allowlisted.
+        return repos, _api_named_branches(args), False, False
+
+    if path.lower() in _API_RELEASE_CREATE_OPS or _API_RELEASE_CREATE_PATH.match(path):
+        # Creating a release creates the tag it names: a tag write, and unknown
+        # for branches so write_branches fails closed.
+        return repos, {_MISSING_BRANCH}, True, True
+    if (
+        path.lower() in _API_RELEASE_UPDATE_OPS or _API_RELEASE_UPDATE_PATH.match(path)
+    ) and _sets_tag_name(args):
+        # An update creates a tag only when it names one (moving the release to
+        # it); a notes-only edit writes no tag and no branch, and falls through.
+        return repos, {_MISSING_BRANCH}, True, True
+
+    if "/" not in path and "." in path:
+        name = path.lower()
+        if name in _API_NON_BRANCH_OPS:
+            return non_branch()
+        keys = _API_BRANCH_OPS.get(name)
+        if keys is None:
+            return repos, {_MISSING_BRANCH}, True, False
+        branches, is_tag = _api_branch_fields(args, keys, ref_prefixes=("refs/heads/", "heads/"))
+        return repos, branches, not is_tag, is_tag
+
+    if _API_CONTENTS_PATH.match(path):
+        branches, _ = _api_branch_fields(args, ("branch",))
+        return repos, branches, True, False
+    if _API_REF_TAG_PATH.match(path):
+        return repos, set(), False, True
+    ref_head = _API_REF_HEAD_PATH.match(path)
+    if ref_head:
+        return repos, {ref_head.group(1).strip()}, True, False
+    if path in ("git/refs", "git/ref"):
+        branches, is_tag = _api_branch_fields(args, ("ref",))
+        return repos, branches, not is_tag, is_tag
+    rename = _API_RENAME_PATH.match(path)
+    if rename:
+        branches, _ = _api_branch_fields(args, ("new_name",))
+        return repos, branches | {rename.group(1).strip()}, True, False
+    protection = _API_PROTECTION_PATH.match(path)
+    if protection:
+        return repos, {protection.group(1).strip()}, True, False
+    if path == "merges":
+        branches, _ = _api_branch_fields(args, ("base",))
+        return repos, branches, True, False
+    if path == "merge-upstream":
+        branches, _ = _api_branch_fields(args, ("branch",))
+        return repos, branches, True, False
+    if any(pattern.match(path) for pattern in _API_NON_BRANCH_PATHS):
+        return non_branch()
+    return repos, {_MISSING_BRANCH}, True, False
+
+
 # ── Shell command classification ─────────────────────────────────────────────
 
 # git subcommands that interact with a remote, by access kind.
 _GIT_READ_SUBCMDS: frozenset[str] = frozenset({"clone", "fetch", "pull", "ls-remote"})
 _GIT_WRITE_SUBCMDS: frozenset[str] = frozenset({"push"})
+
+# Global options may consume an operand before the subcommand.
+_GIT_GLOBAL_VALUE_OPTS: frozenset[str] = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source"}
+)
+_GIT_GLOBAL_FLAG_OPTS: frozenset[str] = frozenset(
+    {
+        "-v",
+        "--version",
+        "-h",
+        "--help",
+        "-p",
+        "--paginate",
+        "-P",
+        "--no-pager",
+        "--html-path",
+        "--man-path",
+        "--info-path",
+        "--bare",
+        "--no-replace-objects",
+        "--no-lazy-fetch",
+        "--no-optional-locks",
+        "--no-advice",
+        "--literal-pathspecs",
+        "--glob-pathspecs",
+        "--noglob-pathspecs",
+        "--icase-pathspecs",
+    }
+)
+
+
+def _git_subcommand_index(tokens: list[str]) -> int | None:
+    """Find the subcommand, rejecting incomplete or unsupported global options."""
+    i = 1
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--exec-path":
+            # Without an attached value, Git prints its exec path and exits.
+            return None
+        if token in _GIT_GLOBAL_VALUE_OPTS:
+            if i + 1 == len(tokens):
+                raise ValueError("Missing Git global option value")
+            i += 2
+            continue
+        option, separator, _ = token.partition("=")
+        if (
+            token in _GIT_GLOBAL_FLAG_OPTS
+            or (separator and (option in _GIT_GLOBAL_VALUE_OPTS or option == "--exec-path"))
+            or (token.startswith(("-C", "-c")) and len(token) > 2)
+        ):
+            i += 1
+            continue
+        if token.startswith("-"):
+            raise ValueError("Unsupported Git global option")
+        return i
+    return None
+
 
 # gh top-level command groups → the set of actions under each that write.
 # Any action NOT listed here (and not an unknown group) is treated as a read.
@@ -661,8 +1153,8 @@ class _ShellOp:
     One git / gh remote operation parsed from a shell command segment.
 
     :param kind: Access kind — ``"read"``, ``"write"``, ``"ignore"`` (local /
-        non-repo command, no gating), or ``"unparseable"`` (a git/gh write we
-        could not tokenize — fail to ASK).
+        non-repo command, no gating), or ``"unparseable"`` (a git/gh command
+        that requires approval because its invocation could not be classified).
     :param repo: Normalized ``owner/repo`` target, or ``None`` when the command
         relied on a local remote alias / cwd remote we cannot resolve.
     :param branches: Branch names the write targets (empty when none could be
@@ -709,21 +1201,329 @@ def _repo_from_tokens(tokens: list[str]) -> str | None:
     return None
 
 
-def _flag_value(tokens: list[str], names: frozenset[str]) -> str | None:
-    """
-    Return the value of the first matching ``--flag value`` / ``--flag=value``.
+# ``gh api`` options that take a value, keyed by spelling, and its boolean flags.
+_GH_API_VALUE_OPTIONS = {
+    "--cache": "cache",
+    "-F": "field",
+    "--field": "field",
+    "-H": "header",
+    "--header": "header",
+    "--hostname": "hostname",
+    "--input": "field",
+    "-q": "jq",
+    "--jq": "jq",
+    "-X": "method",
+    "--method": "method",
+    "-p": "preview",
+    "--preview": "preview",
+    "-f": "field",
+    "--raw-field": "field",
+    "-t": "template",
+    "--template": "template",
+}
+_GH_API_BOOLEAN_OPTIONS = frozenset(
+    {"-i", "--include", "--paginate", "--silent", "--slurp", "--verbose"}
+)
 
-    :param tokens: Argument tokens.
-    :param names: Flag spellings to match, e.g. ``{"--repo", "-R"}``.
-    :returns: The flag's value, or ``None`` when the flag is absent.
+
+def _parse_gh_api_args(rest: list[str]) -> tuple[list[tuple[str, str]], list[str]] | None:
     """
-    for i, token in enumerate(tokens):
-        for name in names:
-            if token == name and i + 1 < len(tokens):
-                return tokens[i + 1]
-            if token.startswith(name + "="):
-                return token[len(name) + 1 :]
-    return None
+    Split ``gh api`` arguments into option values and operands, as gh reads them.
+
+    A value option takes the next token whatever it looks like, so a token such
+    as ``-XGET`` after ``--input`` is that option's value and never a method.
+
+    :param rest: Tokens after ``gh api``, e.g. ``["repos/o/r/issues", "-X", "POST"]``.
+    :returns: ``(options, operands)`` with options as ``(kind, value)`` pairs, e.g.
+        ``([("method", "POST")], ["repos/o/r/issues"])``; ``None`` for an unknown
+        option or a missing value.
+    """
+    options: list[tuple[str, str]] = []
+    operands: list[str] = []
+    i = 0
+    while i < len(rest):
+        token = rest[i]
+        i += 1
+        if token == "--":
+            operands.extend(rest[i:])
+            break
+        if not token.startswith("-") or token == "-":
+            operands.append(token)
+            continue
+        if token.startswith("--"):
+            name, equal, attached = token.partition("=")
+            if name in _GH_API_BOOLEAN_OPTIONS:
+                continue
+            kind = _GH_API_VALUE_OPTIONS.get(name)
+            if kind is None:
+                return None
+            if not equal:
+                if i >= len(rest):
+                    return None
+                attached = rest[i]
+                i += 1
+            options.append((kind, attached))
+            continue
+        # A short cluster: boolean letters, then at most one value option that
+        # takes the rest of the token or the next token.
+        for offset in range(1, len(token)):
+            short = "-" + token[offset]
+            if short in _GH_API_BOOLEAN_OPTIONS:
+                continue
+            kind = _GH_API_VALUE_OPTIONS.get(short)
+            if kind is None:
+                return None
+            attached = token[offset + 1 :].removeprefix("=")
+            if offset + 1 == len(token):
+                if i >= len(rest):
+                    return None
+                attached = rest[i]
+                i += 1
+            options.append((kind, attached))
+            break
+    return options, operands
+
+
+def _repo_from_gh_api_endpoint(endpoint: str | None) -> str | None:
+    """Return the repository named by a REST endpoint on github.com, or ``None``."""
+    if endpoint is None:
+        return None
+    if "://" in endpoint:
+        try:
+            parsed = urlsplit(endpoint)
+        except ValueError:
+            return None
+        if parsed.scheme.lower() != "https" or parsed.hostname != "api.github.com":
+            return None
+        path = parsed.path.lstrip("/")
+    else:
+        path = endpoint.lstrip("/")
+    if "%" in path or any(segment in {".", ".."} for segment in path.split("/")):
+        return None
+    match = _REPO_API_PATH_PATTERN.match(path)
+    return f"{match.group(1)}/{match.group(2)}".lower() if match else None
+
+
+_GIT_PUSH_VALUE_OPTIONS = frozenset(
+    {"--repo", "--receive-pack", "--exec", "--push-option", "--recurse-submodules"}
+)
+_GIT_PUSH_BOOLEAN_OPTIONS = frozenset(
+    {
+        "--all",
+        "--branches",
+        "--mirror",
+        "--delete",
+        "--no-recurse-submodules",
+        "--tags",
+        "--dry-run",
+        "--porcelain",
+        "--force",
+        "--force-with-lease",
+        "--force-if-includes",
+        "--thin",
+        "--set-upstream",
+        "--progress",
+        "--prune",
+        "--follow-tags",
+        "--signed",
+        "--atomic",
+        "--verbose",
+        "--quiet",
+        "--verify",
+        "--ipv4",
+        "--ipv6",
+    }
+)
+_GIT_PUSH_SHORT_OPTIONS = frozenset({"v", "q", "d", "n", "f", "u", "4", "6"})
+
+
+def _parse_git_push_args(args: list[str]) -> tuple[str | None, list[str], set[str]] | None:
+    """Isolate the push remote and refspecs without treating option values as targets."""
+    positionals: list[str] = []
+    flags: set[str] = set()
+    repo_option: str | None = None
+    options_done = False
+    i = 0
+    while i < len(args):
+        token = args[i]
+        i += 1
+        if options_done or not token.startswith("-") or token == "-":
+            positionals.append(token)
+            continue
+        if token == "--":
+            options_done = True
+            continue
+        if token.startswith("--"):
+            name, equal, attached = token.partition("=")
+            if name in _GIT_PUSH_VALUE_OPTIONS:
+                if not equal:
+                    if i == len(args):
+                        return None
+                    attached = args[i]
+                    i += 1
+                if name == "--repo":
+                    if repo_option is not None:
+                        return None
+                    repo_option = attached
+                flags.add(name)
+            elif name in _GIT_PUSH_BOOLEAN_OPTIONS or (
+                name.startswith("--no-") and "--" + name[5:] in _GIT_PUSH_BOOLEAN_OPTIONS
+            ):
+                if equal and name not in {"--force-with-lease", "--signed"}:
+                    return None
+                flags.add(name)
+            else:
+                return None
+            continue
+        for offset, option in enumerate(token[1:]):
+            if option not in _GIT_PUSH_SHORT_OPTIONS and option != "o":
+                return None
+            flags.add("-" + option)
+            if option == "o":
+                if offset == len(token) - 2:
+                    if i == len(args):
+                        return None
+                    i += 1
+                break
+    if repo_option is not None:
+        # The interaction of --repo and positional arguments is ambiguous here.
+        if positionals:
+            return None
+        return repo_option, [], flags
+    return (positionals[0] if positionals else None), positionals[1:], flags
+
+
+def _unparsed_git_push(args: list[str]) -> _ShellOp:
+    """Preserve destructive push indicators when an option obscures the remote."""
+    is_force = any(
+        token in {"--force", "--force-with-lease", "--force-if-includes"}
+        or token.startswith(("--force-with-lease=", "--force-if-includes=", "+"))
+        or (token.startswith("-") and not token.startswith("--") and "f" in token[1:])
+        for token in args
+    )
+    is_destructive = any(
+        token in {"--delete", "--mirror", "--prune"}
+        or (token.startswith("-") and not token.startswith("--") and "d" in token[1:])
+        or token.startswith(":")
+        for token in args
+    )
+    tag_push = any(
+        token in {"--tags", "--follow-tags", "--mirror"}
+        or token.startswith("refs/tags/")
+        or ":refs/tags/" in token
+        for token in args
+    )
+    return _ShellOp(
+        kind="write",
+        repo=None,
+        branches=frozenset(),
+        branch_targeted=True,
+        detail="git push with unsupported options",
+        destructive=is_destructive,
+        tag_push=tag_push,
+        force_push=is_force or "--mirror" in args,
+    )
+
+
+# Long gh flags that take no value in any gh command, so the token after one
+# is never its value.
+_GH_BOOLEAN_FLAGS = frozenset(
+    {
+        "--admin",
+        "--all",
+        "--auto",
+        "--cleanup-tag",
+        "--delete-branch",
+        "--draft",
+        "--dry-run",
+        "--fill",
+        "--generate-notes",
+        "--merge",
+        "--prerelease",
+        "--private",
+        "--public",
+        "--rebase",
+        "--squash",
+        "--undo",
+        "--web",
+        "--yes",
+    }
+)
+
+
+def _gh_target_flags(rest: list[str]) -> tuple[list[str], list[str]] | None:
+    """
+    Return the repo and base-branch selector values of a ``gh`` subcommand.
+
+    Accepts ``--repo value``, ``--repo=value``, ``-R value`` and ``-Rvalue`` (and
+    the same for ``--base`` / ``-B``). gh keeps the last occurrence, so callers
+    check the whole list for conflicts. Subcommand options are not all known
+    here, so a selector written right after an option that may take a value
+    could be that value; such a command has no reliable target.
+
+    :param rest: Tokens after the gh command group, e.g.
+        ``["create", "-R", "example/repo", "--base", "main"]``.
+    :returns: ``(repos, bases)`` in command-line order, or ``None`` when a
+        selector may instead be the value of the option before it.
+    """
+    selectors = {"--repo": 0, "-R": 0, "--base": 1, "-B": 1}
+    values: tuple[list[str], list[str]] = ([], [])
+    may_be_value = False
+    i = 0
+    while i < len(rest):
+        token = rest[i]
+        i += 1
+        if token == "--":
+            break
+        name, equal, attached = token.partition("=")
+        if name not in selectors and not token.startswith("--") and token[:2] in selectors:
+            name, equal, attached = token[:2], "=", token[2:].removeprefix("=")
+        if name in selectors:
+            if may_be_value:
+                return None
+            if not equal:
+                if i >= len(rest):
+                    break
+                attached = rest[i]
+                i += 1
+            values[selectors[name]].append(attached)
+            may_be_value = False
+            continue
+        if not token.startswith("--") and token.startswith("-") and set(name[2:]) & {"R", "B"}:
+            # A short cluster such as ``-dR`` may end in a selector.
+            return None
+        may_be_value = (
+            token.startswith("-") and token != "-" and not equal and token not in _GH_BOOLEAN_FLAGS
+        )
+    return values
+
+
+def _conflicting_values(values: list[str], normalize: Callable[[str], str]) -> bool:
+    """
+    Return whether repeated flag values name different targets.
+
+    :param values: Values from :func:`_gh_target_flags`, e.g. ``["example/a", "example/b"]``.
+    :param normalize: Reduces a value to its target, e.g. :func:`_normalize_repo`.
+        Values that normalize to nothing are compared as written.
+    :returns: ``True`` when two or more distinct targets are present.
+    """
+    return len({normalize(value) or value for value in values}) > 1
+
+
+def _unparseable_op(detail: str) -> _ShellOp:
+    """
+    Build the op for a git/gh command whose target cannot be determined.
+
+    :param detail: Short reason, e.g. ``"conflicting gh repo selectors"``.
+    :returns: An ``unparseable`` :class:`_ShellOp`, which the policy sends to approval.
+    """
+    return _ShellOp(
+        kind="unparseable",
+        repo=None,
+        branches=frozenset(),
+        branch_targeted=False,
+        detail=detail,
+    )
 
 
 def _classify_git(tokens: list[str]) -> _ShellOp | None:
@@ -731,14 +1531,26 @@ def _classify_git(tokens: list[str]) -> _ShellOp | None:
     Classify a ``git`` invocation into a remote :class:`_ShellOp`.
 
     :param tokens: Tokens starting at ``git``, e.g. ``["git", "push", "origin", "main"]``.
-    :returns: A :class:`_ShellOp` for remote read/write subcommands, or ``None``
-        for local-only git commands (status / commit / diff / branch / …),
-        which are never gated.
+    :returns: A :class:`_ShellOp` for remote read/write subcommands or an
+        unparseable invocation; ``None`` for local-only commands with
+        recognized global options (status / commit / diff / branch / …).
     """
     if len(tokens) < 2:
         return None
-    sub = tokens[1]
-    args = tokens[2:]
+    try:
+        idx = _git_subcommand_index(tokens)
+    except ValueError:
+        return _ShellOp(
+            kind="unparseable",
+            repo=None,
+            branches=frozenset(),
+            branch_targeted=False,
+            detail="incomplete or unsupported Git global options",
+        )
+    if idx is None:
+        return None
+    sub = tokens[idx]
+    args = tokens[idx + 1 :]
     if sub in _GIT_READ_SUBCMDS:
         return _ShellOp(
             kind="read",
@@ -748,14 +1560,17 @@ def _classify_git(tokens: list[str]) -> _ShellOp | None:
             detail=f"git {sub}",
         )
     if sub in _GIT_WRITE_SUBCMDS:
-        # ``git push [flags] [<remote>] [<refspec>...]`` — first non-flag token
-        # is the remote (a URL we can resolve, or an alias we cannot); the rest
-        # are refspecs whose right-hand side is the destination branch.
-        positionals = [t for t in args if not t.startswith("-")]
-        repo = _repo_from_tokens(args)
+        # ``git push [flags] [<remote>] [<refspec>...]`` — the remote is the first
+        # positional after option parsing (a URL we can resolve, or an alias we
+        # cannot); the rest are refspecs whose right-hand side is the destination.
+        parsed = _parse_git_push_args(args)
+        if parsed is None:
+            return _unparsed_git_push(args)
+        remote, refspecs, flags = parsed
+        repo = _repo_from_url(remote, allow_subpath=False) if remote else None
         branches: set[str] = set()
-        tag_push = any(t in ("--tags", "--follow-tags") for t in args)
-        for refspec in positionals[1:]:
+        tag_push = bool(flags & {"--tags", "--follow-tags", "--mirror"})
+        for refspec in refspecs:
             dest = refspec.split(":", 1)[1] if ":" in refspec else refspec
             dest = dest.lstrip("+")
             if dest.startswith("refs/tags/"):
@@ -766,18 +1581,16 @@ def _classify_git(tokens: list[str]) -> _ShellOp | None:
                 branches.add(branch)
         # Detect delete semantics: ``--delete`` / ``-d`` flag, or a refspec
         # starting with ``:`` (empty left side = delete the remote branch).
-        is_destructive = any(t in ("--delete", "-d") for t in args) or any(
-            refspec.startswith(":") for refspec in positionals[1:]
+        is_destructive = bool(flags & {"--delete", "-d", "--mirror", "--prune"}) or any(
+            refspec.startswith(":") for refspec in refspecs
         )
-        # Detect force-push: long flags, ``=``-value forms, bundled short
-        # flags containing ``f`` (e.g. ``-uf``), and ``+refspec`` prefix.
-        _FORCE_LONG = {"--force", "-f", "--force-with-lease", "--force-if-includes"}
-        is_force = any(
-            t in _FORCE_LONG
-            or t.startswith(("--force-with-lease=", "--force-if-includes="))
-            or (t.startswith("-") and not t.startswith("--") and "f" in t)
-            for t in args
-        ) or any(rs.startswith("+") for rs in positionals[1:])
+        # Detect force-push from parsed flags and ``+refspec`` prefixes.
+        is_force = bool(
+            flags & {"--force", "-f", "--force-with-lease", "--force-if-includes", "--mirror"}
+        ) or any(refspec.startswith("+") for refspec in refspecs)
+        if flags & {"--all", "--branches", "--mirror", "--prune"}:
+            # These modes may affect refs beyond any explicit refspec.
+            branches.clear()
         return _ShellOp(
             kind="write",
             repo=repo,
@@ -800,23 +1613,66 @@ def _classify_gh(tokens: list[str]) -> _ShellOp | None:
     :returns: A :class:`_ShellOp`, or ``None`` for ignored gh groups (auth /
         config) and bare ``gh`` with no subcommand.
     """
-    if len(tokens) < 2:
+    i = 1
+    global_repos: list[str] = []
+    while i < len(tokens) and tokens[i].startswith("-"):
+        option = tokens[i]
+        if option in {"--help", "-h", "--version"}:
+            return None
+        if option in {"-R", "--repo"} and i + 1 < len(tokens):
+            global_repos.append(tokens[i + 1])
+            i += 2
+        elif option.startswith(("-R=", "--repo=")):
+            global_repos.append(option.split("=", 1)[1])
+            i += 1
+        else:
+            return _ShellOp(
+                kind="unparseable",
+                repo=None,
+                branches=frozenset(),
+                branch_targeted=False,
+                detail="unsupported gh global option",
+            )
+    if i >= len(tokens):
         return None
-    group = tokens[1]
+    group = tokens[i]
     if group in _GH_IGNORE_GROUPS:
         return None
-    rest = tokens[2:]
-
-    repo = _flag_value(rest, frozenset({"--repo", "-R"})) or _repo_from_tokens(rest)
-    repo = _normalize_repo(repo) if repo else None
-    # Only ``--base`` is a write destination; ``--head`` is the PR's source branch.
-    base = _flag_value(rest, frozenset({"--base", "-B"}))
-    branches = _normalize_branches([base] if base else None)
+    rest = tokens[i + 1 :]
 
     if group == "api":
-        return _classify_gh_api(rest, repo)
+        return _classify_gh_api(rest)
+
+    # The global -R and the subcommand -R both select the repo. Conflicting values
+    # cannot be resolved to one target, so they need approval.
+    target_flags = _gh_target_flags(rest)
+    if target_flags is None:
+        return _unparseable_op("gh repo or base selector may be another option's value")
+    repo_values = [*global_repos, *target_flags[0]]
+    if _conflicting_values(repo_values, _normalize_repo):
+        return _unparseable_op("conflicting gh repo selectors")
+    explicit_repo = repo_values[-1] if repo_values else None
+    repo = _normalize_repo(explicit_repo) if explicit_repo is not None else None
+    # Only ``--base`` is a write destination; ``--head`` is the PR's source branch.
+    base_values = target_flags[1]
+    if _conflicting_values(base_values, _normalize_branch):
+        return _unparseable_op("conflicting gh base branches")
+    branches = _normalize_branches(base_values[-1:])
 
     action = rest[0] if rest and not rest[0].startswith("-") else ""
+    if explicit_repo is None and len(rest) > 1 and not rest[1].startswith("-"):
+        # Only the first positional operand can designate a target. Body text,
+        # file paths and other options may contain unrelated GitHub URLs.
+        if group == "repo" and action in {"create", "delete", "fork", "edit", "archive", "sync"}:
+            repo = _normalize_repo(rest[1]) or None
+        elif group in {"pr", "issue"} and action not in {"", "create"}:
+            repo = _repo_from_url(rest[1]) or None
+    if explicit_repo is not None and group in {"pr", "issue"} and action not in {"", "create"}:
+        # gh takes the target from a URL argument even when -R is also given, so any
+        # URL argument must name the explicit repo.
+        url_repos = {url_repo for token in rest if (url_repo := _repo_from_url(token))}
+        if any(url_repo != repo for url_repo in url_repos):
+            return _unparseable_op("gh URL argument names a different repo than -R")
     is_write = action in _GH_WRITE_ACTIONS.get(group, frozenset())
     detail = f"gh {group} {action}".strip()
     if is_write:
@@ -838,36 +1694,49 @@ def _classify_gh(tokens: list[str]) -> _ShellOp | None:
     )
 
 
-def _classify_gh_api(rest: list[str], repo: str | None) -> _ShellOp:
+def _classify_gh_api(rest: list[str]) -> _ShellOp:
     """
     Classify a ``gh api`` call (REST method decides read vs write).
 
-    ``gh api`` defaults to GET (read); an explicit write method
-    (``-X POST`` / ``--method PATCH`` / …) or the presence of field flags
-    (``-f`` / ``--field`` / ``--raw-field`` / ``--input``, which make gh default
-    to POST) marks it a write.
+    ``gh api`` defaults to GET (read). An explicit method (``-X POST`` /
+    ``--method PATCH`` / …) decides the call. Without a method, field flags
+    (``-f`` / ``--field`` / ``--raw-field`` / ``--input``) make gh default to
+    POST, so they mark it a write. The repository comes only from the endpoint operand.
 
     :param rest: Tokens after ``gh api``, e.g. ``["repos/o/r/pulls", "-X", "POST"]``.
-    :param repo: Repo already extracted from ``--repo`` / a URL, if any.
     :returns: A read or write :class:`_ShellOp` for the api call.
     """
-    method = _flag_value(rest, frozenset({"-X", "--method"}))
-    has_fields = any(
-        t in {"-f", "--field", "-F", "--raw-field", "--input"}
-        or t.startswith(("-f=", "--field=", "-F=", "--raw-field="))
-        for t in rest
-    )
+    parsed = _parse_gh_api_args(rest)
+    if parsed is None:
+        return _unparseable_op("unsupported gh api option")
+    options, operands = parsed
+    methods = [value.upper() for kind, value in options if kind == "method"]
+    if any(method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"} for method in methods):
+        return _unparseable_op("unsupported gh api method")
+    has_fields = any(kind == "field" for kind, _ in options)
     write_methods = {"POST", "PUT", "PATCH", "DELETE"}
-    is_write = (method is not None and method.upper() in write_methods) or (
-        method is None and has_fields
+    # An explicit method overrides the POST that field flags imply. With several
+    # methods, any write among them makes the call a write.
+    if methods:
+        is_write = any(method in write_methods for method in methods)
+    else:
+        is_write = has_fields
+    hostname_values = [value for kind, value in options if kind == "hostname"]
+    if _conflicting_values(hostname_values, str.lower):
+        return _unparseable_op("conflicting gh api hostnames")
+    hostname = hostname_values[-1] if hostname_values else None
+    api_repo = (
+        _repo_from_gh_api_endpoint(operands[0] if operands else None)
+        if hostname is None or hostname.lower() in {"github.com", "api.github.com"}
+        else None
     )
-    api_repo = repo or _repo_from_tokens(rest)
     return _ShellOp(
         kind="write" if is_write else "read",
         repo=api_repo,
         branches=frozenset(),
         branch_targeted=False,
         detail="gh api",
+        destructive="DELETE" in methods,
     )
 
 
@@ -900,7 +1769,20 @@ def _classify_shell_command(command: str, _depth: int = 0) -> list[_ShellOp]:
             )
         ]
     ops: list[_ShellOp] = []
-    for segment in split_command_segments(command):
+    try:
+        segments = split_command_segments(command)
+    except UnsupportedShellSyntax as exc:
+        segments = exc.completed_segments
+        ops.append(
+            _ShellOp(
+                kind="unparseable",
+                repo=None,
+                branches=frozenset(),
+                branch_targeted=False,
+                detail=str(exc),
+            )
+        )
+    for segment in segments:
         unreadable = False
         try:
             tokens = shlex.split(segment)
@@ -955,10 +1837,14 @@ def _classify_shell_command(command: str, _depth: int = 0) -> list[_ShellOp]:
                 )
             )
             continue
-        if tokens[0] == "git":
-            op = _classify_git(tokens)
-        elif tokens[0] == "gh":
-            op = _classify_gh(tokens)
+        # Path-qualified and ``.exe`` heads (``/usr/bin/git``) are the same command.
+        executable = (
+            tokens[0].replace("\\", "/").rsplit("/", 1)[-1].casefold().removesuffix(".exe")
+        )
+        if executable == "git":
+            op = _classify_git(["git", *tokens[1:]])
+        elif executable == "gh":
+            op = _classify_gh(["gh", *tokens[1:]])
         else:
             op = None
         if op is not None:
@@ -1000,9 +1886,13 @@ def github_policy(
         to let destructive operations through normal write gating.
     :param deny_tag_push: When ``True`` (default), pushing tags to remotes via
         ``git push --tags``, ``git push --follow-tags``, or explicit
-        ``refs/tags/`` refspecs is denied. Tags are immutable references that
-        downstream CI/CD and release tooling depend on; an agent pushing a tag
-        can trigger releases, deployments, or break semver expectations.
+        ``refs/tags/`` refspecs is denied, and so is creating one through the
+        GitHub tools: writing a tag ref, creating a release (which creates the
+        tag it names), updating a release that names a tag, and the MCP
+        ``create_release`` / ``update_release`` tools under the same rule.
+        Tags are immutable references that downstream CI/CD and release tooling
+        depend on; an agent pushing a tag can trigger releases, deployments, or
+        break semver expectations.
     :param deny_force_push: When ``True`` (default), ``git push`` with force
         flags (``--force``, ``-f``, ``--force-with-lease``,
         ``--force-if-includes``), bundled short flags containing ``f``
@@ -1134,11 +2024,47 @@ def github_policy(
                 ),
             )
         # cls == "write"
-        branches = _extract_branches_from_args(args)
+        if (
+            deny_tag_push
+            and _mcp_base(canonical) in ("create_release", "update_release")
+            and (_mcp_base(canonical) == "create_release" or _sets_tag_name(args))
+        ):
+            return _deny(
+                f"{deny_reason} Release writes that create a tag are blocked "
+                "(deny_tag_push is enabled)."
+            )
+        if _mcp_base(canonical) in _MCP_OWN_BRANCH_WRITE_TOOLS:
+            branches = _own_branch_arg(args)
+        else:
+            branches = _extract_branches_from_args(args)
+        branch_targeted = _mcp_base(canonical) in _MCP_BRANCH_WRITE_TOOLS
+        if canonical.endswith("write_api_call"):
+            # The proxy hides the operation in ``endpoint``: derive branch writes from it.
+            api_repos, api_branches, api_targeted, api_tag = _write_api_target(
+                args, strict=bool(allowed_write_branches)
+            )
+            if deny_force_push and _is_force_ref_update(args):
+                return _deny(
+                    f"{deny_reason} Force-updating a ref is blocked by policy "
+                    f"(deny_force_push is enabled)."
+                )
+            if api_tag and deny_tag_push:
+                return _deny(
+                    f"{deny_reason} Writing tag refs is blocked by policy "
+                    "(deny_tag_push is enabled)."
+                )
+            arg_repos = _extract_repos_from_args(args, include_urls=False)
+            if api_repos and arg_repos and api_repos != arg_repos:
+                # The path and the arguments name different repos: ambiguous.
+                api_repos = api_repos | {_AMBIGUOUS_ENDPOINT_REPO}
+            repos = repos | api_repos
+            # Judged only by the operation's own branch fields; unrelated keys are ignored.
+            branches = api_branches
+            branch_targeted = branch_targeted or api_targeted
         write_result = _gate_write(
             repos,
             branches,
-            branch_targeted=_mcp_base(canonical) in _MCP_BRANCH_WRITE_TOOLS,
+            branch_targeted=branch_targeted,
             no_repo=_deny(f"{deny_reason} Write call carries no identifiable target repo."),
             no_branch=_deny(
                 f"{deny_reason} Write is restricted to branches "
@@ -1150,7 +2076,10 @@ def github_policy(
             return write_result
         # Destructive check fires after the repo allowlist so a destructive op
         # on a non-allowed repo still gets the repo DENY, not this one.
-        if not allow_destructive and _mcp_base(canonical) in _MCP_DESTRUCTIVE_TOOLS:
+        if not allow_destructive and (
+            _mcp_base(canonical) in _MCP_DESTRUCTIVE_TOOLS
+            or _is_destructive_api_call(canonical, args)
+        ):
             return _deny(
                 f"{deny_reason} Destructive operation {raw_tool!r} is blocked by default. "
                 f"Set allow_destructive=true to permit deletes."

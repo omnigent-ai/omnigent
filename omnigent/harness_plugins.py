@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from typing import TypeVar, cast
 
 from omnigent._wrapper_labels import (
+    ACP_SUBAGENT_ID_LABEL_KEY,
+    ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE,
     ANTIGRAVITY_NATIVE_WRAPPER_VALUE,
     CLAUDE_NATIVE_WRAPPER_VALUE,
     CODEX_NATIVE_WRAPPER_VALUE,
@@ -97,6 +99,10 @@ class NativeHarnessProvider:
     key: str  # matches NativeCodingAgent.key
     run_native: str  # CLI + resume launch entry point
     auto_create_terminal: str  # runner terminal builder
+    # ``(session_id, instance) -> bool`` polled by the runner's terminal watcher
+    # until the native TUI accepts input, which then logs ``native_input_ready``.
+    # Required so no native harness can ship without input-readiness logging.
+    input_ready_probe: str
     spawn_env_builder: str | None = None
     # Session-label key carrying this harness's bridge id, when its spawn-env
     # builder takes a ``bridge_id=`` kwarg resolved from session labels
@@ -296,6 +302,7 @@ def _builtin_native_provider(key: str) -> NativeHarnessProvider:
             f"omnigent.{key}_native.bridge_id" if key in _BRIDGE_ID_LABEL_HARNESSES else None
         ),
         materialize_agent_spec=f"{module}:_materialize_{key}_agent_spec",
+        input_ready_probe=f"{pkg}.bridge:native_input_ready",
     )
 
 
@@ -364,6 +371,14 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_name="Bash",
         shell_tool_prompt=_BASH_PROMPT,
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
+        workspace_file_mentions=True,
+        automatic_task_changes=True,
+        # Trust set pre-launch: ensure_claude_workspace_trusted (claude_native/bridge.py).
+        workspace_trust_preanswered=True,
+        # Role automation create and update delegate to server review.
+        factory_role_mode="default",
+        factory_backlog_notes=True,
+        parent_answerable_questions=True,
     ),
     "codex-native": _C(
         _IM.NATIVE_TUI,
@@ -379,6 +394,13 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_name="shell",
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
+        workspace_file_mentions=True,
+        automatic_task_changes=True,
+        # Trust set pre-launch: _trust_codex_project (codex_native/app_server.py).
+        workspace_trust_preanswered=True,
+        factory_role_mode="approve-for-me",
+        factory_backlog_notes=True,
+        parent_answerable_questions=True,
     ),
     # streaming is declared True unless a live bench run proves a harness does
     # NOT emit token-level deltas. Only kiro-native is so proven (0 deltas over
@@ -386,9 +408,10 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
     # grep is NOT sufficient — pi-native has no such delta-posting forwarder yet
     # streams 7 deltas live (by what path was not traced), so the grep-based
     # flip was wrong for it. The rest stay True until live-verified.
+    # Pi has no approval of its own; a policy ASK holds its extension's tool hook.
     "pi-native": _C(
         _IM.NATIVE_TUI,
-        _EL.NONE,
+        _EL.HOOK,
         _RS.WARM_REATTACH,
         _EF.PI,
         _MF.MULTI,
@@ -399,7 +422,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         fork_history=_FH.REBUILD,
         shell_tool_name="Bash",
         shell_tool_prompt=_BASH_PROMPT,
-        instruction_delivery=_ID.NOT_DELIVERED,
+        instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
+        workspace_file_mentions=True,
+        factory_role_mode="ask",
     ),
     # streaming=False is LIVE-VERIFIED: a bench run observed 0 text deltas.
     "cursor-native": _C(
@@ -416,6 +441,10 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         # No shell-tool provocation: cursor-native was intentionally absent from
         # the bench's table (its tool probe is skipped), so leave shell_tool_* None.
         instruction_delivery=_ID.NOT_DELIVERED,
+        workspace_file_mentions=True,
+        automatic_task_changes=True,
+        # Pane prompt answered: _TRUST_MARKER (cursor_native/bridge.py).
+        workspace_trust_preanswered=True,
     ),
     # kiro_native_permissions.py: "TUI ACP recorder -> web elicitation".
     # streaming=False is LIVE-VERIFIED: a full SSE capture recorded 0 text
@@ -434,13 +463,16 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_name="shell",
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.NOT_DELIVERED,
+        workspace_file_mentions=True,
     ),
+    # agy's catalog is the signed-in account's (Gemini plus Claude/GPT), so the
+    # model family is multi; the effort vocabulary is still Gemini's.
     "antigravity-native": _C(
         _IM.NATIVE_TUI,
         _EL.NONE,
         _RS.WARM_REATTACH,
         _EF.GEMINI,
-        _MF.GEMINI,
+        _MF.MULTI,
         _AU.OWN_AUTH,
         subagents=False,
         interrupt=True,
@@ -448,7 +480,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         fork_history=_FH.NONE,
         shell_tool_name="run_command",
         shell_tool_prompt=_SHELL_PROMPT,
-        instruction_delivery=_ID.NOT_DELIVERED,
+        instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
+        workspace_file_mentions=True,
+        automatic_task_changes=True,
     ),
     "goose-native": _C(
         _IM.NATIVE_TUI,
@@ -464,6 +498,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_name="developer__shell",
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.NOT_DELIVERED,
+        workspace_file_mentions=True,
     ),
     # streaming=False is LIVE-VERIFIED: a bench run observed 0 text deltas.
     "qwen-native": _C(
@@ -480,6 +515,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_name="run_shell_command",
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.NOT_DELIVERED,
+        workspace_file_mentions=True,
     ),
     "kimi-native": _C(
         _IM.NATIVE_TUI,
@@ -495,7 +531,13 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_name="Bash",
         shell_tool_prompt=_BASH_PROMPT,
         instruction_delivery=_ID.NOT_DELIVERED,
+        workspace_file_mentions=True,
+        # Pane prompt answered: _TRUST_HEADER (kimi_native/bridge.py).
+        workspace_trust_preanswered=True,
     ),
+    # OpenCode 2.x: streaming is backed by session.text.delta /
+    # session.reasoning.delta events (see tests/fixtures/opencode_v2/events.ndjson).
+    # Prompts carry delivery "steer" or "queue"; files carry images; /compact is native.
     "opencode-native": _C(
         _IM.NATIVE_SERVER,
         _EL.SSE_PERMISSION,
@@ -506,10 +548,16 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         subagents=True,
         interrupt=True,
         streaming=True,
+        steering=True,
+        live_queue=True,
+        images=True,
+        compaction=True,
         fork_history=_FH.PREAMBLE,
         # NATIVE_SERVER, not driven by the bench's native-tui tool probe, so
         # shell_tool_* stay None.
-        instruction_delivery=_ID.COMPOSED_PER_TURN,
+        # The composed prompt is written once per launch to the per-session AGENTS.md.
+        instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
+        workspace_file_mentions=True,
     ),
     # devin-native wraps the resident `devin` TUI. Every axis below was
     # live-verified against devin 3000.10.21:
@@ -557,6 +605,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         # Windsurf rule in the workspace (Devin's only per-turn system-prompt
         # channel; it has no --append-system-prompt). See write_devin_agent_rule.
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
+        workspace_file_mentions=True,
+        automatic_task_changes=True,
     ),
     "hermes-native": _C(
         _IM.NATIVE_TUI,
@@ -572,6 +622,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_name="terminal",
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.NOT_DELIVERED,
+        workspace_file_mentions=True,
     ),
     # SDK / subprocess harnesses (run the vendor model directly). The first four
     # are bench-verified interrupt=streaming=True.
@@ -586,6 +637,13 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         interrupt=True,
         streaming=True,
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
+        workspace_file_mentions=True,
+        automatic_task_changes=True,
+        # Role automation create and update share native server review.
+        # Runs roles without a launch mode; claude-native carries the native default.
+        factory_role_mode=None,
+        factory_backlog_notes=True,
+        parent_answerable_questions=True,
     ),
     "codex": _C(
         _IM.CLI_SUBPROCESS,
@@ -594,6 +652,20 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         _EF.OPENAI,
         _MF.GPT,
         _AU.OMNIGENT_CREDENTIAL,
+        subagents=False,
+        interrupt=True,
+        streaming=True,
+        instruction_delivery=_ID.COMPOSED_PER_TURN,
+    ),
+    # Genie Code CLI serves codex's app-server protocol; it signs in and picks
+    # its model through its own onboarding.
+    "genie": _C(
+        _IM.CLI_SUBPROCESS,
+        _EL.JSONRPC,
+        _RS.WARM_REATTACH,
+        _EF.OPENAI,
+        _MF.MULTI,
+        _AU.OWN_AUTH,
         subagents=False,
         interrupt=True,
         streaming=True,
@@ -622,6 +694,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         interrupt=True,
         streaming=True,
         instruction_delivery=_ID.COMPOSED_PER_TURN,
+        factory_backlog_notes=True,
     ),
     "cursor": _C(
         _IM.SDK_IN_PROCESS,
@@ -639,7 +712,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         _IM.SDK_IN_PROCESS,
         _EL.NONE,
         _RS.COLD_ONLY,
-        _EF.GEMINI,
+        # NONE until AntigravityExecutor forwards ``reasoning_effort`` to the SDK:
+        # advertising GEMINI here would show a dial whose pick changes nothing.
+        _EF.NONE,
         _MF.GEMINI,
         _AU.OWN_AUTH,
         subagents=False,
@@ -762,6 +837,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "cursor",
             "cursor-native",
             "devin-native",
+            "genie",
             "goose",
             "goose-native",
             "hermes",
@@ -795,6 +871,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "copilot": "omnigent.inner.copilot_harness",
         "cursor": "omnigent.inner.cursor_harness",
         "cursor-native": "omnigent.inner.cursor_native_harness",
+        "genie": "omnigent.inner.genie_harness",
         "goose": "omnigent.inner.goose_harness",
         "goose-native": "omnigent.inner.goose_native_harness",
         "hermes": "omnigent.inner.hermes_harness",
@@ -922,6 +999,9 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "codex-native": BackgroundTitleGeneratorSpec(
             "omnigent.runner.background_titles.codex_native:generate_background_title"
         ),
+        "genie": BackgroundTitleGeneratorSpec(
+            "omnigent.runner.background_titles.sdk:generate_background_title"
+        ),
     },
     harness_labels={
         "antigravity": "Antigravity",
@@ -930,6 +1010,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "copilot": "Copilot",
         "cursor": "Cursor",
         "devin-native": "Devin",
+        "genie": "Genie",
         "hermes": "Hermes",
         # openai-agents is intentionally omitted from the picker catalog: it
         # stays a valid harness for YAML specs (and the credential-free
@@ -1098,7 +1179,7 @@ def plugin_state() -> HarnessPluginState:
             if error is not None:
                 raise ValueError(error)
             contributions.append(contribution)
-        except Exception as exc:  # noqa: BLE001 - broken plugins must not break core startup.
+        except Exception as exc:  # broken plugins must not break core startup.
             load_errors[entry_point.name] = str(exc)
             _logger.warning(
                 "could not load harness plugin entry point %s (%s)",
@@ -1164,6 +1245,30 @@ def native_agents() -> tuple[NativeCodingAgent, ...]:
     for contribution in plugin_state().contributions:
         agents.extend(contribution.native_agents)
     return tuple(agents)
+
+
+def is_parent_owned_subagent_labels(labels: object) -> bool:
+    """
+    Whether session labels mark a native/ACP transcript mirror of a sub-agent.
+
+    A mirror shows a sub-agent that runs inside its parent's own harness; its
+    ``sub_agent_name`` is a display name, never a declared child spec.
+
+    :param labels: Session labels, e.g.
+        ``{"omnigent.wrapper": "claude-code-native-ui-subagent"}``.
+    :returns: ``True`` for a parent-owned mirror.
+    """
+    if not isinstance(labels, Mapping):
+        return False
+    wrapper = labels.get(WRAPPER_LABEL_KEY)
+    return (
+        bool(labels.get(ACP_SUBAGENT_ID_LABEL_KEY))
+        or wrapper == ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE
+        or (
+            wrapper is not None
+            and any(wrapper == agent.subagent_wrapper_label for agent in native_agents())
+        )
+    )
 
 
 def native_providers() -> tuple[NativeHarnessProvider, ...]:
@@ -1253,7 +1358,7 @@ def harness_catalog() -> list[dict[str, object]]:
     # importable without pulling in the onboarding/config stack at module load.
     try:
         from omnigent.onboarding.harness_install import ui_setup_steps
-    except Exception:  # noqa: BLE001 — a broken onboarding import must not break the catalog
+    except Exception:  # a broken onboarding import must not break the catalog
         _logger.debug("setup-step metadata unavailable", exc_info=True)
         ui_setup_steps = None  # type: ignore[assignment]
     rows: list[dict[str, object]] = []
@@ -1282,7 +1387,7 @@ def harness_catalog() -> list[dict[str, object]]:
             if acp_capability is not None:
                 acp_row["capabilities"] = acp_capability.as_dict()
             rows.append(acp_row)
-    except Exception:  # noqa: BLE001 — a malformed acp: block must never break the catalog
+    except Exception:  # a malformed acp: block must never break the catalog
         _logger.debug("acp catalog rows skipped", exc_info=True)
     return rows
 
@@ -1303,7 +1408,7 @@ def harness_setup_steps_by_spelling() -> dict[str, list[dict[str, str | None]]]:
     """
     try:
         from omnigent.onboarding.harness_install import ui_installable_harnesses, ui_setup_steps
-    except Exception:  # noqa: BLE001 — a broken onboarding import must not break the catalog
+    except Exception:  # a broken onboarding import must not break the catalog
         _logger.debug("setup-step metadata unavailable", exc_info=True)
         return {}
     # Cover the picker ids (catalog rows) plus every installable spelling
@@ -1312,6 +1417,22 @@ def harness_setup_steps_by_spelling() -> dict[str, list[dict[str, str | None]]]:
     spellings.update(ui_installable_harnesses())
     return {
         spelling: [step.as_dict() for step in ui_setup_steps(spelling)] for spelling in spellings
+    }
+
+
+def factory_role_modes() -> dict[str, str]:
+    """Map each native harness that can run a Factory role to its default launch mode.
+
+    Native wrappers aren't :func:`harness_catalog` rows, so the web reads this to
+    offer a role's modes. A harness missing here may still run a role without a
+    launch mode, as ``claude-sdk`` does.
+
+    :returns: ``{harness: mode}``, e.g. ``{"pi-native": "ask"}``.
+    """
+    return {
+        harness: capability.factory_role_mode
+        for harness, capability in harness_capabilities().items()
+        if capability.factory_role_mode is not None
     }
 
 

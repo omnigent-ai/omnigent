@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
+import { MUTED_LABEL_KEY } from "./sessionMute";
 import type { Comment } from "@/hooks/useComments";
 import type { Conversation } from "@/hooks/useConversations";
-import { collectCommentInboxItems, collectInboxItems, sumPendingApprovals } from "./inbox";
+import {
+  collectCommentInboxItems,
+  collectInboxItems,
+  collectInterruptedRunItems,
+  groupInboxEntries,
+  inboxTimeGroup,
+  interruptedRunKey,
+  RUN_INTERRUPTED_AT_LABEL_KEY,
+  sumPendingApprovals,
+} from "./inbox";
 
 function makeRow(overrides: Partial<Conversation> & { id: string }): Conversation {
   return {
@@ -56,6 +66,16 @@ describe("collectInboxItems", () => {
     // Content must survive the parse, not just the structure.
     expect(items[0].elicitation.message).toBe("approve elicit_1?");
     expect(items[0].elicitation.policyName).toBe("ask_everything");
+  });
+
+  it("keeps a muted session's approval under Awaiting response", () => {
+    const row = makeRow({ id: "conv_muted", labels: { [MUTED_LABEL_KEY]: "1" } });
+    const items = collectInboxItems([
+      { row, pendingElicitations: [makeRawElicitation("elicit_muted")] },
+    ]);
+
+    // Muting only hides unread output; a prompt still needs an answer.
+    expect(items.map((item) => item.elicitation.message)).toEqual(["approve elicit_muted?"]);
   });
 
   it("routes mirrored child prompts to the child via target_session_id", () => {
@@ -260,5 +280,88 @@ describe("sumPendingApprovals", () => {
       makeRow({ id: "d", pending_elicitations_count: 3 }),
     ];
     expect(sumPendingApprovals(rows)).toBe(5);
+  });
+});
+
+describe("collectInterruptedRunItems", () => {
+  const interrupted = (id: string, at: string, overrides: Partial<Conversation> = {}) =>
+    makeRow({ id, status: "idle", labels: { [RUN_INTERRUPTED_AT_LABEL_KEY]: at }, ...overrides });
+
+  it("lists top-level sessions whose run was interrupted, newest first", () => {
+    const items = collectInterruptedRunItems(
+      [interrupted("older", "2000"), interrupted("newer", "3000"), makeRow({ id: "plain" })],
+      new Set(),
+    );
+    expect(items.map((item) => [item.row.id, item.interruptedAt])).toEqual([
+      ["newer", 3_000],
+      ["older", 2_000],
+    ]);
+  });
+
+  it("skips cleared, malformed, running, archived, muted, sub-agent and awaiting sessions", () => {
+    const rows = [
+      interrupted("cleared", ""),
+      interrupted("malformed", "soon"),
+      interrupted("running", "2000", { status: "running" }),
+      interrupted("archived", "2000", { archived: true }),
+      interrupted("child", "2000", { parent_session_id: "parent" }),
+      interrupted("awaiting", "2000", { pending_elicitations_count: 1 }),
+      makeRow({
+        id: "muted",
+        labels: { [RUN_INTERRUPTED_AT_LABEL_KEY]: "2000", [MUTED_LABEL_KEY]: "1" },
+      }),
+    ];
+    expect(collectInterruptedRunItems(rows, new Set())).toEqual([]);
+  });
+
+  it("hides a dismissed interruption but not a later one of the same session", () => {
+    const first = interrupted("session", "2000");
+    const [item] = collectInterruptedRunItems([first], new Set());
+    const dismissed = new Set([interruptedRunKey(item!)]);
+    expect(collectInterruptedRunItems([first], dismissed)).toEqual([]);
+    const later = interrupted("session", "4000");
+    expect(collectInterruptedRunItems([later], dismissed).map((i) => i.interruptedAt)).toEqual([
+      4_000,
+    ]);
+  });
+});
+
+describe("inboxTimeGroup", () => {
+  // Wednesday 2026-10-07 15:00 local time.
+  const now = new Date(2026, 9, 7, 15, 0, 0);
+  const at = (date: Date) => date.getTime() / 1000;
+
+  it("buckets by recency, using local calendar days", () => {
+    expect(inboxTimeGroup(at(new Date(2026, 9, 7, 14, 57)), now)).toBe("Just now");
+    expect(inboxTimeGroup(at(new Date(2026, 9, 7, 0, 5)), now)).toBe("Earlier today");
+    // Late last night is "Yesterday" even though it's under 24 hours ago.
+    expect(inboxTimeGroup(at(new Date(2026, 9, 6, 23, 50)), now)).toBe("Yesterday");
+    expect(inboxTimeGroup(at(new Date(2026, 9, 1, 9, 0)), now)).toBe("This week");
+    expect(inboxTimeGroup(at(new Date(2026, 8, 30, 9, 0)), now)).toBe("Older");
+  });
+
+  it("treats a timestamp slightly in the future (clock skew) as just now", () => {
+    expect(inboxTimeGroup(at(new Date(2026, 9, 7, 15, 1)), now)).toBe("Just now");
+  });
+});
+
+describe("groupInboxEntries", () => {
+  it("sorts newest first and groups consecutive entries by recency", () => {
+    const now = new Date(2026, 9, 7, 15, 0, 0);
+    const minutesAgo = (m: number) => now.getTime() / 1000 - m * 60;
+    const groups = groupInboxEntries(
+      [
+        { id: "yesterday", at: minutesAgo(16 * 60) },
+        { id: "fresh", at: minutesAgo(1) },
+        { id: "morning", at: minutesAgo(5 * 60) },
+        { id: "noon", at: minutesAgo(3 * 60) },
+      ],
+      now,
+    );
+    expect(groups.map((g) => [g.label, g.entries.map((e) => e.id)])).toEqual([
+      ["Just now", ["fresh"]],
+      ["Earlier today", ["noon", "morning"]],
+      ["Yesterday", ["yesterday"]],
+    ]);
   });
 });

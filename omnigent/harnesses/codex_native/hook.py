@@ -12,21 +12,26 @@ the Omnigent policy schema is shared with the Claude-native hook via
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
+import time
 import urllib.parse
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from omnigent.harnesses.codex_native.bridge import (
     read_bridge_state,
     read_codex_config_model,
     read_policy_hook_config,
+    update_policy_hook_auth_headers,
 )
 from omnigent.native.native_policy_hook import (
     evaluation_response_to_hook_output,
     fail_ask_hook_output,
+    fail_closed_hook_output,
     hook_payload_to_evaluation_request,
+    is_request_encoding_failure,
     policy_hook_reauth,
     post_evaluate_with_retry,
     read_relay_policy_config,
@@ -44,6 +49,34 @@ if TYPE_CHECKING:
 # ``ask_timeout``. Kept in lockstep with the Claude-native hook's
 # ``_EVALUATE_POLICY_TIMEOUT_S``.
 _EVALUATE_POLICY_TIMEOUT_S = 86400.0
+
+
+_TRAILING_RELAY_DETAIL = (
+    "The policy relay serves a previous session and no direct policy route is configured."
+)
+
+
+class _RemintedHeaders:
+    """
+    Reauth provider that remembers the headers its last re-mint returned.
+
+    Each hook is a new process, so a bearer it re-mints is lost unless it is
+    written back to ``policy_hook.json``. Everything but the call delegates:
+    the retry loop reads the provider's bookkeeping attributes.
+    """
+
+    def __init__(self, reauth: Any) -> None:
+        self._reauth = reauth
+        self.headers: dict[str, str] | None = None
+
+    def __call__(self) -> dict[str, str] | None:
+        headers: dict[str, str] | None = self._reauth()
+        if headers:
+            self.headers = headers
+        return headers
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._reauth, name)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -120,6 +153,11 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         return 0
 
     bridge_dir = Path(args.bridge_dir)
+    from omnigent.native import policy_allow_cache
+
+    # Read before the session identity: a session switch picks a new
+    # generation, so an answer for the previous session opens no window.
+    cache_generation = policy_allow_cache.generation(bridge_dir)
     state = read_bridge_state(bridge_dir)
     if state is None:
         return 0
@@ -149,6 +187,15 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     # Prefer the relay (non-expiring local token); fall back to direct server
     # call when the relay isn't up yet (first-call race) or not configured.
     relay = read_relay_policy_config(bridge_dir)
+    relay_trails = relay is not None and relay[2] != session_id
+    if relay is not None and relay_trails:
+        print(
+            "omnigent codex evaluate-policy hook: skipping a relay that serves a previous "
+            f"session (relay session {relay[2]}, current session {session_id})",
+            file=sys.stderr,
+        )
+        relay = None
+    reminted: _RemintedHeaders | None = None
     if relay:
         relay_url, relay_token, _sid = relay
         url = relay_policy_evaluate_url(relay_url)
@@ -160,10 +207,10 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     else:
         config = read_policy_hook_config(bridge_dir)
         if config is None:
-            return 0
+            return _fail_closed(_TRAILING_RELAY_DETAIL) if relay_trails else 0
         ap_server_url = config.get("ap_server_url")
         if not isinstance(ap_server_url, str) or not ap_server_url:
-            return 0
+            return _fail_closed(_TRAILING_RELAY_DETAIL) if relay_trails else 0
         raw_headers = config.get("ap_auth_headers")
         headers = {}
         if isinstance(raw_headers, dict):
@@ -171,17 +218,32 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         session_component = urllib.parse.quote(session_id, safe="")
         url = f"{ap_server_url.rstrip('/')}/v1/sessions/{session_component}/policies/evaluate"
         reauth = policy_hook_reauth(ap_server_url, headers)
+        # Central auth resolves a bearer per request and keeps none in the file.
+        if not getattr(reauth, "uses_credential_service", False):
+            reminted = _RemintedHeaders(reauth)
 
+    requested_at = time.time()
     resp, api_error = post_evaluate_with_retry(
         url,
         headers,
         eval_request,
         _EVALUATE_POLICY_TIMEOUT_S,
         "codex evaluate-policy hook",
-        reauth=reauth,
+        reauth=reminted or reauth,
     )
     if resp is None:
+        if is_request_encoding_failure(api_error):
+            # Deny outright: an ask would let the tool run if the prompt is never answered.
+            out = fail_closed_hook_output(hook_event, api_error)
+            if out is not None:
+                sys.stdout.write(json.dumps(out))
+            return 0
         return _fail_closed(api_error or (reauth.failure_reason if reauth else None))
+    if reminted is not None and reminted.headers and reminted.headers != headers:
+        # The server accepted the re-minted bearer; later hooks start from it
+        # instead of each minting one. A failed write only costs that reuse.
+        with contextlib.suppress(OSError):
+            update_policy_hook_auth_headers(bridge_dir, reminted.headers)
     if not resp.content:
         print("omnigent codex evaluate-policy hook: empty Omnigent response", file=sys.stderr)
         return _fail_closed()
@@ -195,6 +257,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         )
         return _fail_closed()
 
+    policy_allow_cache.record(bridge_dir, cache_generation, eval_response, requested_at)
     hook_output = evaluation_response_to_hook_output(hook_event, eval_response)
     if hook_output is not None:
         sys.stdout.write(json.dumps(hook_output))
@@ -465,10 +528,18 @@ def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
     """
     import asyncio
 
-    from omnigent.harnesses.codex_native.app_server import client_for_transport
-    from omnigent.harnesses.codex_native.bridge import write_codex_config_model
+    from omnigent.harnesses.codex_native.app_server import (
+        clamp_codex_effort_for_model,
+        client_for_transport,
+    )
+    from omnigent.harnesses.codex_native.bridge import (
+        mirror_applied_codex_settings,
+        read_codex_config_effort,
+        read_unmirrored_codex_settings,
+    )
     from omnigent.models.codex_model_vocabulary import codex_reachable_model_slug
     from omnigent.runner.turn_routing import SETTINGS_UPDATE_TIMEOUT_S
+    from omnigent.util.reasoning_effort import effort_for_model_switch
 
     state = read_bridge_state(bridge_dir)
     if state is None:
@@ -477,10 +548,11 @@ def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
     # The spelling codex accepted, mirrored into config.toml below so the
     # file and the live thread never disagree about the model.
     applied: str | None = None
+    applied_effort: str | None = None
     declined: str | None = None
 
     async def _switch() -> None:
-        nonlocal applied, declined
+        nonlocal applied, applied_effort, declined
         client = client_for_transport(state.socket_path, client_name="omnigent-route-turn-hook")
         await client.connect()
         try:
@@ -492,11 +564,19 @@ def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
             if slug is None:
                 declined = f"routed model not in this pane's catalog ({model})"
                 return
-            await client.request(
-                "thread/settings/update",
-                {"threadId": state.thread_id, "model": slug},
+            # An effort applied while its config write failed is recorded beside the config.
+            inherited_effort = read_unmirrored_codex_settings(bridge_dir).get(
+                "effort"
+            ) or read_codex_config_effort(bridge_dir)
+            effort = clamp_codex_effort_for_model(
+                effort_for_model_switch(inherited_effort, slug), slug, rows
             )
+            settings: dict[str, object] = {"threadId": state.thread_id, "model": slug}
+            if effort is not None:
+                settings["effort"] = effort
+            await client.request("thread/settings/update", settings)
             applied = slug
+            applied_effort = effort
         finally:
             await client.close()
 
@@ -508,9 +588,13 @@ def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
         return declined
     if applied is None:
         return f"could not switch to {model}"
-    if not write_codex_config_model(bridge_dir, applied):
+    switched = {"model": applied}
+    if applied_effort is not None:
+        switched["effort"] = applied_effort
+    # A failed write is recorded beside config.toml, so later readers keep the applied value.
+    for key, value in mirror_applied_codex_settings(bridge_dir, switched).items():
         print(
-            f"omnigent codex route-turn hook: could not mirror {applied} into config.toml",
+            f"omnigent codex route-turn hook: could not mirror {key} {value} into config.toml",
             file=sys.stderr,
         )
     return None

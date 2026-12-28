@@ -153,13 +153,15 @@ export function TerminalsPanel({
       ref={ref}
       data-testid="terminals-panel"
       data-state={open ? "open" : "closed"}
+      // It closes on Escape, so page-wide Escape shortcuts leave keys inside it alone.
+      data-escape-owner={open ? "" : undefined}
       data-expanded={expanded}
       data-fluid={fluid}
       style={panelStyle}
       className={cn(
         "flex flex-col overflow-hidden bg-card transition-[translate,border-color,border-width] duration-150 ease-out",
-        "fixed inset-0 z-50 shadow-lg",
-        open ? "translate-x-0" : "translate-x-full",
+        "fixed inset-0 z-50",
+        open ? "translate-x-0 shadow-lg" : "translate-x-full shadow-none",
         "md:relative md:inset-auto md:z-auto md:shadow-none md:translate-x-0",
         fluid ? "md:flex-1" : "md:shrink-0",
         open ? "md:border-border md:border-l" : "md:w-0 md:border-l-0",
@@ -178,11 +180,13 @@ export function TerminalsPanel({
       <header className="flex shrink-0 items-center justify-between border-border border-b px-4 py-2">
         <h2 className="font-medium text-ui">Shells</h2>
         <div className="flex items-center gap-1">
-          {/* Renders only when the agent's spec declares terminals. */}
-          <NewTerminalButton
-            conversationId={conversationId}
-            onCreated={(key) => setActiveKey(key)}
-          />
+          {/* Creating a shell is a write even when the resulting attach is read-only. */}
+          {!readOnly && (
+            <NewTerminalButton
+              conversationId={conversationId}
+              onCreated={(key) => setActiveKey(key)}
+            />
+          )}
           <Button type="button" variant="ghost" size="icon-sm" aria-label="Close" onClick={onClose}>
             <XIcon className="size-4" />
           </Button>

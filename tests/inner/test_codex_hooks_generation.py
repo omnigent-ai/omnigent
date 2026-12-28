@@ -257,7 +257,9 @@ def _start_app_server(
         return _MODEL_CATALOG
 
     monkeypatch.setattr(codex_executor, "populate_codex_skills_from_bundle", lambda *a, **k: None)
-    monkeypatch.setattr(codex_executor, "_codex_home_config_source_from_env", lambda: source)
+    monkeypatch.setattr(
+        codex_executor, "_codex_home_config_source_from_env", lambda *a, **k: source
+    )
     monkeypatch.setattr(codex_executor, "_create_subprocess_exec", fake_exec)
     # Never shell out to a real ``codex debug models`` from a unit test, and
     # never let one session's cached catalog answer another's probe count.
@@ -315,7 +317,7 @@ def test_app_server_keeps_symlinked_hooks_when_routing_off(
 # through the session-create path, which routes off the stamped switch with no
 # in-harness gate, so this arm still takes auto-harness before it is armed.
 # (The native arm arms a pinned Smart Routing session too — see
-# ``tests/test_codex_native_app_server.py``.)
+# ``tests/harnesses/codex_native/app_server/``.)
 #
 # A plain codex session must look exactly like a pre-Smart-Routing one: no
 # ``codex debug models`` probe replacing its model catalog, no generated
@@ -480,7 +482,9 @@ def test_an_old_codex_cli_keeps_the_sdk_harness_hooks_symlinked(
         raise RuntimeError("stop")
 
     monkeypatch.setattr(codex_executor, "populate_codex_skills_from_bundle", lambda *a, **k: None)
-    monkeypatch.setattr(codex_executor, "_codex_home_config_source_from_env", lambda: source)
+    monkeypatch.setattr(
+        codex_executor, "_codex_home_config_source_from_env", lambda *a, **k: source
+    )
     monkeypatch.setattr(codex_executor, "_create_subprocess_exec", fake_exec)
     session = codex_executor._CodexAppServerSession(
         codex_path="/bin/echo",

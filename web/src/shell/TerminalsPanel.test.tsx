@@ -45,11 +45,10 @@ vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   useTerminals: vi.fn(),
 }));
 
-// These tests cover panel navigation, not terminal creation. The
-// button needs a QueryClient (it reads the session agent for its
-// access gate); its behavior is covered by NewTerminalButton.test.tsx.
+// These tests cover the panel-level gate around terminal creation. The
+// button's own agent-capability behavior is covered by NewTerminalButton.test.tsx.
 vi.mock("./NewTerminalButton", () => ({
-  NewTerminalButton: () => null,
+  NewTerminalButton: () => <button aria-label="New shell" type="button" />,
 }));
 
 const useTerminalsMock = vi.mocked(useTerminals);
@@ -72,6 +71,7 @@ function mockTerminalList(terminals: TerminalInfo[]) {
 }
 
 function renderPanel({
+  open = true,
   initialTerminalKey = null,
   readOnly = false,
   terminals = [
@@ -79,6 +79,7 @@ function renderPanel({
     makeTerminal("terminal_worker", "worker", "s2"),
   ],
 }: {
+  open?: boolean;
   initialTerminalKey?: string | null;
   readOnly?: boolean;
   terminals?: TerminalInfo[];
@@ -86,7 +87,7 @@ function renderPanel({
   mockTerminalList(terminals);
   return render(
     <TerminalsPanel
-      open
+      open={open}
       conversationId="conv_terminal"
       initialTerminalKey={initialTerminalKey}
       readOnly={readOnly}
@@ -107,6 +108,34 @@ afterEach(() => {
 });
 
 describe("TerminalsPanel navigation", () => {
+  it("marks itself as closing on Escape only while open", () => {
+    // Page-wide Escape shortcuts (declining an approval) leave keys inside it alone.
+    renderPanel({ open: true });
+    expect(screen.getByTestId("terminals-panel")).toHaveAttribute("data-escape-owner");
+    cleanup();
+    renderPanel({ open: false });
+    expect(screen.getByTestId("terminals-panel")).not.toHaveAttribute("data-escape-owner");
+  });
+
+  it("only casts a shadow while visible", () => {
+    const { rerender } = renderPanel({ open: false });
+    const panel = screen.getByTestId("terminals-panel");
+    expect(panel).toHaveClass("shadow-none");
+    expect(panel).not.toHaveClass("shadow-lg");
+
+    rerender(
+      <TerminalsPanel
+        open
+        conversationId="conv_terminal"
+        initialTerminalKey={null}
+        readOnly={false}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(panel).toHaveClass("shadow-lg");
+    expect(panel).not.toHaveClass("shadow-none");
+  });
+
   it("opens to the list view with all terminals visible and no terminal mounted", () => {
     renderPanel();
 
@@ -182,6 +211,13 @@ describe("TerminalsPanel navigation", () => {
     // A non-owner sees the shell but cannot type — the shared PTY runs
     // as the owner, so keystrokes can't be attributed per-user.
     expect(screen.getByTestId("terminal-view")).toHaveAttribute("data-read-only", "true");
+    expect(screen.queryByRole("button", { name: "New shell" })).toBeNull();
+  });
+
+  it("keeps shell creation available in writable sessions", () => {
+    renderPanel();
+
+    expect(screen.getByRole("button", { name: "New shell" })).toBeInTheDocument();
   });
 
   it("remounts the terminal when switching sessions with the same terminal id", () => {

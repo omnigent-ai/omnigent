@@ -17,13 +17,18 @@ delivery still can't be confirmed on this runner.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
+from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.runner import app as runner_app
-from omnigent.runner import create_runner_app
+from omnigent.runner import create_runner_app, subagent_work
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests.runner.conftest import (
     _FakeProcessManager,
@@ -33,7 +38,7 @@ from tests.runner.conftest import (
 )
 
 # Reuse the proven runner-turn stubs from the sessions-native suite.
-from tests.runner.helpers import NullServerClient
+from tests.runner.helpers import NullServerClient, accept_subagent_turn
 
 PARENT_SESSION_ID = "conv_parent_orchestrator"
 CHILD_SESSION_ID = "conv_child_reviewer"
@@ -48,34 +53,46 @@ def _clean_subagent_registry() -> Iterator[None]:
     the test and restore the originals after.
     """
     saved = (
-        dict(runner_app._subagent_work_by_child),
-        {k: set(v) for k, v in runner_app._subagent_work_by_parent.items()},
-        dict(runner_app._session_inboxes_ref),
-        set(runner_app._drained_delivered_subagent_children),
-        set(runner_app._subagent_recovery_done),
-        dict(runner_app._subagent_recovery_locks),
+        dict(subagent_work._subagent_work_by_child),
+        {k: set(v) for k, v in subagent_work._subagent_work_by_parent.items()},
+        dict(subagent_work._session_inboxes_ref),
+        set(subagent_work._drained_delivered_subagent_children),
+        set(subagent_work._subagent_recovery_done),
+        dict(subagent_work._subagent_recovery_locks),
+        dict(subagent_work._children_reporting_start),
+        dict(subagent_work._children_accepted_turns),
+        {k: set(v) for k, v in subagent_work._pending_child_acceptances.items()},
     )
-    runner_app._subagent_work_by_child.clear()
-    runner_app._subagent_work_by_parent.clear()
-    runner_app._session_inboxes_ref.clear()
-    runner_app._drained_delivered_subagent_children.clear()
-    runner_app._subagent_recovery_done.clear()
-    runner_app._subagent_recovery_locks.clear()
+    subagent_work._subagent_work_by_child.clear()
+    subagent_work._subagent_work_by_parent.clear()
+    subagent_work._session_inboxes_ref.clear()
+    subagent_work._drained_delivered_subagent_children.clear()
+    subagent_work._subagent_recovery_done.clear()
+    subagent_work._subagent_recovery_locks.clear()
+    subagent_work._children_reporting_start.clear()
+    subagent_work._children_accepted_turns.clear()
+    subagent_work._pending_child_acceptances.clear()
     try:
         yield
     finally:
-        runner_app._subagent_work_by_child.clear()
-        runner_app._subagent_work_by_child.update(saved[0])
-        runner_app._subagent_work_by_parent.clear()
-        runner_app._subagent_work_by_parent.update(saved[1])
-        runner_app._session_inboxes_ref.clear()
-        runner_app._session_inboxes_ref.update(saved[2])
-        runner_app._drained_delivered_subagent_children.clear()
-        runner_app._drained_delivered_subagent_children.update(saved[3])
-        runner_app._subagent_recovery_done.clear()
-        runner_app._subagent_recovery_done.update(saved[4])
-        runner_app._subagent_recovery_locks.clear()
-        runner_app._subagent_recovery_locks.update(saved[5])
+        subagent_work._subagent_work_by_child.clear()
+        subagent_work._subagent_work_by_child.update(saved[0])
+        subagent_work._subagent_work_by_parent.clear()
+        subagent_work._subagent_work_by_parent.update(saved[1])
+        subagent_work._session_inboxes_ref.clear()
+        subagent_work._session_inboxes_ref.update(saved[2])
+        subagent_work._drained_delivered_subagent_children.clear()
+        subagent_work._drained_delivered_subagent_children.update(saved[3])
+        subagent_work._subagent_recovery_done.clear()
+        subagent_work._subagent_recovery_done.update(saved[4])
+        subagent_work._subagent_recovery_locks.clear()
+        subagent_work._subagent_recovery_locks.update(saved[5])
+        subagent_work._children_reporting_start.clear()
+        subagent_work._children_reporting_start.update(saved[6])
+        subagent_work._children_accepted_turns.clear()
+        subagent_work._children_accepted_turns.update(saved[7])
+        subagent_work._pending_child_acceptances.clear()
+        subagent_work._pending_child_acceptances.update(saved[8])
 
 
 class _SnapshotServerClient(NullServerClient):
@@ -138,7 +155,7 @@ def _child_summary(**overrides: Any) -> dict[str, Any]:
         "tool": "reviewer",
         "session_name": "review",
         "current_task_status": "completed",
-        "labels": {runner_app.SUBAGENT_DISPATCH_ID_LABEL_KEY: DISPATCH_ID},
+        "labels": {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: DISPATCH_ID},
     }
     summary.update(overrides)
     return summary
@@ -252,9 +269,9 @@ async def _post_native_idle(
     parent's session snapshot; when omitted the parent reads as top-level.
     """
     if seed_parent_inbox:
-        runner_app._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
+        subagent_work._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
     if register_work:
-        runner_app.register_subagent_work(
+        subagent_work.register_subagent_work(
             parent_session_id=PARENT_SESSION_ID,
             child_session_id=CHILD_SESSION_ID,
             agent="reviewer",
@@ -286,12 +303,152 @@ async def _post_native_idle(
             },
         )
 
-    inbox = runner_app._session_inboxes_ref.get(PARENT_SESSION_ID)
+    inbox = subagent_work._session_inboxes_ref.get(PARENT_SESSION_ID)
     items: list[dict[str, Any]] = []
     if inbox is not None:
         while not inbox.empty():
             items.append(inbox.get_nowait())
     return resp.status_code, items
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["dispatch", "snapshot", "init-envelope", "restart"])
+@pytest.mark.parametrize(
+    ("parent_harness", "wrapper", "expects_wake"),
+    [
+        ("codex-native", None, True),
+        ("codex-native", "codex-native-ui", True),
+        ("codex-native", "codex-native-ui-subagent", False),
+        ("claude-native", None, True),
+        ("claude-native", "codex-native-ui", True),
+        ("claude-native", "codex-native-ui-subagent", False),
+        ("antigravity-native", "antigravity-native-ui", True),
+        ("antigravity-native", "antigravity-native-ui-subagent", False),
+    ],
+)
+async def test_parent_wake_follows_child_ownership(
+    _clean_subagent_registry: None,
+    monkeypatch: pytest.MonkeyPatch,
+    parent_harness: str,
+    origin: str,
+    wrapper: str | None,
+    expects_wake: bool,
+) -> None:
+    """Completion wakes follow child ownership across each registration path."""
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
+    labels = {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: DISPATCH_ID}
+    if wrapper is not None:
+        labels[WRAPPER_LABEL_KEY] = wrapper
+    child_body = _child_snapshot(sub_agent_name="reviewer", parent_session_id=PARENT_SESSION_ID)
+    child_body["labels"] = labels
+
+    class WakeClient(_SnapshotServerClient):
+        """Record wake messages while serving persisted child identity and results."""
+
+        def __init__(self) -> None:
+            super().__init__(child_body)
+            self.wakes: list[dict[str, Any]] = []
+
+        async def get(self, url: str, **kwargs: Any) -> Any:
+            if url.endswith("/child_sessions"):
+                children = [_child_summary(labels=labels)] if origin == "restart" else []
+                return self._Resp({"data": children, "has_more": False})
+            if url.endswith("/items"):
+                return self._Resp({"data": [_CHILD_RESULT_ITEM], "has_more": False})
+            return await super().get(url, **kwargs)
+
+        async def post(self, url: str, **kwargs: Any) -> Any:
+            if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
+                self.wakes.append(kwargs["json"])
+            return await super().post(url, **kwargs)
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        child_harness = (
+            "antigravity-native" if parent_harness == "antigravity-native" else "codex-native"
+        )
+        is_parent = agent_id == "ag_orchestrator"
+        return AgentSpec(
+            spec_version=1,
+            name="orchestrator" if is_parent else "reviewer",
+            executor=ExecutorSpec(
+                type="omnigent",
+                config={"harness": parent_harness if is_parent else child_harness},
+            ),
+        )
+
+    server = WakeClient()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions",
+            json={"session_id": PARENT_SESSION_ID, "agent_id": "ag_orchestrator"},
+        )
+        assert response.status_code == 201, response.text
+        if origin == "init-envelope":
+            from omnigent.runner.session_init_protocol import (
+                SESSION_INIT_PAYLOAD_KEY,
+                SESSION_INIT_PROTOCOL_VERSION,
+                RunnerSessionInitEnvelope,
+                RunnerSessionInitSnapshot,
+            )
+
+            envelope = RunnerSessionInitEnvelope(
+                protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+                server_version="0.16.0",
+                session_id=CHILD_SESSION_ID,
+                agent_id="ag_reviewer",
+                snapshot=RunnerSessionInitSnapshot(
+                    created_at=1,
+                    updated_at=1,
+                    parent_session_id=PARENT_SESSION_ID,
+                    labels=labels,
+                ),
+            )
+            response = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": CHILD_SESSION_ID,
+                    "agent_id": "ag_reviewer",
+                    SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(mode="json"),
+                },
+            )
+            assert response.status_code == 201, response.text
+        if origin == "dispatch":
+            subagent_work.register_subagent_work(
+                parent_session_id=PARENT_SESSION_ID,
+                child_session_id=CHILD_SESSION_ID,
+                agent="reviewer",
+                title="review",
+                wrapper_label=wrapper,
+            )
+        # The duplicate idle must not deliver or wake a second time.
+        for _ in range(2):
+            response = await client.post(
+                f"/v1/sessions/{CHILD_SESSION_ID}/events",
+                json={
+                    "type": "external_session_status",
+                    "data": {"status": "idle", "output": "review complete: LGTM"},
+                },
+            )
+            assert response.status_code == 204, response.text
+        # Yield to the scheduled wake POST, which completes against the in-memory client.
+        await asyncio.sleep(0)
+
+    entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
+    assert entry is not None
+    assert entry.wrapper_label == wrapper
+    inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
+    assert inbox.qsize() == 1
+    assert inbox.get_nowait()["output"] == "review complete: LGTM"
+    if expects_wake:
+        assert len(server.wakes) == 1
+        assert "sys_read_inbox" in server.wakes[0]["data"]["content"][0]["text"]
+    else:
+        assert server.wakes == []
 
 
 @pytest.mark.asyncio
@@ -414,7 +571,7 @@ async def test_nested_subagent_parent_without_inbox_is_acked(
 
     assert http == 204
     assert items == []
-    entry = runner_app.get_subagent_work(CHILD_SESSION_ID)
+    entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
     assert entry is not None
     assert entry.status == "completed"
     assert entry.delivered is False
@@ -455,18 +612,18 @@ async def test_retained_result_is_delivered_when_parent_inbox_is_created(
             json={"type": "external_session_status", "data": {"status": "idle", "output": "x"}},
         )
         assert acked.status_code == 204
-        assert PARENT_SESSION_ID not in runner_app._session_inboxes_ref
+        assert PARENT_SESSION_ID not in subagent_work._session_inboxes_ref
 
         # The parent's inbox appears on this process; a second creation is a no-op.
         await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
         await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
 
-    inbox = runner_app._session_inboxes_ref[PARENT_SESSION_ID]
+    inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
     assert inbox.qsize() == 1
     delivered = inbox.get_nowait()
     assert delivered["task_id"] == CHILD_SESSION_ID
     assert delivered["status"] == "completed"
-    entry = runner_app.get_subagent_work(CHILD_SESSION_ID)
+    entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
     assert entry is not None
     assert entry.delivered is True
 
@@ -493,8 +650,8 @@ async def test_replayed_idle_after_drain_does_not_redeliver(
     assert len(items1) == 1  # drained by the helper
 
     # Mark the child delivered-and-drained, exactly as sys_read_inbox does.
-    runner_app.unregister_subagent_work(CHILD_SESSION_ID, remember_drained_delivery=True)
-    assert runner_app.get_subagent_work(CHILD_SESSION_ID) is None
+    subagent_work.unregister_subagent_work(CHILD_SESSION_ID, remember_drained_delivery=True)
+    assert subagent_work.get_subagent_work(CHILD_SESSION_ID) is None
 
     # Replay the idle — snapshot carries a parent, so a naive recovery would
     # rebuild the entry and re-deliver. The tombstone guard must prevent that.
@@ -513,7 +670,7 @@ async def test_replayed_idle_after_drain_does_not_redeliver(
         spec_resolver=_resolver,
         server_client=_SnapshotServerClient(child_body),  # type: ignore[arg-type]
     )
-    inbox = runner_app._session_inboxes_ref[PARENT_SESSION_ID]
+    inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
     async with _runner_client(app) as client:
         replay = await client.post(
             f"/v1/sessions/{CHILD_SESSION_ID}/events",
@@ -580,7 +737,7 @@ async def test_runner_restart_recovers_undrained_terminal_child(
         )
 
     assert response.status_code == 201
-    inbox = runner_app._session_inboxes_ref[PARENT_SESSION_ID]
+    inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
     assert inbox.qsize() == 1
     payload = inbox.get_nowait()
     assert payload["conversation_id"] == CHILD_SESSION_ID
@@ -603,8 +760,8 @@ async def test_runner_restart_recovers_undrained_terminal_child(
     "labels",
     [
         {
-            runner_app.SUBAGENT_DISPATCH_ID_LABEL_KEY: DISPATCH_ID,
-            runner_app.SUBAGENT_DELIVERED_ID_LABEL_KEY: DISPATCH_ID,
+            subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: DISPATCH_ID,
+            subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY: DISPATCH_ID,
         },
         {},
     ],
@@ -618,14 +775,14 @@ async def test_runner_restart_skips_drained_and_unstamped_children(
     :param _clean_subagent_registry: Isolates module-level runner state.
     :param labels: Either a drained turn's labels or a legacy child's none.
     """
-    runner_app._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
     server_client = _RecoveryServerClient([_child_summary(labels=labels)])
     app = create_runner_app(server_client=server_client)  # type: ignore[arg-type]
 
     await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
 
-    assert runner_app._session_inboxes_ref[PARENT_SESSION_ID].empty()
-    assert runner_app.get_subagent_work(CHILD_SESSION_ID) is None
+    assert subagent_work._session_inboxes_ref[PARENT_SESSION_ID].empty()
+    assert subagent_work.get_subagent_work(CHILD_SESSION_ID) is None
     assert not any(url.endswith("/items") for url, _ in server_client.requests)
 
 
@@ -634,10 +791,10 @@ async def test_runner_restart_replays_continued_turn_with_stale_receipt(
     _clean_subagent_registry: None,
 ) -> None:
     """A receipt for an earlier turn cannot mask a continued child's new turn."""
-    runner_app._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
     labels = {
-        runner_app.SUBAGENT_DISPATCH_ID_LABEL_KEY: "subagent_turn2",
-        runner_app.SUBAGENT_DELIVERED_ID_LABEL_KEY: "subagent_turn1",
+        subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: "subagent_turn2",
+        subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY: "subagent_turn1",
     }
     app = create_runner_app(
         server_client=_RecoveryServerClient([_child_summary(labels=labels)]),  # type: ignore[arg-type]
@@ -645,7 +802,7 @@ async def test_runner_restart_replays_continued_turn_with_stale_receipt(
 
     await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
 
-    payload = runner_app._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
+    payload = subagent_work._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
     assert payload["work_id"] == "subagent_turn2"
     assert payload["output"] == "review complete: LGTM"
 
@@ -664,11 +821,11 @@ async def test_drain_before_session_init_still_recovers(
     app = create_runner_app(
         server_client=_RecoveryServerClient([_child_summary()]),  # type: ignore[arg-type]
     )
-    assert PARENT_SESSION_ID not in runner_app._session_inboxes_ref
+    assert PARENT_SESSION_ID not in subagent_work._session_inboxes_ref
 
     await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
 
-    payload = runner_app._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
+    payload = subagent_work._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
     assert payload["conversation_id"] == CHILD_SESSION_ID
     assert payload["output"] == "review complete: LGTM"
 
@@ -682,7 +839,7 @@ async def test_runner_restart_recovers_text_less_final_turn_as_no_output(
     Walking past it to an older message would surface a previous turn's text
     as this turn's result.
     """
-    runner_app._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
     child_items = [
         {"type": "message", "role": "assistant", "content": []},
         _CHILD_RESULT_ITEM,
@@ -693,7 +850,7 @@ async def test_runner_restart_recovers_text_less_final_turn_as_no_output(
 
     await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
 
-    payload = runner_app._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
+    payload = subagent_work._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
     assert payload["status"] == "completed"
     assert payload["output"] == ""
 
@@ -703,7 +860,7 @@ async def test_runner_restart_recovers_failed_child_error(
     _clean_subagent_registry: None,
 ) -> None:
     """A failed child replays its durable error without reading its transcript."""
-    runner_app._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
     server_client = _RecoveryServerClient(
         [
             _child_summary(
@@ -716,7 +873,7 @@ async def test_runner_restart_recovers_failed_child_error(
 
     await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
 
-    payload = runner_app._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
+    payload = subagent_work._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
     assert payload["status"] == "failed"
     assert payload["output"] == "pane died"
     assert not any(url.endswith("/items") for url, _ in server_client.requests)
@@ -727,22 +884,22 @@ async def test_runner_restart_retries_after_child_history_read_failure(
     _clean_subagent_registry: None,
 ) -> None:
     """A failed transcript read leaves the scan unfinished so the drain retries it."""
-    runner_app._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
     server_client = _RecoveryServerClient(
         [_child_summary()], failed_item_sessions={CHILD_SESSION_ID}
     )
     app = create_runner_app(server_client=server_client)  # type: ignore[arg-type]
 
     await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
-    assert runner_app._session_inboxes_ref[PARENT_SESSION_ID].empty()
-    assert PARENT_SESSION_ID not in runner_app._subagent_recovery_done
+    assert subagent_work._session_inboxes_ref[PARENT_SESSION_ID].empty()
+    assert PARENT_SESSION_ID not in subagent_work._subagent_recovery_done
 
     server_client.failed_item_sessions.clear()
     await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
 
-    payload = runner_app._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
+    payload = subagent_work._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
     assert payload["conversation_id"] == CHILD_SESSION_ID
-    assert PARENT_SESSION_ID in runner_app._subagent_recovery_done
+    assert PARENT_SESSION_ID in subagent_work._subagent_recovery_done
 
 
 @pytest.mark.asyncio
@@ -758,7 +915,7 @@ async def test_concurrent_recovery_scans_deliver_exactly_once(
             await asyncio.sleep(0)
             return await super().get(url, **kwargs)
 
-    runner_app._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
     app = create_runner_app(
         server_client=_YieldingRecoveryServerClient([_child_summary()]),  # type: ignore[arg-type]
     )
@@ -768,7 +925,7 @@ async def test_concurrent_recovery_scans_deliver_exactly_once(
         app.state.recover_undrained_subagent_results(PARENT_SESSION_ID),
     )
 
-    assert runner_app._session_inboxes_ref[PARENT_SESSION_ID].qsize() == 1
+    assert subagent_work._session_inboxes_ref[PARENT_SESSION_ID].qsize() == 1
 
 
 @pytest.mark.asyncio
@@ -784,8 +941,8 @@ async def test_routed_child_off_its_native_spec_still_delivers(
     path that never runs — the parent waited forever while the pi sibling
     (whose spec harness is already non-native) was the only one to report.
     """
-    runner_app._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
-    runner_app.register_subagent_work(
+    subagent_work._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
+    subagent_work.register_subagent_work(
         parent_session_id=PARENT_SESSION_ID,
         child_session_id=CHILD_SESSION_ID,
         agent="claude_code",
@@ -814,7 +971,7 @@ async def test_routed_child_off_its_native_spec_still_delivers(
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
 
-    inbox = runner_app._session_inboxes_ref[PARENT_SESSION_ID]
+    inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
     async with _runner_client(app) as client:
         resp = await client.post(
             f"/v1/sessions/{CHILD_SESSION_ID}/events",
@@ -914,8 +1071,8 @@ async def test_recovered_child_continues_same_dispatch_before_delivering_result(
             "/v1/sessions", json={"session_id": PARENT_SESSION_ID, "agent_id": "ag_orchestrator"}
         )
         assert parent.status_code == 201, parent.text
-        inbox = runner_app._session_inboxes_ref[PARENT_SESSION_ID]
-        entry = runner_app.get_subagent_work(CHILD_SESSION_ID)
+        inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
+        entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
         assert entry is not None and entry.work_id == DISPATCH_ID
         assert entry.status not in {"failed", "completed", "cancelled"}
         assert inbox.empty(), "runner crash was delivered as a finished child result"
@@ -1015,12 +1172,13 @@ async def test_recovered_pending_child_outlives_launch_timeout_and_delivers_orig
     server.patch = AsyncMock(return_value=server._Resp({}))
     app = create_runner_app(server_client=server)  # type: ignore[arg-type]
     await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
-    entry = runner_app.get_subagent_work(CHILD_SESSION_ID)
+    entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
     assert entry is not None and entry.work_id == DISPATCH_ID
-    inbox = runner_app._session_inboxes_ref[PARENT_SESSION_ID]
+    inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
 
     assert (
-        runner_app.reap_stalled_subagent_launches(now=entry.created_at + 181, timeout_s=180) == []
+        subagent_work.reap_stalled_subagent_launches(now=entry.created_at + 181, timeout_s=180)
+        == []
     )
     assert inbox.empty()
     await _drain_inbox(inbox, server_client=server, conversation_id=PARENT_SESSION_ID)
@@ -1035,7 +1193,7 @@ async def test_recovered_pending_child_outlives_launch_timeout_and_delivers_orig
         reconciled.set()
 
     sweep = asyncio.create_task(
-        runner_app.run_subagent_launch_reaper(interval_s=0.001, reconcile_pending=reconcile)
+        subagent_work.run_subagent_launch_reaper(interval_s=0.001, reconcile_pending=reconcile)
     )
     try:
         await asyncio.wait_for(reconciled.wait(), timeout=5)
@@ -1052,15 +1210,392 @@ async def test_recovered_pending_child_outlives_launch_timeout_and_delivers_orig
     await _cleanup_drained_subagent_work(payload, server_client=server)
     server.patch.assert_awaited_once_with(
         f"/v1/sessions/{CHILD_SESSION_ID}",
-        json={"labels": {runner_app.SUBAGENT_DELIVERED_ID_LABEL_KEY: DISPATCH_ID}},
+        json={"labels": {subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY: DISPATCH_ID}},
         timeout=30.0,
     )
     await app.state.reconcile_pending_subagent_results()
     await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
     assert inbox.empty()
-    late = runner_app.mark_subagent_work_terminal(
+    late = subagent_work.mark_subagent_work_terminal(
         CHILD_SESSION_ID, status="completed", output="review complete: LGTM"
     )
     assert late.delivered and not late.delivered_now
     assert inbox.empty()
     assert child["runner_id"] == "other-live-runner"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settle_reported_start", [False, True])
+async def test_recovered_child_steered_after_restart_is_not_start_bounded(
+    _clean_subagent_registry: None,
+    settle_reported_start: bool,
+) -> None:
+    """A steer into a turn that survived the restart reports no new start, so it is not bounded."""
+    server = _RecoveryServerClient([_child_summary(current_task_status="in_progress")])
+    app = create_runner_app(server_client=server)  # type: ignore[arg-type]
+    await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
+    entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
+    assert entry is not None and entry.status == "waiting"
+    if settle_reported_start:
+        subagent_work.note_subagent_child_start_reported(
+            CHILD_SESSION_ID, response_id="codex_previous"
+        )
+        subagent_work.note_subagent_child_turn_settled(
+            CHILD_SESSION_ID, response_id="codex_previous"
+        )
+
+    # What a codex-native steer's clean delivery end does to the reused entry.
+    subagent_work.mark_subagent_work_started(CHILD_SESSION_ID)
+    accept_subagent_turn(
+        CHILD_SESSION_ID,
+        thread_id="thread_recovered",
+        response_id="codex_recovered",
+        now=entry.created_at,
+    )
+
+    assert (
+        subagent_work.reap_stalled_subagent_launches(now=entry.created_at + 900, timeout_s=180)
+        == []
+    )
+    assert entry.status == "running"
+    assert subagent_work._session_inboxes_ref[PARENT_SESSION_ID].empty()
+
+
+def _wake_candidate(
+    child_session_id: str,
+    *,
+    wrapper_label: str | None,
+    completed_at: float | None,
+    status: str = "completed",
+) -> subagent_work._SubagentWorkEntry:
+    return subagent_work._SubagentWorkEntry(
+        parent_session_id=PARENT_SESSION_ID,
+        child_session_id=child_session_id,
+        work_id=f"subagent_{child_session_id}",
+        agent="reviewer",
+        title="review",
+        wrapper_label=wrapper_label,
+        completed_at=completed_at,
+        status=status,
+    )
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "status", "expects_wake"),
+    [
+        ("codex-native-ui-subagent", "completed", False),
+        ("antigravity-native-ui-subagent", "completed", False),
+        ("antigravity-native-ui-subagent", "failed", True),
+        ("antigravity-native-ui-subagent", "cancelled", True),
+    ],
+)
+def test_stranded_wake_rescue_follows_native_child_outcome(
+    wrapper: str, status: str, expects_wake: bool
+) -> None:
+    """A native completion must not shadow an independent child's stranded wake."""
+    independent = _wake_candidate(
+        "conv_worker", wrapper_label="codex-native-ui", completed_at=100.0
+    )
+    native_child = _wake_candidate(
+        "conv_native", wrapper_label=wrapper, status=status, completed_at=200.0
+    )
+
+    picked = subagent_work.latest_wake_eligible_subagent_work([independent, native_child])
+
+    assert picked is (native_child if expects_wake else independent)
+
+
+def test_stranded_wake_rescue_has_nothing_for_a_codex_only_parent() -> None:
+    """A parent whose only entries are Codex-owned threads owes no inbox wake."""
+    entries = [
+        _wake_candidate(
+            "conv_thread_a", wrapper_label="codex-native-ui-subagent", completed_at=100.0
+        ),
+        _wake_candidate(
+            "conv_thread_b", wrapper_label="codex-native-ui-subagent", completed_at=200.0
+        ),
+    ]
+
+    assert subagent_work.latest_wake_eligible_subagent_work(entries) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delivery_state",
+    [
+        "ready",
+        "disabled_during_reload",
+        "side_chat",
+        "wake_expired",
+        "wake_disabled",
+        "wake_server_disabled",
+    ],
+)
+async def test_child_question_queues_and_wakes_without_completing_child(
+    _clean_subagent_registry: None,
+    delivery_state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import time
+    import uuid
+
+    from omnigent.runner.tool_dispatch import _drain_inbox
+
+    posted = asyncio.Event()
+    notices = []
+    reload_spec = False
+    resolving = asyncio.Event()
+    release_resolver = asyncio.Event()
+    delivery_ready = asyncio.Event()
+    rate_limited = asyncio.Event()
+    wake_attempts: list[dict[str, Any]] = []
+    clock = [time.time()]
+    if delivery_state in ("wake_expired", "wake_disabled", "wake_server_disabled"):
+        monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    async def wake_transport(request: httpx.Request) -> httpx.Response:
+        wake_attempts.append(json.loads(request.content))
+        if len(wake_attempts) == 1:
+            await delivery_ready.wait()
+            if delivery_state == "wake_expired":
+                clock[0] += 61
+            elif delivery_state == "wake_disabled":
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={**payload, "child_questions_to_parent": False},
+                )
+                assert response.status_code == 204
+            rate_limited.set()
+            return httpx.Response(429, headers={"Retry-After": "0.01"})
+        if delivery_state == "wake_server_disabled" and "question_wake" in wake_attempts[-1]:
+            from omnigent.runtime import child_questions_stamp
+
+            assert child_questions_stamp() is True
+            return httpx.Response(409, json={"error": {"question_wake_not_run": True}})
+        notices.append(wake_attempts[-1])
+        posted.set()
+        return httpx.Response(200, json={"queued": True})
+
+    class QuestionServer(_SnapshotServerClient):
+        async def post(self, url: str, **kwargs: Any) -> Any:
+            if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
+                if delivery_state in ("wake_expired", "wake_disabled", "wake_server_disabled"):
+                    async with httpx.AsyncClient(
+                        transport=httpx.MockTransport(wake_transport),
+                        base_url="http://example.com",
+                    ) as peer:
+                        return await peer.post(url, **kwargs)
+                notices.append(kwargs["json"])
+                posted.set()
+            return await super().post(url, **kwargs)
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        if reload_spec:
+            resolving.set()
+            await release_resolver.wait()
+        return AgentSpec(
+            spec_version=1,
+            name="parent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+        )
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
+        spec_resolver=resolver,
+        server_client=QuestionServer(
+            _child_snapshot(sub_agent_name="worker", parent_session_id=PARENT_SESSION_ID),
+            {"agent_id": "parent", "harness": "claude-sdk"},
+        ),
+    )
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions", json={"session_id": PARENT_SESSION_ID, "agent_id": "parent"}
+        )
+        assert response.status_code == 201
+        entry = subagent_work.register_subagent_work(
+            parent_session_id=PARENT_SESSION_ID,
+            child_session_id=CHILD_SESSION_ID,
+            agent="worker",
+            title="question",
+        )
+        subagent_work.mark_subagent_work_started(CHILD_SESSION_ID)
+        payload = {
+            "type": "child_question",
+            "child_questions_to_parent": True,
+            "generation": uuid.uuid4().hex,
+            "conversation_id": CHILD_SESSION_ID,
+            "elicitation_id": "question",
+            "parent_deadline": time.time() + 60,
+            "questions": [{"question": "Color?", "options": [{"label": "Blue"}]}],
+        }
+        for _ in range(2):
+            response = await client.post(f"/v1/sessions/{PARENT_SESSION_ID}/events", json=payload)
+            assert response.status_code == 200
+            assert response.json() == {
+                "child_question": payload["generation"],
+                "parent_answerable_questions": True,
+            }
+        if delivery_state in ("wake_expired", "wake_disabled", "wake_server_disabled"):
+            subagent_work.register_subagent_work(
+                parent_session_id=PARENT_SESSION_ID,
+                child_session_id="conv_other_child",
+                agent="analyst",
+                title="analysis",
+            )
+            completion = app.state.mark_subagent_terminal_and_wake(
+                "conv_other_child", status="completed", output="Analysis complete"
+            )
+            assert completion.delivered_now and notices == []
+        delivery_ready.set()
+        if delivery_state in ("wake_expired", "wake_disabled", "wake_server_disabled"):
+            await asyncio.wait_for(rate_limited.wait(), 5)
+            wake_tasks = [
+                task
+                for task in asyncio.all_tasks()
+                if getattr(task.get_coro(), "__qualname__", "").endswith(
+                    "._post_subagent_wake_notice"
+                )
+            ]
+            assert len(wake_tasks) == 1
+            await asyncio.wait_for(asyncio.gather(*wake_tasks), 5)
+            await asyncio.wait_for(posted.wait(), 5)
+            assert len(wake_attempts) == (3 if delivery_state == "wake_server_disabled" else 2)
+            assert wake_attempts[0]["data"]["stable_id"] != wake_attempts[-1]["data"]["stable_id"]
+            assert wake_attempts[0]["question_wake"] == {
+                "conversation_id": CHILD_SESSION_ID,
+                "elicitation_id": "question",
+                "generation": payload["generation"],
+                "expires_at": payload["parent_deadline"],
+            }
+            notice = notices[0]["data"]["content"][0]["text"]
+            assert "analysis" in notice and "asks a question" not in notice
+        await asyncio.wait_for(posted.wait(), 3)
+        assert len(notices) == 1
+        inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
+        assert inbox.qsize() == 1
+        if delivery_state in ("wake_expired", "wake_disabled", "wake_server_disabled"):
+            drained = await _drain_inbox(inbox)
+            assert "conv_other_child completed" in drained and "Blue" not in drained
+            assert subagent_work.get_subagent_work(CHILD_SESSION_ID) is entry
+            assert entry.status == "running" and not entry.delivered
+            return
+        if delivery_state == "side_chat":
+            from omnigent.entities import Conversation
+            from omnigent.harnesses.codex_native import app_server, bridge
+            from omnigent.server import feature_flags
+            from omnigent.server.routes._sessions.common import (
+                _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
+            )
+            from omnigent.server.routes._sessions.orchestration import (
+                _forward_codex_side_chat_turn,
+            )
+            from omnigent.server.schemas import SessionEventInput
+            from tests.runner.test_app_sessions_native_events_lifecycle import (
+                _RecordingCodexAppServerClient,
+            )
+
+            side_parent_id = "conv_side_parent"
+            monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path / "bridge")
+            bridge.write_bridge_state(
+                bridge.bridge_dir_for_bridge_id(side_parent_id),
+                bridge.CodexNativeBridgeState(
+                    session_id=side_parent_id,
+                    socket_path="ws://example.com/app-server",
+                    thread_id="thread_parent",
+                    codex_home=str(tmp_path / "codex-home"),
+                ),
+            )
+            peer = _RecordingCodexAppServerClient("ws://example.com/app-server", "runner")
+            monkeypatch.setattr(app_server, "client_for_transport", lambda *args, **kwargs: peer)
+            monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
+            side_child = Conversation(
+                id="conv_side_child",
+                created_at=0,
+                updated_at=0,
+                root_conversation_id=side_parent_id,
+                parent_conversation_id=side_parent_id,
+                labels={_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "thread_side"},
+            )
+            side_turn = SessionEventInput(
+                type="message", data={"content": [{"type": "input_text", "text": "Follow up"}]}
+            )
+
+            async def standalone_runner(request: httpx.Request) -> httpx.Response:
+                # The runner process receives only the wire stamp, not the server provider.
+                feature_flags.serve_feature_flags(None)
+                return await client.post(request.url.path, json=json.loads(request.content))
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(standalone_runner), base_url="http://example.com"
+            ) as server_to_runner:
+                for legacy in (False, True, False):
+                    if legacy:
+                        response = await client.post(
+                            f"/v1/sessions/{side_parent_id}/events",
+                            json={
+                                "type": "message",
+                                "content": side_turn.data["content"],
+                                "codex_side_thread_id": "thread_side",
+                            },
+                        )
+                        assert response.status_code == 202, response.text
+                        assert await _drain_inbox(inbox) == "Inbox is empty — no completed tasks."
+                        assert inbox.qsize() == 1
+                    else:
+                        feature_flags.serve_feature_flags(
+                            lambda: feature_flags.FeatureFlags(
+                                enabled_features=frozenset(
+                                    {feature_flags.Feature.CHILD_QUESTIONS_TO_PARENT}
+                                )
+                            )
+                        )
+                        await _forward_codex_side_chat_turn(
+                            side_child, side_turn, server_to_runner
+                        )
+                        from omnigent.runner.tool_dispatch import _ungranted_tool_reason
+
+                        assert (
+                            _ungranted_tool_reason(
+                                "sys_session_answer_question", await resolver("parent")
+                            )
+                            is None
+                        )
+                assert [method for method, _ in peer.requests] == ["turn/start"] * 3
+        assert "Blue" in await _drain_inbox(inbox)
+        assert subagent_work.get_subagent_work(CHILD_SESSION_ID) is entry
+        assert entry.status == "running" and not entry.delivered
+        try:
+            if delivery_state == "disabled_during_reload":
+                reload_spec = True
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={
+                        "type": "message",
+                        "agent_id": "parent",
+                        "agent_revision": uuid.uuid4().hex,
+                        "harness_override": "claude-sdk",
+                        "content": [{"type": "text", "text": "Continue"}],
+                    },
+                )
+                assert response.status_code == 202
+                await asyncio.wait_for(resolving.wait(), 3)
+            payload["generation"] = uuid.uuid4().hex
+            async with asyncio.timeout(3):
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={**payload, "child_questions_to_parent": False},
+                )
+                assert response.status_code == 204
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={
+                        key: value
+                        for key, value in payload.items()
+                        if key != "child_questions_to_parent"
+                    },
+                )
+                assert response.status_code == 204
+            assert inbox.empty() and len(notices) == 1
+        finally:
+            release_resolver.set()

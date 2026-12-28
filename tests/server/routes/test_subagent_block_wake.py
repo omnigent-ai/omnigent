@@ -36,6 +36,36 @@ from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.async_tasks import format_await_chain
+
+
+def _wake_timeout_diagnostics(publish_started: float) -> str:
+    """Describe pending notifier work without changing its scheduling."""
+    loop = asyncio.get_running_loop()
+    elapsed = loop.time() - publish_started
+    task_chains: list[str] = []
+    for task in sorted(asyncio.all_tasks(), key=lambda task: task.get_name()):
+        frames = format_await_chain(task.get_coro())
+        if any(
+            "omnigent/runtime/subagent_block_notifier.py:" in frame.replace("\\", "/")
+            or (
+                "omnigent/server/routes/_sessions/orchestration.py:" in frame.replace("\\", "/")
+                and frame.rsplit(":", 1)[-1]
+                in {"_wake_parent_for_blocked_child", "_wake_dispatch"}
+            )
+            for frame in frames
+        ):
+            task_chains.append(f"{task.get_name()} await chain:\n" + "\n".join(frames))
+    executor = getattr(loop, "_default_executor", None)
+    threads = getattr(executor, "_threads", None)
+    work_queue = getattr(executor, "_work_queue", None)
+    thread_count = len(threads) if threads is not None else "unknown"
+    queue_size = work_queue.qsize() if work_queue is not None else "unknown"
+    return (
+        f"Subagent wake timed out {elapsed:.3f}s after record_publish\n"
+        f"Default executor: threads={thread_count}, work_queue_size={queue_size}\n"
+        + ("\n".join(task_chains) if task_chains else "no notifier task")
+    )
 
 
 async def _instant_sleep(_seconds: float) -> None:
@@ -62,10 +92,12 @@ class _DispatchCall:
 
     :param session_id: Session the event was dispatched to.
     :param text: The ``input_text`` body the wake injected.
+    :param agent_revision: The parent agent's bundle the wake named.
     """
 
     session_id: str
     text: str
+    agent_revision: str | None = None
 
 
 @pytest_asyncio.fixture
@@ -126,10 +158,16 @@ async def test_record_publish_delivers_wake_message_to_parent(
     the dispatch targeted the *parent* (not the child) with a notice
     naming the child and carrying the approval reason.
     """
-    parent = conv_store.create_conversation(kind="default", title="parent")
+    parent_agent_id = "0123456789abcdef0123456789abcdef"
+    parent = conv_store.create_conversation(
+        kind="default", title="parent", agent_id=parent_agent_id
+    )
     child = conv_store.create_conversation(
         kind="sub_agent", title="codex:demo", parent_conversation_id=parent.id
     )
+    # The parent's agent was reinstalled since its last turn.
+    agents = {parent_agent_id: type("Agent", (), {"bundle_location": f"{parent_agent_id}/v2"})()}
+    agent_store = type("Agents", (), {"get": staticmethod(agents.get)})()
 
     delivered: list[_DispatchCall] = []
     fired = asyncio.Event()
@@ -154,11 +192,14 @@ async def test_record_publish_delivers_wake_message_to_parent(
         # The wake passes runner_router through; without it the stub
         # TypeErrors inside the notifier task and no wake lands.
         runner_router: Any | None = None,
+        agent_revision: str | None = None,
+        factory: Any | None = None,
     ) -> str:
         delivered.append(
             _DispatchCall(
                 session_id=session_id,
                 text=body.data["content"][0]["text"],
+                agent_revision=agent_revision,
             )
         )
         fired.set()
@@ -167,8 +208,11 @@ async def test_record_publish_delivers_wake_message_to_parent(
     monkeypatch.setattr(sessions_module, "_get_runner_client", _fake_get_runner_client)
     monkeypatch.setattr(sessions_module, "_dispatch_session_event_to_runner", _record_dispatch)
 
-    uninstall = sessions_module.configure_subagent_block_notifier(conv_store, None)
+    uninstall = sessions_module.configure_subagent_block_notifier(
+        conv_store, None, agent_store=agent_store
+    )
     try:
+        publish_started = asyncio.get_running_loop().time()
         pending_elicitations.record_publish(
             child.id,
             _request_event("elicit_demo", "Codex wants to run 'git fetch'"),
@@ -176,7 +220,10 @@ async def test_record_publish_delivers_wake_message_to_parent(
         # Deterministic: the recorder sets ``fired`` from inside the
         # dispatch, so this resolves exactly when the wake lands (the
         # timeout is only a stuck-test guard).
-        await asyncio.wait_for(fired.wait(), timeout=2.0)
+        try:
+            await asyncio.wait_for(fired.wait(), timeout=2.0)
+        except TimeoutError as exc:
+            raise AssertionError(_wake_timeout_diagnostics(publish_started)) from exc
 
         # Exactly one wake, to the PARENT session (owner-scoped) — never the
         # child. A child target would mean the parent never learns of the block.
@@ -188,6 +235,9 @@ async def test_record_publish_delivers_wake_message_to_parent(
         assert call.text.startswith("[System:")
         assert "codex/demo" in call.text
         assert "git fetch" in call.text
+        # The wake names the parent's current bundle, so its runner drops a
+        # spec cached before the reinstall.
+        assert call.agent_revision == f"{parent_agent_id}/v2"
 
         # Resolving the block sends the woken parent a follow-up through
         # the same wiring, so it stops acting on the stale block notice.

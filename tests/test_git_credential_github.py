@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import io
 import sys
+import threading
+from collections.abc import Callable
 
+import httpx
 import pytest
 import yaml
 
@@ -60,6 +63,7 @@ def test_configure_host_git_resets_then_adds_broker_helper(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    monkeypatch.setenv("GIT_TOKEN", "shared-test-token")
     calls: list[list[str]] = []
     monkeypatch.setattr(h.subprocess, "run", lambda args, **k: calls.append(args) or None)
     cred = {"connected": True, "owner": "alice@example.com", "login": "octo"}
@@ -147,6 +151,7 @@ def test_configure_clone_credentials_wires_broker_when_connected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    monkeypatch.setenv("GIT_TOKEN", "shared-test-token")
     calls: list[list[str]] = []
     monkeypatch.setattr(h.subprocess, "run", lambda args, **k: calls.append(args) or None)
     monkeypatch.setattr(h, "_fetch", lambda *a, **k: {"connected": True, "owner": "a@b.com"})
@@ -201,6 +206,76 @@ def test_configure_clone_credentials_fails_closed_when_probe_fails(
     assert any(
         c[:5] == ["git", "config", "--global", "--add", key] and "host1" in c[-1] for c in calls
     )
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (404, '{"detail":"unknown credential provider"}', {"connected": False}),
+        (404, '{"detail":"Not Found"}', None),
+        (404, "<html>Not Found</html>", None),
+        (404, "", None),
+        (404, "[]", None),
+        (404, '"unknown credential provider"', None),
+        (401, '{"detail":"unknown credential provider"}', None),
+        (503, '{"detail":"unknown credential provider"}', None),
+        (200, '{"connected":true,"token":"T"}', {"connected": True, "token": "T"}),
+        (200, '{"connected":false}', {"connected": False}),
+        (200, "[]", None),
+        (200, "invalid JSON", None),
+    ],
+)
+def test_fetch_classifies_provider_response(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: str, expected: dict | None
+) -> None:
+    response = httpx.Response(status, content=body)
+    monkeypatch.setattr(h.httpx, "get", lambda *a, **k: response)
+    assert h._fetch("http://s", "hid", "tok") == expected
+
+
+@pytest.mark.parametrize("configure", [h.configure_clone_credentials, h.configure_host_git])
+def test_unknown_404_keeps_broker_authoritative(
+    monkeypatch: pytest.MonkeyPatch, configure: Callable[[str, str], object]
+) -> None:
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    monkeypatch.setenv("GIT_TOKEN", "shared-test-token")
+    response = httpx.Response(404, json={"detail": "Not Found"})
+    monkeypatch.setattr(h.httpx, "get", lambda *a, **k: response)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(h, "_git_config", lambda *args: calls.append(args))
+
+    configure("http://srv", "host1")
+
+    key = "credential.https://github.com.helper"
+    assert len(calls) == 2
+    assert calls[0] == ("--replace-all", key, "")
+    assert calls[1][:2] == ("--add", key)
+    assert "omnigent.git_credential_github" in calls[1][2]
+
+
+def test_configure_clone_credentials_keeps_shared_helper_on_provider_404(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(h.subprocess, "run", lambda args, **k: calls.append(args) or None)
+    response = httpx.Response(404, json={"detail": "unknown credential provider"})
+    monkeypatch.setattr(h.httpx, "get", lambda *a, **k: response)
+    assert h.configure_clone_credentials("http://srv", "host1") is False
+    assert calls == []  # ambient/shared helper chain untouched
+
+
+def test_configure_host_git_clears_stale_broker_on_provider_404(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(h.subprocess, "run", lambda args, **k: calls.append(args) or None)
+    response = httpx.Response(404, json={"detail": "unknown credential provider"})
+    monkeypatch.setattr(h.httpx, "get", lambda *a, **k: response)
+    h.configure_host_git("http://srv", "host1")
+    key = "credential.https://github.com.helper"
+    assert calls == [["git", "config", "--global", "--unset-all", key]]
 
 
 def test_configure_host_gh_writes_hosts_yml(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -266,6 +341,69 @@ def test_configure_host_gh_noop_without_token(monkeypatch: pytest.MonkeyPatch, t
     assert not (tmp_path / "gh" / "hosts.yml").exists()
 
 
+def test_begin_host_github_setup_configures_git_and_gh_from_one_fetch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    # Host startup waits on the broker before it can dial, so git and gh share
+    # one request, and nothing is written until the caller finishes the setup.
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh"))
+    git_calls: list[list[str]] = []
+    apply_threads: set[threading.Thread] = set()
+
+    def record_git(args: list[str], **_kwargs: object) -> None:
+        git_calls.append(args)
+        apply_threads.add(threading.current_thread())
+
+    monkeypatch.setattr(h.subprocess, "run", record_git)
+    fetches: list[tuple[object, ...]] = []
+    released = threading.Event()
+    fetch_threads: list[threading.Thread] = []
+    fetching = threading.Event()
+
+    def fetch(*args: object) -> dict[str, object]:
+        fetches.append(args)
+        fetch_threads.append(threading.current_thread())
+        fetching.set()
+        assert released.wait(timeout=10)
+        return {"connected": True, "token": "gho_user", "login": "octo", "owner": "a@example.com"}
+
+    monkeypatch.setattr(h, "_fetch", fetch)
+
+    finish = h.begin_host_github_setup("http://srv", "host1")
+    # The caller gets control back while the broker has not answered yet.
+    assert git_calls == []
+    assert fetching.wait(timeout=10)
+    released.set()
+    fetch_threads[0].join(timeout=10)
+    # A finished fetch still writes nothing: only finish() applies it, on its caller's thread.
+    assert git_calls == []
+    assert not (tmp_path / "gh" / "hosts.yml").exists()
+    finish()
+
+    assert fetches == [("http://srv", "host1", "launch-tok")]
+    assert apply_threads == {threading.current_thread()}
+    assert any("user.name octo" in " ".join(call) for call in git_calls)
+    written = yaml.safe_load((tmp_path / "gh" / "hosts.yml").read_text())
+    assert written["github.com"]["oauth_token"] == "gho_user"
+
+
+def test_begin_host_github_setup_raises_a_fetch_crash_when_finished(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An unexpected failure on the fetch thread must still reach host startup's
+    # crash reporting rather than vanish with the thread.
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+
+    def fetch(*_args: object) -> dict[str, object]:
+        raise RuntimeError("fetch exploded")
+
+    monkeypatch.setattr(h, "_fetch", fetch)
+    finish = h.begin_host_github_setup("http://srv", "host1")
+    with pytest.raises(RuntimeError, match="fetch exploded"):
+        finish()
+
+
 def test_host_integrations_are_noops_outside_sandbox(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
@@ -282,6 +420,7 @@ def test_host_integrations_are_noops_outside_sandbox(
     )
     h.configure_host_git("http://srv", "host1")
     assert h.configure_host_gh("http://srv", "host1") is False
+    h.begin_host_github_setup("http://srv", "host1")()
     assert h.start_host_gh_refresh("http://srv", "host1") is None
     assert calls == []  # no git config writes
     assert not (tmp_path / "gh" / "hosts.yml").exists()  # no hosts.yml write

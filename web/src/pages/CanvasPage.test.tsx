@@ -1,10 +1,12 @@
 // Tests for the Canvas page (`/canvas`). React Flow is stubbed to a plain list
-// that exposes the props the page drives (nodes, drag-stop, double-click), and
+// that exposes the props the page drives (nodes, drag-stop, click), and
 // the session loader and project hook are mocked at their seams; the layout,
 // storage, and card modules run for real.
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import type * as xyflow from "@xyflow/react";
+import type { CreatedProject } from "@/shell/NewProjectButton";
+import { MemoryRouter, Route, Routes, useLocation, useMatch, useNavigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +14,6 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation, ProjectSummary } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
 import * as canvasSessions from "@/canvas/canvasSessions";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import {
   activeCanvasStorageKey,
   canvasLayoutStorageKey,
@@ -22,7 +23,7 @@ import { CanvasPage } from "./CanvasPage";
 
 const { flowProps, flowFitView, flowSetViewport, flowApi, viewerIdRef } = vi.hoisted(() => {
   const fitViewMock = vi.fn();
-  const setViewportMock = vi.fn(async () => true);
+  const setViewportMock = vi.fn<(viewport: xyflow.Viewport) => Promise<boolean>>(async () => true);
   return {
     flowProps: { current: null as Record<string, unknown> | null },
     flowFitView: fitViewMock,
@@ -38,11 +39,15 @@ const { flowProps, flowFitView, flowSetViewport, flowApi, viewerIdRef } = vi.hoi
   };
 });
 
-vi.mock("@xyflow/react", () => ({
+vi.mock("@xyflow/react", async (importActual) => ({
   ReactFlowProvider: ({ children }: { children: ReactNode }) => children,
   ReactFlow: (props: Record<string, unknown>) => {
     flowProps.current = props;
-    const nodes = props.nodes as { id: string; position: { x: number; y: number } }[];
+    const nodes = props.nodes as {
+      id: string;
+      position: { x: number; y: number };
+      selected?: boolean;
+    }[];
     return (
       <div data-testid="react-flow">
         {nodes.map((node) => (
@@ -52,9 +57,10 @@ vi.mock("@xyflow/react", () => ({
             data-testid={`flow-node-${node.id}`}
             data-x={node.position?.x}
             data-y={node.position?.y}
-            onDoubleClick={() =>
-              (props.onNodeDoubleClick as (event: MouseEvent, value: unknown) => void)(
-                new MouseEvent("dblclick"),
+            data-selected={node.selected ? "true" : "false"}
+            onClick={() =>
+              (props.onNodeClick as (event: MouseEvent, value: unknown) => void)(
+                new MouseEvent("click"),
                 node,
               )
             }
@@ -68,7 +74,9 @@ vi.mock("@xyflow/react", () => ({
   },
   Background: () => null,
   useReactFlow: () => ({ ...flowApi }),
-  applyNodeChanges: (_changes: unknown, nodes: unknown) => nodes,
+  // The real change reducer, so selection changes reported through
+  // onNodesChange land on the node objects like they do in the app.
+  applyNodeChanges: (await importActual<typeof xyflow>()).applyNodeChanges,
 }));
 
 vi.mock("@/hooks/useConversations", async (importActual) => ({
@@ -77,14 +85,28 @@ vi.mock("@/hooks/useConversations", async (importActual) => ({
 }));
 vi.mock("@/canvas/canvasSessions", () => ({ useCanvasSessions: vi.fn() }));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => viewerIdRef.current }));
-vi.mock("@/hooks/useGithub", () => ({
-  fetchGithubInfo: vi.fn(async () => ({ object: "session.github.info", available: false })),
-}));
 vi.mock("@/shell/NewProjectButton", () => ({
-  NewProjectButton: ({ onCreated }: { onCreated: (name: string) => void }) => (
-    <button type="button" onClick={() => onCreated("Release")}>
-      New project
-    </button>
+  NewProjectButton: ({
+    onCreated,
+  }: {
+    onCreated: (name: string, created: CreatedProject) => void;
+  }) => (
+    <>
+      <button
+        type="button"
+        onClick={() => onCreated("Release", { id: "proj_release", factory: false })}
+      >
+        New project
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          onCreated("Release", { id: "proj_release", factory: true, leadSessionId: "conv_lead" })
+        }
+      >
+        New Factory project
+      </button>
+    </>
   ),
 }));
 
@@ -125,7 +147,29 @@ function projectsStub(projects: ProjectSummary[] | undefined) {
 
 function LocationProbe() {
   const location = useLocation();
-  return <div data-testid="location">{`${location.pathname}${location.search}`}</div>;
+  const navigate = useNavigate();
+  return (
+    <>
+      <div data-testid="location">{`${location.pathname}${location.search}`}</div>
+      <button type="button" onClick={() => navigate(-1)}>
+        Back
+      </button>
+      <button type="button" onClick={() => navigate(1)}>
+        Forward
+      </button>
+      <button
+        type="button"
+        onClick={() => navigate({ pathname: "/canvas", search: location.search })}
+      >
+        Close session
+      </button>
+    </>
+  );
+}
+
+function RoutedCanvas() {
+  const match = useMatch("/canvas/c/:conversationId");
+  return <CanvasPage selectedSessionId={match?.params.conversationId ?? null} />;
 }
 
 function pageTree(initialEntry = "/canvas") {
@@ -136,10 +180,10 @@ function pageTree(initialEntry = "/canvas") {
         <MemoryRouter initialEntries={[initialEntry]}>
           <Routes>
             <Route
-              path="/canvas"
+              path="/canvas/*"
               element={
                 <>
-                  <CanvasPage />
+                  <RoutedCanvas />
                   <LocationProbe />
                 </>
               }
@@ -158,7 +202,7 @@ function renderPage(initialEntry = "/canvas") {
 
 const PROJECTS: ProjectSummary[] = [
   { id: "proj_a", name: "Alpha", icon: "🔥" },
-  { id: null, name: "Legacy" },
+  { id: "Legacy", name: "Legacy" },
 ];
 
 beforeEach(() => {
@@ -166,13 +210,17 @@ beforeEach(() => {
   viewerIdRef.current = null;
   flowProps.current = null;
   flowFitView.mockClear();
-  flowSetViewport.mockClear();
+  flowSetViewport.mockReset().mockResolvedValue(true);
+  flowApi.getViewport.mockReturnValue({ x: 0, y: 0, zoom: 1 });
   vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(sessionsStub([]));
   vi.mocked(conversationsHook.useProjects).mockReturnValue(projectsStub([]));
 });
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("CanvasPage", () => {
@@ -244,7 +292,7 @@ describe("CanvasPage", () => {
       sessionsStub([
         conversation("conv_loose", 3),
         conversation("conv_alpha", 2, { project_id: "proj_a" }),
-        conversation("conv_legacy", 1, { labels: { [PROJECT_LABEL_KEY]: "Legacy" } }),
+        conversation("conv_legacy", 1, { project_id: "Legacy", labels: {} }),
       ]),
     );
     renderPage();
@@ -257,12 +305,14 @@ describe("CanvasPage", () => {
     ).toEqual(["Main", "🔥Alpha", "Legacy"]);
     expect(screen.getByTestId("flow-node-conv_loose")).toBeInTheDocument();
     expect(screen.queryByTestId("flow-node-conv_alpha")).toBeNull();
+    expect(document.title).toBe("Canvas");
 
     fireEvent.click(within(tabs).getByRole("tab", { name: "Alpha" }));
     expect(within(tabs).getByRole("tab", { name: "Alpha" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
+    expect(document.title).toBe("Alpha · Canvas");
     expect(screen.getByTestId("flow-node-conv_alpha")).toBeInTheDocument();
     expect(screen.queryByTestId("flow-node-conv_loose")).toBeNull();
     expect(screen.getByText("1 session")).toBeInTheDocument();
@@ -282,7 +332,7 @@ describe("CanvasPage", () => {
     expect(screen.getByTestId("flow-node-conv_alpha")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: "Legacy" }));
-    expect(screen.getByTestId("location")).toHaveTextContent("/canvas?canvas=name%3ALegacy");
+    expect(screen.getByTestId("location")).toHaveTextContent("/canvas?canvas=Legacy");
 
     fireEvent.click(screen.getByRole("tab", { name: "Main" }));
     expect(screen.getByTestId("location")).toHaveTextContent(/^\/canvas$/);
@@ -301,7 +351,7 @@ describe("CanvasPage", () => {
     revisit.unmount();
 
     // An explicit URL still wins over the remembered canvas.
-    renderPage("/canvas?canvas=name%3ALegacy");
+    renderPage("/canvas?canvas=Legacy");
     expect(screen.getByRole("tab", { name: "Legacy" })).toHaveAttribute("aria-selected", "true");
     cleanup();
     renderPage();
@@ -311,7 +361,7 @@ describe("CanvasPage", () => {
   it("waits for viewer identity before restoring a remembered canvas", async () => {
     vi.mocked(conversationsHook.useProjects).mockReturnValue(projectsStub(PROJECTS));
     window.localStorage.setItem(activeCanvasStorageKey(null), "proj_a");
-    window.localStorage.setItem(activeCanvasStorageKey("me"), "name:Legacy");
+    window.localStorage.setItem(activeCanvasStorageKey("me"), "Legacy");
     const { rerender } = renderPage();
 
     expect(screen.getByRole("tab", { name: "Main" })).toHaveAttribute("aria-selected", "true");
@@ -323,8 +373,8 @@ describe("CanvasPage", () => {
     await waitFor(() =>
       expect(screen.getByRole("tab", { name: "Legacy" })).toHaveAttribute("aria-selected", "true"),
     );
-    expect(screen.getByTestId("location")).toHaveTextContent("/canvas?canvas=name%3ALegacy");
-    expect(window.localStorage.getItem(activeCanvasStorageKey("me"))).toBe("name:Legacy");
+    expect(screen.getByTestId("location")).toHaveTextContent("/canvas?canvas=Legacy");
+    expect(window.localStorage.getItem(activeCanvasStorageKey("me"))).toBe("Legacy");
   });
 
   it("falls back to Main when the URL names a canvas that no longer exists", () => {
@@ -350,7 +400,7 @@ describe("CanvasPage", () => {
     expect(screen.getByText("No sessions in Legacy")).toBeInTheDocument();
   });
 
-  it("opens a session on double-click and starts new sessions in the active project", () => {
+  it("opens a session on one click and starts new sessions in the active project", () => {
     vi.mocked(conversationsHook.useProjects).mockReturnValue(projectsStub(PROJECTS));
     vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(
       sessionsStub([conversation("conv_1", 1, { project_id: "proj_a" })]),
@@ -358,19 +408,273 @@ describe("CanvasPage", () => {
     const { unmount } = renderPage();
 
     fireEvent.click(screen.getByTestId("canvas-new-session"));
-    expect(screen.getByTestId("location")).toHaveTextContent("/");
+    expect(screen.getByTestId("location")).toHaveTextContent("/?canvas=main");
     unmount();
 
     renderPage();
     fireEvent.click(screen.getByRole("tab", { name: "Alpha" }));
     fireEvent.click(screen.getByTestId("canvas-new-session"));
-    expect(screen.getByTestId("location")).toHaveTextContent("/?project=Alpha");
+    expect(screen.getByTestId("location")).toHaveTextContent("/?canvas=proj_a&project=Alpha");
     cleanup();
 
     renderPage();
     fireEvent.click(screen.getByRole("tab", { name: "Alpha" }));
-    fireEvent.doubleClick(screen.getByTestId("flow-node-conv_1"));
-    expect(screen.getByTestId("location")).toHaveTextContent("/c/conv_1");
+    fireEvent.click(screen.getByTestId("flow-node-conv_1"));
+    expect(screen.getByTestId("location")).toHaveTextContent("/canvas/c/conv_1?canvas=proj_a");
+    expect(screen.getByRole("tab", { name: "Alpha" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("flow-node-conv_1")).toBeInTheDocument();
+  });
+
+  it("follows session selection and clears it when the conversation closes", () => {
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(
+      sessionsStub([conversation("first", 2), conversation("second", 1)]),
+    );
+    render(pageTree("/canvas"));
+    fireEvent.click(screen.getByTestId("flow-node-first"));
+    expect(screen.getByTestId("flow-node-first")).toHaveAttribute("data-selected", "true");
+    // The open conversation titles the tab, so the canvas beside it leaves it.
+    expect(document.title).toBe("Omnigent");
+    const onNodesChange = flowProps.current!.onNodesChange as (changes: unknown[]) => void;
+    act(() => onNodesChange([{ id: "first", type: "select", selected: false }]));
+    expect(screen.getByTestId("flow-node-first")).toHaveAttribute("data-selected", "true");
+    fireEvent.click(screen.getByTestId("flow-node-second"));
+    expect(screen.getByTestId("flow-node-first")).toHaveAttribute("data-selected", "false");
+    expect(screen.getByTestId("flow-node-second")).toHaveAttribute("data-selected", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Close session" }));
+    expect(screen.getByTestId("flow-node-second")).toHaveAttribute("data-selected", "false");
+    expect(document.title).toBe("Canvas");
+  });
+
+  it("restores the project and selected card through browser Back and Forward", () => {
+    vi.mocked(conversationsHook.useProjects).mockReturnValue(projectsStub(PROJECTS));
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(
+      sessionsStub([conversation("main", 2), conversation("alpha", 1, { project_id: "proj_a" })]),
+    );
+    render(pageTree("/canvas"));
+    fireEvent.click(screen.getByTestId("flow-node-main"));
+    fireEvent.click(screen.getByRole("tab", { name: "Alpha" }));
+    fireEvent.click(screen.getByTestId("flow-node-alpha"));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/canvas$/);
+    expect(screen.getByRole("tab", { name: "Main" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Forward" }));
+    expect(screen.getByRole("tab", { name: "Alpha" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Forward" }));
+    expect(screen.getByTestId("flow-node-alpha")).toHaveAttribute("data-selected", "true");
+  });
+
+  it("preserves a panned viewport when opening a session and revisiting a project", async () => {
+    vi.mocked(conversationsHook.useProjects).mockReturnValue(projectsStub(PROJECTS));
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(
+      sessionsStub([conversation("main", 2), conversation("alpha", 1, { project_id: "proj_a" })]),
+    );
+    render(pageTree("/canvas"));
+    await waitFor(() => expect(flowFitView).toHaveBeenCalledTimes(1));
+    const viewport = { x: -80, y: 24, zoom: 0.75 };
+    flowApi.getViewport.mockReturnValue(viewport);
+    const onMoveEnd = flowProps.current!.onMoveEnd as (event: MouseEvent) => void;
+    act(() => onMoveEnd(new MouseEvent("mouseup")));
+    fireEvent.click(screen.getByTestId("flow-node-main"));
+    expect(flowFitView).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("tab", { name: "Alpha" }));
+    await waitFor(() => expect(flowFitView).toHaveBeenCalledTimes(2));
+    flowApi.getViewport.mockReturnValue({ x: 200, y: 100, zoom: 1 });
+    fireEvent.click(screen.getByRole("tab", { name: "Main" }));
+    await waitFor(() => expect(flowSetViewport).toHaveBeenLastCalledWith(viewport));
+    expect(flowFitView).toHaveBeenCalledTimes(2);
+  });
+
+  it("refits an untouched board when returning after its cards changed", async () => {
+    vi.mocked(conversationsHook.useProjects).mockReturnValue(projectsStub(PROJECTS));
+    const rows = [conversation("main", 2), conversation("alpha", 1, { project_id: "proj_a" })];
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(sessionsStub(rows));
+    const { rerender } = render(pageTree("/canvas"));
+    await waitFor(() => expect(flowFitView).toHaveBeenCalledTimes(1));
+    flowApi.getViewport.mockReturnValue({ x: 100, y: 100, zoom: 1 });
+    fireEvent.click(screen.getByRole("tab", { name: "Alpha" }));
+    await waitFor(() => expect(flowFitView).toHaveBeenCalledTimes(2));
+
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(
+      sessionsStub([conversation("new", 3), ...rows]),
+    );
+    rerender(pageTree("/canvas"));
+    fireEvent.click(screen.getByRole("tab", { name: "Main" }));
+    expect(screen.getByTestId("flow-node-new")).toBeInTheDocument();
+    await waitFor(() => expect(flowFitView).toHaveBeenCalledTimes(3));
+    expect(flowSetViewport).not.toHaveBeenCalled();
+  });
+
+  it("preserves a queued viewport when switching again before it is applied", async () => {
+    vi.mocked(conversationsHook.useProjects).mockReturnValue(
+      projectsStub([...PROJECTS, { id: "proj_b", name: "Beta" }]),
+    );
+    const rows = [
+      conversation("main", 3),
+      conversation("alpha", 2, { project_id: "proj_a" }),
+      conversation("beta", 1, { project_id: "proj_b" }),
+    ];
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(sessionsStub(rows));
+    render(pageTree("/canvas"));
+    await waitFor(() => expect(flowFitView).toHaveBeenCalledTimes(1));
+    const mainViewport = { x: -80, y: 24, zoom: 0.75 };
+    flowApi.getViewport.mockReturnValue(mainViewport);
+    const onMoveEnd = () =>
+      (flowProps.current!.onMoveEnd as (event: MouseEvent) => void)(new MouseEvent("mouseup"));
+    act(onMoveEnd);
+    fireEvent.click(screen.getByRole("tab", { name: "Alpha" }));
+    await waitFor(() => expect(flowFitView).toHaveBeenCalledTimes(2));
+    const alphaViewport = { x: 200, y: -100, zoom: 1.25 };
+    flowApi.getViewport.mockReturnValue(alphaViewport);
+    act(onMoveEnd);
+    fireEvent.click(screen.getByRole("tab", { name: "Main" }));
+    await waitFor(() => expect(flowSetViewport).toHaveBeenLastCalledWith(mainViewport));
+    flowApi.getViewport.mockReturnValue(mainViewport);
+
+    act(() => {
+      fireEvent.click(screen.getByRole("tab", { name: "Alpha" }));
+      fireEvent.click(screen.getByRole("tab", { name: "Beta" }));
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "Alpha" }));
+    await waitFor(() => expect(flowSetViewport).toHaveBeenLastCalledWith(alphaViewport));
+  });
+
+  it("keeps a queued board centered when the pane resizes before its cards return", async () => {
+    let notifyResize: () => void = () => {};
+    let width = 1000;
+    let height = 800;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 0, width, height),
+    );
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          notifyResize = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    vi.mocked(conversationsHook.useProjects).mockReturnValue(projectsStub(PROJECTS));
+    const rows = [conversation("main", 2), conversation("alpha", 1, { project_id: "proj_a" })];
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(sessionsStub(rows));
+    const { rerender } = render(pageTree("/canvas"));
+    await waitFor(() => expect(flowFitView).toHaveBeenCalledTimes(1));
+    flowApi.getViewport.mockReturnValue({ x: -80, y: 24, zoom: 0.75 });
+    act(() =>
+      (flowProps.current!.onMoveEnd as (event: MouseEvent) => void)(new MouseEvent("mouseup")),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Alpha" }));
+    await waitFor(() => expect(flowFitView).toHaveBeenCalledTimes(2));
+    flowApi.getViewport.mockReturnValue({ x: 200, y: -100, zoom: 1.25 });
+
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(sessionsStub(rows.slice(1)));
+    rerender(pageTree("/canvas"));
+    fireEvent.click(screen.getByRole("tab", { name: "Main" }));
+    expect(flowSetViewport).not.toHaveBeenCalled();
+    vi.useFakeTimers();
+    width = 600;
+    height = 600;
+    act(() => {
+      notifyResize();
+      vi.advanceTimersByTime(100);
+    });
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(sessionsStub(rows));
+    rerender(pageTree("/canvas"));
+    expect(flowSetViewport).toHaveBeenLastCalledWith({ x: -280, y: -76, zoom: 0.75 });
+    expect(flowFitView).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the panned center through successive resizes and hiding the pane", async () => {
+    let notifyResize: () => void = () => {};
+    let width = 1000;
+    let height = 800;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 0, width, height),
+    );
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          notifyResize = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(
+      sessionsStub([conversation("first", 1)]),
+    );
+    render(pageTree("/canvas"));
+    await waitFor(() => expect(flowFitView).toHaveBeenCalledTimes(1));
+    let viewport = { x: -80, y: 24, zoom: 0.75 };
+    flowApi.getViewport.mockImplementation(() => viewport);
+    flowSetViewport.mockImplementation(async (next: typeof viewport) => {
+      viewport = next;
+      return true;
+    });
+    fireEvent.click(screen.getByTestId("flow-node-first"));
+    vi.useFakeTimers();
+
+    const resize = (nextWidth: number, nextHeight: number) => {
+      width = nextWidth;
+      height = nextHeight;
+      act(() => {
+        notifyResize();
+        vi.advanceTimersByTime(100);
+      });
+    };
+
+    resize(600, 600);
+    expect(flowSetViewport).toHaveBeenLastCalledWith({ x: -280, y: -76, zoom: 0.75 });
+    resize(800, 700);
+    expect(flowSetViewport).toHaveBeenLastCalledWith({ x: -180, y: -26, zoom: 0.75 });
+    resize(0, 0);
+    expect(flowSetViewport).toHaveBeenCalledTimes(2);
+    resize(1000, 800);
+    expect(flowSetViewport).toHaveBeenLastCalledWith({ x: -80, y: 24, zoom: 0.75 });
+    expect(flowFitView).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the clicked card's selection while the session list churns", () => {
+    const rows = [conversation("conv_keep", 2), conversation("conv_other", 1)];
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(sessionsStub(rows));
+    const { rerender } = renderPage();
+
+    fireEvent.click(screen.getByTestId("flow-node-conv_keep"));
+    expect(screen.getByTestId("flow-node-conv_keep")).toHaveAttribute("data-selected", "true");
+
+    // A refresh publishes a fresh array with identical data (the 30s poll,
+    // a window-focus refresh): the selection must survive the node rebuild.
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(
+      sessionsStub(rows.map((row) => ({ ...row }))),
+    );
+    rerender(pageTree());
+    expect(screen.getByTestId("flow-node-conv_keep")).toHaveAttribute("data-selected", "true");
+
+    // A live update to another session rebuilds the nodes too: still selected,
+    // and the updated card does not steal the selection.
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(
+      sessionsStub([rows[0], { ...rows[1], title: "Retitled neighbor" }]),
+    );
+    rerender(pageTree());
+    expect(screen.getByTestId("flow-node-conv_keep")).toHaveAttribute("data-selected", "true");
+    expect(screen.getByTestId("flow-node-conv_other")).toHaveAttribute("data-selected", "false");
+  });
+
+  it("keeps the clicked card's selection through Reset layout", () => {
+    const rows = [conversation("conv_keep", 2), conversation("conv_other", 1)];
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(sessionsStub(rows));
+    renderPage();
+
+    fireEvent.click(screen.getByTestId("flow-node-conv_keep"));
+    expect(screen.getByTestId("flow-node-conv_keep")).toHaveAttribute("data-selected", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset layout" }));
+
+    expect(screen.getByTestId("flow-node-conv_keep")).toHaveAttribute("data-selected", "true");
+    expect(screen.getByTestId("flow-node-conv_other")).toHaveAttribute("data-selected", "false");
   });
 
   it("saves every card's spot once complete, so a moved card leaves the others in place", async () => {
@@ -493,6 +797,12 @@ describe("CanvasPage", () => {
     expect(readCanvasLayout(null).positions).toEqual({ conv_1: { x: 7, y: 7 } });
   });
 
+  it("opens the Lead chat for a Factory project created from the tab strip", () => {
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "New Factory project" }));
+    expect(screen.getByTestId("location")).toHaveTextContent("/c/conv_lead");
+  });
+
   it("selects a project created from the tab strip once the list includes it", () => {
     vi.mocked(conversationsHook.useProjects).mockReturnValue(projectsStub([]));
     const { rerender } = renderPage();
@@ -502,17 +812,7 @@ describe("CanvasPage", () => {
     vi.mocked(conversationsHook.useProjects).mockReturnValue(
       projectsStub([{ id: "proj_release", name: "Release" }]),
     );
-    rerender(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <MemoryRouter initialEntries={["/canvas"]}>
-            <Routes>
-              <Route path="/canvas" element={<CanvasPage />} />
-            </Routes>
-          </MemoryRouter>
-        </TooltipProvider>
-      </QueryClientProvider>,
-    );
+    rerender(pageTree());
     expect(screen.getByRole("tab", { name: "Release" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByText("No sessions in Release")).toBeInTheDocument();
   });

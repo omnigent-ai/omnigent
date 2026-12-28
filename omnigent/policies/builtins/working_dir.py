@@ -11,7 +11,8 @@ It gates two things, dispatched off ``sys_os_shell`` (the built-in OS shell
 tool) ``command`` strings:
 
 - **Directory changes** (``block_cd``) — ``cd`` / ``chdir`` / ``pushd`` /
-  ``popd`` shell built-ins, plus ``git -C <path> …`` (which runs git as if in
+  ``popd`` shell built-ins, plus ``git -C <path> …`` and
+  ``git --work-tree <path> …`` (which run git in, or against files under,
   another directory). When ``allowed_dirs`` is set, a ``cd`` into one of those
   directories (or a subdirectory) is permitted; everything else is gated.
 - **Worktree switches** (``block_worktree``) — ``git worktree add`` /
@@ -75,7 +76,7 @@ _WORKTREE_SWITCH_SUBCMDS: frozenset[str] = frozenset({"add", "move", "remove"})
 # so the scanner skips both when locating the subcommand. ``-C`` additionally
 # names a directory the command runs in.
 _GIT_VALUE_OPTS: frozenset[str] = frozenset(
-    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source"}
 )
 
 # Shell tools whose command string this policy parses, by default: every
@@ -162,13 +163,20 @@ def _classify_git(tokens: list[str], block_cd: bool, block_worktree: bool) -> _D
     """
     rest = tokens[1:]
     c_path: str | None = None
+    work_tree_path: str | None = None
     positionals: list[str] = []
     i = 0
     while i < len(rest):
         token = rest[i]
+        if token.startswith("--work-tree="):
+            work_tree_path = token.split("=", 1)[1]
+            i += 1
+            continue
         if token in _GIT_VALUE_OPTS and i + 1 < len(rest):
             if token == "-C":
                 c_path = rest[i + 1]
+            elif token == "--work-tree":
+                work_tree_path = rest[i + 1]
             i += 2
             continue
         if token.startswith("-"):
@@ -184,6 +192,8 @@ def _classify_git(tokens: list[str], block_cd: bool, block_worktree: bool) -> _D
             return _DirOp(kind="worktree", target=None, detail=f"git worktree {action_word}")
     if block_cd and c_path is not None:
         return _DirOp(kind="cd", target=c_path, detail=f"git -C {c_path}")
+    if block_cd and work_tree_path is not None:
+        return _DirOp(kind="cd", target=work_tree_path, detail=f"git --work-tree {work_tree_path}")
     return None
 
 
@@ -228,14 +238,16 @@ def _classify_segment(tokens: list[str], block_cd: bool, block_worktree: bool) -
 
 def _looks_like_dir_op(segment: str, block_cd: bool, block_worktree: bool) -> bool:
     """
-    Heuristic: does an un-tokenizable segment appear to switch dir/worktree?
+    Heuristic: does an unclassifiable segment appear to switch dir/worktree?
 
-    Used only when ``shlex`` cannot parse a segment (e.g. unbalanced quotes),
-    to decide whether to surface it for the configured action rather than let
-    a possibly-gated command through unchecked.
+    Used when a segment's real command cannot be classified — ``shlex`` cannot
+    parse it, a wrapper's flags were not modelled, or a process-spawning utility
+    (``xargs`` / ``find -exec`` / ``python -c``) runs git as a child — to decide
+    whether to surface it for the configured action rather than let a
+    possibly-gated command through unchecked.
 
-    :param segment: The raw, un-tokenizable command segment, e.g.
-        ``'cd "/etc'``.
+    :param segment: The raw command segment, e.g. ``'cd "/etc'`` or
+        ``"xargs git --work-tree=/etc checkout ."``.
     :param block_cd: Whether directory-change commands are gated.
     :param block_worktree: Whether worktree-switch commands are gated.
     :returns: ``True`` if the segment mentions a gated command keyword.
@@ -245,7 +257,8 @@ def _looks_like_dir_op(segment: str, block_cd: bool, block_worktree: bool) -> bo
     if re.search(r"\bgit\b", segment):
         if block_worktree and re.search(r"\bworktree\b", segment):
             return True
-        if block_cd and re.search(r"(?<!\S)-C\b", segment):
+        # A quote may precede the option when it is an element of interpreter code.
+        if block_cd and re.search(r"(?<![^\s'\"])(-C|--work-tree)\b", segment):
             return True
     return False
 
@@ -261,8 +274,8 @@ def block_working_dir_changes(
     """
     Build a policy callable that gates working-directory and worktree switches.
 
-    :param block_cd: Gate ``cd`` / ``chdir`` / ``pushd`` / ``popd`` and
-        ``git -C <path>``. Defaults to ``True``.
+    :param block_cd: Gate ``cd`` / ``chdir`` / ``pushd`` / ``popd``,
+        ``git -C <path>`` and ``git --work-tree <path>``. Defaults to ``True``.
     :param block_worktree: Gate ``git worktree add`` / ``move`` / ``remove``.
         Defaults to ``True``.
     :param allowed_dirs: Directories a ``cd`` / ``git -C`` may move into (the
@@ -354,7 +367,11 @@ def block_working_dir_changes(
         if _depth > MAX_SHELL_NESTING:
             return _violation("Blocked: shell command exceeds the nesting limit.")
         worst: PolicyResponse | None = None
-        for segment in split_command_segments(command):
+        try:
+            segments = split_command_segments(command)
+        except ValueError as exc:
+            return _violation(f"Blocked: could not classify shell syntax ({exc}).")
+        for segment in segments:
             unreadable = False
             try:
                 tokens = shlex.split(segment)
@@ -449,7 +466,7 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
         "description": (
             "Gates shell commands that switch the working directory "
             "(cd / chdir / pushd / popd, "
-            "git -C) or git worktrees (git worktree add / move / remove). "
+            "git -C, git --work-tree) or git worktrees (git worktree add / move / remove). "
             "Supports Omnigent, Claude/Codex, Cursor, Pi, Hermes, and Goose "
             "shell tools. Optionally allow cd into specific directories via allowed_dirs. "
             "Chained, wrapped (bash -c), and env-prefixed commands are parsed "
@@ -460,7 +477,7 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
             "properties": {
                 "block_cd": {
                     "type": "boolean",
-                    "description": "Gate cd/chdir/pushd/popd and git -C.",
+                    "description": "Gate cd/chdir/pushd/popd, git -C and git --work-tree.",
                     "default": True,
                 },
                 "block_worktree": {

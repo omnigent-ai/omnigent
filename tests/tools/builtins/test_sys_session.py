@@ -14,12 +14,18 @@ task row, so the fixture only needs a parent conversation and a child.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
-from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.entities.conversation import (
+    FunctionCallData,
+    FunctionCallOutputData,
+    MessageData,
+    NewConversationItem,
+)
 from omnigent.runtime import pending_elicitations
 from omnigent.runtime.prompt import SUBAGENT_WAKE_NOTICE_SHAPE
 from omnigent.spec.types import AgentSpec, ExecutorSpec
@@ -38,6 +44,172 @@ from omnigent.tools.builtins.spawn import (
     SysSessionSendTool,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests._helpers.child_questions import question_event, question_family
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "direct",
+        "sibling",
+        "grandchild",
+        "mirror",
+        "stale",
+        "permission",
+        "generation",
+        "content",
+        "reused",
+        "metadata_type",
+        "question_count",
+        "question_options",
+        "question_text",
+        "question_extra",
+        "question_depth",
+        "answer_text",
+        "answer_unicode",
+        "answer_count",
+        "answer_array",
+    ],
+)
+async def test_answer_question_authority(
+    db_uri: str, scenario: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.tools.builtins.spawn import SysSessionAnswerQuestionTool
+
+    async with question_family(db_uri, "claude-native") as family:
+        caller_id = family.parent_id
+        if scenario == "sibling":
+            caller_id = family.store.create_conversation(
+                kind="sub_agent", parent_conversation_id=family.parent_id, title="worker:sibling"
+            ).id
+        if scenario == "grandchild":
+            family.child_id = family.store.create_conversation(
+                kind="sub_agent",
+                parent_conversation_id=family.child_id,
+                title="worker:grandchild",
+                agent_id=family.store.get_conversation(family.child_id).agent_id,
+                harness_override="claude-native",
+            ).id
+        event = question_event("claude-native", "Color?", ["Blue"])
+        if scenario == "metadata_type":
+            event["params"]["extra"] = {"value": False}
+        questions = event["params"]["ask_user_question"]["questions"]
+        if scenario == "question_count":
+            questions.extend(
+                question_event("claude-native", str(index), ["Blue"])["params"][
+                    "ask_user_question"
+                ]["questions"][0]
+                for index in range(32)
+            )
+        if scenario == "question_options":
+            questions[0]["options"] = [{"label": str(index)} for index in range(33)]
+        if scenario == "question_text":
+            questions[0]["question"] = "x" * 16001
+        if scenario == "question_extra":
+            event["params"]["extra"] = "x" * 16001
+        if scenario == "question_depth":
+            nested = []
+            for _ in range(18):
+                nested = [nested]
+            event["params"]["extra"] = nested
+        encode_json = json.dumps
+
+        def encode_bounded(value: Any, *args: Any, **kwargs: Any) -> str:
+            if isinstance(value, dict):
+                if (
+                    scenario.startswith("question_")
+                    and value.get("ask_user_question") is event["params"]["ask_user_question"]
+                ):
+                    pytest.fail("Oversized question reached JSON encoding")
+                if scenario.startswith("answer_") and (
+                    "Color?" in value or (scenario == "answer_count" and len(value) == 33)
+                ):
+                    pytest.fail("Oversized answer reached JSON encoding")
+            return encode_json(value, *args, **kwargs)
+
+        if scenario.startswith(("question_", "answer_")):
+            monkeypatch.setattr(json, "dumps", encode_bounded)
+        if scenario == "permission":
+            event["params"]["tool_name"] = "Bash"
+        await family.offer(event, "claude-native")
+        if scenario.startswith("question_"):
+            assert not family.deliveries
+            pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
+            assert pending is not None and "assigned_parent" not in pending[1]["params"]
+            response = await family.client.post(
+                f"/v1/sessions/{family.child_id}/elicitations/question/resolve",
+                json={"action": "decline"},
+            )
+            assert response.status_code == 202, response.text
+            assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+            return
+        generation = family.deliveries[-1]["generation"] if family.deliveries else "missing"
+        if scenario == "reused":
+            assert await family.answer() == {"status": "answered"}
+            await family.offer(event, "claude-native")
+            assert family.deliveries[-1]["generation"] != generation
+        if scenario == "mirror":
+            event["params"]["target_session_id"] = family.parent_id
+            pending_elicitations.record_publish(family.child_id, event)
+        if scenario == "metadata_type":
+            event["params"]["extra"] = {"value": 0}
+            pending_elicitations.record_publish(family.child_id, event)
+        if scenario == "stale":
+            pending_elicitations.resolve(family.child_id, "question")
+        content = {"Wrong key" if scenario == "content" else "Color?": "Blue"}
+        if scenario == "answer_text":
+            content = {"Color?": "x" * 16001}
+        if scenario == "answer_unicode":
+            content = {"Color?": "\u2603" * 3000}
+        if scenario == "answer_count":
+            content = {str(index): "Blue" for index in range(33)}
+        if scenario == "answer_array":
+            content = {"Color?": ["Blue"] * 513}
+        result = json.loads(
+            await SysSessionAnswerQuestionTool().dispatch_async(
+                parent_task_id="task",
+                parent_conversation_id=caller_id,
+                agent_id="agent",
+                agent_name="parent",
+                workspace_path=None,
+                arguments=json.dumps(
+                    {
+                        "conversation_id": family.child_id,
+                        "elicitation_id": "question",
+                        "generation": "old" if scenario == "generation" else generation,
+                        "action": "answer",
+                        "content": content,
+                    }
+                ),
+            )
+        )
+        if scenario == "direct":
+            assert result == {"status": "answered"}
+            assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        else:
+            expected_error = (
+                "not_direct_child"
+                if scenario in ("sibling", "grandchild")
+                else "invalid_content"
+                if scenario == "content" or scenario.startswith("answer_")
+                else "stale"
+            )
+            assert result == {"error": expected_error}
+            if scenario.startswith("answer_") or scenario == "metadata_type":
+                pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
+                assert pending is not None
+                if scenario != "metadata_type":
+                    assert "assigned_parent" in pending[1]["params"]
+                response = await family.client.post(
+                    f"/v1/sessions/{family.child_id}/elicitations/question/resolve",
+                    json={"action": "accept", "content": {"Color?": "Blue"}},
+                )
+                assert response.status_code == 202, response.text
+                assert (
+                    pending_elicitations.lookup("question", conversation_id=family.child_id)
+                    is None
+                )
 
 
 @dataclass
@@ -423,6 +595,152 @@ def test_peek_returns_items_chronological(session_fixture: _Fixture) -> None:
     assert items[0]["content"] == "find the auth bug"
     assert items[1]["role"] == "assistant"
     assert items[1]["content"] == "looking at handlers.py"
+
+
+def test_peek_projects_tool_call_and_result_items(
+    session_fixture: _Fixture,
+) -> None:
+    """History exposes tool calls and results in their original order."""
+    session_fixture.conv_store.append(
+        session_fixture.child_conv_id,
+        [
+            NewConversationItem(
+                type="function_call",
+                response_id="resp_tool_call",
+                data=FunctionCallData(
+                    agent="researcher",
+                    name="sys_os_shell",
+                    arguments='{"command":"pwd"}',
+                    call_id="call_pwd",
+                ),
+            ),
+            NewConversationItem(
+                type="function_call_output",
+                response_id="resp_tool_call",
+                data=FunctionCallOutputData(
+                    call_id="call_pwd",
+                    output="/workspace/project",
+                ),
+            ),
+        ],
+    )
+
+    payload = json.loads(
+        SysSessionGetHistoryTool().invoke(
+            json.dumps(
+                {
+                    "conversation_id": session_fixture.child_conv_id,
+                    "tail_items": 2,
+                }
+            ),
+            session_fixture.ctx,
+        )
+    )
+
+    assert payload["items"] == [
+        {
+            "role": "assistant",
+            "type": "tool_call",
+            "name": "sys_os_shell",
+            "args": '{"command":"pwd"}',
+        },
+        {
+            "role": "tool",
+            "type": "tool_result",
+            "name": None,
+            "content": "/workspace/project",
+        },
+    ]
+
+
+def test_peek_truncates_and_offsets_tool_call_fields(
+    session_fixture: _Fixture,
+) -> None:
+    """Tool-call arguments and results obey the same paging window as text."""
+    session_fixture.conv_store.append(
+        session_fixture.child_conv_id,
+        [
+            NewConversationItem(
+                type="function_call",
+                response_id="resp_tool_window",
+                data=FunctionCallData(
+                    agent="researcher",
+                    name="search",
+                    arguments="abcdefghijklmno",
+                    call_id="call_search",
+                ),
+            ),
+            NewConversationItem(
+                type="function_call_output",
+                response_id="resp_tool_window",
+                data=FunctionCallOutputData(
+                    call_id="call_search",
+                    output="0123456789abcdef",
+                ),
+            ),
+        ],
+    )
+
+    payload = json.loads(
+        SysSessionGetHistoryTool().invoke(
+            json.dumps(
+                {
+                    "conversation_id": session_fixture.child_conv_id,
+                    "tail_items": 2,
+                    "content_max_chars": 5,
+                    "content_offset_chars": 3,
+                }
+            ),
+            session_fixture.ctx,
+        )
+    )
+
+    assert payload["items"][0]["args"] == "defgh [truncated]"
+    assert payload["items"][1]["content"] == "34567 [truncated]"
+
+
+def test_peek_joins_text_blocks_and_ignores_non_text_blocks(
+    session_fixture: _Fixture,
+) -> None:
+    """Message projection keeps textual blocks while ignoring images/metadata."""
+    session_fixture.conv_store.append(
+        session_fixture.child_conv_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_mixed_content",
+                data=MessageData(
+                    role="assistant",
+                    agent="researcher",
+                    content=[
+                        {"type": "output_text", "text": "first"},
+                        {"type": "input_image", "detail": "low"},
+                        {"type": "input_text", "text": "second"},
+                    ],
+                ),
+            )
+        ],
+    )
+
+    payload = json.loads(
+        SysSessionGetHistoryTool().invoke(
+            json.dumps(
+                {
+                    "conversation_id": session_fixture.child_conv_id,
+                    "tail_items": 1,
+                }
+            ),
+            session_fixture.ctx,
+        )
+    )
+
+    assert payload["items"] == [
+        {
+            "role": "assistant",
+            "type": "text",
+            "content": "first\nsecond",
+        }
+    ]
 
 
 _HISTORY_CONTENT_SCENARIOS = [
@@ -982,7 +1300,16 @@ def test_close_top_level_conversation_in_tree_is_rejected(
 # ── Close invoke tests ────────────────────────────────────
 
 
-def test_close_marks_closed_and_tombstones_internal_title(session_fixture: _Fixture) -> None:
+@pytest.mark.parametrize(
+    ("stored_title", "bare_title"),
+    [
+        pytest.param("researcher:auth", "auth", id="plain-title"),
+        pytest.param("researcher:my :closed: notes", "my :closed: notes", id="closed-text-title"),
+    ],
+)
+def test_close_marks_closed_and_tombstones_internal_title(
+    session_fixture: _Fixture, stored_title: str, bare_title: str
+) -> None:
     """
     Close marks the child closed and internally tombstones its title.
 
@@ -992,8 +1319,12 @@ def test_close_marks_closed_and_tombstones_internal_title(session_fixture: _Fixt
     ``(parent_conversation_id, title)`` even if the same logical
     session is closed multiple times across the parent's lifetime.
     A regression that omitted the suffix would let two closes collide
-    on the index.
+    on the index. A title that merely contains ``:closed:`` text is
+    kept whole; only the row's own suffix is appended.
     """
+    session_fixture.conv_store.update_conversation(
+        session_fixture.child_conv_id, title=stored_title
+    )
     tool = SysSessionCloseTool()
     raw = tool.invoke(
         json.dumps({"conversation_id": session_fixture.child_conv_id}),
@@ -1004,7 +1335,7 @@ def test_close_marks_closed_and_tombstones_internal_title(session_fixture: _Fixt
         "closed": True,
         "conversation_id": session_fixture.child_conv_id,
         "agent": "researcher",
-        "title": "auth",
+        "title": bare_title,
     }
 
     # Inspect the underlying row directly via list_conversations —
@@ -1015,17 +1346,14 @@ def test_close_marks_closed_and_tombstones_internal_title(session_fixture: _Fixt
         limit=100,
     )
     titles = [c.title for c in children.data]
-    expected = f"researcher:auth{_CLOSED_TITLE_INFIX}{session_fixture.child_conv_id}"
+    expected = f"{stored_title}{_CLOSED_TITLE_INFIX}{session_fixture.child_conv_id}"
     assert expected in titles, (
         f"expected title {expected!r} in {titles!r} — close did not "
         "rewrite the child's title with the conv_id suffix."
     )
     # And the bare title is gone — proves a follow-up spawn would
     # find no match.
-    assert "researcher:auth" not in titles
-    refreshed = session_fixture.conv_store.get_conversation(session_fixture.child_conv_id)
-    assert refreshed is not None
-    assert refreshed.labels[CLOSED_LABEL_KEY] == CLOSED_LABEL_VALUE
+    assert stored_title not in titles
 
 
 def test_close_then_peek_by_id_still_resolves_tombstoned_row(
@@ -1056,10 +1384,159 @@ def test_close_then_peek_by_id_still_resolves_tombstoned_row(
     payload = json.loads(raw)
     assert "error" not in payload
     # The agent/title fields come from the post-tombstone title
-    # (``"researcher:auth:closed:<id>"``); the helper splits at
-    # ``_CLOSED_TITLE_INFIX`` so the bare ``"auth"`` is recovered.
+    # (``"researcher:auth:closed:<id>"``); the helper strips the row's
+    # own ``:closed:<id>`` suffix so the bare ``"auth"`` is recovered.
     assert payload["agent"] == "researcher"
     assert payload["title"] == "auth"
+
+
+def test_peek_keeps_user_title_text_containing_closed_infix(
+    session_fixture: _Fixture,
+) -> None:
+    """
+    Peek must not truncate an open child's title at ``:closed:`` text.
+
+    A user can rename any session, so ``:closed:`` may appear inside a
+    title as ordinary text. Only the row's own ``:closed:<id>`` suffix
+    is the internal tombstone; anything else must round-trip verbatim.
+    """
+    session_fixture.conv_store.update_conversation(
+        session_fixture.child_conv_id, title="researcher:my :closed: notes"
+    )
+    raw = SysSessionGetHistoryTool().invoke(
+        json.dumps({"conversation_id": session_fixture.child_conv_id}),
+        session_fixture.ctx,
+    )
+    payload = json.loads(raw)
+    assert "error" not in payload
+    assert payload["agent"] == "researcher"
+    assert payload["title"] == "my :closed: notes"
+
+
+@pytest.mark.parametrize(
+    "spell_id",
+    [
+        pytest.param(lambda row_id: f"conv_{row_id}", id="pre-migration-conv-prefix"),
+        pytest.param(str.upper, id="uppercase"),
+    ],
+)
+def test_peek_strips_a_tombstone_written_in_another_spelling_of_the_rows_id(
+    session_fixture: _Fixture, spell_id: Callable[[str], str]
+) -> None:
+    """Older closes wrote ``:closed:conv_<hex>``; peek must still recover the bare title.
+
+    :param spell_id: How the older close spelled this row's id in the marker.
+    """
+    row_id = session_fixture.child_conv_id
+    session_fixture.conv_store.update_conversation(
+        row_id, title=f"researcher:auth:closed:{spell_id(row_id)}"
+    )
+    raw = SysSessionGetHistoryTool().invoke(
+        json.dumps({"conversation_id": row_id}),
+        session_fixture.ctx,
+    )
+    payload = json.loads(raw)
+    assert "error" not in payload
+    assert payload["agent"] == "researcher"
+    assert payload["title"] == "auth"
+
+
+def test_history_and_close_preserve_colon_rich_titles(
+    session_fixture: _Fixture,
+) -> None:
+    """User titles may contain colons after the agent-name separator."""
+    child = session_fixture.conv_store.create_conversation(
+        kind="sub_agent",
+        title="researcher:auth:phase-1",
+        parent_conversation_id=session_fixture.parent_conv_id,
+    )
+
+    history = json.loads(
+        SysSessionGetHistoryTool().invoke(
+            json.dumps({"conversation_id": child.id}),
+            session_fixture.ctx,
+        )
+    )
+    closed = json.loads(
+        SysSessionCloseTool().invoke(
+            json.dumps({"conversation_id": child.id}),
+            session_fixture.ctx,
+        )
+    )
+    stored = session_fixture.conv_store.get_conversation(child.id)
+
+    assert history["agent"] == "researcher"
+    assert history["title"] == "auth:phase-1"
+    assert closed["agent"] == "researcher"
+    assert closed["title"] == "auth:phase-1"
+    assert stored is not None
+    assert stored.title == f"researcher:auth:phase-1{_CLOSED_TITLE_INFIX}{child.id}"
+
+
+def test_close_is_idempotent_for_a_tombstoned_child(
+    session_fixture: _Fixture,
+) -> None:
+    """Retrying close returns the same result and does not rewrite identity."""
+    tool = SysSessionCloseTool()
+    first = json.loads(
+        tool.invoke(
+            json.dumps({"conversation_id": session_fixture.child_conv_id}),
+            session_fixture.ctx,
+        )
+    )
+    stored_after_first = session_fixture.conv_store.get_conversation(session_fixture.child_conv_id)
+    second = json.loads(
+        tool.invoke(
+            json.dumps({"conversation_id": session_fixture.child_conv_id}),
+            session_fixture.ctx,
+        )
+    )
+    stored_after_second = session_fixture.conv_store.get_conversation(
+        session_fixture.child_conv_id
+    )
+
+    assert second == first
+    assert stored_after_first is not None
+    assert stored_after_second is not None
+    assert stored_after_second.title == stored_after_first.title
+    assert stored_after_second.labels[CLOSED_LABEL_KEY] == CLOSED_LABEL_VALUE
+
+
+def test_close_same_named_child_does_not_close_another_parent_tree(
+    session_fixture: _Fixture,
+) -> None:
+    """Closing one parent's child leaves an identically named child open elsewhere."""
+    other_parent = session_fixture.conv_store.create_conversation(kind="default")
+    other_child = session_fixture.conv_store.create_conversation(
+        kind="sub_agent",
+        title="researcher:auth",
+        parent_conversation_id=other_parent.id,
+    )
+
+    closed = json.loads(
+        SysSessionCloseTool().invoke(
+            json.dumps({"conversation_id": session_fixture.child_conv_id}),
+            session_fixture.ctx,
+        )
+    )
+    other_ctx = ToolContext(
+        task_id="task_other",
+        agent_id="agent_other",
+        conversation_id=other_parent.id,
+    )
+    other_listing = json.loads(SysSessionListTool().invoke("{}", other_ctx))
+    other_stored = session_fixture.conv_store.get_conversation(other_child.id)
+
+    assert closed["closed"] is True
+    assert other_listing["sub_agents"] == [
+        {
+            "agent": "researcher",
+            "title": "auth",
+            "conversation_id": other_child.id,
+        }
+    ]
+    assert other_stored is not None
+    assert other_stored.labels.get(CLOSED_LABEL_KEY) != CLOSED_LABEL_VALUE
 
 
 def test_close_succeeds_regardless_of_session_state(session_fixture: _Fixture) -> None:
@@ -1118,6 +1595,73 @@ def test_session_list_skips_label_closed_child_with_original_title(
     assert payload["sub_agents"] == []
 
 
+def test_session_list_returns_open_children_and_filters_non_resumable_rows(
+    session_fixture: _Fixture,
+) -> None:
+    """Listing includes open named children but hides malformed/closed rows."""
+    session_fixture.conv_store.create_conversation(
+        kind="sub_agent",
+        title="legacy-child",
+        parent_conversation_id=session_fixture.parent_conv_id,
+    )
+    legacy_closed = session_fixture.conv_store.create_conversation(
+        kind="sub_agent",
+        title="researcher:old",
+        parent_conversation_id=session_fixture.parent_conv_id,
+    )
+    # A legacy close tombstoned the row by appending the marker and its own id.
+    session_fixture.conv_store.update_conversation(
+        legacy_closed.id, title=f"researcher:old{_CLOSED_TITLE_INFIX}{legacy_closed.id}"
+    )
+    labelled_closed = session_fixture.conv_store.create_conversation(
+        kind="sub_agent",
+        title="researcher:labelled",
+        parent_conversation_id=session_fixture.parent_conv_id,
+    )
+    session_fixture.conv_store.set_labels(
+        labelled_closed.id,
+        {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
+    )
+
+    payload = json.loads(SysSessionListTool().invoke("{}", session_fixture.ctx))
+
+    assert payload == {
+        "sub_agents": [
+            {
+                "agent": "researcher",
+                "title": "auth",
+                "conversation_id": session_fixture.child_conv_id,
+            }
+        ],
+        "sessions": [],
+    }
+
+
+def test_session_list_is_scoped_to_the_calling_parent(
+    session_fixture: _Fixture,
+) -> None:
+    """A same-named child under another parent never leaks into the list."""
+    other_parent = session_fixture.conv_store.create_conversation(kind="default")
+    other_child = session_fixture.conv_store.create_conversation(
+        kind="sub_agent",
+        title="researcher:auth",
+        parent_conversation_id=other_parent.id,
+    )
+
+    own_payload = json.loads(SysSessionListTool().invoke("{}", session_fixture.ctx))
+    other_ctx = ToolContext(
+        task_id="task_other",
+        agent_id="agent_other",
+        conversation_id=other_parent.id,
+    )
+    other_payload = json.loads(SysSessionListTool().invoke("{}", other_ctx))
+
+    assert [row["conversation_id"] for row in own_payload["sub_agents"]] == [
+        session_fixture.child_conv_id
+    ]
+    assert [row["conversation_id"] for row in other_payload["sub_agents"]] == [other_child.id]
+
+
 def test_session_list_schema_exposes_bounded_pagination() -> None:
     """The harness can discover the same pagination inputs the runner accepts."""
 
@@ -1126,6 +1670,10 @@ def test_session_list_schema_exposes_bounded_pagination() -> None:
     assert "default" not in properties["limit"]
     assert properties["limit"]["maximum"] == 100
     assert properties["cursor"]["type"] == "string"
+    # Trigger-template managers pass it to find workers they archived.
+    assert properties["include_archived"]["type"] == "boolean"
+    # Own sessions by default; other users' shared sessions only on request.
+    assert properties["visibility"]["enum"] == ["mine", "shared", "all"]
 
 
 def test_close_unknown_conversation_id_returns_not_found(
@@ -1196,6 +1744,49 @@ def test_peek_invalid_json_returns_error(session_fixture: _Fixture) -> None:
     payload = json.loads(raw)
     assert "error" in payload
     assert "invalid arguments" in payload["error"]
+
+
+@pytest.mark.parametrize("raw_arguments", ["null", "[]", '"conversation"'])
+def test_peek_non_object_arguments_return_structured_errors(
+    session_fixture: _Fixture,
+    raw_arguments: str,
+) -> None:
+    """JSON values other than objects must not escape the tool boundary."""
+    raw = SysSessionGetHistoryTool().invoke(raw_arguments, session_fixture.ctx)
+    payload = json.loads(raw)
+
+    assert "error" in payload
+    assert "arguments must be a JSON object" in payload["error"]
+
+
+@pytest.mark.parametrize("conversation_id", [None, 0, True, ["conv"]])
+def test_peek_non_string_conversation_ids_return_structured_errors(
+    session_fixture: _Fixture,
+    conversation_id: object,
+) -> None:
+    """Provider-side schema bypasses still get an actionable ID error."""
+    raw = SysSessionGetHistoryTool().invoke(
+        json.dumps({"conversation_id": conversation_id}),
+        session_fixture.ctx,
+    )
+    payload = json.loads(raw)
+
+    assert payload["error"] == (
+        "sys_session_get_history requires a non-empty 'conversation_id' string"
+    )
+
+
+def test_session_list_requires_a_live_caller_conversation(
+    session_fixture: _Fixture,
+) -> None:
+    """A list call outside a workflow fails loudly instead of broadening scope."""
+    ctx_without_session = ToolContext(
+        task_id=session_fixture.ctx.task_id,
+        agent_id=session_fixture.ctx.agent_id,
+    )
+
+    with pytest.raises(RuntimeError, match="spawn tools require a conversation_id"):
+        SysSessionListTool().invoke("{}", ctx_without_session)
 
 
 def test_close_missing_required_field_returns_error(session_fixture: _Fixture) -> None:

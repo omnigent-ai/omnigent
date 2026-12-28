@@ -2,7 +2,7 @@
 
 Projects are a "My sessions"-only sidebar surface — filing a session into a
 project is owner-only. When someone shares a session that happens to carry a
-project label, the recipient should see it under "Shared with me", NOT as one
+project id, the recipient should see it under "Shared with me", NOT as one
 of their own project folders under "My sessions".
 
 The sidebar builds project folders from two owner-scoped server surfaces:
@@ -16,6 +16,8 @@ tests drive the real routes against file-backed SQLite stores with header auth.
 """
 
 from __future__ import annotations
+
+import uuid
 
 import pytest
 from fastapi import FastAPI, Request
@@ -32,10 +34,10 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
-PROJECT_LABEL_KEY = "omni_project"
 
 
 def _multi_user_app(db_uri: str) -> FastAPI:
@@ -56,6 +58,7 @@ def _multi_user_app(db_uri: str) -> FastAPI:
             agent_store=SqlAlchemyAgentStore(db_uri),
             auth_provider=UnifiedAuthProvider(source="header"),
             permission_store=SqlAlchemyPermissionStore(db_uri),
+            project_store=SqlAlchemyProjectStore(db_uri),
         ),
         prefix="/v1",
     )
@@ -77,7 +80,8 @@ def _seed_shared_project_session(db_uri: str) -> str:
     conv = conv_store.create_conversation(
         title="Bob's session", agent_id="087b7cb7ac30abf4debfaa578d052ec6"
     )
-    conv_store.set_labels(conv.id, {PROJECT_LABEL_KEY: "Bob Project"})
+    project = SqlAlchemyProjectStore(db_uri).create("b" * 32, "Bob Project", BOB)
+    conv_store.set_conversation_project(conv.id, project.id)
     for user in (ALICE, BOB):
         perms.ensure_user(user)
     perms.grant(BOB, conv.id, LEVEL_OWNER)
@@ -91,11 +95,18 @@ def test_shared_project_not_listed_as_recipients_own_project(db_uri: str) -> Non
     _seed_shared_project_session(db_uri)
     app = _multi_user_app(db_uri)
 
-    # Bob owns it, so it's his project. Label-only (no first-class row here),
-    # so it lists with id=None.
+    # Bob owns the project row, so it appears in his folders.
     bob = TestClient(app).get("/v1/sessions/projects", headers={"X-Forwarded-Email": BOB})
     assert bob.status_code == 200
-    assert bob.json() == [{"id": None, "name": "Bob Project", "icon": None}]
+    assert bob.json() == [
+        {
+            "id": "b" * 32,
+            "name": "Bob Project",
+            "icon": None,
+            "muted": False,
+            "factory_enabled": False,
+        }
+    ]
 
     # Alice can access the session, but doesn't own it — no folder for her.
     alice = TestClient(app).get("/v1/sessions/projects", headers={"X-Forwarded-Email": ALICE})
@@ -135,8 +146,8 @@ def test_shared_session_still_visible_in_flat_list(db_uri: str) -> None:
     assert resp.status_code == 200
     items = {s["id"]: s for s in resp.json()["data"]}
     assert conv_id in items
-    # Below LEVEL_OWNER, so the frontend files it under "Shared with me".
-    assert items[conv_id]["permission_level"] < LEVEL_OWNER
+    # A direct READ grant with no project access; the frontend files it under "Shared with me".
+    assert items[conv_id]["permission_level"] == LEVEL_READ
 
 
 @pytest.mark.parametrize(
@@ -145,20 +156,35 @@ def test_shared_session_still_visible_in_flat_list(db_uri: str) -> None:
         ({"visibility": "mine", "project": "Bob Project"}, {"owned_active"}),
         (
             {"visibility": "archived", "include_archived": "true"},
-            {"owned_archived", "shared_archived"},
+            {"owned_archived", "owned_archived_first_class", "shared_archived"},
         ),
         (
             {"visibility": "all", "include_archived": "true", "project": "Bob Project"},
-            {"owned_active", "owned_archived"},
+            {"owned_active", "owned_archived", "owned_archived_first_class"},
+        ),
+        (
+            {"visibility": "archived", "project": "Bob Project"},
+            {"owned_archived", "owned_archived_first_class"},
         ),
         ({"visibility": "all"}, {"owned_active", "shared_active"}),
+        ({"visibility": "mine"}, {"owned_active"}),
+        # Agents list their own archived workers through sys_session_list.
+        (
+            {"visibility": "mine", "include_archived": "true"},
+            {"owned_active", "owned_archived", "owned_archived_first_class"},
+        ),
+        (
+            {"visibility": "shared", "include_archived": "true"},
+            {"shared_active", "shared_archived"},
+        ),
     ],
 )
 def test_client_scopes_preserve_owned_projects_and_shared_archives(
     db_uri: str, params: dict[str, str], expected: set[str]
 ) -> None:
-    """Archive lists retain shared rows; project lists retain the ownership boundary."""
+    """Archive lists retain shared rows; ownership scopes hold with or without archives."""
     ids = {"shared_active": _seed_shared_project_session(db_uri)}
+    project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Bob Project", ALICE)
     conv_store = SqlAlchemyConversationStore(db_uri)
     perms = SqlAlchemyPermissionStore(db_uri)
     shared = conv_store.get_conversation(ids["shared_active"])
@@ -169,13 +195,20 @@ def test_client_scopes_preserve_owned_projects_and_shared_archives(
         ("shared_archived", BOB, True),
     ]:
         conv = conv_store.create_conversation(title=name, agent_id=shared.agent_id)
-        conv_store.set_labels(conv.id, {PROJECT_LABEL_KEY: "Bob Project"})
+        conv_store.set_conversation_project(conv.id, project.id if owner == ALICE else "b" * 32)
         perms.grant(owner, conv.id, LEVEL_OWNER)
         if owner != ALICE:
             perms.grant(ALICE, conv.id, LEVEL_READ)
         if archived:
             conv_store.update_conversation(conv.id, archived=True)
         ids[name] = conv.id
+
+    first_class = conv_store.create_conversation(
+        title="owned_archived_first_class", agent_id=shared.agent_id, project_id=project.id
+    )
+    perms.grant(ALICE, first_class.id, LEVEL_OWNER)
+    conv_store.update_conversation(first_class.id, archived=True)
+    ids["owned_archived_first_class"] = first_class.id
 
     with TestClient(_multi_user_app(db_uri)) as client:
         response = client.get("/v1/sessions", params=params, headers={"X-Forwarded-Email": ALICE})

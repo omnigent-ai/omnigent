@@ -18,7 +18,9 @@ interface GoalControlBaseProps {
 interface ManagedGoalControlProps extends GoalControlBaseProps {
   mode?: "managed";
   goal: Goal | null;
+  goalRevision: number;
   onGoalChange: (goal: Goal | null) => void;
+  refreshGoal: () => Promise<void>;
 }
 
 interface CommandGoalControlProps extends GoalControlBaseProps {
@@ -84,7 +86,9 @@ export function GoalControl(props: GoalControlProps) {
           conversationId={conversationId}
           readOnly={readOnly}
           goal={goal}
+          goalRevision={props.goalRevision}
           onGoalChange={props.onGoalChange}
+          refreshGoal={props.refreshGoal}
         />
       )}
     </>
@@ -112,7 +116,7 @@ export function GoalStatusPill({ goal, onOpen }: { goal: Goal; onOpen?: () => vo
       </TooltipTrigger>
       <TooltipContent side="top" align="end" className="flex-col items-start gap-0.5">
         <div className="font-medium">{label}</div>
-        <div className="line-clamp-3">{goal.objective}</div>
+        <div className="line-clamp-3 wrap-anywhere">{goal.objective}</div>
       </TooltipContent>
     </Tooltip>
   );

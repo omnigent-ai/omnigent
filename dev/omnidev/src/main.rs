@@ -1,6 +1,6 @@
 //! omnidev — dev tooling for Omnigent.
 //!
-//! Three surfaces in one binary:
+//! Four surfaces in one binary:
 //! - **pod supervisor** (bare `omnidev`): manages an isolated dev instance for
 //!   the current checkout — server/host/vite, restarting the backend on Python
 //!   changes while Vite handles frontend HMR.
@@ -10,6 +10,8 @@
 //! - **omnigent passthrough** (`omnidev omnigent …`): run any omnigent command
 //!   against the current checkout's pod via pinned `uv run --python …`, with the pod's
 //!   isolated env applied. Requires a checkout, like the supervisor.
+//! - **remote UI** (`omnidev ui`): run only the checkout's Vite UI, proxied to
+//!   a remote server given by `--server` or picked from recent ones.
 
 mod browser;
 mod install;
@@ -22,6 +24,7 @@ mod pod;
 mod ports;
 mod process;
 mod profile;
+mod remote_ui;
 mod shellhook;
 mod state;
 mod supervisor;
@@ -50,6 +53,10 @@ struct Args {
 
     #[command(flatten)]
     run: RunArgs,
+
+    /// Print the source fingerprint this binary was built from (set by `just _ensure-omnidev`).
+    #[arg(long, hide = true, exclusive = true)]
+    source_id: bool,
 }
 
 /// Top-level subcommands. Install management works anywhere; the `omnigent`
@@ -93,6 +100,24 @@ enum Command {
     Omnigent {
         #[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Run only this checkout's UI, proxied to a remote server (no local backend).
+    ///
+    /// Without `--server`, pick from recently used servers or enter a new URL.
+    Ui {
+        /// Server URL. For a Databricks workspace, keep its `?o=<org-id>` selector.
+        #[arg(long)]
+        server: Option<String>,
+        /// Databricks CLI profile for the proxy's token (default: match by host).
+        /// Remembered with the server; pass "" to clear it.
+        #[arg(long)]
+        databricks_profile: Option<String>,
+        /// Build the production bundle and serve it with `vite preview` instead of HMR.
+        #[arg(long)]
+        prod: bool,
+        /// Serve the UI over HTTPS (and so HTTP/2) with a self-signed localhost certificate.
+        #[arg(long)]
+        https: bool,
     },
 }
 
@@ -140,6 +165,18 @@ struct RunArgs {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.source_id {
+        // `exclusive` rejects other flags; clap can't do the same for subcommands.
+        if args.command.is_some() {
+            anyhow::bail!("--source-id can't be combined with a subcommand");
+        }
+        // Marked so the justfile can pick it out of any other output a dev build prints.
+        println!(
+            "omnidev-source-id {}",
+            option_env!("OMNIDEV_SOURCE_ID").unwrap_or_default()
+        );
+        return Ok(());
+    }
 
     // Install-management subcommands manage a global tool and must work from
     // anywhere — dispatch them before any checkout discovery. `omnigent …` is
@@ -173,6 +210,12 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Omnigent { args: passthrough }) => run_omnigent(args.run, passthrough),
+        Some(Command::Ui {
+            server,
+            databricks_profile,
+            prod,
+            https,
+        }) => remote_ui::run(server, databricks_profile, prod, https),
         None => run_supervisor(args.run),
     }
 }

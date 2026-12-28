@@ -48,6 +48,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -55,6 +56,8 @@ import yaml
 
 from omnigent.host.identity import HOST_TOKEN_ENV_VAR as _HOST_TOKEN_ENV_VAR
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
+from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.telemetry.request_headers import client_identity_headers
 
 _TIMEOUT_S = 15.0
 
@@ -69,7 +72,7 @@ def _in_sandbox() -> bool:
     be a no-op there. ``IS_SANDBOX=1`` is baked into the managed host image and
     the k8s pod spec; it is absent on a local host.
     """
-    return (os.environ.get("IS_SANDBOX") or "").strip() == "1"
+    return in_managed_sandbox()
 
 
 def _read_git_request() -> dict[str, str]:
@@ -89,24 +92,32 @@ def _credential_url(server: str, host_id: str) -> str:
 
 
 def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
-    """Fetch the credential endpoint JSON, or ``None`` on any failure."""
+    """Fetch the credential endpoint JSON, or ``None`` if the result is inconclusive.
+
+    Only the server's explicit no-provider 404 maps to ``connected: false``.
+    A generic 404 from a proxy or missing route must not enable shared credentials.
+    """
     try:
         resp = httpx.get(
             _credential_url(server, host_id),
-            headers={MANAGED_HOST_TOKEN_HEADER: host_token},
+            headers={**client_identity_headers(), MANAGED_HOST_TOKEN_HEADER: host_token},
             timeout=_TIMEOUT_S,
         )
     except httpx.HTTPError:
         return None
-    if resp.status_code != 200:
+    if resp.status_code not in (200, 404):
         return None
     try:
         data = resp.json()
     except ValueError:
         return None
-    # Guard non-object JSON (a top-level list/string) so callers' ``data.get(...)``
-    # can't raise — keeps the broker fetch's "never raises" contract honest.
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    if resp.status_code == 404:
+        if data.get("detail") != "unknown credential provider":
+            return None
+        return {"connected": False}
+    return data
 
 
 def _fetch_credential(server: str, host_id: str, host_token: str) -> tuple[str, str] | None:
@@ -183,7 +194,11 @@ def configure_host_git(server_url: str, host_id: str) -> None:
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
         return
-    data = _fetch(server_url, host_id, token)
+    _apply_host_git(server_url, host_id, token, _fetch(server_url, host_id, token))
+
+
+def _apply_host_git(server_url: str, host_id: str, token: str, data: dict | None) -> None:
+    """Apply one broker response (``None`` when inconclusive) to the global git config."""
     if data is not None and not data.get("connected"):
         # Confirmed not linked: actively clear any broker helper a prior
         # (inconclusive) clone probe installed. Just returning would leave that
@@ -290,12 +305,53 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
         return False
-    data = _fetch(server_url, host_id, token)
+    return _apply_host_gh(_fetch(server_url, host_id, token))
+
+
+def _apply_host_gh(data: dict | None) -> bool:
+    """Write one broker response into gh's ``hosts.yml``; ``False`` unless connected."""
     if not data or not data.get("connected") or not data.get("token"):
         return False
     gh_token = str(data["token"])
     login = str(data.get("login") or data.get("username") or "x-access-token")
     return _write_gh_hosts(login, gh_token)
+
+
+def begin_host_github_setup(server_url: str, host_id: str) -> Callable[[], None]:
+    """Start fetching the owner's GitHub credential; the returned call applies it.
+
+    Host startup equivalent of :func:`configure_host_git` followed by
+    :func:`configure_host_gh`, from one broker request instead of two. The
+    request runs on a background thread so the caller can do its other startup
+    work meanwhile; the returned function waits for it and then writes the git
+    and gh configuration on the calling thread. A no-op outside a managed
+    sandbox or without a host token.
+
+    :returns: The function that finishes the setup. Call it exactly once.
+    """
+    token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
+    if not _in_sandbox() or not token:
+        return lambda: None
+    outcome: list[dict | Exception | None] = []
+
+    def fetch() -> None:
+        try:
+            outcome.append(_fetch(server_url, host_id, token))
+        except Exception as exc:  # noqa: BLE001 - re-raised by finish() on the caller's thread
+            outcome.append(exc)
+
+    thread = threading.Thread(target=fetch, name="github-credential-fetch", daemon=True)
+    thread.start()
+
+    def finish() -> None:
+        thread.join()
+        data = outcome[0]
+        if isinstance(data, Exception):
+            raise data
+        _apply_host_git(server_url, host_id, token, data)
+        _apply_host_gh(data)
+
+    return finish
 
 
 # How often the background refresher re-materializes gh's hosts.yml, in seconds.
@@ -363,13 +419,14 @@ def configure_clone_credentials(server_url: str, host_id: str) -> bool:
     a shared-token clone still works for them.
 
     Fails closed on an ambiguous probe: :func:`_fetch` returns ``None`` on any
-    transient fault (timeout, non-200, bad JSON), which is indistinguishable from
+    transient fault (timeout, 5xx, bad JSON), which is indistinguishable from
     "not linked". Treating that as unlinked would silently clone a *linked*
     owner's private repo under the shared image identity, defeating the per-user
-    contract. So only a **successful** ``connected: false`` keeps the shared
-    fallback; a connected owner — or an unresolved probe — installs the broker,
-    so the clone authenticates per-user or fails visibly instead of quietly
-    falling back to the shared token. Best-effort: never raises.
+    contract. So only a **definitive** negative — a ``connected: false``, or the
+    endpoint's explicit 404 "unknown credential provider" — keeps the shared fallback; a
+    connected owner — or an unresolved probe — installs the broker, so the clone
+    authenticates per-user or fails visibly instead of quietly falling back to
+    the shared token. Best-effort: never raises.
 
     :returns: ``True`` when the broker was wired (owner connected, or the probe
         was inconclusive); ``False`` only when the owner is confirmed not linked.

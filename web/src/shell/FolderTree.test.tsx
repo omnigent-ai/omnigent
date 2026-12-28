@@ -38,7 +38,7 @@ import {
   ROW_META_SLOT_CLASS,
   ROW_STATUS_SLOT_CLASS,
 } from "./fileStatusUtils";
-import { FolderTree } from "./FolderTree";
+import { buildTree, FolderTree } from "./FolderTree";
 
 afterEach(() => {
   cleanup();
@@ -88,6 +88,103 @@ function dir(path: string, modifiedAt: number | null = null): WorkspaceFile {
     type: "directory",
   };
 }
+
+describe("buildTree", () => {
+  it.each([true, false])(
+    "keeps the first directory's lazy state and metadata (explicit first: %s)",
+    (explicitFirst) => {
+      const explicit = dir("parent", 100);
+      const nested = file("parent/child.txt");
+      const files = explicitFirst ? [explicit, nested] : [nested, explicit];
+      files.push(dir("parent", 200));
+      files.forEach(Object.freeze);
+      Object.freeze(files);
+
+      expect(buildTree(files)).toEqual([
+        {
+          type: "dir",
+          name: "parent",
+          path: "parent",
+          children: [{ type: "file", name: "child.txt", file: nested }],
+          ...(explicitFirst ? { modifiedAt: 100, lazy: true } : {}),
+        },
+      ]);
+    },
+  );
+
+  it("keeps same-named directories under distinct parents, file collisions, and duplicate files", () => {
+    const first = file("first/shared/child.txt");
+    const second = file("second/shared/child.txt");
+    const collision = file("first/shared");
+    const files = [second, first, collision, collision, dir("__proto__"), dir("constructor")];
+    const tree = buildTree(files);
+
+    expect(tree.map((node) => node.name)).toEqual(["__proto__", "constructor", "first", "second"]);
+    expect(tree[2]).toEqual({
+      type: "dir",
+      name: "first",
+      path: "first",
+      children: [
+        {
+          type: "dir",
+          name: "shared",
+          path: "first/shared",
+          children: [{ type: "file", name: "child.txt", file: first }],
+        },
+        { type: "file", name: "shared", file: collision },
+        { type: "file", name: "shared", file: collision },
+      ],
+    });
+    expect(tree[3]).toEqual({
+      type: "dir",
+      name: "second",
+      path: "second",
+      children: [
+        {
+          type: "dir",
+          name: "shared",
+          path: "second/shared",
+          children: [{ type: "file", name: "child.txt", file: second }],
+        },
+      ],
+    });
+  });
+
+  it.each(
+    ["explicit directories", "nested files", "mixed entries"].flatMap((layout) =>
+      [128, 256, 512].map((count) => ({ layout, count })),
+    ),
+  )("bounds sibling lookup work as a wide tree grows: $layout ($count)", ({ layout, count }) => {
+    const files = Array.from({ length: count }, (_, index) => {
+      const path = `folder-${String(index).padStart(4, "0")}`;
+      if (layout === "explicit directories") return [dir(path)];
+      if (layout === "nested files") return [file(`${path}/child.txt`)];
+      return [file(path), dir(path), file(`${path}/child.txt`)];
+    }).flat();
+    const originalFind = Array.prototype.find;
+    let siblingVisits = 0;
+    // Count predicate work, not elapsed time or the number of lookup calls.
+    const find = vi.spyOn(Array.prototype, "find").mockImplementation(function (
+      this: unknown[],
+      predicate,
+      thisArg,
+    ) {
+      return originalFind.call(this, (value, index, array) => {
+        siblingVisits += 1;
+        return predicate.call(thisArg, value, index, array);
+      });
+    });
+    let tree: ReturnType<typeof buildTree>;
+    try {
+      tree = buildTree(files);
+    } finally {
+      find.mockRestore();
+    }
+
+    expect(tree).toHaveLength(layout === "mixed entries" ? count * 2 : count);
+    expect(siblingVisits).toBeLessThanOrEqual(files.length * 8);
+  });
+});
 
 describe("FolderTree runner-offline state", () => {
   it("shows the reconnect hint when the runner went offline (session failed)", () => {
@@ -540,26 +637,41 @@ describe("FolderTree change-status overlay", () => {
     expect(screen.getByTitle("Deleted")).toHaveTextContent("D");
   });
 
-  it("matches workspace-root change paths after re-rooting into a subfolder", () => {
-    renderTree({
-      files: [file("app.ts")],
-      browseLocation: "src",
-      changedFiles: [
-        {
-          path: "src/app.ts",
-          name: "app.ts",
-          status: "modified",
-          bytes: 12,
-          modified_at: null,
-          lines_added: null,
-          lines_removed: null,
-        },
-      ],
-    });
+  it.each(["tree", "search"])(
+    "matches workspace changes to %s rows after re-rooting into a subfolder",
+    async (view) => {
+      const files = [file("app.ts", 2048, Math.floor(Date.now() / 1000) - 240)];
+      renderTree({
+        files,
+        ...(view === "search" && { searchQuery: "app", searchResults: files }),
+        browseLocation: "src",
+        sort: "recent",
+        changedFiles: [
+          {
+            path: "src/app.ts",
+            name: "app.ts",
+            status: "modified",
+            bytes: null,
+            modified_at: null,
+            lines_added: 5,
+            lines_removed: 2,
+          },
+        ],
+      });
 
-    expect(screen.getByText("app.ts")).toHaveClass("text-amber-500");
-    expect(screen.getByTitle("Modified")).toHaveTextContent("M");
-  });
+      expect(screen.getByText("app.ts").closest("span")).toHaveClass("text-amber-500");
+      expect(screen.getByTitle("Modified")).toHaveTextContent("M");
+      expect(screen.getByText("4m")).toBeInTheDocument();
+      expect(screen.queryByText("2.0 KB")).not.toBeInTheDocument();
+
+      fireEvent.focus(screen.getByRole("button", { name: /^app\.ts/ }));
+      const tooltip = await screen.findByRole("tooltip");
+      expect(tooltip).toHaveTextContent("src/app.ts");
+      expect(tooltip).toHaveTextContent("Modified");
+      expect(tooltip).toHaveTextContent("+5 −2");
+      expect(tooltip).toHaveTextContent("2.0 KB");
+    },
+  );
 });
 
 describe("FolderTree nested lazy loading", () => {

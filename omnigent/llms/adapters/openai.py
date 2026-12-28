@@ -8,13 +8,16 @@ provider that speaks the OpenAI Chat Completions API format.
 from __future__ import annotations
 
 import codecs
+import ipaddress
 import json
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
+from omnigent.databricks_ai_gateway import gateway_request_tag_headers, with_ci_request_tags
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.llms.adapters.base import BaseAdapter
 from omnigent.llms.types import (
@@ -35,6 +38,31 @@ from omnigent.llms.types import (
 )
 
 _logger = logging.getLogger(__name__)
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _http_client(url: str, timeout: int) -> httpx.AsyncClient:
+    """Return an HTTP client for ``url`` that sends loopback traffic direct, not via proxy.
+
+    httpx applies ``HTTP_PROXY`` to ``127.0.0.1`` unless ``NO_PROXY`` lists that
+    exact address (it only exempts ``localhost`` by name), so a local Ollama
+    would be routed through a corporate proxy. A ``None`` mount sends only this
+    loopback host direct; other hosts keep environment proxies.
+    """
+    host = urlsplit(url).hostname or ""
+    if not _is_loopback_host(host):
+        return httpx.AsyncClient(timeout=timeout)
+    pattern_host = f"[{host}]" if ":" in host else host
+    return httpx.AsyncClient(timeout=timeout, mounts={f"all://{pattern_host}": None})
+
 
 # Timeout for non-streaming requests (seconds)
 _REQUEST_TIMEOUT = 120
@@ -164,6 +192,8 @@ class OpenAICompatibleAdapter(BaseAdapter):
                     if isinstance(key, str) and isinstance(value, str)
                 }
             )
+        if gateway_request_tag_headers(effective_base):
+            headers = with_ci_request_tags(headers)
 
         if stream:
             effective_timeout = timeout if timeout is not None else _STREAM_TIMEOUT
@@ -198,7 +228,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
         :returns: Parsed JSON response dict.
         :raises httpx.HTTPStatusError: On non-2xx status.
         """
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with _http_client(url, timeout) as client:
             resp = await client.post(
                 url,
                 headers=headers,
@@ -233,7 +263,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
             dicts.
         """
         async with (
-            httpx.AsyncClient(timeout=timeout) as client,
+            _http_client(url, timeout) as client,
             client.stream(
                 "POST",
                 url,
@@ -567,7 +597,7 @@ class OpenAIAdapter(OpenAICompatibleAdapter):
         # arrives, instead of emitting U+FFFD replacement chars per chunk.
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         async with (
-            httpx.AsyncClient(timeout=timeout) as client,
+            _http_client(url, timeout) as client,
             client.stream(
                 "POST",
                 url,

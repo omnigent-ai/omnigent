@@ -24,7 +24,7 @@ import asyncio
 from typing import Any
 
 import pytest
-from omnigent_client import OmnigentError
+from omnigent_client import OmnigentError, PaginatedList
 from omnigent_client._sessions import Session as SessionSnapshot
 from omnigent_client._sessions import SessionsNamespace
 from omnigent_ui_sdk.terminal._host import TerminalHost
@@ -34,7 +34,7 @@ from omnigent.repl._repl import (
     _SessionsChatReplAdapter,
     _should_discover_subagents,
 )
-from omnigent.server.schemas import SessionStatusEvent
+from omnigent.server.schemas import SessionHeartbeatEvent, SessionStatusEvent
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 
 # ── Host-level: chattability + closed status (B / F2 / F5) ─────────────────
@@ -81,6 +81,28 @@ def test_closed_marker_is_sticky_across_partial_updates() -> None:
     # A status-only delta with no labels must not flip it back to open.
     host.upsert_subagent("conv_c1", child={"current_task_status": "completed"})
     assert host.is_subagent_chattable("conv_c1") is False
+
+
+def test_legacy_title_marker_closes_only_the_row_it_names() -> None:
+    """A legacy ``:closed:<id>`` title suffix closes the child it names, while a
+    title that merely contains ``:closed:`` is user text and stays chattable."""
+    host = TerminalHost(model_name="test")
+    host.upsert_subagent(
+        "conv_legacy",
+        parent_id="conv_main",
+        child={
+            "id": "conv_legacy",
+            "tool": "reviewer",
+            "title": "reviewer:auth:closed:conv_legacy",
+        },
+    )
+    host.upsert_subagent(
+        "conv_open",
+        parent_id="conv_main",
+        child={"id": "conv_open", "tool": "coder", "title": "coder:notes about a :closed: door"},
+    )
+    assert host.is_subagent_chattable("conv_legacy") is False
+    assert host.is_subagent_chattable("conv_open") is True
 
 
 def test_status_label_last_task_error_outranks_completed() -> None:
@@ -194,16 +216,27 @@ class _DiscoverySessions:
     def __init__(self, by_parent: dict[str, list[dict[str, Any]]]) -> None:
         self._by_parent = by_parent
 
-    async def child_sessions(self, session_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
-        return list(self._by_parent.get(session_id, []))
+    async def child_sessions(
+        self,
+        session_id: str,
+        *,
+        limit: int = 100,
+        after: str | None = None,
+        **_server_flags: object,  # e.g. descendants=True: answered like an older server
+    ) -> PaginatedList:
+        return PaginatedList(data=list(self._by_parent.get(session_id, [])), has_more=False)
 
     async def child_sessions_tree(
-        self, session_id: str, *, max_depth: int = 3, limit: int = 100
+        self, session_id: str, *, max_depth: int = 3, limit: int = 100, **kwargs: Any
     ) -> list[dict[str, Any]]:
         # The recursion now lives in the SDK; reuse the real implementation
         # (it only needs this stub's ``child_sessions``).
         return await SessionsNamespace.child_sessions_tree(
-            self, session_id, max_depth=max_depth, limit=limit
+            self,  # type: ignore[arg-type]
+            session_id,
+            max_depth=max_depth,
+            limit=limit,
+            **kwargs,
         )
 
 
@@ -294,9 +327,12 @@ class _ChatSessions:
         self.bind_runner_calls.append(session_id)
         return _snapshot(session_id)
 
-    async def stream(self, session_id: str):  # type: ignore[no-untyped-def]
-        # Block until a turn is posted, then emit one terminal idle status and
-        # park (so the pump doesn't reconnect-spin) until cancelled.
+    async def stream(self, session_id: str, *, opened: asyncio.Event | None = None):  # type: ignore[no-untyped-def]
+        # Like the server, confirm the subscription; then block until a turn is
+        # posted, emit one terminal idle status and park until cancelled.
+        if opened is not None:
+            opened.set()
+        yield SessionHeartbeatEvent(type="session.heartbeat")
         await self._posted.wait()
         if not self._idle_delivered.is_set():
             self._idle_delivered.set()

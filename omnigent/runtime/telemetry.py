@@ -30,10 +30,11 @@ concerns:
 from __future__ import annotations
 
 import contextvars
+import functools
 import logging
 import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -66,6 +67,11 @@ _logs_initialized: bool = False
 # generically, with no per-operation code. Default None = no stamping.
 _session_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "omnigent_session_id", default=None
+)
+
+# Skill active in the current turn; stamped on every span as `omnigent.skill.active`.
+_active_skill_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "omnigent_active_skill", default=None
 )
 
 
@@ -114,6 +120,29 @@ def telemetry_enabled() -> bool:
     return _env_bool("OMNIGENT_TELEMETRY_ENABLED")
 
 
+def telemetry_guarded(func: Callable[..., Any]) -> Callable[..., Any]:
+    """
+    Make a best-effort ``record_*`` a no-op when telemetry is off, and never raise.
+
+    :param func: Telemetry function whose return value is ignored.
+    :returns: The wrapped function.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:  # type: ignore[explicit-any]
+        if not telemetry_enabled():
+            return None
+        try:
+            return func(*args, **kwargs)
+        except Exception:  # pragma: no cover - telemetry must never break callers
+            _logger.debug(
+                "telemetry hook %r failed", getattr(func, "__name__", func), exc_info=True
+            )
+            return None
+
+    return wrapper
+
+
 # Max characters of a serialized payload to attach to a span. Bodies can be
 # large; the trace backend is not a payload store, so cap aggressively.
 _CONTENT_MAX_LEN = 4096
@@ -134,25 +163,68 @@ _REDACT_KEY_SUBSTRINGS = (
 
 def _redact_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     """
-    Copy a message payload, redacting secret-looking values.
+    Preview a message payload, redacting secret-looking values.
 
     Drops the W3C propagation keys (they ride in the envelope, not the
     message) and replaces any value whose key looks like a credential
-    with ``"[redacted]"``. Non-secret values pass through unchanged.
+    with ``"[redacted]"``. Non-secret values are bounded before serialization.
 
     :param payload: The decoded frame / message dict.
-    :returns: A shallow copy safe to serialize onto a span.
+    :returns: A bounded copy safe to serialize onto a span.
     """
     redacted: dict[str, Any] = {}
+    budget = [_CONTENT_MAX_LEN]
     for key, value in payload.items():
+        if budget[0] <= 0:
+            redacted["…[truncated]"] = True
+            break
+        key = _payload_preview(key, budget)
         lowered = key.lower()
         if lowered in ("traceparent", "tracestate"):
             continue
         if any(token in lowered for token in _REDACT_KEY_SUBSTRINGS):
             redacted[key] = "[redacted]"
         else:
-            redacted[key] = value
+            redacted[key] = _payload_preview(value, budget, 1)
     return redacted
+
+
+def _payload_preview(value: Any, budget: list[int], depth: int = 0) -> Any:
+    """Bound strings, container traversal and nesting before telemetry serialization."""
+    if budget[0] <= 0:
+        return "…[truncated]"
+    budget[0] -= 1
+    if depth >= 16:
+        return "…[truncated]"
+    if isinstance(value, str):
+        kept = value[: budget[0]]
+        budget[0] -= len(kept)
+        return kept + "…[truncated]" if len(kept) < len(value) else kept
+    if isinstance(value, Mapping):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if budget[0] <= 0:
+                result["…[truncated]"] = True
+                break
+            # Never stringify arbitrary objects just to build a trace preview.
+            if not isinstance(key, str):
+                key = f"<{type(key).__name__}>"
+            kept_key = _payload_preview(key, budget, depth + 1)
+            result[kept_key] = _payload_preview(item, budget, depth + 1)
+        return result
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value:
+            if budget[0] <= 0:
+                items.append("…[truncated]")
+                break
+            items.append(_payload_preview(item, budget, depth + 1))
+        return items
+    if value is None or isinstance(value, (bool, float)):
+        return value
+    if isinstance(value, int) and value.bit_length() <= 64:
+        return value
+    return f"<{type(value).__name__}>"
 
 
 def _payload_to_attribute(payload: Mapping[str, Any]) -> str:
@@ -164,9 +236,10 @@ def _payload_to_attribute(payload: Mapping[str, Any]) -> str:
     """
     import json
 
+    # Bound the input first: encoding a large scalar holds the GIL even in a worker.
     redacted = _redact_payload(payload)
     try:
-        text = json.dumps(redacted, default=str)
+        text = json.dumps(redacted)
     except (TypeError, ValueError):
         text = str(redacted)
     if len(text) > _CONTENT_MAX_LEN:
@@ -275,32 +348,53 @@ def session_scope(session_id: str | None) -> Iterator[None]:
         _session_id_var.reset(token)
 
 
-def _make_session_id_processor() -> Any:
+def set_active_skill(skill_name: str) -> contextvars.Token[str | None]:
     """
-    Build a span processor that stamps ``session.id`` from the active
-    :data:`_session_id_var` onto every recording span.
+    Bind *skill_name* as the active skill; spans started until reset carry
+    ``omnigent.skill.active``.
 
-    Registered on the runtime ``TracerProvider`` (:func:`_init_otel_traces`)
-    so the session id flows onto all spans — server, runner, harness, and any
-    future operation — with no per-call-site code. Subclasses the SDK
-    ``SpanProcessor`` so it satisfies the full processor interface (e.g. the
-    internal ``_on_ending`` hook); only ``on_start`` is overridden. Built
-    lazily because the OTel SDK is not a hard import dependency of this module.
+    :param skill_name: The skill name, e.g. ``"code-review"``.
+    :returns: A token for :func:`reset_active_skill`.
+    """
+    return _active_skill_var.set(skill_name)
 
+
+def reset_active_skill(token: contextvars.Token[str | None]) -> None:
+    """Restore the active skill to its value before :func:`set_active_skill`."""
+    _active_skill_var.reset(token)
+
+
+def make_span_attribute_processor(attribute_key: str, get_value: Callable[[], str | None]) -> Any:
+    """
+    Build a span processor that stamps *attribute_key* with ``get_value()`` on
+    every recording span (skipped when the value is empty).
+
+    :param attribute_key: Span attribute to set, e.g. ``"omnigent.skill.active"``.
+    :param get_value: Called at span start, e.g. ``some_context_var.get``.
     :returns: A ``SpanProcessor`` instance.
     """
     from opentelemetry.sdk.trace import SpanProcessor
 
-    class _SessionIdSpanProcessor(SpanProcessor):
+    class _AttributeSpanProcessor(SpanProcessor):
         def on_start(self, span: Any, parent_context: Any = None) -> None:
             try:
-                session_id = _session_id_var.get()
-                if session_id and span.is_recording():
-                    span.set_attribute("session.id", session_id)
+                value = get_value()
+                if value and span.is_recording():
+                    span.set_attribute(attribute_key, value)
             except Exception:  # pragma: no cover - telemetry must never break spans
                 pass
 
-    return _SessionIdSpanProcessor()
+    return _AttributeSpanProcessor()
+
+
+def _make_session_id_processor() -> Any:
+    """Span processor stamping ``session.id`` from :data:`_session_id_var`."""
+    return make_span_attribute_processor("session.id", _session_id_var.get)
+
+
+def _make_active_skill_processor() -> Any:
+    """Span processor stamping ``omnigent.skill.active`` from :data:`_active_skill_var`."""
+    return make_span_attribute_processor("omnigent.skill.active", _active_skill_var.get)
 
 
 def _fastapi_instrumentation_enabled() -> bool:
@@ -1023,6 +1117,8 @@ def _init_otel_traces(endpoint: str) -> None:
             # Enrich every span with session.id from the active context (set via
             # session_scope at the request hook / executor turn / forwarder).
             provider.add_span_processor(_make_session_id_processor())
+            # Tag every span with the skill active in the turn, if any.
+            provider.add_span_processor(_make_active_skill_processor())
             provider.add_span_processor(BatchSpanProcessor(_create_otlp_span_exporter()))
             trace.set_tracer_provider(provider)
 
@@ -1062,6 +1158,7 @@ def _init_otel_metrics() -> None:
         from opentelemetry import metrics as otel_metrics
         from opentelemetry.sdk.metrics import MeterProvider
         from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+        from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
         from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 
         exporter = _create_otlp_metric_exporter()
@@ -1070,6 +1167,33 @@ def _init_otel_metrics() -> None:
         provider = MeterProvider(
             metric_readers=[reader],
             resource=Resource.create({SERVICE_NAME: service_name}),
+            views=[
+                View(
+                    instrument_name="omnigent.server.http.request.duration",
+                    # SDK defaults are millisecond-shaped; this instrument records seconds.
+                    aggregation=ExplicitBucketHistogramAggregation(
+                        boundaries=(
+                            0.005,
+                            0.01,
+                            0.025,
+                            0.05,
+                            0.075,
+                            0.1,
+                            0.2,
+                            0.25,
+                            0.5,
+                            0.75,
+                            1.0,
+                            2.5,
+                            5.0,
+                            7.5,
+                            10.0,
+                            30.0,
+                            60.0,
+                        ),
+                    ),
+                ),
+            ],
         )
         otel_metrics.set_meter_provider(provider)
         _metrics_initialized = True
@@ -1153,7 +1277,8 @@ def _init_otel_logs() -> None:
 
     try:
         from opentelemetry._logs import set_logger_provider
-        from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+        from opentelemetry.instrumentation.logging.handler import LoggingHandler
+        from opentelemetry.sdk._logs import LoggerProvider
         from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
         from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 

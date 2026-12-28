@@ -32,6 +32,7 @@ from omnigent.server.routes.sessions import (
 from omnigent.server.schemas import SessionEventInput
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import Phase, PolicySpec
+from omnigent.stores.conversation_store import DeliveryClaim
 
 # ── Stub stores ──────────────────────────────────────────────
 
@@ -78,7 +79,13 @@ class _FakeConversationStore:
         """
         self.labels.update(labels)
 
-    def append(self, conversation_id: str, items: list[Any]) -> list[ConversationItem]:
+    def append(
+        self,
+        conversation_id: str,
+        items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
+    ) -> list[ConversationItem]:
         """Record appended items and return stubs.
 
         :param conversation_id: Session id.
@@ -225,7 +232,7 @@ async def test_fresh_policy_engines_are_serialized_per_session(
     max_active = 0
 
     class _Engine:
-        async def evaluate(self, _ctx: Any) -> PolicyResult:
+        async def evaluate(self, _ctx: Any, **_kwargs: object) -> PolicyResult:
             nonlocal active, max_active
             active += 1
             max_active = max(max_active, active)
@@ -269,7 +276,7 @@ async def test_allow_verdict():
     loaded = LoadedAgent(spec=spec, workdir="/tmp/fake")
     allow_result = PolicyResult(action=PolicyAction.ALLOW)
 
-    async def _eval(_ctx: Any) -> PolicyResult:
+    async def _eval(_ctx: Any, **_kwargs: object) -> PolicyResult:
         return allow_result
 
     with (
@@ -310,7 +317,7 @@ async def test_deny_verdict():
         reason="Tool blocked by policy",
     )
 
-    async def _eval(_ctx: Any) -> PolicyResult:
+    async def _eval(_ctx: Any, **_kwargs: object) -> PolicyResult:
         return deny_result
 
     with (
@@ -353,7 +360,7 @@ async def test_pending_verdict_registers_elicitation():
         deciding_policies=["approve_shell"],
     )
 
-    async def _eval(_ctx: Any) -> PolicyResult:
+    async def _eval(_ctx: Any, **_kwargs: object) -> PolicyResult:
         return ask_result
 
     with (
@@ -411,7 +418,7 @@ async def test_pending_verdict_carries_per_policy_ask_timeout():
         deciding_policies=["approve_shell"],
     )
 
-    async def _eval(_ctx: Any) -> PolicyResult:
+    async def _eval(_ctx: Any, **_kwargs: object) -> PolicyResult:
         return ask_result
 
     with (
@@ -521,7 +528,7 @@ async def test_input_allow_verdict():
     loaded = LoadedAgent(spec=spec, workdir="/tmp/fake")
     allow_result = PolicyResult(action=PolicyAction.ALLOW)
 
-    async def _eval(_ctx: Any) -> PolicyResult:
+    async def _eval(_ctx: Any, **_kwargs: object) -> PolicyResult:
         return allow_result
 
     with (
@@ -561,7 +568,7 @@ async def test_input_deny_verdict():
         reason="Input mentions Canada",
     )
 
-    async def _eval(_ctx: Any) -> PolicyResult:
+    async def _eval(_ctx: Any, **_kwargs: object) -> PolicyResult:
         return deny_result
 
     with (
@@ -618,7 +625,7 @@ async def test_skill_slash_command_policy_body_uses_typed_command_text():
         reason="Input mentions Canada",
     )
 
-    async def _eval(ctx: Any) -> PolicyResult:
+    async def _eval(ctx: Any, **_kwargs: object) -> PolicyResult:
         """
         Capture the content evaluated by the policy engine.
 
@@ -737,7 +744,7 @@ async def test_input_ask_approved_falls_through_to_allow():
         deciding_policies=["llm_prompt_classifier_policy"],
     )
 
-    async def _eval(_ctx: Any) -> PolicyResult:
+    async def _eval(_ctx: Any, **_kwargs: object) -> PolicyResult:
         return ask_result
 
     held_phases: list[Phase] = []
@@ -816,7 +823,7 @@ async def test_input_ask_declined_denies():
         deciding_policies=["llm_prompt_classifier_policy"],
     )
 
-    async def _eval(_ctx: Any) -> PolicyResult:
+    async def _eval(_ctx: Any, **_kwargs: object) -> PolicyResult:
         return ask_result
 
     async def _fake_hold(
@@ -860,7 +867,9 @@ async def test_input_ask_declined_denies():
     # ``None`` here would mean a declined ASK silently let the message
     # through (the dangerous direction).
     assert result["verdict"] == "deny"
-    assert result["reason"] == "Deleting files requires approval"
+    assert result["reason"] == (
+        "Denied by policy 'llm_prompt_classifier_policy': Deleting files requires approval"
+    )
 
 
 @pytest.mark.asyncio
@@ -915,22 +924,24 @@ def _make_assistant_message_body(
 
 
 @pytest.mark.asyncio
-async def test_output_allow_verdict():
-    """OUTPUT policy evaluation returns allow when the engine
-    ALLOWs the assistant response.
-    """
+@pytest.mark.parametrize("turn_final", [True, False, None])
+@pytest.mark.parametrize("text", ["This is a safe response.", ""])
+async def test_output_allow_verdict(text: str, turn_final: bool | None) -> None:
+    """Nonempty responses forward finality; empty responses skip evaluation."""
     from omnigent.server.routes.sessions import _evaluate_output_policy
 
     conv_store = _FakeConversationStore()
     agent_store = _FakeAgentStore(agent=_make_agent())
     conv = conv_store.get_conversation("sess_1")
-    body = _make_assistant_message_body("This is a safe response.")
+    body = _make_assistant_message_body(text)
 
     spec = _make_spec_with_guardrails()
     loaded = LoadedAgent(spec=spec, workdir="/tmp/fake")
     allow_result = PolicyResult(action=PolicyAction.ALLOW)
+    captured: list[EvaluationContext] = []
 
-    async def _eval(_ctx: Any) -> PolicyResult:
+    async def _eval(ctx: EvaluationContext, **_kwargs: object) -> PolicyResult:
+        captured.append(ctx)
         return allow_result
 
     with (
@@ -949,9 +960,18 @@ async def test_output_allow_verdict():
             conv_store,
             agent_store,
             None,
+            turn_final=turn_final,
         )
 
     assert result is None
+    if text:
+        mock_build.assert_called_once()
+        assert len(captured) == 1
+        ctx = captured[0]
+        assert (ctx.phase, ctx.content, ctx.turn_final) == (Phase.RESPONSE, text, turn_final)
+    else:
+        mock_build.assert_not_called()
+        assert not captured
 
 
 @pytest.mark.asyncio
@@ -973,7 +993,7 @@ async def test_output_deny_replaces_text():
         reason="Response contains a secret",
     )
 
-    async def _eval(_ctx: Any) -> PolicyResult:
+    async def _eval(_ctx: Any, **_kwargs: object) -> PolicyResult:
         return deny_result
 
     with (
@@ -1028,3 +1048,74 @@ def test_build_evaluation_context_request_dict_still_works() -> None:
     # ``content`` fallback also honored.
     ctx2 = _build_evaluation_context(Phase.REQUEST, {"content": "hi"}, {})
     assert ctx2.content == {"user_content": "hi", "attachments": []}
+
+
+def test_build_evaluation_context_tool_result_keeps_reported_failure() -> None:
+    """A producer's ``is_error: true`` reaches result policies.
+
+    ``detect_thrashing`` counts it as an error even when the result text
+    doesn't look like one.
+    """
+    ctx = _build_evaluation_context(
+        Phase.TOOL_RESULT,
+        {"result": "cat: /nonexistent: No such file or directory", "is_error": True},
+        {"request_data": {"name": "exec"}},
+    )
+    assert ctx.content == {
+        "result": "cat: /nonexistent: No such file or directory",
+        "is_error": True,
+    }
+
+
+@pytest.mark.parametrize("flag", [False, "true", 1])
+def test_build_evaluation_context_tool_result_drops_other_flags(flag: object) -> None:
+    """Only a boolean ``True`` passes through, so policies never see a guess."""
+    ctx = _build_evaluation_context(
+        Phase.TOOL_RESULT,
+        {"result": "ok", "is_error": flag},
+        {"request_data": {"name": "exec"}},
+    )
+    assert ctx.content == {"result": "ok"}
+
+
+# Valid JSON nested deeper than the decoder's recursion limit.
+_DEEPLY_NESTED_ARGUMENTS = '{"path": ' + "[" * 10_000 + "]" * 10_000 + "}"
+# The server decodes argument strings up to this many characters.
+_DECODE_MAX_CHARS = 64 * 1024
+_COMMAND_JSON_OVERHEAD = len('{"command": ""}')
+_BOUND_COMMAND = "x" * (_DECODE_MAX_CHARS - _COMMAND_JSON_OVERHEAD)
+
+
+def _command_json(length: int) -> str:
+    """A JSON object string exactly ``length`` characters long, with a long command."""
+    return '{"command": "' + "x" * (length - _COMMAND_JSON_OVERHEAD) + '"}'
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ('{"command": "ls"}', {"command": "ls"}),
+        ("*** Begin Patch\n*** end", {"input": "*** Begin Patch\n*** end"}),
+        (_DEEPLY_NESTED_ARGUMENTS, {"input": _DEEPLY_NESTED_ARGUMENTS}),
+        (_command_json(_DECODE_MAX_CHARS), {"command": _BOUND_COMMAND}),
+        (
+            _command_json(_DECODE_MAX_CHARS + 1),
+            {"input": _command_json(_DECODE_MAX_CHARS + 1)},
+        ),
+    ],
+    ids=[
+        "small-json-decodes",
+        "freeform-patch-text-rides-through",
+        "nesting-past-the-decoder-limit-rides-through",
+        "json-at-the-bound-decodes",
+        "json-over-the-bound-rides-through",
+    ],
+)
+def test_build_evaluation_context_decodes_small_string_arguments(
+    arguments: str, expected: dict[str, object]
+) -> None:
+    """A JSON-object argument string decodes up to the bound; longer text rides as input."""
+    ctx = _build_evaluation_context(
+        Phase.TOOL_CALL, {"name": "apply_patch", "arguments": arguments}, {}
+    )
+    assert ctx.content["arguments"] == expected

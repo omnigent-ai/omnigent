@@ -31,17 +31,28 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     RESERVED_USER_LOCAL,
     AuthProvider,
+    effective_admin,
+    level_rank,
+    level_satisfies,
     local_single_user_enabled,
 )
 from omnigent.server.permissions import (
     check_session_access,
+    project_level,
+    report_authorized,
     resolved_allows,
     resolved_level,
 )
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
-_LEVEL_NAMES = {1: "read", 2: "edit", 3: "manage", 4: "owner"}
+_LEVEL_NAMES = {1: "read", 2: "edit", 3: "manage", 4: "owner", 5: "comment"}
+
+
+def _require_persisted_session_id(conversation_id: str) -> None:
+    """Keep client-only new-chat route IDs out of backing stores."""
+    if conversation_id.startswith("temp:"):
+        raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
 
 
 def get_user_id(
@@ -75,6 +86,52 @@ def attribution_user(user_id: str | None) -> str | None:
     return user_id
 
 
+def is_session_owner(
+    user_id: str | None,
+    conversation: Conversation,
+    *,
+    auth_provider: AuthProvider | None,
+    permission_store: PermissionStore | None,
+) -> bool:
+    """Whether *user_id* holds the owner grant on *conversation*'s root session.
+
+    Unlike :func:`check_session_access` there is no admin bypass; a sub-agent
+    belongs to its root's owner, as it does there. With auth or permissions
+    off, every caller is the owner.
+
+    :param user_id: The caller, e.g. ``"alice@example.com"``, or ``None``.
+    :param conversation: The session to check, e.g. a side chat's parent.
+    :param auth_provider: The server's auth provider, ``None`` when auth is off.
+    :param permission_store: Store for grant lookups, or ``None``.
+    :returns: ``True`` for the owner of the session's root.
+    """
+    return is_root_owner(
+        user_id,
+        conversation.root_conversation_id,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+    )
+
+
+def is_root_owner(
+    user_id: str | None,
+    root_conversation_id: str,
+    *,
+    auth_provider: AuthProvider | None,
+    permission_store: PermissionStore | None,
+) -> bool:
+    """Whether *user_id* holds the owner grant on the top-level session *root_conversation_id*.
+
+    :func:`is_session_owner` for a caller that has only the root's id.
+    """
+    if auth_provider is None or permission_store is None:
+        return True
+    if user_id is None:
+        return False
+    grant = permission_store.get(user_id, root_conversation_id)
+    return grant is not None and level_satisfies(grant.level, LEVEL_OWNER)
+
+
 def require_user(
     request: Request,
     auth_provider: AuthProvider | None,
@@ -103,7 +160,10 @@ def _require_access_sync(
     required_level: int,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
-) -> None:
+    *,
+    read_conversation: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
+) -> Conversation | None:
     """Synchronous core of :func:`require_access`.
 
     Lives in its own function so the async wrapper below can
@@ -117,23 +177,48 @@ def _require_access_sync(
     :param required_level: Minimum numeric level needed.
     :param permission_store: Permission store, or ``None`` to skip.
     :param conversation_store: Conversation store for sub-agent lookups.
+    :param read_conversation: Read the session's row here, just before the
+        check that would otherwise read it, and return it for the caller to
+        reuse. The caller's grants are read live either way.
+    :param ancestry: Request-scoped conversation rows to collect and reuse.
+    :returns: The session's row when *read_conversation* is set and the
+        server has permissions, else ``None``.
     :raises OmnigentError: 403 if insufficient level, 404 if no
         access at all.
     """
+    _require_persisted_session_id(conversation_id)
     if permission_store is None:
-        return
+        return None
     if user_id is None:
         raise OmnigentError(
             "Authentication required",
             code=ErrorCode.UNAUTHORIZED,
         )
+    conversation = (
+        conversation_store.get_conversation(conversation_id) if read_conversation else None
+    )
+    # A row found under a different spelling of the id is still the caller's,
+    # but the check reads its own by the spelling it was given.
+    checked = conversation if conversation is None or conversation.id == conversation_id else None
     if check_session_access(
-        user_id, conversation_id, required_level, permission_store, conversation_store
+        user_id,
+        conversation_id,
+        required_level,
+        permission_store,
+        conversation_store,
+        checked,
+        ancestry=ancestry,
     ):
-        return
+        return conversation
     # Distinguish "has some access but not enough" from "no access at all".
     has_any = check_session_access(
-        user_id, conversation_id, 1, permission_store, conversation_store
+        user_id,
+        conversation_id,
+        1,
+        permission_store,
+        conversation_store,
+        checked,
+        ancestry=ancestry,
     )
     if has_any:
         level_name = _LEVEL_NAMES.get(required_level, str(required_level))
@@ -153,7 +238,10 @@ async def require_access(
     required_level: int,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
-) -> None:
+    *,
+    read_conversation: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
+) -> Conversation | None:
     """Check permission, raising 403 or 404 on failure.
 
     Async wrapper over :func:`_require_access_sync` that routes
@@ -170,16 +258,23 @@ async def require_access(
     :param required_level: Minimum numeric level needed.
     :param permission_store: Permission store, or ``None`` to skip.
     :param conversation_store: Conversation store for sub-agent lookups.
+    :param read_conversation: Also return the session's row the check
+        authorized on, for the caller to reuse.
+    :param ancestry: Request-scoped conversation rows to collect and reuse.
+    :returns: The session's row when *read_conversation* is set and the
+        server has permissions, else ``None``.
     :raises OmnigentError: 403 if insufficient level, 404 if no
         access at all.
     """
-    await asyncio.to_thread(
+    return await asyncio.to_thread(
         _require_access_sync,
         user_id,
         conversation_id,
         required_level,
         permission_store,
         conversation_store,
+        read_conversation=read_conversation,
+        ancestry=ancestry,
     )
 
 
@@ -247,20 +342,31 @@ class SessionAccess:
         when permissions are disabled (no lookup happened) or for admins
         (who bypass the conversation lookup) — callers fall back to their
         own fetch in those cases.
+    :param user_grant_level: The caller's own grant on the session, as authorizing
+        read it, or ``None`` with no grant or no permissions.
     """
 
     level: int | None
     conversation: Conversation | None
+    user_grant_level: int | None = None
 
 
-def _require_access_and_level_sync(
+def require_access_and_level_sync(
     user_id: str | None,
     conversation_id: str,
     required_level: int,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
+    *,
+    label_keys: tuple[str, ...] | None = None,
+    loaded: Conversation | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> SessionAccess:
     """Synchronous core of :func:`require_access_and_level`.
+
+    Callable directly from a worker thread so a route can run it inside its
+    own :func:`shared_read_scope` alongside the other reads of the request
+    (the nested scope here then reuses the caller's checkout).
 
     Folds :func:`_require_access_sync` and :func:`_get_permission_level_sync`
     into a single resolution: one :meth:`PermissionStore.resolve_access`
@@ -270,8 +376,8 @@ def _require_access_and_level_sync(
     reused for both the sub-agent parent check and the snapshot.
 
     Behaviour is identical to calling ``require_access`` followed by
-    ``get_permission_level``: the displayed level is the caller's direct
-    grant (no parent walk), while the access decision walks sub-agent
+    ``get_permission_level``: the displayed level combines direct and capped
+    public grants (no parent walk), while the access decision walks sub-agent
     parents and yields 403 vs 404 the same way.
 
     :param user_id: The authenticated user, or ``None`` to skip.
@@ -280,11 +386,17 @@ def _require_access_and_level_sync(
         3=manage, 4=owner).
     :param permission_store: Permission store, or ``None`` to skip auth.
     :param conversation_store: Conversation store for sub-agent lookups.
+    :param loaded: Target from this request, with the requested labels. Grants are read live.
+    :param ancestry: Request-scoped rows to collect: the session and, for a
+        sub-agent, the parents its access walked, read with *label_keys*.
     :returns: A :class:`SessionAccess` with the level and (for non-admin
         callers) the fetched conversation.
     :raises OmnigentError: 401 unauthenticated, 403 insufficient level,
         404 no access at all / conversation not found.
     """
+    _require_persisted_session_id(conversation_id)
+    if loaded is not None and loaded.id != conversation_id:
+        raise ValueError("Conversation id mismatch")
     if permission_store is None:
         return SessionAccess(level=None, conversation=None)
     if user_id is None:
@@ -300,8 +412,7 @@ def _require_access_and_level_sync(
     # ``pool_pre_ping`` — is the cost that matters.
     with shared_read_scope():
         # Single round-trip: admin flag + the user's and public grants on the
-        # conversation the caller asked about. The displayed level is the direct
-        # grant (no parent walk), matching get_permission_level exactly.
+        # conversation the caller asked about, without a parent walk for display.
         access = permission_store.resolve_access(user_id, conversation_id)
         level = resolved_level(access)
 
@@ -309,20 +420,36 @@ def _require_access_and_level_sync(
         # check_session_access's admin short-circuit, which never reads the
         # conversation). A missing conversation is left for the snapshot builder
         # to 404 on, exactly as today.
-        if access.is_admin:
-            return SessionAccess(level=level, conversation=None)
+        if effective_admin(access.is_admin):
+            report_authorized(user_id, conversation_id, required_level)
+            return SessionAccess(
+                level=level, conversation=None, user_grant_level=access.user_grant_level
+            )
 
-        conv = conversation_store.get_conversation(conversation_id)
+        conv = loaded or (
+            conversation_store.get_conversation(conversation_id)
+            if label_keys is None
+            else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+        )
         if conv is None:
             raise OmnigentError(
                 "Conversation not found",
                 code=ErrorCode.NOT_FOUND,
             )
+        if ancestry is not None:
+            ancestry[conv.id] = conv
 
+        via_project: int | None = None
         if conv.parent_conversation_id is None:
             # Top-level session: the access-governing grant lives on this same
-            # conversation, so reuse the rows already fetched — no extra reads.
-            allowed = resolved_allows(access, required_level)
+            # conversation, so reuse the rows already fetched, then add its project's.
+            via_project = project_level(user_id, conv, level)
+            # A Comment grant's raw level (5) is above every project level, so rank levels.
+            if via_project is not None:
+                level = via_project if level is None else max(level, via_project, key=level_rank)
+            allowed = resolved_allows(access, required_level) or level_satisfies(
+                via_project, required_level
+            )
         else:
             # Sub-agent: access delegates to the parent chain. Defer to the
             # canonical recursive checker (its own reads); sub-agents are rare
@@ -333,17 +460,28 @@ def _require_access_and_level_sync(
                 required_level,
                 permission_store,
                 conversation_store,
+                label_keys=label_keys,
+                ancestry=ancestry,
             )
         if allowed:
-            return SessionAccess(level=level, conversation=conv)
+            report_authorized(user_id, conversation_id, required_level)
+            return SessionAccess(
+                level=level, conversation=conv, user_grant_level=access.user_grant_level
+            )
 
         # Denied — distinguish "has some access but not enough" (403) from
         # "no access at all" (404, to avoid leaking session existence).
         if conv.parent_conversation_id is None:
-            has_any = resolved_allows(access, 1)
+            has_any = resolved_allows(access, 1) or via_project is not None
         else:
             has_any = check_session_access(
-                user_id, conv.parent_conversation_id, 1, permission_store, conversation_store
+                user_id,
+                conv.parent_conversation_id,
+                1,
+                permission_store,
+                conversation_store,
+                label_keys=label_keys,
+                ancestry=ancestry,
             )
     if has_any:
         level_name = _LEVEL_NAMES.get(required_level, str(required_level))
@@ -363,6 +501,10 @@ async def require_access_and_level(
     required_level: int,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
+    *,
+    label_keys: tuple[str, ...] | None = None,
+    loaded: Conversation | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> SessionAccess:
     """Authorize a caller and resolve their display level in one threaded pass.
 
@@ -371,7 +513,7 @@ async def require_access_and_level(
     :meth:`PermissionStore.resolve_access` + at most one conversation read)
     instead of the ~5-6 separate store round-trips the two helpers issued
     independently. On a remote DB those round-trips dominate the snapshot's
-    fixed cost. Async wrapper over :func:`_require_access_and_level_sync`,
+    fixed cost. Async wrapper over :func:`require_access_and_level_sync`,
     routed through :func:`asyncio.to_thread` to keep the event loop unblocked.
 
     :param user_id: The authenticated user, or ``None`` to skip.
@@ -380,16 +522,21 @@ async def require_access_and_level(
         3=manage, 4=owner).
     :param permission_store: Permission store, or ``None`` to skip auth.
     :param conversation_store: Conversation store for sub-agent lookups.
+    :param loaded: Target from this request, with the requested labels. Grants are read live.
+    :param ancestry: Request-scoped rows to collect, as on the sync core.
     :returns: A :class:`SessionAccess` (level + fetched conversation).
     :raises OmnigentError: 401 / 403 / 404 as documented on the sync core.
     """
     return await asyncio.to_thread(
-        _require_access_and_level_sync,
+        require_access_and_level_sync,
         user_id,
         conversation_id,
         required_level,
         permission_store,
         conversation_store,
+        label_keys=label_keys,
+        loaded=loaded,
+        ancestry=ancestry,
     )
 
 
@@ -407,9 +554,62 @@ def get_session_owner_id(
         return None
     grants, _ = permission_store.list_for_session(conversation_id, limit=1000)
     for g in grants:
-        if g.level >= LEVEL_OWNER:
+        if g.level == LEVEL_OWNER:
             return g.user_id
     return None
+
+
+def _can_mutate_agent(
+    user_id: str | None,
+    agent: Agent,
+    permission_store: PermissionStore | None,
+) -> bool:
+    """Whether the caller satisfies the agent-ownership mutation gate."""
+    if permission_store is None or local_single_user_enabled():
+        return True
+    if user_id is not None and effective_admin(permission_store.is_admin(user_id)):
+        return True
+    return agent.created_by is not None and user_id == agent.created_by
+
+
+def can_mutate_session_agent(
+    user_id: str | None,
+    conversation_id: str,
+    agent: Agent,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+    *,
+    conversation: Conversation | None = None,
+) -> bool:
+    """Return whether the caller may mutate this session's agent bundle.
+
+    The capability requires both effective session ownership (including a
+    child session's parent chain) and ownership of the bound agent. It mirrors
+    the two authorization gates used by bundle and MCP mutations, while
+    preserving auth-disabled, local-single-user, and administrator behavior.
+
+    :param user_id: The authenticated caller, or ``None`` when auth is off.
+    :param conversation_id: Session whose agent would be mutated.
+    :param agent: Agent bound to the session.
+    :param permission_store: Permission store, or ``None`` when auth is off.
+    :param conversation_store: Store used for parent-chain resolution.
+    :param conversation: Optional already-loaded authoritative session row.
+    :returns: ``True`` when both mutation gates allow the caller.
+    """
+    if agent.session_id is None:
+        return False
+    if permission_store is None:
+        return True
+    if not check_session_access(
+        user_id,
+        conversation_id,
+        LEVEL_OWNER,
+        permission_store,
+        conversation_store,
+        conversation=conversation,
+    ):
+        return False
+    return _can_mutate_agent(user_id, agent, permission_store)
 
 
 def require_agent_owner(
@@ -443,16 +643,8 @@ def require_agent_owner(
     :raises OmnigentError: 403 when the caller is neither the owner nor an
         admin.
     """
-    # Auth disabled entirely: no ownership model to enforce.
-    if permission_store is None:
-        return
-    # Local single-user (header auth): grants are keyed by the "local"
-    # sentinel and there is no second identity to forge against. Mirror
-    # validate_session_agent's local handling and allow.
-    if local_single_user_enabled():
-        return
-    # Workspace admins bypass, mirroring check_session_access / resolved_allows.
-    if user_id is not None and permission_store.is_admin(user_id):
+    # Auth disabled, local single-user, and workspace admins bypass.
+    if _can_mutate_agent(user_id, agent, permission_store):
         return
     # Legacy / unowned row: admins only (handled above); everyone else denied.
     if agent.created_by is None:

@@ -1,19 +1,29 @@
+import { conversationPage } from "@/test/sidebarMockHelpers";
+import { renderSidebar } from "@/test/sidebarTestHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
-import { SidebarDataProvider } from "@/hooks/useSidebarData";
 // Tests for shift-click range selection in the sidebar's multi-session mode.
 // Covers the pure range computation helper and the integrated click behavior.
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
-import { TooltipProvider } from "@/components/ui/tooltip";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import type { Conversation } from "@/hooks/useConversations";
+import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import type * as IdentityModule from "@/lib/identity";
+import { ARIA_MOD_KEY } from "@/components/KeyboardShortcut";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { useSessionNumberHotkeys } from "@/hooks/useSessionNumberHotkeys";
+import type * as SessionNumberHotkeysModule from "@/hooks/useSessionNumberHotkeys";
+
+vi.mock("@/hooks/useSessionNumberHotkeys", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionNumberHotkeysModule>()),
+  useSessionNumberHotkeys: vi.fn(),
+}));
+import { writeProjectFolderCollapse } from "@/lib/projectFolderPaginationPreferences";
 
 // ── Pure unit tests ─────────────────────────────────────────────────────────
-import { computeShiftSelectRange, Sidebar } from "./Sidebar";
+import { computeShiftSelectRange } from "./Sidebar";
+import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "./sidebarNav";
 
 describe("computeShiftSelectRange", () => {
   const ids = ["a", "b", "c", "d", "e"];
@@ -49,71 +59,59 @@ describe("computeShiftSelectRange", () => {
 
 // ── Integration tests ───────────────────────────────────────────────────────
 
-const { projectsMock, conversationsRef, projectSessionsMock, bulkArchiveMock } = vi.hoisted(() => ({
-  projectsMock: [] as string[],
-  conversationsRef: {
-    current: [] as { id: string; labels?: Record<string, string>; archived?: boolean }[],
-  },
-  projectSessionsMock: { current: {} as Record<string, unknown[]> },
-  bulkArchiveMock: { mutate: vi.fn() },
-}));
+const { projectsMock, conversationsRef, projectSessionsMock, bulkArchiveMock, bulkMoveMock } =
+  vi.hoisted(() => ({
+    projectsMock: [] as string[],
+    conversationsRef: {
+      current: [] as {
+        id: string;
+        project_id?: string | null;
+        labels?: Record<string, string>;
+        archived?: boolean;
+      }[],
+    },
+    projectSessionsMock: { current: {} as Record<string, unknown[]> },
+    bulkArchiveMock: { mutate: vi.fn() },
+    bulkMoveMock: { mutate: vi.fn() },
+  }));
 
-vi.mock("@/hooks/useConversations", () => ({
-  useConversations: vi.fn(),
-  useLeaveSession: () => ({ mutate: vi.fn(), isPending: false }),
-  useArchiveConversation: () => ({ mutate: vi.fn() }),
-  useBulkArchiveConversations: () => ({
-    mutate: bulkArchiveMock.mutate,
-    isPending: false,
-    isError: false,
-  }),
-  useBulkDeleteConversations: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
-  useBulkMoveToProject: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
-  useBulkStopSessions: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
-  useConnectedConversations: () => [],
-  useStopAndDeleteConversation: () => ({ mutate: vi.fn() }),
-  usePinnedConversations: () => ({
-    data: { conversations: [], filterHonored: true },
-    isSuccess: true,
-  }),
-  useTogglePinnedConversation: () => ({ mutate: vi.fn() }),
-  setConversationPinned: vi.fn(() => Promise.resolve({})),
-  PINNED_CONVERSATIONS_KEY: ["pinned-conversations"],
-  useRenameConversation: () => ({ mutate: vi.fn() }),
-  useStopSession: () => ({ mutate: vi.fn() }),
-  useProjects: () => ({ data: projectsMock.map((name: string) => ({ id: `p_${name}`, name })) }),
-  useProjectSessions: (project: string, enabled: boolean) => {
-    const override = projectSessionsMock.current[project];
-    const rows = !enabled
-      ? []
-      : (override ??
-        conversationsRef.current.filter(
-          (c) => (c.labels?.omni_project ?? null) === project && c.archived !== true,
-        ));
-    return {
-      data: enabled
-        ? {
-            pages: [{ data: rows, first_id: null, last_id: null, has_more: false }],
-            pageParams: [undefined],
-          }
-        : undefined,
-      isLoading: false,
+vi.mock("@/hooks/useConversations", async () => {
+  const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
+  return {
+    ...conversationHooksMock(),
+    useBulkArchiveConversations: () => ({
+      mutate: bulkArchiveMock.mutate,
+      isPending: false,
       isError: false,
-      error: null,
-      fetchNextPage: vi.fn(),
-      hasNextPage: false,
-      isFetchingNextPage: false,
-    };
-  },
-  useMoveToProject: () => ({ mutate: vi.fn() }),
-  useDeleteProject: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
-  useRenameProject: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
-  useCreateProject: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
-  useProjectConfig: () => ({ data: undefined, isLoading: false }),
-  useUpdateProjectConfig: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
-  fetchProjectSessionIds: vi.fn(() => Promise.resolve([] as string[])),
-  PROJECT_LABEL_KEY: "omni_project",
-}));
+    }),
+    useBulkMoveToProject: () => ({ mutate: bulkMoveMock.mutate, isPending: false, isError: false }),
+    useProjects: () => ({ data: projectsMock.map((name: string) => ({ id: `p_${name}`, name })) }),
+    useProjectSessions: (project: string, enabled: boolean) => {
+      const override = projectSessionsMock.current[project];
+      const rows = !enabled
+        ? []
+        : (override ??
+          conversationsRef.current.filter(
+            (c) => (c.project_id ?? null) === `p_${project}` && c.archived !== true,
+          ));
+      return {
+        data: enabled
+          ? {
+              pages: [{ data: rows, first_id: null, last_id: null, has_more: false }],
+              pageParams: [undefined],
+            }
+          : undefined,
+        isLoading: false,
+        isError: false,
+        error: null,
+        fetchNextPage: vi.fn(),
+        hasNextPage: false,
+        isFetchingNextPage: false,
+      };
+    },
+    fetchProjectSessionIds: vi.fn(() => Promise.resolve([] as string[])),
+  };
+});
 
 vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }));
 
@@ -145,48 +143,13 @@ function conv(id: string, partial: Partial<Conversation> = {}): Conversation {
 
 function mockConversations(convs: Conversation[]) {
   conversationsRef.current = convs;
-  useConvMock.mockImplementation(
-    () =>
-      ({
-        data: {
-          pages: [
-            {
-              data: convs,
-              first_id: convs[0]?.id ?? null,
-              last_id: convs.at(-1)?.id ?? null,
-              has_more: false,
-            },
-          ],
-          pageParams: [undefined],
-        },
-        isLoading: false,
-        isError: false,
-        error: null,
-        fetchNextPage: vi.fn(),
-        hasNextPage: false,
-        isFetchingNextPage: false,
-      }) as unknown as ReturnType<typeof useConversations>,
-  );
-}
-
-function renderSidebar() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
-    <QueryClientProvider client={qc}>
-      <SidebarDataProvider>
-        <TooltipProvider>
-          <MemoryRouter initialEntries={["/"]}>
-            <Sidebar open onClose={vi.fn()} />
-          </MemoryRouter>
-        </TooltipProvider>
-      </SidebarDataProvider>
-    </QueryClientProvider>,
-  );
+  useConvMock.mockImplementation(() => conversationPage(convs));
 }
 
 beforeEach(() => {
   useConvMock.mockReset();
   bulkArchiveMock.mutate.mockReset();
+  bulkMoveMock.mutate.mockReset();
   localStorage.clear();
   projectsMock.length = 0;
   projectSessionsMock.current = {};
@@ -194,6 +157,62 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("Sidebar shift-click selection", () => {
+  it.each([false, true])(
+    "excludes collapsed siblings from shortcuts and bulk ranges (project=%s)",
+    async (project) => {
+      const project_id = project ? "p_Alpha" : null;
+      const labels: Record<string, string> = {};
+      const family = { id: "a", representative_id: "a", pinned: false };
+      mockConversations(
+        ["a", "b", "c", "x"].map((id, index) =>
+          conv(id, {
+            labels,
+            project_id,
+            updated_at: 100 - index,
+            ...(id === "x" ? {} : { family }),
+          }),
+        ),
+      );
+      if (project) {
+        projectsMock.push("Alpha");
+        localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify(["Alpha"]));
+      }
+      renderSidebar();
+      await screen.findByRole("link", { name: "b" });
+      fireEvent.click(screen.getByRole("button", { name: "Collapse session family" }));
+      expect(screen.queryByRole("link", { name: "b" })).toBeNull();
+      expect(screen.queryByRole("link", { name: "c" })).toBeNull();
+      expect(vi.mocked(useSessionNumberHotkeys).mock.lastCall?.[0]).toEqual(["a", "x"]);
+      expect(screen.getByRole("link", { name: "x" })).toHaveAttribute(
+        "aria-keyshortcuts",
+        `${ARIA_MOD_KEY}+Alt+2`,
+      );
+
+      if (project) {
+        fireEvent.pointerDown(screen.getByRole("button", { name: "Project list actions" }), {
+          button: 0,
+          ctrlKey: false,
+        });
+        fireEvent.click(await screen.findByTestId("projects-select-sessions"));
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: "Select sessions" }));
+      }
+      fireEvent.click(screen.getByRole("link", { name: "a" }));
+      fireEvent.click(screen.getByRole("link", { name: "x" }), { shiftKey: true });
+      expect(screen.getByText("2 selected")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("bulk-archive"));
+      await waitFor(() => expect(bulkArchiveMock.mutate).toHaveBeenCalledTimes(1));
+      expect(bulkArchiveMock.mutate.mock.calls[0][0]).toMatchObject({
+        ids: ["a", "x"],
+        archived: true,
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Expand session family" }));
+      expect(screen.getByRole("link", { name: "b" })).toBeVisible();
+      expect(vi.mocked(useSessionNumberHotkeys).mock.lastCall?.[0]).toEqual(["a", "b", "c", "x"]);
+    },
+  );
+
   it("shift-click selects range between anchor and target within Sessions", async () => {
     const sessions = [conv("s1"), conv("s2"), conv("s3"), conv("s4")];
     mockConversations(sessions);
@@ -221,8 +240,8 @@ describe("Sidebar shift-click selection", () => {
     // Set up project "Alpha" with 2 sessions, plus 3 unfiled chat sessions
     projectsMock.push("Alpha");
     const sessions = [
-      conv("p1", { labels: { omni_project: "Alpha" } }),
-      conv("p2", { labels: { omni_project: "Alpha" } }),
+      conv("p1", { project_id: "p_Alpha", labels: {} }),
+      conv("p2", { project_id: "p_Alpha", labels: {} }),
       conv("c1"),
       conv("c2"),
       conv("c3"),
@@ -256,9 +275,9 @@ describe("Sidebar shift-click selection", () => {
     // Project "Alpha" has 3 sessions; the flat list has 2 unfiled chats.
     projectsMock.push("Alpha");
     const sessions = [
-      conv("p1", { labels: { omni_project: "Alpha" } }),
-      conv("p2", { labels: { omni_project: "Alpha" } }),
-      conv("p3", { labels: { omni_project: "Alpha" } }),
+      conv("p1", { project_id: "p_Alpha", labels: {} }),
+      conv("p2", { project_id: "p_Alpha", labels: {} }),
+      conv("p3", { project_id: "p_Alpha", labels: {} }),
       conv("c1"),
       conv("c2"),
     ];
@@ -297,14 +316,14 @@ describe("Sidebar shift-click selection", () => {
     projectsMock.push("Alpha");
     // Global window: only p1, p2 (p3 is beyond it).
     mockConversations([
-      conv("p1", { labels: { omni_project: "Alpha" } }),
-      conv("p2", { labels: { omni_project: "Alpha" } }),
+      conv("p1", { project_id: "p_Alpha", labels: {} }),
+      conv("p2", { project_id: "p_Alpha", labels: {} }),
     ]);
     // The folder's OWN query returns p1, p2, p3 — p3 is out-of-window.
     projectSessionsMock.current["Alpha"] = [
-      conv("p1", { labels: { omni_project: "Alpha" } }),
-      conv("p2", { labels: { omni_project: "Alpha" } }),
-      conv("p3", { labels: { omni_project: "Alpha" } }),
+      conv("p1", { project_id: "p_Alpha", labels: {} }),
+      conv("p2", { project_id: "p_Alpha", labels: {} }),
+      conv("p3", { project_id: "p_Alpha", labels: {} }),
     ];
     localStorage.setItem("omnigent:expanded-project-sections", JSON.stringify(["Alpha"]));
     renderSidebar();
@@ -334,6 +353,189 @@ describe("Sidebar shift-click selection", () => {
     expect([...ids].sort()).toEqual(["p1", "p2", "p3"]);
   });
 
+  it.each([
+    { collapse: true, selected: ["a0", "a1", "a2", "a3", "a4", "b0"] },
+    { collapse: false, selected: ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "b0"] },
+  ])(
+    "keeps a projects-scope shift range to the listed rows (collapse behind Show more: $collapse)",
+    async ({ collapse, selected }) => {
+      writeProjectFolderCollapse(collapse);
+      projectsMock.push("Alpha", "Beta");
+      mockConversations([
+        ...Array.from({ length: 7 }, (_, i) =>
+          conv(`a${i}`, { project_id: "p_Alpha", labels: {}, updated_at: 100 - i }),
+        ),
+        conv("b0", { project_id: "p_Beta", labels: {}, updated_at: 1 }),
+      ]);
+      localStorage.setItem(
+        EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
+        JSON.stringify(["Alpha", "Beta"]),
+      );
+      renderSidebar();
+
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Project list actions" }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(await screen.findByTestId("projects-select-sessions"));
+      fireEvent.click(await screen.findByRole("link", { name: "a0" }));
+      fireEvent.click(screen.getByRole("link", { name: "b0" }), { shiftKey: true });
+
+      // When collapsed, a5 and a6 sit behind Alpha's Show more and fall outside the range.
+      await waitFor(() => {
+        expect(screen.getByText(`${selected.length} selected`)).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByTestId("bulk-archive"));
+      await waitFor(() => {
+        expect(bulkArchiveMock.mutate).toHaveBeenCalledTimes(1);
+      });
+      expect([...bulkArchiveMock.mutate.mock.calls[0][0].ids].sort()).toEqual(selected);
+    },
+  );
+
+  it("includes a collapsed folder's held open session and its family in a projects-scope range", async () => {
+    projectsMock.push("Alpha", "Beta", "Gamma");
+    const family = { id: "fb", representative_id: "b1", pinned: false };
+    mockConversations([
+      conv("a0", { project_id: "p_Alpha", labels: {}, updated_at: 5 }),
+      conv("b0", { project_id: "p_Beta", labels: {}, updated_at: 4 }),
+      conv("b1", { project_id: "p_Beta", labels: {}, updated_at: 3, family }),
+      conv("b2", { project_id: "p_Beta", labels: {}, updated_at: 2, family }),
+      conv("g0", { project_id: "p_Gamma", labels: {}, updated_at: 1 }),
+    ]);
+    localStorage.setItem(
+      EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
+      JSON.stringify(["Alpha", "Beta", "Gamma"]),
+    );
+    renderSidebar();
+    fireEvent.click(await screen.findByRole("link", { name: "b1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Beta" }));
+    expect(screen.queryByRole("link", { name: "b0" })).toBeNull();
+    expect(screen.getByRole("link", { name: "b2" })).toBeVisible();
+    expect(vi.mocked(useSessionNumberHotkeys).mock.lastCall?.[0]).toEqual(["a0", "b1", "b2", "g0"]);
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project list actions" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByTestId("projects-select-sessions"));
+    fireEvent.click(await screen.findByRole("link", { name: "a0" }));
+    fireEvent.click(screen.getByRole("link", { name: "g0" }), { shiftKey: true });
+    await waitFor(() => {
+      expect(screen.getByText("4 selected")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId("bulk-archive"));
+    await waitFor(() => {
+      expect(bulkArchiveMock.mutate).toHaveBeenCalledTimes(1);
+    });
+    expect([...bulkArchiveMock.mutate.mock.calls[0][0].ids].sort()).toEqual([
+      "a0",
+      "b1",
+      "b2",
+      "g0",
+    ]);
+  });
+
+  it("keeps a selected folder session in bulk actions once it moves behind Show more", async () => {
+    projectsMock.push("Alpha");
+    const filed = (id: string, updatedAt: number) =>
+      conv(id, { project_id: "p_Alpha", labels: {}, updated_at: updatedAt });
+    const rows = Array.from({ length: 6 }, (_, i) => filed(`a${i}`, 100 - i));
+    // The global window holds only a0; a4 comes from the folder's own query.
+    mockConversations([rows[0]!, conv("c1")]);
+    projectSessionsMock.current["Alpha"] = rows;
+    localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify(["Alpha"]));
+    renderSidebar();
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project list actions" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByTestId("projects-select-sessions"));
+    fireEvent.click(await screen.findByRole("link", { name: "a4" }));
+    // A newer session lands on top; the next render pushes a4 behind Show more.
+    projectSessionsMock.current["Alpha"] = [filed("a_new", 200), ...rows];
+    fireEvent.click(screen.getByRole("link", { name: "a0" }));
+    await waitFor(() => {
+      expect(screen.getByText("2 selected")).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("link", { name: "a4" })).toBeNull();
+
+    fireEvent.click(screen.getByTestId("bulk-archive"));
+    await waitFor(() => {
+      expect(bulkArchiveMock.mutate).toHaveBeenCalledTimes(1);
+    });
+    expect([...bulkArchiveMock.mutate.mock.calls[0][0].ids].sort()).toEqual(["a0", "a4"]);
+  });
+
+  it.each([false, true])(
+    "gates mixed-role bulk filing on Factory availability=%s",
+    (factoryAvailable) => {
+      mockConversations([
+        conv("role", { labels: { "omnigent.project_identity_id": "reviewer-role" } }),
+        conv("ordinary"),
+      ]);
+      renderSidebar({ info: { ...FALLBACK_SERVER_INFO, factory_available: factoryAvailable } });
+      fireEvent.click(screen.getByTestId("toggle-selection-mode"));
+      fireEvent.click(screen.getByRole("link", { name: "role" }));
+      fireEvent.click(screen.getByRole("link", { name: "ordinary" }));
+      const moveButton = screen.getByTestId("bulk-move-to-project");
+      if (factoryAvailable) expect(moveButton).toBeDisabled();
+      else expect(moveButton).not.toBeDisabled();
+      fireEvent.click(screen.getByRole("link", { name: "role" }));
+      expect(screen.getByTestId("bulk-move-to-project")).not.toBeDisabled();
+    },
+  );
+
+  it("keeps a folder's listed rows when older sessions are bulk-moved into it", async () => {
+    projectsMock.push("Alpha");
+    const alpha = Array.from({ length: 6 }, (_, i) =>
+      conv(`a${i}`, { project_id: "p_Alpha", labels: {}, updated_at: 100 - i }),
+    );
+    const older = [conv("old1", { updated_at: 2 }), conv("old2", { updated_at: 1 })];
+    mockConversations([...alpha, ...older]);
+    localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify(["Alpha"]));
+    renderSidebar();
+    const alphaRowIds = () =>
+      Array.from(
+        document
+          .querySelector('[data-project-order-name="Alpha"]')!
+          .closest("section")!
+          .querySelectorAll("[data-sidebar-session-id]"),
+        (row) => row.getAttribute("data-sidebar-session-id"),
+      );
+    expect(alphaRowIds()).toEqual(["a0", "a1", "a2", "a3", "a4"]);
+
+    fireEvent.click(screen.getByTestId("toggle-selection-mode"));
+    fireEvent.click(screen.getByRole("link", { name: "old1" }));
+    fireEvent.click(screen.getByRole("link", { name: "old2" }));
+    // The move succeeds; filing keeps updated_at, so both sort below Alpha's six.
+    bulkMoveMock.mutate.mockImplementation(
+      (_variables: unknown, options?: { onSuccess?: () => void }) => options?.onSuccess?.(),
+    );
+    mockConversations([
+      ...alpha,
+      ...older.map((c) => ({ ...c, project_id: "p_Alpha", labels: {} })),
+    ]);
+    fireEvent.pointerDown(screen.getByTestId("bulk-move-to-project"), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Alpha" }));
+
+    expect(bulkMoveMock.mutate.mock.calls[0]?.[0]).toEqual({
+      ids: ["old1", "old2"],
+      project: "Alpha",
+    });
+    // Leaving selection renders the moved rows: they wait behind Show more.
+    await waitFor(() => {
+      expect(screen.queryByText("2 selected")).toBeNull();
+    });
+    expect(alphaRowIds()).toEqual(["a0", "a1", "a2", "a3", "a4"]);
+    fireEvent.click(screen.getByTestId("project-show-more"));
+    expect(alphaRowIds()).toEqual(["a0", "a1", "a2", "a3", "a4", "a5", "old1", "old2"]);
+  });
+
   it("labels Delete with the owned count when the selection is mixed-ownership", async () => {
     // The flat "All sessions" list mixes the viewer's own sessions with ones
     // shared to them by other owners. Delete acts only on owned rows, so its
@@ -343,16 +545,9 @@ describe("Sidebar shift-click selection", () => {
     const mine = conv("mine", { owner: "viewer" });
     const theirs = conv("theirs", { owner: "someone_else" });
     mockConversations([mine, theirs]);
+    // This journey tests ownership-aware selection in a saved both-owner view.
+    writeSidebarOwnerFilter("all");
     renderSidebar();
-
-    // Mixed ownership only shows on "All sessions"; the default "My sessions"
-    // filter hides the shared row, so switch to All before selecting.
-    fireEvent.pointerDown(screen.getByTestId("session-filter"), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
-    fireEvent.click(screen.getByTestId("session-filter-all"));
 
     fireEvent.click(screen.getByRole("button", { name: /select/i }));
 

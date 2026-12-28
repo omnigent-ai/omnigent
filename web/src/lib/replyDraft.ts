@@ -89,6 +89,33 @@ export function restoreReplyDraft(text: string, replyDraft?: StoredReplyDraft): 
     : { quotes: [], text };
 }
 
+export function appendReplyQuote(
+  draft: { quotes?: ReplyQuote[]; text: string },
+  text: string,
+): ReplyDraft {
+  return {
+    quotes: [
+      ...(draft.quotes ?? []),
+      { id: nanoid(), before: draft.text, text: text.replace(/\r\n?/g, "\n") },
+    ],
+    text: "",
+  };
+}
+
+/** `first` followed by `second` as a new paragraph, keeping both drafts' cards. */
+export function appendReplyDraft(first: ReplyDraft, second: ReplyDraft): ReplyDraft {
+  const [head, ...rest] = second.quotes;
+  if (!head) return { quotes: first.quotes, text: joinParagraphs([first.text, second.text]) };
+  return {
+    quotes: [
+      ...first.quotes,
+      { ...head, before: joinParagraphs([first.text, head.before]) },
+      ...rest,
+    ],
+    text: second.text,
+  };
+}
+
 export function removeReplyQuote(draft: ReplyDraft, id: string): ReplyDraft {
   const index = draft.quotes.findIndex((quote) => quote.id === id);
   if (index < 0) return draft;
@@ -100,4 +127,18 @@ export function removeReplyQuote(draft: ReplyDraft, id: string): ReplyDraft {
     return { ...draft, quotes };
   }
   return { quotes, text: joinParagraphs([removed!.before, draft.text]) };
+}
+
+/** `draft` with the text before quote `id`, or after every quote when `id` is null, set to `text`. */
+export function withReplyText(draft: ReplyDraft, id: string | null, text: string): ReplyDraft {
+  if (id === null) return { ...draft, text };
+  return {
+    ...draft,
+    quotes: draft.quotes.map((quote) => (quote.id === id ? { ...quote, before: text } : quote)),
+  };
+}
+
+/** The text the user wrote in `draft`, without its quotes. */
+export function authoredReplyText(draft: ReplyDraft): string {
+  return [...draft.quotes.map((quote) => quote.before), draft.text].join("\n");
 }

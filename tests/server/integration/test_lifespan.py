@@ -10,12 +10,60 @@ lifespan exits.
 from __future__ import annotations
 
 import asyncio
+import gc
+import threading
+from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from tests.budgets import budget
+
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("ci", [True, False])
+async def test_lifespan_usage_telemetry_uses_server_ci_environment(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    ci: bool,
+) -> None:
+    """Server CI suppresses usage telemetry without a runner or host opt-out."""
+    import omnigent.telemetry.client as telemetry
+    from omnigent.telemetry.environment import CI_ENV_VARS
+    from omnigent.telemetry.events import SessionStoppedEvent
+
+    for name in CI_ENV_VARS | {
+        "OMNIGENT_ANALYTICS",
+        "DISABLE_TELEMETRY",
+        "OMNIGENT_DISABLE_TELEMETRY",
+        "DO_NOT_TRACK",
+    }:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    if ci:
+        monkeypatch.setenv("CI", "true")
+    monkeypatch.setattr(telemetry, "_CLIENT", None)
+    monkeypatch.setattr(telemetry, "_IS_DISABLED_CACHE", [None])
+    client_factory = Mock()
+    monkeypatch.setattr(telemetry, "TelemetryClient", client_factory)
+    installation_id = Mock(return_value="server-installation")
+    monkeypatch.setattr("omnigent.telemetry.installation_id.get_installation_id", installation_id)
+    event = SessionStoppedEvent("server-installation", "test-session", None)
+
+    async with app.router.lifespan_context(app):
+        telemetry.emit(event)
+        if ci:
+            assert telemetry.get_client() is None
+            client_factory.assert_not_called()
+            installation_id.assert_not_called()
+        else:
+            client_factory.assert_called_once_with()
+            client_factory.return_value._ensure_started.assert_called_once_with()
+            client_factory.return_value.emit.assert_called_once_with(event)
 
 
 async def test_lifespan_shutdown_invokes_registry_shutdown(
@@ -116,5 +164,81 @@ async def test_lifespan_starts_periodic_metrics_otel_publisher(
         fake_publisher,
     )
 
+    threads_before = set(threading.enumerate())
     async with app.router.lifespan_context(app):
         await asyncio.wait_for(publisher_started.wait(), timeout=1.0)
+        watchdogs = [
+            thread
+            for thread in set(threading.enumerate()) - threads_before
+            if thread.name == "omnigent-event-loop-watchdog"
+        ]
+        assert len(watchdogs) == 1
+    watchdogs[0].join(timeout=budget(3))
+    assert not watchdogs[0].is_alive()
+
+
+@pytest.mark.parametrize(
+    ("setting", "freezes"),
+    [(None, True), ("1", True), ("0", False)],
+)
+async def test_lifespan_freezes_startup_heap_until_shutdown(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str | None,
+    freezes: bool,
+) -> None:
+    """The startup heap stays frozen while the server runs and is released at shutdown.
+
+    A false ``OMNIGENT_SERVER_GC_FREEZE`` leaves the process's GC freezing alone, so a
+    deployment that freezes its own heap keeps it frozen through the server's lifespan.
+    """
+    if setting is None:
+        monkeypatch.delenv("OMNIGENT_SERVER_GC_FREEZE", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_SERVER_GC_FREEZE", setting)
+    if not freezes:
+        gc.freeze()  # The deployment's own freeze.
+    try:
+        before = gc.get_freeze_count()
+        async with app.router.lifespan_context(app):
+            running = gc.get_freeze_count()
+        after = gc.get_freeze_count()
+    finally:
+        if not freezes:
+            gc.unfreeze()
+    if freezes:
+        assert running > before
+        assert after <= before, "shutdown left the startup heap frozen"
+    else:
+        # Reference counting still frees frozen objects, so the count may only drop a
+        # little; an unfreeze would empty it.
+        assert running <= before, "the lifespan froze despite the opt-out"
+        assert after > before // 2, "shutdown unfroze the deployment's own freeze"
+
+
+@pytest.mark.parametrize("failure", ["serving", "shutdown"])
+async def test_lifespan_releases_startup_heap_when_it_fails_after_freezing(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """A server that fails while serving, or partway through shutdown, still unfreezes."""
+    from omnigent.runtime import get_terminal_registry
+
+    monkeypatch.delenv("OMNIGENT_SERVER_GC_FREEZE", raising=False)
+    registry = get_terminal_registry()
+    real_shutdown = registry.shutdown
+
+    async def failing_shutdown() -> None:
+        await real_shutdown()
+        raise RuntimeError("shutdown step failed")
+
+    if failure == "shutdown":
+        monkeypatch.setattr(registry, "shutdown", failing_shutdown)
+    before = gc.get_freeze_count()
+    with pytest.raises(RuntimeError, match="failed"):
+        async with app.router.lifespan_context(app):
+            assert gc.get_freeze_count() > before
+            if failure == "serving":
+                raise RuntimeError("serving failed")
+    assert gc.get_freeze_count() <= before, "a failed lifespan left the startup heap frozen"

@@ -16,13 +16,33 @@ const yaml = require("js-yaml");
 
 const {
   createDesktopUpdater,
+  describeUpdateError,
   normalizeUpdateConfig,
   isUpdateSecurityError,
   UPDATE_MODES,
   UPDATES_UNAVAILABLE_IN_DEV,
 } = require("../src/desktop_updater");
 
+// electron-updater's own HTTP error type, resolved the way electron-updater loads it.
+const { createHttpError } = require(
+  require.resolve("builder-util-runtime", {
+    paths: [path.dirname(require.resolve("electron-updater/package.json"))],
+  }),
+);
+
 const PINNED_ORIGIN = "https://server.example";
+const CHALLENGE_PAGE =
+  "<!DOCTYPE html><html><head><title>Security Checkpoint</title>" +
+  '<script src="/challenge.js" integrity="sha512-c2lnbmF0dXJl"></script></head><body>' +
+  "<noscript>Enable JavaScript to continue</noscript><script>solveChallenge()</script></body></html>";
+
+/** The error electron-updater raises when the feed answers with an HTML error page. */
+function feedHttpError(statusCode, body = CHALLENGE_PAGE) {
+  return createHttpError(
+    { statusCode, statusMessage: "", headers: { "content-type": "text/html; charset=utf-8" } },
+    `method: GET url: https://updates.example/latest-mac.yml?noCache=1\n\nData:\n${body}\n`,
+  );
+}
 
 /**
  * Build a fully-faked updater plus handles for asserting on the injected deps.
@@ -31,6 +51,7 @@ const PINNED_ORIGIN = "https://server.example";
  * @param {Record<string, unknown>} [opts.settings] Initial persisted settings.
  * @param {boolean} [opts.isPackaged] Simulate a packaged build.
  * @param {boolean} [opts.forceDevUpdateConfig] Enable the development update config.
+ * @param {boolean} [opts.updatesEnabled] Whether this build may use the update feed.
  * @param {boolean} [opts.pinnedSender] Whether IPC calls count as trusted.
  * @param {Array<{response: number}>} [opts.dialogResponses] Queued dialog answers.
  * @param {() => string} [opts.getCurrentVersion] Display-version override.
@@ -39,6 +60,7 @@ function makeUpdater({
   settings = {},
   isPackaged = false,
   forceDevUpdateConfig = false,
+  updatesEnabled = true,
   pinnedSender = true,
   dialogResponses = [{ response: 1 }],
   getCurrentVersion,
@@ -110,6 +132,7 @@ function makeUpdater({
     pinnedOrigin: () => PINNED_ORIGIN,
     iconPath: "/icons/icon.png",
     forceDevUpdateConfig,
+    updatesEnabled,
     getCurrentVersion,
   };
 
@@ -166,6 +189,28 @@ describe("desktop_updater — pure helpers", () => {
     assert.equal(isUpdateSecurityError("sha512 mismatch"), true);
     assert.equal(isUpdateSecurityError("app is not signed"), true);
     assert.equal(isUpdateSecurityError("Cannot find latest.yml: 404"), false);
+  });
+
+  it("describes updater errors in one short line", () => {
+    assert.equal(
+      describeUpdateError(feedHttpError(429)),
+      "The update server returned HTTP 429 (Too Many Requests). Try again later.",
+    );
+    assert.equal(
+      describeUpdateError(feedHttpError(503)),
+      "The update server returned HTTP 503 (Service Unavailable). Try again later.",
+    );
+    assert.equal(
+      describeUpdateError(feedHttpError(403)),
+      "The update server returned HTTP 403 (Forbidden).",
+    );
+    assert.equal(
+      describeUpdateError(new Error("Cannot find latest.yml: 404\n    at Provider.request")),
+      "Cannot find latest.yml: 404",
+    );
+    const longLine = describeUpdateError(new Error(`Cannot parse update info: ${"x".repeat(500)}`));
+    assert.equal(longLine.length, 300);
+    assert.ok(longLine.endsWith("…"));
   });
 });
 
@@ -305,6 +350,29 @@ describe("desktop_updater — check errors", () => {
     await assert.rejects(h.updater.checkForUpdates({ manual: true }), /sha512/);
     assert.equal(h.updater.getStatus().state, "error-security");
   });
+
+  it("reports a blocked feed request by its HTTP status instead of the response page", async () => {
+    const h = makeUpdater({ forceDevUpdateConfig: true, settings: { update_mode: "manual" } });
+    h.updater.init();
+    const err = feedHttpError(429);
+    h.autoUpdater.checkForUpdates = () => {
+      h.autoUpdater.emit("error", err);
+      return Promise.reject(err);
+    };
+    const expected = "The update server returned HTTP 429 (Too Many Requests). Try again later.";
+
+    await assert.rejects(h.updater.checkForUpdates({ manual: true }), (rejection) => {
+      assert.equal(rejection.message, expected);
+      assert.equal(rejection.cause, err);
+      return true;
+    });
+    assert.deepEqual(plain(h.updater.getStatus()), { state: "idle", lastError: expected });
+
+    h.autoUpdater.emit("checking-for-update");
+    h.autoUpdater.checkForUpdates = () => Promise.reject(err);
+    await assert.rejects(h.updater.checkForUpdates({ manual: true }), { message: expected });
+    assert.deepEqual(plain(h.updater.getStatus()), { state: "idle", lastError: expected });
+  });
 });
 
 describe("desktop_updater — downloads", () => {
@@ -355,10 +423,27 @@ describe("desktop_updater — downloads", () => {
       state: "idle",
       lastError: "download interrupted",
     });
+
+    const err = feedHttpError(503);
+    h.autoUpdater.downloadUpdate = () => Promise.reject(err);
+    const expected = "The update server returned HTTP 503 (Service Unavailable). Try again later.";
+    await assert.rejects(h.updater.downloadUpdate(), (rejection) => {
+      assert.equal(rejection.message, expected);
+      assert.equal(rejection.cause, err);
+      return true;
+    });
+    assert.deepEqual(plain(h.updater.getStatus()), { state: "idle", lastError: expected });
   });
 });
 
 describe("desktop_updater — development update config gating", () => {
+  it("does not offer production updates to a packaged dev build", async () => {
+    const h = makeUpdater({ isPackaged: true, updatesEnabled: false });
+    h.updater.init();
+    assert.equal(h.calls.checkForUpdates ?? 0, 0);
+    await assert.rejects(h.updater.checkForUpdates({ manual: true }), /unavailable in development/);
+  });
+
   it("blocks manual paths when the feed is unavailable in development", async () => {
     const h = makeUpdater({ settings: { update_mode: "manual" } });
     h.updater.registerIpc();

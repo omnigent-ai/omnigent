@@ -37,16 +37,12 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
 from pathlib import Path
 
 import httpx
 import pytest
-import yaml
 
-from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR
-from tests._helpers.compat import apply_runner_env, compat_runner_cwd, runner_executable
-from tests.e2e.test_host_e2e import _wait_for_host_online
+from tests._helpers.host import isolated_host
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux"),
@@ -121,58 +117,128 @@ def test_host_daemon_idle_cpu_with_expensive_path(
     """
     inflated_path, path_root = _make_expensive_path()
 
-    omni_dir = tmp_path / ".omnigent"
-    omni_dir.mkdir(parents=True)
-    host_id = uuid.uuid4().hex
-    (omni_dir / "config.yaml").write_text(
-        yaml.safe_dump(
-            {"host": {"host_id": host_id, "name": f"e2e-host-idle-cpu-{uuid.uuid4().hex[:12]}"}},
-            default_flow_style=False,
-            sort_keys=True,
-        )
-    )
-    daemon_log = tmp_path / "host-daemon.log"
-    env = apply_runner_env(
-        {
-            **os.environ,
-            "HOME": str(tmp_path),
-            "PATH": inflated_path,
-            PROCESS_LOG_FILE_ENV_VAR: str(daemon_log),
-        }
-    )
-    with open(daemon_log, "w") as log_fh:
-        proc = subprocess.Popen(
-            [runner_executable(), "-m", "omnigent.host._daemon_entry", "--server", live_server],
-            env=env,
-            cwd=compat_runner_cwd(),
-            stdout=subprocess.DEVNULL,
-            stderr=log_fh,
-        )
     try:
-        # Startup itself probes harnesses over the slow PATH, so give the
-        # online wait headroom beyond the default 30s.
-        _wait_for_host_online(http_client, host_id, timeout=90.0)
-        time.sleep(_POST_CONNECT_SETTLE_S)
+        # Startup probes the slow PATH; keep the existing 90-second allowance.
+        with isolated_host(
+            tmp_path,
+            live_server,
+            env={"PATH": inflated_path},
+            ready=lambda host: host.wait_online(http_client, timeout=90),
+        ) as host:
+            proc = host.proc
+            time.sleep(_POST_CONNECT_SETTLE_S)
 
-        cpu_start = _cpu_seconds(proc.pid)
-        wall_start = time.monotonic()
-        time.sleep(_MEASURE_WINDOW_S)
-        cpu_end = _cpu_seconds(proc.pid)
-        wall_end = time.monotonic()
+            cpu_start = _cpu_seconds(proc.pid)
+            wall_start = time.monotonic()
+            time.sleep(_MEASURE_WINDOW_S)
+            cpu_end = _cpu_seconds(proc.pid)
+            wall_end = time.monotonic()
 
-        assert proc.poll() is None, "host daemon died during the idle measurement window"
-        cores = (cpu_end - cpu_start) / (wall_end - wall_start)
-        assert cores < _MAX_IDLE_CORES, (
-            f"connected-but-idle host daemon consumed {cores:.3f} cores over "
-            f"{wall_end - wall_start:.0f}s (limit {_MAX_IDLE_CORES}). The harness "
-            "readiness quick probe is rescanning PATH via shutil.which for every "
-            "unavailable harness on each 5s wakeup."
-        )
+            assert proc.poll() is None, "host daemon died during the idle measurement window"
+            cores = (cpu_end - cpu_start) / (wall_end - wall_start)
+            assert cores < _MAX_IDLE_CORES, (
+                f"connected-but-idle host daemon consumed {cores:.3f} cores over "
+                f"{wall_end - wall_start:.0f}s (limit {_MAX_IDLE_CORES}). The harness "
+                "readiness quick probe is rescanning PATH via shutil.which for every "
+                "unavailable harness on each 5s wakeup."
+            )
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=10)
         shutil.rmtree(path_root, ignore_errors=True)
+
+
+# Unrelated processes started before the reaper test. Listing the host's
+# children by scanning every process costs time per process on the machine.
+_UNRELATED_PROCESS_COUNT = 3000
+
+# Children the host inherits through its launcher and never waits on itself.
+_INHERITED_CHILD_COUNT = 3
+
+# With 3000 unrelated processes, a machine-wide child scan every 2 s measured
+# ~0.033 cores; reading only the host's own children measured ~0.001.
+_MAX_IDLE_CORES_ON_A_BUSY_MACHINE = 0.012
+
+# Launcher: fork children that exit shortly, then become the host daemon.
+_INHERITING_LAUNCHER = """
+import os, sys, time
+pids = []
+for _ in range(int(sys.argv[1])):
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(8)
+        os._exit(0)
+    pids.append(pid)
+with open(sys.argv[2], "w") as pid_file:
+    pid_file.write(" ".join(map(str, pids)))
+os.execv(sys.executable, [sys.executable, "-m", "omnigent.host._daemon_entry", *sys.argv[3:]])
+"""
+
+
+def _parent_and_state(pid: int) -> tuple[int, str] | None:
+    """Return ``(ppid, state)`` from /proc, or ``None`` once *pid* is gone."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return None
+    fields = stat[stat.rindex(")") + 2 :].split()
+    return int(fields[1]), fields[0]
+
+
+def test_host_daemon_reaps_orphans_without_scanning_every_process(
+    live_server: str,
+    http_client: httpx.Client,
+    tmp_path: Path,
+) -> None:
+    """An idle host on a busy machine still reaps its children, and stays idle.
+
+    The daemon inherits children it never waits on; once they exit, the 2 s
+    orphan sweep must reap them. Thousands of unrelated processes must not
+    make that sweep, or the idle daemon, measurably expensive.
+    """
+    pid_file = tmp_path / "inherited.pids"
+    unrelated: list[subprocess.Popen[bytes]] = []
+    try:
+        for _ in range(_UNRELATED_PROCESS_COUNT):
+            unrelated.append(
+                subprocess.Popen(
+                    ["sleep", "600"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL
+                )
+            )
+        with isolated_host(
+            tmp_path,
+            live_server,
+            command=[
+                sys.executable,
+                "-c",
+                _INHERITING_LAUNCHER,
+                str(_INHERITED_CHILD_COUNT),
+                str(pid_file),
+                "--server",
+                live_server,
+            ],
+            ready=lambda host: host.wait_online(http_client, timeout=90),
+        ) as host:
+            proc = host.proc
+            inherited = [int(pid) for pid in pid_file.read_text().split()]
+            deadline = time.monotonic() + 30
+            while unreaped := [
+                pid
+                for pid in inherited
+                if (found := _parent_and_state(pid)) is not None and found[0] == proc.pid
+            ]:
+                assert time.monotonic() < deadline, f"host never reaped its children {unreaped}"
+                time.sleep(0.5)
+
+            cpu_start = _cpu_seconds(proc.pid)
+            wall_start = time.monotonic()
+            time.sleep(_MEASURE_WINDOW_S)
+            cores = (_cpu_seconds(proc.pid) - cpu_start) / (time.monotonic() - wall_start)
+            assert proc.poll() is None, "host daemon died during the idle measurement window"
+            assert cores < _MAX_IDLE_CORES_ON_A_BUSY_MACHINE, (
+                f"idle host daemon used {cores:.3f} cores with {_UNRELATED_PROCESS_COUNT} "
+                "unrelated processes running; the orphan sweep scans every process."
+            )
+    finally:
+        for sleeper in unrelated:
+            sleeper.kill()
+        for sleeper in unrelated:
+            sleeper.wait()
