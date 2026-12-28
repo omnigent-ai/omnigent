@@ -7035,6 +7035,27 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         if harness == "claude-native":
             launch_key = "omnigent.claude_native.launch_permission_mode"
             assert live.labels.get(launch_key) == session.labels.get(launch_key)
+        assert live.terminal_launch_args != role_permission_args(harness, selected)
+        token = f"runner-{uuid.uuid4().hex}"
+        store.set_runner_id(session.id, token_bound_runner_id(token))
+        agent_response = await client.patch(
+            url,
+            json={picker: selected},
+            headers={
+                **HEADERS,
+                ORCHESTRATION_SOURCE_HEADER: session.id,
+                RUNNER_TUNNEL_TOKEN_HEADER: token,
+            },
+        )
+        assert agent_response.status_code == 200, agent_response.text
+        after_agent = store.get_conversation(session.id)
+        assert after_agent is not None
+        assert after_agent.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == selected
+        assert after_agent.terminal_launch_args == live.terminal_launch_args
+        assert (
+            json.loads(after_agent.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])["applied_mode"]
+            == json.loads(live.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])["applied_mode"]
+        )
         response = await client.patch(url, json={picker: selected}, headers=HEADERS)
         assert response.status_code == 200, response.text
         resumed = store.get_conversation(session.id)

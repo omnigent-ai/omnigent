@@ -6646,8 +6646,8 @@ def register_core_routes(
             and PROJECT_IDENTITY_LABEL_KEY in updated.labels
             and updated.parent_conversation_id is None
         ):
-            # Only the owner's switch is kept for the role's next start.
-            pin_for_restart = await asyncio.to_thread(
+            # Only a person's own picker switch survives restart, not an agent's.
+            pin_for_restart = not is_agent_connection(request) and await asyncio.to_thread(
                 _is_session_owner,
                 user_id,
                 updated,
