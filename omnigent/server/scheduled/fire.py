@@ -3961,9 +3961,9 @@ async def _refuse_timer_wake_without_host_here(
     if host is None:
         return ObservedManagedHost(host_id, None)
     if host.sandbox_provider is None:
-        if host_is_live(host):
+        if host_is_live(host, ttl_s=_host_launch.host_liveness_ttl_s()):
             raise elsewhere
-        raise _SessionUnreachableError(f"no runner can be reached or woken for session {conv.id}")
+        raise _SessionUnreachableError("The session's runner could not be reached or restarted.")
     if not _host_launch._deployment_is_sharded():
         return ObservedManagedHost(host_id, host)
     connected, observed = await observe_managed_host_connected_elsewhere(
