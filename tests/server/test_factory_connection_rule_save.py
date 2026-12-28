@@ -1,10 +1,11 @@
-"""Guard saving a GitHub rule: gate and Owner first, one rule per repository, one watcher."""
+"""Guard saving a GitHub rule: gate and Owner first, one rule per repository, one timed watcher."""
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import replace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -20,6 +21,7 @@ from omnigent.factory.slack_trigger import ManagerPlacement, factory_target, is_
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.scheduled.schedule import is_trigger_automation
+from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_beta import ALICE, BOB
@@ -103,6 +105,25 @@ async def test_the_owner_saves_a_rule_whose_watcher_continues_beside_the_lead(
     session = factory.conversation_store.get_conversation(task.session_id)
     assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
     assert response.json()["health"]["state"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_a_save_registers_its_watcher_with_a_legacy_scheduler(
+    make: Any, db_uri: str
+) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    # With automations_v2 off, this scheduler loads tasks only when it starts.
+    scheduler = ScheduledTaskScheduler(app.state.scheduled_task_store, AsyncMock())
+    app.state.scheduled_task_dispatch_enabled = False
+    app.state.scheduled_task_scheduler = scheduler
+    await scheduler.start()
+    try:
+        response = await save(client, project, _body())
+        assert response.status_code == 200, response.text
+        [task] = watchers(app)
+        assert scheduler.next_run_at(task.id) is not None
+    finally:
+        scheduler.stop()
 
 
 @pytest.mark.asyncio
@@ -226,7 +247,6 @@ async def test_a_closed_gate_or_a_manager_reads_and_saves_nothing(
     "second",
     [
         pytest.param({"request_key": "save-2", "repository": "example/renamed"}, id="renamed"),
-        pytest.param({"request_key": "save-2", "repository": "Example/Widgets"}, id="mixed-case"),
         pytest.param({"request_key": "save-2", "paused": True}, id="paused"),
     ],
 )

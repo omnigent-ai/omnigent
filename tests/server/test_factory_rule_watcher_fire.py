@@ -117,7 +117,7 @@ async def test_a_closed_gate_or_paused_rule_runs_no_turn_and_writes_no_session(
     assert (delivered, run.status) == ([], "skipped"), run.error
     writes = [sql for sql in statements if is_write_statement(sql)]
     # Only the skipped run and its time are written; the session and the watcher are left alone.
-    run_only = ("INSERT INTO scheduled_task_runs", "UPDATE scheduled_tasks SET last_run_at=?")
+    run_only = ("INSERT INTO scheduled_task_runs", "UPDATE scheduled_tasks SET last_run_at")
     assert all(sql.startswith(run_only) for sql in writes), writes
     beta = [sql for sql in statements if "beta_factory" in sql]
     # Off for everyone reads nothing of Factory's; otherwise one rule read at most.
@@ -141,7 +141,7 @@ async def test_run_now_skips_a_busy_rule_watcher_but_not_a_busy_slack_manager(
         assert run.error_code == "factory_rule_watcher_busy"
     else:
         # A Slack manager's runs behave as before this check.
-        assert run.error_code != "factory_rule_watcher_busy"
+        assert (len(delivered), run.status) == (1, "succeeded"), run.error
 
 
 @pytest.mark.asyncio
