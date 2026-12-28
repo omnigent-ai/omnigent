@@ -108,6 +108,10 @@ async def _drive_failed_launch(rig: ManagedReplicas) -> None:
             timeout=60,
         )
         assert snapshot["pending_inputs"] == []
+        # B can still show the message the launch never delivered.
+        assert [entry["content"] for entry in snapshot["failed_inputs"]] == [
+            [{"type": "input_text", "text": _PROMPT}]
+        ]
         errors = [item for item in snapshot["items"] if item["type"] == "error"]
         # The provider's own text stays server-side; the launch failure is named.
         assert any(
@@ -123,6 +127,6 @@ async def _drive_failed_launch(rig: ManagedReplicas) -> None:
             "data": {"role": "user", "content": [{"type": "input_text", "text": "still there?"}]},
         }
         late = await client.post(f"{rig.b}{path}/events", json=message)
-        # A failed launch doesn't hold new messages; they take the normal no-runner path.
-        assert late.status_code == 503, late.text
-        assert late.json()["error"]["code"] == "runner_unavailable", late.text
+        # A settled durable failure is terminal even without a local tracker.
+        assert late.status_code == 409, late.text
+        assert late.json()["error"]["code"] == "managed_launch_failed", late.text

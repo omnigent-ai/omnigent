@@ -133,6 +133,65 @@ def test_preset_from_thread_settings_maps_each_popup_choice(settings: dict, expe
     assert codex_permission_preset_from_thread_settings(settings) == expected
 
 
+# Sandbox policies captured from codex-cli 0.158.0. ``thread/resume`` reports
+# them as ``sandbox``; ``thread/settings/updated`` as ``sandboxPolicy``.
+_WORKSPACE_WRITE_SANDBOX = {
+    "type": "workspaceWrite",
+    "writableRoots": [],
+    "networkAccess": False,
+    "excludeTmpdirEnvVar": False,
+    "excludeSlashTmp": False,
+}
+_READ_ONLY_SANDBOX = {"type": "readOnly", "networkAccess": False}
+
+
+@pytest.mark.parametrize("sandbox_key", ["sandboxPolicy", "sandbox"])
+@pytest.mark.parametrize(
+    ("approval_policy", "reviewer", "sandbox", "expected"),
+    [
+        ("never", "user", _WORKSPACE_WRITE_SANDBOX, None),
+        ("never", "auto_review", _WORKSPACE_WRITE_SANDBOX, None),
+        ("untrusted", "auto_review", _WORKSPACE_WRITE_SANDBOX, None),
+        ("never", "user", _READ_ONLY_SANDBOX, "read-only"),
+        ("never", "user", {"type": "dangerFullAccess"}, "full-access"),
+        ("on-request", "user", _READ_ONLY_SANDBOX, "read-only"),
+    ],
+)
+def test_preset_from_thread_settings_follows_the_sandbox(
+    sandbox_key: str,
+    approval_policy: str,
+    reviewer: str,
+    sandbox: dict,
+    expected: str | None,
+) -> None:
+    """Full Access follows the sandbox; only an on-request policy maps to an approval preset."""
+    settings = {
+        "approvalPolicy": approval_policy,
+        "approvalsReviewer": reviewer,
+        sandbox_key: sandbox,
+        "activePermissionProfile": None,
+    }
+
+    assert codex_permission_preset_from_thread_settings(settings) == expected
+
+
+@pytest.mark.parametrize(
+    ("profile_id", "expected"),
+    [(":danger-full-access", "full-access"), (":read-only", "read-only"), (":workspace", None)],
+)
+def test_preset_from_thread_settings_reads_the_profile_without_a_sandbox(
+    profile_id: str, expected: str | None
+) -> None:
+    """Without a sandbox field, the permission profile decides a ``never`` policy's preset."""
+    settings = {
+        "approvalPolicy": "never",
+        "approvalsReviewer": "user",
+        "activePermissionProfile": {"id": profile_id, "extends": None},
+    }
+
+    assert codex_permission_preset_from_thread_settings(settings) == expected
+
+
 def test_preset_from_thread_settings_none_for_unmapped() -> None:
     """A non-mapping / custom payload resolves to None rather than guessing."""
     assert codex_permission_preset_from_thread_settings(None) is None
@@ -201,3 +260,44 @@ def test_permission_switch_confirmation_messages(message: str) -> None:
     """Both Codex confirmation spellings identify the selected label."""
     assert codex_permission_switch_confirmed(message, "Full Access")
     assert not codex_permission_switch_confirmed(message, "Read Only")
+
+
+# Captured from codex-cli 0.158.0 in a 44-column pane: the echo wraps unindented.
+_WRAPPED_APPROVE_FOR_ME_PANE = """\
+  Got an itch to fix a thing?
+
+• Permission selection requested: Approve
+for me
+
+
+
+› Ask Codex to do anything
+"""
+
+
+@pytest.mark.parametrize(
+    ("pane", "label"),
+    [
+        (_WRAPPED_APPROVE_FOR_ME_PANE, "Approve for me"),
+        ("• Permission selection\nrequested: Full Access\n", "Full Access"),
+        ("• Permissions updated to Approve for\nme   \n", "Approve for me"),
+    ],
+)
+def test_permission_switch_confirmation_wrapped_to_pane_width(pane: str, label: str) -> None:
+    """A narrow pane's wrapped echo still confirms the selected label."""
+    assert codex_permission_switch_confirmed(pane, label)
+    assert not codex_permission_switch_confirmed(pane, "Ask for approval")
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        "• Permission selection requested: Approve for me\n\n"
+        "• Permission selection requested: Full\nAccess\n",
+        "• Permission selection requested: Approve\n\nfor me\n",
+        "• Permission selection requested: Approve for me later\n",
+    ],
+)
+def test_permission_switch_unconfirmed_when_latest_echo_differs(pane: str) -> None:
+    """Only the latest echo counts, and it must end with the label."""
+    assert not codex_permission_switch_confirmed(pane, "Approve for me")

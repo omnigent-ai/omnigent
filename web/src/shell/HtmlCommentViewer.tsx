@@ -14,7 +14,7 @@ import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MessageSquarePlusIcon } from "lucide-react";
 import type { Comment } from "@/hooks/useComments";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment } from "@/hooks/usePermissions";
 import { useIsEmbedded } from "@/lib/embedded";
 import { getEmbedRoot, getOmnigentHtmlPreviewFrame } from "@/lib/host";
 import { randomUUID } from "@/lib/randomUUID";
@@ -33,6 +33,8 @@ import {
   nextHtmlPreviewZoom,
 } from "./htmlPreviewZoom";
 import { TruncatedBanner } from "./TruncatedBanner";
+import { getSelectionActionPosition } from "./selectionActionPosition";
+import { getSavedScrollTop, saveScrollTop } from "./useScrollRestore";
 
 // Force a file asset: a data: URL would be blocked by the embed's script-src CSP.
 const HTML_COMMENT_BRIDGE_RUNTIME_URL = new URL(
@@ -44,12 +46,15 @@ const ZOOM_BADGE_MS = 1_500;
 
 interface HtmlCommentViewerProps {
   conversationId: string;
+  /** Cache key for the preview's scroll offset (null disables persistence). */
+  scrollKey: string | null;
   /** Raw HTML source — rendered in the iframe and searched for comment anchors. */
   content: string;
   truncated: boolean;
   comments: Comment[];
   activeSelection: ActiveSelection | null;
   onSetActiveSelection: (sel: ActiveSelection | null) => void;
+  selectionActionContainer?: HTMLElement | null;
 }
 
 /** Floating "Add comment" button position + the resolved selection it commits. */
@@ -91,13 +96,15 @@ function activePayload(content: string, sel: ActiveSelection | null) {
 
 export function HtmlCommentViewer({
   conversationId,
+  scrollKey,
   content,
   truncated,
   comments,
   activeSelection,
   onSetActiveSelection,
+  selectionActionContainer,
 }: HtmlCommentViewerProps) {
-  const canEdit = useCanEdit(conversationId);
+  const canComment = useCanComment(conversationId);
   const isEmbedded = useIsEmbedded();
   const HtmlPreviewFrame = getOmnigentHtmlPreviewFrame();
   // Only the default srcdoc frame inherits the host CSP. Isolated host frames
@@ -105,8 +112,8 @@ export function HtmlCommentViewer({
   const loadBridgeExternally = isEmbedded && !HtmlPreviewFrame;
 
   // A fresh nonce + srcDoc per content load. The nonce key remounts either frame,
-  // which re-runs the bridge and (via the new nonce) re-establishes
-  // the channel — clearing any stale highlights from the previous content.
+  // re-running the bridge and clearing stale highlights; the frame reopens at the
+  // reader's saved offset for this file.
   const { nonce, srcDoc } = useMemo(() => {
     const n = genNonce();
     return {
@@ -115,9 +122,10 @@ export function HtmlCommentViewer({
         content,
         n,
         loadBridgeExternally ? HTML_COMMENT_BRIDGE_RUNTIME_URL : undefined,
+        scrollKey ? (getSavedScrollTop(scrollKey) ?? 0) : 0,
       ),
     };
-  }, [content, loadBridgeExternally]);
+  }, [content, loadBridgeExternally, scrollKey]);
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const portRef = useRef<MessagePort | null>(null);
@@ -164,6 +172,8 @@ export function HtmlCommentViewer({
   onSetActiveSelectionRef.current = onSetActiveSelection;
   const activeSelectionRef = useRef(activeSelection);
   activeSelectionRef.current = activeSelection;
+  const selectionActionContainerRef = useRef(selectionActionContainer);
+  selectionActionContainerRef.current = selectionActionContainer;
 
   const postState = () => {
     const port = portRef.current;
@@ -218,8 +228,11 @@ export function HtmlCommentViewer({
       // The frame reports unscaled coordinates; the zoom wrapper scales them.
       const scale = zoomRef.current;
       const anchor: FloatingAnchor = {
-        x: rect.left + msg.rect.left * scale,
-        y: rect.top + msg.rect.top * scale - 6,
+        ...getSelectionActionPosition(
+          rect.left + msg.rect.left * scale,
+          rect.top + msg.rect.top * scale - 6,
+          selectionActionContainerRef.current,
+        ),
         start_index: offsets?.start_index ?? 0,
         end_index: offsets?.end_index ?? 0,
         anchor_content: msg.text,
@@ -252,6 +265,9 @@ export function HtmlCommentViewer({
       setZoomBadgeVisible(true);
       if (zoomBadgeTimerRef.current !== null) clearTimeout(zoomBadgeTimerRef.current);
       zoomBadgeTimerRef.current = setTimeout(() => setZoomBadgeVisible(false), ZOOM_BADGE_MS);
+    } else if (msg.type === BRIDGE_MSG.scroll) {
+      // A new scrollKey also changes the nonce, so this closure's key is the sender's.
+      if (scrollKey) saveScrollTop(scrollKey, msg.top);
     }
   };
 
@@ -350,12 +366,12 @@ export function HtmlCommentViewer({
       </div>
       {floating &&
         !floating.awaitingReflow &&
-        canEdit &&
+        canComment &&
         createPortal(
           <button
             data-add-comment-btn
             type="button"
-            className={`fixed z-50 ${ADD_COMMENT_BUTTON_CLASS_NAME}`}
+            className={`${selectionActionContainer ? "absolute" : "fixed"} z-50 ${ADD_COMMENT_BUTTON_CLASS_NAME}`}
             style={{ left: floating.x, top: floating.y, transform: "translateY(-100%)" }}
             onClick={() => {
               onSetActiveSelection({
@@ -369,7 +385,7 @@ export function HtmlCommentViewer({
             <MessageSquarePlusIcon className="size-3.5" />
             Add comment
           </button>,
-          getEmbedRoot() ?? document.body,
+          selectionActionContainer ?? getEmbedRoot() ?? document.body,
         )}
     </div>
   );

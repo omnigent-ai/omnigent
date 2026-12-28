@@ -24,6 +24,7 @@
  *   is remembered per server so coming back to `/canvas` reopens it.
  */
 
+import { DocumentTitle, joinTitle } from "@/lib/documentTitle";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   applyNodeChanges,
@@ -71,10 +72,13 @@ import { SessionCard, type SessionCardNode } from "@/canvas/SessionCard";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useProjects, type Conversation, type ProjectSummary } from "@/hooks/useConversations";
+import { useHosts } from "@/hooks/useHosts";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useOmnigentAnalytics } from "@/lib/analytics";
+import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { projectLeadLandingPath } from "@/projectHome/projectHomeNavigation";
 import { NewProjectButton } from "@/shell/NewProjectButton";
 import { ProjectRowIcon } from "@/shell/ProjectPicker";
 
@@ -90,9 +94,9 @@ const RESIZE_REFIT_DELAY_MS = 100;
 const EMPTY_PROJECTS: ProjectSummary[] = [];
 
 const TAB_CLASS =
-  "flex h-7 max-w-[200px] shrink-0 items-center gap-1.5 rounded-md px-2.5 text-ui text-muted-foreground transition-colors hover:bg-muted hover:text-foreground aria-selected:bg-brand-accent/10 aria-selected:text-foreground";
+  "flex h-7 mobile-touch-target mobile-app:h-auto max-w-[200px] shrink-0 items-center gap-1.5 rounded-md px-2.5 text-ui text-muted-foreground transition-colors hover:bg-muted hover:text-foreground aria-selected:bg-brand-accent/10 aria-selected:text-foreground";
 const CONTROL_CLASS =
-  "flex size-7 items-center justify-center rounded-md border bg-card text-muted-foreground shadow-sm transition-colors hover:bg-accent hover:text-accent-foreground";
+  "flex size-7 mobile-touch-target items-center justify-center rounded-md border bg-card text-muted-foreground shadow-sm transition-colors hover:bg-accent hover:text-accent-foreground";
 
 function sessionCountLabel(count: number): string {
   return count === 1 ? "1 session" : `${count} sessions`;
@@ -150,6 +154,7 @@ function CanvasControls({
 
 function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | null }) {
   const navigate = useNavigate();
+  const projectKanban = useProjectKanbanEnabled();
   const [searchParams, setSearchParams] = useSearchParams();
   const { trackClick } = useOmnigentAnalytics();
   const { fitView, getViewport, setViewport } = useReactFlow();
@@ -157,6 +162,8 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
   const { sessions, loaded, loadingMore, networkConfirmed, error, refresh } = useCanvasSessions();
   const projectsQuery = useProjects();
   const projects = projectsQuery.data ?? EMPTY_PROJECTS;
+  const { data: hosts = [], isLoading: hostsLoading } = useHosts();
+  const defaultProjectHostId = hosts.find((host) => host.status === "online")?.host_id ?? null;
 
   const [nodes, setNodes] = useState<SessionCardNode[]>([]);
   // The URL names the canvas; without it, reopen the viewer's last selection
@@ -204,6 +211,10 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
   const activeProject = useMemo(
     () => projects.find((project) => projectCanvasId(project) === activeCanvas) ?? null,
     [projects, activeCanvas],
+  );
+  // An open conversation titles the tab while the canvas stays mounted beside it.
+  const tabTitle = !selectedSessionId && (
+    <DocumentTitle title={joinTitle(activeProject?.name, "Canvas")} />
   );
 
   const persist = useCallback(
@@ -546,6 +557,7 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
   if (!loaded) {
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center" data-testid="canvas-page">
+        {tabTitle}
         {error ? (
           <div role="alert" className="flex flex-col items-center gap-2 p-6 text-center">
             <TriangleAlertIcon aria-hidden className="size-5 text-muted-foreground" />
@@ -583,6 +595,7 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
         paddingBottom: "var(--omnigent-inset-bottom)",
       }}
     >
+      {tabTitle}
       {/* Keep the mobile menu's space reserved while the sidebar overlays it. */}
       <header className="canvas-page-heading flex items-start justify-between gap-4 px-6 pt-2 max-md:pt-3 max-md:pl-16">
         <div>
@@ -626,8 +639,13 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
           })}
         </div>
         <NewProjectButton
-          onCreated={(name) => {
-            pendingProjectNameRef.current = name;
+          hostId={defaultProjectHostId}
+          hosts={hosts}
+          hostsLoading={hostsLoading}
+          onCreated={(name, { id, factory, leadSessionId }) => {
+            const path = factory && projectLeadLandingPath(name, id, leadSessionId, projectKanban);
+            if (path) void navigate(path);
+            else pendingProjectNameRef.current = name;
           }}
         />
       </nav>

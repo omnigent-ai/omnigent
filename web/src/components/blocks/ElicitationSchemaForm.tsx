@@ -26,7 +26,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
 /** One value MCP allows in an ``ElicitResult.content`` map. */
-export type ElicitValue = string | number | boolean;
+export type ElicitValue = string | number | boolean | string[];
 
 /** The answers gathered from the form, keyed by property name. */
 export type ElicitationAnswers = Record<string, ElicitValue>;
@@ -42,6 +42,14 @@ interface SchemaProperty {
   default?: unknown;
   title?: string;
   description?: string;
+  oneOf?: unknown[];
+  items?: { type?: string; enum?: unknown[]; enumNames?: unknown[]; anyOf?: unknown[] };
+  minItems?: number;
+  maxItems?: number;
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  maximum?: number;
 }
 
 /** A property paired with the name it is keyed under. */
@@ -94,8 +102,13 @@ export function schemaFields(schema: Record<string, unknown> | null | undefined)
 function initialValue(field: SchemaField): ElicitValue | undefined {
   const { prop } = field;
   if (prop.default !== undefined && isElicitValue(prop.default)) return prop.default;
-  if (prop.type === "boolean") return undefined;
-  return "";
+  if (
+    prop.type === "array" &&
+    field.required &&
+    !(typeof prop.minItems === "number" && prop.minItems > 0)
+  )
+    return [];
+  return undefined;
 }
 
 /**
@@ -110,12 +123,35 @@ function asText(value: unknown): string {
 
 /** True when a value is one of the primitives MCP allows in ``content``. */
 function isElicitValue(value: unknown): value is ElicitValue {
-  return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+  return (
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean" ||
+    (Array.isArray(value) && value.every((item) => typeof item === "string"))
+  );
+}
+
+/** A multi-select's string enum, or no options for an unsupported schema. */
+function arrayOptions(prop: SchemaProperty): string[] {
+  if (prop.type !== "array") return [];
+  if (Array.isArray(prop.items?.enum)) {
+    return prop.items.enum.filter((value): value is string => typeof value === "string");
+  }
+  return titledOptions(prop.items?.anyOf).map((option) => option.value);
+}
+
+function titledOptions(choices: unknown): { value: string; label: string }[] {
+  if (!Array.isArray(choices)) return [];
+  return choices.flatMap((choice: unknown) => {
+    if (!choice || typeof choice !== "object") return [];
+    const { const: value, title } = choice as { const?: unknown; title?: unknown };
+    return typeof value === "string" && typeof title === "string" ? [{ value, label: title }] : [];
+  });
 }
 
 /** The enum members of a property, as strings, or an empty array. */
 function enumValues(prop: SchemaProperty): string[] {
-  if (!Array.isArray(prop.enum)) return [];
+  if (!Array.isArray(prop.enum)) return titledOptions(prop.oneOf).map((option) => option.value);
   return prop.enum
     .filter((v): v is string => typeof v === "string" || typeof v === "number")
     .map(String);
@@ -129,6 +165,8 @@ function enumValues(prop: SchemaProperty): string[] {
  * server's internal spelling in front of a person.
  */
 export function enumLabel(prop: SchemaProperty, index: number, value: string): string {
+  const titled = titledOptions(prop.oneOf);
+  if (titled.length) return titled.find((option) => option.value === value)?.label ?? value;
   const names = prop.enumNames;
   if (!Array.isArray(names)) return value;
   const name = names[index];
@@ -138,12 +176,34 @@ export function enumLabel(prop: SchemaProperty, index: number, value: string): s
 /**
  * Whether every required field has an answer.
  *
- * A boolean is always answered — false is a real answer to "should I force
- * push?" — so only text-shaped fields can be blank.
+ * A value must be present for each required field and satisfy its supported
+ * type constraints. False, zero and an explicit empty string are values.
  */
 export function isComplete(fields: SchemaField[], answers: ElicitationDraft): boolean {
   return fields.every((field) => {
     const value = answers[field.name];
+    if (field.prop.type === "array") {
+      if (value === undefined) return !field.required;
+      if (!Array.isArray(value)) return false;
+      const options = arrayOptions(field.prop);
+      if (!options.length || value.some((item) => !options.includes(item))) return false;
+      if (typeof field.prop.minItems === "number" && value.length < field.prop.minItems)
+        return false;
+      if (typeof field.prop.maxItems === "number" && value.length > field.prop.maxItems)
+        return false;
+      return true;
+    }
+    if (value === undefined) return !field.required;
+    if (field.prop.type === "string" && typeof value === "string") {
+      const { enum: choices, minLength, maxLength, oneOf } = field.prop;
+      if (Array.isArray(choices) && !choices.includes(value)) return false;
+      if (Array.isArray(oneOf) && !titledOptions(oneOf).some((option) => option.value === value))
+        return false;
+      const length = Array.from(value).length;
+      if (typeof minLength === "number" && length < minLength) return false;
+      if (typeof maxLength === "number" && length > maxLength) return false;
+      return true;
+    }
     if (typeof value === "boolean") return true;
     const blank = value === undefined || String(value).trim().length === 0;
     // An optional field may be left alone, but not filled in wrongly: dropping
@@ -168,25 +228,32 @@ function numberOrNull(field: SchemaField, value: ElicitValue): number | null {
   const parsed = Number(String(value));
   if (!Number.isFinite(parsed)) return null;
   if (type === "integer" && !Number.isInteger(parsed)) return null;
+  if (typeof field.prop.minimum === "number" && parsed < field.prop.minimum) return null;
+  if (typeof field.prop.maximum === "number" && parsed > field.prop.maximum) return null;
   return parsed;
 }
 
 /**
- * Drop blank optional fields and coerce numbers before submitting.
- *
- * An untouched optional text field would otherwise send ``""``, which reads
- * to the server as "answered, with nothing" rather than "not answered".
+ * Omit untouched fields and coerce numbers before submitting.
  */
 export function toContent(fields: SchemaField[], answers: ElicitationDraft): ElicitationAnswers {
   const content: ElicitationAnswers = {};
   for (const field of fields) {
     const value = answers[field.name];
     if (value === undefined) continue;
+    if (Array.isArray(value)) {
+      content[field.name] = value;
+      continue;
+    }
     if (typeof value === "boolean") {
       content[field.name] = value;
       continue;
     }
     const text = String(value);
+    if (field.prop.type === "string") {
+      content[field.name] = text;
+      continue;
+    }
     if (text.trim().length === 0) continue;
     const numeric = field.prop.type === "number" || field.prop.type === "integer";
     if (numeric) {
@@ -218,7 +285,7 @@ export function ElicitationSchemaForm({ fields, onSubmit, onReject }: Elicitatio
   const [answers, setAnswers] = useState<ElicitationDraft>(() =>
     Object.fromEntries(fields.map((field) => [field.name, initialValue(field)])),
   );
-  const set = (name: string, value: ElicitValue) =>
+  const set = (name: string, value: ElicitValue | undefined) =>
     setAnswers((prev) => ({ ...prev, [name]: value }));
   // Two pending cards can both ask for "branch"; a bare field name would give
   // them the same DOM id and point every label at the first card's input.
@@ -237,28 +304,64 @@ export function ElicitationSchemaForm({ fields, onSubmit, onReject }: Elicitatio
         const describedBy = asText(prop.description) ? `${controlId}-description` : undefined;
         return (
           <div key={name} className="flex flex-col gap-1" data-testid={`elicit-field-${name}`}>
-            <label htmlFor={controlId} className="text-ui text-foreground">
-              {label}
-              {required && <span className="ml-1 text-muted-foreground">*</span>}
-            </label>
+            {prop.type === "array" ? (
+              <span className="text-ui text-foreground">
+                {label}
+                {required && " *"}
+              </span>
+            ) : (
+              <label htmlFor={controlId} className="text-ui text-foreground">
+                {label}
+                {required && <span className="ml-1 text-muted-foreground">*</span>}
+              </label>
+            )}
             {description && (
               <span id={describedBy} className="text-sm text-muted-foreground">
                 {description}
               </span>
             )}
-            {options.length > 0 ? (
+            {prop.type === "array" && arrayOptions(prop).length > 0 ? (
+              <fieldset
+                id={controlId}
+                aria-label={label}
+                aria-required={required}
+                aria-describedby={describedBy}
+              >
+                {arrayOptions(prop).map((option, index) => (
+                  <label key={option} className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={Array.isArray(value) && value.includes(option)}
+                      onChange={(event) => {
+                        const selected = Array.isArray(value) ? value : [];
+                        set(
+                          name,
+                          event.target.checked
+                            ? [...selected, option]
+                            : selected.filter((item) => item !== option),
+                        );
+                      }}
+                    />
+                    {titledOptions(prop.items?.anyOf).find((item) => item.value === option)
+                      ?.label ?? enumLabel(prop.items ?? {}, index, option)}
+                  </label>
+                ))}
+              </fieldset>
+            ) : options.length > 0 ? (
               <select
                 id={controlId}
                 className="rounded border bg-background px-2 py-1 text-ui text-foreground"
                 required={required}
                 aria-required={required}
                 aria-describedby={describedBy}
-                value={String(value ?? "")}
-                onChange={(e) => set(name, e.target.value)}
+                value={value === undefined ? "" : `value:${String(value)}`}
+                onChange={(e) =>
+                  set(name, e.target.value === "" ? undefined : e.target.value.slice(6))
+                }
               >
                 <option value="">Choose…</option>
                 {options.map((option, index) => (
-                  <option key={option} value={option}>
+                  <option key={option} value={`value:${option}`}>
                     {enumLabel(prop, index, option)}
                   </option>
                 ))}

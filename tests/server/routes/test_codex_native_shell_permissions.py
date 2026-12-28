@@ -40,12 +40,22 @@ _SOURCE_IDS = {
 
 
 class _ShellPermissionStore(_StubPermissionStore):
+    get_direct = _StubPermissionStore.get
+
     def list_for_session(
-        self, session_id: str, *, limit: int
-    ) -> tuple[list[SessionPermission], None]:
-        return [grant for grant in self._grants.values() if grant.conversation_id == session_id][
-            :limit
-        ], None
+        self, session_id: str, *, limit: int = 100, after_user_id: str | None = None
+    ) -> tuple[list[SessionPermission], str | None]:
+        grants = sorted(
+            (
+                grant
+                for grant in self._grants.values()
+                if grant.conversation_id == session_id
+                and (after_user_id is None or grant.user_id > after_user_id)
+            ),
+            key=lambda grant: grant.user_id,
+        )
+        page = grants[:limit]
+        return page, page[-1].user_id if len(grants) > limit else None
 
 
 class _ShellRunnerClient(_FakeRunnerClient):
@@ -97,7 +107,9 @@ async def codex_client(
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
         permission_store=permissions,
     )
-    app.state.feature_flags = FeatureFlags(frozenset({Feature.SESSION_ORCHESTRATION}))
+    app.state.feature_flags = FeatureFlags(
+        frozenset({Feature.SESSION_ORCHESTRATION, Feature.PEER_SESSION_MESSAGING})
+    )
     pending_inputs.reset_for_tests()
     try:
         async with httpx.AsyncClient(
@@ -227,7 +239,7 @@ async def test_codex_model_message_does_not_forward_caller_shell_authorization(
 
 @pytest.mark.parametrize("caller", ["owner", "editor"])
 @pytest.mark.parametrize("message", ["Review this code", "!printf automated"])
-async def test_codex_automated_message_requires_target_ownership_and_stays_model_input(
+async def test_codex_automated_message_requires_target_access_and_stays_model_input(
     codex_client: tuple[httpx.AsyncClient, _ShellRunnerClient, Conversation],
     caller: str,
     message: str,
@@ -244,11 +256,7 @@ async def test_codex_automated_message_requires_target_ownership_and_stays_model
             CODEX_SHELL_AUTHORIZED_HEADER: "1",
         },
     )
-    if caller == "editor":
-        assert response.status_code == 403, response.text
-        assert runner.calls == []
-        assert pending_inputs.snapshot_for(_SESSION_ID) == []
-        return
+    # Edit access to the target is enough to send; ownership is not required.
     assert response.status_code == 202, response.text
     messages = [payload for path, payload in runner.post_json_calls if path == _EVENT_PATH]
     assert len(messages) == 1

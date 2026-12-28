@@ -14,6 +14,7 @@ import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { RefObject } from "react";
+import { REVEAL_DECORATION_SPEC } from "./TipTapRevealDecoration";
 import { SOFT_BREAK_NODE } from "./TipTapSoftBreak";
 
 export const searchDecorationKey = new PluginKey<DecorationSet>("searchDecoration");
@@ -106,26 +107,34 @@ export function findMatches(doc: ProseMirrorNode, query: string): { from: number
   const haystack = lowerPreservingLength(text);
 
   const matches: { from: number; to: number }[] = [];
+  let segmentIndex = 0;
   let idx = haystack.indexOf(q);
   while (idx !== -1) {
     const start = idx;
     const end = idx + q.length;
     idx = haystack.indexOf(q, end);
 
-    // Locate the segments the match starts and ends in. A match that touches a
-    // separator run spans a block boundary and is skipped.
+    // Non-overlapping matches arrive in order, so consumed segments are never
+    // needed again. Keep the final segment for another match inside it.
     let touchesSeparator = false;
     let first: VisibleSegment | undefined;
     let last: VisibleSegment | undefined;
-    for (const seg of segments) {
+    while (segmentIndex < segments.length) {
+      const seg = segments[segmentIndex];
       const segEnd = seg.visibleFrom + seg.text.length;
-      if (segEnd <= start || seg.visibleFrom >= end) continue; // no overlap
+      if (segEnd <= start) {
+        segmentIndex += 1;
+        continue;
+      }
+      if (seg.visibleFrom >= end) break;
       if (seg.separator) {
         touchesSeparator = true;
         break;
       }
       if (!first) first = seg;
       last = seg;
+      if (segEnd >= end) break;
+      segmentIndex += 1;
     }
     if (touchesSeparator || !first || !last) continue;
 
@@ -146,9 +155,12 @@ function buildDecorations(
   if (matches.length === 0) return DecorationSet.empty;
   const current = ((state.currentIndex % matches.length) + matches.length) % matches.length;
   const decos = matches.map((m, i) =>
-    Decoration.inline(m.from, m.to, {
-      class: i === current ? "md-search-match md-search-match-current" : "md-search-match",
-    }),
+    Decoration.inline(
+      m.from,
+      m.to,
+      { class: i === current ? "md-search-match md-search-match-current" : "md-search-match" },
+      i === current ? REVEAL_DECORATION_SPEC : undefined,
+    ),
   );
   return DecorationSet.create(doc, decos);
 }

@@ -84,3 +84,153 @@ def test_transport_failure_retry_uses_jitter(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(http_retry.random, "uniform", lambda low, high: high / 2)
 
     assert http_retry.jittered_retry_delay(None, backoff=2.0, max_delay=10.0) == 3.0
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        pytest.param(
+            '{"code":"rate_limited","limit":"ws_messages","retry_after_s":5}',
+            (True, 5.0),
+            id="int",
+        ),
+        pytest.param('{"code":"load_shed","retry_after_s":2.5}', (True, 2.5), id="float"),
+        pytest.param('{"code":"rate_limited"}', (True, None), id="no-hint"),
+        pytest.param('{"retry_after_s":0}', (True, None), id="zero"),
+        pytest.param('{"retry_after_s":true}', (True, None), id="bool"),
+        pytest.param('{"code":"rate_limited","retry_after_s":"5"}', (True, None), id="string"),
+        pytest.param('{"code":"other"}', (False, None), id="other-code"),
+        pytest.param("[5]", (False, None), id="not-an-object"),
+        pytest.param("hello timeout", (False, None), id="plain-text"),
+        pytest.param(None, (False, None), id="missing"),
+    ],
+)
+def test_rate_limit_close_hint(reason: str | None, expected: tuple[bool, float | None]) -> None:
+    """Only the server's JSON rate-limit reason marks a 1013 close as a limit."""
+    assert http_retry.rate_limit_close_hint(reason) == expected
+
+
+@pytest.mark.parametrize(
+    ("header", "backoff", "random_value", "expected"),
+    [
+        pytest.param("6", 1.0, 0.0, 6.0, id="hint-floor"),
+        pytest.param("6", 1.0, 1.0, 7.2, id="hint-plus-20-percent"),
+        pytest.param("999", 1.0, 0.0, 120.0, id="hint-capped"),
+        pytest.param("1", 8.0, 0.0, 4.0, id="backoff-above-a-short-hint"),
+        pytest.param(None, 4.0, 0.0, 2.0, id="no-hint-half"),
+        pytest.param(None, 4.0, 1.0, 4.0, id="no-hint-full"),
+        pytest.param("soon", 4.0, 1.0, 4.0, id="malformed-hint"),
+    ],
+)
+def test_retry_wait_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+    header: str | None,
+    backoff: float,
+    random_value: float,
+    expected: float,
+) -> None:
+    """Half to all of the step, but never less than a bounded Retry-After plus up to 20%."""
+    monkeypatch.setattr(http_retry.random, "random", lambda: random_value)
+    response = httpx.Response(429, headers={} if header is None else {"Retry-After": header})
+
+    assert http_retry.retry_wait_seconds(response, backoff=backoff) == pytest.approx(expected)
+
+
+def test_retry_wait_seconds_without_a_response_uses_the_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transport failure has no hint, so only the jittered backoff applies."""
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.5)
+
+    assert http_retry.retry_wait_seconds(None, backoff=2.0) == pytest.approx(1.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("statuses", "retry_after", "expected_sleeps", "expected_status"),
+    [
+        pytest.param([429, 429, 429, 200], "1", [1.0, 1.0, 2.0], 200, id="short-hint"),
+        pytest.param(
+            [429] * 9, "1", [1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 28.0], 429, id="budget-spent"
+        ),
+        pytest.param(
+            [429] * 7 + [200], "1", [1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 28.0], 200, id="lifts-at-end"
+        ),
+        pytest.param([429, 200], "90", [], 429, id="hint-past-budget"),
+    ],
+)
+async def test_wait_out_rate_limits(
+    monkeypatch: pytest.MonkeyPatch,
+    statuses: list[int],
+    retry_after: str,
+    expected_sleeps: list[float],
+    expected_status: int,
+) -> None:
+    """Resends wait at least the hint as the backoff grows; the last goes as the budget ends."""
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(http_retry, "_sleep", _sleep)
+    pending = iter(statuses)
+
+    async def _send() -> httpx.Response:
+        return httpx.Response(next(pending), headers={"Retry-After": retry_after})
+
+    response = await http_retry.wait_out_rate_limits(_send)
+
+    assert sleeps == expected_sleeps
+    assert response.status_code == expected_status
+
+
+@pytest.mark.asyncio
+async def test_wait_out_rate_limits_waits_a_long_hint_in_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Retry-After the budget allows is waited in full, even past the default hint cap."""
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
+    now = [0.0]
+    sends: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        now[0] += delay
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(http_retry, "_sleep", _sleep)
+    pending = iter([429, 200])
+
+    async def _send() -> httpx.Response:
+        sends.append(now[0])
+        return httpx.Response(next(pending), headers={"Retry-After": "180"})
+
+    response = await http_retry.wait_out_rate_limits(_send, budget_s=300.0)
+
+    assert sends == [0.0, 180.0]
+    assert response.status_code == 200
+
+
+def test_rate_limit_gate_backs_off_across_requests_until_a_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each 429 doubles one shared backoff up to its cap; only a success restarts it."""
+    monkeypatch.setattr(http_retry.random, "random", lambda: 1.0)
+    now = [100.0]
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    gate = http_retry.RateLimitGate(base_s=1.0, max_s=8.0)
+    limited = httpx.Response(429)
+
+    assert [gate.record_rate_limit(limited) for _ in range(5)] == [1.0, 2.0, 4.0, 8.0, 8.0]
+    assert gate.remaining_s() == pytest.approx(8.0)
+    now[0] += 8.0
+    assert gate.remaining_s() == 0.0
+    # Still rate limited: the next 429 keeps the capped step rather than starting over.
+    assert gate.record_rate_limit(limited) == 8.0
+    gate.reset()
+    # After a success the backoff starts over, but a hint is still a floor.
+    hinted = httpx.Response(429, headers={"Retry-After": "3"})
+    assert gate.record_rate_limit(hinted) == pytest.approx(3.6)

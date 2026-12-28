@@ -1,4 +1,4 @@
-"""Runner event ingestion across a real server tunnel and a lost ACK."""
+"""Guard runner event delivery, replay, authorization and database query budgets."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import pytest
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
 
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runner.transports.ws_tunnel.event_delivery import (
     RunnerEventDispatcher,
     TunnelEventClient,
@@ -17,12 +18,20 @@ from omnigent.runner.transports.ws_tunnel.event_delivery import (
 from omnigent.runner.transports.ws_tunnel.frames import (
     EVENT_INGEST_CAPABILITY,
     EventAckFrame,
+    EventBatchFrame,
     EventReadyFrame,
     HelloFrame,
     decode_frame,
     encode_frame,
 )
+from omnigent.runtime import session_stream
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.app import create_app
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import create_test_agent
 
@@ -42,8 +51,9 @@ _ITEM = {
 }
 
 
-async def _connect(app: FastAPI) -> ApplicationCommunicator:
-    path = f"/v1/runners/{_RUNNER_ID}/tunnel"
+async def _connect(app: FastAPI, token: str | None = None) -> ApplicationCommunicator:
+    runner_id = token_bound_runner_id(token) if token else _RUNNER_ID
+    path = f"/v1/runners/{runner_id}/tunnel"
     comm = ApplicationCommunicator(
         app,
         {
@@ -53,7 +63,9 @@ async def _connect(app: FastAPI) -> ApplicationCommunicator:
             "path": path,
             "raw_path": path.encode(),
             "query_string": b"",
-            "headers": [],
+            "headers": [(RUNNER_TUNNEL_TOKEN_HEADER.lower().encode(), token.encode())]
+            if token
+            else [],
             "client": ("127.0.0.1", 50000),
             "server": ("testserver", 80),
             "subprotocols": [],
@@ -93,19 +105,36 @@ async def _close(comm: ApplicationCommunicator) -> None:
         await comm.wait(timeout=budget(2.0))
 
 
+@pytest.mark.parametrize("factory", [False, True])
 async def test_lost_ack_replays_without_duplicate_item(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
+    factory: bool,
+    tmp_path,
 ) -> None:
     agent = await create_test_agent(client)
     created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
     assert created.status_code == 201
     session_id = created.json()["id"]
-    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, _RUNNER_ID)
+    token = "local-runner-token" if factory else None
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.set_runner_id(session_id, token_bound_runner_id(token) if token else _RUNNER_ID)
+    if factory:
+        artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+        app = create_app(
+            conversation_store=store,
+            agent_store=app.state.agent_store,
+            file_store=SqlAlchemyFileStore(db_uri),
+            artifact_store=artifact_store,
+            agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+            runner_tunnel_tokens=frozenset({"remote-runner-token"}),
+        )
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        store.set_conversation_project(session_id, "a" * 32)
 
     dispatcher = RunnerEventDispatcher()
-    first = await _connect(app)
+    first = await _connect(app, token)
     first_open = True
     second: ApplicationCommunicator | None = None
     posting: asyncio.Task[httpx.Response] | None = None
@@ -131,7 +160,7 @@ async def test_lost_ack_replays_without_duplicate_item(
             await _close(first)
             first_open = False
 
-            second = await _connect(app)
+            second = await _connect(app, token)
 
             async def second_send(text: str) -> None:
                 assert second is not None
@@ -160,10 +189,12 @@ async def test_lost_ack_replays_without_duplicate_item(
     assert [item["content"][0]["text"] for item in items] == ["recovered after restart"]
 
 
+@pytest.mark.parametrize("factory", [False, True])
 async def test_events_from_a_runner_the_session_moved_off_are_dropped_and_acknowledged(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
+    factory: bool,
 ) -> None:
     """A superseded runner's late item is acknowledged, so its forwarder posts no failure."""
     agent = await create_test_agent(client)
@@ -173,8 +204,12 @@ async def test_events_from_a_runner_the_session_moved_off_are_dropped_and_acknow
     # The session now belongs to a replacement runner; the tunnel below is the old one.
     assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, "runner-replacement")
 
+    token = "superseded-runner" if factory else None
+    if factory:
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(session_id, "a" * 32)
     dispatcher = RunnerEventDispatcher()
-    comm = await _connect(app)
+    comm = await _connect(app, token)
     posting: asyncio.Task[httpx.Response] | None = None
     try:
 
@@ -314,3 +349,108 @@ async def test_numbered_items_survive_tunnel_disconnect_stages(
         numbers.extend(int(item["content"][0]["text"]) for item in items.json()["data"])
     assert len(numbers) == 1000
     assert sorted(numbers) == list(range(1, 1001))
+
+
+@pytest.mark.parametrize("split_run", [False, True])
+async def test_http_delta_runs_have_a_fixed_read_budget(
+    auth_client: httpx.AsyncClient, db_uri: str, split_run: bool
+) -> None:
+    # Guard authorization fan-out across mixed deltas and non-delta boundaries.
+    agent = await create_test_agent(auth_client)
+    created = await auth_client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201
+    session_id = created.json()["id"]
+    path = f"/v1/sessions/{session_id}/events"
+    kinds = [
+        "external_output_text_delta",
+        "external_output_reasoning_delta",
+        "external_tool_output_delta",
+    ]
+    events = [
+        {"type": kinds[i % 3], "data": {"delta": str(i), "call_id": "call-live"}} for i in range(9)
+    ]
+    # Warm the existing permission cache, whose cost is separate from session hydration.
+    assert (await auth_client.post(path, json=events[0])).status_code == 202
+    if split_run:
+        events.insert(4, {"type": "external_session_interrupted", "data": {}})
+    stream = session_stream.subscribe(session_id, ready_event={"type": "session.heartbeat"})
+    await anext(stream)
+    try:
+        with recorded_statements(db_uri) as statements:
+            response = await auth_client.post(path, json=events)
+        assert response.status_code == 202, response.text
+        assert response.json() == [{"queued": False}] * len(events)
+        received = [await asyncio.wait_for(anext(stream), timeout=budget(3)) for _ in events]
+        assert [event.get("delta") for event in received] == [
+            event["data"].get("delta") for event in events
+        ]
+        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        labels = [sql for sql in selects if "FROM conversation_labels" in sql]
+        print(f"HTTP split={split_run}: {len(selects)} SELECTs, {len(labels)} label reads")
+        assert len(selects) == (7 if split_run else 2)
+        assert len(labels) == int(split_run)
+    finally:
+        await stream.aclose()
+    assert (await auth_client.get(f"/v1/sessions/{session_id}/items")).json()["data"] == []
+
+
+async def test_tunnel_delta_budget_rechecks_binding_on_the_next_batch(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    # Guard both per-delta query fan-out and stale authorization after runner reassignment.
+    agent = await create_test_agent(client)
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201
+    session_id = created.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    comm = await _connect(app)
+    await asyncio.sleep(0)
+    # Finish empty-runner recovery before binding; its setup reads are not delta reads.
+    await asyncio.wait_for(
+        asyncio.gather(
+            *[
+                task
+                for task in asyncio.all_tasks()
+                if task.get_name() == f"tunnel-recovery:{_RUNNER_ID}"
+            ]
+        ),
+        timeout=budget(3),
+    )
+    assert store.set_runner_id(session_id, _RUNNER_ID)
+    stream = session_stream.subscribe(session_id, ready_event={"type": "session.heartbeat"})
+    await anext(stream)
+    events = [{"type": "external_output_text_delta", "data": {"delta": str(i)}} for i in range(10)]
+    try:
+        with recorded_statements(db_uri) as statements:
+            await comm.send_input(
+                {
+                    "type": "websocket.receive",
+                    "text": encode_frame(EventBatchFrame("first", session_id, events)),
+                }
+            )
+            assert await _read_ack(comm) == EventAckFrame("first", 10)
+        assert [
+            (await asyncio.wait_for(anext(stream), timeout=budget(3)))["delta"] for _ in events
+        ] == [str(i) for i in range(10)]
+        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        print(f"tunnel: {len(selects)} SELECTs")
+        assert len(selects) == 2
+        assert not any("FROM conversation_labels" in sql for sql in selects)
+        assert store.replace_runner_id(
+            session_id, "replacement-runner", expected_runner_id=_RUNNER_ID
+        )
+        await comm.send_input(
+            {
+                "type": "websocket.receive",
+                "text": encode_frame(EventBatchFrame("late", session_id, events)),
+            }
+        )
+        # Superseded runners receive an ACK but their late previews are discarded.
+        assert await _read_ack(comm) == EventAckFrame("late", 10)
+        session_stream.publish(session_id, {"type": "session.heartbeat"})
+        assert await asyncio.wait_for(anext(stream), timeout=budget(3)) == {
+            "type": "session.heartbeat"
+        }
+    finally:
+        await stream.aclose()
+        await _close(comm)

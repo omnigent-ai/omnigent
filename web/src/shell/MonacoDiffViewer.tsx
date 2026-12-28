@@ -15,7 +15,7 @@ import {
   subscribeCodeFont,
 } from "@/lib/codeFontPreferences";
 import type { Comment } from "@/hooks/useComments";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment, useCanEdit } from "@/hooks/usePermissions";
 import { detectLang, type ActiveSelection } from "./codeViewerHelpers";
 import {
   ensureLanguage,
@@ -67,6 +67,13 @@ interface MonacoDiffViewerProps {
   onSetActiveSelection: (sel: ActiveSelection | null) => void;
   /** In-progress comment body; clicking away won't clear an active draft. */
   pendingBodyRef?: React.RefObject<string>;
+  /** Whether the session's agent opens an attached workspace path. */
+  attachToAgent?: boolean;
+  /**
+   * Whether the after side is the working copy, which comments and attachments refer to.
+   * Defaults to true; a committed snapshot shows no comments and offers neither.
+   */
+  commentable?: boolean;
   /**
    * Toolbar / Cmd+F "Find in file" toggle. The diff mirrors Monaco's native
    * find widget (on the modified side) to it: true opens find, false closes it.
@@ -92,9 +99,12 @@ export function prepareDiffEditor(lang: ReturnType<typeof detectLang>) {
   return Promise.all([ensureMonacoReady(), ensureLanguage(lang)]);
 }
 
+/** A committed snapshot's diff shows none of the working copy's comments. */
+const NO_COMMENTS: Comment[] = [];
+
 /**
  * Render a file's before/after diff in Monaco, with the comment layer on the
- * modified side. Comments are gated on edit permission; the diff itself is
+ * modified side. Comments are gated on comment permission; the diff itself is
  * always read-only.
  *
  * @param props See {@link MonacoDiffViewerProps}.
@@ -113,11 +123,14 @@ export function MonacoDiffViewer({
   activeSelection,
   onSetActiveSelection,
   pendingBodyRef,
+  attachToAgent,
+  commentable = true,
   searchOpen,
   searchFocusNonce,
   onSearchHandled,
 }: MonacoDiffViewerProps) {
   const canEdit = useCanEdit(conversationId);
+  const canComment = useCanComment(conversationId);
   const lang = detectLang(path);
   const monacoTheme = resolvedThemeToMonaco(useResolvedThemeMode());
 
@@ -277,16 +290,18 @@ export function MonacoDiffViewer({
   }, []);
 
   // Comments anchor into the current ("after") content == the saved file, so
-  // they're always offset-valid here; gate only on edit permission.
+  // they're always offset-valid here; gate only on comment permission.
   const commentButton = useMonacoCommentLayer({
     editorRef: modifiedEditorRef,
     mounted,
-    comments,
-    activeSelection,
+    comments: commentable ? comments : NO_COMMENTS,
+    activeSelection: commentable ? activeSelection : null,
     onSetActiveSelection,
-    canComment: canEdit,
+    canComment: canComment && commentable,
+    canMessageAgent: canEdit,
     pendingBodyRef,
     path,
+    attachToAgent: commentable && attachToAgent,
   });
 
   const options = useMemo<DiffEditorProps["options"]>(() => {

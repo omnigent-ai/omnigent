@@ -1,5 +1,5 @@
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Dialog, DialogContent, DialogTitle } from "./dialog";
 
@@ -20,6 +20,8 @@ function setIOS(on: boolean): void {
 afterEach(() => {
   cleanup();
   setIOS(false);
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 function renderDialog() {
@@ -55,5 +57,42 @@ describe("DialogContent column sizing", () => {
   it("uses a single zero-minimum column so unbreakable content cannot widen the panel", () => {
     renderDialog();
     expect(screen.getByRole("dialog")).toHaveClass("grid-cols-[minmax(0,1fr)]");
+  });
+});
+
+describe("DialogOverlay", () => {
+  it("stays mounted through its fade-out after the dialog closes", () => {
+    // jsdom runs no CSS animations, so the closed overlay reports a fade-out name
+    // and Radix Presence waits for its animationend before unmounting it.
+    const nativeGetComputedStyle = window.getComputedStyle.bind(window);
+    vi.stubGlobal("CSS", { escape: (value: string) => value });
+    vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+      if (!(element instanceof HTMLElement) || element.dataset.slot !== "dialog-overlay") {
+        return nativeGetComputedStyle(element, pseudo);
+      }
+      return {
+        get animationName() {
+          return element.dataset.state === "closed" ? "fade-out" : "fade-in";
+        },
+      } as unknown as CSSStyleDeclaration;
+    });
+    const dialog = (open: boolean) => (
+      <Dialog open={open} onOpenChange={() => {}}>
+        <DialogContent>
+          <DialogTitle>Test</DialogTitle>
+        </DialogContent>
+      </Dialog>
+    );
+    const { rerender } = render(dialog(true));
+    const overlay = document.querySelector<HTMLElement>('[data-slot="dialog-overlay"]');
+    if (!overlay) throw new Error("dialog overlay did not render");
+
+    rerender(dialog(false));
+    expect(overlay).toBeInTheDocument();
+
+    const animationEnd = new Event("animationend");
+    Object.defineProperty(animationEnd, "animationName", { value: "fade-out" });
+    fireEvent(overlay, animationEnd);
+    expect(overlay).not.toBeInTheDocument();
   });
 });
