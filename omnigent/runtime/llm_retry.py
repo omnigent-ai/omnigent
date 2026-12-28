@@ -32,6 +32,8 @@ _logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 _MAX_ERROR_BODY_CHARS = 1000
+# Cap synchronous overflow parsing above the display limit to bound event-loop work.
+_MAX_OVERFLOW_DETECTION_CHARS = 64 * 1024
 _OPENAI_MAX_CONTEXT_RE = re.compile(r"maximum context length is (\d{1,12}) tokens")
 _OPENAI_REQUESTED_RE = re.compile(r"you requested (\d{1,12}) tokens")
 # Bound digit captures and require token boundaries so long digit runs stay linear.
@@ -198,11 +200,10 @@ def _classify_http_error(
     retry logic to surface ``ContextWindowExceededError`` so the
     workflow can compact and retry.
 
-    Overflow detection runs synchronously over the full response body
-    (display truncation does not bound detection work). Callers on a
-    shared async event loop should cap error body sizes upstream before
-    enabling retries on untrusted responses; thread offloading alone does
-    not bound the work, since a large C-level JSON parse can hold the GIL.
+    Overflow detection inspects bodies up to ``_MAX_OVERFLOW_DETECTION_CHARS``
+    (64 KiB) synchronously before display truncation; larger responses skip
+    parsing and fall back to status-based classification so event-loop work
+    stays bounded.
 
     :param exc: The HTTP status error from httpx.
     :param retryable_status_codes: Status codes that trigger retry.
@@ -211,7 +212,7 @@ def _classify_http_error(
         :class:`PermanentLLMError`.
     """
     status = exc.response.status_code
-    # Parse the full body before truncating so large JSON or prefixed messages still match.
+    # Parse up to the detection budget before truncating display text.
     raw_body = _safe_response_text(exc.response)
     body = _truncate_response_text(raw_body)
     detail = LLMErrorDetail(status_code=status, response_body=body)
@@ -220,7 +221,7 @@ def _classify_http_error(
 
     # HTTP 400, or a 413 byte-cap rejection from the edge, may be a context
     # overflow — check before the generic split so the workflow can compact.
-    if status in (400, 413):
+    if status in (400, 413) and len(raw_body) <= _MAX_OVERFLOW_DETECTION_CHARS:
         overflow = _detect_context_overflow(raw_body)
         if overflow is not None:
             # Bound the message too: full-body detection can capture huge counts.

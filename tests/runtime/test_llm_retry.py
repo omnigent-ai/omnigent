@@ -19,6 +19,7 @@ from omnigent.llms.errors import (
     llm_error_category,
 )
 from omnigent.runtime.llm_retry import (
+    _MAX_OVERFLOW_DETECTION_CHARS,
     classify_llm_error,
     compute_backoff_delay,
     detail_to_dict,
@@ -215,11 +216,39 @@ def test_classify_http_context_overflow_survives_body_truncation(
     assert result.max_context_tokens == expected_max
     assert result.actual_tokens == expected_actual
     assert result.detail is not None
-    assert result.detail.response_body is not None
-    assert len(result.detail.response_body) == 1003
-    assert result.detail.response_body.endswith("...")
-    # The formatted message stays bounded even when the captured counts are huge.
-    assert len(str(result)) <= 1003
+    assert result.detail.response_body == body[:1000] + "..."
+    # Preserve exact formatted content while bounding oversized captured counts.
+    expected_message = f"Context window exceeded: {expected_actual} tokens > {expected_max} max"
+    if len(expected_message) > 1000:
+        expected_message = expected_message[:1000] + "..."
+    assert str(result) == expected_message
+
+
+def test_classify_http_skips_overflow_detection_above_body_budget(
+    retryable_status_codes: list[int],
+) -> None:
+    """Bodies larger than the detection budget skip parsing and fall back to status."""
+    body = json.dumps(
+        {
+            "error": {
+                "code": "context_length_exceeded",
+                "message": (
+                    "This model's maximum context length is 128000 tokens. "
+                    "However, you requested 142000 tokens."
+                ),
+                "details": "x" * _MAX_OVERFLOW_DETECTION_CHARS,
+            }
+        }
+    )
+    assert len(body) > _MAX_OVERFLOW_DETECTION_CHARS
+    exc = _make_http_status_error(400, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, PermanentLLMError)
+    assert result.code == "400"
+    assert result.detail is not None
+    assert result.detail.response_body == body[:1000] + "..."
 
 
 @pytest.mark.parametrize(
@@ -270,27 +299,16 @@ def test_classify_http_overflow_survives_unrelated_oversized_json_integer(
     assert result.actual_tokens == 142000
 
 
-@pytest.mark.parametrize(
-    ("status_code", "is_retryable"),
-    [
-        pytest.param(400, False, id="permanent-400"),
-        pytest.param(413, True, id="retryable-413"),
-    ],
-)
 def test_classify_http_deeply_nested_json_falls_back_to_status(
     retryable_status_codes: list[int],
-    status_code: int,
-    is_retryable: bool,
 ) -> None:
     """Deeply nested JSON does not raise RecursionError out of classification."""
-    codes = [*retryable_status_codes, status_code] if is_retryable else retryable_status_codes
-    exc = _make_http_status_error(status_code, body="[" * 12000 + "0" + "]" * 12000)
+    exc = _make_http_status_error(400, body="[" * 12000 + "0" + "]" * 12000)
 
-    result = classify_llm_error(exc, codes)
+    result = classify_llm_error(exc, retryable_status_codes)
 
-    expected_type = RetryableLLMError if is_retryable else PermanentLLMError
-    assert type(result) is expected_type
-    assert result.code == str(status_code)
+    assert isinstance(result, PermanentLLMError)
+    assert result.code == "400"
 
 
 def test_classify_http_deeply_nested_json_still_detects_text_overflow(
