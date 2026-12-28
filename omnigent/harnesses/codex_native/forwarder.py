@@ -405,6 +405,8 @@ _CODEX_GATEWAY_ACCESS_HINT = (
     "The model gateway rejected this request. Sign in again, or ask a workspace admin "
     "whether you have access to this model."
 )
+# Codex's retry banner, e.g. ``Reconnecting... 5/5``; same shape codex_executor reads.
+_CODEX_RETRY_BANNER_RE = re.compile(r"Reconnecting\.{0,3}\s*(?P<n>\d+)\s*/\s*(?P<total>\d+)")
 
 
 @dataclass
@@ -1805,21 +1807,34 @@ def _terminal_error_from_turn(params: _JsonObject) -> _CodexTerminalError | None
     if payload is None:
         return None
     message = _error_payload_message(payload)
-    return _CodexTerminalError(message=message, kind=_classify_codex_error(payload, message))
+    return _CodexTerminalError(
+        message=_with_budget_hint(message), kind=_classify_codex_error(payload, message)
+    )
+
+
+def _with_budget_hint(message: str) -> str:
+    """Append the budget recovery hint when *message* is a gateway budget refusal."""
+    if any(fragment in message.lower() for fragment in _CODEX_BUDGET_EXHAUSTED_FRAGMENTS):
+        return f"{message}\n\n{_CODEX_BUDGET_EXHAUSTED_HINT}"
+    return message
 
 
 def _gateway_rejection_from_retry(params: _JsonObject) -> _CodexTerminalError | None:
     """
-    Return the failure for a Codex retry the gateway rejected with HTTP 401 or 403.
+    Return the failure for Codex's final retry the gateway rejected with HTTP 401 or 403.
 
-    Retrying cannot clear a rejected credential or an exhausted budget, so the
-    turn should fail now with the gateway's own message and a recovery hint.
+    Earlier retries are left to Codex, as codex_executor does. Once the retries
+    run out (``Reconnecting N/N``) the turn fails with the gateway's own message
+    and a recovery hint.
 
     :param params: Codex ``error`` notification params carrying ``willRetry``.
     :returns: The failure, or ``None`` for any other retry.
     """
     payload = params.get("error")
     if not isinstance(payload, dict):
+        return None
+    banner = _CODEX_RETRY_BANNER_RE.search(_error_payload_message(payload))
+    if banner is None or int(banner["n"]) < int(banner["total"]):
         return None
     status = http_status_from_error_info(payload.get("codexErrorInfo"))
     if status not in _CODEX_AUTH_HTTP_STATUS:
@@ -1834,7 +1849,7 @@ def _gateway_rejection_from_retry(params: _JsonObject) -> _CodexTerminalError | 
     )
     if any(fragment in message.lower() for fragment in _CODEX_BUDGET_EXHAUSTED_FRAGMENTS):
         return _CodexTerminalError(
-            message=f"{message}\n\n{_CODEX_BUDGET_EXHAUSTED_HINT}", kind=_CODEX_ERROR_KIND_GENERIC
+            message=_with_budget_hint(message), kind=_CODEX_ERROR_KIND_GENERIC
         )
     # Classify from the status found above: the classifier reads only a top-level one.
     kind = _classify_codex_error({"codexErrorInfo": {"httpStatusCode": status}}, message)
@@ -1849,7 +1864,9 @@ def _terminal_error_from_notification(params: _JsonObject) -> _CodexTerminalErro
     if not isinstance(payload, dict):
         return None
     message = _error_payload_message(payload)
-    return _CodexTerminalError(message=message, kind=_classify_codex_error(payload, message))
+    return _CodexTerminalError(
+        message=_with_budget_hint(message), kind=_classify_codex_error(payload, message)
+    )
 
 
 @dataclass(frozen=True)
@@ -5416,11 +5433,11 @@ async def _maybe_fail_turn_on_certificate_failure(
     forwarder_state: _CodexForwarderState | None,
 ) -> bool:
     """
-    Fail a turn Codex keeps retrying when retrying cannot succeed.
+    Fail a retrying turn on a bad launcher TLS certificate or an exhausted 401/403.
 
-    That is a bad TLS certificate the launcher reported, or a gateway 401/403
-    (rejected credential, exhausted budget). The forwarder interrupts the turn
-    and surfaces the cause and the next step as the failure.
+    A certificate failure fails on any connection retry; a gateway 401/403
+    (rejected credential, exhausted budget) only on Codex's final retry. The
+    forwarder interrupts the turn and surfaces the cause and the next step.
 
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
