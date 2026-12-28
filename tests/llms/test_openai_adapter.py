@@ -132,13 +132,13 @@ def test_headers_merge_extra_headers() -> None:
         api_key_override="sk-test-123",
         extra_headers={
             "Authorization": "Bearer s2s-token",
-            "host": "serving.internal",
+            "host": "gateway.example.test",
             "x-num": 7,  # non-string value: dropped
             3: "three",  # non-string key: dropped
         },
     )
     assert headers["Authorization"] == "Bearer s2s-token"
-    assert headers["host"] == "serving.internal"
+    assert headers["host"] == "gateway.example.test"
     assert "x-num" not in headers
     assert 3 not in headers
 

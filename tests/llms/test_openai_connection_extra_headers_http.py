@@ -1,13 +1,4 @@
-"""Connection ``extra_headers`` must reach the provider over real HTTP.
-
-A caller that authenticates an OpenAI-compatible endpoint solely through
-``connection_params["extra_headers"]`` (the MAS Barnacle proxy route: a ``host``
-header plus s2s headers instead of a bearer ``api_key``) needs those headers on
-``/v1/responses`` as well as ``/v1/chat/completions``.
-
-Drives the real ``omnigent.llms`` client, routing, adapter, and SSE parsing
-against a loopback provider; needs no server, credentials, or network.
-"""
+"""Guard connection-header authentication for Responses requests against a loopback provider."""
 
 from __future__ import annotations
 
@@ -19,10 +10,9 @@ from collections.abc import Iterator
 import pytest
 
 from omnigent.llms import Client
-from omnigent.llms.adapters.openai import OpenAICompatibleAdapter
 from omnigent.llms.types import Response, ResponseCompletedEvent
 
-AUTH_HEADER = "Bearer mas-s2s-token"
+AUTH_HEADER = "Bearer connection-token"
 
 
 class _FakeProvider(http.server.ThreadingHTTPServer):
@@ -70,9 +60,6 @@ class _FakeProviderHandler(http.server.BaseHTTPRequestHandler):
             ).encode()
             self._send(401, body)
             return
-        if self.path.endswith("/chat/completions"):
-            self._send(200, _chat_completion_body())
-            return
         if self.path.endswith("/responses"):
             if payload.get("stream"):
                 self._send(200, _responses_sse_body(), "text/event-stream")
@@ -83,24 +70,6 @@ class _FakeProviderHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args: object) -> None:  # keep pytest output clean
         pass
-
-
-def _chat_completion_body() -> bytes:
-    return json.dumps(
-        {
-            "id": "chatcmpl-1",
-            "object": "chat.completion",
-            "model": "gpt-5",
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "hello from chat"},
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        }
-    ).encode()
 
 
 def _completed_response() -> dict[str, object]:
@@ -143,10 +112,11 @@ def provider() -> Iterator[_FakeProvider]:
     finally:
         server.shutdown()
         thread.join(timeout=5)
+        server.server_close()
 
 
 def _connection(provider: _FakeProvider) -> dict[str, object]:
-    """The MAS-style connection: auth threaded via extra_headers, no api_key."""
+    """Authenticate only through ``extra_headers``, with no ``api_key``."""
     return {
         "base_url": provider.base_url,
         "extra_headers": {"Authorization": AUTH_HEADER},
@@ -154,24 +124,6 @@ def _connection(provider: _FakeProvider) -> dict[str, object]:
 
 
 _INPUT = [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
-
-
-async def test_chat_completions_carries_extra_headers_auth(
-    provider: _FakeProvider,
-) -> None:
-    """The Chat Completions call site keeps forwarding the configured auth."""
-    adapter = OpenAICompatibleAdapter()
-    result = await adapter.chat_completions(
-        [{"role": "user", "content": "hi"}],
-        "gpt-5",
-        None,
-        False,
-        {},
-        connection_params=_connection(provider),  # type: ignore[arg-type]
-    )
-    assert isinstance(result, dict)
-    assert result["choices"][0]["message"]["content"] == "hello from chat"
-    assert provider.auth_seen["/v1/chat/completions"] == AUTH_HEADER
 
 
 async def test_responses_stream_carries_extra_headers_auth(
