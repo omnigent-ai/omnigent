@@ -3232,14 +3232,23 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
 
 
-def _user_item(text: str) -> dict[str, Any]:
-    return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+def _user_item(text: str, *extra_blocks: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}, *extra_blocks],
+    }
+
+
+def _text_block(text: str) -> dict[str, Any]:
+    return {"type": "text", "text": text}
 
 
 _ASSISTANT_REPLY = {"type": "message", "role": "assistant", "content": "earlier reply"}
+_PNG_INPUT_IMAGE = {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="}
 
 
-async def _prompt_texts(executor: AcpExecutor, prompts: list, history: list) -> list[str]:
+async def _sent_prompt(executor: AcpExecutor, prompts: list, history: list) -> list[dict]:
     from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
 
     messages = _translate_input_to_messages(
@@ -3247,27 +3256,46 @@ async def _prompt_texts(executor: AcpExecutor, prompts: list, history: list) -> 
     )
     events = [event async for event in executor.run_turn(messages, [], "system")]
     assert any(isinstance(event, TurnComplete) for event in events)
-    return [block["text"] for block in prompts[-1]["params"]["prompt"]]
+    return prompts[-1]["params"]["prompt"]
 
 
 @pytest.mark.parametrize(
-    ("tail", "expected_text"),
+    ("tail", "expected_prompt"),
     [
         (
-            ["First word: apple", "Second word: pear", "Third word: plum"],
-            "First word: apple\n\nSecond word: pear\n\nThird word: plum",
+            [
+                _user_item("First word: apple"),
+                _user_item("Second word: pear"),
+                _user_item("Third word: plum"),
+            ],
+            [_text_block("First word: apple\n\nSecond word: pear\n\nThird word: plum")],
         ),
-        (["abandoned request", INTERRUPTION_MARKER_TEXT, "next request"], "next request"),
+        (
+            [_user_item("see the chart", _PNG_INPUT_IMAGE), _user_item("and summarize")],
+            [
+                _text_block("see the chart\n\nand summarize"),
+                {"type": "image", "mimeType": "image/png", "data": "aW1hZ2U="},
+            ],
+        ),
+        (
+            [
+                _user_item("abandoned request"),
+                _user_item(INTERRUPTION_MARKER_TEXT),
+                _user_item("next request"),
+            ],
+            [_text_block("next request")],
+        ),
     ],
-    ids=["held-during-busy-turn", "after-interrupt"],
+    ids=["held-during-busy-turn", "image-in-earlier-held-message", "after-interrupt"],
 )
 async def test_live_session_prompt_carries_every_undelivered_user_message(
-    tail: list[str], expected_text: str
+    tail: list[dict[str, Any]], expected_prompt: list[dict[str, Any]]
 ) -> None:
     """The runner coalesces messages held during a busy turn; the agent must get them all."""
     executor, prompts = _live_executor_recording_prompts()
-    history = [_user_item("earlier request"), _ASSISTANT_REPLY, *map(_user_item, tail)]
-    assert await _prompt_texts(executor, prompts, history) == [expected_text]
+    executor._image_supported = True
+    history = [_user_item("earlier request"), _ASSISTANT_REPLY, *tail]
+    assert await _sent_prompt(executor, prompts, history) == expected_prompt
 
 
 @pytest.mark.parametrize(
@@ -3275,7 +3303,7 @@ async def test_live_session_prompt_carries_every_undelivered_user_message(
     [
         ("run the tools", ["held one", "held two"], "held one\n\nheld two"),
         ("run the tools", ["run the tools", "held"], "run the tools\n\nheld"),
-        ("yes", [_ASSISTANT_REPLY, "yes", "no"], "yes\n\nno"),
+        ("yes", [_ASSISTANT_REPLY, "no", "yes", "maybe"], "no\n\nyes\n\nmaybe"),
         ("", ["held one", "held two"], "held one\n\nheld two"),
     ],
     ids=["tool-only-turn", "repeated-without-reply", "repeated-after-reply", "empty-initiating"],
@@ -3286,9 +3314,9 @@ async def test_live_session_prompt_sends_only_messages_after_the_delivered_one(
     """A tool-only turn leaves no reply, so the delivered message's position bounds the run."""
     executor, prompts = _live_executor_recording_prompts()
     history = [_user_item("earlier request"), _ASSISTANT_REPLY, _user_item(delivered)]
-    assert await _prompt_texts(executor, prompts, history) == [delivered]
+    assert await _sent_prompt(executor, prompts, history) == [_text_block(delivered)]
     history += [item if isinstance(item, dict) else _user_item(item) for item in since]
-    assert await _prompt_texts(executor, prompts, history) == [expected_text]
+    assert await _sent_prompt(executor, prompts, history) == [_text_block(expected_text)]
 
 
 # ---------------------------------------------------------------------------
