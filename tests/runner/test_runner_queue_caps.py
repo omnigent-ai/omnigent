@@ -325,6 +325,81 @@ async def test_evicted_subagent_completions_release_their_work_entries(
             subagent_work.unregister_subagent_work(child_session_id)
 
 
+async def test_evicting_earlier_turn_keeps_newer_result_of_same_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Evicting a child's earlier result keeps the dispatch whose resumed turn is still queued."""
+    monkeypatch.setattr(subagent_work, "INBOX_CAP", 2)
+    parent_session_id = f"conv_{uuid.uuid4().hex}"
+    child_session_id = f"conv_child_{uuid.uuid4().hex}"
+    other_child_session_id = f"conv_child_{uuid.uuid4().hex}"
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_session_id] = inbox
+    try:
+        entry = subagent_work.register_subagent_work(
+            parent_session_id=parent_session_id,
+            child_session_id=child_session_id,
+            agent="researcher",
+            title="task",
+        )
+        for turn_id, output, unprompted_turn in [
+            ("hook:1:100", "ONE", False),
+            ("hook:3:300", "TWO", True),
+        ]:
+            ack = subagent_work.mark_subagent_work_terminal(
+                child_session_id,
+                status="completed",
+                output=output,
+                confirmed_completion=True,
+                turn_id=turn_id,
+                unprompted_turn=unprompted_turn,
+            )
+            assert ack.delivered_now
+        # Another child's result at capacity evicts the unread ONE; TWO is still queued.
+        other_entry = subagent_work.register_subagent_work(
+            parent_session_id=parent_session_id,
+            child_session_id=other_child_session_id,
+            agent="researcher",
+            title="other task",
+        )
+        subagent_work.mark_subagent_work_terminal(
+            other_child_session_id, status="completed", output="OTHER", confirmed_completion=True
+        )
+        assert subagent_work.get_subagent_work(child_session_id) is entry
+
+        retried = subagent_work.mark_subagent_work_terminal(
+            child_session_id,
+            status="completed",
+            output="TWO",
+            confirmed_completion=True,
+            turn_id="hook:3:300",
+            unprompted_turn=True,
+        )
+        assert not retried.delivered_now
+        queued = [inbox.get_nowait() for _ in range(inbox.qsize())]
+        assert [(item["work_id"], item["output"]) for item in queued] == [
+            (entry.work_id, "TWO"),
+            (other_entry.work_id, "OTHER"),
+        ]
+
+        # Evicting the dispatch's current result still releases it.
+        for item in queued:
+            inbox.put_nowait(item)
+        bounded_queue.bounded_put(
+            inbox,
+            {"type": "test.marker"},
+            cap=2,
+            what="sub-agent inbox",
+            session_id=parent_session_id,
+            on_evict=subagent_work.release_evicted_subagent_completion,
+        )
+        assert subagent_work.get_subagent_work(child_session_id) is None
+    finally:
+        subagent_work._session_inboxes_ref.pop(parent_session_id, None)
+        for session_id in [child_session_id, other_child_session_id]:
+            subagent_work.unregister_subagent_work(session_id)
+
+
 async def test_evicted_unread_completion_does_not_block_later_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
