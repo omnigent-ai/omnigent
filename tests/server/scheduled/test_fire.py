@@ -5027,7 +5027,7 @@ async def test_continued_timer_on_an_offline_host_is_skipped(
 
     async def _launch(conv: Any, task: Any) -> None:
         if host_state == "lookup_fails":
-            # The offline check reuses the row read before the wake, so its registry read fails.
+            # The offline check's registry read fails, so the host is not counted as offline.
             registry.get = Mock(side_effect=RuntimeError("registry unavailable"))
         raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
 
