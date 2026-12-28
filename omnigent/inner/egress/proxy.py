@@ -749,7 +749,7 @@ class EgressProxy:
         try:
             with self._grant_scope(host, port, baseline=baseline):
                 await self._serve_connect(writer, host, port)
-        except PermissionError as exc:
+        except GrantAccessDenied as exc:
             await self._send_forbidden(writer, str(exc))
 
     async def _serve_connect(self, writer: asyncio.StreamWriter, host: str, port: int) -> None:
@@ -1345,7 +1345,7 @@ class EgressProxy:
         try:
             with self._grant_scope(host, port, baseline=baseline):
                 await self._forward_http(writer, reader, method, host, port, path, headers_raw)
-        except PermissionError as exc:
+        except GrantAccessDenied as exc:
             await self._send_forbidden(writer, str(exc))
 
     async def _forward_http(
