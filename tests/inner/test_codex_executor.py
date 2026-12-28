@@ -2544,6 +2544,64 @@ class TestCodexExecutor(unittest.TestCase):
 
         _run(_t())
 
+    def test_app_server_turn_usage_survives_a_late_cache_split(self):
+        """A frame without cached input followed by a complete one keeps cumulative usage."""
+
+        async def _t():
+            session = _CodexAppServerSession(
+                codex_path="/bin/echo",
+                cwd="/tmp/workspace",
+                env={},
+                tool_executor=None,
+            )
+            session.start = AsyncMock()
+            session._proc = _FakeProcess()
+            session.thread_id = "thread-1"
+            session._request = AsyncMock(return_value={"result": {"turn": {"id": "turn-1"}}})
+
+            async def _inject_events() -> None:
+                await asyncio.sleep(0.01)
+                first = {"inputTokens": 1000, "outputTokens": 10, "totalTokens": 1010}
+                session._events.put_nowait(self._usage_update_event("turn-1", first, first))
+                session._events.put_nowait(
+                    self._usage_update_event(
+                        "turn-1",
+                        {"inputTokens": 2000, "cachedInputTokens": 1500, "outputTokens": 20},
+                        {
+                            "inputTokens": 3000,
+                            "cachedInputTokens": 2300,
+                            "outputTokens": 30,
+                            "totalTokens": 3030,
+                        },
+                    )
+                )
+                session._events.put_nowait(
+                    {"method": "turn/completed", "params": {"turn": {"id": "turn-1"}}}
+                )
+
+            inject_task = asyncio.create_task(_inject_events())
+            events = [
+                event
+                async for event in session.run_turn(
+                    messages=[{"role": "user", "content": "hi"}],
+                    tools=[],
+                    system_prompt="",
+                    model="gpt-5.4-mini",
+                    cwd=".",
+                    sandbox="workspace-write",
+                )
+            ]
+            await inject_task
+
+            usage = events[0].usage
+            self.assertEqual(
+                {key: usage[key] for key in ("input_tokens", "cache_read_input_tokens")},
+                {"input_tokens": 700, "cache_read_input_tokens": 2300},
+            )
+            self.assertEqual((usage["output_tokens"], usage["total_tokens"]), (30, 3030))
+
+        _run(_t())
+
     def test_app_server_next_turn_usage_excludes_prior_turns(self):
         """A later turn on the same thread reports only its own token growth.
 

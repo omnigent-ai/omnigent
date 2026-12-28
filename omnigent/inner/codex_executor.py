@@ -4956,7 +4956,21 @@ class _CodexAppServerSession:
                         self._last_turn_usage = _codex_turn_usage_from_totals(
                             total_raw, self._thread_usage_baseline_raw, model
                         )
-                        if total_counts is not None and self._turn_billing_usage:
+                        # Request parts replace cumulative growth only while they cover it;
+                        # a skipped frame (e.g. a partial cache split) keeps cumulative usage.
+                        if (
+                            total_counts is not None
+                            and self._turn_billing_usage
+                            and all(
+                                self._turn_billing_usage.get(key, 0)
+                                >= int(cast(int, self._last_turn_usage.get(key, 0)))
+                                for key in (
+                                    "input_tokens",
+                                    "cache_read_input_tokens",
+                                    "output_tokens",
+                                )
+                            )
+                        ):
                             self._last_turn_usage.update(self._turn_billing_usage)
                             self._last_turn_usage["total_tokens"] = sum(
                                 self._turn_billing_usage.values()

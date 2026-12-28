@@ -509,12 +509,24 @@ def test_catalog_long_context_prices_whole_request(
             "input_per_million_tokens": 4,
             "output_per_million_tokens": float("nan"),
         },
+        {
+            "threshold_tokens": 272_000,
+            "input_per_million_tokens": 10**400,
+            "output_per_million_tokens": 15,
+        },
     ],
 )
 def test_invalid_catalog_tiers_are_not_guessed(tier: object) -> None:
     from omnigent.onboarding.providers import _long_context_pricing
 
     assert _long_context_pricing({"long_context": [tier]}) == ()
+    valid = {
+        "threshold_tokens": 272_000,
+        "input_per_million_tokens": 4,
+        "output_per_million_tokens": 15,
+    }
+    # An oversized tier list is ignored before any entry is parsed or sorted.
+    assert _long_context_pricing({"long_context": [valid, tier] * 5}) == ()
 
 
 def test_highest_matching_catalog_threshold_wins() -> None:

@@ -117,40 +117,54 @@ def test_verified_child_reset_charges_equal_owned_totals_once():
 
 
 def test_overstated_snapshot_cannot_freeze_later_cost_growth():
-    pricing = ModelPricing(1e-6, 10e-6)
-    stored = usage_from_counts((100_000, 0, 1_000))
-    cost = native_cost_with_requests({}, stored, stored, 0, pricing)
+    pricing = ModelPricing(
+        2e-6, 10e-6, 0.2e-6, long_context=((272_000, ModelPricing(4e-6, 15e-6, 0.4e-6)),)
+    )
+    stored: dict = {}
+    cost = 0.0
 
     def report(counts, data):
-        old = dict(stored)
+        old = {key: stored.get(key, 0) for key in usage_from_counts(counts)}
         stored.update(usage_from_counts(counts))
         return native_cost_with_requests(data, stored, old, cost, pricing)
 
+    long_request = {"inputTokens": 300_000, "cachedInputTokens": 0, "outputTokens": 100}
+    cost = report(
+        (300_000, 0, 100),
+        {
+            "codex_pricing_generation": 1,
+            "codex_pricing_updates": [
+                {"sequence": 1, "total": long_request, "last": long_request}
+            ],
+        },
+    )
+    assert cost == pytest.approx(1.2015)
     # One post claims a huge reset total with a tiny latest request.
     forged = {"inputTokens": 10**12, "cachedInputTokens": 0, "outputTokens": 10**12}
     tiny = {"inputTokens": 1, "cachedInputTokens": 0, "outputTokens": 1}
     cost = report(
-        (100_000, 0, 1_000),
+        (300_000, 0, 100),
         {
             "codex_pricing_generation": 1,
             "codex_pricing_updates": [
-                {"sequence": 1, "counter_reset": True, "total": forged, "last": tiny},
+                {"sequence": 2, "counter_reset": True, "total": forged, "last": tiny},
             ],
         },
     )
-    # Honest growth afterwards is still priced, at least at the flat rate.
-    cost = report((1_100_000, 0, 11_000), {})
-    assert cost == pytest.approx(compute_llm_cost(stored, pricing))
-    request = {"inputTokens": 100_000, "cachedInputTokens": 0, "outputTokens": 1_000}
-    total = {"inputTokens": 1_200_000, "cachedInputTokens": 0, "outputTokens": 12_000}
+    assert cost == pytest.approx(1.201512)
+    # Modest honest growth afterwards still adds its flat price to the accrued premium.
+    cost = report((400_000, 0, 200), {})
+    assert cost == pytest.approx(1.402512)
+    request = {"inputTokens": 100_000, "cachedInputTokens": 0, "outputTokens": 100}
+    total = {"inputTokens": 500_000, "cachedInputTokens": 0, "outputTokens": 300}
     cost = report(
-        (1_200_000, 0, 12_000),
+        (500_000, 0, 300),
         {
             "codex_pricing_generation": 2,
             "codex_pricing_updates": [{"sequence": 1, "total": total, "last": request}],
         },
     )
-    assert cost == pytest.approx(compute_llm_cost(stored, pricing))
+    assert cost == pytest.approx(1.603512)
 
 
 def test_checkpoint_keeps_one_generation_and_skips_retired_snapshots():

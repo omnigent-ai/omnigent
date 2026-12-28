@@ -46,11 +46,26 @@ class LongContextPricing:
     cache_write_price: float | None = None
 
 
+# Catalogs list one or two tiers; larger lists are treated as malformed.
+_MAX_LONG_CONTEXT_TIERS = 8
+
+
+def _catalog_rate(rate: object) -> float | None:
+    """Return a finite, non-negative catalog rate, or ``None`` when invalid."""
+    if type(rate) not in (int, float):
+        return None
+    try:
+        value = float(cast(float, rate))
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
 def _long_context_pricing(pricing: dict[str, Any]) -> tuple[LongContextPricing, ...]:
     """Keep only complete, finite catalog tiers; never infer tiers from model ids."""
     result = []
     entries = pricing.get("long_context", [])
-    if not isinstance(entries, list):
+    if not isinstance(entries, list) or len(entries) > _MAX_LONG_CONTEXT_TIERS:
         return ()
     for entry in entries:
         if not isinstance(entry, dict):
@@ -62,15 +77,19 @@ def _long_context_pricing(pricing: dict[str, Any]) -> tuple[LongContextPricing, 
         ]
         if type(threshold) is not int or threshold < 0 or None in rates[:2]:
             continue
+        parsed = [None if rate is None else _catalog_rate(rate) for rate in rates]
         if any(
-            rate is not None
-            and (type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0)
-            for rate in rates
+            value is None and rate is not None for value, rate in zip(parsed, rates, strict=True)
         ):
             continue
+        input_price, output_price, cache_read_price, cache_write_price = parsed
         result.append(
             LongContextPricing(
-                threshold, cast(float, rates[0]), cast(float, rates[1]), rates[2], rates[3]
+                threshold,
+                cast(float, input_price),
+                cast(float, output_price),
+                cache_read_price,
+                cache_write_price,
             )
         )
     return tuple(sorted(result, key=lambda tier: tier.threshold_tokens))

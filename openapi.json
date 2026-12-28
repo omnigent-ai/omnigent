@@ -18683,6 +18683,7 @@
                   },
                   "type": "object"
                 },
+                "maxItems": 256,
                 "type": "array"
               },
               {

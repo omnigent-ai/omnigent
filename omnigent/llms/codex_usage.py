@@ -185,11 +185,12 @@ def native_cost_with_requests(
         return _legacy_native_cost(current, fallback)
     if generation > stored_generation:
         sequence = 0
-    baseline = token_counts(current.get("codex_pricing_total")) or (
+    checkpoint_total = token_counts(current.get("codex_pricing_total")) or (
         old_usage.get("input_tokens", 0) + old_usage.get("cache_read_input_tokens", 0),
         old_usage.get("cache_read_input_tokens", 0),
         old_usage.get("output_tokens", 0),
     )
+    baseline = checkpoint_total
     resolved: dict[str, ModelPricing | None] = {}
     cost = old_cost
     for update in updates:
@@ -229,16 +230,21 @@ def native_cost_with_requests(
             context_window.compute_llm_cost(part, pricing)
             for part in request_usage_delta(final_total, None, baseline)
         )
-        baseline = final_total
+    # Snapshots are unverified: move the checkpoint only for reported growth or a
+    # reset whose snapshot total matches the reported totals.
+    if baseline == final_total or all(
+        new >= old for new, old in zip(final_total, checkpoint_total, strict=True)
+    ):
+        checkpoint_total = final_total
     # Same floor as the legacy path: an overstated snapshot total can skip
     # request charges, but never hold cost below the reported tokens' flat price.
     cost = max(old_cost, cost, base)
     current["codex_pricing_checkpoint"] = {"generation": generation, "sequence": sequence}
     current["codex_pricing_total"] = dict(
-        zip(("inputTokens", "cachedInputTokens", "outputTokens"), baseline, strict=True)
+        zip(("inputTokens", "cachedInputTokens", "outputTokens"), checkpoint_total, strict=True)
     )
-    # Retain known request adjustments across legacy/incomplete future snapshots.
+    # Retain known request premiums across legacy/incomplete future snapshots.
     current["codex_cost_adjustment"] = cost - context_window.compute_llm_cost(
-        usage_from_counts(baseline), pricing
+        usage_from_counts(checkpoint_total), pricing
     )
     return cost
