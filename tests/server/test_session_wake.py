@@ -1160,13 +1160,26 @@ async def test_recreation_binds_no_runner_to_a_session_cleanup_unfiled(
         assert all(not peer.started for peer in env.peers)
 
 
-@pytest.mark.parametrize("entry", ["compact", "message", "create", "fork", "move"])
+@pytest.mark.parametrize(
+    "entry", ["compact", "message", "create", "fork", "move", "create-gate-off"]
+)
 async def test_a_cleanup_archive_while_a_sandbox_provisions_binds_no_runner(
     db_uri: str, tmp_path: Path, runtime_init: None, monkeypatch: pytest.MonkeyPatch, entry: str
 ) -> None:
     """A relaunch after a wake, and a managed create, bind under the read they began with."""
     from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.server.routes import sessions as sessions_routes
 
+    gate_off = entry.endswith("-gate-off")
+    entry = entry.removesuffix("-gate-off")
+    launches: list[dict[str, Any]] = []
+    launch_runner = sessions_routes._launch_runner_on_host
+
+    async def record_launch(*args: Any, **kwargs: Any) -> Any:
+        launches.append(kwargs)
+        return await launch_runner(*args, **kwargs)
+
+    monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", record_launch)
     for timeout in ("_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", "_HOST_RECONNECT_GRACE_S"):
         monkeypatch.setattr(f"omnigent.server.routes.sessions.{timeout}", 0.05)
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -1175,7 +1188,7 @@ async def test_a_cleanup_archive_while_a_sandbox_provisions_binds_no_runner(
     agent = agents.create(uuid4().hex, "wake-test", "test/bundle")
     projects = SqlAlchemyProjectStore(db_uri)
     app = create_app(
-        feature_flags=FeatureFlags(frozenset({Feature.FACTORY})),
+        feature_flags=FeatureFlags(frozenset() if gate_off else frozenset({Feature.FACTORY})),
         agent_store=agents,
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -1255,7 +1268,13 @@ async def test_a_cleanup_archive_while_a_sandbox_provisions_binds_no_runner(
                     sent.cancel()
                     await asyncio.gather(sent, return_exceptions=True)
         current = env.store.get_conversation(session_id)
-        assert current is not None and current.archived and current.runner_id is None
+        assert current is not None and current.archived
+        if gate_off:
+            # With the Factory gate off, the bind gets no launch read and cleanup refuses nothing.
+            assert launches and all("original_launch" not in kwargs for kwargs in launches)
+            assert current.runner_id is not None
+            return
+        assert current.runner_id is None
         assert all(not peer.started for peer in env.peers)
 
 
