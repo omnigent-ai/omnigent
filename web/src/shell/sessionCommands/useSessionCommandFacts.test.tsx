@@ -123,11 +123,11 @@ describe("useSessionCommandFacts", () => {
     expect(result.current).toMatchObject({ owner: false, ownerUnknown: true });
   });
 
-  // An older server omits the field, and always let a grantee leave.
+  // Leave shows only when the server advertises it.
   it.each([
     [false, true],
     [true, false],
-    [undefined, false],
+    [undefined, true],
   ])("reads session_leave_enabled %s from the server as leaveOff %s", (enabled, off) => {
     const { result } = renderHook(() => useSessionCommandFacts(filed), {
       wrapper: ({ children }) => (

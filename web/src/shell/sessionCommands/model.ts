@@ -59,7 +59,7 @@ export interface SessionCommandFacts {
     singleUser: boolean;
     /** The admin turned sharing off for this server. */
     sharingOff: boolean;
-    /** The server keeps grants a viewer can't give up, so nobody leaves a session. */
+    /** The server doesn't advertise Leave, or hasn't answered yet, so nobody leaves a session. */
     leaveOff: boolean;
     /** The server creates nested agents. */
     siblingSessions: boolean;

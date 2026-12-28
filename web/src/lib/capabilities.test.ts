@@ -579,10 +579,11 @@ it.each([
 });
 
 it.each([
+  [{ session_leave_enabled: true }, true],
   [{ session_leave_enabled: false }, false],
-  // An older server omits the field, and always lets a grantee leave.
-  [{ sharing_mode: "on" }, true],
-])("parses session_leave_enabled fail open for %j", async (body, expected) => {
+  // Leave shows only when the server advertises it.
+  [{ sharing_mode: "on" }, false],
+])("parses session_leave_enabled fail closed for %j", async (body, expected) => {
   expect((await probe(body)).session_leave_enabled).toBe(expected);
 });
 
