@@ -26,7 +26,12 @@ import { prefetchSessionHostChain } from "@/hooks/useSession";
 import { setSessionHostResolver } from "@/lib/identity";
 import * as host from "@/lib/host";
 import { clientRoutingKey } from "@/lib/routingKey";
-import { isHostKeyless, setSessionHost } from "@/lib/sessionHost";
+import {
+  clearHostKeyless,
+  isHostKeyless,
+  markHostKeyless,
+  setSessionHost,
+} from "@/lib/sessionHost";
 import { lastTerminalInputAt, resetTerminalInputTimes } from "@/lib/terminalInputTimes";
 import { resolveInitialAttachUrl, setTerminalLaunching, watchDirectUpgrade } from "@/lib/terminals";
 import {
@@ -2876,5 +2881,116 @@ describe("items dropped on a terminal on this machine", () => {
       ),
     ).toBeInTheDocument();
     expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+  });
+});
+
+describe("keyless re-dial after a wrong-replica close", () => {
+  // Where the slice key itself can misroute, a 4400 close means "dial again
+  // without the key". The session's host is known, so the first dial is keyed.
+  beforeEach(() => {
+    vi.stubEnv("VITE_DATABRICKS_WORKSPACE", "true");
+    setSessionHost("conv_abc", "host_b");
+  });
+
+  afterEach(() => {
+    setSessionHost("conv_abc", null);
+    setSessionHost("conv_def", null);
+    // The keyless mark is module-scoped; clear it so it cannot leak into later tests.
+    clearHostKeyless("host_b");
+    clearHostKeyless("host_c");
+  });
+
+  /** The slice key an attach URL carries, or null when it dials unkeyed. */
+  function sliceKeyOf(url: string): string | null {
+    return new URL(url).searchParams.get("omnigent_slice_key");
+  }
+
+  function closeNewest(code: number): void {
+    act(() => {
+      terminalSessionMock.instances.at(-1)!.onState({
+        kind: "closed",
+        reason: `code ${code}`,
+        code,
+      });
+    });
+  }
+
+  it("re-dials once without the slice key after a 4400 close", async () => {
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(sliceKeyOf(terminalSessionMock.instances[0].url)).toBe("host_b");
+
+    closeNewest(4400);
+    await act(async () => {});
+
+    // An immediate re-dial, with no backoff, that drops the key.
+    expect(terminalSessionMock.instances).toHaveLength(2);
+    expect(sliceKeyOf(terminalSessionMock.instances[1].url)).toBeNull();
+    expect(terminalSessionMock.instances[0].dispose).toHaveBeenCalled();
+    expect(isHostKeyless("host_b")).toBe(true);
+    expect(screen.queryByText(/Bridge closed/)).toBeNull();
+  });
+
+  it("stops when the keyless re-dial gets a 4400 too", async () => {
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+    closeNewest(4400);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(2);
+
+    // The host is unreachable from here either way: a dead end, not a loop.
+    closeNewest(4400);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(2);
+    expect(screen.getByText(/Bridge closed/)).toBeInTheDocument();
+    expect(screen.queryByTestId("terminal-reconnecting")).toBeNull();
+  });
+
+  it("dials unkeyed from the start when the host is already marked keyless", async () => {
+    markHostKeyless("host_b");
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(sliceKeyOf(terminalSessionMock.instances[0].url)).toBeNull();
+  });
+
+  it("dials the next session keyed after a retarget, not keyless", async () => {
+    const { rerender } = render(
+      <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />,
+    );
+    await act(async () => {});
+    closeNewest(4400);
+    await act(async () => {});
+    expect(sliceKeyOf(terminalSessionMock.instances[1].url)).toBeNull();
+
+    // The same mount now shows another session, whose host is on the keyed
+    // replica. conv_abc's keyless re-dial must not carry over to it.
+    setSessionHost("conv_def", "host_c");
+    rerender(<TerminalView sessionId="conv_def" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+    expect(sliceKeyOf(terminalSessionMock.instances.at(-1)!.url)).toBe("host_c");
+  });
+
+  it("dials the next session keyed after a retarget from the keyless dead end", async () => {
+    const { rerender } = render(
+      <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />,
+    );
+    await act(async () => {});
+    closeNewest(4400);
+    await act(async () => {});
+    closeNewest(4400);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(2);
+    expect(screen.getByText(/Bridge closed/)).toBeInTheDocument();
+
+    // The old session's closing 4400 belongs to it alone: the new session
+    // dials once, keyed by its own host, and that host is not marked keyless.
+    setSessionHost("conv_def", "host_c");
+    rerender(<TerminalView sessionId="conv_def" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(3);
+    expect(sliceKeyOf(terminalSessionMock.instances[2].url)).toBe("host_c");
+    expect(isHostKeyless("host_c")).toBe(false);
   });
 });

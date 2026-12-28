@@ -232,6 +232,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     [
         "custom_agents_settings_ui",
         "-custom_agents_settings_ui",
+        "daytona_snapshot_reactivation",
         "floating_panes",
         "-floating_panes",
         "gadgets",
@@ -482,6 +483,14 @@ def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
 @pytest.mark.parametrize(
     ("feature", "override", "enabled", "intent"),
     [
+        (Feature.FACTORY_AGENT_ROLE_MENTIONS, "", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_AGENT_ROLE_MENTIONS, "factory", True, FeatureIntent.AUTOMATIC),
+        (
+            Feature.FACTORY_AGENT_ROLE_MENTIONS,
+            "factory,-factory_agent_role_mentions",
+            False,
+            FeatureIntent.OFF,
+        ),
         (Feature.FACTORY_DIGEST_WRITES, "", False, FeatureIntent.AUTOMATIC),
         (Feature.FACTORY_DIGEST_WRITES, "factory", True, FeatureIntent.AUTOMATIC),
         (
@@ -492,6 +501,14 @@ def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
         ),
         (Feature.FACTORY_DIGEST_WRITES, "factory_digest_writes", True, FeatureIntent.ON),
         (Feature.FACTORY_DIGEST_WRITES, "factory,-factory", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_UNDELIVERED_NOTICES, "", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_UNDELIVERED_NOTICES, "factory", False, FeatureIntent.AUTOMATIC),
+        (
+            Feature.FACTORY_UNDELIVERED_NOTICES,
+            "factory_undelivered_notices",
+            True,
+            FeatureIntent.ON,
+        ),
         (Feature.FACTORY_OUTBOX_ELECTION, "", False, FeatureIntent.AUTOMATIC),
         (Feature.FACTORY_OUTBOX_ELECTION, "factory", False, FeatureIntent.AUTOMATIC),
         (Feature.FACTORY_OUTBOX_ELECTION, "factory_outbox_election", True, FeatureIntent.ON),
@@ -686,6 +703,24 @@ def test_the_etag_reads_stamp_is_off_unless_turned_on(monkeypatch: pytest.Monkey
     assert feature_flags.github_etag_reads_stamp() is False
 
 
+def test_the_working_copy_snapshot_stamp_is_off_unless_turned_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import feature_flags
+
+    assert feature_flags.working_copy_snapshot_stamp() is None
+    for environ, stamp in [({}, False), ({FEATURES_ENV_VAR: "working_copy_snapshot"}, True)]:
+        flags = resolve_feature_flags(environ)
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda flags=flags: flags)
+        assert feature_flags.working_copy_snapshot_stamp() is stamp
+
+    def failing() -> FeatureFlags:
+        raise RuntimeError("rollout service down")
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
+    assert feature_flags.working_copy_snapshot_stamp() is False
+
+
 def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:
     gates = {
         Feature.KMS_ENVELOPE_WRITES: feature_flags.kms_envelope_writes_enabled,
@@ -693,6 +728,8 @@ def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider()
         Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,
         Feature.IMPORT_SKIP_KNOWN: feature_flags.import_skip_known_enabled,
         Feature.BOUNDED_STORE_READS: feature_flags.bounded_store_reads_enabled,
+        Feature.SPACE_OPERATION_HISTORY: feature_flags.space_operation_history_enabled,
+        Feature.MANAGED_RESUME_SINGLE_FLIGHT: feature_flags.managed_resume_single_flight_enabled,
     }
     definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
     for feature in gates:
