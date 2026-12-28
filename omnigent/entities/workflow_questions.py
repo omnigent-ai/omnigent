@@ -21,9 +21,9 @@ OPTIONS_MIN = 2
 OPTIONS_MAX = 4
 _RECOMMENDED_SUFFIX = " (recommended)"
 
-# How a workflow answer reached the server, decided from server-side facts only:
-# a person signed in to the web app, the session's own runner or harness, or
-# any other authenticated client (a CLI token, a script, another proxy user).
+# How a workflow answer reached the server: the session's own runner (verified),
+# a person signed in to the web app (a session cookie from an app surface, which
+# the client reports), or any other authenticated client.
 ANSWER_SOURCES: tuple[str, ...] = ("web_form", "harness", "api")
 # How the person answered one question: an offered option, their own text, or
 # not at all.

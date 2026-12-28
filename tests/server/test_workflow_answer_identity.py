@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from starlette.requests import Request
 
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.session_journal import workflow_answer_identity
 
 _COOKIE = "ap_session"
@@ -37,6 +37,18 @@ def _request(headers: dict[str, str]) -> Request:
             "web_form",
             "session_cookie",
         ),
+        # A declared non-app surface narrows a browser's answer out of the form.
+        (
+            {"Cookie": f"{_COOKIE}=jwt", "User-Agent": _BROWSER, "X-Omnigent-Client": "cli"},
+            "api",
+            "session_cookie",
+        ),
+        # A declared app surface cannot turn a script's user agent into the form.
+        (
+            {"Cookie": f"{_COOKIE}=jwt", "User-Agent": "curl/8.7.1", "X-Omnigent-Client": "web"},
+            "api",
+            "session_cookie",
+        ),
         # Claiming to be the web app does not make a bearer token a person in the form.
         (
             {"Authorization": "Bearer jwt", "X-Omnigent-Client": "web", "User-Agent": _BROWSER},
@@ -45,38 +57,38 @@ def _request(headers: dict[str, str]) -> Request:
         ),
         # A signed-in cookie from a script is still not the app's form.
         ({"Cookie": f"{_COOKIE}=jwt", "User-Agent": "curl/8.7.1"}, "api", "session_cookie"),
-        # Anything the session's runner relays is the harness, whatever else it carries.
+        # Runner headers that no session verifies are not a harness, nor a person's form.
         (
             {
                 "Cookie": f"{_COOKIE}=jwt",
                 "User-Agent": _BROWSER,
                 ORCHESTRATION_SOURCE_HEADER: "s1",
             },
-            "harness",
+            "api",
             "session_cookie",
         ),
-        ({"Authorization": "Bearer jwt", RUNNER_TUNNEL_TOKEN_HEADER: "t"}, "harness", "bearer"),
         ({"User-Agent": _BROWSER}, "api", "none"),
     ],
     ids=[
         "web_cookie",
         "desktop_cookie",
+        "cookie_declared_cli",
+        "cookie_script_declares_web",
         "bearer_claiming_web",
         "cookie_from_script",
-        "runner_relay",
-        "runner_token",
+        "unverified_runner_header_with_cookie",
         "anonymous",
     ],
 )
 def test_only_a_signed_in_app_session_counts_as_a_person_in_the_form(
     headers: dict[str, str], source: str, authenticated_by: str
 ) -> None:
-    identity = workflow_answer_identity(_request(headers), _CookieAuth())  # type: ignore[arg-type]
+    identity = workflow_answer_identity(_request(headers), _CookieAuth(), None, None)  # type: ignore[arg-type]
     assert (identity["source"], identity["authenticated_by"]) == (source, authenticated_by)
     expected_user = None if authenticated_by == "none" else "alice@example.com"
     assert identity["answered_by"] == expected_user
 
 
 def test_single_user_mode_names_nobody() -> None:
-    identity = workflow_answer_identity(_request({"User-Agent": _BROWSER}), None)
+    identity = workflow_answer_identity(_request({"User-Agent": _BROWSER}), None, None, None)  # type: ignore[arg-type]
     assert identity == {"source": "api", "authenticated_by": "none", "answered_by": None}

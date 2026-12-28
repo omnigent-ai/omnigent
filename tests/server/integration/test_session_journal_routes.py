@@ -1211,6 +1211,34 @@ async def test_an_answer_relayed_by_the_runner_is_recorded_as_the_harness(
     ]
 
 
+async def test_runner_headers_that_no_runner_proves_are_recorded_as_api(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    session_id, request_id = await _asked(client, db_uri)
+    question = _DEPLOY_QUESTION["question"]
+    # Any caller can send these headers; a token that is not the session's runner proves nothing.
+    resolved = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "approval",
+            "data": {
+                "elicitation_id": request_id,
+                "action": "accept",
+                "content": {question: "Hold (recommended)"},
+            },
+        },
+        headers={
+            **_headers(ALICE),
+            ORCHESTRATION_SOURCE_HEADER: session_id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "not-the-session-runner",
+        },
+    )
+    assert resolved.status_code in (200, 202), resolved.text
+    record = await client.get(f"/v1/workflow-answers/{request_id}", headers=_headers(ALICE))
+    assert record.status_code == 200, record.text
+    assert record.json()["source"] == "api"
+
+
 async def test_the_workflow_tools_save_and_load_through_the_real_routes(
     client: httpx.AsyncClient, db_uri: str
 ) -> None:

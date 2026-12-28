@@ -159,6 +159,7 @@ def register_elicitations_routes(
         if resolution != "not_delivered":
             await record_workflow_answer(
                 conversation_store,
+                permission_store,
                 request,
                 auth_provider,
                 session_id,

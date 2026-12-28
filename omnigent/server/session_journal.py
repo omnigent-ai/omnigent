@@ -30,7 +30,7 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any, Literal
 
@@ -78,6 +78,7 @@ from omnigent.server.journal_markers import (
     record_plan_marker,
     record_status_marker,
 )
+from omnigent.server.routes._agent_origin import resolve_agent_origin
 from omnigent.server.routes._auth_helpers import (
     attribution_user,
     get_user_id,
@@ -104,7 +105,7 @@ from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_journal_store import JournalSessionNotFoundError, SessionJournalStore
-from omnigent.telemetry.surface import resolve_client_surface
+from omnigent.telemetry.surface import CLIENT_SURFACES, classify_surface
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
@@ -204,16 +205,35 @@ def pending_workflow_question(session_id: str, elicitation_id: object) -> dict[s
     }
 
 
-def workflow_answer_identity(
-    request: Request, auth_provider: AuthProvider | None
-) -> dict[str, str | None]:
-    """Who sent a resolution and how, from what the server itself verified.
+def _app_surface(headers: Mapping[str, str]) -> bool:
+    """Whether the user agent and any declared client surface are Omnigent's own apps.
 
-    ``source`` is ``"harness"`` whenever the call carries a runner's headers,
-    ``"web_form"`` only when a signed-in app session cookie identified the
-    caller, and ``"api"`` for everything else, such as a CLI or script bearer
-    token or a proxy-asserted identity. The self-reported client surface can only
-    narrow ``web_form`` to Omnigent's own apps; it never grants it.
+    The surfaces are self-reported, so they can only narrow: a declared surface
+    that is not an app keeps the answer out of the form, and an undeclared one adds
+    nothing.
+    """
+    lowered = {key.lower(): value for key, value in headers.items()}
+    surfaces = {classify_surface(lowered.get("user-agent"))}
+    declared = lowered.get("x-omnigent-client")
+    if declared is not None and declared in CLIENT_SURFACES:
+        surfaces.add(declared)
+    return surfaces <= _APP_SURFACES
+
+
+def workflow_answer_identity(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> dict[str, str | None]:
+    """Who sent a resolution and how, from facts the server checked.
+
+    ``source`` is ``"harness"`` only when runner headers verify as the caller's own
+    runner session (:func:`resolve_agent_origin`); other runner headers are ``"api"``.
+    ``"web_form"`` needs a valid app session cookie, no runner headers and a browser
+    or app user agent. The user agent and ``X-Omnigent-Client`` are self-reported, so
+    ``web_form`` shows that the cookie was presented from an app surface, not that
+    a person's browser sent it. Everything else is ``"api"``.
 
     :returns: ``{"source", "authenticated_by", "answered_by"}``.
     """
@@ -227,16 +247,16 @@ def workflow_answer_identity(
         authenticated_by = "bearer"
     else:
         authenticated_by = "proxy_header"
-    from_runner = request.headers.get(ORCHESTRATION_SOURCE_HEADER) or request.headers.get(
-        RUNNER_TUNNEL_TOKEN_HEADER
+    origin = resolve_agent_origin(
+        request,
+        owner=user_id,
+        auth_provider=auth_provider,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
     )
-    if from_runner:
-        source = "harness"
-    elif (
-        authenticated_by == "session_cookie"
-        and resolve_client_surface({k.lower(): v for k, v in request.headers.items()})
-        in _APP_SURFACES
-    ):
+    if origin.is_agent:
+        source = "harness" if origin.session_ids else "api"
+    elif authenticated_by == "session_cookie" and _app_surface(request.headers):
         source = "web_form"
     else:
         source = "api"
@@ -249,6 +269,7 @@ def workflow_answer_identity(
 
 async def record_workflow_answer(
     conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
     request: object,
     auth_provider: AuthProvider | None,
     session_id: str,
@@ -257,6 +278,7 @@ async def record_workflow_answer(
 ) -> None:
     """Record how a resolved workflow question set was answered; never raises.
 
+    :param permission_store: Confirms that the caller owns the runner's sessions.
     :param request: The HTTP request that resolved it, or the server's own context
         for an event a runner relayed, which counts as ``"harness"``.
     :param question: :func:`pending_workflow_question`, read before resolving.
@@ -271,25 +293,26 @@ async def record_workflow_answer(
     if store is None:
         return
     content = data.get("content") if action == "accept" else None
-    record = {
-        "request_id": question["request_id"],
-        "conversation_id": session_id,
-        "step": question["step"][:64],
-        "action": action,
-        **(
-            workflow_answer_identity(request, auth_provider)
+    try:
+        identity = (
+            workflow_answer_identity(request, auth_provider, conversation_store, permission_store)
             if isinstance(request, Request)
             else {"source": "harness", "authenticated_by": "none", "answered_by": None}
-        ),
-        "answered_at": int(time.time()),
-        "content": {
-            "questions": question["questions"],
-            "answers": answers_with_input(
-                question["questions"], content if isinstance(content, dict) else None
-            ),
-        },
-    }
-    try:
+        )
+        record = {
+            "request_id": question["request_id"],
+            "conversation_id": session_id,
+            "step": question["step"][:64],
+            "action": action,
+            **identity,
+            "answered_at": int(time.time()),
+            "content": {
+                "questions": question["questions"],
+                "answers": answers_with_input(
+                    question["questions"], content if isinstance(content, dict) else None
+                ),
+            },
+        }
         await asyncio.to_thread(store.record_workflow_answer, record)
     except Exception:
         _logger.warning(
