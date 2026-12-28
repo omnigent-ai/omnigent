@@ -339,7 +339,7 @@ function startDisplayCapture(recordDir, display) {
     { stdio: ["pipe", "ignore", "ignore"] },
   );
   // ENOENT etc. fires async; a failed capture just leaves no/empty output and
-  // saveRecording falls back to the per-page clips.
+  // saveRecording falls back to the per-page clips unless `pageVideo` is false.
   proc.on("error", () => {});
   const stop = () =>
     new Promise((resolve) => {
@@ -382,8 +382,8 @@ function startDisplayCapture(recordDir, display) {
  *   `main.js`, e.g. a stand-in system browser that must exist from launch.
  * @param {boolean} [opts.displayCapture] `false` skips the display capture, for a
  *   journey that starts its own once setup is done.
- * @param {boolean} [opts.pageVideo] `false` skips Playwright's per-page clips when the display
- *   capture runs, for environments where page recording stops `file://` pages loading.
+ * @param {boolean} [opts.pageVideo] `false` skips Playwright's per-page clips while a display
+ *   capture runs, for journeys that span several windows.
  * @param {boolean} [opts.waitForShell] `false` returns right after launch with
  *   `window: null`, for journeys whose shell may never load a page.
  * @returns {Promise<{ electronApp: import("playwright").ElectronApplication,

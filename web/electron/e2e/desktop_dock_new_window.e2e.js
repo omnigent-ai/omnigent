@@ -104,7 +104,11 @@ async function withDesktop(name, journey) {
       await app.electronApp.close().catch(() => {});
       await app.stopDisplayCapture();
       const saved = saveRecording(recordDir, name);
-      if (RECORD_DIR) console.log(`Desktop ${name} recordings: ${saved.join(", ")}`);
+      if (RECORD_DIR && saved.length === 0) {
+        console.warn(`Desktop ${name}: the display capture recorded nothing`);
+      } else if (RECORD_DIR) {
+        console.log(`Desktop ${name} recordings: ${saved.join(", ")}`);
+      }
     }
     await backend?.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -193,6 +197,32 @@ it(
       assert.equal(new URL(third.url()).pathname, "/");
       assert.equal((await listWindows(electronApp)).length, 3);
       step("third window clones the home page of the window used last");
+      await pause(2_500);
+
+      // Now the oldest window, still on the session, is used last.
+      await focusWindow(electronApp, first.id);
+      step("oldest window, on the session, used last");
+      await pause();
+      await focusAnotherApp(electronApp);
+      step("another app in front");
+      await pause();
+
+      await clickDockNewWindow(electronApp);
+      step("Dock menu New Window clicked a third time");
+      const known = [window, second, third];
+      const fourth = await eventually(
+        () =>
+          electronApp
+            .windows()
+            .find((page) => !known.includes(page) && /^https?:/.test(page.url())),
+        "fourth window",
+        20_000,
+      );
+      await fourth.getByText(SESSION_TITLE).first().waitFor({ timeout: 45_000 });
+      // Cloning the newest window instead would open the home page.
+      assert.equal(new URL(fourth.url()).pathname, `/c/${sessionId}`);
+      assert.equal((await listWindows(electronApp)).length, 4);
+      step("fourth window clones the session of the window used last");
       await pause(3_000);
     });
   },
