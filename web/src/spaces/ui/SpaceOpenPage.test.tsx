@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { Link, Route, Routes, useLocation } from "react-router-dom";
-import { useMemo } from "react";
+import { StrictMode, useMemo } from "react";
 import type { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
@@ -67,6 +67,22 @@ afterEach(() => {
 });
 
 describe("a space's link", () => {
+  it("starts only one open in StrictMode", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen).mockImplementation(() => neverAnswers());
+    renderWithSpaces(
+      <StrictMode>
+        <SpaceOpenPage />
+      </StrictMode>,
+      {
+        path: "/space/board",
+        route: "/space/:spaceId",
+      },
+    );
+    await waitFor(() => expect(openSpaceFullScreen).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("Opening space…")).toBeVisible();
+  });
+
   it("starts loading the space's content before the session opens", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
     let contentRequestedAtOpen = false;
@@ -221,6 +237,31 @@ describe("a space's link", () => {
     );
   const lookups = () => sent("GET", /\/spaces\/board\/session(\?|$)/);
   const links = () => sent("PUT", /\/spaces\/board\/sessions\/conv_7/);
+
+  it("shows a session link error and retries without opening a new session", async () => {
+    const real = await vi.importActual<typeof SpaceSessionModule>("@/spaces/host/spaceSession");
+    onTestFinished(() => {
+      real.forgetSpaceSessionStarts();
+      transport.fetch.mockReset();
+    });
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen).mockImplementation(real.openSpaceFullScreen);
+    transport.fetch.mockImplementation((input, init) => {
+      const method = init?.method ?? "GET";
+      if (method === "GET" && /\/spaces\/board\/session(\?|$)/.test(String(input))) {
+        return Promise.resolve(answer(CONV_7_IS_ITS_SESSION));
+      }
+      return Promise.reject(new Error("Session link failed"));
+    });
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Session link failed");
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space\/board$/);
+    serve(() => Promise.resolve(answer(CONV_7_IS_ITS_SESSION)));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
+    expect(links()).toHaveLength(2);
+  });
 
   /**
    * Opens the space from its link once, with the real session helpers over a stand-in server,
@@ -409,6 +450,18 @@ describe("a space's link", () => {
     fireEvent.click(screen.getByRole("link", { name: "Back to your spaces" }));
     expect(screen.getByLabelText("location")).toHaveTextContent("/space");
     expect(openSpaceFullScreen).not.toHaveBeenCalled();
+  });
+
+  it("shows a space details error and opens after Retry", async () => {
+    vi.mocked(getSpace).mockRejectedValue(new Error("Space details failed"));
+    vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, go) => go("/c/conv_7"));
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Space details failed");
+    expect(openSpaceFullScreen).not.toHaveBeenCalled();
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
   });
 
   it("offers Retry when opening it fails, and begins the opening screen again on Retry", async () => {

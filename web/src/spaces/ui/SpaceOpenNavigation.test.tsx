@@ -130,6 +130,21 @@ function recordOpenings() {
   return openings;
 }
 
+it("switches to the pinned space and shows its loading view before its session answers", async () => {
+  const { answerSession } = setup({ host: false });
+  const pin = await screen.findByRole("link", { name: "Board" });
+  fireEvent.click(pin);
+  expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space\/board$/);
+  expect(pin).toHaveAttribute("aria-current", "page");
+  expect(screen.getByText("Opening space…")).toBeVisible();
+  expect(screen.queryByText("Session page")).toBeNull();
+  expect(pin).not.toHaveAttribute("aria-busy");
+  await act(async () => answerSession("conv_1"));
+  await waitFor(() =>
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=board"),
+  );
+});
+
 it("starts no opening screen when a narrow-window pin click opens its space page", async () => {
   const { answerSession } = setup({ narrow: true });
   const openings = recordOpenings();

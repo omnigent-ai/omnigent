@@ -56,7 +56,8 @@ export function SpaceOpenPage() {
   const supersededRef = useRef(false);
   useEffect(() => {
     supersededRef.current = false;
-  }, [location.key]);
+    setOpenError(undefined);
+  }, [location.key, spaceId]);
   useEffect(
     () =>
       onSpaceOpenStart(() => {
@@ -89,28 +90,39 @@ export function SpaceOpenPage() {
       supersededLater = true;
     });
     const superseded = () => supersededRef.current || supersededLater;
+    let atKnownSession = false;
     setOpenError(undefined);
-    const { atKnownSession, done } = startSpaceOpen(
-      data,
-      (url) => {
-        if (!cancelled && !superseded()) go(url);
-      },
-      {
-        fullScreen,
-        loadedRows: loadedRowsRef.current,
-        queryClient,
-        wanted: () => !superseded(),
-      },
-    );
-    void done.finally(stopWatching).catch(() => {});
-    // No cleanup at a known session: this page unmounts once the session opens, and that must
-    // not cancel the call. The call itself checks whether the viewer has moved on.
-    if (atKnownSession) return undefined;
-    done.catch((failure: unknown) => {
-      if (!cancelled && !superseded()) setOpenError(failure);
+    // StrictMode mounts effects twice. Start only after its first cleanup has run, so it cannot
+    // send duplicate link requests or create two new-session handoffs.
+    queueMicrotask(() => {
+      if (cancelled || superseded()) {
+        stopWatching();
+        return;
+      }
+      const opening = startSpaceOpen(
+        data,
+        (url) => {
+          if (!cancelled && !superseded()) go(url);
+        },
+        {
+          fullScreen,
+          loadedRows: loadedRowsRef.current,
+          queryClient,
+          wanted: () => !cancelled && !superseded(),
+        },
+      );
+      atKnownSession = opening.atKnownSession;
+      void opening.done.finally(stopWatching).catch(() => {});
+      void opening.done.catch((failure: unknown) => {
+        if (!cancelled && !superseded()) setOpenError(failure);
+      });
     });
     return () => {
-      cancelled = true;
+      // A known session opens immediately; its background correction checks the current page.
+      if (!atKnownSession) {
+        cancelled = true;
+        stopWatching();
+      }
     };
     // Each navigation to this page opens the space again, even when its details are cached.
   }, [data, go, fullScreen, attempt, queryClient, location.key]);
