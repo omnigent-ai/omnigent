@@ -2428,9 +2428,9 @@ def _mitm_client_websocket_echo(
         established = b""
         while b"\r\n\r\n" not in established and (chunk := raw.recv(4096)):
             established += chunk
-        tls = ssl.create_default_context(cafile=str(ca_bundle)).wrap_socket(
-            raw, server_hostname=host
-        )
+        context = ssl.create_default_context(cafile=str(ca_bundle))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls = context.wrap_socket(raw, server_hostname=host)
         with contextlib.closing(tls):
             tls.sendall(
                 f"GET /v1/responses HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\n"
