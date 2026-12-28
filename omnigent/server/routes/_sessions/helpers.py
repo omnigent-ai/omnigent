@@ -12882,31 +12882,18 @@ def _reject_server_reserved_label_seed(
         ROLE_PERMISSION_MODE_LABEL_KEY,
     )
 
-    server_permission_keys = {
-        key.casefold()
-        for key in (
-            ROLE_PERMISSION_CONFIG_LABEL_KEY,
-            ROLE_PERMISSION_MODE_LABEL_KEY,
-            _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
-            _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
-        )
-    }
-    if not at_creation:
-        server_permission_keys.add(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY.casefold())
-    permission_keys = [
-        key
-        for key in labels
-        if key.casefold() in server_permission_keys
-        or (
-            at_creation
-            and key != _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
-            and key.casefold() == _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY.casefold()
-        )
-    ]
+    server_permission_keys = (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
+    )
     if at_creation:
-        for key in permission_keys:
-            labels.pop(key)
-    elif permission_keys:
+        for key in server_permission_keys:
+            labels.pop(key, None)
+    elif _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels or any(
+        key in labels for key in server_permission_keys
+    ):
         raise OmnigentError(
             "permission-mode labels are server-internal", code=ErrorCode.INVALID_INPUT
         )

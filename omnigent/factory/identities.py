@@ -55,7 +55,7 @@ from omnigent.factory.identity_store import (
     reviewer_identities,
     reviewer_settings,
 )
-from omnigent.factory.project_settings import factory_enabled, factory_settings, validate_reviewers
+from omnigent.factory.project_settings import factory_settings, validate_reviewers
 from omnigent.factory.role_agents import (
     PreparedAgent,
     effective_native_copy,
@@ -66,13 +66,9 @@ from omnigent.factory.role_agents import (
     split_agent_reference,
 )
 from omnigent.factory.role_launch import (
-    ROLE_FRESH_UNSET,
     MissingRolePermissionDefault,
     UnsupportedRolePermissionMode,
-    is_top_level_role_session,
-    role_chosen_permission_mode,
     role_create_permission_args,
-    role_permission_harness,
     role_saved_permission_mode,
 )
 from omnigent.factory.runtime import FactoryRuntime
@@ -96,7 +92,6 @@ from omnigent.server.launch_resolver import (
     resolve_launch_harness,
 )
 from omnigent.spec import AgentSpec
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.host_store import Host
 
 _logger = logging.getLogger(__name__)
@@ -671,62 +666,6 @@ def identity_permission_modes(
     return identity.session_overrides.get("permission_mode"), project_settings.get(
         "permission_mode"
     )
-
-
-def role_fresh_permission_mode(
-    factory: FactoryRuntime | None, conversation: Conversation
-) -> str | None:
-    """Read this role's choices, returning ROLE_FRESH_UNSET when neither tier decides.
-
-    Read agent rows only for a stored assignment; never load a bundle. None means unavailable.
-    """
-    if (
-        factory is None
-        or not is_top_level_role_session(conversation)
-        or conversation.project_id is None
-    ):
-        return None
-    try:
-        if not factory.may_be_enabled():
-            return None
-        project = factory.project(conversation.project_id, refresh_gate=False)
-        identity = factory.identities.get_identity(
-            conversation.project_id, conversation.labels[PROJECT_IDENTITY_LABEL_KEY]
-        )
-        if (
-            project is None
-            or identity is None
-            or not factory.enabled_for(project.user_id)
-            or not factory_enabled(project.config)
-        ):
-            _logger.info("Role permission settings are unavailable for %s", conversation.id)
-            return None
-        agent = None
-        if identity.agent_id is not None:
-            if factory.agent_store is None:
-                return None
-            agents = _RoleAgents(factory, project, None)
-            agents.prefetch([identity])
-            agent = agents.permission_agent(identity)
-        role_mode, project_mode = identity_permission_modes(project, identity, agent=agent)
-        if (
-            role_chosen_permission_mode(
-                role_permission_harness(conversation) or "", role_mode, project_mode
-            )
-            is None
-        ):
-            return ROLE_FRESH_UNSET
-        return role_saved_permission_mode(
-            role_permission_harness(conversation) or "", role_mode, project_mode
-        )
-    except Exception as exc:
-        _logger.info(
-            "Could not resolve fresh permission mode for %s: %s",
-            conversation.id,
-            exc,
-            exc_info=True,
-        )
-        return None
 
 
 def identity_launch_settings(

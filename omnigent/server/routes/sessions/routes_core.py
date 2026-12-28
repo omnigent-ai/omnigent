@@ -76,13 +76,6 @@ from omnigent.errors import (
     StaleCursorError,
     WrongReplicaError,
 )
-from omnigent.factory.identities import role_fresh_permission_mode
-from omnigent.factory.role_launch import (
-    ROLE_PERMISSION_CONFIG_LABEL_KEY,
-    role_person_permission_choice,
-    role_person_permission_labels,
-    role_person_permission_recordable,
-)
 from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_side_chat_child
 from omnigent.harnesses.codex_native.timeouts import (
     SETTINGS_FORWARD_TIMEOUT_SECONDS as _CODEX_SETTINGS_FORWARD_TIMEOUT_S,
@@ -5721,8 +5714,6 @@ def register_core_routes(
             )
             family_pin_value = str(int(time.time() * 1000)) if body.family_pinned else ""
         labels_to_set = dict(body.labels or {})
-        person_permission_mode: str | None = None
-        person_fresh_mode: str | None = None
         if PINNED_LABEL_KEY in labels_to_set:
             pin_source = pre_write_conv
             owner_grant = (
@@ -6636,17 +6627,17 @@ def register_core_routes(
                 _codex_plan_enabled,
                 _runner_result,
             )
-        person_owner = False
+        pin_for_restart = True
         if (
             live_forward
             and (
                 requested_permission_mode is not None or requested_codex_approval_mode is not None
             )
-            and not request_from_agent(request)
-            and role_person_permission_recordable(updated)
+            and PROJECT_IDENTITY_LABEL_KEY in updated.labels
+            and updated.parent_conversation_id is None
         ):
-            # Read the owner grant live; the PATCH's access check doesn't cache grants either.
-            person_owner = await asyncio.to_thread(
+            # Only the owner's switch is kept for the role's next start.
+            pin_for_restart = await asyncio.to_thread(
                 _is_session_owner,
                 user_id,
                 updated,
@@ -6685,56 +6676,44 @@ def register_core_routes(
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
                 16
             )
-            if person_owner and role_person_permission_recordable(updated):
-                person_fresh_mode = await asyncio.to_thread(
-                    role_fresh_permission_mode,
-                    getattr(request.app.state, "factory", None),
-                    updated,
+            if pin_for_restart:
+                # The launcher restores the mode from terminal_launch_args, not the
+                # label above, so pin the confirmed mode there too — otherwise a
+                # relaunch reopens in the launch mode, which is Claude's default
+                # (manual) for a session created without --permission-mode. Merge
+                # against ``updated`` (the post-write row), not the pre-update
+                # snapshot, so a combined PATCH that also set terminal_launch_args
+                # keeps those.
+                _merged_permission_args = _pin_claude_permission_launch_args(
+                    updated.terminal_launch_args,
+                    _confirmed_permission_mode,
                 )
-                if person_fresh_mode is not None:
-                    person_permission_mode = _confirmed_permission_mode
-                    labels_to_set.update(
-                        role_person_permission_labels(
-                            updated, _confirmed_permission_mode, fresh=person_fresh_mode
-                        )
-                    )
-            # The launcher restores the mode from terminal_launch_args, not the
-            # label above, so pin the confirmed mode there too — otherwise a
-            # relaunch reopens in the launch mode, which is Claude's default
-            # (manual) for a session created without --permission-mode. Merge
-            # against ``updated`` (the post-write row), not the pre-update
-            # snapshot, so a combined PATCH that also set terminal_launch_args
-            # keeps those.
-            _merged_permission_args = _pin_claude_permission_launch_args(
-                updated.terminal_launch_args,
-                _confirmed_permission_mode,
-            )
-            # Keep the grant clear until the confirmed args are durable.
-            _memory_change = _claude_launch_memory_labels_for_mode(
-                updated, _confirmed_permission_mode
-            )
-            if (
-                updated.terminal_launch_args != _merged_permission_args
-                or _memory_change is not None
-            ):
-                await asyncio.to_thread(
-                    conversation_store.set_labels,
-                    session_id,
-                    {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: ""},
+                # Keep the grant clear until the confirmed args are durable.
+                _memory_change = _claude_launch_memory_labels_for_mode(
+                    updated, _confirmed_permission_mode
                 )
-                if updated.terminal_launch_args != _merged_permission_args:
-                    await asyncio.to_thread(
-                        conversation_store.update_conversation_with_changes,
-                        session_id,
-                        terminal_launch_args=_merged_permission_args,
-                    )
-                _owner_mode = _claude_native_owner_mode_from_args(_merged_permission_args)
-                if _owner_mode is not None:
+                if (
+                    updated.terminal_launch_args != _merged_permission_args
+                    or _memory_change is not None
+                ):
                     await asyncio.to_thread(
                         conversation_store.set_labels,
                         session_id,
-                        {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: _owner_mode},
+                        {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: ""},
                     )
+                    if updated.terminal_launch_args != _merged_permission_args:
+                        await asyncio.to_thread(
+                            conversation_store.update_conversation_with_changes,
+                            session_id,
+                            terminal_launch_args=_merged_permission_args,
+                        )
+                    _owner_mode = _claude_native_owner_mode_from_args(_merged_permission_args)
+                    if _owner_mode is not None:
+                        await asyncio.to_thread(
+                            conversation_store.set_labels,
+                            session_id,
+                            {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: _owner_mode},
+                        )
         if requested_codex_approval_mode is not None and live_forward:
             _approval_result = await _forward_session_change_to_runner(
                 session_id,
@@ -6757,19 +6736,6 @@ def register_core_routes(
                 _approval_result,
             )
             labels_to_set[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY] = requested_codex_approval_mode
-            if person_owner and role_person_permission_recordable(updated):
-                person_fresh_mode = await asyncio.to_thread(
-                    role_fresh_permission_mode,
-                    getattr(request.app.state, "factory", None),
-                    updated,
-                )
-                if person_fresh_mode is not None:
-                    person_permission_mode = requested_codex_approval_mode
-                    labels_to_set.update(
-                        role_person_permission_labels(
-                            updated, requested_codex_approval_mode, fresh=person_fresh_mode
-                        )
-                    )
             if (
                 PROJECT_IDENTITY_LABEL_KEY in updated.labels
                 and updated.parent_conversation_id is None
@@ -6780,13 +6746,14 @@ def register_core_routes(
                 )
 
                 labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = requested_codex_approval_mode
-                await asyncio.to_thread(
-                    conversation_store.update_conversation_with_changes,
-                    session_id,
-                    terminal_launch_args=role_permission_args(
-                        "codex-native", requested_codex_approval_mode
-                    ),
-                )
+                if pin_for_restart:
+                    await asyncio.to_thread(
+                        conversation_store.update_conversation_with_changes,
+                        session_id,
+                        terminal_launch_args=role_permission_args(
+                            "codex-native", requested_codex_approval_mode
+                        ),
+                    )
         if family_pin_value is not None:
             await asyncio.to_thread(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id
@@ -6816,45 +6783,6 @@ def register_core_routes(
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
-        person_record = labels_to_set.pop(ROLE_PERMISSION_CONFIG_LABEL_KEY, None)
-        if person_record is not None and person_permission_mode is not None:
-            if not await asyncio.to_thread(
-                conversation_store.set_labels_if_match,
-                session_id,
-                {
-                    ROLE_PERMISSION_CONFIG_LABEL_KEY: updated.labels.get(
-                        ROLE_PERMISSION_CONFIG_LABEL_KEY
-                    )
-                },
-                {ROLE_PERMISSION_CONFIG_LABEL_KEY: person_record},
-            ):
-                fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-                retry = (
-                    role_person_permission_labels(
-                        fresh, person_permission_mode, fresh=person_fresh_mode
-                    )
-                    if fresh is not None
-                    and role_person_permission_choice(fresh.labels)
-                    == role_person_permission_choice(updated.labels)
-                    else {}
-                )
-                if (
-                    fresh is None
-                    or not retry
-                    or not await asyncio.to_thread(
-                        conversation_store.set_labels_if_match,
-                        session_id,
-                        {
-                            ROLE_PERMISSION_CONFIG_LABEL_KEY: fresh.labels.get(
-                                ROLE_PERMISSION_CONFIG_LABEL_KEY
-                            )
-                        },
-                        retry,
-                    )
-                ):
-                    _logger.info(
-                        "Permission record changed for %s; live switch stands", session_id
-                    )
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
         # Only when the switch was forwarded: a silent PATCH writes no label,

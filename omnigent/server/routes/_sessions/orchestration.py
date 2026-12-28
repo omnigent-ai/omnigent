@@ -3786,8 +3786,6 @@ async def _resolve_elicitation_impl(
     conversation: Conversation | None = None,
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
-    person_permission_choice: bool = False,
-    factory: FactoryRuntime | None = None,
     allow_pre_resolution: bool = True,
     on_accepted: Callable[[], None] | None = None,
     expected_hook_future: asyncio.Future[ElicitationResult] | None = None,
@@ -3956,113 +3954,12 @@ async def _resolve_elicitation_impl(
                     )
                 question_resolution_complete = True
                 return "stale" if on_accepted is not None else None
-
-        def hook_is_stale() -> bool:
-            return expected_hook_future is not None and (
-                _harness_elicitation_registry.get(elicitation_id) is not expected_hook_future
-                or _harness_elicitation_owners.get(elicitation_id) != session_id
-                or expected_hook_future.done()
-            )
-
-        if hook_is_stale():
-            return "stale"
-        owner_choice: dict[str, str] | None = None
-        content = data.get("content")
-        if (
-            person_permission_choice
-            and conversation is not None
-            and conversation_store is not None
-            and data.get("action") == "accept"
-            and isinstance(content, dict)
+        if expected_hook_future is not None and (
+            _harness_elicitation_registry.get(elicitation_id) is not expected_hook_future
+            or _harness_elicitation_owners.get(elicitation_id) != session_id
+            or expected_hook_future.done()
         ):
-            pending = await to_thread_joined(
-                pending_elicitations.identity_for, session_id, elicitation_id
-            )
-            params = pending.get("params") if pending is not None else None
-            if isinstance(params, dict) and (
-                (content.get("allow_auto_mode") is True and params.get("allow_auto_mode") is True)
-                or (
-                    content.get("allow_all_edits") is True
-                    and params.get("allow_all_edits") is True
-                    and params.get("tool_name") == "ExitPlanMode"
-                )
-            ):
-                from omnigent.factory.role_launch import (
-                    role_person_permission_labels,
-                    role_person_permission_recordable,
-                )
-
-                if role_person_permission_recordable(conversation):
-                    from omnigent.factory.identities import role_fresh_permission_mode
-
-                    fresh_mode = await to_thread_joined(
-                        role_fresh_permission_mode, factory, conversation
-                    )
-                    if fresh_mode is not None:
-                        owner_choice = role_person_permission_labels(
-                            conversation, "auto", fresh=fresh_mode
-                        )
-                        if owner_choice:
-                            owner_choice["omnigent.claude_native.launch_permission_mode"] = "auto"
-
-        async def persist_owner_choice() -> None:
-            """Called with await_joined so both writes finish under the answer claim."""
-            nonlocal owner_choice
-            if not owner_choice:
-                return
-            from omnigent.factory.role_launch import (
-                ROLE_PERMISSION_CONFIG_LABEL_KEY,
-                role_permission_args,
-            )
-
-            assert conversation is not None and conversation_store is not None
-            updates, owner_choice = owner_choice, None
-            person_recorded = False
-            try:
-                # Record the owner's choice before pinning args, so a label race cannot widen them.
-                if not await to_thread_joined(
-                    conversation_store.set_labels_if_match,
-                    session_id,
-                    {
-                        ROLE_PERMISSION_CONFIG_LABEL_KEY: conversation.labels.get(
-                            ROLE_PERMISSION_CONFIG_LABEL_KEY
-                        )
-                    },
-                    updates,
-                ):
-                    _logger.warning(
-                        "Person permission choice changed for %s (%s); not recorded",
-                        session_id,
-                        elicitation_id,
-                    )
-                    return
-                person_recorded = True
-                if not await to_thread_joined(
-                    conversation_store.set_labels_if_match,
-                    session_id,
-                    {},
-                    {},
-                    terminal_launch_args=role_permission_args("claude-native", "auto"),
-                    expected_terminal_launch_args=conversation.terminal_launch_args,
-                ):
-                    _logger.info(
-                        "Launch args changed for %s; recorded owner choice applies at init",
-                        session_id,
-                    )
-            except Exception:  # noqa: BLE001 - A failed save must not fail the delivered answer.
-                _logger.warning(
-                    "Launch args not pinned for %s (%s); recorded owner choice applies at init"
-                    if person_recorded
-                    else "Person permission choice for %s (%s) not recorded",
-                    session_id,
-                    elicitation_id,
-                    exc_info=True,
-                )
-                return
-
-        if hook_is_stale():
             return "stale"
-        # Capture after the awaits so a hook that re-registered meanwhile gets the verdict.
         harness_future = expected_hook_future or _harness_elicitation_registry.get(elicitation_id)
         harness_parked = _harness_parked_elicitations.get(elicitation_id)
         if harness_future is not None and not harness_future.done():
@@ -4108,7 +4005,6 @@ async def _resolve_elicitation_impl(
                         )
                     )
                     _prune_pre_resolved_harness_elicitations()
-                    await await_joined(persist_owner_choice())
         elif (
             allow_pre_resolution
             and harness_future is None
@@ -4180,8 +4076,6 @@ async def _resolve_elicitation_impl(
                     return "stale"
                 return None
             question_resolution_complete = True
-            if runner_forwarded:
-                await await_joined(persist_owner_choice())
             if (
                 written_tombstone is not None
                 and written_tombstone.result is not None
@@ -4206,7 +4100,6 @@ async def _resolve_elicitation_impl(
                         on_accepted()
                     verdict_delivered_to_hook = True
                     harness_parked = retry_parked
-                    await await_joined(persist_owner_choice())
         if (
             resolution_claim is True
             and question_claim is None
@@ -4226,7 +4119,7 @@ async def _resolve_elicitation_impl(
             # Retain the opening until a definite connect failure can release it to a waiter.
             runner_forward_attempted = True
             try:
-                forwarded = await _forward_approval_to_runner(
+                await _forward_approval_to_runner(
                     session_id,
                     data,
                     runner_router,
@@ -4235,8 +4128,6 @@ async def _resolve_elicitation_impl(
                     agents_by_id=agents_by_id,
                     on_not_delivered=failed_before_send,
                 )
-                if forwarded:
-                    await await_joined(persist_owner_choice())
             except BaseException as exc:  # noqa: BLE001 - Re-raised after the uncertain clear.
                 # A cancelled or uncertain send must clear before a waiting answer can retry.
                 forward_failure = exc
@@ -4311,7 +4202,7 @@ async def _resolve_elicitation_impl(
         # resolve when the canonical approval event reaches the runner.
         if not runner_forwarded and not runner_forward_attempted:
             try:
-                forwarded = await _forward_approval_to_runner(
+                await _forward_approval_to_runner(
                     session_id,
                     data,
                     runner_router,
@@ -4319,8 +4210,6 @@ async def _resolve_elicitation_impl(
                     conversation=conversation,
                     agents_by_id=agents_by_id,
                 )
-                if forwarded:
-                    await await_joined(persist_owner_choice())
             except Exception:
                 if question_claim is None or not verdict_delivered_to_hook:
                     raise
@@ -17048,15 +16937,11 @@ async def _create_session_from_existing_agent(
         ROLE_PERMISSION_MODE_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABELS,
         role_permission_config_labels,
-        role_person_permission_choice,
     )
 
     permission_record = initial_labels.pop(ROLE_PERMISSION_CONFIG_LABEL_KEY, None)
     if continuation is not None:
-        for key in (
-            ROLE_PERMISSION_CONFIG_LABEL_KEY,
-            ROLE_PERMISSION_MODE_LABEL_KEY,
-        ):
+        for key in (ROLE_PERMISSION_CONFIG_LABEL_KEY, ROLE_PERMISSION_MODE_LABEL_KEY):
             if key in continuation.labels:
                 initial_labels[key] = continuation.labels[key]
     if (
@@ -17079,14 +16964,7 @@ async def _create_session_from_existing_agent(
         )
         initial_labels.update(
             role_permission_config_labels(
-                selected_harness,
-                json.loads(permission_record).get("configured_mode"),
-                default_args,
-                person=(
-                    role_person_permission_choice(continuation.labels)
-                    if continuation is not None
-                    else None
-                ),
+                selected_harness, json.loads(permission_record)["configured_mode"], default_args
             )
         )
         initial_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = next(

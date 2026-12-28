@@ -7,7 +7,6 @@ import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from omnigent.db.utils import now_epoch_us
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import (
@@ -36,8 +35,6 @@ if TYPE_CHECKING:
 ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
 ROLE_PERMISSION_CONFIG_LABEL_KEY = "omnigent.role_permission_config"
 ROLE_PERMISSION_MODE_LABEL_KEY = "omnigent.role_permission_mode"
-# `fresh` when neither the role nor the project chose a mode.
-ROLE_FRESH_UNSET = "unset"
 ROLE_PERMISSION_MODE_LABELS = {
     "claude-native": "omnigent.claude_native.permission_mode",
     "codex-native": "omnigent.codex_native.approval_mode",
@@ -166,23 +163,8 @@ def role_chosen_permission_mode(
     harness: str,
     role_mode: str | None,
     project_mode: str | None,
-    *,
-    person_choice: Mapping[str, Any] | None = None,
 ) -> str | None:
-    """Resolve person, role and eligible project choices without requiring an agent spec."""
-    person_fresh = person_choice.get("fresh") if person_choice is not None else None
-    if person_fresh != ROLE_FRESH_UNSET:
-        person_fresh = _applicable_role_permission_mode(harness, person_fresh)
-    if person_fresh is not None:
-        assert person_choice is not None
-        fresh = role_chosen_permission_mode(harness, role_mode, project_mode)
-        person_mode = _applicable_role_permission_mode(harness, person_choice.get("mode"))
-        return (
-            person_mode
-            if (fresh if fresh is not None else ROLE_FRESH_UNSET) == person_fresh
-            and person_mode is not None
-            else fresh
-        )
+    """Resolve role and eligible project choices without requiring an agent spec."""
     for mode, saved_role in ((role_mode, True), (project_mode, False)):
         chosen = _applicable_role_permission_mode(harness, mode)
         if chosen is not None:
@@ -201,27 +183,9 @@ def role_saved_permission_mode(
     project_mode: str | None,
     *,
     spec: AgentSpec | None = None,
-    person_choice: Mapping[str, Any] | None = None,
 ) -> str:
     """Resolve role, eligible project and agent choices before the Factory default."""
-    person_fresh = person_choice.get("fresh") if person_choice is not None else None
-    if person_fresh != ROLE_FRESH_UNSET:
-        person_fresh = _applicable_role_permission_mode(harness, person_fresh)
-    if person_fresh is not None:
-        assert person_choice is not None
-        tier = role_chosen_permission_mode(harness, role_mode, project_mode)
-        person_mode = _applicable_role_permission_mode(harness, person_choice.get("mode"))
-        if (
-            tier if tier is not None else ROLE_FRESH_UNSET
-        ) == person_fresh and person_mode is not None:
-            return person_mode
-        return role_saved_permission_mode(harness, role_mode, project_mode, spec=spec)
-    chosen = role_chosen_permission_mode(
-        harness,
-        role_mode,
-        project_mode,
-        person_choice=person_choice,
-    )
+    chosen = role_chosen_permission_mode(harness, role_mode, project_mode)
     if chosen is not None:
         return chosen
     modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
@@ -264,38 +228,16 @@ def _role_permission_record(labels: Mapping[str, str]) -> dict[str, Any] | None:
     return record if isinstance(record, dict) else None
 
 
-def _valid_person_permission_choice(person: object, harness: object) -> dict[str, Any] | None:
-    if (
-        isinstance(person, dict)
-        and isinstance(person.get("mode"), str)
-        and type(person.get("at")) is int
-        and 0 < person["at"] <= now_epoch_us() + 60_000_000
-    ):
-        if "fresh" in person:
-            choice = dict(person)
-            if choice["fresh"] == ROLE_FRESH_UNSET:
-                return choice
-            fresh = (
-                _applicable_role_permission_mode(harness, choice["fresh"])
-                if isinstance(harness, str)
-                else None
-            )
-            if fresh is None:
-                choice.pop("fresh")
-            else:
-                choice["fresh"] = fresh
-            return choice
-        return person
-    return None
-
-
-def role_person_permission_choice(labels: Mapping[str, str]) -> Mapping[str, Any] | None:
-    """Read a timestamped person choice from the server-owned permission record."""
+def role_permission_record_matches(
+    labels: Mapping[str, str], harness: str, configured_mode: str | None
+) -> bool:
+    """Whether this session was prepared with the current role/project choice."""
     record = _role_permission_record(labels)
     return (
-        _valid_person_permission_choice(record.get("person"), record.get("harness"))
-        if record is not None
-        else None
+        record is not None
+        and record.get("harness") == harness
+        and "configured_mode" in record
+        and record["configured_mode"] == configured_mode
     )
 
 
@@ -305,37 +247,6 @@ def is_top_level_role_session(conversation: Conversation) -> bool:
         PROJECT_IDENTITY_LABEL_KEY in conversation.labels
         and conversation.parent_conversation_id is None
     )
-
-
-def role_person_permission_recordable(conversation: Conversation) -> bool:
-    """Whether a role session supports recording a confirmed owner choice."""
-    return (
-        is_top_level_role_session(conversation)
-        and role_permission_harness(conversation) in ROLE_PERMISSION_MODE_LABELS
-    )
-
-
-def role_person_permission_labels(
-    conversation: Conversation, mode: str, *, fresh: str | None
-) -> dict[str, str]:
-    """Record a confirmed person choice only with a valid fresh-start baseline."""
-    if not role_person_permission_recordable(conversation):
-        return {}
-    harness = role_permission_harness(conversation)
-    assert harness is not None
-    fresh_mode = (
-        fresh if fresh == ROLE_FRESH_UNSET else _applicable_role_permission_mode(harness, fresh)
-    )
-    if fresh_mode is None:
-        return {}
-    role_create_permission_args(harness, mode)
-    record = _role_permission_record(conversation.labels)
-    if record is None or record.get("harness") != harness:
-        record = {"harness": harness}
-    person = {"mode": mode, "at": now_epoch_us(), "fresh": fresh_mode}
-    return {
-        ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps({**record, "person": person}, sort_keys=True)
-    }
 
 
 def role_relaunch_args(
@@ -400,8 +311,6 @@ def role_permission_config_labels(
     harness: str,
     configured_mode: str | None,
     default_args: list[str] | None,
-    *,
-    person: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     """Record the configured choice separately from the session's running mode."""
     default_args = role_relaunch_args(harness, {PROJECT_IDENTITY_LABEL_KEY: ""}, default_args)
@@ -413,8 +322,6 @@ def role_permission_config_labels(
         "configured_mode": configured_mode,
         "default_mode": default_mode,
     }
-    if (choice := _valid_person_permission_choice(person, harness)) is not None:
-        record["person"] = choice
     return {ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(record, sort_keys=True)}
 
 
@@ -439,7 +346,6 @@ def role_permission_launch_labels(
         harness,
         configured_mode if configured_mode is not None else project_mode,
         role_permission_args(harness, None),
-        person=role_person_permission_choice(labels),
     )
     if harness == "claude-native":
         # Launch memory follows the validated selection, never an observed escalation.

@@ -366,11 +366,10 @@ class FactoryInstructionsProvider:
                 ROLE_PERMISSION_CONFIG_LABEL_KEY,
                 ROLE_PERMISSION_MODE_LABEL_KEY,
                 ROLE_PERMISSION_MODE_LABELS,
-                role_observed_permission_args,
                 role_permission_args,
                 role_permission_harness,
                 role_permission_launch_labels,
-                role_person_permission_choice,
+                role_permission_record_matches,
                 role_saved_permission_mode,
                 role_session_permission_args,
             )
@@ -399,8 +398,13 @@ class FactoryInstructionsProvider:
                 args = None
                 resolved_mode = None
                 if harness in ROLE_PERMISSION_MODE_LABELS:
-                    if conversation.parent_conversation_id is None:
-                        choice = role_person_permission_choice(conversation.labels)
+                    configured = mode if mode is not None else project_mode
+                    if (
+                        conversation.parent_conversation_id is None
+                        and not role_permission_record_matches(
+                            conversation.labels, harness, configured
+                        )
+                    ):
                         try:
                             if spec_ready:
                                 resolved_mode = role_saved_permission_mode(
@@ -408,7 +412,6 @@ class FactoryInstructionsProvider:
                                     mode,
                                     project_mode,
                                     spec=spec,
-                                    person_choice=choice,
                                 )
                             else:
                                 # Higher-tier choices do not depend on a cold agent spec.
@@ -416,7 +419,6 @@ class FactoryInstructionsProvider:
                                     harness,
                                     mode,
                                     project_mode,
-                                    person_choice=choice,
                                 )
                                 if resolved_mode is None and agents is not None:
                                     spec, spec_ready, _ = agents.session_permission_spec(
@@ -428,7 +430,6 @@ class FactoryInstructionsProvider:
                                             mode,
                                             project_mode,
                                             spec=spec,
-                                            person_choice=choice,
                                         )
                         except UnsupportedRolePermissionMode:
                             resolved_mode = None
@@ -462,33 +463,15 @@ class FactoryInstructionsProvider:
                     )
                     if store is None:
                         raise conflict
-                    # Commit the narrower side first; a miss leaves only this init's own write.
+                    # Write the record last so a match means the launch args were applied.
                     snapshot_args = conversation.terminal_launch_args
                     args_changed = args != snapshot_args
-                    widening = (
-                        args_changed
-                        and harness in ROLE_PERMISSION_MODE_LABELS
-                        and resolved_mode is not None
-                        and role_observed_permission_args(
-                            harness,
-                            conversation.labels,
-                            role_session_permission_args(
-                                harness, conversation.labels, snapshot_args
-                            ),
-                            resolved_mode,
-                        )
-                        != args
-                    )
-                    if (
-                        args_changed
-                        and not widening
-                        and not store.set_labels_if_match(
-                            conversation.id,
-                            {},
-                            {},
-                            terminal_launch_args=args,
-                            expected_terminal_launch_args=snapshot_args,
-                        )
+                    if args_changed and not store.set_labels_if_match(
+                        conversation.id,
+                        {},
+                        {},
+                        terminal_launch_args=args,
+                        expected_terminal_launch_args=snapshot_args,
                     ):
                         raise conflict
                     args_check = (
@@ -496,19 +479,11 @@ class FactoryInstructionsProvider:
                             "terminal_launch_args": snapshot_args,
                             "expected_terminal_launch_args": snapshot_args,
                         }
-                        if not args_changed or widening
+                        if not args_changed
                         else {}
                     )
                     if not store.set_labels_if_match(
                         conversation.id, expected, updates, **args_check
-                    ):
-                        raise conflict
-                    if widening and not store.set_labels_if_match(
-                        conversation.id,
-                        {},
-                        {},
-                        terminal_launch_args=args,
-                        expected_terminal_launch_args=snapshot_args,
                     ):
                         raise conflict
                     launch.permission_labels = updates

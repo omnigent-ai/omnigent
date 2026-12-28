@@ -83,23 +83,18 @@ kind an approval references become proposal cards only the owner can accept.
   100 with an explicit Load more agents control. Role-derived placements and agents
   load through Load more role choices, using the indexed identity cursor. Unsaved
   selections and pending saves disable Start session. Saves recheck access and resources,
-  reject stale settings with Reload. At each initialization, a role prepares its next harness
-  start using the last owner choice from the session's picker, **Approve & switch to
-  auto mode**, or the plan card's **Yes, and use auto mode** (`ExitPlanMode` with
-  `allow_all_edits`), while the role's saved mode, or else the project default, still equals
-  the mode recorded with that choice (recorded as unset when neither was set). Changes to
-  the agent definition's pin or the Factory default never discard the choice. An unrelated
-  role edit does not discard it. An Editor's or admin's approval or switch changes only
-  the live session. If the role and project modes can't be read at the switch, no choice
-  is recorded. Otherwise the saved order applies: the role's
-  saved permission mode, then the eligible project default, then the agent definition's
-  harness-matched mode or launch settings, then the Factory default. A mode
-  that skips approval is never used. An incompatible saved role mode or agent pin leaves
-  the mode undecided until repaired. Team shows this saved order for a fresh start;
-  the session's own picker shows its live mode. A reconnect keeps the live pane and its
-  mode; it isn't a harness restart. Agent plan toggles and observations never become
-  person choices. The owner's choice is stored in the role's server-owned permission
-  record. Other settings apply at the next start.
+  reject stale settings with Reload. At each initialization, a role keeps its stored
+  launch flags while the role's saved permission mode, or else the eligible project
+  default, matches the setting recorded at its last start. The owner's mode-picker switch
+  inside the session lasts until that saved setting changes; an admin's or an approval
+  card's switch is live only. When it changes, or there is no record yet, the next start
+  applies the role's saved mode, then the eligible project default,
+  then the agent definition's harness-matched mode or launch settings, then the Factory
+  default. A mode that skips approval is never used. An incompatible saved role mode or
+  agent pin leaves the mode undecided until repaired. Team shows this saved order for a
+  fresh start; the session's own picker shows its live mode. A reconnect keeps the live
+  pane, mode and revision; it isn't a harness restart. Other settings apply at the next
+  start.
   Unset agents inherit the server default. Project placement stays owner-only; saving never
   starts a session or moves a running one. Older servers show an unsupported message.
   On phones, open Team from the project tool picker, then the same Edit team or
