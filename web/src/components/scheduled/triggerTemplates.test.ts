@@ -2467,7 +2467,11 @@ describe("change-event prompts", () => {
       "Watch: new comments on GitHub pull requests matching: repo:acme/app is:pr author:@me",
     );
     expect(prompt).toContain(
-      "gh api -X GET search/issues -f q='repo:acme/app is:pr author:@me updated:>=<that time>' -f sort=updated -f order=asc -f per_page=100 --paginate",
+      "gh api -X GET search/issues -f q='repo:acme/app is:pr author:@me updated:>=<that time>' -f sort=updated -f order=asc -f per_page=100).",
+    );
+    // Offset pages over a mutable update order can skip a pull request, so the search steps by update time.
+    expect(prompt).toContain(
+      "Instead, whenever a search returns 100, search again from the update time of its last result, skipping pull requests you have already seen, until a search returns fewer.",
     );
     // Reviews have no since filter, so the prompt filters them by submission time.
     expect(prompt).toContain(
@@ -2479,7 +2483,6 @@ describe("change-event prompts", () => {
     expect(prompt).toContain(
       "gh api -X GET repos/<owner>/<repo>/pulls/<number>/reviews -f per_page=100 --paginate",
     );
-    // Every rule below compares the same per-item time, including a review's submission.
     expect(prompt).toContain(
       "A comment's time is when it was created (created_at) and a review's is when it was submitted (submitted_at).",
     );
@@ -2491,16 +2494,16 @@ describe("change-event prompts", () => {
       "the <newest comment time> in its title is the latest of their times, in ISO 8601 UTC.",
     );
     expect(prompt).toContain(
-      "Leave out comments and reviews whose time is after the time you noted; the next run picks them up.",
+      "Leave out comments and reviews whose time falls in the same second as the time you noted or later: more can still arrive in that second, and the next run picks them all up together.",
     );
-    // More than 1000 pull requests updated at one instant can't be paged past, so that run fails closed.
+    // A full page of one update second can't be stepped past, so that run fails closed.
     expect(prompt).toContain(
-      "If a search from that time returns only pull requests you have already seen, more than 1000 share one update time and can't all be read: count the read as incomplete and say in your reply that conditions can narrow the search.",
+      "If a search returns 100 pull requests you have all seen already, more than 100 share one update time and can't all be read: count the read as incomplete and say in your reply that conditions can narrow the search.",
     );
     expect(prompt).toContain(
       "If you can't read them all, start no sessions in this run and keep the previous check time.",
     );
-    // The automation's own link-backs and its workers' replies never trigger it again.
+    // Without this exclusion each run would retrigger on its own link-backs and its sessions' replies.
     expect(prompt).toContain(
       'Comments and reviews whose text ends with a "Sent with Omnigent" line don\'t count',
     );
@@ -2553,6 +2556,9 @@ describe("change-event prompts", () => {
     expect(shared).toContain("and sends it each pull request with new comments that matches.");
     expect(shared).toContain(
       'in your task session\'s latest items (sys_session_get_history, tail_items 50), for titles that start with "GitHub <owner/repo>#<number> comments "',
+    );
+    expect(shared).toContain(
+      "drop the pull request's comments and reviews whose time is at or before it, and skip the pull request if none are left. A pending entry is never resent.",
     );
     expect(shared).not.toContain("start no sessions");
   });

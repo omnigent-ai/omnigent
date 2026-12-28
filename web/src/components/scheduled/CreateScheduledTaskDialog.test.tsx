@@ -5986,6 +5986,9 @@ describe("CreateScheduledTaskDialog trigger template", () => {
       "gh api -X GET search/issues -f q='repo:acme/app is:pr author:@me updated:>=<that time>'",
     );
     expect(prompt).toContain('title "GitHub <owner/repo>#<number> comments <newest comment time>"');
+    expect(prompt).toContain(
+      "Only comments and reviews not by you count, comparing logins ignoring case; you are your own GitHub login",
+    );
     expect(prompt).toContain("Instructions for each session:\nAddress the review feedback.\n");
     expect(prompt).not.toContain("Omnigent session:");
   });
