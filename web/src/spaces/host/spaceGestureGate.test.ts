@@ -158,6 +158,20 @@ describe.each<FrameFocusReport>(["focusin", "window blur"])("space gesture gate 
     gate.dispose();
   });
 
+  it("ignores focus the host puts in the frame, until the time is up", () => {
+    const { gate, gestureInFrame, frameHost, advance } = setUp();
+
+    gate.ignoreFrameFocusFor(500);
+    gestureInFrame();
+    expect(gate.claim()).toBe(false);
+
+    frameHost.focus();
+    advance(500);
+    gestureInFrame();
+    expect(gate.claim()).toBe(true);
+    gate.dispose();
+  });
+
   it("reports focus in the frame, where a selection can come from", () => {
     const { gate, gestureInFrame, clickHost } = setUp();
 

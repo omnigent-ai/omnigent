@@ -11,6 +11,11 @@ export interface SpaceGestureGate {
   claim: () => boolean;
   /** Whether focus is inside the space's frame, where a selection the frame reports can come from. */
   frameFocused: () => boolean;
+  /**
+   * Ignores focus arriving in the frame for `ms`, for focus the host itself puts there (or asks the
+   * frame to take) without a gesture. A real click in that time must be repeated.
+   */
+  ignoreFrameFocusFor: (ms: number) => void;
   dispose: () => void;
 }
 
@@ -38,6 +43,7 @@ export function createSpaceGestureGate({
   let focusedAt: number | null = null;
   let focusedAtTime = Number.NEGATIVE_INFINITY;
   let lastHostGesture = 0;
+  let ignoreUntil = Number.NEGATIVE_INFINITY;
   let lastCallAt = Number.NEGATIVE_INFINITY;
 
   const frameFocused = () => {
@@ -45,7 +51,7 @@ export function createSpaceGestureGate({
     return active !== null && active !== frameHost && frameHost.contains(active);
   };
   const onFocusIn = (event: FocusEvent) => {
-    if (event.target !== frameHost) {
+    if (event.target !== frameHost && now() >= ignoreUntil) {
       sequence += 1;
       focusedAt = sequence;
       focusedAtTime = now();
@@ -56,7 +62,7 @@ export function createSpaceGestureGate({
   // bubble, so this non-capturing listener hears only the window's own.
   const view = ownerDocument.defaultView;
   const onWindowBlur = () => {
-    if (frameFocused()) {
+    if (frameFocused() && now() >= ignoreUntil) {
       sequence += 1;
       focusedAt = sequence;
       focusedAtTime = now();
@@ -97,6 +103,9 @@ export function createSpaceGestureGate({
       return allowed;
     },
     frameFocused,
+    ignoreFrameFocusFor: (ms) => {
+      ignoreUntil = now() + ms;
+    },
     dispose: () => {
       frameHost.removeEventListener("focusin", onFocusIn);
       view?.removeEventListener("blur", onWindowBlur);

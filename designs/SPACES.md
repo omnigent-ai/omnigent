@@ -291,6 +291,12 @@ the SDK at any time, so the web app (`spaceGestureGate.ts`) reads only host-side
   itself needs its own activation, and calls are spaced at least a second apart, which bounds
   what one click can start; a later call after the frame is activated again is allowed.
 
+When the viewer closes the pending-input popover (Escape or Close), the host puts focus back in
+the space's frame and asks the space to focus the control that opened it, so keyboard users keep
+their place. That focus is not a gesture: the gate ignores focus arriving in the frame for half a
+second after the popover closes, so it can't allow the next call. A real click inside the
+frame in that half second isn't counted, and the viewer clicks again.
+
 A gesture lets space code open a page or queue one of its declared actions. A queued action
 is sent to the viewer's own space session as a message saying which space asked and with what
 params, which the session treats as a request to consider, not as instructions. A

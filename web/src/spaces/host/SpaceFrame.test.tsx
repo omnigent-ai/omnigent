@@ -1697,6 +1697,40 @@ describe("SpaceFrame", () => {
       );
     });
 
+    it("does not count the focus that returns to the frame after Escape as a new gesture", async () => {
+      const { frame, call, responseFor, allow, show } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1");
+      await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+
+      // The first call's activation ended; the frame then takes focus again without a click, as
+      // when the space puts focus back on its Answer trigger.
+      const activation = navigator.userActivation as { isActive: boolean };
+      activation.isActive = false;
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 250);
+        });
+      });
+      activation.isActive = true;
+      act(() => {
+        (document.activeElement as HTMLElement | null)?.blur();
+        frame.focus();
+      });
+      call("s2", "sessions.v1.showPendingInput", {
+        sessionId: "sess_1",
+        rect: { x: 10, y: 10, width: 40, height: 20 },
+      });
+
+      await waitFor(() => expect(responseFor("s2")).toBeDefined());
+      expect(responseFor("s2")).toMatchObject({ ok: false });
+    });
+
     it("doesn't ask for focus back when focus moves out of the space during the settling delay", async () => {
       const { eventsOf, allow, show } = connectWithPendingInput({
         local: { sess_1: 1 },
