@@ -4440,7 +4440,17 @@ describe("useReorderSessionFamily", () => {
   });
 
   it.each([
-    ["older", newerOrder()],
+    // The newer reorder was merged into the places saved before the older one.
+    [
+      "older",
+      [
+        ["head", undefined],
+        ["first", 2],
+        ["second", 1],
+        ["hidden", 0],
+        ["other", 0],
+      ],
+    ],
     ["newer", reordered],
   ])("rolls a failed %s reorder back only while it is the latest", async (failing, expected) => {
     const responders = pendingResponses();
@@ -4454,8 +4464,34 @@ describe("useReorderSessionFamily", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     responders[1](failing === "newer" ? busy() : mockResponse({ session_ids: [] }));
     await waitFor(() => expect(result.current.isPending).toBe(false));
-    // A failed newer reorder returns to the older one's saved order, not the first load's.
+    // Each shows the order the server saved: a failed newer reorder returns to the older one's.
     expect(shown()).toEqual(expected);
+  });
+
+  it("doesn't refetch over a reorder still being shown when an older one settles", async () => {
+    const responders = pendingResponses();
+    const { queryClient, result, shown } = setup();
+    result.current.mutate({ familyId: "nest", parentId: "head", order: ["second", "first"] });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    let resumeCancel!: () => void;
+    const cancel = vi.spyOn(queryClient, "cancelQueries").mockReturnValue(
+      new Promise<void>((resume) => {
+        resumeCancel = resume;
+      }),
+    );
+    const refetch = vi.spyOn(queryClient, "invalidateQueries");
+    result.current.mutate({ familyId: "nest", parentId: "head", order: ["hidden", "first"] });
+    await waitFor(() => expect(cancel).toHaveBeenCalled());
+    responders[0](mockResponse({ session_ids: [] }));
+    const [older] = queryClient.getMutationCache().getAll();
+    await waitFor(() => expect(older.state.status).toBe("success"));
+    expect(refetch).not.toHaveBeenCalled();
+    resumeCancel();
+    await waitFor(() => expect(shown()).toEqual(newerOrder()));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    responders[1](mockResponse({ session_ids: [] }));
+    await waitFor(() => expect(result.current.isPending).toBe(false));
+    expect(refetch).toHaveBeenCalled();
   });
   it("leaves a superseded reorder's order to the newer write", async () => {
     fetchMock.mockRejectedValueOnce(supersededWriteError());

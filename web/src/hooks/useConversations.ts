@@ -3097,8 +3097,8 @@ function withFamilyOrder(
 interface PendingNestOrder {
   latest: symbol;
   count: number;
-  /** The last places the server is known to hold. */
-  baseline: Map<string, number | null>;
+  /** The places the server holds once the settled reorders are saved; null until read. */
+  baseline: Map<string, number | null> | null;
   /** The last reorder sent or waiting to be sent. */
   sending: Promise<unknown>;
 }
@@ -3166,6 +3166,18 @@ export function useReorderSessionFamily() {
       return saving;
     },
     onMutate: async ({ familyId, order }) => {
+      // Count the reorder as pending before waiting, so an older one settling meanwhile
+      // doesn't refetch over it.
+      const reorder = Symbol(familyId);
+      const nest = pending.current.get(familyId) ?? {
+        latest: reorder,
+        count: 0,
+        baseline: null,
+        sending: Promise.resolve(),
+      };
+      nest.latest = reorder;
+      nest.count += 1;
+      pending.current.set(familyId, nest);
       await Promise.all(
         [["conversations"], ["project-sessions"], PINNED_CONVERSATIONS_KEY].map((queryKey) =>
           queryClient.cancelQueries({ queryKey }),
@@ -3182,30 +3194,24 @@ export function useReorderSessionFamily() {
           ?.conversations ?? []),
       ];
       for (const row of rows) if (isNestedIn(row, familyId)) known.set(row.id, savedNestPlace(row));
-      const reorder = Symbol(familyId);
-      const nest = pending.current.get(familyId) ?? {
-        latest: reorder,
-        count: 0,
-        baseline: known,
-        sending: Promise.resolve(),
-      };
-      nest.latest = reorder;
-      nest.count += 1;
-      pending.current.set(familyId, nest);
-      const places = mergeNestOrder(known, order);
-      showFamilyOrder(familyId, places);
-      return { reorder, places };
+      nest.baseline ??= known;
+      showFamilyOrder(familyId, mergeNestOrder(known, order));
+      return { reorder };
     },
-    onSuccess: (_data, { familyId }, saved) => {
+    onSuccess: (_data, { familyId, order }, saved) => {
       const nest = pending.current.get(familyId);
-      if (nest && saved) nest.baseline = saved.places;
+      if (!nest?.baseline) return;
+      // The server merged this order into the places it held, not the shown ones.
+      nest.baseline = mergeNestOrder(nest.baseline, order);
+      if (saved && nest.latest === saved.reorder) showFamilyOrder(familyId, nest.baseline);
     },
     onError: (error, { familyId }, previous) => {
       // Another sidebar's newer reorder of this nest replaced this one and owns the shown order.
       if (isSupersededWrite(error)) return;
       showToast(error.message);
       const nest = pending.current.get(familyId);
-      if (previous && nest?.latest === previous.reorder) showFamilyOrder(familyId, nest.baseline);
+      if (previous && nest?.baseline && nest.latest === previous.reorder)
+        showFamilyOrder(familyId, nest.baseline);
     },
     onSettled: (_data, _error, { familyId }) => {
       const nest = pending.current.get(familyId);
