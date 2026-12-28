@@ -208,10 +208,10 @@ answer 200 with a reason rather than an error status.
 - [x] Server: `POST /sessions/{id}/suggest-title` with owner gating and dedupe.
 - [x] Regenerate `openapi.json`.
 - [x] Tests: server endpoint and prompt assembly.
-- [ ] Web: suggestion client and hook.
-- [ ] Web: owner-gated row menu item opening the dialog in a generating state.
-- [ ] Web: dialog generating, review, error, and cancel states.
-- [ ] Tests: web dialog and row menu.
+- [x] Web: suggestion client and hook.
+- [x] Web: owner-gated row menu item opening the dialog in a generating state.
+- [x] Web: dialog generating, review, error, and cancel states.
+- [x] Tests: web dialog and row menu.
 
 ## Verification
 

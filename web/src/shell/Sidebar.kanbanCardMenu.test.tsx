@@ -26,7 +26,19 @@ const conversation: Conversation = {
 
 function renderMenu(
   kanbanCard: boolean,
-  { muted = false, unread = false, supported = false } = {},
+  {
+    muted = false,
+    unread = false,
+    supported = false,
+    isOwner = true,
+    setSuggestOpen,
+  }: {
+    muted?: boolean;
+    unread?: boolean;
+    supported?: boolean;
+    isOwner?: boolean;
+    setSuggestOpen?: (open: boolean) => void;
+  } = {},
 ) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   onTestFinished(() => queryClient.clear());
@@ -45,7 +57,7 @@ function renderMenu(
                   kanbanCard={kanbanCard}
                   conversation={row}
                   isArchived={false}
-                  isOwner
+                  isOwner={isOwner}
                   sharingOff={false}
                   isSingleUser={false}
                   canStop
@@ -57,6 +69,7 @@ function renderMenu(
                   moveToProject={{} as ReturnType<typeof useMoveToProject>}
                   setShareOpen={noop}
                   setForkOpen={noop}
+                  setSuggestOpen={setSuggestOpen}
                   canCreateAutomation
                   setAutomationOpen={noop}
                   setIsEditing={noop}
@@ -126,5 +139,25 @@ describe("ConversationMenuItems on a kanban card", () => {
     expect(renderMenu(false)).toEqual(
       expect.arrayContaining(["Pin", "Share", "Create automation"]),
     );
+  });
+});
+
+describe("ConversationMenuItems suggest title", () => {
+  it("offers the item only where the surface can host the rename dialog", () => {
+    expect(renderMenu(false, { setSuggestOpen: vi.fn() })).toContain("Suggest title");
+    // Without a dialog to open, the item is simply absent.
+    expect(renderMenu(false)).not.toContain("Suggest title");
+  });
+
+  it("asks for a suggestion when the owner chooses it", () => {
+    const setSuggestOpen = vi.fn();
+    renderMenu(false, { setSuggestOpen });
+    fireEvent.click(screen.getByTestId("suggest-title-conversation"));
+    expect(setSuggestOpen).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it("disables the item for a collaborator who cannot rename", () => {
+    renderMenu(false, { isOwner: false, setSuggestOpen: vi.fn() });
+    expect(screen.getByTestId("suggest-title-conversation")).toHaveAttribute("data-disabled");
   });
 });

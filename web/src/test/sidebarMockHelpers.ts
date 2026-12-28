@@ -38,6 +38,11 @@ export function conversationHooksMock() {
     PINNED_CONVERSATIONS_KEY: ["pinned-conversations"],
     retryListFetch: () => false,
     useRenameConversation: () => ({ mutate: vi.fn() }),
+    // Resolves a proposal for the row menu's "Suggest title" action; it never
+    // writes, so tests assert the dialog shows it without a rename.
+    suggestSessionTitle: vi.fn(() =>
+      Promise.resolve({ title: "Suggested session name", reason: null }),
+    ),
     useLeaveSession: () => ({ mutate: vi.fn(), isPending: false }),
     useArchiveConversation: () => ({ mutate: vi.fn() }),
     useBulkArchiveConversations: () => ({ mutate: vi.fn(), isPending: false, isError: false }),

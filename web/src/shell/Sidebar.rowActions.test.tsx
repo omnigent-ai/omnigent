@@ -207,7 +207,7 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
   resolveIdentity: () => Promise.resolve(mocks.viewerId),
 }));
 
-import { type Conversation, useConversations } from "@/hooks/useConversations";
+import { type Conversation, suggestSessionTitle, useConversations } from "@/hooks/useConversations";
 import { resetReadStateForTests, seedReadState } from "@/hooks/useUnseenConversations";
 import { HeaderTitle } from "./HeaderTitle";
 import { Sidebar } from "./Sidebar";
@@ -362,6 +362,7 @@ beforeEach(() => {
   mocks.rename.mutate.mockReset();
   mocks.rename.isSuccess = false;
   mocks.rename.isError = false;
+  vi.mocked(suggestSessionTitle).mockClear();
   mocks.moveToProject.mutate.mockReset();
   mocks.createProject.mockReset();
   mocks.moveToNest.mutate.mockReset();
@@ -2957,5 +2958,20 @@ describe("peek mode row menu", () => {
     fireEvent.pointerLeave(aside);
     vi.advanceTimersByTime(1000);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("suggest title from the row menu", () => {
+  it("asks for a suggestion and shows it in the rename dialog without renaming", async () => {
+    renderSidebar();
+    // Radix DropdownMenu opens on pointerdown, not click.
+    fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
+    fireEvent.click(screen.getByTestId("suggest-title-conversation"));
+
+    const field = (await screen.findByTestId("rename-session-input")) as HTMLInputElement;
+    expect(suggestSessionTitle).toHaveBeenCalledWith("conv_1", expect.any(AbortSignal));
+    await waitFor(() => expect(field).toHaveValue("Suggested session name"));
+    // Only a proposal: nothing is written until the user confirms.
+    expect(mocks.rename.mutate).not.toHaveBeenCalled();
   });
 });
