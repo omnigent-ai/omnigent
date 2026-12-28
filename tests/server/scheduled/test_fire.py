@@ -5020,9 +5020,8 @@ async def test_offline_check_is_false_for_a_host_connected_here_or_not_readable(
     )
     registry = FakeHostRegistry(online={"host_1"} if connected else set())
     deps = _deps(FakeScheduledTaskStore(rows={}), host_store=hosts, host_registry=registry)
-    unreachable = fire_mod._SessionUnreachableError("no runner can be reached or woken")
     with caplog.at_level(logging.WARNING, logger=fire_mod._logger.name):
-        assert await fire_mod._is_offline_user_host(deps, "host_1", unreachable) is False
+        assert await fire_mod._is_offline_user_host(deps, "host_1") is False
     warnings = [r for r in caplog.records if r.name == fire_mod._logger.name]
     assert [(r.levelno, r.exc_info is not None) for r in warnings] == (
         [] if connected else [(logging.WARNING, True)]
@@ -5048,8 +5047,7 @@ async def test_offline_host_check_keeps_the_loop_running_while_the_registry_is_b
     holder.start()
     try:
         assert held.wait(timeout=2)
-        unreachable = fire_mod._SessionUnreachableError("no runner can be reached or woken")
-        check = asyncio.create_task(fire_mod._is_offline_user_host(deps, "host_1", unreachable))
+        check = asyncio.create_task(fire_mod._is_offline_user_host(deps, "host_1"))
         await asyncio.sleep(0.05)
         assert not check.done()
     finally:
