@@ -2249,6 +2249,11 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* Keep Streamdown's preformatted, locally scrollable lines without the number gutter. */
+.chat-code-diagram [data-streamdown="code-block-body"] code > span::before {
+  content: none;
+}
+
 /* Reserve the 1.5rem fullscreen button plus Streamdown's 0.5rem action gap.
  * The fullscreen overlay sits outside the Mermaid block's 1px border. */
 .chat-mermaid [data-streamdown="mermaid-block-actions"] {
@@ -2316,6 +2321,47 @@ body {
 [data-streamdown="table-cell"],
 [data-streamdown="table-header-cell"] {
   overflow-wrap: break-word;
+}
+
+@media (width < 520px) {
+  [data-chat-stackable],
+  [data-chat-stackable] > tbody,
+  [data-chat-stackable] > tbody > tr {
+    display: block;
+  }
+
+  [data-chat-stackable] > thead {
+    @apply sr-only;
+  }
+
+  [data-chat-stackable] > tbody > tr {
+    padding: 0.5rem 0.75rem;
+  }
+
+  /* A floated label keeps mixed text, links and code in one inline flow.
+   * Each cell contains its own float, even for empty values or long labels. */
+  [data-chat-stackable] > tbody > tr > td {
+    --label-space: min(7.5rem, 30vw);
+    display: flow-root;
+    padding: 0.125rem 0 0.125rem var(--label-space);
+    text-align: left !important;
+    overflow-wrap: anywhere;
+  }
+
+  [data-chat-stackable] > tbody > tr > td:first-child {
+    font-weight: 600;
+  }
+
+  [data-chat-stackable] > tbody > tr > td::before {
+    content: attr(data-label);
+    content: attr(data-label) / "";
+    float: left;
+    width: calc(var(--label-space) - 0.5rem);
+    margin-left: calc(-1 * var(--label-space));
+    color: var(--muted-foreground);
+    font-size: var(--text-sm);
+    font-weight: 500;
+  }
 }
 
 /* Mermaid sizes each label box before the diagram joins the chat prose; an

@@ -32,6 +32,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -485,9 +486,60 @@ function tableControlEnabled(
 
 type ChatTableProps = ComponentProps<"table"> & { node?: unknown };
 
+function stackedTableLabels(table: HTMLTableElement) {
+  const head = table.tHead;
+  const body = table.tBodies[0];
+  if (!head || head.rows.length !== 1 || !body || table.children.length !== 2) return null;
+  const headers = head.rows[0].cells;
+  if (headers.length < 4) return null;
+
+  const labels = [];
+  for (const cell of headers) {
+    if (cell.tagName !== "TH" || cell.colSpan !== 1 || cell.rowSpan !== 1) return null;
+    const label = cell.textContent.trim();
+    if (!label) return null;
+    labels.push(label);
+  }
+  if (new Set(labels).size !== labels.length) return null;
+
+  let hasProse = false;
+  for (const row of body.rows) {
+    if (row.cells.length !== labels.length) return null;
+    for (const cell of row.cells) {
+      if (cell.tagName !== "TD" || cell.colSpan !== 1 || cell.rowSpan !== 1) return null;
+      if (!hasProse) {
+        const text = cell.textContent.trim();
+        hasProse = text.length >= 40 && /\p{L}\s+\p{L}/u.test(text);
+      }
+    }
+  }
+  return hasProse ? labels : null;
+}
+
 function ChatTable({ children, className, node: _node, ...props }: ChatTableProps) {
   const { controls, isAnimating } = useContext(StreamdownContext);
   const [fullscreen, setFullscreen] = useState(false);
+  const inlineTable = useRef<HTMLTableElement>(null);
+
+  // Keep labels out of the text Streamdown copies and exports. Streaming can
+  // reuse cells, so update their labels only when the header or eligibility changes.
+  useLayoutEffect(() => {
+    const table = inlineTable.current;
+    if (!table) return;
+    const labels = stackedTableLabels(table);
+    if (!labels && !table.hasAttribute("data-chat-stackable")) return;
+    table.toggleAttribute("data-chat-stackable", !!labels);
+    for (const row of table.rows) {
+      for (const cell of row.cells) {
+        if (cell.tagName !== "TD") continue;
+        if (!labels) delete cell.dataset.label;
+        else if (cell.dataset.label !== labels[cell.cellIndex]) {
+          cell.dataset.label = labels[cell.cellIndex];
+        }
+      }
+    }
+  }, [children]);
+
   const showCopy = tableControlEnabled(controls, "copy");
   const showDownload = tableControlEnabled(controls, "download");
   const showFullscreen = tableControlEnabled(controls, "fullscreen");
@@ -560,6 +612,7 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
         <table
           className={cn("w-full divide-y divide-border", className)}
           data-streamdown="table"
+          ref={inlineTable}
           {...props}
         >
           {children}
@@ -649,6 +702,27 @@ function ChatCodeBlockWrapToggle({ wrap, onToggle }: { wrap: boolean; onToggle: 
   );
 }
 
+function isTextDiagram(code: string) {
+  const lines = code.trim().split("\n");
+  const first = lines[0];
+  // Require both borders and a walled row. A Markdown separator or a run
+  // of arrows alone isn't a box.
+  if (/^\+-{2,}\+/.test(first) || /^[┌╭]─{2,}[┐╮]/.test(first)) {
+    const ascii = first.startsWith("+");
+    const side = ascii ? /^\|.*\|/ : /^│.*│/;
+    const bottom = ascii ? /^\+-{2,}\+/ : /^[└╰]─{2,}[┘╯]/;
+    return (
+      side.test(lines[1]?.trimStart() ?? "") &&
+      lines.slice(2).some((line) => bottom.test(line.trimStart()))
+    );
+  }
+
+  // A tree may begin with a root name, followed by indented branches.
+  const branch = /^[\s│|]*(?:[|+`]-{2,}|[├└]─{2,})\s+\S/;
+  const start = branch.test(first) ? 0 : 1;
+  return lines.length >= start + 2 && lines.slice(start).every((line) => branch.test(line));
+}
+
 export function ChatCodeBlockPre({
   children,
   [UNCLOSED_FENCE_PROP]: unclosedFence,
@@ -675,6 +749,11 @@ export function ChatCodeBlockPre({
   const wrap = useCodeBlockWordWrap();
   const isMermaid = isMermaidPre(children);
   const fenceOpen = useIsCodeFenceIncomplete();
+  const textDiagram =
+    !fenceOpen &&
+    !unclosedFence &&
+    ["", "text", "txt", "plaintext", "ascii"].includes(language) &&
+    isTextDiagram(code);
   // A diagram drawn from a fence that is still streaming redraws on every update,
   // so in streaming text its source shows while the fence is open and stays until
   // the diagram draws. The fence's language can arrive after the fence opens.
@@ -707,7 +786,7 @@ export function ChatCodeBlockPre({
     <div
       className={cn(
         "chat-code-block relative",
-        wrap && "chat-code-wrap",
+        textDiagram ? "chat-code-diagram" : wrap && "chat-code-wrap",
         showShellAction
           ? "[&_[data-streamdown=code-block-header]]:pr-32"
           : "[&_[data-streamdown=code-block-header]]:pr-24",
@@ -715,7 +794,7 @@ export function ChatCodeBlockPre({
     >
       <StreamdownContext.Provider value={bodyContext}>{body}</StreamdownContext.Provider>
       <div className="absolute top-px right-2 z-10 flex h-10 items-center gap-1">
-        <ChatCodeBlockWrapToggle onToggle={toggleCodeBlockWordWrap} wrap={wrap} />
+        {!textDiagram && <ChatCodeBlockWrapToggle onToggle={toggleCodeBlockWordWrap} wrap={wrap} />}
         {showShellAction && (
           <Button
             aria-label="Run in a new shell"
@@ -820,9 +899,9 @@ export const MessageResponse = memo(
       [components],
     );
 
-    // A card, like a chart, draws only from a closed fence, so either needs unclosed ones marked.
+    // A stopped reply may still have an unclosed fence, even outside chart and card surfaces.
     const fenceCards = useContext(FenceCardContext) !== null;
-    const markUnclosedFences = renderCharts || fenceCards;
+    const markUnclosedFences = renderCharts || fenceCards || /```|~~~/.test(props.children ?? "");
     const messageControls = useMemo(() => getChatCodeControls(controls), [controls]);
     const mermaidOptions = useMemo(() => mermaidOptionsForTheme(themeMode), [themeMode]);
     const rehypePlugins = useMemo(() => {

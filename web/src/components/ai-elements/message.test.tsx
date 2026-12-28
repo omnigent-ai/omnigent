@@ -645,8 +645,93 @@ it("preserves ordinary code fences in reasoning", () => {
   expect(screen.queryByRole("button", { name: "Toggle word wrap" })).toBeNull();
 });
 
-describe("MessageResponse table fullscreen", () => {
+describe("MessageResponse tables", () => {
   const tableMarkdown = "| Name | Value |\n| --- | --- |\n| Alpha | One |";
+
+  const notes = "Bring water and a light jacket for the windy walk by the shore";
+  const header = "| Route | Distance | Time | Notes |\n| --- | ---: | --- | --- |\n";
+  const wide = header + `| [Lake](https://example.com/walk) | 3 km | \`noon\` | ${notes} |`;
+
+  it("labels inline cells without changing their text, markup or fullscreen table", async () => {
+    render(<MessageResponse>{wide}</MessageResponse>);
+    const table = await screen.findByRole("table");
+    expect(within(table).getAllByRole("columnheader")).toHaveLength(4);
+    const cells = within(table).getAllByRole("cell");
+    expect(cells.map((cell) => cell.dataset.label)).toEqual(["Route", "Distance", "Time", "Notes"]);
+    expect(cells.map((cell) => cell.textContent)).toEqual(["Lake", "3 km", "noon", notes]);
+    expect(within(table).getByRole("link", { name: "Lake" })).toHaveAttribute(
+      "href",
+      "https://example.com/walk",
+    );
+    expect(within(table).getByText("noon").tagName).toBe("CODE");
+
+    fireEvent.click(screen.getByTitle("View fullscreen"));
+    const fullscreen = within(screen.getByRole("dialog")).getByRole("table");
+    expect(fullscreen.querySelector("[data-label]")).toBeNull();
+    expect(fullscreen.textContent).toBe(table.textContent);
+  });
+
+  it("labels appended rows and removes obsolete labels as the table changes", async () => {
+    const response = (text: string) => <MessageResponse isStreaming>{text}</MessageResponse>;
+    const { rerender } = render(response(wide));
+    expect(await screen.findByText(notes)).toHaveAttribute("data-label", "Notes");
+    const appended = wide + "\n| Ridge | 6 km | Dawn | Boots |";
+    rerender(response(appended));
+    expect(await screen.findByText("Boots")).toHaveAttribute("data-label", "Notes");
+    rerender(response(appended.replace("Notes", "Gear")));
+    await waitFor(() => expect(screen.getByText(notes)).toHaveAttribute("data-label", "Gear"));
+    rerender(response(appended.replace(notes, "Water")));
+    await screen.findByText("Water");
+    expect(screen.getByRole("table").querySelector("[data-label]")).toBeNull();
+  });
+
+  it.each([
+    ["compact", header + "| Lake | 3 km | Noon | Water |"],
+    ["numeric", header + "| 1 | 2 | 3 | 1234567890 1234567890 1234567890 1234567890 |"],
+    ["narrow", `| A | B | C |\n| - | - | - |\n| a | b | ${notes} |`],
+    ["duplicate headers", wide.replace("Notes", "Route")],
+    ["empty header", wide.replace("Notes", "")],
+  ])("leaves %s tables alone", async (_kind, markdown) => {
+    render(<MessageResponse>{markdown}</MessageResponse>);
+    expect((await screen.findByRole("table")).querySelector("[data-label]")).toBeNull();
+  });
+
+  it.each(["colSpan", "rowSpan", "extra cell", "extra header row"])(
+    "skips tables with %s",
+    async (kind) => {
+      render(
+        <MessageResponse
+          components={{
+            thead: ({ children }) => (
+              <thead>
+                {children}
+                {kind === "extra header row" && children}
+              </thead>
+            ),
+            td: ({ children }) =>
+              kind === "extra cell" ? (
+                <>
+                  <td>{children}</td>
+                  <td />
+                </>
+              ) : (
+                <td
+                  colSpan={kind === "colSpan" ? 2 : undefined}
+                  rowSpan={kind === "rowSpan" ? 2 : undefined}
+                >
+                  {children}
+                </td>
+              ),
+          }}
+        >
+          {wide}
+        </MessageResponse>,
+      );
+      const table = await screen.findByRole("table");
+      expect(table).toHaveTextContent(notes);
+      expect(table.querySelector("[data-label]")).toBeNull();
+    },
+  );
 
   it("opens inside the embed root, copies the table as TSV, and closes from the fullscreen control", async () => {
     class FakeClipboardItem {
@@ -719,6 +804,59 @@ describe("MessageResponse table fullscreen", () => {
 });
 
 describe("MessageResponse code-block copy", () => {
+  const map = "+-----+    +-----+\n| One |--->| Two |\n+-----+    +-----+";
+  const tree = "Weekend\n|-- Pack\n|   |-- Water\n|   `-- Coat\n`-- Lunch";
+  it.each([
+    ["text", map],
+    ["", tree],
+    ["txt", "┌──────┐\n│ Lake │\n└──────┘"],
+    ["plaintext", "Weekend\n├── Pack\n└── Lunch"],
+    ["ascii", "+------+\n| Lake |\n+------+"],
+  ])("keeps %s diagrams unwrapped without changing the preference", async (language, diagram) => {
+    const { container } = render(
+      <MessageResponse>{`\`\`\`${language}\n${diagram}\n\`\`\``}</MessageResponse>,
+    );
+    await screen.findByRole("button", { name: "Copy Code" });
+    expect(container.querySelector(".chat-code-block")).toHaveClass("chat-code-diagram");
+    expect(container.querySelector(".chat-code-block")).not.toHaveClass("chat-code-wrap");
+    expect(screen.queryByRole("button", { name: "Toggle word wrap" })).toBeNull();
+    expect(readCodeBlockWordWrap()).toBe(true);
+  });
+
+  it.each([
+    ["js", map],
+    ["shell", tree],
+    ["log", map],
+    ["plain", tree],
+    ["text", "| Name | Value |\n| --- | --- |\n| a | b |"],
+    ["text", "INFO |-- starting\nINFO |-- running\nINFO `-- done"],
+    ["text", "--- a/path\n+++ b/path\n@@ -1 +1 @@\n-old\n+new"],
+    ["text", "Follow A ---> B, then C ---> D.\n|-- just one branch"],
+    ["", "status\n|--verbose\n|--help"],
+    ["", "echo '+---+'\necho '| A |'\necho '+---+'"],
+    ["", "const lines = [\n  '+---+',\n  '| A |',\n  '+---+'\n];"],
+  ])("keeps ordinary wrap controls for %s %s", async (language, code) => {
+    const { container } = render(
+      <MessageResponse>{`\`\`\`${language}\n${code}\n\`\`\``}</MessageResponse>,
+    );
+    await screen.findByRole("button", { name: "Toggle word wrap" });
+    expect(container.querySelector(".chat-code-block")).toHaveClass("chat-code-wrap");
+    expect(container.querySelector(".chat-code-diagram")).toBeNull();
+  });
+
+  it("only switches to a diagram when the fence closes, even while streaming", async () => {
+    const open = "```text\n" + map + "\n";
+    const { container, rerender } = render(<MessageResponse isStreaming>{open}</MessageResponse>);
+    const toggle = await screen.findByRole("button", { name: "Toggle word wrap" });
+    rerender(<MessageResponse isStreaming>{open + "```"}</MessageResponse>);
+    await waitFor(() => expect(toggle).not.toBeInTheDocument());
+    expect(container.querySelector(".chat-code-block")).toHaveClass("chat-code-diagram");
+
+    rerender(<MessageResponse mode="static">{open}</MessageResponse>);
+    await screen.findByRole("button", { name: "Toggle word wrap" });
+    expect(container.querySelector(".chat-code-block")).toHaveClass("chat-code-wrap");
+  });
+
   it("wraps code by default and exposes the wrap state through the toggle", async () => {
     const { container } = render(
       <MessageResponse>{"```ts\nconst value = 'horizontalScrolling';\n```"}</MessageResponse>,
@@ -758,7 +896,10 @@ describe("MessageResponse code-block copy", () => {
     expect(readCodeBlockWordWrap()).toBe(false);
   });
 
-  it("copies the exact fenced code text through the fallback path", async () => {
+  it.each([
+    ["ts", "const value = 1;\nconsole.log(value);"],
+    ["text", map],
+  ])("copies the exact %s fence through the fallback path", async (language, code) => {
     const copiedText: string[] = [];
     Object.defineProperty(Navigator.prototype, "clipboard", {
       configurable: true,
@@ -786,14 +927,12 @@ describe("MessageResponse code-block copy", () => {
       }),
     });
 
-    render(
-      <MessageResponse>{"```ts\nconst value = 1;\nconsole.log(value);\n```"}</MessageResponse>,
-    );
+    render(<MessageResponse>{`\`\`\`${language}\n${code}\n\`\`\``}</MessageResponse>);
 
     fireEvent.click(await screen.findByRole("button", { name: "Copy Code" }));
 
     await waitFor(() => {
-      expect(copiedText).toEqual(["const value = 1;\nconsole.log(value);\n"]);
+      expect(copiedText).toEqual([code + "\n"]);
     });
     expect(screen.getByRole("button", { name: "Download file" })).toBeInTheDocument();
   });
