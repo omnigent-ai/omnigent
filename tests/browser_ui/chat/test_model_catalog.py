@@ -159,8 +159,11 @@ def test_long_catalog_groups_by_creator_and_searches_by_keyboard(
         ],
         selected_model="openai/gpt-5.5",
     )
-    # Pi's picker selection is the session's requested model.
-    chat.update_session(model_override="openai/gpt-5.5")
+    chat.update_session(
+        model_override="openai/gpt-5.5",
+        labels={"omnigent.wrapper": "pi-native-ui"},
+        reasoning_effort="high",
+    )
     page.goto(chat.url)
     _open_models(page)
     menu = page.get_by_test_id("composer-agent-config-menu")
@@ -185,12 +188,17 @@ def test_long_catalog_groups_by_creator_and_searches_by_keyboard(
     )
     assert abs(label_left - row_left) < 0.5, (label_left, row_left)
 
-    # The menu keeps its height cap, and search stays reachable after scrolling.
-    scrolled = menu.evaluate(
+    # Browsing scrolls only the model rows. The heading, search and effort stay in place.
+    catalog = menu.locator("[data-model-list]")
+    search = menu.get_by_role("textbox", name="Search models")
+    fixed = [menu.get_by_text("Models", exact=True), search, menu.get_by_role("slider")]
+    positions = [control.bounding_box() for control in fixed]
+    scrolled = catalog.evaluate(
         "element => { element.scrollTop = element.scrollHeight; return element.scrollTop; }"
     )
     assert scrolled > 0
-    search = menu.get_by_role("textbox", name="Search models")
+    assert [control.bounding_box() for control in fixed] == positions
+    expect(fixed[-1]).to_be_in_viewport()
     expect(search).to_be_in_viewport()
     box = menu.bounding_box()
     assert box is not None and box["height"] <= 576

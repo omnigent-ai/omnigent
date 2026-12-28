@@ -70,7 +70,8 @@ describe("ComposerConfigSections", () => {
     expect(screen.getAllByRole("separator")).toHaveLength(1);
   });
 
-  it("renders Models and Effort sections with headers, testids, and one row per choice", () => {
+  it("renders model choices and a stepped effort slider that supports keyboard selection", () => {
+    const pickHigh = vi.fn();
     renderSections({
       models: modelsSection("models"),
       efforts: {
@@ -84,14 +85,51 @@ describe("ComposerConfigSections", () => {
             onSelect: vi.fn(),
             testId: "efforts-default",
           },
-          { key: "high", label: "High", checked: false, onSelect: vi.fn(), testId: "efforts-high" },
+          {
+            key: "high",
+            label: "High",
+            checked: false,
+            onSelect: pickHigh,
+            testId: "efforts-high",
+          },
         ],
       },
     });
     expect(within(screen.getByTestId("models")).getByText("Models")).toBeInTheDocument();
     expect(screen.getByTestId("models-opus")).toHaveAttribute("data-model-id", "opus");
     expect(within(screen.getByTestId("efforts")).getByText("Effort")).toBeInTheDocument();
-    expect(screen.getByTestId("efforts-high")).toBeInTheDocument();
+    const slider = screen.getByRole("slider", { name: "Effort" });
+    expect(slider).toHaveAttribute("aria-valuetext", "Default");
+    expect(slider).toHaveAttribute("aria-valuemax", "1");
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(pickHigh).toHaveBeenCalledOnce();
+  });
+
+  it("previews effort while dragging and applies only the released stop", () => {
+    const choose = vi.fn();
+    renderSections({
+      efforts: {
+        testId: "efforts",
+        header: "Effort",
+        choices: ["Low", "Medium", "High"].map((label, i) => ({
+          key: label,
+          label,
+          checked: i === 0,
+          onSelect: () => choose(label),
+        })),
+      },
+    });
+    const thumb = screen.getByRole("slider", { name: "Effort" });
+    const rail = thumb.closest<HTMLElement>(".composer-effort-slider")!;
+    vi.spyOn(rail, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 32));
+    vi.spyOn(rail, "hasPointerCapture").mockReturnValue(true);
+    fireEvent.pointerDown(rail, { button: 0, pointerId: 1, clientX: 100 });
+    expect(thumb).toHaveAttribute("aria-valuetext", "Medium");
+    fireEvent.pointerMove(rail, { buttons: 1, pointerId: 1, clientX: 190 });
+    expect(thumb).toHaveAttribute("aria-valuetext", "High");
+    expect(choose).not.toHaveBeenCalled();
+    fireEvent.pointerUp(rail, { button: 0, pointerId: 1, clientX: 190 });
+    expect(choose.mock.calls).toEqual([["High"]]);
   });
 
   it("omits the leading separator for a standalone effort submenu", () => {

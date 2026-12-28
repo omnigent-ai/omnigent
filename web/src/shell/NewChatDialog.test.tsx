@@ -5330,10 +5330,20 @@ describe("NewChatLandingScreen", () => {
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
     clickAgentConfig("a2");
 
-    expect(screen.getByTestId("new-chat-landing-agent-efforts")).toHaveTextContent("Effort");
+    const slider = screen.getByRole("slider", { name: "Effort" });
+    expect(slider).toHaveAttribute("aria-valuetext", "Default");
     expect(screen.getByTestId("new-chat-landing-agent-effort-low")).toBeTruthy();
     expect(screen.queryByTestId("new-chat-landing-agent-effort-xhigh")).toBeNull();
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-effort-high"));
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(slider).toHaveAttribute("aria-valuetext", "High");
+    expect(screen.queryByRole("button", { name: "Use default" })).toBeNull();
+    fireEvent.keyDown(slider, { key: "Home" });
+    expect(slider).toHaveAttribute("aria-valuetext", "Default");
+    expect(screen.getByTestId("new-chat-landing-agent-effort-default")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    fireEvent.keyDown(slider, { key: "End" });
     expect(screen.getAllByRole("menu")).toHaveLength(2);
     expect(screen.getByTestId("new-chat-landing-agent-effort-high")).toHaveAttribute(
       "aria-checked",
