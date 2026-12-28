@@ -22,7 +22,11 @@ if TYPE_CHECKING:
 
 CONNECTION_BACKLOG_LIMIT = 1_000
 PROJECT_BACKLOG_LIMIT = 5_000
+#: The most occurrences one accepted page may hold; a watcher splits larger pages.
+PAGE_OCCURRENCE_LIMIT = 500
 OVERLAP_SECONDS = 300
+#: Days a delivered or invalidated receipt stays as dedupe history.
+DELIVERY_RETENTION_DAYS = 7
 DeliveryState = Literal["pending", "held", "invalidated", "delivered"]
 DeliveryTarget = Literal["held", "invalidated", "delivered"]
 OPEN_DELIVERY_STATES = frozenset({"pending", "held"})
@@ -47,14 +51,12 @@ AUTHORITY_FIELDS = frozenset(
         "account_ref",
         "events",
         "filters",
-        "destination_project_id",
     }
 )
 
 
 def rule_authority_digest(rule: ConnectionRule) -> str:
-    """Bind a receipt to source authority and destination project, excluding watcher
-    lifecycle."""
+    """Bind a receipt to the rule's project and source authority, excluding watcher lifecycle."""
     payload = {name: value for name, value in asdict(rule).items() if name in AUTHORITY_FIELDS}
     payload["events"] = sorted(set(rule.events))
     return (
@@ -71,6 +73,20 @@ class DeliveryReason(str, Enum):
     CONNECTION_CHANGED = "connection_changed"
 
 
+def authority_lost(rule: ConnectionRule, record: PendingDelivery) -> DeliveryReason | None:
+    """Why *rule* no longer authorizes *record*, or ``None``."""
+    if rule_authority_digest(rule) != record.authority_digest:
+        return DeliveryReason.CONNECTION_CHANGED
+    # The digest covers neither the rule's id nor the provider and instance of the event.
+    if (rule.id, rule.provider, rule.provider_instance) != (
+        record.connection_id,
+        record.provider,
+        record.provider_instance,
+    ):
+        return DeliveryReason.ACCESS_UNAVAILABLE
+    return None
+
+
 @dataclass(frozen=True, repr=False)
 class PendingDelivery:
     # This is the complete pre-disclosure allowlist; source identifiers stay restricted.
@@ -78,7 +94,6 @@ class PendingDelivery:
     connection_id: str
     authority_digest: str = field(repr=False)
     principal_user_id: str
-    destination_project_id: str
     provider: str
     provider_instance: str
     item_id: str
@@ -219,7 +234,7 @@ class WatcherCheckpoint:
 
 
 def delivery_key(rule: ConnectionRule, occurrence: SourceOccurrence) -> str:
-    values = (rule.destination_project_id, occurrence.identity)
+    values = (rule.project_id, occurrence.identity)
     return hashlib.sha256(
         json.dumps(values, ensure_ascii=True, separators=(",", ":")).encode()
     ).hexdigest()

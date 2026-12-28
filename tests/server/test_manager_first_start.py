@@ -447,7 +447,7 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
     tasks = app.state.scheduled_task_store
     failed_session = tasks.get(task.id).session_id
     if left == "unmarked":
-        from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD
+        from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
 
         assert (await _shown(client, project, binding["id"]))["manager_state"] == "needs_repair"
         assert app.state.factory.beta.update_claim_metadata(

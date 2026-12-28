@@ -500,6 +500,14 @@ def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
         ),
         (Feature.FACTORY_DIGEST_WRITES, "factory_digest_writes", True, FeatureIntent.ON),
         (Feature.FACTORY_DIGEST_WRITES, "factory,-factory", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_UNDELIVERED_NOTICES, "", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_UNDELIVERED_NOTICES, "factory", False, FeatureIntent.AUTOMATIC),
+        (
+            Feature.FACTORY_UNDELIVERED_NOTICES,
+            "factory_undelivered_notices",
+            True,
+            FeatureIntent.ON,
+        ),
         (Feature.FACTORY_OUTBOX_ELECTION, "", False, FeatureIntent.AUTOMATIC),
         (Feature.FACTORY_OUTBOX_ELECTION, "factory", False, FeatureIntent.AUTOMATIC),
         (Feature.FACTORY_OUTBOX_ELECTION, "factory_outbox_election", True, FeatureIntent.ON),
@@ -692,6 +700,24 @@ def test_the_etag_reads_stamp_is_off_unless_turned_on(monkeypatch: pytest.Monkey
     # A failing provider stamps the default: off, which adds no calls.
     monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
     assert feature_flags.github_etag_reads_stamp() is False
+
+
+def test_the_working_copy_snapshot_stamp_is_off_unless_turned_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import feature_flags
+
+    assert feature_flags.working_copy_snapshot_stamp() is None
+    for environ, stamp in [({}, False), ({FEATURES_ENV_VAR: "working_copy_snapshot"}, True)]:
+        flags = resolve_feature_flags(environ)
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda flags=flags: flags)
+        assert feature_flags.working_copy_snapshot_stamp() is stamp
+
+    def failing() -> FeatureFlags:
+        raise RuntimeError("rollout service down")
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
+    assert feature_flags.working_copy_snapshot_stamp() is False
 
 
 def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:
