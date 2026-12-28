@@ -92,6 +92,7 @@ from omnigent.harness_plugins import (
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.home_spaces import HomeSpaceReads
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.resources import examples as _examples_resources
@@ -177,6 +178,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
+from omnigent.server.project_session_cleanup import runner_binding_project
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
@@ -3063,6 +3065,14 @@ def create_app(
         lambda: app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY),
         "saved_message_delivery",
     )
+    conversation_store.runner_binding_project = lambda conversation, read_project: (
+        runner_binding_project(
+            getattr(app.state, "factory", None),
+            conversation,
+            refuse_missing=True,
+            read_project=read_project,
+        )
+    )
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
     )
@@ -3478,8 +3488,29 @@ def create_app(
                 await _mcp_pool.shutdown_all()
             return
 
+        def seed_agents() -> frozenset[str]:
+            suppressed = (
+                suppressed_agent_names
+                if default_agents_seeded
+                else _ensure_default_agents(agent_store, artifact_store, agent_cache)
+            )
+            # Restore the admin's prompt in the same worker that writes the bundled prompt.
+            try:
+                app_inst.state.reseed_proactive_agent(only_if_overridden=True)
+            except Exception:
+                _logger.exception("Could not apply the proactive agent's prompt override")
+            _warn_on_empty_picker_restriction(agent_store, picker_curation, suppressed)
+            return suppressed
+
         harness_pm = HarnessProcessManager()
         await harness_pm.start()
+        # Native bundles can block on account lookup. Finish seeding before publishing globals.
+        try:
+            app_inst.state.suppressed_agent_names = await to_thread_joined(seed_agents)
+        except BaseException:
+            await harness_pm.shutdown()
+            raise
+
         # Store on both ``app.state`` (canonical, accessible from
         # routes) AND a runtime-module global (workflows access it
         # via ``get_harness_process_manager()`` because workflows
@@ -3533,22 +3564,6 @@ def create_app(
         # MCP execution moved to the runner (designs/RUNNER_MCP.md);
         # SessionFilesystemRegistry moved to the runner. Both
         # warmup blocks deleted here.
-
-        if default_agents_seeded:
-            app_inst.state.suppressed_agent_names = suppressed_agent_names
-        else:
-            app_inst.state.suppressed_agent_names = _ensure_default_agents(
-                agent_store, artifact_store, agent_cache
-            )
-        # Seeding writes the bundled prompt; an admin's override replaces it.
-        try:
-            app_inst.state.reseed_proactive_agent(only_if_overridden=True)
-        except Exception:
-            _logger.exception("Could not apply the proactive agent's prompt override")
-        # The roster exists either way, so the check does not depend on seeding here.
-        _warn_on_empty_picker_restriction(
-            agent_store, picker_curation, app_inst.state.suppressed_agent_names
-        )
 
         # Populate the policy registry (builtins + user-configured
         # modules) so GET /v1/policy-registry serves the catalog.
@@ -4416,13 +4431,6 @@ def create_app(
             )
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
-        if "daytona" in sandbox_config.launchable_providers():
-            sandbox_config = _dc_replace(
-                sandbox_config,
-                daytona_snapshot_reactivation=lambda: app.state.feature_flags.enabled(
-                    Feature.DAYTONA_SNAPSHOT_REACTIVATION
-                ),
-            )
         app.state.sandbox_config = sandbox_config
     from omnigent.server.host_session_recovery import HostSessionRecoverer
 

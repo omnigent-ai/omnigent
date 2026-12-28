@@ -19,6 +19,7 @@ import pytest_asyncio
 
 from omnigent.db.utils import generate_agent_id
 from omnigent.factory.beta.memory import ProjectMemory
+from omnigent.factory.connection_deliveries import CONNECTION_DELIVERY_AUTHORITY
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, api_identity_id
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
@@ -312,6 +313,24 @@ async def test_a_persona_edit_pushes_only_the_sessions_of_that_role(
     pushed = _pushed(requests)
     assert [session_id for session_id, _ in pushed] == [lead_session]
     assert "Own the release." in pushed[0][1]
+
+    # Only the router's text carries the connection authority, so a router choice pushes all.
+    url = f"/v1/projects/{project_id}/factory/router"
+    router = await client.put(url, json={"identity_id": None}, headers=AS_ALICE)
+    assert router.status_code == 200, router.text
+    await _settle()
+    assert {session_id for session_id, _ in _pushed(requests)[1:]} == {lead_session, other_session}
+    assert CONNECTION_DELIVERY_AUTHORITY in dict(_pushed(requests))[lead_session]
+
+    # Choosing another router moves the authority off the Lead; deleting that role moves it back.
+    identities = f"/v1/projects/{project_id}/identities"
+    role = (await client.post(identities, json={"name": "Triage"}, headers=AS_ALICE)).json()["id"]
+    assert (await client.put(url, json={"identity_id": role}, headers=AS_ALICE)).is_success
+    await _settle()
+    assert CONNECTION_DELIVERY_AUTHORITY not in dict(_pushed(requests))[lead_session]
+    assert (await client.delete(f"{identities}/{role}", headers=AS_ALICE)).is_success
+    await _settle()
+    assert CONNECTION_DELIVERY_AUTHORITY in dict(_pushed(requests))[lead_session]
 
 
 @pytest.mark.asyncio

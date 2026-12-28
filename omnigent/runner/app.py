@@ -3001,7 +3001,9 @@ def create_runner_app(
         :param diagnosis: The exit's :func:`classify_terminal_failure` result.
         """
         message = _format_required_terminal_exit_output(event, diagnosis)
-        error: dict[str, Any] = {"code": "required_terminal_exited", "message": message}
+        # A diagnosis with its own code (e.g. the host process limit) names the cause.
+        code = (diagnosis.error_code if diagnosis else None) or "required_terminal_exited"
+        error: dict[str, Any] = {"code": code, "message": message}
         if diagnosis is not None:
             error["title"] = diagnosis.title
             error["cause"] = diagnosis.cause
@@ -12696,7 +12698,9 @@ def _build_spawn_env_from_spec(
     # readout but the turn still uses the provider/catalog default.
     if model_override and env is not None:
         model_key = _HARNESS_MODEL_ENV_KEY.get(harness)
-        if model_key is not None:
+        # The Copilot builder already applied the override, resolved against the
+        # selected provider's model aliases.
+        if model_key is not None and harness != "copilot":
             env[model_key] = model_override
 
     # Routing visibility: log the resolved gateway target so operators can

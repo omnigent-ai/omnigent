@@ -232,6 +232,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     [
         "custom_agents_settings_ui",
         "-custom_agents_settings_ui",
+        "daytona_snapshot_reactivation",
         "floating_panes",
         "-floating_panes",
         "gadgets",
@@ -700,6 +701,24 @@ def test_the_etag_reads_stamp_is_off_unless_turned_on(monkeypatch: pytest.Monkey
     # A failing provider stamps the default: off, which adds no calls.
     monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
     assert feature_flags.github_etag_reads_stamp() is False
+
+
+def test_the_working_copy_snapshot_stamp_is_off_unless_turned_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import feature_flags
+
+    assert feature_flags.working_copy_snapshot_stamp() is None
+    for environ, stamp in [({}, False), ({FEATURES_ENV_VAR: "working_copy_snapshot"}, True)]:
+        flags = resolve_feature_flags(environ)
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda flags=flags: flags)
+        assert feature_flags.working_copy_snapshot_stamp() is stamp
+
+    def failing() -> FeatureFlags:
+        raise RuntimeError("rollout service down")
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
+    assert feature_flags.working_copy_snapshot_stamp() is False
 
 
 def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:

@@ -7,10 +7,12 @@ side of the association stops delivery until the owner repairs the link.
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.reply_settings import reply_settings
+from omnigent.factory.beta.reply_settings import REPLIES_OFF, reply_settings
+from omnigent.factory.connection_deliveries import ConnectionDelivery
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, ProjectIdentity
 from omnigent.factory.managed_tasks import SLACK
@@ -193,10 +195,16 @@ def forwarding_destination(
         )
     # Only validated ids from the binding belong outside the untrusted fence.
     context = link_context(project.id, binding_id, binding["channel_id"])
-    if factory.slack_reply_instructions is not None:
+    reply = reply_settings(SLACK, binding)
+    if not reply.allow_lead_reply:
+        context += "\n" + REPLIES_OFF
+    elif factory.slack_reply_instructions is not None:
         instructions = factory.slack_reply_instructions(
-            router, binding["channel_id"], reply_settings(SLACK, binding).post_as_bot
+            router, binding["channel_id"], reply.post_as_bot
         )
         if instructions:
             context += "\n" + instructions
-    return ForwardingDestination(router.id, context)
+    delivery = ConnectionDelivery(
+        SLACK.source, str(binding.get("team_id") or ""), binding_id, project.id, uuid.uuid4().hex
+    )
+    return ForwardingDestination(router.id, context, delivery)

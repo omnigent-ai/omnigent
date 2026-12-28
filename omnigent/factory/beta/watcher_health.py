@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from omnigent.entities import Conversation, ScheduledTask
-from omnigent.factory.beta.slack_manager import (
-    INITIALIZING_FIELD,
-    STARTING_TIMEOUT_SECONDS,
-    _start_failure,
-    start_failed_reason,
-)
+from omnigent.entities import Conversation, ScheduledTask, SessionPermission
 from omnigent.factory.beta.watcher_ownership import watcher_owned
-from omnigent.factory.managed_tasks import ConnectionProvider, WatcherTarget, watcher_target
+from omnigent.factory.managed_tasks import (
+    START_RETRY_ADVICE,
+    ConnectionProvider,
+    WatcherTarget,
+    watcher_target,
+)
 from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
@@ -30,6 +29,11 @@ WatcherAction = Literal["repair_watcher", "reconnect_account", "delivery_recover
 GrantObservation = Literal["ok", "revoked", "unknown"]
 # The session labels the failed-start check reads; a caller's bounded session read includes them.
 STARTUP_LABEL_KEYS = (STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+# The connection marks the one watcher whose first start creates its session on its first fire.
+INITIALIZING_FIELD = "manager_initializing"
+START_FAILURE_FIELD = "manager_start_failure"
+# Bound the marked watcher's first start; Repair creates a watcher with a fresh clock.
+STARTING_TIMEOUT_SECONDS = 20 * 60
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,70 @@ def watcher_matches(
     )
 
 
+def manager_session_matches(
+    task: ScheduledTask, source: Conversation | None, *, target: str
+) -> bool:
+    """Whether *source* is *task*'s own top-level continuation for the watcher *target*."""
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+
+    return not (
+        source is None
+        or source.archived
+        or source.project_id is not None
+        or source.parent_conversation_id is not None
+        or source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) != task.id
+        or source.agent_id != task.agent_id
+        or (
+            source.labels.get(MANAGER_TARGET_LABEL) is not None
+            and source.labels[MANAGER_TARGET_LABEL] != target
+        )
+    )
+
+
+def watcher_session_usable(
+    task: ScheduledTask,
+    session: Conversation | None,
+    *,
+    target: str,
+    grants: Callable[[], tuple[Sequence[SessionPermission], str | None] | None],
+    problem: Callable[[], tuple[str, str] | None],
+) -> bool:
+    """Whether *session* is *task*'s private continuation; a mismatch reads nothing more.
+
+    *grants* reads the session's first page of direct grants and its cursor, or gives None
+    without a permission store; the only grant must be the task owner's. *problem* runs the
+    continued-session check.
+    """
+    from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+
+    if not manager_session_matches(task, session, target=target) or problem() is not None:
+        return False
+    observed = grants()
+    if observed is None:
+        return task.user_id is None
+    rows, after = observed
+    return (
+        after is None
+        and len(rows) == 1
+        and rows[0].user_id == (task.user_id or RESERVED_USER_LOCAL)
+        and rows[0].level == LEVEL_OWNER
+    )
+
+
+def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
+    return f"The {provider.name} manager's sandbox didn't start: {reason}. {START_RETRY_ADVICE}"
+
+
+def start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
+    """The give-up reason, if it belongs to *task*; a later watcher never inherits another's."""
+    failure = payload.get(START_FAILURE_FIELD)
+    if isinstance(failure, dict) and failure.get("task_id") == task.id:
+        reason = failure.get("reason")
+        return reason if isinstance(reason, str) else None
+    return None
+
+
 def watcher_health(
     provider: ConnectionProvider,
     payload: dict[str, Any],
@@ -73,6 +141,7 @@ def watcher_health(
     """Evaluate observations a caller already read; *payload* is the connection's document.
 
     *expected_agent* None skips the agent check. Revoked grants come first; readers get no action.
+    *lead_started* is called at most once, and only when the answer depends on it.
     """
 
     def decide() -> WatcherHealth:
@@ -82,7 +151,7 @@ def watcher_health(
         created = payload.get(provider.created_task_field)
         if payload.get("manager_task_id") != task.id or created != task.id:
             return repair
-        failure = _start_failure(payload, task)
+        failure = start_failure(payload, task)
         if task.state == "paused" and failure is not None:
             return replace(repair, reason=start_failed_reason(provider, failure))
         if (

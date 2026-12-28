@@ -132,6 +132,8 @@ export interface ServerInfo {
   factory_project_updates?: boolean;
   /** The per-project updates socket pushes `settings_changed` to an opted-in owner. */
   factory_project_settings_changes?: boolean;
+  /** The server serves project ticket cleanup; absent when the probe didn't say. */
+  factory_ticket_cleanup?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -948,6 +950,10 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         ticket_activity_push: data.ticket_activity_push === true,
         factory_project_updates: data.factory_project_updates === true,
         factory_project_settings_changes: data.factory_project_settings_changes === true,
+        factory_ticket_cleanup:
+          typeof data.factory_ticket_cleanup === "boolean"
+            ? data.factory_ticket_cleanup
+            : undefined,
         sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
         sandbox_providers: Array.isArray(data.sandbox_providers)
           ? data.sandbox_providers.filter((p): p is string => typeof p === "string")

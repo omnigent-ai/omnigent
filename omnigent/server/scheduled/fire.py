@@ -88,9 +88,9 @@ from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.managed_tasks import START_RETRY_ADVICE
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
-    START_RETRY_ADVICE,
     clear_manager_checkpoint_after_send,
     initializing_first_start_retry,
     manager_factory,
@@ -128,7 +128,10 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
-from omnigent.server.project_session_cleanup import project_fence_options
+from omnigent.server.project_session_cleanup import (
+    guarded_launch_read,
+    project_fence_options,
+)
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
@@ -1780,6 +1783,10 @@ async def _continue_session(
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=progress.started)
         if not isinstance(exc, Exception):
             raise
+        if await _skip_offline_timer_firing(
+            deps, task, recorder, exc, host_id=conv.host_id, conversation_id=session_id
+        ):
+            return
         if _is_unreachable_session(exc):
             _logger.warning(
                 "scheduled fire: continued session %s is unreachable for task %s: %s",
@@ -3712,8 +3719,11 @@ async def _stop_unused_runner(
     await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
 
 
-class _SessionUnreachableError(RuntimeError):
+class _SessionUnreachableError(_CannotLaunchScheduledFire):
     """A continued session's runner cannot be reached or woken for this automation."""
+
+    def __init__(self, message: str, *, error_code: str = "launch_failed") -> None:
+        super().__init__(message, error_code=error_code)
 
 
 def _is_unreachable_session(exc: Exception) -> bool:
@@ -3721,6 +3731,68 @@ def _is_unreachable_session(exc: Exception) -> bool:
     return isinstance(exc, _SessionUnreachableError) or (
         isinstance(exc, OmnigentError) and exc.code == ErrorCode.RUNNER_UNAVAILABLE
     )
+
+
+async def _is_offline_user_host(deps: FireDeps, host_id: str | None) -> bool:
+    """Check both the local tunnel and persisted liveness of a connected host."""
+    from omnigent.server.routes._host_launch import host_liveness_ttl_s
+    from omnigent.stores.host_store import host_is_live
+
+    if host_id is None or deps.host_store is None:
+        return False
+    host_registry, host_store = deps.host_registry, deps.host_store
+
+    def _host_is_offline() -> bool:
+        # The registry's lock is shared with worker threads, so the check runs off the loop.
+        if host_registry is not None and host_registry.get(host_id) is not None:
+            return False
+        # Read after the failed wake, not reused from before it, so a reconnect during it is seen.
+        host = host_store.get_host(host_id)
+        return (
+            host is not None
+            and host.sandbox_provider is None
+            and not host_is_live(host, ttl_s=host_liveness_ttl_s())
+        )
+
+    try:
+        return await asyncio.to_thread(_host_is_offline)
+    except Exception:
+        _logger.warning(
+            "scheduled fire: could not check whether host %s is offline", host_id, exc_info=True
+        )
+        return False
+
+
+async def _skip_offline_timer_firing(
+    deps: FireDeps,
+    task: ScheduledTask,
+    recorder: _FireRecorder,
+    exc: Exception,
+    *,
+    host_id: str | None,
+    conversation_id: str,
+) -> bool:
+    """Record a repeating timer's firing skipped, not failed, because its host is offline.
+
+    The timer keeps its schedule, so the first slot after the host returns fires normally.
+    A one-time timer has no later slot, so its firing is still recorded as failed.
+
+    :returns: ``True`` when the firing was recorded as skipped.
+    """
+    if task.kind != "timer" or is_one_time_rule(task.rrule):
+        return False
+    if not isinstance(exc, _SessionUnreachableError) or not await _is_offline_user_host(
+        deps, host_id
+    ):
+        return False
+    _logger.info("scheduled fire: timer %s skipped: its host %s is offline", task.id, host_id)
+    await recorder.finish(
+        "skipped",
+        conversation_id=conversation_id,
+        error="The timer's host was offline, so this firing was skipped.",
+        error_code="host_offline",
+    )
+    return True
 
 
 def _launch_failure(exc: Exception) -> dict[str, str]:
@@ -3907,8 +3979,17 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                     else None
                 )
                 await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
+                if (
+                    task.kind == "automation"
+                    and task.execution_target == "connected_host"
+                    and await _is_offline_user_host(deps, conv.host_id)
+                ):
+                    raise _SessionUnreachableError(
+                        "Reconnect the session's host and run the automation again.",
+                        error_code="host_offline",
+                    )
                 raise _SessionUnreachableError(
-                    f"no runner can be reached or woken for session {conv.id}"
+                    "The session's runner could not be reached or restarted."
                 )
         await _send_prompt(deps, conv, runner_client, task)
 
@@ -4072,6 +4153,9 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     else None,
                     sandbox_profiles=getattr(deps.app_state, "sandbox_profiles", None),
                     adopt_default_profile=True,
+                    original_launch=guarded_launch_read(
+                        getattr(deps.app_state, "factory", None), conv
+                    ),
                 )
             except Exception as exc:
                 reason = f"managed sandbox failed to launch: {exc}"
@@ -4837,6 +4921,10 @@ async def _fire_timer(
                 return
             _logger.info("scheduled fire: timer %s handed back to host %s", task.id, exc.host_id)
             await recorder.hand_back_timer_firing(exc.host_id, due_at=None)
+            return
+        if await _skip_offline_timer_firing(
+            deps, task, recorder, exc, host_id=conv.host_id, conversation_id=conv.id
+        ):
             return
         _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
         await recorder.finish(
