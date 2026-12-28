@@ -39,3 +39,11 @@ class Project:
     created_at: int
     updated_at: int | None = None
     config: dict[str, Any] = field(default_factory=dict)
+
+
+def is_project_owner(project: Project | None, user_id: str | None) -> bool:
+    """Whether *user_id* owns *project*, by ``projects.user_id`` and never a share level.
+
+    A Manager holds the owner's level but isn't the owner. A missing project has no owner.
+    """
+    return project is not None and project.user_id == user_id

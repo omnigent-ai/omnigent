@@ -30,6 +30,12 @@ export interface CodeMirrorCommentOptions {
   onSetActiveSelection: (selection: ActiveSelection | null) => void;
   /** Whether a new comment may be started; saved comments stay highlighted either way. */
   canComment: boolean;
+  /**
+   * Whether the viewer may feed the agent (edit access). Gates "Attach to
+   * agent" so comment-only collaborators can comment without messaging it.
+   * Off unless given.
+   */
+  canMessageAgent?: boolean;
   /** An in-progress comment body; clicking away doesn't clear a draft. */
   pendingBodyRef?: RefObject<string>;
   /** Workspace-relative path, for attaching a selection to the session's coding agent. */
@@ -82,8 +88,15 @@ export function useCodeMirrorCommentLayer(
   view: EditorView | null,
   options: CodeMirrorCommentOptions,
 ): CodeMirrorCommentLayer {
-  const { comments, activeSelection, canComment, path, onScreen = true } = options;
-  const canAttachToAgent = useCanAttachToAgent(path);
+  const {
+    comments,
+    activeSelection,
+    canComment,
+    canMessageAgent = false,
+    path,
+    onScreen = true,
+  } = options;
+  const canAttachToAgent = useCanAttachToAgent(path, canMessageAgent);
   const [buttonPosition, setButtonPosition] = useState<SelectionActionsPosition | null>(null);
   // Whether the selection has text to comment on, focused or not, for ⌘K.
   const [hasSelectionText, setHasSelectionText] = useState(false);
