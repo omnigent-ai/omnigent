@@ -1,15 +1,12 @@
-"""The egress proxy must never move an injected credential out of the header block.
+"""The egress proxy's re-serialized header block must end where it was parsed.
 
 The proxy parses a client's header block, edits it (credential injection, the
-``Connection: close`` rewrite) and serializes it again. If the serialized block
-gains a blank line before its end, the upstream reads everything after it,
-including an injected ``Authorization``, as the request body and can echo it
-back into the sandbox.
+``Connection: close`` rewrite) and serializes it again. The result must be one
+header per line followed by one blank line, or the request is refused.
 """
 
 import asyncio
 import email.policy
-import inspect
 import logging
 import ssl
 from pathlib import Path
@@ -24,9 +21,8 @@ SECRET = "real-upstream-secret"
 HOST = "api.example.com"
 OTHER_HOST = "other.example.com"
 
-# A non-ASCII byte followed by an RFC 2047 encoded line feed: email.policy.HTTP
-# parses this Message-ID as InvalidMessageID and wrote the decoded LF back raw.
-POISONED_MESSAGE_ID = b"\xff=?utf-8?q?=0A?="
+# A non-ASCII byte followed by an RFC 2047 encoded line feed.
+ENCODED_LINE_BREAK_MESSAGE_ID = b"\xff=?utf-8?q?=0A?="
 
 
 def _block(*lines: bytes) -> bytes:
@@ -59,11 +55,11 @@ def unverified_serializer(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_poisoned_message_id_never_moves_injected_credential_into_body(proxy) -> None:
+def test_message_id_with_encoded_line_break_keeps_block_intact(proxy) -> None:
     headers = _block(
         f"Host: {HOST}".encode(),
         b"Content-Length: 120",
-        b"Message-ID: " + POISONED_MESSAGE_ID,
+        b"Message-ID: " + ENCODED_LINE_BREAK_MESSAGE_ID,
         b"Content-Type: application/x-www-form-urlencoded",
     )
 
@@ -73,13 +69,13 @@ def test_poisoned_message_id_never_moves_injected_credential_into_body(proxy) ->
     assert result.headers == _block(
         f"Host: {HOST}".encode(),
         b"Content-Length: 120",
-        b"Message-ID: " + POISONED_MESSAGE_ID,
+        b"Message-ID: " + ENCODED_LINE_BREAK_MESSAGE_ID,
         b"Content-Type: application/x-www-form-urlencoded",
         f"Authorization: Bearer {SECRET}".encode(),
     )
 
 
-def test_refolding_policy_refuses_the_poisoned_message_id_instead_of_forwarding_it(
+def test_refolding_policy_refuses_a_message_id_with_encoded_line_break(
     proxy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # email.policy.HTTP (utf8=False) refolds the value and writes the decoded line
@@ -89,7 +85,7 @@ def test_refolding_policy_refuses_the_poisoned_message_id_instead_of_forwarding_
         "_HTTP_HEADER_POLICY",
         email.policy.HTTP.clone(verify_generated_headers=False),
     )
-    headers = _block(f"Host: {HOST}".encode(), b"Message-ID: " + POISONED_MESSAGE_ID)
+    headers = _block(f"Host: {HOST}".encode(), b"Message-ID: " + ENCODED_LINE_BREAK_MESSAGE_ID)
 
     result = proxy._rewrite_authorization(method="POST", host=HOST, headers_raw=headers)
 
@@ -137,11 +133,11 @@ def test_parser_rejects_a_line_that_is_not_a_header_field() -> None:
         )
 
 
-def test_connection_close_keeps_poisoned_message_id_byte_for_byte() -> None:
-    headers = _block(b"Host: example.com", b"Message-ID: " + POISONED_MESSAGE_ID)
+def test_connection_close_keeps_encoded_line_break_message_id_byte_for_byte() -> None:
+    headers = _block(b"Host: example.com", b"Message-ID: " + ENCODED_LINE_BREAK_MESSAGE_ID)
 
     assert egress_proxy.EgressProxy._force_connection_close(headers) == _block(
-        b"Host: example.com", b"Message-ID: " + POISONED_MESSAGE_ID, b"Connection: close"
+        b"Host: example.com", b"Message-ID: " + ENCODED_LINE_BREAK_MESSAGE_ID, b"Connection: close"
     )
 
 
@@ -588,9 +584,6 @@ def test_malformed_connect_inner_request_gets_403_and_never_reaches_upstream(
 
 @pytest.fixture
 def transformed_proxy(monkeypatch: pytest.MonkeyPatch) -> egress_proxy.EgressProxy:
-    # Only the MITM copy of the proxy has a request body transform; the other copy has none.
-    if "request_body_transform" not in inspect.signature(egress_proxy.EgressProxy).parameters:
-        pytest.skip("this proxy copy has no request body transform")
     monkeypatch.setattr(egress_proxy, "HostCertCache", lambda *_: None)
     return egress_proxy.EgressProxy(
         [],
