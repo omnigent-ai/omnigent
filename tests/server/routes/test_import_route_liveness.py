@@ -262,15 +262,27 @@ class HostLivenessTest(ImportPatchTestCase):
                     pair = TunnelPair()
                     app = imports_app(store, host_registry=pair.registry, host=host_record())
                     cut: list[bool] = []
+                    loads: list[str] = []
+                    host_cut = threading.Event()
+
+                    def hold_after_first_load(session_id: str) -> None:
+                        # Later reads wait for the cut-off, so the host can't send every
+                        # session and its done frame before a slow first import cuts it.
+                        loads.append(session_id)
+                        if len(loads) > 1:
+                            host_cut.wait(timeout=10)
 
                     def on_append(_conversation_id: str, _items: list[Any]) -> None:
                         if not cut:
                             cut.append(True)
                             cut_off(pair)
+                            host_cut.set()
 
                     store.on_append = on_append
                     with patch_local_sessions(
-                        {sid: local_session(sid) for sid in ids}, load_delay_s=0.05
+                        {sid: local_session(sid) for sid in ids},
+                        load_delay_s=0.05,
+                        before_load=hold_after_first_load,
                     ):
                         async with pair:
                             async with client(app) as http:

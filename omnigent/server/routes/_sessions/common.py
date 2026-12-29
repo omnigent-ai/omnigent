@@ -897,7 +897,7 @@ class _MirroredToolCall:
     """
     Tool identity of a forwarder-mirrored ``function_call``.
 
-    Cached by ``call_id`` so a later ``function_call_output`` (which
+    Cached by ``(session_id, call_id)`` so a later ``function_call_output`` (which
     carries only ``call_id`` + ``output``) can recover the tool it
     belongs to and correlate it to a parked permission prompt. See
     :data:`_recent_mirrored_tool_calls`.
@@ -906,17 +906,23 @@ class _MirroredToolCall:
     :param tool_input: Parsed tool arguments, e.g.
         ``{"command": "ls"}``; ``{}`` when the arguments were absent or
         not a JSON object.
+    :param session_id: Session the call was mirrored into, e.g.
+        ``"conv_abc123"``.
+    :param answered: ``True`` once the call's ``function_call_output`` has
+        been seen, so a repeated result cannot resolve a prompt again.
     """
 
     tool_name: str
     tool_input: dict[str, Any]
+    session_id: str = ""
+    answered: bool = False
 
 
 # Workspace-scoped: a native call_id can be derived from the conversation id
 # (e.g. Antigravity's ``agy_call_<conversation_id>_<step>``), which collides
 # across workspaces for an imported session.
-_recent_mirrored_tool_calls: WorkspaceScopedCache[str, _MirroredToolCall] = WorkspaceScopedCache(
-    lambda: cachetools.LRUCache(maxsize=2048)
+_recent_mirrored_tool_calls: WorkspaceScopedCache[tuple[str, str], _MirroredToolCall] = (
+    WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=2048))
 )
 
 
