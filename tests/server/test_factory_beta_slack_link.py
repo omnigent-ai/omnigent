@@ -33,6 +33,7 @@ from omnigent.factory.beta.connection_rules import (
 from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
 from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE, BetaClaimTakenError
+from omnigent.factory.beta.watcher_health import MANAGER_OPERATION_TIMEOUT_SECONDS
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget, first_line_text
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -2165,6 +2166,43 @@ async def test_failed_unlink_holds_its_claim_until_retry(make: Any) -> None:
     assert (await client.delete(path)).status_code == 200
     assert _claim(app) is None
     assert app.state.scheduled_task_store.get(task.id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connection", ["slack_link", "github_rule"])
+async def test_a_delete_whose_hold_expires_while_it_retires_keeps_the_connection(
+    make: Any, monkeypatch: pytest.MonkeyPatch, connection: str
+) -> None:
+    """Another operation may take over an expired hold, so its delete is refused."""
+    from omnigent.factory.beta import slack_manager
+
+    app, client, project, binding, task = await _manager(make)
+    factory = app.state.factory
+    if connection == "slack_link":
+        key = (project, slack_link.BINDING_KIND, binding["id"])
+        path, label = f"{_links(project)}/{binding['id']}", "Slack link"
+    else:
+        record = factory.project(project)
+        github = _saved_rule(factory, project, record.user_id, "github", "example/widgets")
+        placement = ManagerPlacement(host_id=task.host_id)
+        start = slack_manager.ensure_manager
+        await asyncio.to_thread(start, factory, record, github, task.agent_id, placement=placement)
+        key = (project, "connection_rule", github.connection_id)
+        path = f"/v1/projects/{project}/connections/rules/{github.connection_id}"
+        label = "GitHub connection"
+    retire = slack_manager.retire_watcher
+
+    def outlive_the_hold(*args: Any, **kwargs: Any) -> Any:
+        retired = retire(*args, **kwargs)
+        later = factory.beta.now() + MANAGER_OPERATION_TIMEOUT_SECONDS
+        monkeypatch.setattr(factory.beta, "now", lambda: later)
+        return retired
+
+    monkeypatch.setattr(slack_manager, "retire_watcher", outlive_the_hold)
+    refused = await client.delete(path)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["message"] == f"The {label} changed; retry"
+    assert factory.beta.get_doc(*key) is not None
 
 
 @pytest.mark.asyncio
