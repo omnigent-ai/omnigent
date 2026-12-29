@@ -224,6 +224,11 @@ def test_the_picker_returns_none_on_cancel() -> None:
     assert _keys_to_picker(" \t\t\r") is None
 
 
+def test_the_picker_returns_no_sessions_when_nothing_is_ticked() -> None:
+    # Tab straight to Delete and press Enter without ticking a row.
+    assert _keys_to_picker("\t\r") == []
+
+
 class _Picker:
     """Stands in for the checkbox list: records the rows offered, returns ``ticked``."""
 
@@ -253,15 +258,20 @@ def test_pick_deletes_only_the_ticked_sessions(server: _FakeServer, picker: _Pic
 
 
 def test_pick_applies_filters_before_offering_rows(server: _FakeServer, picker: _Picker) -> None:
+    picker.ticked = ["conv_new_failed"]
     result = _invoke("--pick", "--status", "failed", "--dry-run")
     assert result.exit_code == 0, result.output
     assert picker.offered[0] == ["conv_old_failed", "conv_new_failed"]
-    assert "Would delete conv_old_idle" in result.output
+    assert "Would delete conv_new_failed" in result.output
+    assert "conv_old_failed" not in result.output
     assert server.deleted() == []
 
 
-def test_cancelling_the_picker_deletes_nothing(server: _FakeServer, picker: _Picker) -> None:
-    picker.ticked = None
+@pytest.mark.parametrize("ticked", [None, []], ids=["cancel", "delete-with-nothing-ticked"])
+def test_cancelling_the_picker_deletes_nothing(
+    server: _FakeServer, picker: _Picker, ticked: list[str] | None
+) -> None:
+    picker.ticked = ticked
     result = _invoke("--pick")
     assert result.exit_code == 0, result.output
     assert "Nothing deleted." in result.output
