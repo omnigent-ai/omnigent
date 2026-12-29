@@ -235,7 +235,7 @@ def _listen(ip: str, port: int, pid: int | None) -> SimpleNamespace:
 
 
 @pytest.fixture
-def fake_windows(monkeypatch: pytest.MonkeyPatch):
+def fake_windows(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """Run the owner checks as on Windows, against a fake TCP table and process owners.
 
     The process owners map pid -> username; a pid missing from it can't be opened,
@@ -243,7 +243,10 @@ def fake_windows(monkeypatch: pytest.MonkeyPatch):
     """
     monkeypatch.delenv(local_server._REUSE_OWNER_CHECK_ENV_VAR, raising=False)
     monkeypatch.setattr(local_server.sys, "platform", "win32")
-    monkeypatch.setattr(local_server, "_loopback_listener_uids", lambda port: None)
+    missing = tmp_path / "no-proc-net"
+    monkeypatch.setattr(
+        local_server, "_PROC_NET_TCP_PATHS", (str(missing / "tcp"), str(missing / "tcp6"))
+    )
 
     def install(
         connections: list[SimpleNamespace] | None,
@@ -290,12 +293,19 @@ def test_windows_listener_run_by_us_is_reused(fake_windows) -> None:
         ([_listen("127.0.0.1", 6767, 5151)], {5151: "CORP\\other"}),
         ([_listen("0.0.0.0", 6767, 5151)], {5151: "CORP\\other"}),
         (
-            [_listen("127.0.0.1", 6767, 4242), _listen("::", 6767, 5151)],
+            [_listen("127.0.0.1", 6767, 4242), _listen("0.0.0.0", 6767, 5151)],
             {4242: _ME, 5151: "CORP\\other"},
         ),
+        ([_listen("::", 6767, 5151)], {5151: "CORP\\other"}),
         ([], {}),
     ],
-    ids=["another-user", "another-user-wildcard", "a-second-owner", "nothing-listens"],
+    ids=[
+        "another-user",
+        "another-user-wildcard",
+        "a-second-ipv4-owner",
+        "another-user-ipv6-wildcard-only",
+        "nothing-listens",
+    ],
 )
 def test_windows_listener_not_ours_is_not_reused(fake_windows, connections, owners) -> None:
     fake_windows(connections, owners)
@@ -318,6 +328,17 @@ def test_windows_listener_we_cannot_identify_is_not_reused(
     fake_windows(connections, owners)
     assert local_server._listener_ownership(6767, 4242) is None
     assert not local_server._reused_server_listener_is_ours(6767, 4242)
+
+
+@pytest.mark.parametrize(
+    "owners", [{4242: _ME, 5151: "CORP\\other"}, {4242: _ME}], ids=["readable", "unreadable"]
+)
+def test_windows_ipv6_wildcard_beside_our_ipv4_listener_is_ignored(fake_windows, owners) -> None:
+    # An IPv6-only "::" socket can share the port and can't take 127.0.0.1 traffic; a
+    # dual-stack one could not have bound beside our IPv4 listener.
+    fake_windows([_listen("127.0.0.1", 6767, 4242), _listen("::", 6767, 5151)], owners)
+    assert local_server._listener_ownership(6767, 4242) is True
+    assert local_server._reused_server_listener_is_ours(6767, 4242)
 
 
 def test_windows_ignores_listeners_that_cannot_take_ipv4_loopback(fake_windows) -> None:
@@ -370,17 +391,18 @@ def test_windows_spawn_check_reads_the_table_once(
 ) -> None:
     # A second read must not hide an unreadable first one: if the table can't be read and a later
     # read would show a foreign listener, the port is still unverifiable.
-    reads = iter([None, {5151}])
-    calls: list[int] = []
+    calls: list[str] = []
 
-    def flaky_table(port: int) -> set[int] | None:
-        calls.append(port)
-        return next(reads)
+    def flaky_table(kind: str) -> list[SimpleNamespace]:
+        calls.append(kind)
+        if len(calls) == 1:
+            raise local_server.psutil.AccessDenied()
+        return [_listen("127.0.0.1", 6767, 5151)]
 
     fake_windows([], {})
-    monkeypatch.setattr(local_server, "_windows_loopback_listener_pids", flaky_table)
+    monkeypatch.setattr(local_server.psutil, "net_connections", flaky_table)
     assert local_server._spawned_port_check(6767, 4242) == (None, True)
-    assert calls == [6767]
+    assert calls == ["tcp"]
 
 
 def test_windows_spawn_that_answered_with_no_listener_shown_is_unverifiable(fake_windows) -> None:
@@ -393,6 +415,17 @@ def test_windows_spawn_that_answered_with_no_listener_shown_is_unverifiable(fake
 def test_windows_spawn_that_answered_with_our_listener_shown_is_verified(fake_windows) -> None:
     fake_windows([_listen("127.0.0.1", 6767, 4242)], {})
     assert local_server._spawned_port_check(6767, 4242, answered=True) == (None, False)
+
+
+def test_windows_spawn_ignores_an_ipv6_wildcard_only_beside_our_ipv4_listener(
+    fake_windows,
+) -> None:
+    fake_windows([_listen("127.0.0.1", 6767, 4242), _listen("::", 6767, 5151)], {})
+    assert local_server._foreign_port_owner(6767, 4242) is None
+    assert local_server._spawned_port_check(6767, 4242, answered=True) == (None, False)
+    # Without our IPv4 listener, the "::" listener may be dual-stack and is still foreign.
+    fake_windows([_listen("::", 6767, 5151)], {})
+    assert local_server._spawned_port_check(6767, 4242, answered=True) == (5151, False)
 
 
 @pytest.mark.parametrize("two_process", [False, True])

@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -526,18 +527,34 @@ def _listener_ownership(port: int, pid: int) -> bool | None:
 def _windows_loopback_listener_pids(port: int) -> set[int] | None:
     """Return the pids of the TCP sockets that can accept ``127.0.0.1:port``, via psutil.
 
-    Windows has no ``/proc/net/tcp``, but its TCP table names the owning pid of
-    every socket, including other users'.
-
     :param port: Loopback TCP port, e.g. ``6767``.
     :returns: The pids (empty when nothing listens), or ``None`` when the table
+        can't be read or a listener's pid isn't reported.
+    """
+    listeners = _windows_loopback_listeners(port)
+    if listeners is None:
+        return None
+    ipv4_pids, ipv6_wildcard_pids = listeners
+    return ipv4_pids | ipv6_wildcard_pids
+
+
+def _windows_loopback_listeners(port: int) -> tuple[set[int], set[int]] | None:
+    """Return the pids of the sockets that can accept ``127.0.0.1:port``, split by family.
+
+    Windows has no ``/proc/net/tcp``, but its TCP table names the owning pid of
+    every socket, including other users'. A ``::`` listener is kept apart because
+    it may be IPv6-only, which the table doesn't show.
+
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: ``(ipv4_pids, ipv6_wildcard_pids)``, or ``None`` when the table
         can't be read or a listener's pid isn't reported.
     """
     try:
         connections = psutil.net_connections(kind="tcp")
     except psutil.Error:
         return None
-    pids: set[int] = set()
+    ipv4_pids: set[int] = set()
+    ipv6_wildcard_pids: set[int] = set()
     for conn in connections:
         if conn.status != psutil.CONN_LISTEN or not conn.laddr or conn.laddr.port != port:
             continue
@@ -549,8 +566,32 @@ def _windows_loopback_listener_pids(port: int) -> set[int] | None:
             continue
         if conn.pid is None:
             return None
-        pids.add(conn.pid)
-    return pids
+        if isinstance(addr, ipaddress.IPv6Address) and addr.is_unspecified:
+            ipv6_wildcard_pids.add(conn.pid)
+        else:
+            ipv4_pids.add(conn.pid)
+    return ipv4_pids, ipv6_wildcard_pids
+
+
+def _windows_listeners_beside_ours(
+    listeners: tuple[set[int], set[int]], is_ours: Callable[[int], bool]
+) -> set[int]:
+    """Return the listener pids that could take ``127.0.0.1`` traffic from ours.
+
+    As on Linux, an IPv6-only ``::`` listener can share the port with an IPv4 one
+    and cannot take ``127.0.0.1`` traffic, so once one of our IPv4 listeners holds
+    the port, ``::`` listeners are left out; a dual-stack one could not have bound
+    beside it.
+
+    :param listeners: ``(ipv4_pids, ipv6_wildcard_pids)`` from
+        :func:`_windows_loopback_listeners`.
+    :param is_ours: Whether a listener pid is ours.
+    :returns: The pids to check.
+    """
+    ipv4_pids, ipv6_wildcard_pids = listeners
+    if any(is_ours(pid) for pid in ipv4_pids):
+        return ipv4_pids
+    return ipv4_pids | ipv6_wildcard_pids
 
 
 def _windows_listener_ownership(port: int) -> bool | None:
@@ -564,11 +605,18 @@ def _windows_listener_ownership(port: int) -> bool | None:
     :returns: ``True`` when ours, ``False`` when another user's or nothing
         listens, and ``None`` when an owner can't be read.
     """
-    pids = _windows_loopback_listener_pids(port)
-    if pids is None:
+    listeners = _windows_loopback_listeners(port)
+    if listeners is None:
         return None
     try:
         current_user = psutil.Process().username()
+
+        def runs_as_current_user(pid: int) -> bool:
+            with contextlib.suppress(psutil.Error):
+                return psutil.Process(pid).username() == current_user
+            return False
+
+        pids = _windows_listeners_beside_ours(listeners, runs_as_current_user)
         owners = {psutil.Process(pid).username() for pid in pids}
     except psutil.Error:
         return None
@@ -1177,7 +1225,7 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
                 "server was stopped before anything was sent to it. Set "
                 "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0 to skip this check. "
                 f"Server log: {spawned.log_path}"
-            )
+            ) from startup_error
         if foreign_owner is None:
             if startup_error is not None:
                 raise startup_error
@@ -1279,7 +1327,9 @@ def _spawned_port_check(
     :returns: ``(foreign_owner, unverifiable)`` as :func:`_foreign_port_owner`
         and :func:`_spawned_listener_unverifiable` would return them.
     """
-    listener_pids = _windows_loopback_listener_pids(port) if sys.platform == "win32" else None
+    listener_pids = (
+        _windows_spawned_listener_pids(port, own_pid) if sys.platform == "win32" else None
+    )
     return (
         _foreign_port_owner(
             port, own_pid, two_process=two_process, windows_listener_pids=listener_pids
@@ -1287,6 +1337,22 @@ def _spawned_port_check(
         _spawned_listener_unverifiable(
             port, windows_listener_pids=listener_pids, answered=answered
         ),
+    )
+
+
+def _windows_spawned_listener_pids(port: int, own_pid: int) -> set[int] | None:
+    """Return the Windows listener pids to check on a just-spawned server's port.
+
+    :param port: Loopback TCP port the child was asked to bind, e.g. ``6767``.
+    :param own_pid: Our spawned child's pid.
+    :returns: As :func:`_windows_loopback_listener_pids`, leaving out ``::``
+        listeners once our child (or a process it started) holds the port over IPv4.
+    """
+    listeners = _windows_loopback_listeners(port)
+    if listeners is None:
+        return None
+    return _windows_listeners_beside_ours(
+        listeners, lambda pid: pid == own_pid or _started_by(pid, own_pid)
     )
 
 
@@ -1322,7 +1388,7 @@ def _foreign_port_owner(
         if os.environ.get(_REUSE_OWNER_CHECK_ENV_VAR, "1").strip() == "0":
             return None
         if windows_listener_pids is _UNREAD:
-            windows_listener_pids = _windows_loopback_listener_pids(port)
+            windows_listener_pids = _windows_spawned_listener_pids(port, own_pid)
         candidates = sorted(windows_listener_pids or ())
     else:
         lsof_owner = _pid_listening_on_port(port)
