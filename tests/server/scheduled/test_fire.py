@@ -2157,11 +2157,11 @@ async def test_failed_legacy_fire_stops_counting_its_session_as_the_run(
 
     if failure == "unexpected":
 
-        async def _budget_fails(*args: Any, **kwargs: Any) -> None:
+        def _announce_fails(user_id: Any, session_id: str) -> None:
             noted.append(harness_settings._UNRECORDED_LEGACY_RUN_SESSIONS.keys())
-            raise RuntimeError("budget store down")
+            raise RuntimeError("announce exploded")
 
-        monkeypatch.setattr(fire_mod, "_attach_cost_budget", _budget_fails)
+        monkeypatch.setattr(fire_mod, "_announce_session_added", _announce_fails)
 
     on_fire = build_on_fire(_deps(store), launch_dispatch=_dispatch)
     await on_fire(0, "task_1")
@@ -3398,12 +3398,26 @@ async def test_an_automation_that_dropped_its_policies_runs_while_the_feature_is
 
 
 @pytest.mark.asyncio
-async def test_max_cost_usd_attaches_cost_budget_policy() -> None:
-    """When a task has max_cost_usd set, a cost_budget policy is attached to the
-    spawned session."""
+@pytest.mark.parametrize("session_mode", ["new", "continue"])
+async def test_max_cost_usd_attaches_cost_budget_policy(
+    monkeypatch: pytest.MonkeyPatch, session_mode: str
+) -> None:
+    """The session has its budget before it can be bound for later runs."""
     policy_store = FakePolicyStore()
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(max_cost_usd=5.0)})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(max_cost_usd=5.0, session_mode=session_mode)}
+    )
+    keep_first_session = fire_mod._keep_first_session
+    caps_before_binding: list[list[str]] = []
+
+    async def _keep_with_budget(
+        deps: FireDeps, task: ScheduledTask, session_id: str, *, host_id: str | None
+    ) -> bool:
+        caps_before_binding.append([p.id for p in policy_store._live(session_id)])
+        return await keep_first_session(deps, task, session_id, host_id=host_id)
+
+    monkeypatch.setattr(fire_mod, "_keep_first_session", _keep_with_budget)
 
     async def _launch(conv: Any, task: Any) -> None:
         return None
@@ -3422,6 +3436,8 @@ async def test_max_cost_usd_attaches_cost_budget_policy() -> None:
     assert pol["handler"] == "omnigent.policies.builtins.cost.cost_budget"
     assert pol["factory_params"] == {"max_cost_usd": 5.0}
     assert pol["enabled"] is True
+    assert caps_before_binding == [[pol["policy_id"]]]
+    assert store.adopted == ([("task_1", "conv_1")] if session_mode == "continue" else [])
     assert store.runs[0]["status"] == "running"
 
 
@@ -3448,46 +3464,66 @@ async def test_no_max_cost_usd_skips_policy_attachment() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_policy_store_skips_attachment() -> None:
-    """When policy_store is None, cost budget attachment is silently skipped."""
+@pytest.mark.parametrize("session_mode", ["new", "continue"])
+async def test_no_policy_store_fails_the_capped_fire_closed(session_mode: str) -> None:
+    """A capped fire with no policy store fails closed; it never runs uncapped."""
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(max_cost_usd=5.0)})
-
-    async def _launch(conv: Any, task: Any) -> None:
-        return None
-
-    on_fire = build_on_fire(
-        _deps(store, conversation_store=conv_store, policy_store=None),
-        launch_dispatch=_launch,
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(max_cost_usd=5.0, session_mode=session_mode)}
     )
-    await on_fire(0, "task_1")
-    await _drain()
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store, policy_store=None))
 
     assert len(conv_store.created) == 1
-    assert store.runs[0]["status"] == "running"
+    assert launched == []
+    assert conv_store.deleted == ["conv_1"]
+    assert store.adopted == []
+    stored = store.get("task_1")
+    assert stored is not None and stored.session_id is None
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "cost_budget_failed")
+    assert run["conversation_id"] is None
 
 
 @pytest.mark.asyncio
-async def test_policy_create_failure_does_not_fail_fire() -> None:
-    """A policy store failure is non-fatal: the session proceeds without a cap."""
+@pytest.mark.parametrize("session_mode", ["new", "continue"])
+async def test_policy_create_failure_fails_the_capped_fire_closed(session_mode: str) -> None:
+    """A capped fire whose budget write fails closes; it never runs uncapped."""
     policy_store = FakePolicyStore(fail_create=True)
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(max_cost_usd=5.0)})
-    launched: list[Any] = []
-
-    async def _launch(conv: Any, task: Any) -> None:
-        launched.append(conv)
-
-    on_fire = build_on_fire(
-        _deps(store, conversation_store=conv_store, policy_store=policy_store),
-        launch_dispatch=_launch,
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(max_cost_usd=5.0, session_mode=session_mode)}
     )
-    await on_fire(0, "task_1")
-    await _drain()
+
+    launched = await _fire_once(
+        _deps(store, conversation_store=conv_store, policy_store=policy_store)
+    )
 
     assert len(conv_store.created) == 1
-    assert len(launched) == 1
-    assert store.runs[0]["status"] == "running"
+    assert launched == []
+    assert conv_store.deleted == ["conv_1"]
+    assert store.adopted == []
+    stored = store.get("task_1")
+    assert stored is not None and stored.session_id is None
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "cost_budget_failed")
+    assert run["conversation_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_budget", [False, True])
+@pytest.mark.parametrize("max_cost_usd", [None, 5.0])
+async def test_attach_cost_budget_without_a_policy_store(
+    replace_budget: bool, max_cost_usd: float | None
+) -> None:
+    deps = _deps(FakeScheduledTaskStore(), policy_store=None)
+    task = _task(max_cost_usd=max_cost_usd)
+
+    if max_cost_usd is not None:
+        with pytest.raises(fire_mod._BudgetNotSet, match="policy store is unavailable"):
+            await fire_mod._attach_cost_budget(deps, task, "conv_1", replace=replace_budget)
+    else:
+        await fire_mod._attach_cost_budget(deps, task, "conv_1", replace=replace_budget)
 
 
 class _DefaultPublicState:
@@ -4925,6 +4961,21 @@ async def test_continue_fails_when_its_cost_cap_cannot_be_set() -> None:
     ]
     assert policy_store.deleted == []
     assert policy_store.created[0]["factory_params"] == {"max_cost_usd": 2.0}
+
+
+@pytest.mark.asyncio
+async def test_continue_without_a_policy_store_fails_the_capped_fire_closed() -> None:
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(max_cost_usd=2.0)})
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store, policy_store=None))
+
+    assert launched == []
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "continued_session_budget_failed")
+    assert run["conversation_id"] == "conv_prev"
+    assert conv_store.created == []
+    assert conv_store.deleted == []
 
 
 @pytest.mark.asyncio

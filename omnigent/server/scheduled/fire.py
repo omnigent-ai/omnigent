@@ -1328,6 +1328,24 @@ async def _run_fire_for_task(
             error_code="session_policies_failed",
         )
         return
+    try:
+        # Attach the cap before binding a session that later runs could continue.
+        if task.max_cost_usd is not None:
+            start_fire_stage("budget_validation", session_id=conv.id)
+            await _attach_cost_budget(deps, task, conv.id)
+    except _BudgetNotSet:
+        _logger.exception(
+            "scheduled fire: could not set task %s's cost budget on session %s",
+            task.id,
+            conv.id,
+        )
+        await _discard_session(deps, conv)
+        await recorder.finish(
+            "failed",
+            error="could not set the automation's cost budget on the session",
+            error_code="cost_budget_failed",
+        )
+        return
     # Recorded only once its owner can use it, so another run that finds it can continue it.
     # Compared as stored: ``effective`` carries this fire's resolved host.
     stored = replace(task, agent_id=effective.agent_id, updated_at=effective.updated_at)
@@ -1358,8 +1376,6 @@ async def _run_fire_for_task(
         return
     await recorder.session_created(conv.id)
 
-    start_fire_stage("budget_validation", session_id=conv.id)
-    await _attach_cost_budget(deps, task, conv.id)
     _announce_session_added(
         effective.user_id if effective.user_id is not None else deps.single_user_owner, conv.id
     )
@@ -3361,7 +3377,7 @@ class _BudgetConflict(Exception):
 
 
 class _BudgetNotSet(Exception):
-    """A continued session's cap could not be set; whatever cap it had stays."""
+    """A session's cap could not be set; a task with a budget must not run uncapped."""
 
 
 async def _attach_cost_budget(
@@ -3380,15 +3396,19 @@ async def _attach_cost_budget(
     updated in place, so a failed write leaves it in force; a budget since
     cleared deletes it.
 
-    For a new session a failure only logs a warning — an uncapped new session
-    is better than a dead run.
+    A configured budget must be attached before the run proceeds. A missing
+    policy store is only tolerated for an uncapped task or clearing a budget.
 
     :raises _BudgetConflict: With ``replace``, when the session already has a
         cap under another id: another automation's, or one set before caps had
         a fixed id. That cap would keep applying, so the run should not go on.
-    :raises _BudgetNotSet: With ``replace``, when the cap could not be set.
+    :raises _BudgetNotSet: When the cap could not be set.
     """
-    if deps.policy_store is None or (task.max_cost_usd is None and not replace):
+    if task.max_cost_usd is None and not replace:
+        return
+    if deps.policy_store is None:
+        if task.max_cost_usd is not None:
+            raise _BudgetNotSet("policy store is unavailable for the configured cost budget")
         return
     from omnigent.runtime.policies.builder import invalidate_session_policy_specs_cache
 
@@ -3433,14 +3453,7 @@ async def _attach_cost_budget(
     except _BudgetConflict:
         raise
     except Exception as exc:
-        if replace:
-            raise _BudgetNotSet from exc
-        _logger.warning(
-            "scheduled fire: failed to attach cost budget for task %s (session %s)",
-            task.id,
-            conversation_id,
-            exc_info=True,
-        )
+        raise _BudgetNotSet from exc
 
 
 async def _grant_owner(deps: FireDeps, task: ScheduledTask, conversation_id: str) -> None:
