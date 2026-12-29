@@ -542,8 +542,122 @@ def test_outside_limit_refusal_and_denial_create_no_intent(boundary):
     boundary.request()
     boundary.actor = boundary.store.current.reviewers[0]
     denied = boundary.adapter.invoke(boundary.decide_fields(action="deny"))
+    assert denied.outcome == "denied"
     assert denied.receipt.status == "denied" and not denied.retry_recommended
     assert boundary.store.record.intent is None
+
+
+@pytest.mark.parametrize("phase", ["pending", "denied", "expired_denied"])
+@pytest.mark.parametrize("withdrawer", ["requester", "owner"])
+def test_renewal_denial_retains_original_withdrawal_without_extension_success(
+    boundary, phase, withdrawer
+):
+    """Use synthetic portable confirmation and memory receipts without host bindings."""
+    boundary.approve()
+    _, original_reply = boundary.confirm()
+    store = boundary.store
+    original = store.record
+    requester = store.current.requester
+    reviewer = store.current.reviewers[0]
+    store.current = replace(store.current, now=store.current.now + timedelta(seconds=1))
+    boundary.actor = requester
+    renewal = boundary.request_fields(
+        operation_id="renewal-request",
+        expected_revision=original.revision,
+        request_id="renewal",
+        previous_request_id=original.request.request_id,
+        expires_at=original.request.expires_at + timedelta(seconds=1),
+    )
+    renewed = boundary.adapter.invoke(renewal)
+    assert renewed.delivery is not None and not renewed.retry_recommended
+    boundary.pending = renewed.delivery
+    assert boundary.adapter.deliver(renewed.delivery).outcome == "accepted"
+    assert boundary.sink_calls == 1 and len(boundary.accepted) == 1
+    boundary.actor = reviewer
+    denial = boundary.decide_fields(
+        action="deny",
+        operation_id="renewal-denial",
+        request_id="renewal",
+        expected_revision=store.record.revision,
+    )
+    before = (store.record, dict(store.receipts), store.commit_calls)
+    with pytest.raises(GrantOperationError, match="stale_revision"):
+        boundary.adapter.invoke({**denial, "expected_revision": original.revision})
+    assert (store.record, store.receipts, store.commit_calls) == before
+    denied = None
+    if phase != "pending":
+        denied = boundary.adapter.invoke(denial)
+        assert denied.receipt.command.action == "deny"
+        assert denied.receipt.status == "approved" and denied.receipt.confirmation == "pending"
+        assert denied.delivery is None and not denied.retry_recommended
+        assert store.record.request == original.request
+        assert store.record.intent == original.intent
+        before = (store.record, dict(store.receipts), store.commit_calls)
+        # The adapter refuses the old pending reference after the original request is restored.
+        with pytest.raises(GrantOperationError, match="stale_pending_decision"):
+            boundary.adapter.invoke(denial)
+        with pytest.raises(GrantOperationError, match="stale_pending_decision"):
+            boundary.adapter.invoke({**denial, "action": "approve"})
+        assert (store.record, store.receipts, store.commit_calls) == before
+        with pytest.raises(GrantOperationError, match="stale_pending_decision"):
+            boundary.adapter.deliver(renewed.delivery)
+    boundary.actor = requester
+    before = (store.record, dict(store.receipts), store.commit_calls)
+    replay = boundary.adapter.invoke(renewal)
+    assert replay.receipt == renewed.receipt and replay.receipt.status == "requested"
+    assert replay.delivery is None and not replay.retry_recommended
+    assert (store.record, store.receipts, store.commit_calls) == before
+    assert store.record.request_ids == original.request_ids | {"renewal"}
+    assert store.record.first_requested_at == original.first_requested_at
+    assert store.record.approval_intent == original.intent
+    assert store.record.actual_expires_at == original.actual_expires_at
+    assert store.record.last_acknowledged_version == original.last_acknowledged_version
+    if phase == "expired_denied":
+        store.current = replace(store.current, now=original.request.expires_at)
+    boundary.reply = original_reply
+    inspected = boundary.adapter.invoke({"action": "inspect", "grant_id": "grant"})
+    assert inspected.inspection.actual_expires_at == original.actual_expires_at
+    assert inspected.retry_recommended is (phase == "denied")
+    if withdrawer == "owner":
+        boundary.actor = GrantActor(
+            FactoryCaller(store.current.project.user_id, store.current.project, LEVEL_MANAGE)
+        )
+    revision = store.record.revision
+    reads, writes = len(store.lookups), store.commit_calls
+    withdrawn = boundary.adapter.invoke(
+        {
+            "action": "revoke",
+            "grant_id": "grant",
+            "operation_id": "withdraw-original",
+            "expected_revision": revision,
+        }
+    )
+    assert withdrawn.receipt.status == "revoking" and not withdrawn.retry_recommended
+    assert withdrawn.delivery is None
+    assert len(store.lookups) == reads + 1 and store.commit_calls == writes + 1
+    assert store.record.intent.request_id == original.request.request_id
+    assert store.record.intent.expected_version == original.last_acknowledged_version
+    assert store.record.intent.expires_at is None
+    assert store.record.approval_intent == original.intent
+    assert not boundary.adapter.invoke(
+        {"action": "inspect", "grant_id": "grant"}
+    ).retry_recommended
+    before = (store.record, dict(store.receipts), store.commit_calls)
+    boundary.actor = requester
+    historical = boundary.adapter.invoke(renewal)
+    assert historical.receipt == renewed.receipt
+    assert historical.delivery is None and not historical.retry_recommended
+    if denied is not None:
+        boundary.actor = reviewer
+        with pytest.raises(GrantOperationError, match="stale_pending_decision"):
+            boundary.adapter.invoke(denial)
+        with pytest.raises(GrantOperationError, match="stale_pending_decision"):
+            boundary.adapter.deliver(renewed.delivery)
+        assert store.receipts[denial["operation_id"]] == denied.receipt
+    assert (store.record, store.receipts, store.commit_calls) == before
+    assert boundary.sink_calls == 1 and len(boundary.accepted) == 1
+    if denied is not None:
+        assert denied.outcome == "denied"
 
 
 @pytest.mark.parametrize(

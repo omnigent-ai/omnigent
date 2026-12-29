@@ -178,7 +178,9 @@ class GrantDeliverySink(Protocol):
 
 @dataclass(frozen=True)
 class GrantAdapterResult:
-    outcome: Literal["recorded", "inspected", "accepted", "pending", "unknown", "unsupported"]
+    outcome: Literal[
+        "recorded", "denied", "inspected", "accepted", "pending", "unknown", "unsupported"
+    ]
     receipt: GrantReceipt | None = None
     inspection: GrantInspection | None = None
     delivery: PendingGrantDelivery | None = None
@@ -468,7 +470,7 @@ class FactoryGrantAdapter:
             )
             receipt = operations.execute(authenticated, command, recovery=verified.recovery)
             return GrantAdapterResult(
-                "recorded",
+                "denied" if receipt.command.action == "deny" else "recorded",
                 receipt=receipt,
                 delivery=delivery if original.receipt is None else None,
             )
