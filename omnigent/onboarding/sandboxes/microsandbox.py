@@ -103,7 +103,7 @@ too."""
 HOST_GATEWAY_NAME: str = "host.microsandbox.internal"
 """Stable guest hostname for the machine running microsandbox."""
 
-# Resources for the VM. Matches the Modal / Daytona / boxlite launchers:
+# Resources for the VM. Matches the Modal / boxlite launchers:
 # 2 vCPU / 4 GiB is enough for a host running one interactive session.
 _SANDBOX_CPUS: int = 2
 _SANDBOX_MEMORY_MIB: int = 4096

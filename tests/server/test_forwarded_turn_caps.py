@@ -1012,16 +1012,19 @@ async def test_client_input_options_cannot_introduce_a_cap(capped_input):
                 "factory_level_cap": LEVEL_EDIT,
                 "factory_source_session_id": "a" * 32,
                 "factory_delivery": True,
+                "factory_connection_delivery": {"provider": "slack", "connection_id": "b" * 32},
             },
         },
     )
     parsed = _build_new_item(event, "example-response")
     assert parsed.data.startup_options.factory_delivery is False
+    assert parsed.data.startup_options.factory_connection_delivery is None
     inputs = ManagedStartupInputs(store, None)
     saved = await inputs.enqueue(sid, event, user_id=None, headers=Headers(), first=False)
     assert saved.data.startup_options.factory_level_cap is None
     assert saved.data.startup_options.factory_source_session_id is None
     assert saved.data.startup_options.factory_delivery is False
+    assert saved.data.startup_options.factory_connection_delivery is None
     assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == {}
 
 
