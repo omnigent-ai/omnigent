@@ -3322,28 +3322,12 @@ body {
     opacity: 0;
   }
 }
-@keyframes tool-row-enter {
-  from {
-    transform: translateY(100%);
-  }
-  to {
-    transform: translateY(0);
-  }
-}
-@keyframes tool-row-leave {
-  from {
-    transform: translateY(0);
-  }
-  to {
-    transform: translateY(-100%);
-  }
-}
+/* A newly delivered final answer reserves its space while the worked heading settles. */
 @media (prefers-reduced-motion: no-preference) {
-  .tool-row-entering {
-    animation: tool-row-enter 200ms ease-out;
-  }
-  .tool-row-leaving {
-    animation: tool-row-leave 200ms ease-out forwards;
+  [data-answer-waiting],
+  [data-role="assistant"]:has([data-answer-waiting], [data-answer-streaming])
+    [data-assistant-actions] {
+    visibility: hidden;
   }
 }
 

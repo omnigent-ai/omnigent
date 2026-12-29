@@ -69,8 +69,8 @@ def test_codex_working_indicator_survives_server_restart(
     expect(working).to_be_visible(timeout=_TIMEOUT_MS)
     requests = session.sidecar.requests(min_count=1, timeout_ms=30_000)
     assert any(_PROMPT in str(request["body"]["input"]) for request in requests)
-    sleep_call = page.locator(f'button[title="{_SLEEP_COMMAND}"]').first
-    expect(sleep_call.locator(".animate-spin")).to_be_visible(timeout=_TIMEOUT_MS)
+    page.get_by_role("button", name="Running 1 command", exact=True).click(timeout=_TIMEOUT_MS)
+    expect(page.get_by_title(_SLEEP_COMMAND, exact=True).first).to_be_visible(timeout=_TIMEOUT_MS)
 
     # Recycle the server process only. The runner, Codex app-server, and its
     # long-running shell call survive, matching a production App restart.
