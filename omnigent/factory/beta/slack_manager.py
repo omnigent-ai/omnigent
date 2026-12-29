@@ -36,12 +36,13 @@ from omnigent.factory.beta.slack_recovery import (
 from omnigent.factory.beta.watcher_health import (
     INITIALIZING_FIELD,
     START_FAILURE_FIELD,
+    WatcherHealth,
+    run_refusal,
     start_failed_reason,
-    start_failure,
     watcher_health,
-    watcher_matches,
     watcher_session_usable,
 )
+from omnigent.factory.beta.watcher_ownership import is_current_watcher, watcher_owned
 from omnigent.factory.managed_tasks import (
     SLACK,
     ConnectionProvider,
@@ -171,8 +172,6 @@ def manager_state(
     lead_started: bool | None = None,
 ) -> str:
     """Report the watcher's state; one that differs from its canonical form needs Repair."""
-    from omnigent.factory.beta.watcher_ownership import watcher_owned
-
     if binding.get("manager_state") == "needs_repair":
         return "needs_repair"
     tasks = factory.slack_manager_tasks()
@@ -182,8 +181,6 @@ def manager_state(
         else None
     )
     payload: dict[str, Any] = binding
-    source = None
-    shared = usable = False
     # The binding in hand names the owner, so another account's task costs no document read.
     if task is not None and watcher_owned(SLACK, binding, task):
         saved = factory.beta.get_doc_after_gate(project.id, BINDING_KIND, binding["id"])
@@ -193,60 +190,66 @@ def manager_state(
         binding["desired_state"] = payload.get(
             "desired_state", "paused" if task.state == "paused" else "active"
         )
-        shared = has_scheduled_task_grants(factory.slack_manager_permissions, task.id)
-        conversations = factory.conversation_store
-        if conversations and task.session_id:
-            source = conversations.get_conversation(task.session_id)
-        usable = source is not None and _usable_manager_session(factory, task, source=source)
-    health = watcher_health(
-        SLACK,
+    health = _observed_health(
+        factory,
+        (project.id, binding["id"]),
         payload,
         task,
-        source,
-        target=WatcherTarget(project.id, binding["id"], "slack_binding"),
-        lead_started=lambda: (
-            manager_lead_started(factory, project) if lead_started is None else lead_started
-        ),
-        task_has_grants=shared,
-        session_usable=usable,
-        canonical=manager_configuration(project.id, binding["id"], binding["channel_id"]),
+        binding["channel_id"],
+        lambda: manager_lead_started(factory, project) if lead_started is None else lead_started,
     )
     if health.reason is not None:
         binding["manager_reason"] = health.reason
     return "active" if health.state == "healthy" else health.state
 
 
-def _manager_sharing_problem(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
-    if has_scheduled_task_grants(factory.slack_manager_permissions, task.id):
-        return "This watcher is shared; use Connections to repair it."
-    return None
+def _observed_health(
+    factory: FactoryRuntime,
+    target: tuple[str, str],
+    payload: dict[str, Any],
+    task: ScheduledTask | None,
+    channel_id: str,
+    lead_started: Callable[[], bool],
+) -> WatcherHealth:
+    """Read an owned watcher's grants and session, then judge it against *payload*."""
+    source = None
+    shared = usable = False
+    if task is not None and watcher_owned(SLACK, payload, task):
+        shared = has_scheduled_task_grants(factory.slack_manager_permissions, task.id)
+        conversations = factory.conversation_store
+        if conversations and task.session_id:
+            source = conversations.get_conversation(task.session_id)
+        usable = source is not None and _usable_manager_session(factory, task, source=source)
+    return watcher_health(
+        SLACK,
+        payload,
+        task,
+        source,
+        target=WatcherTarget(*target, "slack_binding"),
+        lead_started=lead_started,
+        task_has_grants=shared,
+        session_usable=usable,
+        canonical=manager_configuration(*target, channel_id),
+    )
 
 
 def _binding_problem(
     factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any], target: tuple[str, str]
 ) -> str | None:
-    if payload.get("manager_task_id") != task.id:
+    if not is_current_watcher(SLACK, payload, task):
         return "This watcher is no longer current; polling is stopped."
+    # A paused link's task is refused before any read.
     if payload.get("desired_state", "active") != "active":
-        return "This Slack link is paused in Connections."
-    if (
-        payload.get("created_manager_task_id") != task.id
-        or not isinstance(payload.get("channel_id"), str)
-        or not watcher_matches(
-            task,
-            WatcherTarget(*target, "slack_binding"),
-            canonical=manager_configuration(*target, payload["channel_id"]),
-        )
-    ):
-        return "Use Connections to repair this Slack watcher."
-    problem = _manager_sharing_problem(factory, task)
-    if problem is not None:
-        return problem
-    if _usable_manager_session(factory, task):
-        return None
-    if _initializing_first_start(task, payload):
-        return _first_start_refusal(factory, task)
-    return "Use Connections to repair this Slack watcher's private session."
+        return run_refusal(SLACK, WatcherHealth("paused"))
+    channel_id = payload.get("channel_id")
+    if not isinstance(channel_id, str):
+        return run_refusal(SLACK, WatcherHealth("needs_repair"))
+    # Firing doesn't wait for the Lead, so its check is skipped.
+    health = _observed_health(factory, target, payload, task, channel_id, lambda: True)
+    if health.state == "starting":
+        # A failed start's session is capped by the fire's own read of its attempts.
+        return _first_start_refusal(factory, task) if task.session_id is None else None
+    return run_refusal(SLACK, health)
 
 
 def first_start_marker(
@@ -281,23 +284,15 @@ def _first_start_refusal(factory: FactoryRuntime, task: ScheduledTask) -> str | 
     return start_failed_reason(SLACK, reason)
 
 
-def _initializing_first_start(task: ScheduledTask, payload: dict[str, Any]) -> bool:
-    """Whether *task* is the marked watcher whose first fire may create its session."""
-    return task.session_id is None and payload.get(INITIALIZING_FIELD) == task.id
-
-
 def pause_unbound_manager(
     factory: FactoryRuntime,
     tasks: ScheduledTaskStore,
     task: ScheduledTask,
     target: tuple[str, str],
     *,
-    loaded: dict[str, Any] | None = None,
+    binding: dict[str, Any] | None,
 ) -> str | None:
-    """Classify a binding without writing it; guard any task pause against owner edits.
-
-    *loaded* receives the binding payload this check already read, so no second read is needed.
-    """
+    """Classify the caller's *binding* payload read; guard any task pause against owner edits."""
     if not factory.enabled_for(task.user_id):
         return "Factory is disabled for this owner; this run was skipped."
     if is_rule_watcher(task.prompt):
@@ -306,32 +301,16 @@ def pause_unbound_manager(
     project_id, binding_id = target
     project = factory.project(project_id, refresh_gate=False)
     reason = "The Slack link or its project is no longer available; the manager is paused."
-    if (
-        project is not None
-        and factory_enabled(project.config)
-        and owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
-    ):
-        if not factory.beta_ready():
-            raise OmnigentError(
-                "Slack manager storage is temporarily unavailable", code=ErrorCode.CONFLICT
-            )
-        binding = factory.beta.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
-        if loaded is not None and binding is not None:
-            loaded["binding"] = binding.payload
-
-        if binding is not None and binding.payload.get("v") == 1:
-            generated = (
-                binding.payload.get("manager_task_id")
-                == binding.payload.get("created_manager_task_id")
-                == task.id
-            )
-            if generated and binding.payload.get("manager_operation") is not None:
+    if project is not None and factory_enabled(project.config):
+        if binding is not None and binding.get("v") == 1:
+            generated = is_current_watcher(SLACK, binding, task)
+            if generated and binding.get("manager_operation") is not None:
                 return "The Slack link is being changed; polling is held."
-            problem = _binding_problem(factory, task, binding.payload, target)
+            problem = _binding_problem(factory, task, binding, target)
             if problem is None:
                 return None
             # Settings already applies Pause. A stale read must not undo a newer Resume.
-            if not generated or binding.payload.get("desired_state", "active") == "active":
+            if not generated or binding.get("desired_state", "active") == "active":
 
                 def recheck(current: ScheduledTask) -> None:
                     latest = factory.beta.get_doc_after_gate(
@@ -340,11 +319,7 @@ def pause_unbound_manager(
                     if latest is None:
                         return
                     payload = latest.payload
-                    current_generated = (
-                        payload.get("manager_task_id")
-                        == payload.get("created_manager_task_id")
-                        == current.id
-                    )
+                    current_generated = is_current_watcher(SLACK, payload, current)
                     if payload.get("v") != 1 or (
                         current_generated
                         and (
@@ -817,9 +792,11 @@ def synchronize_manager_state(
         if factory_target(task.prompt) != target:
             return payload
         state = "paused" if payload.get("desired_state", "active") != "active" else "active"
+        # Resume only a watcher that could fire once it is active.
         if state == "active" and (
             (payload.get("manager_operation") is not None and not prepared)
-            or not _may_run(factory, task, payload)
+            or _binding_problem(factory, replace(task, state="active"), payload, target)
+            is not None
         ):
             return payload
         # Even an unchanged Resume must serialize with a fire-time refusal's pause.
@@ -843,14 +820,6 @@ def synchronize_manager_state(
         ):
             return latest.payload
     raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
-
-
-def _may_run(factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any]) -> bool:
-    """A usable session, or a marked first start that has not used up its attempts."""
-    if _initializing_first_start(task, payload):
-        failed = start_failure(payload, task) is not None
-        return not failed and _first_start_refusal(factory, task) is None
-    return _usable_manager_session(factory, task)
 
 
 def ensure_manager(
