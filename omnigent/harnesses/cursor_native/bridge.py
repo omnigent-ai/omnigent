@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -754,7 +755,13 @@ def _submit_needle(content: str) -> str:
     return stripped[:24] if len(stripped) >= 4 else ""
 
 
-def _settle_pane(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
+def _settle_pane(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    timeout_s: float,
+    draft_needles: tuple[str, ...] = (),
+) -> None:
     """Best-effort wait until the Cursor input box is ready to receive a paste.
 
     Accepts the first-run "Trust this workspace" modal (sends ``a`` at most once)
@@ -767,6 +774,10 @@ def _settle_pane(socket_path: str, tmux_target: str, *, timeout_s: float) -> Non
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
         if any(marker in pane for marker in _IDLE_MARKERS):
+            return
+        # A draft hides the placeholder, but the draft left by a withheld send, or
+        # the composer's footer, shows the input box is up.
+        if any(needle in pane for needle in draft_needles) or _composer_footer_shown(pane):
             return
         # One-shot, only when no input marker is up (so a later transcript that
         # merely echoes the phrase can't spray repeated keystrokes into the TUI).
@@ -809,6 +820,134 @@ def _clear_composer(socket_path: str, tmux_target: str) -> None:
         previous = current
 
 
+class CursorApprovalPendingError(RuntimeError):
+    """Cursor is showing a tool-approval prompt, so a message may not be typed or submitted."""
+
+
+# How far up from the bottom of the pane a live approval prompt can be.
+_APPROVAL_TAIL_LINES = 15
+# Rows from the prompt's accept option to its decline option, e.g. ``→ Run (once) (y)``,
+# ``Run Everything (shift+tab)``, ``Skip (esc or n)``.
+_APPROVAL_OPTION_ROWS = 4
+# The accept key Cursor shows on the prompt's accept option. Keep in sync with
+# permissions._ACCEPT_KEY_HINT_RE, which this module can't import: permissions imports
+# the bridge.
+_ACCEPT_KEY_HINT_RE = re.compile(r"\(\s*y\s*(?:/[^)\n]*)?\)", re.IGNORECASE)
+# The decline key on the prompt's decline option, e.g. ``Skip (esc or n)``, ``Keep (n)``
+# or ``Reject & propose changes (esc or n or p)``. Ordinary output and drafts rarely end
+# a row with it, unlike ``(y)``.
+_DECLINE_KEY_HINT_RE = re.compile(
+    r"\(\s*(?:esc|n)(?:\s+or\s+(?:esc|n|p))*\s*\)[\s│|]*$", re.IGNORECASE
+)
+# Cursor's footer, the model and context row (``Auto · 12%``) over the workspace row
+# (``~/repo · main``). Cursor draws it only under the composer, never under a prompt.
+_FOOTER_STATUS_RE = re.compile(r"\s·\s\d{1,3}(?:\.\d+)?%(?:\s|$)")
+_FOOTER_LOCATION_RE = re.compile(r"^\s*[~/][^\s·]*(?:\s·\s[^\s·]+){0,2}\s*$")
+# Re-reads of a blank capture, which a single tmux error or timeout produces.
+_BLANK_CAPTURE_RETRIES = 2
+_DRAFT_TAIL_NEEDLE_CHARS = 16
+# A key hint ending a row, e.g. ``(y)``, ``(tab)``, ``(shift+tab)`` or ``(esc or n)``. A live
+# prompt's option rows, including those below its decline option, end with one, so such a
+# row is no evidence of a draft even when it contains the draft's text.
+_OPTION_KEY_HINT_RE = re.compile(
+    r"\(\s*(?:shift\+tab|tab|enter|esc|y|n|p)(?:\s*(?:/|or)\s*[^)\n]*)?\s*\)[\s│|]*$",
+    re.IGNORECASE,
+)
+# A needle shorter than this is matched only as the whole composer row: as a substring it
+# would match unrelated rows.
+_MIN_DRAFT_SUBSTRING_CHARS = 4
+# What Cursor draws around the composer's text.
+_COMPOSER_CHROME = " \t│|>→"
+# Needles of a message pasted but not submitted, by bridge dir: the draft stays in the
+# composer, and the next send must recognise it to clear it.
+_WITHHELD_DRAFTS: dict[str, tuple[str, ...]] = {}
+
+
+def _draft_needles(content: str) -> tuple[str, ...]:
+    """Substrings of *content* that show it is sitting in the composer: its start and end."""
+    needles = [_submit_needle(content)]
+    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    if lines:
+        needles.append(lines[-1][-_DRAFT_TAIL_NEEDLE_CHARS:])
+    return tuple(dict.fromkeys(needle for needle in needles if needle))
+
+
+def _draft_row(line: str, draft_needles: tuple[str, ...]) -> bool:
+    """Return whether *line* is the composer showing a draft that matches *draft_needles*."""
+    if _OPTION_KEY_HINT_RE.search(line):
+        return False
+    text = line.strip(_COMPOSER_CHROME)
+    return any(
+        needle in line if len(needle) >= _MIN_DRAFT_SUBSTRING_CHARS else text == needle
+        for needle in draft_needles
+    )
+
+
+def _tail_rows(pane: str) -> list[str]:
+    return [line for line in pane.splitlines() if line.strip()][-_APPROVAL_TAIL_LINES:]
+
+
+def _composer_footer_at(lines: list[str], index: int) -> bool:
+    """Return whether ``lines[index]`` is the bottom row of Cursor's composer footer."""
+    return index > 0 and bool(
+        _FOOTER_LOCATION_RE.match(lines[index]) and _FOOTER_STATUS_RE.search(lines[index - 1])
+    )
+
+
+def _composer_footer_shown(pane: str) -> bool:
+    lines = _tail_rows(pane)
+    return any(_composer_footer_at(lines, index) for index in range(len(lines)))
+
+
+def _approval_prompt_pending(pane: str, *, draft_needles: tuple[str, ...] = ()) -> bool:
+    """Return whether Cursor's tool-approval prompt is the bottom-most thing in *pane*.
+
+    The prompt takes Enter as its highlighted option, so a message submitted while it
+    waits would approve the tool call for whoever sent it. A prompt is an accept-key row
+    with the decline-key row at or just below it. The prompt replaces the composer and
+    its footer, so either below it (the footer, the idle placeholder, or a draft matching
+    *draft_needles*) means the prompt was answered and is scrollback. The footer is below
+    any draft, so a draft that itself shows both key hints is not taken for a prompt. A
+    row ending in a key hint is an option row, so a draft matching it is not taken for
+    the composer.
+    """
+    lines = _tail_rows(pane)
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        if _composer_footer_at(lines, index):
+            return False
+        if _DECLINE_KEY_HINT_RE.search(line) and any(
+            _ACCEPT_KEY_HINT_RE.search(row)
+            for row in lines[max(0, index - _APPROVAL_OPTION_ROWS + 1) : index + 1]
+        ):
+            return True
+        if any(marker in line for marker in _IDLE_MARKERS):
+            return False
+        if _draft_row(line, draft_needles):
+            return False
+    return False
+
+
+def _refuse_while_approval_pending(
+    socket_path: str, tmux_target: str, *, draft_needles: tuple[str, ...]
+) -> None:
+    pane = _capture_pane(socket_path, tmux_target)
+    # A live TUI pane is never blank, so a blank capture failed: it can't show the
+    # prompt is absent. Read again in case the failure was transient.
+    for _ in range(_BLANK_CAPTURE_RETRIES):
+        if pane.strip():
+            break
+        time.sleep(_POLL_INTERVAL_S)
+        pane = _capture_pane(socket_path, tmux_target)
+    if not pane.strip():
+        raise RuntimeError("cursor's terminal could not be read, so the message was not sent")
+    if _approval_prompt_pending(pane, draft_needles=draft_needles):
+        raise CursorApprovalPendingError(
+            "cursor is showing a tool-approval prompt, so the message was not sent; "
+            "answer the prompt, then send the message again"
+        )
+
+
 def inject_user_message(
     bridge_dir: Path,
     *,
@@ -826,6 +965,8 @@ def inject_user_message(
     :param timeout_s: Per-readiness-gate timeout.
     :raises RuntimeError: If the tmux target is never advertised or a tmux
         command fails.
+    :raises CursorApprovalPendingError: If Cursor is showing a tool-approval
+        prompt; a draft already pasted is cleared by the next send.
     """
     if not content:
         raise RuntimeError("cursor-native injection requires non-empty content")
@@ -839,10 +980,13 @@ def inject_user_message(
         raise RuntimeError(
             "cursor terminal is no longer running (the TUI exited); restart the session"
         )
-    _settle_pane(socket_path, tmux_target, timeout_s=timeout_s)
+    withheld = _WITHHELD_DRAFTS.get(str(bridge_dir), ())
+    _settle_pane(socket_path, tmux_target, timeout_s=timeout_s, draft_needles=withheld)
+    _refuse_while_approval_pending(socket_path, tmux_target, draft_needles=withheld)
     # Clear any leftover draft (e.g. the prompt cursor-agent restores into the
     # composer after a cancelled turn) so it can't prepend the new message.
     _clear_composer(socket_path, tmux_target)
+    _WITHHELD_DRAFTS.pop(str(bridge_dir), None)
     with tempfile.NamedTemporaryFile(
         dir=bridge_dir, prefix="paste_", suffix=".bin", delete=False
     ) as paste_file:
@@ -876,6 +1020,14 @@ def inject_user_message(
                 break
             time.sleep(_POLL_INTERVAL_S)
     time.sleep(_PASTE_SETTLE_S)
+    # A prompt drawn since the check above would take the Enter as its answer. The
+    # pasted text still at the bottom is the composer, so the prompt has not replaced it.
+    pasted = _draft_needles(content)
+    try:
+        _refuse_while_approval_pending(socket_path, tmux_target, draft_needles=pasted)
+    except RuntimeError:
+        _WITHHELD_DRAFTS[str(bridge_dir)] = pasted
+        raise
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
 
 
