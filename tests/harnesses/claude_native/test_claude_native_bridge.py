@@ -9448,6 +9448,32 @@ async def test_serve_mcp_survives_handler_exception_and_keeps_serving(
         terminate_process(proc, timeout_s=5)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux can resize a pipe")
+def test_large_mcp_message_reaches_the_pipe_in_one_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Some Codex versions lose a message that they read in more than one piece."""
+    writes: list[int] = []
+
+    class _RecordingPipe(io.FileIO):
+        def write(self, data: Any) -> int | None:
+            written = super().write(data)
+            if len(data):
+                writes.append(written or 0)
+            return written
+
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    payload = {"jsonrpc": "2.0", "id": 1, "result": "x" * 200_000}
+    with (
+        os.fdopen(read_fd, "rb"),
+        io.TextIOWrapper(io.BufferedWriter(_RecordingPipe(write_fd, "w"))) as stdout,
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(claude_native_bridge.sys, "stdout", stdout)
+        claude_native_bridge._write_jsonrpc(payload, threading.Lock())
+
+    assert writes == [len(json.dumps(payload, separators=(",", ":"))) + 1]
+
+
 @pytest.mark.parametrize("concurrent_method", ["ping", "tools/call"])
 def test_serve_mcp_answers_while_relay_call_is_blocked(
     tmp_path: Path,

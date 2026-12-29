@@ -13475,6 +13475,26 @@ def _empty_object_schema() -> _JsonObject:
     return {"type": "object", "properties": {}}
 
 
+def _fit_stdout_pipe(size: int) -> None:
+    """
+    Grow a Linux stdout pipe so one message of *size* bytes fits in it.
+
+    Some Codex versions lose a message that they read in more than one piece,
+    and a full tool list is larger than the default 64 KiB pipe.
+
+    :param size: Encoded message size in bytes.
+    :returns: None.
+    """
+    if sys.platform != "linux":
+        return
+    import fcntl
+
+    with contextlib.suppress(OSError, ValueError):
+        stdout_fd = sys.stdout.fileno()
+        if fcntl.fcntl(stdout_fd, fcntl.F_GETPIPE_SZ) < size:
+            fcntl.fcntl(stdout_fd, fcntl.F_SETPIPE_SZ, size)
+
+
 def _write_jsonrpc(
     payload: _JsonObject,
     stdout_lock: threading.Lock,
@@ -13497,7 +13517,9 @@ def _write_jsonrpc(
             sys.stdout.buffer.write(encoded)
             sys.stdout.buffer.flush()
         else:
-            print(raw, flush=True)
+            line = raw + "\n"
+            _fit_stdout_pipe(len(line.encode("utf-8")))
+            print(line, end="", flush=True)
 
 
 def _model_from_transcript_entry(entry: _JsonObject) -> str | None:
