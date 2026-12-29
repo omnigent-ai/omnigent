@@ -392,6 +392,11 @@ def local_url_has_foreign_listener(server_url: str) -> bool:
     port = urlsplit(server_url).port
     if port is None:
         return False
+    if sys.platform == "win32":
+        pids = _windows_loopback_listener_pids(port)
+        if pids is None:
+            return True
+        return bool(pids) and _windows_listener_ownership(port) is not True
     uids = _loopback_listener_uids(port)
     if uids is None:
         return True
@@ -621,6 +626,22 @@ def _windows_listener_ownership(port: int) -> bool | None:
     except psutil.Error:
         return None
     return owners == {current_user}
+
+
+def windows_loopback_listener_is_ours(port: int) -> bool:
+    """Whether the listener that answers on ``127.0.0.1:port`` runs as this Windows user.
+
+    A port picked and released before the child binds it can be taken by another local
+    user in between, so a just-started server is trusted only once its listener is ours.
+
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: ``True`` when every listener on the port is ours, or the owner check is off
+        (``OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0``); ``False`` when a listener is another
+        user's, nothing listens, or an owner can't be read.
+    """
+    if os.environ.get(_REUSE_OWNER_CHECK_ENV_VAR, "1").strip() == "0":
+        return True
+    return _windows_listener_ownership(port) is True
 
 
 def _pid_listens_on_port(pid: int, port: int) -> bool | None:

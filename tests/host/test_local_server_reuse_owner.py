@@ -874,3 +874,62 @@ def test_recorded_server_match_is_loopback_host_and_pidfile_port(
 
 def test_no_pidfile_records_no_server(pidfile) -> None:
     assert local_server.local_url_is_recorded_server("http://127.0.0.1:6767") is False
+
+
+@pytest.mark.parametrize(
+    ("connections", "owners", "flagged"),
+    [
+        ([_listen("127.0.0.1", 6767, 5151)], {5151: "CORP\\other"}, True),
+        ([_listen("127.0.0.1", 6767, 5151)], {}, True),
+        (None, {}, True),
+        ([_listen("127.0.0.1", 6767, 4242)], {4242: _ME}, False),
+        ([], {}, False),
+    ],
+    ids=["another-user", "owner-unreadable", "table-unreadable", "ours", "nothing-listens"],
+)
+def test_windows_daemon_url_listener_owner_is_checked(
+    fake_windows, connections, owners, flagged
+) -> None:
+    fake_windows(connections, owners)
+    assert local_server.local_url_has_foreign_listener("http://127.0.0.1:6767") is flagged
+
+
+def test_windows_started_server_listener_must_be_ours(
+    fake_windows, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_windows([_listen("127.0.0.1", 6767, 4242)], {4242: _ME})
+    assert local_server.windows_loopback_listener_is_ours(6767)
+    fake_windows([_listen("127.0.0.1", 6767, 5151)], {5151: "CORP\\other"})
+    assert not local_server.windows_loopback_listener_is_ours(6767)
+    fake_windows([], {})
+    assert not local_server.windows_loopback_listener_is_ours(6767)
+    monkeypatch.setenv(local_server._REUSE_OWNER_CHECK_ENV_VAR, "0")
+    assert local_server.windows_loopback_listener_is_ours(6767)
+
+
+def test_windows_runner_tunnel_checks_the_recorded_server(
+    pidfile, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A Windows runner reconnecting to the recorded server's port checks who listens there.
+    monkeypatch.setattr(serve.sys, "platform", "win32")
+    pidfile(4242, 6767)
+    assert serve._targets_recorded_local_server("http://127.0.0.1:6767") is True
+
+
+@pytest.mark.parametrize("ours", [True, False])
+def test_windows_wait_for_server_trusts_only_our_listener(
+    monkeypatch: pytest.MonkeyPatch, ours: bool
+) -> None:
+    import click
+
+    from omnigent import chat
+
+    monkeypatch.setattr(chat.sys, "platform", "win32")
+    monkeypatch.setattr(chat, "_server_get", lambda url, timeout: SimpleNamespace(status_code=200))
+    monkeypatch.setattr(local_server, "windows_loopback_listener_is_ours", lambda port: ours)
+    server = SimpleNamespace(proc=SimpleNamespace(poll=lambda: None), runner_id=None)
+    if ours:
+        chat._wait_for_server(6767, server, timeout=1.0)
+    else:
+        with pytest.raises(click.ClickException, match="not held by a process of yours"):
+            chat._wait_for_server(6767, server, timeout=1.0)

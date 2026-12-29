@@ -285,13 +285,12 @@ def _targets_recorded_local_server(server_url: str) -> bool:
     The upgrade carries the runner's bearer and binding token. If that server exited and another
     user took its port, connecting would hand both to them, so connects to it check the listener's
     owner. Other loopback servers (a Docker-published port, a shared server under a service
-    account) and remote servers connect as before, as do Windows runners, which have no listener
-    owner to read.
+    account) and remote servers connect as before.
 
     :param server_url: The runner's server URL, e.g. ``"http://127.0.0.1:6767"``.
     :returns: ``True`` when connects must check the listener's owner.
     """
-    if sys.platform == "win32" or not _is_loopback_url(server_url):
+    if not _is_loopback_url(server_url):
         return False
     from omnigent.host.local_server import local_url_is_recorded_server
 

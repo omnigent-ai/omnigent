@@ -4230,6 +4230,15 @@ def _wait_for_server(port: int, server: LocalServer, timeout: float = 45.0) -> N
         try:
             resp = _server_get(f"{base_url}/health", timeout=2.0)
             if resp.status_code == 200:
+                if sys.platform == "win32":
+                    from omnigent.host.local_server import windows_loopback_listener_is_ours
+
+                    # The port was picked free, not held: refuse a server another user started.
+                    if not windows_loopback_listener_is_ours(port):
+                        raise click.ClickException(
+                            f"Port {port} is not held by a process of yours; "
+                            "not connecting to the server on it."
+                        )
                 runner_id = server.runner_id
                 if runner_id is None:
                     return
