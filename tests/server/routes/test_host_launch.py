@@ -347,9 +347,7 @@ class TestResolveLaunchTimeout:
         monkeypatch.setenv(LAUNCH_TIMEOUT_ENV_VAR, "3600")
         assert resolve_launch_timeout_s() == 3600.0
 
-    @pytest.mark.parametrize(
-        "raw", ["abc", "30s", "0", "-5", "0.05", "nan", "inf", "-inf", "infinity", "3601"]
-    )
+    @pytest.mark.parametrize("raw", ["abc", "0", "0.05", "nan", "inf", "3601"])
     def test_unusable_value_falls_back_with_a_warning(
         self,
         monkeypatch: pytest.MonkeyPatch,

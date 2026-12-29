@@ -68,6 +68,20 @@ def active_automation_project(factory: Any, source: Conversation, project: Any =
     return project if project is not None and factory.project_active(project) else None
 
 
+def role_automation_default_project(
+    source: Conversation, arguments: Mapping[str, Any], active_project: Callable[[], Any]
+) -> str | None:
+    """A Factory role's create without a project files its runs into the role's project."""
+    from omnigent.entities.scheduled_task import create_uses_default_automation_project
+
+    if not source.labels.get(PROJECT_IDENTITY_LABEL_KEY):
+        return None
+    if not create_uses_default_automation_project(arguments):
+        return None
+    project = active_project()
+    return project.id if project is not None else None
+
+
 def automation_level_cap(
     source: Conversation, actor: Mapping[str, str] | None = None
 ) -> int | None:
