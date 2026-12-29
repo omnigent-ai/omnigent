@@ -90,8 +90,22 @@ async def test_create_can_attach_an_external_link_without_changing_ordinary_tick
     events = (await call("GET", f"/{created['id']}/events"))["data"]
     assert [event["kind"] for event in events] == ["created", "output"]
     assert events[1]["payload"] == {"type": "link", "url": url, "ticket_owner_id": ALICE}
+    assert (await call("GET", f"/{created['id']}/pull-requests"))["data"] == []
     repeated = await call("POST", title="Linked work", external_ref=url)
     assert repeated["id"] != created["id"]
+    # A pull request keeps its link and also lists as one, on a known or an enterprise host.
+    for pull_request, canonical in (
+        ("https://github.com/Example/Repo/pull/7/files", "https://github.com/example/repo/pull/7"),
+        ("https://ghe.example.com/org/repo/pull/123", "https://ghe.example.com/org/repo/pull/123"),
+    ):
+        linked = await call("POST", title="Linked fix", external_ref=pull_request, user=agent)
+        outputs = (await call("GET", f"/{linked['id']}/events"))["data"][1:]
+        assert [(output["payload"]["type"], output["payload"]["url"]) for output in outputs] == [
+            ("link", pull_request),
+            ("pull_request", canonical),
+        ]
+        listed = await call("GET", f"/{linked['id']}/pull-requests")
+        assert listed["data"] == [{"url": canonical}]
 
     ordinary = await call("POST", title="Ordinary work")
     plain = (await call("GET", f"/{ordinary['id']}/events"))["data"]
