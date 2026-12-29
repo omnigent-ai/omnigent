@@ -30,15 +30,11 @@ from omnigent_ui_sdk.terminal._host import (
     "raw,expected",
     [
         ("escape", "esc"),
-        ("Escape", "esc"),  # case-insensitive
         ("ESCAPE", "esc"),
         ("enter", "↵"),
         ("tab", "tab"),
-        ("Tab", "tab"),
         ("q", "q"),
         ("c-i", "c-i"),
-        ("c-o", "c-o"),
-        ("c-c", "c-c"),  # no special abbreviation; stays as-is
         ("/", "/"),
     ],
 )

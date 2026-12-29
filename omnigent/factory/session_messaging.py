@@ -11,6 +11,7 @@ from omnigent.factory.instructions import fenced_data
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
+    from omnigent.factory.connection_deliveries import ConnectionDelivery
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
@@ -22,6 +23,8 @@ MANAGER_TARGET_LABEL = "omnigent.factory_slack_target"
 class ForwardingDestination:
     session_id: str
     context: str
+    #: What the forward's connection-delivery notice names.
+    delivery: ConnectionDelivery | None = None
 
 
 def forwarding_destination(
@@ -48,14 +51,14 @@ def forwarding_context(
     target_id: str,
     *,
     input_available: bool = True,
-) -> str | None:
+) -> ForwardingDestination | None:
     """Validate a concrete destination after the messaging path resolves its alias."""
     destination = forwarding_destination(factory, tasks, source, input_available=input_available)
     if destination is None:
         return None
     if destination.session_id != target_id:
         raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
-    return destination.context
+    return destination
 
 
 def link_context(project_id: str, binding_id: str, channel_id: str) -> str:

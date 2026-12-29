@@ -13,6 +13,7 @@ import {
   type TicketGroup,
 } from "@/lib/factoryApi";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { serveFactoryHttp } from "@/test/factoryHttp";
 
 const PROJECT = "0123456789abcdef0123456789abcdef";
 const VIEWER = "viewer@example.test";
@@ -27,7 +28,7 @@ const settings: FactorySettings = {
   ticket_filter_groups: ["owner", "kind", "assignee", "label"],
 };
 
-function Board({ settings: currentSettings }: { settings: FactorySettings }) {
+function Board({ settings: currentSettings, kind }: { settings: FactorySettings; kind?: string }) {
   const [group, setGroup] = useState<TicketGroup | null>(null);
   const settingsQuery = useQuery({
     queryKey: factoryKeys.settings(PROJECT),
@@ -45,7 +46,7 @@ function Board({ settings: currentSettings }: { settings: FactorySettings }) {
       {group && groups.includes(group) && (
         <FactoryTicketGroups
           key={group}
-          actions={actions}
+          actions={kind === undefined ? actions : { kind }}
           viewerId={VIEWER}
           projectId={PROJECT}
           projectName="Synthetic"
@@ -65,6 +66,20 @@ function Board({ settings: currentSettings }: { settings: FactorySettings }) {
   );
 }
 
+function mount(currentSettings: FactorySettings, kind?: string) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <MemoryRouter>
+      <TooltipProvider>
+        <QueryClientProvider client={client}>
+          <Board settings={currentSettings} kind={kind} />
+        </QueryClientProvider>
+      </TooltipProvider>
+    </MemoryRouter>,
+  );
+  return client;
+}
+
 afterEach(() => vi.unstubAllGlobals());
 
 it.each(["supported", "unmarked", "wrong-group", "wrong-value", "lanes422", "counts422"])(
@@ -81,8 +96,7 @@ it.each(["supported", "unmarked", "wrong-group", "wrong-value", "lanes422", "cou
         kind: () => "bug",
       },
     ];
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-      const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
+    serveFactoryHttp(async (url) => {
       const group = url.searchParams.get("group");
       if (url.pathname.endsWith("/factory"))
         return Response.json({ ...settings, ticket_filter_groups: ["owner"] });
@@ -141,17 +155,7 @@ it.each(["supported", "unmarked", "wrong-group", "wrong-value", "lanes422", "cou
         });
       throw new Error(`Unexpected request: ${url.pathname}`);
     });
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const view = (value: FactorySettings) => (
-      <MemoryRouter>
-        <TooltipProvider>
-          <QueryClientProvider client={client}>
-            <Board settings={value} />
-          </QueryClientProvider>
-        </TooltipProvider>
-      </MemoryRouter>
-    );
-    render(view(settings));
+    const client = mount(settings);
     const choose = async (label: string, option: string) => {
       fireEvent.pointerDown(screen.getByRole("button", { name: label }), {
         button: 0,
@@ -198,6 +202,48 @@ it.each(["supported", "unmarked", "wrong-group", "wrong-value", "lanes422", "cou
     for (const name of ["Kind", "Assignee", "Label"])
       expect(screen.queryByRole("menuitemradio", { name })).toBeNull();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    client.clear();
+  },
+);
+
+it.each(["counts", "cell"])(
+  "detects a Kind refusal from %s without lane discovery",
+  async (refusedAt) => {
+    const requests = serveFactoryHttp((url) => {
+      if (url.pathname.endsWith("/factory"))
+        return Response.json({ ...settings, ticket_filter_groups: ["owner"] });
+      if (url.pathname.endsWith("/counts"))
+        return refusedAt === "counts"
+          ? Response.json({ detail: "unsupported kind" }, { status: 422 })
+          : Response.json({
+              group: "kind",
+              lanes: [{ value: "bug", stages: [{ id: "open", count: 1, more: false }] }],
+            });
+      if (url.pathname.endsWith("/tickets"))
+        return Response.json({ detail: "unsupported kind" }, { status: 409 });
+      if (url.pathname.endsWith("/lanes"))
+        return Response.json({
+          group: "kind",
+          lanes: [{ value: "bug" }],
+          has_more: false,
+          next_cursor: null,
+        });
+      throw new Error(`Unexpected request: ${url.pathname}`);
+    });
+    const client = mount(settings, "bug");
+    fireEvent.keyDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "Kind" }));
+    await waitFor(() =>
+      expect(requests.some((url) => url.pathname.endsWith("/counts"))).toBe(true),
+    );
+    await screen.findByRole("button", { name: "Group tickets into lanes" });
+    expect(screen.queryByTestId("factory-ticket-groups")).toBeNull();
+    expect(requests.filter((url) => url.pathname.endsWith("/lanes"))).toEqual([]);
+    expect(requests.filter((url) => url.pathname.endsWith("/factory"))).toHaveLength(1);
+    if (refusedAt === "cell")
+      expect(requests.filter((url) => url.pathname.endsWith("/tickets"))).toHaveLength(1);
     client.clear();
   },
 );
