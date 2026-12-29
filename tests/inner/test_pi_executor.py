@@ -790,11 +790,12 @@ def test_anthropic_only_family_routes_non_claude_model_to_anthropic_surface():
         pytest.param({"openai": "https://api.openai.example/v1"}, False, id="generic-openai-only"),
     ],
 )
-def test_anthropic_provider_disables_eager_tool_input_streaming_on_databricks(
+def test_anthropic_provider_sets_gateway_compat_only_on_databricks(
     monkeypatch: pytest.MonkeyPatch, base_urls: dict[str, str] | None, databricks: bool
 ) -> None:
-    # Databricks rejects Pi's per-tool eager_input_streaming field; generic
-    # vendors keep Pi's default, including an openai-only provider's unused entry.
+    # Databricks rejects Pi's per-tool eager_input_streaming field, and unlisted
+    # Claude models get native Pi's adaptive default there; generic vendors keep
+    # Pi's defaults, including an openai-only provider's unused entry.
     monkeypatch.setattr(
         "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
     )
@@ -804,7 +805,10 @@ def test_anthropic_provider_disables_eager_tool_input_streaming_on_databricks(
     result = _build_models_json(host, "tok", base_urls, model="claude-sonnet-4-6")
     provider = result["providers"]["databricks-anthropic"]
     if databricks:
-        assert provider["compat"] == {"supportsEagerToolInputStreaming": False}
+        assert provider["compat"] == {
+            "forceAdaptiveThinking": True,
+            "supportsEagerToolInputStreaming": False,
+        }
     else:
         assert "compat" not in provider
 
@@ -854,7 +858,10 @@ def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
         p["databricks-anthropic"]["baseUrl"]
         == "https://ws.cloud.databricks.com/ai-gateway/anthropic"
     )
-    assert p["databricks-anthropic"]["compat"] == {"supportsEagerToolInputStreaming": False}
+    assert p["databricks-anthropic"]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
 
 
 @pytest.mark.parametrize(

@@ -1056,8 +1056,15 @@ def _build_models_json(
                 "authHeader": True,
                 # The Databricks gateway rejects Pi's per-tool eager_input_streaming
                 # field, so Pi sends the fine-grained tool streaming beta header instead.
+                # As in native Pi, unlisted Claude models default to adaptive thinking;
+                # model-level flags win.
                 **(
-                    {"compat": {"supportsEagerToolInputStreaming": False}}
+                    {
+                        "compat": {
+                            "forceAdaptiveThinking": True,
+                            "supportsEagerToolInputStreaming": False,
+                        }
+                    }
                     if is_databricks_claude
                     else {}
                 ),
