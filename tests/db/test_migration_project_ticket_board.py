@@ -1,10 +1,4 @@
-"""The project ticket board tables migration (d708d1f74e10) and the models it must match.
-
-Checks both current schema paths (migrations through head and ORM metadata) for
-each table's columns, nullability, primary key, indexes and SQLite-family bounds,
-that there are no foreign keys (schema Rule R032) or SQL defaults, the MySQL
-column types, and the original table migration's downgrade contract.
-"""
+"""Guard board schema parity, value bounds and the historical downgrade contract."""
 
 from __future__ import annotations
 
@@ -72,6 +66,7 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("assignee_id", "BINARY(16)", True),
         ("kind", "VARCHAR(64)", True),
         ("number", "BIGINT", True),
+        ("priority", "SMALLINT", False),
     ],
     "project_ticket_events": [
         ("workspace_id", "BIGINT", False),
@@ -129,6 +124,14 @@ _INDEXES = {
     "project_tickets": {
         "ix_project_tickets_created": ["workspace_id", "project_id", "created_at", "id"],
         "ix_project_tickets_stage": ["workspace_id", "project_id", "stage_id", "created_at", "id"],
+        "ix_project_tickets_stage_priority": [
+            "workspace_id",
+            "project_id",
+            "stage_id",
+            "priority",
+            "created_at",
+            "id",
+        ],
         "ix_project_tickets_owner": [
             "workspace_id",
             "project_id",
@@ -221,14 +224,18 @@ def db_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine
 @pytest.mark.parametrize("table", list(_COLUMNS))
 @pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
 def test_columns_keys_and_indexes(db_engine: Engine, table: str) -> None:
-    """Columns in order with their nullability and no SQL defaults, the owner-first
+    """Columns in order with their nullability and compatibility defaults, the owner-first
     primary key, exactly the named non-unique indexes, and no foreign keys."""
     inspector = sa.inspect(db_engine)
     columns = inspector.get_columns(table)
     assert [(column["name"], column["nullable"]) for column in columns] == [
         (name, nullable) for name, _, nullable in _COLUMNS[table]
     ]
-    assert all(column["default"] is None for column in columns)
+    for column in columns:
+        if table == "project_tickets" and column["name"] == "priority":
+            assert str(column["default"]).split("::", 1)[0].strip("'()") == "0"
+        else:
+            assert column["default"] is None
     assert inspector.get_pk_constraint(table)["constrained_columns"] == _PRIMARY_KEYS[table]
     indexes = {index["name"]: index for index in inspector.get_indexes(table)}
     assert {name: index["column_names"] for name, index in indexes.items()} == _INDEXES[table]

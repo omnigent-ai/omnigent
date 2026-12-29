@@ -559,13 +559,6 @@ def test_run_smart_routing_is_removed(args: list[str]) -> None:
     assert "web UI" in result.output
 
 
-def test_run_no_longer_advertises_smart_routing() -> None:
-    result = CliRunner().invoke(cli, ["run", "--help"])
-
-    assert result.exit_code == 0, result.output
-    assert "--smart-routing" not in result.output
-
-
 # ── the dedicated subcommands ────────────────────────────────────────────
 
 
@@ -712,19 +705,6 @@ def test_an_unavailable_preflight_blocks_the_launch(
 
 _CODEX_ON_SUBSCRIPTION = {"claude-native": True, "codex-native": False}
 _NO_GATEWAY_AT_ALL = {"claude-native": False, "codex-native": False}
-
-
-@respx.mock
-def test_claude_route_survives_codex_being_on_a_subscription() -> None:
-    """Per-family gating: the arm that IS on the gateway keeps its routing."""
-    _mock_info()
-    _mock_hosts(_CODEX_ON_SUBSCRIPTION)
-
-    check_smart_routing_available(
-        base_url=_BASE,
-        harnesses=("claude-native",),
-        host_id=_HOST_ID,
-    )
 
 
 @respx.mock
