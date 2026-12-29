@@ -1236,6 +1236,8 @@ async def test_failed_pending_input_does_not_block_interrupted_turn_recovery(
         status="failed",
         created_at=item.created_at,
     )
+    # The interrupted turn starts after the earlier queued input already failed.
+    record_turn(recovery.store, session_id, "old", "turn-1", finished=False)
     restarted = restart_after_outage(recovery)
     try:
         await restarted.service.recover(recovery.connection, [])
@@ -1255,6 +1257,7 @@ async def test_cancelled_pending_input_does_not_block_interrupted_turn_recovery(
     cancelled_item = queue_input(recovery.store, session_id).model_copy(
         update={"status": "cancelled"}
     )
+    record_turn(recovery.store, session_id, "old", "turn-1", finished=False)
     monkeypatch.setattr(recovery.store, "list_pending_inputs", lambda _sid: [cancelled_item])
     restarted = restart_after_outage(recovery)
     try:
