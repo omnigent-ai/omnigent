@@ -219,7 +219,11 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
     listed = await _call(
         server, "sys_space_records", space_id=space_id, op="list", collection="cards"
     )
-    assert listed["items"] == [replaced]
+    # The note about who wrote the text comes once per answer, beside the records.
+    note = replaced["authors_note"]
+    record = {key: value for key, value in replaced.items() if key != "authors_note"}
+    assert record["authors"] == {"created_by": {"you": True}, "updated_by": {"you": True}}
+    assert listed["items"] == [record] and listed["authors_note"] == note
     fetched = await _call(
         server,
         "sys_space_records",
@@ -342,7 +346,7 @@ async def test_record_calls_follow_a_publish_made_meanwhile(server: httpx.AsyncC
         server, "sys_space_records", space_id=space_id, op="list", collection="cards"
     )
     assert published_second
-    assert page == {"items": [], "next_cursor": None}
+    assert page["items"] == [] and page["next_cursor"] is None
 
 
 @pytest.mark.parametrize(
