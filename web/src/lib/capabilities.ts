@@ -244,6 +244,13 @@ export interface ServerInfo {
    */
   comment_sharing_enabled: boolean;
   /**
+   * Whether a grantee may leave a session shared with them (revoke their own
+   * grant). Off where grants come from outside the server: the row menu greys
+   * an owner-only Delete instead, and the server refuses the revoke. Fails
+   * closed — Leave shows only when the server advertises it.
+   */
+  session_leave_enabled?: boolean;
+  /**
    * Installed omnigent server version (same value as ``/api/version``),
    * e.g. ``"0.3.0.dev0"``. Shown in the session info popover's version
    * footer. ``null`` only when the probe failed (the OFF sentinel) — a
@@ -974,6 +981,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         public_sharing_enabled: data.public_sharing_enabled !== false,
         public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
         comment_sharing_enabled: data.comment_sharing_enabled === true,
+        session_leave_enabled: data.session_leave_enabled === true,
         server_version: typeof data.server_version === "string" ? data.server_version : null,
         smart_routing_enabled: smartRoutingEnabled,
         smart_routing_sources: parseSmartRoutingSources(
