@@ -301,7 +301,8 @@ export function auditSettingsDomFindings({
     }
   }
 
-  // A runtime-choice marker names an overlay's option; on anything else it owns nothing.
+  // A runtime-choice marker names an overlay's option; on anything else it owns nothing. A native
+  // option, which takes no focus, is otherwise held to its owned select's choices here.
   for (const root of roots) {
     const choiceLike = `${RUNTIME_CHOICE}, ${OPTION}`;
     for (const element of [
@@ -310,7 +311,10 @@ export function auditSettingsDomFindings({
     ]) {
       // Interactive ones are checked with the other controls, before any other owner.
       if (element.matches(AUDITED)) continue;
-      const reason = runtimeOptionProblem(element, accessibleName(element), entryFor);
+      const name = accessibleName(element);
+      const runtimeOption = runtimeOptionProblem(element, name, entryFor);
+      const reason =
+        runtimeOption === undefined ? nativeOptionProblem(element, name, entryFor) : runtimeOption;
       if (reason) problem(`${describe(element)}: ${reason}`);
     }
   }
@@ -847,6 +851,38 @@ function runtimeChoiceProblem(
 }
 
 /**
+ * The part a native option's <select> is owned as, for an option inside it: a part's select is the
+ * list the part opens, since a native select has no overlay of its own. Null otherwise.
+ */
+function nativeSelectOwner(element: Element): string | null {
+  if (!element.matches("option")) return null;
+  const select = element.closest("select[data-settings-control]");
+  const control = select?.getAttribute("data-settings-control") ?? null;
+  return control !== null && parseControlId(control).part !== undefined ? control : null;
+}
+
+/**
+ * Why a native option isn't one of the choices of the control (a main control or a part) whose
+ * <select> holds it, as a list item in the overlay a control opens must be. Undefined outside an
+ * owned select.
+ */
+function nativeOptionProblem(
+  element: Element,
+  name: string,
+  entryFor: EntryLookup,
+): string | null | undefined {
+  if (!element.matches("option")) return undefined;
+  const owner = entryFor(
+    element.closest("select[data-settings-control]")?.getAttribute("data-settings-control") ?? null,
+  );
+  if (!owner?.entry) return undefined;
+  if (isPartChoice(owner.entry, owner.part, name)) return null;
+  return owner.part === undefined
+    ? `is a choice of ${owner.id} that its entry doesn't list`
+    : `is a choice of ${owner.id}:${owner.part} that its part doesn't list`;
+}
+
+/**
  * The runtime-choice contract for one element, before any other way to be owned: a marked
  * element must be a runtime choice of its nearest overlay, and any other option of an
  * overlay of runtime choices one of its fixed names. Undefined when the contract doesn't apply.
@@ -858,7 +894,7 @@ function runtimeOptionProblem(
 ): string | null | undefined {
   const overlay = entryFor(
     element.closest("[data-settings-overlay-owner]")?.getAttribute("data-settings-overlay-owner") ??
-      null,
+      nativeSelectOwner(element),
   );
   const marker = element.getAttribute("data-settings-runtime-choice");
   if (marker !== null) return runtimeChoiceProblem(element, name, marker, overlay);

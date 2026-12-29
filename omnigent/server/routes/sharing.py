@@ -34,7 +34,6 @@ from omnigent.server.sharing_settings import (
     PublicSharingMaxLevel,
     SiblingSessionDestinations,
     peer_session_messaging_available,
-    peer_session_messaging_enabled,
     write_default_public_sessions_override,
     write_peer_session_messaging_override,
     write_public_sharing_max_level_override,
@@ -96,10 +95,13 @@ def _state_response(request: Request) -> dict[str, Any]:
             getattr(state, "default_public_sessions_writable", False)
         ),
         "default_public_sessions_options": [p.value for p in DefaultPublicSessions],
-        "peer_session_messaging_enabled": peer_session_messaging_enabled(state.feature_flags),
-        "peer_session_messaging_editable": peer_session_messaging_available(state.feature_flags),
+        "peer_session_messaging_enabled": bool(state.peer_session_messaging()),
+        "peer_session_messaging_editable": peer_session_messaging_available(state.feature_flags)
+        and bool(getattr(state, "peer_session_messaging_writable", False)),
         "sibling_session_destinations": state.sibling_session_destinations().value,
-        "sibling_session_destinations_editable": True,
+        "sibling_session_destinations_editable": bool(
+            getattr(state, "sibling_session_destinations_writable", False)
+        ),
         "sibling_session_destinations_options": [p.value for p in SiblingSessionDestinations],
     }
 
@@ -235,8 +237,22 @@ def create_sharing_router(
                 "Messaging other sessions is disabled by this deployment.",
                 code=ErrorCode.FORBIDDEN,
             )
+        if body.peer_session_messaging is not None and not getattr(
+            state, "peer_session_messaging_writable", False
+        ):
+            raise OmnigentError(
+                "Messaging other sessions is managed by this deployment and cannot be "
+                "changed here.",
+                code=ErrorCode.FORBIDDEN,
+            )
         sibling_destinations: SiblingSessionDestinations | None = None
         if body.sibling_session_destinations is not None:
+            if not getattr(state, "sibling_session_destinations_writable", False):
+                raise OmnigentError(
+                    "Nested agent destinations are managed by this deployment and cannot be "
+                    "changed here.",
+                    code=ErrorCode.FORBIDDEN,
+                )
             try:
                 sibling_destinations = SiblingSessionDestinations(
                     body.sibling_session_destinations.strip().lower()

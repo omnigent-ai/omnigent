@@ -102,6 +102,8 @@ export function useFactoryProject(projectName: string): {
   permissionLevel: number | null;
   /** Review stage from the existing settings observer, withheld when access is refused. */
   reviewStage?: string | null;
+  /** Mandate from the same settings observer, withheld when access is refused. */
+  mandate?: string;
   canCreateSession: boolean;
   owner: boolean;
   pending: boolean;
@@ -169,6 +171,7 @@ export function useFactoryProject(projectName: string): {
     permissionLevel:
       featureOn && !denied && settings.data !== undefined ? settings.data.permission_level : null,
     reviewStage: featureOn && !denied ? settings.data?.review_stage : undefined,
+    mandate: featureOn && !denied ? settings.data?.mandate : undefined,
     pending:
       serverInfo === "loading" ||
       (featureOn &&

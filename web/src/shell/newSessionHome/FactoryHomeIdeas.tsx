@@ -131,7 +131,7 @@ function HomeIdeaCard({
   disabled,
   onClick,
 }: {
-  idea: Pick<HomeIdea, "title" | "description" | "icons">;
+  idea: Pick<HomeIdea, "title" | "description">;
   className?: string;
   tabIndex?: number;
   chosen: boolean;
@@ -147,11 +147,6 @@ function HomeIdeaCard({
       disabled={disabled}
       onClick={onClick}
     >
-      <span className="flex gap-2" aria-hidden="true">
-        {idea.icons.map((Icon, index) => (
-          <Icon key={Icon.displayName ?? index} size={22} strokeWidth={1.6} />
-        ))}
-      </span>
       <span className="home-idea-card-copy">
         <span className="home-idea-card-title text-ui font-medium">{idea.title}</span>
         <span className="home-idea-card-description text-sm">{idea.description}</span>
