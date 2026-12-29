@@ -486,6 +486,25 @@ async def test_a_forward_to_another_session_is_refused_before_the_counters(githu
     assert FORWARD not in kinds
 
 
+async def test_a_forward_reads_its_rule_once_before_runner_setup_and_afresh_after(
+    github: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = github
+    env.app.state.factory_forwarded_caps_enabled = lambda: True
+    runner = _stub_runner(monkeypatch)
+    try:
+        kinds, recording = _doc_reads(env)
+        with recording:
+            accepted = await _send(env, _event())
+        assert accepted.is_success, accepted.text
+    finally:
+        await runner.aclose()
+    # The alias and the checks before runner setup share one rule read, and those after it
+    # read the rule afresh. The record's write then reads the counters and record again.
+    checked, revalidated, recorded = [RULE, FORWARD, FORWARD, FORWARD], [RULE, RULE], [FORWARD] * 3
+    assert [kind for kind in kinds if kind in (RULE, FORWARD)] == checked + revalidated + recorded
+
+
 async def test_the_purge_deletes_expired_counters_and_then_records(github: Any) -> None:
     env = github
     record = {"v": 1, "rule_id": env.rule.id}

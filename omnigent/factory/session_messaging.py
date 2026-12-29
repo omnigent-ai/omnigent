@@ -12,9 +12,14 @@ from omnigent.factory.instructions import fenced_data
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.factory.beta.connection_forwarding import ForwardRecord
+    from omnigent.factory.beta.store import Doc
     from omnigent.factory.connection_deliveries import ConnectionDelivery
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+
+    #: One request's rule reads before runner setup, by project and rule id; later checks
+    #: read afresh.
+    RuleReads = dict[tuple[str, str], Doc | None]
 
 # Clients cannot change this label, even when Factory is disabled.
 MANAGER_TARGET_LABEL = "omnigent.factory_slack_target"
@@ -41,11 +46,13 @@ def forwarding_destination(
     *,
     input_available: bool = True,
     message: str | None = None,
+    rule_reads: RuleReads | None = None,
 ) -> ForwardingDestination | None:
     """Run the beta hook only when the server has a Factory runtime.
 
     :param message: The sender's text, which a connection rule's forward checks; ``None``
         only re-validates the sender.
+    :param rule_reads: A connection rule read to share with the request's other checks.
     """
     if factory is None:
         if source.labels.get(MANAGER_TARGET_LABEL):
@@ -53,7 +60,14 @@ def forwarding_destination(
         return None
     from omnigent.factory.beta.slack_forwarding import forwarding_destination as destination
 
-    return destination(factory, tasks, source, input_available=input_available, message=message)
+    return destination(
+        factory,
+        tasks,
+        source,
+        input_available=input_available,
+        message=message,
+        rule_reads=rule_reads,
+    )
 
 
 def forwarding_context(
@@ -64,10 +78,16 @@ def forwarding_context(
     *,
     input_available: bool = True,
     message: str | None = None,
+    rule_reads: RuleReads | None = None,
 ) -> ForwardingDestination | None:
     """Validate a concrete destination after the messaging path resolves its alias."""
     destination = forwarding_destination(
-        factory, tasks, source, input_available=input_available, message=message
+        factory,
+        tasks,
+        source,
+        input_available=input_available,
+        message=message,
+        rule_reads=rule_reads,
     )
     if destination is None:
         return None

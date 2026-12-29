@@ -38,7 +38,7 @@ from omnigent.tools.builtins.session_message import (
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 if TYPE_CHECKING:
-    from omnigent.factory.session_messaging import ForwardingDestination
+    from omnigent.factory.session_messaging import ForwardingDestination, RuleReads
 
 
 def _shared_with_editors(
@@ -321,6 +321,7 @@ def require_orchestration_source(
     *,
     target_id: str | None = None,
     manager_alias: bool = False,
+    rule_reads: "RuleReads | None" = None,
 ) -> Conversation:
     """Check the bound runner, private sender and optional destination.
 
@@ -422,7 +423,7 @@ def require_orchestration_source(
             )
         # Resolve the manager's live router before checking a stale destination,
         # so a stopped router produces the dedicated, retryable refusal.
-        peer_message_context(request.app.state, source, target_id)
+        peer_message_context(request.app.state, source, target_id, rule_reads=rule_reads)
         target = destination_root()
         if source.id == normalize_uuid(target_id):
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
@@ -475,6 +476,7 @@ def peer_message_context(
     *,
     input_available: bool = True,
     message: str | None = None,
+    rule_reads: "RuleReads | None" = None,
 ) -> "ForwardingDestination | None":
     """Apply the associated manager's restriction after ordinary source verification."""
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_context
@@ -492,7 +494,19 @@ def peer_message_context(
         target_id,
         input_available=input_available,
         message=message,
+        rule_reads=rule_reads,
     )
+
+
+def preliminary_rule_reads(request: Request) -> "RuleReads":
+    """The connection rule reads this request's checks share until its runner is set up.
+
+    The checks after runner setup pass none, so they read afresh.
+    """
+    reads = getattr(request.state, "forwarding_rule_reads", None)
+    if reads is None:
+        reads = request.state.forwarding_rule_reads = {}
+    return reads
 
 
 def resolve_manager_router_alias(
@@ -509,7 +523,10 @@ def resolve_manager_router_alias(
     source = require_orchestration_source(request, user_id, conversations, permissions)
     state = request.app.state
     destination = forwarding_destination(
-        getattr(state, "factory", None), getattr(state, "scheduled_task_store", None), source
+        getattr(state, "factory", None),
+        getattr(state, "scheduled_task_store", None),
+        source,
+        rule_reads=preliminary_rule_reads(request),
     )
     if destination is None:
         raise OmnigentError(INVALID_SESSION_MESSAGE_TARGET, code=ErrorCode.INVALID_INPUT)

@@ -33,6 +33,7 @@ from omnigent.factory.session_messaging import FORWARDING_UNAVAILABLE, Forwardin
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.session_messaging import RuleReads
 
 FORWARD_KIND = "connection_forward"
 #: Forwards that may wake the Lead in one clock hour for a project's rules; a rule's own
@@ -61,13 +62,25 @@ class ForwardRecord:
 
 
 def watched_rule(
-    factory: FactoryRuntime, project_id: str, rule_id: str, task_id: str
+    factory: FactoryRuntime,
+    project_id: str,
+    rule_id: str,
+    task_id: str,
+    *,
+    reads: RuleReads | None = None,
 ) -> ConnectionRule | None:
     """The GitHub rule *task_id* is still the current watcher of, from one primary-key read.
 
     Only a rule a watcher can run qualifies: one repository, watched for opened issues.
+
+    :param reads: Reads to share with the same request's other checks; ``None`` reads afresh.
     """
-    doc = factory.beta.get_doc_after_gate(project_id, "connection_rule", rule_id)
+    if reads is not None and (project_id, rule_id) in reads:
+        doc = reads[project_id, rule_id]
+    else:
+        doc = factory.beta.get_doc_after_gate(project_id, "connection_rule", rule_id)
+        if reads is not None:
+            reads[project_id, rule_id] = doc
     if doc is None or not managed_task_run_allowed(doc.payload, task_id):
         return None
     try:

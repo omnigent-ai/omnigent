@@ -32,6 +32,7 @@ from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.session_messaging import RuleReads
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
@@ -84,6 +85,7 @@ def forwarding_destination(
     *,
     input_available: bool = True,
     message: str | None = None,
+    rule_reads: RuleReads | None = None,
 ) -> ForwardingDestination | None:
     """Trusted context for a verified source, or None for an ordinary sender.
 
@@ -91,6 +93,7 @@ def forwarding_destination(
     scheduled-task label means no added read, even with Factory enabled.
 
     :param message: The sender's text, which a connection rule's forward checks.
+    :param rule_reads: A connection rule read to share with the request's other checks.
     """
     from omnigent.factory.beta.connection_forwarding import rule_forward, watched_rule
     from omnigent.factory.beta.rule_watcher import ISSUE_OPENED, rule_watcher_configuration
@@ -154,7 +157,7 @@ def forwarding_destination(
             refuse()
         canonical = manager_configuration(project.id, target.connection_id, binding["channel_id"])
     elif target.kind == "connection_rule" and target.provider == "github":
-        rule = watched_rule(factory, project.id, target.connection_id, task.id)
+        rule = watched_rule(factory, project.id, target.connection_id, task.id, reads=rule_reads)
         if rule is None:
             refuse()
         canonical = rule_watcher_configuration(

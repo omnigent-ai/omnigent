@@ -366,6 +366,7 @@ from omnigent.server.session_live_state import (
 from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import (
     peer_message_context,
+    preliminary_rule_reads,
     require_orchestration_source,
 )
 from omnigent.server.session_wake import start_session_wake, wake_due, wake_start_failures
@@ -2110,6 +2111,8 @@ def register_events_routes(
                 raise OmnigentError(
                     "Session messages require a runner HTTP request", code=ErrorCode.FORBIDDEN
                 )
+            # These checks share one read of a connection rule; those after runner setup don't.
+            rule_reads = preliminary_rule_reads(request)
             source = await asyncio.to_thread(
                 require_orchestration_source,
                 request,
@@ -2118,6 +2121,7 @@ def register_events_routes(
                 permission_store,
                 target_id=session_id,
                 manager_alias=manager_alias,
+                rule_reads=rule_reads,
             )
             peer_source = source
             factory_message_actor = getattr(request.state, "factory_message_actor", None)
@@ -2142,6 +2146,7 @@ def register_events_routes(
                 source,
                 session_id,
                 message=sent if isinstance(sent, str) else "",
+                rule_reads=rule_reads,
             )
             context = destination.context if destination is not None else None
             if destination is not None:
