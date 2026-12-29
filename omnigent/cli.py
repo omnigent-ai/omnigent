@@ -5179,7 +5179,10 @@ def server(
             )
         port = _picked
 
-    if pair_lease is not None and listener is None:
+    # "localhost" is left to uvicorn, which binds both its IPv4 and IPv6 addresses.
+    if listener is None and (
+        pair_lease is not None or (_is_canonical_local_server and host == "127.0.0.1")
+    ):
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])

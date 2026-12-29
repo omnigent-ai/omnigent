@@ -402,6 +402,8 @@ class ServerInfoResponse(BaseModel):
     public_sharing_enabled: bool
     public_sharing_max_level: Literal["read", "edit"] = "read"
     comment_sharing_enabled: bool
+    # Whether a grantee may leave a session shared with them (revoke their own grant).
+    session_leave_enabled: bool
     sibling_session_destinations: Literal[
         "current_host", "current_host_or_new_sandbox", "any_host"
     ] = "any_host"
@@ -2760,6 +2762,7 @@ def create_app(
     mount_factory_gateway: bool = False,
     import_save_concurrency: int | Callable[[], int] | None = None,
     activity_observer: ServerActivityObserver | None = None,
+    session_leave: DeploymentGate = True,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -3053,6 +3056,13 @@ def create_app(
         when the request was already keyed to the host.
     :param activity_observer: Receives a log of each operation
         :mod:`omnigent.server.activity_logging` lists. ``None`` logs nothing.
+    :param session_leave: Whether a grantee may leave a session shared with
+        them by revoking their own grant. Turn it off where grants come from an
+        access list outside this server, which a self-revoke can't change: the
+        route then refuses a self-revoke (403) and the web app offers no Leave.
+        A static bool or a zero-arg callable resolved per request; a callable
+        that raises counts as off. Reported by ``GET /v1/info`` as
+        ``session_leave_enabled``.
     :returns: A fully configured :class:`FastAPI` application.
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
@@ -4650,6 +4660,7 @@ def create_app(
     else:
         _comment_static = bool(comment_sharing)
         app.state.comment_sharing = lambda: _comment_static
+    app.state.session_leave = lambda: deployment_gate_enabled(session_leave, "session_leave")
     # Tracks in-flight background managed-host launches (POST
     # /v1/sessions returns before the sandbox exists) so a message
     # racing the provision can rendezvous instead of failing with
@@ -5602,6 +5613,9 @@ def create_app(
         # comment_sharing_enabled: whether comment-only grants may be created —
         # drives whether the Share modal offers the Comment level.
         comment_sharing_enabled = app.state.comment_sharing()
+        # session_leave_enabled: whether a grantee may leave a shared session —
+        # drives whether the web app offers Leave.
+        session_leave_enabled = app.state.session_leave()
         # server_version is the installed omnigent package version (same
         # source as /api/version), surfaced so the web UI can show it in the
         # session info popover alongside the per-session host version.
@@ -5700,6 +5714,7 @@ def create_app(
                 "public_sharing_enabled": public_sharing_enabled,
                 "public_sharing_max_level": app.state.public_sharing_max_level().value,
                 "comment_sharing_enabled": comment_sharing_enabled,
+                "session_leave_enabled": session_leave_enabled,
                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
                 "server_version": _server_version(),
                 "smart_routing_enabled": smart_routing_enabled,
