@@ -744,7 +744,7 @@ class _WatchAdmission:
     """One ``sys_watch_set`` call's place, until its watch registers or the call ends."""
 
     operation_id: str | None
-    registered: bool = False
+    watch_id: str | None = None
 
 
 # Watch calls still waiting on the server's review, per session, in arrival order.
@@ -760,7 +760,8 @@ def watch_admission(
 
     Calls sent together would otherwise all report the same running count and all
     skip the review below the cap, so each one also counts the calls ahead of it.
-    A call whose watch has registered counts as running instead, not twice.
+    A call whose watch has registered counts as running instead, not twice, and
+    never counts its own watch, so resending it after a reconnect gets the same review.
 
     :param conversation_id: The session setting the watch.
     :param operation_id: The call's MCP operation id, which its registration names.
@@ -771,10 +772,15 @@ def watch_admission(
         _pending_watch_admissions.setdefault(conversation_id, []).append(place)
 
     def watches_before() -> int:
+        from omnigent.runner import app as _app
+
         with _pending_watch_admissions_lock:
             pending = _pending_watch_admissions[conversation_id]
-            ahead = sum(not call.registered for call in pending[: pending.index(place)])
-            return active_watch_count(conversation_id) + ahead
+            ahead = sum(call.watch_id is None for call in pending[: pending.index(place)])
+            own_watch_running = place.watch_id is not None and place.watch_id in (
+                _app._session_timers.get(conversation_id) or {}
+            )
+            return active_watch_count(conversation_id) - own_watch_running + ahead
 
     try:
         yield watches_before
@@ -797,8 +803,8 @@ def _register_admitted_watch(conversation_id: str, watch_id: str, task: asyncio.
         if operation_id is None:
             return
         for call in _pending_watch_admissions.get(conversation_id, ()):
-            if call.operation_id == operation_id and not call.registered:
-                call.registered = True
+            if call.operation_id == operation_id and call.watch_id is None:
+                call.watch_id = watch_id
                 return
 
 

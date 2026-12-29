@@ -1465,3 +1465,121 @@ async def test_a_registered_watch_counts_once_while_its_call_finishes(
         await wakes.aclose()
     assert reviews == [("3", "ALLOW"), ("4", "ALLOW")]
     assert "conv_test" not in watch._pending_watch_admissions
+
+
+def test_a_resent_watch_call_does_not_count_its_own_watch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call resent after its watch registered reports the same count, so it isn't asked again.
+
+    Its watch still counts for other calls, and stops counting for it once it is gone.
+    """
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import watch
+    from omnigent.runner.mcp_execution_registry import _executing_operation
+
+    timers: dict[str, object] = {f"watch_{index}": object() for index in range(4)}
+    monkeypatch.setitem(runner_app._session_timers, "conv_test", timers)
+    with watch.watch_admission("conv_test", "op_fifth") as watches_before:
+        assert watches_before() == 4
+        token = _executing_operation.set(("conv_test", "op_fifth"))
+        try:
+            watch._register_admitted_watch("conv_test", "watch_fifth", cast("Any", object()))
+        finally:
+            _executing_operation.reset(token)
+        assert watches_before() == 4
+        with watch.watch_admission("conv_test", "op_sixth") as next_before:
+            assert next_before() == 5
+        runner_app.unregister_timer("conv_test", "watch_fifth")
+        assert watches_before() == 4
+    assert "conv_test" not in watch._pending_watch_admissions
+
+
+async def test_a_fifth_watch_resent_after_a_reconnect_is_not_asked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server sees the same count on the resend once the call's own watch has started."""
+    from omnigent.policies.builtins.safety import check_scheduled_task_change
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import watch
+    from omnigent.runner.identity import ACTIVE_WATCHES_HEADER
+
+    timers: dict[str, object] = {f"watch_{index}": object() for index in range(4)}
+    monkeypatch.setitem(runner_app._session_timers, "conv_test", timers)
+    registry = McpExecutionRegistry()
+    arguments = {"command": "git status", "interval_seconds": 60, "ttl_seconds": 600}
+    reviews: list[tuple[str, str]] = []
+    registrations: list[str] = []
+    fifth_watch = asyncio.get_running_loop().create_future()
+
+    async def server(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        params = body["params"]
+        reported = request.headers[ACTIVE_WATCHES_HEADER]
+        verdict = check_scheduled_task_change(
+            {
+                "type": "tool_call",
+                "target": "sys_watch_set",
+                "data": {"arguments": params["arguments"]},
+                "context": {"conversation_id": "conv_test", "active_watch_count": int(reported)},
+            }
+        )
+        reviews.append((reported, verdict["result"]))
+        if verdict["result"] != "ALLOW":
+            return _json_resp({"jsonrpc": "2.0", "id": body["id"], "result": {"content": []}})
+
+        async def run() -> McpExecutionResult:
+            registrations.append("watch_fifth")
+            watch._register_admitted_watch("conv_test", "watch_fifth", cast("Any", fifth_watch))
+            return McpExecutionResult(status_code=200, content={"text": "watching"})
+
+        executed = await registry.execute(
+            session_id="conv_test",
+            operation_id=params[MCP_OPERATION_ID_PARAM],
+            step="execute",
+            params=params,
+            run=run,
+        )
+        if len(reviews) == 1:
+            return _json_resp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": {
+                        "code": RUNNER_MCP_EXECUTION_DETACHED_CODE,
+                        "message": "Runner MCP execution detached.",
+                    },
+                }
+            )
+        text = cast("str", executed.content["text"])
+        return _json_resp(
+            {
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"content": [{"type": "text", "text": text}]},
+            }
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(server), base_url="http://ap")
+    manager = ProxyMcpManager(
+        session_id="conv_test", ap_client=client, execution_registry=registry
+    )
+    pending_approvals.reset_for_tests()
+    call = asyncio.create_task(manager.call_tool(_empty_spec(), "sys_watch_set", arguments))
+    try:
+        for _ in range(1000):
+            if pending_approvals._server_reconnect_waiters:
+                break
+            await asyncio.sleep(0.001)
+        assert pending_approvals._server_reconnect_waiters
+        pending_approvals.notify_server_reconnect()
+        assert await asyncio.wait_for(call, timeout=5) == "watching"
+    finally:
+        if not call.done():
+            call.cancel()
+        fifth_watch.cancel()
+        await client.aclose()
+        pending_approvals.reset_for_tests()
+    assert reviews == [("4", "ALLOW"), ("4", "ALLOW")]
+    assert registrations == ["watch_fifth"]
+    assert "conv_test" not in watch._pending_watch_admissions

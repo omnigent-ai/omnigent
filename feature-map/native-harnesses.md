@@ -1790,7 +1790,9 @@ started by another agent, as a child or as a top-level worker that only its
 created-by label ties to its creator, skips it only when one owner runs every
 session up to the one a person started, each in that root's mode or a stricter
 one. A Claude SDK, Pi or ACP session anywhere in that chain keeps the prompt, and
-so does a link the server cannot trace. Its task creates and updates still ask.
+so does a link the server cannot trace. A wakeup the ordinary rules already allow,
+such as the native reminder exceptions above, stays allowed without that check.
+An agent-started session's task creates and updates still ask.
 Once a session runs 5 watches, the next one asks; watch calls sent together also
 count the ones still under review ahead of them. When the call reports no count
 (Pi sends its tools straight to the server), a Claude SDK session asks and a
