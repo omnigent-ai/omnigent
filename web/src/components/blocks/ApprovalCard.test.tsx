@@ -3648,7 +3648,12 @@ describe("ApprovalCard — automation change review", () => {
   }
 
   it("shows a pending update's changes to the stored task, with the full text on demand", async () => {
-    fetchMock.mockResolvedValue(storedTaskResponse());
+    let answer: (response: Response) => void = () => undefined;
+    fetchMock.mockReturnValue(
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+    );
     renderReview(
       reviewMessage(
         "update scheduled task st_review",
@@ -3657,7 +3662,12 @@ describe("ApprovalCard — automation change review", () => {
       ),
     );
 
+    const fullText = /Label each by team\.\s+Post a summary\./;
+    // Opened while the stored task loads, the full text stays open once the changes show.
+    await userEvent.click(screen.getByRole("button", { name: "Show full instructions" }));
+    answer(storedTaskResponse());
     const diff = await screen.findByTestId("scheduled-task-change-diff");
+    expect(screen.getByText(fullText)).toBeInTheDocument();
     const changedLines = [...diff.querySelectorAll("[data-kind=removed], [data-kind=added]")];
     expect(changedLines.map((line) => line.textContent)).toEqual([
       "− Label each by area.",
@@ -3670,9 +3680,8 @@ describe("ApprovalCard — automation change review", () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/v1/scheduled-tasks/st_review");
     expect(screen.queryByText(/"arguments"/)).toBeNull();
 
-    expect(screen.queryByText(/Label each by team\.\s+Post a summary\./)).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Show full instructions" }));
-    expect(screen.getByText(/Label each by team\.\s+Post a summary\./)).toBeInTheDocument();
+    expect(screen.queryByText(fullText)).toBeNull();
   });
 
   it("leaves out a setting whose text could be read two ways", async () => {

@@ -22,22 +22,39 @@ export function ScheduledTaskChangeReview({
   review: ScheduledTaskReview;
   pending: boolean;
 }) {
+  // Kept here so the full text stays open when the stored task arrives and the view changes.
+  const [showFull, setShowFull] = useState(false);
   // Once answered, the stored task may already hold the new text, so only a pending update compares.
   const taskId = pending && review.storedAsIs ? review.taskId : null;
+  const instructions = { text: review.instructions, open: showFull, onOpenChange: setShowFull };
   return (
     <>
       <ElicitationMessage message={review.summary} className="whitespace-pre-line" />
       {taskId === null ? (
-        <Instructions text={review.instructions} folded />
+        <Instructions {...instructions} folded />
       ) : (
-        <StoredTaskChanges review={review} taskId={taskId} />
+        <StoredTaskChanges review={review} taskId={taskId} instructions={instructions} />
       )}
     </>
   );
 }
 
+interface InstructionsProps {
+  text: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}
+
 /** The update's changes to the task as the server has it now; folded instructions until then. */
-function StoredTaskChanges({ review, taskId }: { review: ScheduledTaskReview; taskId: string }) {
+function StoredTaskChanges({
+  review,
+  taskId,
+  instructions,
+}: {
+  review: ScheduledTaskReview;
+  taskId: string;
+  instructions: InstructionsProps;
+}) {
   const task = useQuery({
     queryKey: scheduledTaskKey(taskId),
     queryFn: () => getScheduledTask(taskId),
@@ -46,7 +63,7 @@ function StoredTaskChanges({ review, taskId }: { review: ScheduledTaskReview; ta
   });
   // A copy cached before this card may predate an earlier change, so compare a fresh read only.
   const current = task.isFetchedAfterMount && task.status === "success" ? task.data : null;
-  if (current === null) return <Instructions text={review.instructions} folded />;
+  if (current === null) return <Instructions {...instructions} folded />;
   const { changed, unchanged } = compareScheduledTaskSettings(review.summary, current);
   return (
     <div className="flex flex-col gap-2 text-sm" data-testid="scheduled-task-changes">
@@ -72,16 +89,24 @@ function StoredTaskChanges({ review, taskId }: { review: ScheduledTaskReview; ta
           testId="scheduled-task-change-diff"
         />
       )}
-      <Instructions text={review.instructions} folded={false} />
+      <Instructions {...instructions} folded={false} />
     </div>
   );
 }
 
 /** The full instructions on demand, below their first lines when *folded*. */
-function Instructions({ text, folded }: { text: string; folded: boolean }) {
-  const [open, setOpen] = useState(false);
+function Instructions({
+  text,
+  open,
+  onOpenChange,
+  folded,
+}: InstructionsProps & { folded: boolean }) {
   return (
-    <Collapsible open={open} onOpenChange={setOpen} className="group flex flex-col gap-1 text-sm">
+    <Collapsible
+      open={open}
+      onOpenChange={onOpenChange}
+      className="group flex flex-col gap-1 text-sm"
+    >
       {folded && !open && (
         <pre
           className={`line-clamp-3 ${INSTRUCTIONS_CLASS}`}
