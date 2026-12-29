@@ -539,7 +539,7 @@ class MainActivityTest {
         // An older page's picker lacks the debug faults, so debug builds keep the pill.
         activity.requestServerPicker(rendersShellActions = false)
         assertEquals(
-            if (OidcAuthDebugMenu.IS_AVAILABLE) View.VISIBLE else View.GONE,
+            if (OidcAuthDebugMenu.ACTIONS.isNotEmpty()) View.VISIBLE else View.GONE,
             activity.switchButton().visibility,
         )
 

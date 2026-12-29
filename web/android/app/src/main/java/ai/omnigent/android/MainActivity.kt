@@ -815,8 +815,9 @@ class MainActivity : AppCompatActivity() {
         // them reachable where it did before.
         val nativeMenu =
             workspaceSession != null ||
-                (OidcAuthDebugMenu.IS_AVAILABLE && oidcSession?.canSignOut == true)
-        switchButton.visibility = if (nativeMenu && !rendersShellActions) View.VISIBLE else View.GONE
+                (OidcAuthDebugMenu.ACTIONS.isNotEmpty() && oidcSession?.canSignOut == true)
+        switchButton.visibility =
+            if (nativeMenu && !rendersShellActions) View.VISIBLE else View.GONE
         emitServerPicker()
     }
 
