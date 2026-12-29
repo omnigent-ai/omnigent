@@ -640,9 +640,8 @@ class SysTerminalLaunchTool(Tool):
         if validated.cwd_override is not None:
             validated = replace(validated, cwd_override=resolved_cwd)
         if validated.cwd_override is not None:
-            # The inner ``.git`` check needs the root the override was vetted against: the §4.6
-            # cwd without the override, or the host cwd the inner builder falls back to. The
-            # vetted path also becomes a placeholder spec's cwd below.
+            # The inner ``.git`` check measures the override against the §4.6 cwd without it
+            # (or the host cwd the inner builder falls back to).
             validated = replace(
                 validated,
                 cwd_trusted_root=self._resolve_cwd(

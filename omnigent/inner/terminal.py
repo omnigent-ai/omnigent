@@ -1297,9 +1297,8 @@ def launch_sandbox_active(
     return resolve_sandbox(environment_spec, cwd).active
 
 
-# Runner-host kill switch for the SEC-38820 check in :func:`build_terminal_os_env_spec`: ``1``
-# allows a terminal cwd override inside ``.git`` again. Read from the runner's own environment,
-# which neither the agent nor a session collaborator sets.
+# Runner-host switch for the ``.git`` cwd check in :func:`build_terminal_os_env_spec`: ``1``
+# allows a terminal cwd override inside ``.git`` again. Read from the runner's own environment.
 _ALLOW_GIT_DIR_CWD_ENV = "OMNIGENT_TERMINAL_ALLOW_GIT_DIR_CWD"
 
 
@@ -1311,7 +1310,7 @@ def _passes_through_git_dir(
     cwd: str, trusted_root: str | None = None, *, allowed_root: str | None = None
 ) -> bool:
     """
-    Whether a terminal cwd passes through a ``.git`` directory (SEC-38820).
+    Whether a terminal cwd passes through a ``.git`` directory.
 
     Only the part of the resolved *cwd* below the session's trusted root is checked, so a
     workspace that itself lives under a ``.git``-named directory (a linked worktree in
@@ -1339,11 +1338,10 @@ def refuse_git_dir_cwd(
     cwd: str | None, trusted_root: str | None = None, *, allowed_root: str | None = None
 ) -> None:
     """
-    Refuse a named-sandbox terminal cwd inside the repository's ``.git`` directory (SEC-38820).
+    Refuse a named-sandbox terminal cwd inside the repository's ``.git`` directory.
 
-    The sandbox masks the hidden entries of its cwd and anchors its grants there, so a cwd
-    inside the git metadata would expose ``.git`` (config, hooks) to the terminal and to
-    anything reading through its environment, and the runner runs host-side git against it.
+    The sandbox masks the hidden entries of its cwd and anchors its grants there, so its cwd
+    stays in the working tree, outside the git metadata.
 
     Call this only for a named sandbox. A ``sandbox: none`` terminal masks nothing, and an
     unset sandbox leaves its shell unsandboxed; its file environment is anchored at the
@@ -1369,10 +1367,10 @@ def refuse_git_dir_cwd(
 
 def _linked_worktree_git_dirs(git_file: Path) -> list[Path]:
     """
-    Return the git directories a linked worktree's ``.git`` file points to (SEC-38820).
+    Return the git directories a linked worktree's ``.git`` file points to.
 
-    Host git reads ``config`` and ``hooks`` from the common directory named by the worktree's
-    ``commondir``, so both are returned. A file git would not read yields nothing.
+    Git keeps a linked worktree's shared metadata in the directory its ``commondir`` names, so
+    both are returned. A file git would not read yields nothing.
     """
     try:
         first_line = git_file.read_text(encoding="utf-8", errors="replace").strip().splitlines()[0]
@@ -1391,7 +1389,7 @@ def _linked_worktree_git_dirs(git_file: Path) -> list[Path]:
 
 def _trusted_root_git_paths(trusted_root: Path) -> list[Path]:
     """
-    Return the git metadata host git reads for a session root (SEC-38820).
+    Return the git metadata git uses for a session root.
 
     Git's own discovery stops at the first ``.git`` at or above the root, so only that one counts.
     """
@@ -1406,13 +1404,12 @@ def _trusted_root_git_paths(trusted_root: Path) -> list[Path]:
 
 def trusted_root_git_masks(cwd: str, trusted_root: str) -> list[str]:
     """
-    Return the mask paths that hide the trusted root's git metadata under *cwd* (SEC-38820).
+    Return the mask paths that hide the trusted root's git metadata under *cwd*.
 
-    A named sandbox masks hidden entries only at the top level of its cwd. With a cwd above the
-    workspace, ``<workspace>/.git`` sits one level down, unmasked and writable under ``.``, and the
-    runner runs host git against it. Only metadata inside *cwd* is returned, since the sandbox
-    grants nothing else. An entry nested under another returned path is dropped, because the
-    outer mask already hides it.
+    A named sandbox masks hidden entries only at the top level of its cwd, so with a cwd above
+    the workspace ``<workspace>/.git`` sits below that level and needs its own mask. Only
+    metadata inside *cwd* is returned, since the sandbox grants nothing else. An entry nested
+    under another returned path is dropped, because the outer mask already hides it.
 
     :param cwd: The sandbox's effective cwd.
     :param trusted_root: The session root the override was vetted against.
@@ -1437,11 +1434,11 @@ def trusted_root_git_masks(cwd: str, trusted_root: str) -> list[str]:
 
 def mask_trusted_root_git(os_env_spec: OSEnvSpec, trusted_root: str | None) -> None:
     """
-    Add the trusted root's git metadata to a named sandbox's ``mask_paths`` (SEC-38820).
+    Add the trusted root's git metadata to a named sandbox's ``mask_paths``.
 
     Call it only for a cwd override. A ``none`` or unset sandbox is left alone: ``none`` masks
     nothing, and an unset sandbox's file environment is anchored at the root instead (see
-    :func:`_file_environment_spec`). A ``.git`` or ``*`` entry in ``cwd_allow_hidden`` exposes the
+    :func:`_file_environment_spec`). A ``.git`` or ``*`` entry in ``cwd_allow_hidden`` allows the
     root's ``.git`` on purpose, so nothing is added. The runner-host kill switch turns this off.
 
     :param os_env_spec: The effective spec, mutated in place; its sandbox must be a private copy.
@@ -1515,13 +1512,8 @@ def build_terminal_os_env_spec(
         # still contains a link is refused.
         named_root = effective_os_env_spec.cwd or os.getcwd()
         resolved_cwd = resolve_cwd_override(named_root, cwd_override, contain=True)
-        # SEC-38820: a named sandbox masks the hidden entries of its cwd and anchors its grants
-        # there, so a cwd inside the git metadata would expose .git (config, hooks) through the
-        # terminal's sandbox, and the runner runs host-side git against it. A caller that
-        # materialized a placeholder spec cwd as the override passes ``cwd_trusted_root``, since
-        # the allowed root then is the override itself. Unset and ``none`` sandboxes are exempt:
-        # their shell is unsandboxed, and an unset one's file environment is anchored at the
-        # trusted root by :func:`_file_environment_spec`.
+        # A named sandbox anchors its masks at its cwd, so keep that cwd out of .git; an unset
+        # or ``none`` sandbox is handled by :func:`_file_environment_spec` instead.
         sandbox_type = (
             sandbox_override
             if sandbox_override is not None
@@ -1533,8 +1525,7 @@ def build_terminal_os_env_spec(
         )
         if sandbox_type not in (None, "none"):
             refuse_git_dir_cwd(resolved_cwd, cwd_trusted_root, allowed_root=named_root)
-        # SEC-38820: an override above the root takes the root's git metadata out of the
-        # sandbox's reach instead of being refused; see mask_trusted_root_git.
+        # An override above the root masks the root's git metadata; see mask_trusted_root_git.
         mask_root = cwd_trusted_root or named_root
         effective_os_env_spec.cwd = resolved_cwd
 
@@ -1569,14 +1560,12 @@ def _file_environment_spec(
     cwd_trusted_root: str | None,
 ) -> OSEnvSpec:
     """
-    Return the spec the terminal's file environment is built from (SEC-38820).
+    Return the spec the terminal's file environment is built from.
 
     The shell keeps the cwd it was launched in, but an unset sandbox leaves the shell
-    unsandboxed and its file environment gets the platform default sandbox. Anchored at a
-    ``.git`` cwd, that would let the file routes read ``.git/config``, so the file environment
-    is anchored at the trusted root instead, where the default sandbox masks the ``.git`` entry.
-    A cwd above the root is anchored the same way, since the default sandbox masks only its own
-    top level and would leave ``<root>/.git`` writable.
+    unsandboxed and its file environment gets the platform default sandbox. For a ``.git`` cwd
+    or a cwd above the root, the file environment is anchored at the trusted root instead,
+    where the default sandbox masks the ``.git`` entry.
     """
     if (
         cwd_override is None

@@ -1,8 +1,7 @@
-"""SEC-38820: a terminal cwd override can't point into the repository's ``.git`` directory.
+"""A sandboxed terminal's cwd override can't point into the repository's ``.git`` directory.
 
-The sandbox masks the hidden entries of its cwd and anchors its grants there. A terminal launched
-with ``cwd=".git"`` therefore exposed ``.git/config`` to the terminal and to the file routes that
-read through its environment, and the runner later ran host-side ``git`` against that config.
+The sandbox masks the hidden entries of its cwd and anchors its grants there, so these tests check
+that its cwd stays in the working tree and that the root's git metadata stays masked.
 """
 
 from __future__ import annotations
@@ -127,7 +126,7 @@ def test_working_tree_cwd_overrides_still_work(repo: Path, override: str) -> Non
 
 
 def test_a_git_cwd_is_allowed_for_a_sandbox_none_terminal(repo: Path) -> None:
-    # A sandbox:none terminal masks nothing, so the refusal is attack-only when a sandbox runs.
+    # A sandbox:none terminal masks nothing, so the check applies only when a sandbox runs.
     spec = TerminalEnvSpec(
         command="bash",
         os_env=OSEnvSpec(cwd=str(repo), sandbox=OSEnvSandboxSpec(type="none")),
@@ -369,7 +368,7 @@ def _unset_spec(root: Path) -> TerminalEnvSpec:
 
 @pytest.mark.parametrize("above", ["workspace_parent", "home_like", "worktrees_dir"])
 def test_named_sandbox_above_the_root_masks_the_root_git_dir(tmp_path: Path, above: str) -> None:
-    # SEC-38820: an override above the workspace launches, with <workspace>/.git in mask_paths.
+    # An override above the workspace launches, with <workspace>/.git in mask_paths.
     home = tmp_path / "home"
     workspace = home / "projects" / "ws"
     (workspace / ".git" / "hooks").mkdir(parents=True)
@@ -435,8 +434,7 @@ def test_no_git_metadata_above_the_root_needs_no_mask(tmp_path: Path) -> None:
 
 
 def test_git_metadata_outside_the_override_is_not_masked(tmp_path: Path) -> None:
-    # A git dir above the override is not inside the sandbox's cwd, so the cwd grants never
-    # reach it.
+    # A git dir above the override is outside the sandbox's cwd, so no mask is added for it.
     (tmp_path / ".git").mkdir()
     workspace = tmp_path / "outer" / "ws"
     workspace.mkdir(parents=True)
@@ -540,7 +538,7 @@ def test_a_named_sandbox_cwd_at_the_root_adds_no_root_git_mask(repo: Path) -> No
 def test_cwd_allow_hidden_git_adds_no_root_git_mask_above_the_root(
     tmp_path: Path, allow_hidden: list[str]
 ) -> None:
-    # The spec exposes .git at its root on purpose, so no mask is added for an ancestor cwd either.
+    # The spec allows .git at its root on purpose, so no mask is added for an ancestor cwd either.
     workspace = tmp_path / "ws"
     (workspace / ".git" / "hooks").mkdir(parents=True)
     os_env = build_terminal_os_env_spec(

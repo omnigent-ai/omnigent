@@ -846,9 +846,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``).
         # Safe to propagate: not a secret.
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX",
-        # Runner-host kill switch for the terminal cwd ``.git`` refusal
-        # (``inner.terminal._ALLOW_GIT_DIR_CWD_ENV``). It is read in the runner,
-        # so without this the host setting never reached it. Not a secret.
+        # Runner-host switch for the terminal cwd ``.git`` check
+        # (``inner.terminal._ALLOW_GIT_DIR_CWD_ENV``), read in the runner. Not a secret.
         "OMNIGENT_TERMINAL_ALLOW_GIT_DIR_CWD",
         # Opt-in routing of policy-gated claude-sdk shell through sys_os_shell, read in
         # the runner. A plain boolean switch, not a secret.

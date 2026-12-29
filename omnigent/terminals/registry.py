@@ -356,11 +356,8 @@ class TerminalRegistry:
         ):
             environment_spec.sandbox = _default_sandbox_for_platform()
             spec = replace(spec, os_env=environment_spec)
-            # The shell this terminal runs is now actually sandboxed, so the .git cwd
-            # refusal applies (SEC-38820); until this point the cwd was unsandboxed.
+            # Now sandboxed: mask the root's git metadata and apply the .git cwd check.
             if cwd_override is not None:
-                # An override above the root needs the root's git metadata masked, as for a
-                # named sandbox (SEC-38820).
                 mask_trusted_root_git(
                     environment_spec,
                     cwd_trusted_root
