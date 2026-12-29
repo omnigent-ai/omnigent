@@ -1,20 +1,27 @@
-"""Permission settings for automations and the sessions their runs start."""
+"""Permission settings for automations, their sessions, and watcher approval skips."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+import sqlalchemy as sa
 import yaml
 
 import omnigent.runtime.agent_cache as agent_cache_module
+from omnigent.db.db_models import SqlConversation
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities.agent import Agent
 from omnigent.errors import OmnigentError
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY
 from omnigent.server.scheduled.harness_settings import (
+    MAX_WATCH_APPROVAL_CHAIN_SESSIONS,
     _scheduled_agent_executor,
     automation_session_launch_options,
     creator_session_launch_options,
@@ -24,9 +31,16 @@ from omnigent.server.scheduled.harness_settings import (
     session_permission_mode,
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
+    watcher_approval_skip_allowed,
 )
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+)
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.session import bundle_files
 
 _NULL_HINT = "JSON null (not the string 'null') for the agent default"
@@ -714,3 +728,267 @@ def test_genie_modes_keep_the_scheduled_task_review_unless_they_skip_approval(
     )
 
     assert scheduled_task_review(session, "genie") == expected
+
+
+@dataclass(frozen=True)
+class _Member:
+    """A session in a watcher's chain, saved to the database with its mode and owner."""
+
+    mode: str
+    owner: str | None = "ana"
+    harness: str = "claude-native"
+    launch_args: list[str] | None = None
+    labels: dict[str, str] = field(default_factory=dict)
+    extra_readers: int = 0
+
+
+def _persist_chain(db_uri: str, members: list[_Member]) -> list[str]:
+    """Save *members* as one chain, each the child of the one before; return their ids."""
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    ids: list[str] = []
+    for member in members:
+        session = store.create_conversation(parent_conversation_id=ids[-1] if ids else None)
+        args = member.launch_args
+        if args is None:
+            args = PERMISSION_LAUNCH_ARGS[member.harness][member.mode]
+        store.update_conversation(
+            session.id, harness_override=member.harness, terminal_launch_args=args
+        )
+        labels = dict(member.labels)
+        if member.harness == "claude-native":
+            labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = member.mode
+        if labels:
+            store.set_labels(session.id, labels)
+        if member.owner is not None:
+            permissions.ensure_user(member.owner)
+            permissions.grant(member.owner, session.id, LEVEL_OWNER)
+        for index in range(member.extra_readers):
+            reader = f"crowd-{index:03d}@example.test"
+            permissions.ensure_user(reader)
+            permissions.grant(reader, session.id, LEVEL_READ)
+        ids.append(session.id)
+    return ids
+
+
+_CODEX_APPROVE_FOR_ME = _Member(
+    "approve-for-me",
+    harness="codex-native",
+    labels={_CODEX_APPROVAL_MODE: "approve-for-me"},
+)
+_CURSOR_AUTO_REVIEW_ROOT = _Member(
+    "auto-review", harness="cursor-native", launch_args=["--auto-review"]
+)
+
+
+@pytest.mark.parametrize(
+    ("members", "worker_harness", "expected"),
+    [
+        pytest.param([_Member("auto")] * 2, "claude-native", True, id="same-mode-chain"),
+        pytest.param(
+            [_Member("auto"), _Member("default"), _Member("auto")],
+            "claude-native",
+            True,
+            id="stricter-middle-session",
+        ),
+        pytest.param(
+            [_Member("bypassPermissions"), _Member("default"), _Member("bypassPermissions")],
+            "claude-native",
+            True,
+            id="approval-skipping-root-and-worker",
+        ),
+        pytest.param(
+            [_CODEX_APPROVE_FOR_ME, _CODEX_APPROVE_FOR_ME],
+            "codex-native",
+            True,
+            id="codex-approve-for-me-chain",
+        ),
+        pytest.param(
+            [_Member("bypassPermissions"), _Member("auto")],
+            "claude-native",
+            False,
+            id="automatic-child-under-full-access-root",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("dontAsk")],
+            "claude-native",
+            False,
+            id="deny-child",
+        ),
+        pytest.param(
+            [
+                _Member("auto", labels={CREATED_BY_SESSION_LABEL_KEY: "conv_parent"}),
+                _Member("auto"),
+            ],
+            "claude-native",
+            False,
+            id="agent-started-root",
+        ),
+        pytest.param(
+            [
+                _Member("auto"),
+                _Member("auto", labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "sched_1"}),
+            ],
+            "claude-native",
+            False,
+            id="automation-in-chain",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("auto", owner="ben")],
+            "claude-native",
+            False,
+            id="different-owner",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("auto", extra_readers=100)],
+            "claude-native",
+            False,
+            id="owner-scan-cut-short",
+        ),
+        pytest.param(
+            [_Member("default"), _Member("default")],
+            "claude-native",
+            False,
+            id="manual-root",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("bypassPermissions")],
+            "claude-native",
+            False,
+            id="looser-child-under-automatic-root",
+        ),
+        pytest.param(
+            [_Member("dontAsk"), _Member("dontAsk")],
+            "claude-native",
+            False,
+            id="deny-root",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("auto", owner=None)],
+            "claude-native",
+            False,
+            id="owner-missing",
+        ),
+        pytest.param(
+            [
+                _Member("auto"),
+                _Member("bypassPermissions", labels={_CLAUDE_PERMISSION_MODE: "auto"}),
+            ],
+            "claude-native",
+            False,
+            id="reported-mode-disagrees-with-launch",
+        ),
+        pytest.param(
+            [
+                _CURSOR_AUTO_REVIEW_ROOT,
+                _Member("plan", harness="cursor-native", launch_args=["--mode", "plan", "--yolo"]),
+            ],
+            "cursor-native",
+            False,
+            id="cursor-yolo-beside-a-preset",
+        ),
+        pytest.param(
+            [
+                _Member("auto"),
+                _Member("approve-for-me", harness="codex-native", launch_args=[]),
+            ],
+            "codex-native",
+            False,
+            id="mode-named-by-no-launch-arg",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("auto")],
+            "claude-sdk",
+            False,
+            id="harness-without-named-modes",
+        ),
+        pytest.param(
+            [_Member("auto")] * MAX_WATCH_APPROVAL_CHAIN_SESSIONS,
+            "claude-native",
+            True,
+            id="chain-at-the-depth-limit",
+        ),
+        pytest.param(
+            [_Member("auto")] * (MAX_WATCH_APPROVAL_CHAIN_SESSIONS + 1),
+            "claude-native",
+            False,
+            id="chain-past-the-depth-limit",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("approve-for-me", harness="genie")],
+            "genie",
+            False,
+            id="genie-automatic-worker-under-automatic-root",
+        ),
+    ],
+)
+def test_watcher_skip_follows_only_a_chain_it_can_vouch_for(
+    db_uri: str, members: list[_Member], worker_harness: str, expected: bool
+) -> None:
+    """A worker's watchers skip the card only in one owner's chain at the root's mode or less."""
+    ids = _persist_chain(db_uri, members)
+    store = SqlAlchemyConversationStore(db_uri)
+    assert watcher_approval_skip_allowed(ids[-1], worker_harness, store) is expected
+
+
+def test_watcher_skip_reads_a_middle_session_at_the_check(db_uri: str) -> None:
+    """A middle session moved to edit-automatic after the chain was saved keeps the card."""
+    ids = _persist_chain(db_uri, [_Member("auto"), _Member("auto"), _Member("auto")])
+    store = SqlAlchemyConversationStore(db_uri)
+    store.update_conversation(
+        ids[1],
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"]["acceptEdits"],
+    )
+    store.set_labels(ids[1], {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: "acceptEdits"})
+    assert watcher_approval_skip_allowed(ids[-1], "claude-native", store) is False
+
+
+def _set_parent(db_uri: str, conversation_id: str, parent_id: str) -> None:
+    """Point *conversation_id* at *parent_id* in the database, bypassing the store."""
+    with sa.orm.Session(get_or_create_engine(db_uri)) as session, session.begin():
+        session.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.id == conversation_id)
+            .values(parent_conversation_id=parent_id)
+        )
+
+
+@pytest.mark.parametrize("broken_link", ["missing-parent", "cycle"])
+def test_watcher_skip_asks_for_a_chain_with_a_broken_link(db_uri: str, broken_link: str) -> None:
+    """A parent the store does not hold, or a cycle, keeps the card.
+
+    The public API cannot write either, so the links are rewritten in the database.
+    """
+    root_id, worker_id = _persist_chain(db_uri, [_Member("auto"), _Member("auto")])
+    if broken_link == "missing-parent":
+        _set_parent(db_uri, worker_id, "0" * 32)  # a well-formed id no row holds
+    else:
+        _set_parent(db_uri, root_id, worker_id)
+    store = SqlAlchemyConversationStore(db_uri)
+    assert watcher_approval_skip_allowed(worker_id, "claude-native", store) is False
+
+
+@pytest.mark.parametrize(
+    "failing_table",
+    ["conversations", "session_permissions"],
+    ids=["session-rows", "owner-grants"],
+)
+def test_watcher_skip_asks_when_a_chain_read_fails(
+    db_uri: str, failing_table: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A database error while reading the chain keeps the card and says why."""
+    ids = _persist_chain(db_uri, [_Member("auto"), _Member("auto")])
+    store = SqlAlchemyConversationStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+
+    def refuse(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if f"FROM {failing_table} " in statement:
+            raise RuntimeError("database unavailable")
+
+    sa.event.listen(engine, "before_cursor_execute", refuse)
+    try:
+        assert watcher_approval_skip_allowed(ids[-1], "claude-native", store) is False
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", refuse)
+    assert "Could not check the session chain" in caplog.text

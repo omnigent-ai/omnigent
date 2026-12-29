@@ -200,7 +200,7 @@ def test_message_font_size_survives_rotation_and_reload(
             message_px = interface_px
             for element in prose:
                 expect(element).to_have_css("font-size", f"{message_px}px")
-            expect(prose[1]).to_have_css("line-height", f"{message_px * 1.6:g}px")
+            expect(prose[1]).to_have_css("line-height", f"{message_px * 1.45:g}px")
             for selector in ('[data-streamdown="inline-code"]', _CODE_BODY):
                 expect(assistant.locator(selector)).to_have_css(
                     "font-size", f"{message_px * 0.875:g}px"

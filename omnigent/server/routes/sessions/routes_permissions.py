@@ -243,8 +243,8 @@ def register_permissions_routes(
             response, or the caller's own ID to leave, e.g. ``"alice@example.com"``.
         :returns: 204 No Content.
         :raises OmnigentError: 404 if no session or no access, 403 when the
-            target holds the owner grant, 400 when leaving a sub-agent
-            session, 401 if unauthenticated.
+            target holds the owner grant or the server has leaving turned
+            off, 400 when leaving a sub-agent session, 401 if unauthenticated.
         """
         with activity_log(
             "session.permission_changed",
@@ -294,6 +294,14 @@ def register_permissions_routes(
                     "Cannot leave a session you own. Delete or archive it instead."
                     if leaving_self
                     else "Cannot revoke owner permissions",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            # Where grants come from an access list outside this server, a
+            # self-revoke can't take the access away, so the deployment turns
+            # leaving off. Checked last, so the refusals above keep precedence.
+            if leaving_self and not getattr(request.app.state, "session_leave", lambda: True)():
+                raise OmnigentError(
+                    "Leaving a shared session is turned off on this server.",
                     code=ErrorCode.FORBIDDEN,
                 )
             await asyncio.to_thread(permission_store.revoke, target_user_id, session_id)

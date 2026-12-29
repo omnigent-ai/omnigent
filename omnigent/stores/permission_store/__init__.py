@@ -452,6 +452,8 @@ class PermissionStore(ABC):
         user_id: str | None,
         conversation_id: str,
         required_level: int,
+        *,
+        project_id: str | None = None,
     ) -> bool:
         """Check whether *user_id* has a grant at *required_level* or above.
 
@@ -462,9 +464,44 @@ class PermissionStore(ABC):
         :param user_id: The authenticated user, or ``None`` if unauthenticated.
         :param conversation_id: The session to check.
         :param required_level: Minimum numeric level needed.
+        :param project_id: The loaded root session's project, when checking session access.
+            Apply :meth:`filter_session_access` before accepting its stored grants.
         :returns: ``True`` if a sufficient grant exists, ``False`` otherwise.
         """
         ...
+
+    def filter_session_access(
+        self,
+        user_id: str | None,
+        conversation_id: str,
+        access: ResolvedAccess,
+        *,
+        project_id: str | None,
+    ) -> ResolvedAccess:
+        """Keep ownership and inherited access, ignoring session shares in Factory projects.
+
+        The default SQL policy drops non-owner and public session grants. A store
+        providing folder inheritance must override this to retain that inherited
+        level. No grant rows are deleted. Only a granted non-owner in a project
+        incurs one project primary-key read, and none while Factory is off.
+        """
+        del user_id, conversation_id
+        from omnigent.server.auth import LEVEL_OWNER
+        from omnigent.server.session_sharing import factory_project_ids
+        from omnigent.server.sharing_settings import effective_public_level
+
+        if (
+            project_id is None
+            or access.user_grant_level == LEVEL_OWNER
+            or (
+                access.user_grant_level is None
+                and effective_public_level(access.public_grant_level) is None
+            )
+        ):
+            return access
+        if project_id not in factory_project_ids(self.storage_location, [project_id]):
+            return access
+        return ResolvedAccess(access.is_admin, None, None)
 
     @abstractmethod
     def get_permission_level(
