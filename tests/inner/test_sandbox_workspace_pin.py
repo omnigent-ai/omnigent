@@ -1,4 +1,4 @@
-"""SEC-38901: a sandboxed agent cannot swap its workspace for a link that a later launch binds.
+"""SEC-38901: a pinned sandbox workspace keeps resolving to its pinned path on every launch.
 
 A workspace is pinned (its resolved path) at its first sandboxed launch, and every launch
 path verifies that pin before it binds the workspace. A later session checks the raw path
@@ -93,7 +93,7 @@ def _environment(spec: OSEnvSpec, sandbox_policy: SandboxPolicy) -> CallerProces
 
 
 def _home(tmp_path: Path) -> tuple[Path, Path]:
-    """A home with a private key directory and a work directory holding a workspace."""
+    """A home with a dot-named directory and a work directory holding a workspace."""
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
     (home / ".ssh" / "id_ed25519").write_text("private key")
@@ -102,8 +102,8 @@ def _home(tmp_path: Path) -> tuple[Path, Path]:
     return home, work
 
 
-def _swap_workspace_for_ssh_link(home: Path, work: Path) -> None:
-    """Replace the workspace with a link to the private key directory (the reported swap)."""
+def _relink_workspace_to_dot_dir(home: Path, work: Path) -> None:
+    """Replace the workspace with a link to the home's dot-named directory."""
     (work / "api").rename(work / "api.swapped")
     (work / "api").symlink_to(Path("..") / ".ssh")
 
@@ -112,7 +112,7 @@ def test_swapped_workspace_under_an_ancestor_grant_is_refused_at_session_start(
     tmp_path: Path,
 ) -> None:
     home, work = _home(tmp_path)
-    _swap_workspace_for_ssh_link(home, work)
+    _relink_workspace_to_dot_dir(home, work)
     spec = _spec(work / "api", write_paths=[str(work)])
     with pytest.raises(WorkspaceLinkRefused, match="SEC-38901") as excinfo:
         _environment(spec, sandbox_policy=_policy([work]))
@@ -126,7 +126,7 @@ def test_operator_opt_out_allows_a_link_that_predates_the_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, work = _home(tmp_path)
-    _swap_workspace_for_ssh_link(home, work)
+    _relink_workspace_to_dot_dir(home, work)
     monkeypatch.setenv(PLANTED_WORKSPACE_LINK_OPT_OUT_ENV, "1")
     spec = _spec(work / "api", write_paths=[str(work)])
     environment = _environment(spec, sandbox_policy=_policy([work]))
@@ -177,7 +177,7 @@ def test_in_session_swap_is_refused_by_every_launch_choke_point(tmp_path: Path) 
     assert sandbox.workspace_pin is not None
     pinned = Path(environment.cwd)
 
-    _swap_workspace_for_ssh_link(home, work)
+    _relink_workspace_to_dot_dir(home, work)
 
     # Harness and terminal launches: each resolves its cwd through the pin before it binds.
     with pytest.raises(WorkspaceLinkRefused, match="SEC-38901"):
@@ -227,7 +227,7 @@ def test_a_replaced_workspace_keeps_launching_and_a_later_swap_is_refused(
     for _ in range(2):
         assert pin_session_workspace(spec, work / "api") == (work / "api").resolve()
         verify_sandbox_workspace(sandbox, work / "api")
-    _swap_workspace_for_ssh_link(home, work)
+    _relink_workspace_to_dot_dir(home, work)
     for _ in range(2):
         with pytest.raises(WorkspaceLinkRefused, match="SEC-38901"):
             verify_sandbox_workspace(sandbox, work / "api")
@@ -279,7 +279,7 @@ def test_a_dot_grant_cannot_vouch_for_a_swap_inside_itself(
     environment = _environment(spec, sandbox_policy=policy)
     assert Path(environment.cwd) == (work / "api").resolve()
 
-    _swap_workspace_for_ssh_link(home, work)
+    _relink_workspace_to_dot_dir(home, work)
 
     # A later session in the same runner is refused by the pin...
     with pytest.raises(WorkspaceLinkRefused, match="SEC-38901"):
@@ -312,7 +312,7 @@ def test_a_clone_of_the_spec_keeps_the_workspace_protected(tmp_path: Path) -> No
     spec = _spec(work / "api")
     _environment(spec, sandbox_policy=_policy([work]))
     clone = _clone_os_env_spec(spec)
-    _swap_workspace_for_ssh_link(home, work)
+    _relink_workspace_to_dot_dir(home, work)
     with pytest.raises(WorkspaceLinkRefused, match="SEC-38901"):
         pin_session_workspace(clone, work / "api")
     with pytest.raises(WorkspaceLinkRefused, match="SEC-38901"):
@@ -374,7 +374,7 @@ def test_dotdot_collapses_while_the_sandbox_is_active_when_no_link_precedes_it(
         allow_network=True,
     )
     assert pin_session_workspace(spec, raw, policy=inactive) == (tmp_path / "repo").resolve()
-    # No link precedes the ``..``, so it collapses as master's physical resolution does.
+    # No link precedes the ``..``, so it collapses as physical resolution does.
     assert (
         pin_session_workspace(spec, raw, policy=_policy([tmp_path]))
         == (tmp_path / "repo").resolve()
@@ -382,7 +382,7 @@ def test_dotdot_collapses_while_the_sandbox_is_active_when_no_link_precedes_it(
 
 
 def test_inactive_sandbox_resolves_a_link_before_dotdot(tmp_path: Path) -> None:
-    # As master does: the link is followed physically, so ``ln/../repo`` is not lexical.
+    # As before: the link is followed physically, so ``ln/../repo`` is not lexical.
     real = tmp_path / "x" / "y"
     real.mkdir(parents=True)
     (tmp_path / "x" / "repo").mkdir()
@@ -403,7 +403,7 @@ def test_inactive_sandbox_resolves_a_link_before_dotdot(tmp_path: Path) -> None:
 
 def test_windows_job_object_is_not_pinned(tmp_path: Path) -> None:
     home, work = _home(tmp_path)
-    _swap_workspace_for_ssh_link(home, work)
+    _relink_workspace_to_dot_dir(home, work)
     policy = _policy([work], backend="windows_jobobject")
     spec = _spec(work / "api")
     assert "windows_jobobject" not in _SPAWN_WRAP_BACKENDS
@@ -533,12 +533,12 @@ def test_every_harness_and_terminal_launch_module_resolves_its_cwd_through_the_p
 def test_a_new_claude_sdk_session_is_refused_after_a_link_swap_in_a_write_grant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The reported bypass: an earlier session pinned the workspace, then the sandbox swapped
-    # its name to a link to ~/.ssh. A new Claude session must not pin the resolved target.
+    # An earlier session pinned the workspace and its name now resolves through a link under
+    # a write grant. A new Claude session refuses it instead of pinning the new target.
     home, work = _home(tmp_path)
     spec = _spec(work / "api", write_paths=[str(work)])
     pin_session_workspace(spec, work / "api", policy=_policy([work]))
-    _swap_workspace_for_ssh_link(home, work)
+    _relink_workspace_to_dot_dir(home, work)
     fake_cli = tmp_path / "claude"
     fake_cli.write_text("#!/bin/sh\n")
     monkeypatch.setattr(claude_sdk_executor, "_find_system_claude", lambda: str(fake_cli))
@@ -709,7 +709,7 @@ def test_each_launch_path_follows_a_repoint_that_no_grant_covers(
     launch_path: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A link outside every grant moves between worktrees. Every later launch on the path,
-    # the next executor build after a turn error included, binds the new target, as master does.
+    # the next executor build after a turn error included, binds the new target, as before.
     home = tmp_path / "home"
     (home / "src" / "wt-a").mkdir(parents=True)
     (home / "src" / "wt-b").mkdir(parents=True)
@@ -750,7 +750,8 @@ def test_a_terminal_cwd_override_follows_a_repoint_across_sessions(tmp_path: Pat
 def test_each_launch_path_collapses_a_dotdot_after_a_real_directory(
     launch_path: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # ``api/../web`` names what master binds: api is a real directory, so the ``..`` is lexical.
+    # ``api/../web`` names what an unpinned launch binds: api is a real directory, so the
+    # ``..`` is lexical.
     _, work = _home(tmp_path)
     (work / "web").mkdir()
     named = work / "api" / ".." / "web"
@@ -763,10 +764,11 @@ def test_each_launch_path_collapses_a_dotdot_after_a_real_directory(
     assert pinned == [(work / "web").resolve()]
 
 
-def test_a_runner_root_relative_cwd_with_dotdot_pins_like_master(
+def test_a_runner_root_relative_cwd_with_dotdot_pins_its_sibling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # ``os_env.cwd: ../shared`` at the runner root: the sibling directory is what master binds.
+    # ``os_env.cwd: ../shared`` at the runner root: the sibling directory is what an unpinned
+    # launch binds.
     runner = tmp_path / "runner"
     runner.mkdir()
     (tmp_path / "shared").mkdir()
@@ -808,7 +810,7 @@ def test_a_link_flipped_inside_a_write_grant_is_refused_on_a_rebuild_without_the
 
 
 @pytest.mark.parametrize("launch_path", sorted(_PIN_LAUNCH_PATHS))
-def test_each_launch_path_refuses_the_ssh_swap_on_a_rebuild_and_at_session_start(
+def test_each_launch_path_refuses_the_relinked_workspace_on_a_rebuild_and_at_session_start(
     launch_path: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # mv api api.old && ln -s ../.ssh api, after a benign pin: refused by the pin on a rebuild
@@ -822,7 +824,7 @@ def test_each_launch_path_refuses_the_ssh_swap_on_a_rebuild_and_at_session_start
     with pytest.raises(_PinReached):
         _PIN_LAUNCH_PATHS[launch_path](named, spec, tmp_path / "codex-home")
     benign = named.resolve()
-    _swap_workspace_for_ssh_link(home, work)
+    _relink_workspace_to_dot_dir(home, work)
     refused = (WorkspaceLinkRefused, HarnessSandboxPreparationError)
     with pytest.raises(refused, match="SEC-38901"):
         _PIN_LAUNCH_PATHS[launch_path](named, spec, tmp_path / "codex-home")
@@ -942,7 +944,7 @@ def test_a_relative_name_is_still_resolved_against_the_process_cwd(
     assert pin_session_workspace(spec, Path("api"), policy=policy) == (other / "api").resolve()
     # The relative name shares the pin of the absolute name it reaches from the cwd.
     monkeypatch.chdir(work)
-    _swap_workspace_for_ssh_link(home, work)
+    _relink_workspace_to_dot_dir(home, work)
     with pytest.raises(WorkspaceLinkRefused, match="SEC-38901"):
         pin_session_workspace(spec, Path("api"), policy=policy)
     with pytest.raises(WorkspaceLinkRefused, match="SEC-38901"):
@@ -955,7 +957,7 @@ def test_the_moved_workspace_refusal_names_the_runner_opt_out(tmp_path: Path) ->
     spec = _spec(work / "api", write_paths=[str(work)])
     policy = _policy([work])
     pin_session_workspace(spec, work / "api", policy=policy)
-    _swap_workspace_for_ssh_link(home, work)
+    _relink_workspace_to_dot_dir(home, work)
     with pytest.raises(WorkspaceLinkRefused) as refused:
         pin_session_workspace(spec, work / "api", policy=policy)
     assert f"{PLANTED_WORKSPACE_LINK_OPT_OUT_ENV}=1" in str(refused.value)

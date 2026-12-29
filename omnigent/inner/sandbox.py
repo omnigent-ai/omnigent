@@ -3687,12 +3687,12 @@ def find_planted_workspace_link(
     """Return the first link on ``raw_cwd``'s path that a sandboxed session must not start on.
 
     Walks the path as written and then each link's target, so a link reached through a
-    target is checked too (a user's link above a grant can be re-pointed by the agent). A
+    target is checked too (a user's link above a grant may later be re-pointed). A
     link whose parent lies under a write grant is refused when its target leaves every
     grant, or when it lands on a dot-named path under the grant that the dotfile masker
     hides. Links outside every grant are followed but not refused. With
     ``refuse_links_under_grants``, any link under a grant is refused, whatever its target,
-    because the sandbox could have written it.
+    because it sits under a write grant.
     """
     real_grants = [Path(os.path.realpath(grant)) for grant in grants]
     absolute = Path(os.path.abspath(raw_cwd))
@@ -3768,10 +3768,10 @@ def _declared_write_grants(spec: OSEnvSpec, raw_cwd: Path) -> list[Path]:
 def _session_write_grants(spec: OSEnvSpec, raw_cwd: Path) -> list[Path]:
     """The write grants that may vouch for a link target, joined to the raw path.
 
-    Each grant is judged against the other grants, never against itself: a grant that
-    the sandbox could have re-pointed (a ``.`` grant whose workspace became a link)
-    must not vouch for its own target. Resolved policy roots are not used at all, because
-    they follow such a swap.
+    Each grant is judged against the other grants, never against itself: a grant whose
+    own path became a link (a ``.`` grant whose workspace became a link) does not vouch
+    for its own target. Resolved policy roots are not used at all, because they follow
+    such a change.
     """
     grants = _declared_write_grants(spec, raw_cwd)
     return [
@@ -3830,9 +3830,9 @@ def _collapse_dotdot_before_links(path: Path) -> Path:
 def _may_repin(spec: OSEnvSpec, workspace: Path) -> bool:
     """Whether a pinned name that now resolves elsewhere may be pinned to its new target.
 
-    A link on the name's path under a declared write grant could have been planted by the
-    sandbox, so it stays refused unless the runner opts out. A link that no grant covers is
-    one the user re-points, and it is followed as master does.
+    A link on the name's path under a declared write grant stays refused unless the runner
+    opts out. A link that no grant covers is one the user re-points, and it is followed as
+    before.
     """
     if not workspace.is_dir():
         return False
@@ -3854,7 +3854,7 @@ def pin_session_workspace(
     The first sandboxed launch of a workspace checks its raw path once (refusing links that
     predate the session, unless the runner opts out) and registers the workspace's resolved
     path. Every later launch of that workspace verifies the registration and returns the
-    pinned path, so no launch path binds a name that a sandboxed agent may have swapped. When
+    pinned path, so every launch path binds the same resolved workspace. When
     the name now resolves elsewhere, it is re-pinned only if ``_may_repin`` allows it.
     Sandboxes that are inactive, or whose backend does not wrap spawns, keep resolving the path.
     """
