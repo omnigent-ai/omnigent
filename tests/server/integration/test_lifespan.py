@@ -242,3 +242,22 @@ async def test_lifespan_releases_startup_heap_when_it_fails_after_freezing(
             if failure == "serving":
                 raise RuntimeError("serving failed")
     assert gc.get_freeze_count() <= before, "a failed lifespan left the startup heap frozen"
+
+
+async def test_lifespan_resumes_a_paused_collector_once_the_heap_is_frozen(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Collection is back on, after the freeze, by the time the server serves."""
+    from omnigent.server import startup_gc
+
+    monkeypatch.delenv("OMNIGENT_SERVER_GC_FREEZE", raising=False)
+    monkeypatch.setattr(startup_gc, "_paused", False)
+    gc.enable()
+    try:
+        startup_gc.pause_for_startup()
+        assert not gc.isenabled()
+        async with app.router.lifespan_context(app):
+            assert gc.isenabled()
+            assert gc.get_freeze_count() > 0
+    finally:
+        gc.enable()

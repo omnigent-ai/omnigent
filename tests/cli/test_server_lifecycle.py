@@ -938,3 +938,55 @@ def test_server_stop_finds_untracked_orphan_when_pidfile_lost(
 
     assert result.exit_code == 0, result.output
     assert "Stopped the background server." in result.output
+
+
+@pytest.mark.parametrize("outcome", ["served", "startup_failure"])
+def test_foreground_server_pauses_gc_for_startup_and_always_restores_it(
+    monkeypatch, tmp_path, db_uri, outcome
+):
+    import gc
+
+    import uvicorn.server
+
+    from omnigent.host import local_server
+    from omnigent.server import app as app_module
+    from omnigent.server import startup_gc
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    SqlAlchemyConversationStore(db_uri)
+    monkeypatch.setattr(startup_gc, "_paused", False)
+    monkeypatch.setattr("omnigent.cli._default_db_uri", lambda: db_uri)
+    monkeypatch.setattr(
+        "omnigent.cli._default_artifact_location", lambda: str(tmp_path / "artifacts")
+    )
+    monkeypatch.setattr(local_server, "pick_local_port", lambda port: 0)
+    monkeypatch.setattr(local_server, "local_server_url_if_healthy", Mock(return_value=None))
+    monkeypatch.setattr(local_server, "register_local_server", Mock())
+    monkeypatch.setattr(local_server, "clear_local_server_record", Mock())
+    monkeypatch.setattr("omnigent.cli._server_uvicorn_log_config", lambda path: None)
+    states = []
+    monkeypatch.setattr(
+        uvicorn.server.Server, "run", lambda self, sockets=(): states.append(gc.isenabled())
+    )
+    original = app_module.create_app
+    apps = []
+
+    def build(**kwargs):
+        states.append(gc.isenabled())
+        if outcome == "startup_failure":
+            raise RuntimeError("startup failed")
+        apps.append(original(**kwargs))
+        return apps[-1]
+
+    monkeypatch.setattr(app_module, "create_app", build)
+    gc.enable()
+    try:
+        result = CliRunner().invoke(cli, ["server", "--no-open"])
+        assert states[0] is False, "the collector ran while the server built its startup heap"
+        assert (result.exit_code == 0) == (outcome == "served"), result.output
+        assert gc.isenabled(), "a finished or failed boot left the collector off"
+    finally:
+        gc.enable()
+        for built in apps:
+            if built.state.factory is not None:
+                built.state.factory.close()

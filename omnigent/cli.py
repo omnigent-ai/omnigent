@@ -5202,6 +5202,12 @@ def server(
         if port == 0:
             port = int(listener.getsockname()[1])
 
+    from omnigent.server import startup_gc
+
+    # Startup frees almost no cycles; the lifespan resumes collection after its heap freeze.
+    startup_gc.pause_for_startup()
+    ctx.call_on_close(startup_gc.resume_after_startup)
+
     import uvicorn
     import uvicorn.server
 

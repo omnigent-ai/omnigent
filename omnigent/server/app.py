@@ -119,6 +119,7 @@ from omnigent.server import (
     session_pull_requests,
     shutdown_state,
     spaces,
+    startup_gc,
     workflows,
 )
 from omnigent.server.activity_logging import (
@@ -3859,6 +3860,7 @@ def create_app(
             stuck_tool_calls.start()
         # Startup is done; uvicorn starts serving once this lifespan yields.
         froze_startup_heap = _freeze_startup_heap()
+        startup_gc.resume_after_startup()
         # The session plane serves no ticket writes, so it has nothing to forward.
         remove_ticket_activity_forwarder = (
             _forward_ticket_activity(app) if plane != "session" else None
