@@ -1607,7 +1607,8 @@ async def test_only_a_github_rule_watcher_is_skipped_without_a_pause(
     make: Any, provider: str
 ) -> None:
     """A newer server's GitHub rule watcher, also shaped as a Slack manager's, is skipped, not
-    paused. Another provider's header still reads as a Slack manager whose link is missing."""
+    paused, after the same link read. Another provider's header still reads as a Slack manager
+    whose link is missing."""
     app, _client, project, _binding, task = await _manager(make)
     tasks = app.state.scheduled_task_store
     rule = uuid.uuid4().hex
@@ -1621,8 +1622,8 @@ async def test_only_a_github_rule_watcher_is_skipped_without_a_pause(
     assert delivered == [] and run.status == "skipped"
     github = provider == "github"
     assert tasks.get(task.id).state == ("active" if github else "paused")
-    beta = any(table.startswith("beta_factory_") for table in _factory_tables(statements))
-    assert beta is not github
+    # Both read the link the header names before the skip or the pause.
+    assert any(table.startswith("beta_factory_") for table in _factory_tables(statements))
 
 
 @pytest.mark.asyncio
