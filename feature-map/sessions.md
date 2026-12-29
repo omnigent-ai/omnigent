@@ -230,6 +230,8 @@ the header menu), and each place is a separate entry point.
   then other labels in order, across at most two rows. Extra labels collapse into
   **+N labels**; hover, focus or tap opens a popover listing only the hidden labels,
   and a second press closes it. The needs-human cue stays separate.
+  Cards show **Waiting on a prompt** from linked sessions' server state unless a
+  raised ask or a person wait already shows its own cue.
   Removing its Home space checks that Home is still the one shown. If it changed,
   removal leaves it linked and shows the current Home instead; see
   [Home space controls](factory-rules.md#how-to-get-to-it-user-pov).

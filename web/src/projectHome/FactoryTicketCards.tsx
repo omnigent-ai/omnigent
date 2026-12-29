@@ -30,6 +30,7 @@ import {
   TicketCardAgents,
   TicketCardStall,
   TicketCardStatusLine,
+  TicketCardPromptWait,
   useCardStatus,
   useCardLinkMetadata,
 } from "./FactoryTicketCardStatus";
@@ -379,6 +380,9 @@ export const TicketCard = memo(function TicketCard({
           waitChip={chipAsk ? "shown" : undefined}
         />
       </span>
+      <span id={metadataId("prompt")} className="contents">
+        <TicketCardPromptWait status={ticket.card_status} ask={ticket.ask} />
+      </span>
       <TicketCardChips
         ticket={ticket}
         kinds={kinds}
@@ -407,6 +411,7 @@ export const TicketCard = memo(function TicketCard({
           <span id={metadataId("agents")} className="contents">
             <TicketCardAgents
               status={ticket.card_status}
+              ask={ticket.ask}
               activityMark={!needsYou}
               linkProps={overlayLinkProps}
             />

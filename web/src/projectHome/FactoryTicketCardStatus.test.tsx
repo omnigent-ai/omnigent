@@ -1,4 +1,4 @@
-// Guards that a stalled card shows its stall note and one Wake comment to the router, waits for the router's name, and shows neither on a moving card.
+// Guards that a stalled card shows its stall note and one Wake comment to the router, waits for the router's name, and shows neither on a moving card; prompt waits stay visible and accessible.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -27,12 +27,19 @@ import type { ComponentProps } from "react";
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
-function cardWith(stall: TicketCardStatus["stall"]) {
+function cardWith(stall: TicketCardStatus["stall"], states: string[] = []) {
   const status: TicketCardStatus = {
     observed_at: nowSeconds(),
     wait: null,
-    agents: [],
-    agents_total: 0,
+    agents: states.map((state, index) => ({
+      session_id: `worker-${index}`,
+      name: `Worker ${index}`,
+      state,
+      last_update: null,
+      raised_ask: false,
+      can_respond: false,
+    })),
+    agents_total: states.length,
     agents_total_capped: false,
     stall,
   };
@@ -1078,6 +1085,131 @@ it("uses sign-off attention wording for a person wait with no responders", () =>
 function agentsScreenReaderText(stack: HTMLElement) {
   return stack.parentElement!.parentElement!.querySelector(":scope > .sr-only");
 }
+
+describe("prompt wait label", () => {
+  it("shows a prompt wait without adding requests", async () => {
+    /** A server-reported prompt wait adds visible status using only the board snapshot. */
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      requests.push(String(input));
+      return Response.json({ data: [] });
+    });
+    const baseline = renderCard(cardWith(null, ["idle"]));
+    await act(async () => {});
+    const before = requests.length;
+    baseline.unmount();
+    renderCard(cardWith(null, ["waiting on a prompt"]));
+    await act(async () => {});
+    expect(screen.getByText("Waiting on a prompt", { exact: true })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Inbox filter by project" })).toHaveAttribute(
+      "title",
+      "Session activity unknown\nWaiting on a prompt\nAgents (1): Worker 0",
+    );
+    expect(screen.getByTestId("factory-card-activity")).toHaveAttribute("data-activity", "unknown");
+    expect(requests).toHaveLength(before);
+    expect(requests).toEqual([]);
+  });
+
+  it.each(["waiting for approval", "idle", "archived", "running", "unknown"])(
+    "removes the prompt wait when the server reports %s",
+    (state) => {
+      /** Only the exact prompt-wait state earns the label, regardless of last update age. */
+      const waiting = renderCard(cardWith(null, ["waiting on a prompt"]));
+      expect(screen.getByText("Waiting on a prompt", { exact: true })).toBeVisible();
+      waiting.unmount();
+      const ticket = cardWith(null, [state]);
+      ticket.card_status!.agents![0].last_update = nowSeconds() - 60 * 60;
+      renderCard(ticket);
+      expect(screen.queryByText("Waiting on a prompt", { exact: true })).toBeNull();
+      expect(
+        screen.getByRole("link", { name: "Inbox filter by project" }),
+      ).not.toHaveAccessibleDescription(/waiting on a prompt/i);
+    },
+  );
+
+  it("keeps the prompt wait when the board snapshot is stale", () => {
+    /** Non-running agent states survive stale board reads until the server replaces them. */
+    const ticket = cardWith(null, ["waiting on a prompt"]);
+    ticket.card_status!.observed_at = nowSeconds() - 60 * 60;
+    ticket.card_status!.receivedAt = Date.now() - 60_000;
+    renderCard(ticket);
+    expect(screen.getByText("Waiting on a prompt", { exact: true })).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Inbox filter by project" }),
+    ).toHaveAccessibleDescription(/Waiting on a prompt/);
+    expect(screen.getByTestId("factory-card-activity")).toHaveAccessibleName(
+      "Session activity unknown",
+    );
+  });
+
+  it("describes multiple prompt waits once to screen readers", () => {
+    /** The aggregate visible label replaces duplicate per-agent prompt-wait announcements. */
+    renderCard(cardWith(null, ["waiting on a prompt", "waiting on a prompt", "idle"]));
+    expect(screen.getAllByText("Waiting on a prompt", { exact: true })).toHaveLength(1);
+    const link = screen.getByRole("link", { name: "Inbox filter by project" });
+    const description = link
+      .getAttribute("aria-describedby")!
+      .split(" ")
+      .map((id) => document.getElementById(id)!.textContent)
+      .join(" ");
+    expect(description.match(/waiting on a prompt/gi)).toHaveLength(1);
+    const summary = agentsScreenReaderText(screen.getByTestId("factory-card-agents"));
+    expect(summary).not.toHaveTextContent(/waiting on a prompt/i);
+    expect(summary).toHaveTextContent("3 agents.");
+    expect(summary).toHaveTextContent("Worker 0.");
+    expect(summary).toHaveTextContent("Worker 1.");
+    expect(summary).toHaveTextContent("Worker 2: idle");
+  });
+
+  it.each(["question", "risk-ok"])("defers to a raised %s ask", (reason) => {
+    /** A raised question or approval already supplies the card's visible response cue. */
+    const ticket = cardWith(null, ["waiting on a prompt"]);
+    const waiting = renderCard(ticket);
+    expect(screen.getByText("Waiting on a prompt", { exact: true })).toBeVisible();
+    waiting.unmount();
+    ticket.ask = { reason, question: "Which layout?", responders: [] };
+    renderCard(ticket);
+    expect(screen.queryByText("Waiting on a prompt", { exact: true })).toBeNull();
+    expect(screen.getByTestId("factory-card-waiting")).toBeVisible();
+    expect(screen.getByTestId("factory-card-waiting")).toHaveTextContent(
+      reason === "question" ? "Response needed" : "Approval needed",
+    );
+    expect(screen.queryByTestId("factory-card-status")).toBeNull();
+  });
+
+  it.each(["person", "sign_off", "until"] as const)(
+    "respects a %s ticket wait alongside a prompt wait",
+    (kind) => {
+      /** Person waits cover the same response cue; approval and timed waits stay distinct. */
+      const ticket = cardWith(null, ["waiting on a prompt"]);
+      const waiting = renderCard(ticket);
+      expect(screen.getByText("Waiting on a prompt", { exact: true })).toBeVisible();
+      waiting.unmount();
+      ticket.card_status!.wait = {
+        kind,
+        reason: "risk-ok",
+        responders: [],
+        raised_at: nowSeconds(),
+        until: nowSeconds() + 3600,
+      };
+      renderCard(ticket);
+      expect(screen.getByTestId("factory-card-status-text")).toBeVisible();
+      const prompt = screen.queryByText("Waiting on a prompt", { exact: true });
+      if (kind === "person") {
+        expect(prompt).toBeNull();
+        expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent("Response needed");
+      } else {
+        expect(prompt).toBeVisible();
+        expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent(
+          kind === "sign_off" ? "Waiting on risk approval" : "Waiting until",
+        );
+        expect(
+          screen.getByRole("link", { name: "Inbox filter by project" }),
+        ).toHaveAccessibleDescription(/Waiting on a prompt/);
+      }
+    },
+  );
+});
 
 it.each([true, undefined, false])(
   "keeps nameless agents in the avatar stack with redacted=%s",

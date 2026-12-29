@@ -11605,7 +11605,9 @@ def test_pending_period_stale_start_survives_factory_reenable_until_next_zero(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The retry window bounds a stale start; a successful column write lets zero clear it."""
+    """A stale start survives a Factory-off zero write until a Factory-on write confirms
+    the column; the next zero write clears it.
+    """
     from types import SimpleNamespace
 
     from omnigent.db.query_context import current_query_name

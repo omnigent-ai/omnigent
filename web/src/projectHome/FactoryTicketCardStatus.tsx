@@ -194,6 +194,34 @@ function isStale(status: TicketCardStatus, now: number): boolean {
   return now - (status.receivedAt ?? status.observed_at * 1000) >= EXPIRE_MS;
 }
 
+function promptWaitText(
+  status: TicketCardStatus | null | undefined,
+  ask?: TicketAsk | null,
+): string | null {
+  return !ask &&
+    status?.wait?.kind !== "person" &&
+    status?.agents?.some((agent) => agent.state === "waiting on a prompt")
+    ? "Waiting on a prompt"
+    : null;
+}
+
+/** Prompt waits persist like other non-running agent states until the next board read. */
+export function TicketCardPromptWait({
+  status,
+  ask,
+}: {
+  status: TicketCardStatus | null | undefined;
+  ask?: TicketAsk | null;
+}) {
+  const { enabled } = useCardStatus();
+  const text = enabled ? promptWaitText(status, ask) : null;
+  return text ? (
+    <span className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+      <span className="min-w-0 flex-1 truncate">{text}</span>
+    </span>
+  ) : null;
+}
+
 /** The card's wait, as one line; its sessions' activity is the corner mark. */
 export function TicketCardStatusLine({
   status,
@@ -564,15 +592,18 @@ export function useCardLinkMetadata(
               ask,
             )
           : null;
+      const promptWait = enabled ? promptWaitText(status, ask) : null;
       const lines = [
         ownerId ? `Owner: ${personName(ownerId)}` : null,
         activity,
         wait,
+        promptWait,
         agents,
       ].filter(Boolean);
       const statusParts = [
         activity && "activity",
         enabled && status?.wait && !(status.wait.kind === "person" && ask) && "status",
+        promptWait && "prompt",
         enabled && stalledFor(status, now) !== null && "stall",
         enabled && status?.agents_total != null && status.agents_total > 0 && "agents",
       ].filter((part): part is string => typeof part === "string");
@@ -626,12 +657,14 @@ export function TicketCardActivity({ status }: { status: TicketCardStatus | null
 /** The footer's linked agents, with a hover summary and the card's description. */
 export function TicketCardAgents({
   status,
+  ask,
   activityMark = true,
   linkProps,
 }: {
   /** The card's link: with it the stack opens the ticket and shows the agents on hover. */
   linkProps?: Omit<ComponentProps<typeof Link>, "ref" | "title">;
   status: TicketCardStatus | null | undefined;
+  ask?: TicketAsk | null;
   /** The card shows its activity mark, whose label names each working session. */
   activityMark?: boolean;
 }) {
@@ -733,10 +766,13 @@ export function TicketCardAgents({
           if (describedByMark) return null;
           const state =
             stale && agent.state === "running" ? "Session activity unknown" : agent.state;
+          // The status line covers the wait; keep the session's name and last update here.
+          const describedByLine =
+            agent.state === "waiting on a prompt" && promptWaitText(status, ask);
           const name = sessionName(agent);
           return (
             <span key={agent.session_id}>
-              {`${name ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`}
+              {`${name ?? "Linked session"}${describedByLine ? "" : `: ${state}`}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`}
               <FactoryCachedHarnessLabel
                 sessionId={name === null ? null : agent.session_id}
                 hideIfName={name ?? undefined}
