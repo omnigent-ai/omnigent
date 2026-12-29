@@ -299,9 +299,10 @@ class StartupLease:
         """Record prompt delivery or a known startup failure, with a live lease.
 
         ``succeeded`` is for a prompt delivered into a continued session, whose
-        run does not wait for the turn it joins. A ``failed`` startup is
-        *retryable* only when its prompt never reached the agent; the task's
-        retry settings then decide whether it runs again.
+        run does not wait for the turn it joins. A ``failed`` startup, or one
+        ``skipped`` because its host is offline, is *retryable* only when its
+        prompt never reached the agent; the task's retry settings then decide
+        whether it runs again.
         """
         if status not in {"running", "succeeded", "failed", "skipped"}:
             raise ValueError(

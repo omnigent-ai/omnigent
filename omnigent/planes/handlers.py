@@ -19,6 +19,8 @@ from omnigent.planes.api import (
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
+    PRIORITY_CREATE_OPERATION,
+    PRIORITY_UPDATE_OPERATION,
     ROLE_DELEGATION_HEADER,
     ROLE_SESSION_PATH,
     SESSION_PROMPT_ANSWER_PATH,
@@ -366,10 +368,12 @@ def create_ticket_write_plane_app(project_app: Any, *, auth: PlaneAuth) -> FastA
             )
 
     @app.post(TICKET_WRITE_PATH + "/create")
+    @app.post(f"{TICKET_WRITE_PATH}/{PRIORITY_CREATE_OPERATION}")
     async def create_ticket(body: TicketCreateRequest) -> JSONResponse:
         return await write(body)
 
     @app.post(TICKET_WRITE_PATH + "/update")
+    @app.post(f"{TICKET_WRITE_PATH}/{PRIORITY_UPDATE_OPERATION}")
     async def update_ticket(body: TicketUpdateRequest) -> JSONResponse:
         return await write(body)
 

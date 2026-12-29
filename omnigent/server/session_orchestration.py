@@ -24,7 +24,6 @@ from omnigent.server.auth import (
 from omnigent.server.feature_flags import Feature
 from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
-from omnigent.server.sharing_settings import peer_session_messaging_enabled
 from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
@@ -334,9 +333,7 @@ def require_orchestration_source(
     """
     if not request.app.state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION):
         raise OmnigentError("Session orchestration is disabled", code=ErrorCode.FORBIDDEN)
-    if target_id is not None and not peer_session_messaging_enabled(
-        request.app.state.feature_flags
-    ):
+    if target_id is not None and not request.app.state.peer_session_messaging():
         raise OmnigentError("Messaging other sessions is disabled", code=ErrorCode.FORBIDDEN)
     if not user_id or permissions is None:
         raise OmnigentError("Session orchestration requires ownership", code=ErrorCode.FORBIDDEN)
@@ -471,7 +468,7 @@ def peer_message_context(
 
     if source.labels.get(MANAGER_TARGET_LABEL) and (
         not state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION)
-        or not peer_session_messaging_enabled(state.feature_flags)
+        or not state.peer_session_messaging()
     ):
         raise OmnigentError("Messaging other sessions is disabled", code=ErrorCode.FORBIDDEN)
 
@@ -493,7 +490,7 @@ def resolve_manager_router_alias(
     """Resolve the messaging alias only for a verified, associated private manager."""
     from omnigent.factory.session_messaging import forwarding_destination
 
-    if not peer_session_messaging_enabled(request.app.state.feature_flags):
+    if not request.app.state.peer_session_messaging():
         raise OmnigentError("Messaging other sessions is disabled", code=ErrorCode.FORBIDDEN)
     source = require_orchestration_source(request, user_id, conversations, permissions)
     state = request.app.state
