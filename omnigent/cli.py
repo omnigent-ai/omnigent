@@ -4128,6 +4128,7 @@ def _build_host_daemon_env(
         _RUNNER_ENV_ALLOWLIST_PREFIXES,
         RUNNER_ENV_PASSTHROUGH_ENV_VAR,
     )
+    from omnigent.host.extension import HOST_EXTENSION_ENV_VAR
     from omnigent.host.identity import (
         HOST_ID_ENV_VAR,
         HOST_NAME_ENV_VAR,
@@ -4172,6 +4173,7 @@ def _build_host_daemon_env(
             or key in local_server_env_vars
             or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_EXTENSION_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
@@ -4187,6 +4189,7 @@ def _build_host_daemon_env(
             if key in _RUNNER_ENV_ALLOWLIST
             or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_EXTENSION_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
