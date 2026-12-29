@@ -680,6 +680,7 @@ async def test_correlated_error_recovers_a_missed_turn_start(tmp_path: Path) -> 
     _seed_active_turn(tmp_path, "previous_turn")
     assert fwd.clear_active_turn_id_if_matches(tmp_path, "previous_turn")
     client = _RecordingClient()
+    forwarder_state = fwd._CodexForwarderState(turn_start_unconfirmed=True)
     await fwd._handle_event(
         client,  # type: ignore[arg-type]
         session_id="conv_x",
@@ -696,8 +697,19 @@ async def test_correlated_error_recovers_a_missed_turn_start(tmp_path: Path) -> 
         usage_coalescer=fwd._SessionUsageCoalescer(client, "conv_x"),  # type: ignore[arg-type]
         elicitation_tracker=fwd._CodexElicitationTaskTracker(),
         expected_thread_id="thread_123",
-        forwarder_state=fwd._CodexForwarderState(),
+        forwarder_state=forwarder_state,
     )
+    # The failed turn's late user message must not make it active again.
+    await fwd._post_missed_turn_start(
+        client,  # type: ignore[arg-type]
+        session_id="conv_x",
+        bridge_dir=tmp_path,
+        thread_id="thread_123",
+        event=_turn_event("item/completed", "missed_start_turn", "userMessage"),
+        forwarder_state=forwarder_state,
+    )
+    bridge = read_bridge_state(tmp_path)
+    assert bridge is not None and bridge.active_turn_id is None
     assert len(client.posts) == 1
     assert client.posts[0][1]["data"]["status"] == "failed"
     assert client.posts[0][1]["data"]["response_id"] == "codex_missed_start_turn"

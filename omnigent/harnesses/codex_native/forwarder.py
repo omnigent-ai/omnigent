@@ -5615,8 +5615,6 @@ async def _maybe_handle_turn_event(
                     )
         return True
     if method in {"turn/completed", "turn/failed"}:
-        if forwarder_state is not None:
-            forwarder_state.turn_start_unconfirmed = False
         await _handle_terminal_turn_boundary(
             client,
             session_id=session_id,
@@ -5829,6 +5827,8 @@ async def _handle_terminal_turn_boundary(
 ) -> None:
     """Serialize terminal cleanup behind any unfinished authoritative replay."""
     async with _conversation_item_delivery_scope(session_id):
+        if forwarder_state is not None:
+            forwarder_state.turn_start_unconfirmed = False
         await _handle_terminal_turn_boundary_inner(
             client,
             session_id=session_id,
@@ -7576,19 +7576,20 @@ async def _post_missed_turn_start(
             return
         item = params.get("item")
         # A background command can finish after its turn; a user message can't.
-        if (
+        start_confirmed = (
             state.active_turn_id is None
             and forwarder_state.turn_start_unconfirmed
             and isinstance(item, dict)
             and item.get("type") == "userMessage"
-        ):
-            update_active_turn_id(bridge_dir, turn_id)
-        elif state.active_turn_id != turn_id:
+        )
+        if state.active_turn_id != turn_id and not start_confirmed:
             return
         # A failure already posted for the turn, such as a stopped goal's, stays its status.
         if _turn_failure_already_posted(forwarder_state, turn_id):
             forwarder_state.running_reported_turn_id = turn_id
             return
+        if start_confirmed:
+            update_active_turn_id(bridge_dir, turn_id)
         # Only an accepted publish settles this turn's running; a failed one is retried by
         # the next live item, rather than suppressing recovery for the rest of the turn.
         published = await _post_turn_status_edge(
