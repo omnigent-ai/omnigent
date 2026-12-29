@@ -244,8 +244,10 @@ def _binding_problem(
     # A paused connection's task is refused before any read.
     if payload.get("desired_state", "active") != "active":
         return run_refusal(provider, WatcherHealth("paused"))
-    # Firing doesn't wait for the Lead, so its check is skipped.
-    health = _observed_health(factory, target, payload, task, lambda: True)
+    # Firing doesn't wait for the Lead, so its check is skipped. Every caller handles a held
+    # marker itself, so judge the watcher without it.
+    unmarked = {**payload, "manager_operation": None}
+    health = _observed_health(factory, target, unmarked, task, lambda: True)
     if health.state == "starting":
         # A failed start's session is capped by the fire's own read of its attempts.
         return _first_start_refusal(factory, task, provider) if task.session_id is None else None

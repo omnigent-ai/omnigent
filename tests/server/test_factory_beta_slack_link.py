@@ -2100,3 +2100,19 @@ async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any
     # A fresh pooled connection's PRAGMAs depend on pool timing, not on the poll's work.
     queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
     assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS, "\n".join(queries)
+
+
+@pytest.mark.asyncio
+async def test_a_repairs_held_sync_leaves_an_unusable_replacement_paused(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under its own marker, Repair resumes the replacement only if it could fire."""
+    app, client, project, binding, _ = await _manager(make)
+    unusable = ("session_unusable", "The session can't continue.")
+    monkeypatch.setattr(
+        app.state.factory, "slack_manager_session_problem", lambda task, source: unusable
+    )
+    repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert repaired.status_code == 200, repaired.text
+    replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
+    assert replacement.session_id is not None and replacement.state == "paused"
