@@ -90,6 +90,8 @@ def drop_attributes(
 
 
 _recent_drops: OrderedDict[str, DisconnectEvidence] = OrderedDict()
+# Each runner's newest connect time, so a reconnect only names its predecessor's drop.
+_last_connections: OrderedDict[str, float] = OrderedDict()
 _recent_drops_lock = threading.Lock()
 
 
@@ -104,6 +106,17 @@ def remember_runner_drop(runner_id: str, evidence: DisconnectEvidence | None) ->
             _recent_drops.popitem(last=False)
 
 
+def record_runner_connection(runner_id: str, connected_at: float) -> float | None:
+    """Store *runner_id*'s newest connect time and return the previous one, if known."""
+    with _recent_drops_lock:
+        previous = _last_connections.get(runner_id)
+        _last_connections[runner_id] = connected_at
+        _last_connections.move_to_end(runner_id)
+        while len(_last_connections) > _RECENT_DROP_LIMIT:
+            _last_connections.popitem(last=False)
+    return previous
+
+
 def recent_runner_drop(runner_id: str | None, *, since: float) -> DisconnectEvidence | None:
     """Return *runner_id*'s latest drop at or after *since* (Unix epoch seconds), else ``None``."""
     if runner_id is None:
@@ -116,6 +129,7 @@ def recent_runner_drop(runner_id: str | None, *, since: float) -> DisconnectEvid
 
 
 def reset_for_tests() -> None:
-    """Forget every remembered drop (test isolation)."""
+    """Forget every remembered drop and connection (test isolation)."""
     with _recent_drops_lock:
         _recent_drops.clear()
+        _last_connections.clear()

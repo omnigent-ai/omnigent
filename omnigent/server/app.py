@@ -146,6 +146,7 @@ from omnigent.server.disconnect_evidence import (
     DisconnectEvidence,
     drop_attributes,
     recent_runner_drop,
+    record_runner_connection,
     remember_runner_drop,
 )
 from omnigent.server.feature_flags import (
@@ -7193,10 +7194,16 @@ def create_app(
             return
         # Status edges applied after this point come from work on this connection.
         connect_intake = _next_status_intake()
-        # A turn this reconnect finds lost was ended by a drop inside the grace.
+        # A turn this reconnect finds lost was ended by the previous connection's drop,
+        # so skip drops from before that connection (it may have recovered the turn).
+        previous_connected_at = record_runner_connection(runner_id, connection.connected_at)
         lost_turn_drop = drop_attributes(
             recent_runner_drop(
-                runner_id, since=connection.connected_at - RUNNER_DISCONNECT_GRACE_S
+                runner_id,
+                since=max(
+                    connection.connected_at - RUNNER_DISCONNECT_GRACE_S,
+                    previous_connected_at or 0.0,
+                ),
             ),
             hold_s=None,
             hold_outcome=None,

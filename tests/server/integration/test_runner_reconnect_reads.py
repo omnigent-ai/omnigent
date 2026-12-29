@@ -400,21 +400,38 @@ async def test_fresh_runner_under_the_same_id_settles_only_a_turn_it_does_not_ru
     ]
 
 
+@pytest.mark.parametrize(
+    ("previous_connection_offset_s", "names_drop"),
+    [
+        pytest.param(None, True, id="no-earlier-connection-known"),
+        pytest.param(-5.0, True, id="drop-ended-the-previous-connection"),
+        # The dropped tunnel's successor recovered the turn, then went away without a drop.
+        pytest.param(1.0, False, id="drop-predates-the-previous-connection"),
+    ],
+)
 async def test_a_turn_lost_on_reconnect_names_the_drop_before_it(
-    budget_app: FastAPI, caplog: pytest.LogCaptureFixture
+    budget_app: FastAPI,
+    caplog: pytest.LogCaptureFixture,
+    previous_connection_offset_s: float | None,
+    names_drop: bool,
 ) -> None:
-    # The runner's last tunnel dropped with 1006 just before a fresh runner took its id.
+    # The runner's tunnel dropped with 1006 shortly before a fresh runner took its id.
     root = _running_root(budget_app)
     sessions._session_status_cache[root.id] = "running"
+    dropped_at = time.time() - 2.0
     disconnect_evidence.remember_runner_drop(
         _RUNNER,
         DisconnectEvidence(
-            disconnected_at=time.time(),
+            disconnected_at=dropped_at,
             close_code=1006,
             close_reason_category="abnormal",
             connection_age_s=7.25,
         ),
     )
+    if previous_connection_offset_s is not None:
+        disconnect_evidence.record_runner_connection(
+            _RUNNER, dropped_at + previous_connection_offset_s
+        )
     async with _reconnect(budget_app, caplog, fake_init=True, turn_running=False):
         pass
     [failure] = [
@@ -424,8 +441,11 @@ async def test_a_turn_lost_on_reconnect_names_the_drop_before_it(
         and getattr(record, "session_id", None) == root.id
     ]
     assert failure.attributes["origin"] == "runner_disconnected_mid_turn"
-    assert failure.attributes["drop_close_code"] == "1006"
-    assert failure.attributes["drop_connection_age_s"] == "7.25"
+    if names_drop:
+        assert failure.attributes["drop_close_code"] == "1006"
+        assert failure.attributes["drop_connection_age_s"] == "7.25"
+    else:
+        assert not [key for key in failure.attributes if key.startswith("drop_")]
 
 
 async def test_a_turn_started_after_the_reconnect_is_not_failed(
