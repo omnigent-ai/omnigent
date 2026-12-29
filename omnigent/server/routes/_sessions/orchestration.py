@@ -22,7 +22,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cache, partial
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 import httpx
 from fastapi import (
@@ -345,6 +345,8 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
 from omnigent.server.routes._sessions.helpers import (
     _PER_PROMPT_ELICITATION_ID_RE,
     SessionLiveness,
+    _ancestor_elicitation_mirror_lock,
+    _ancestor_session_ids,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
     _attention_for_runner,
@@ -638,6 +640,269 @@ def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+# Claude's terminal-mirrored prompts: the hook lingers after the user answers in the
+# terminal, so only these are closed when the dialog is known to be gone.
+_CLAUDE_NATIVE_TERMINAL_PROMPT_POLICIES = frozenset(
+    {"claude_native_permission", "claude_native_mcp_elicitation"}
+)
+# A prompt younger than this may predate the blocked report that would be clearing it.
+_BLOCKED_CLEAR_MIN_AGE_S = 0.25
+# The ``blocked_on`` of each session's latest accepted, non-inferred status. A pane-inferred
+# reason or an OpenCode retry notice must not stand in for a dialog Claude reported.
+_session_explicit_blocked_on_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# The intake of the edge that last set it; ``_publish_status`` orders only status changes, so a
+# delayed same-status edge needs its own sequence.
+_session_explicit_status_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+# The latest turn id seen running, kept after ``_publish_status`` clears the active one, so a
+# repeated replay of an older turn's Stop is still recognized as older.
+_session_latest_turn_id_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+
+
+def _is_dialog_blocked_on(reason: str | None) -> bool:
+    """
+    Whether a status's ``blocked_on`` names a dialog the agent is parked on.
+
+    :param reason: The status's ``blocked_on``, e.g. ``"permission prompt"``.
+    :returns: ``False`` for no reason and for OpenCode's ``"Retrying..."`` notices.
+    """
+    return bool(reason) and not (reason or "").startswith("Retrying")
+
+
+class _ClaudeSweepBaseline(NamedTuple):
+    """What a status edge may close, fixed when the edge arrived.
+
+    :param cutoff: ``time.monotonic()`` at arrival; later prompts belong to a later turn.
+    :param candidate_ids: The session's pending prompt ids at arrival.
+    :param active_response_id: The turn the session was running at arrival, if any.
+    """
+
+    cutoff: float
+    candidate_ids: frozenset[str]
+    active_response_id: str | None
+
+
+def _claude_sweep_baseline(session_id: str) -> _ClaudeSweepBaseline:
+    """
+    Snapshot which prompts a status edge may close; call before the edge's first await.
+
+    :param session_id: Session reporting the status, e.g. ``"conv_abc123"``.
+    :returns: The arrival time, pending prompt ids and active turn id.
+    """
+    ids = frozenset(
+        event["elicitation_id"]
+        for event in pending_elicitations.snapshot_for(session_id)
+        if isinstance(event.get("elicitation_id"), str)
+    )
+    active_response_id = _session_active_response_cache.get(session_id)
+    if active_response_id:
+        _session_latest_turn_id_cache[session_id] = active_response_id
+    else:
+        active_response_id = _session_latest_turn_id_cache.get(session_id)
+    return _ClaudeSweepBaseline(time.monotonic(), ids, active_response_id)
+
+
+def _status_edge_applied(session_id: str, status: str, status_intake: int | None) -> bool:
+    """
+    Whether ``_publish_status`` accepted the edge instead of dropping it as stale or sticky.
+
+    :param session_id: Session the edge was published for.
+    :param status: The edge's status, e.g. ``"idle"``.
+    :param status_intake: The edge's intake sequence.
+    :returns: ``False`` when a newer edge was applied first, or the session is still on
+        another status, e.g. a sticky ``failed`` that dropped an idle.
+    """
+    return (
+        status_intake is not None
+        and _session_last_applied_intake.get(session_id, 0) <= status_intake
+        and _session_status_cache.get(session_id) == status
+    )
+
+
+def _note_session_blocked_on_elicitations(session_id: str, blocked_on: str | None) -> None:
+    """
+    Remember that the session reported a blocking dialog while these prompts were parked.
+
+    A later unblocked report then proves the dialog went away, rather than that it
+    never appeared. OpenCode's ``"Retrying..."`` reasons are not dialogs.
+
+    :param session_id: Session reporting the status, e.g. ``"conv_abc123"``.
+    :param blocked_on: The status's ``blocked_on``, e.g. ``"permission prompt"``.
+    :returns: None.
+    """
+    if not _is_dialog_blocked_on(blocked_on):
+        return
+    for parked in list(_harness_parked_elicitations.values()):
+        if (
+            parked.session_id == session_id
+            and parked.policy_name in _CLAUDE_NATIVE_TERMINAL_PROMPT_POLICIES
+        ):
+            parked.saw_blocked = True
+
+
+async def _resolve_stale_claude_native_elicitations(
+    session_id: str,
+    conversation_store: ConversationStore | None,
+    *,
+    only_seen_blocked: bool = False,
+    min_age_s: float = 0.0,
+    parked_before: float | None = None,
+    grace_candidate_ids: frozenset[str] | None = None,
+) -> list[str]:
+    """
+    Close Claude terminal prompts whose dialog is no longer on screen.
+
+    Claude never closes a ``PermissionRequest`` hook when the user answers in its
+    terminal, so the prompt's card would otherwise wait out the re-park grace.
+    Only this session's own ``claude_native_*`` prompts are touched; policy asks,
+    other harnesses' prompts and sub-agent prompts mirrored into this session have
+    their own lifecycle.
+
+    :param session_id: Session whose prompts to close, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store used to mirror the clear into ancestor streams.
+    :param only_seen_blocked: Close only parked prompts that saw the session blocked
+        while they were parked (the dialog-closed edge). ``False`` is for a turn that
+        ended, which closes every such prompt, parked or waiting out the grace.
+    :param min_age_s: Spare parked prompts younger than this many seconds.
+    :param parked_before: ``time.monotonic()`` when the status edge was observed; a
+        prompt parked after it belongs to a later turn and is spared.
+    :param grace_candidate_ids: Ids pending when the edge was observed; a grace-window
+        prompt not among them is spared. ``None`` allows every pending prompt.
+    :returns: Ids of the prompts closed.
+    """
+    resolved: list[str] = []
+    now = time.monotonic()
+    for elicitation_id, parked in list(_harness_parked_elicitations.items()):
+        if (
+            parked.session_id != session_id
+            or parked.policy_name not in _CLAUDE_NATIVE_TERMINAL_PROMPT_POLICIES
+            or parked.ended.is_set()
+            or parked.resolved_elsewhere.is_set()
+            or _harness_elicitation_owners.get(elicitation_id) not in (None, session_id)
+        ):
+            continue
+        if parked_before is not None and parked.parked_at > parked_before:
+            continue
+        if only_seen_blocked and not parked.saw_blocked:
+            continue
+        if min_age_s > 0.0 and now - parked.parked_at < min_age_s:
+            continue
+        parked.resolved_elsewhere.set()
+        resolved.append(elicitation_id)
+    if only_seen_blocked:
+        return resolved
+    # Prompts between a severed poll and its re-park have no parked wait to wake.
+    grace_pending: list[str] = []
+    for event in pending_elicitations.snapshot_for(session_id):
+        elicitation_id = event.get("elicitation_id")
+        params = event.get("params")
+        if (
+            not isinstance(elicitation_id, str)
+            or not isinstance(params, dict)
+            or params.get("policy_name") not in _CLAUDE_NATIVE_TERMINAL_PROMPT_POLICIES
+            or params.get("target_session_id") not in (None, session_id)
+            or _harness_elicitation_owners.get(elicitation_id) not in (None, session_id)
+            or elicitation_id in resolved
+            or (grace_candidate_ids is not None and elicitation_id not in grace_candidate_ids)
+        ):
+            continue
+        parked = _harness_parked_elicitations.get(elicitation_id)
+        if parked is not None and parked.session_id == session_id and not parked.ended.is_set():
+            continue
+        _signal_harness_elicitation_resolved_by_id(session_id, elicitation_id)
+        _publish_elicitation_resolved(session_id, elicitation_id)
+        grace_pending.append(elicitation_id)
+        resolved.append(elicitation_id)
+    if grace_pending and conversation_store is not None:
+        # One ancestor walk per sweep, not one per card.
+        ancestor_ids = await asyncio.to_thread(
+            _ancestor_session_ids, conversation_store, session_id
+        )
+        with _ancestor_elicitation_mirror_lock:
+            for elicitation_id in grace_pending:
+                if pending_elicitations.lookup(elicitation_id, conversation_id=session_id):
+                    continue  # The session re-asked under this id; its mirror owns the card.
+                for ancestor_id in ancestor_ids:
+                    _publish_elicitation_resolved(ancestor_id, elicitation_id)
+    return resolved
+
+
+async def _sweep_claude_prompts_after_status(
+    session_id: str,
+    conversation_store: ConversationStore | None,
+    *,
+    status: str,
+    status_intake: int | None,
+    turn_completed: bool,
+    new_blocked_on: str | None,
+    baseline: _ClaudeSweepBaseline,
+    clears_dialog: bool,
+    response_id: str | None = None,
+    edge_accepted: bool | None = None,
+) -> None:
+    """
+    Close Claude prompts a non-inferred status edge proves are gone, and track its reason.
+
+    :param session_id: Session that reported the status.
+    :param conversation_store: Store used to mirror clears into ancestor streams.
+    :param status: The edge's status, e.g. ``"running"``.
+    :param status_intake: The edge's intake sequence; a dropped or superseded edge sweeps nothing.
+    :param turn_completed: Whether the edge confirms the turn finished.
+    :param new_blocked_on: This edge's ``blocked_on``, or ``None``.
+    :param baseline: What the edge may close, fixed before its first await.
+    :param clears_dialog: Whether the edge observes the terminal, so an absent ``blocked_on``
+        ends a dialog (the runner's own report). A hook forwarder's edge does not observe it:
+        it only closes prompts for a finished turn, or notes a dialog it names.
+    :param response_id: The turn a completion or failure names; one for an older turn than
+        the active one closes nothing.
+    :param edge_accepted: Overrides the intake check for an edge published under another
+        intake, e.g. a disconnect recovery's idle.
+    :returns: None.
+    """
+    if edge_accepted is None:
+        edge_accepted = _status_edge_applied(session_id, status, status_intake)
+    if not edge_accepted:
+        return
+    # ``_publish_status`` does not order same-status edges; a delayed one must not undo a newer.
+    if (
+        status_intake is not None
+        and _session_explicit_status_intake.get(session_id, 0) > status_intake
+    ):
+        return
+    terminal = turn_completed or status == "failed"
+    if terminal and response_id and baseline.active_response_id:
+        if baseline.active_response_id != response_id:
+            return  # An older turn's Stop or failure, replayed while a newer turn runs.
+    if not (terminal or clears_dialog or _is_dialog_blocked_on(new_blocked_on)):
+        return  # A forwarder's running edge says nothing about the terminal's dialog.
+    # Read now, not at arrival: the previous edge may have been applied during an await.
+    prev_blocked_on = _session_explicit_blocked_on_cache.get(session_id) or ""
+    _session_explicit_blocked_on_cache[session_id] = new_blocked_on or ""
+    if status_intake is not None:
+        _session_explicit_status_intake[session_id] = status_intake
+    dialog_ended = _is_dialog_blocked_on(prev_blocked_on) and not _is_dialog_blocked_on(
+        new_blocked_on
+    )
+    if terminal or (dialog_ended and status == "idle" and clears_dialog):
+        await _resolve_stale_claude_native_elicitations(
+            session_id,
+            conversation_store,
+            only_seen_blocked=False,
+            min_age_s=0.0,
+            parked_before=baseline.cutoff,
+            grace_candidate_ids=baseline.candidate_ids,
+        )
+    elif _is_dialog_blocked_on(new_blocked_on):
+        _note_session_blocked_on_elicitations(session_id, new_blocked_on)
+    elif dialog_ended and clears_dialog and status in {"running", "waiting"}:
+        await _resolve_stale_claude_native_elicitations(
+            session_id,
+            conversation_store,
+            only_seen_blocked=True,
+            min_age_s=_BLOCKED_CLEAR_MIN_AGE_S,
+            parked_before=baseline.cutoff,
+        )
+
+
 async def _publish_and_wait_for_harness_elicitation(
     request: Request,
     *,
@@ -719,6 +984,8 @@ async def _publish_and_wait_for_harness_elicitation(
         resolved_elsewhere=asyncio.Event(),
         request_fingerprint=request_fingerprint,
         effects=effects,
+        policy_name=getattr(params, "policy_name", None),
+        saw_blocked=_is_dialog_blocked_on(_session_explicit_blocked_on_cache.get(session_id)),
     )
     # Before any registry write, so a refused call cannot touch another session's entries.
     _refuse_foreign_harness_elicitation(elicitation_id, session_id)
@@ -746,6 +1013,10 @@ async def _publish_and_wait_for_harness_elicitation(
         )
         if tombstone is not None:
             # Verdict from the un-parked gap; None = terminal answered (fail-ask).
+            if tombstone.result is None:
+                request_state = getattr(request, "state", None)
+                if request_state is not None:
+                    request_state.elicitation_resolved_elsewhere = True
             return tombstone.result
         event = ElicitationRequestEvent(
             type="response.elicitation_request",
@@ -806,7 +1077,10 @@ async def _publish_and_wait_for_harness_elicitation(
             return verdict
         settled = parked.resolved_elsewhere.is_set()
         if settled:
-            request.state.elicitation_resolved_elsewhere = True
+            # Lets the hook route tell this empty answer from a genuine timeout.
+            request_state = getattr(request, "state", None)
+            if request_state is not None:
+                request_state.elicitation_resolved_elsewhere = True
         return None
     finally:
         if not future.done():
@@ -1041,6 +1315,10 @@ def _schedule_deferred_elicitation_clear(
         a newer attempt or a card already confirmed by the recorder.
     """
 
+    was_pending = (
+        pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is not None
+    )
+
     async def _clear_after_grace() -> None:
         """
         Sleep out the grace, then publish the clear unless re-parked.
@@ -1063,6 +1341,11 @@ def _schedule_deferred_elicitation_clear(
                 != native_delivery_attempt
             ):
                 return  # A receipt or a newer delivery attempt superseded this wait.
+        elif (
+            was_pending
+            and pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is None
+        ):
+            return  # The card was already closed, e.g. by an immediate resolve.
         _publish_elicitation_resolved(session_id, elicitation_id, reason="unanswered")
         if conversation_store is not None:
             await asyncio.to_thread(
@@ -12713,6 +12996,9 @@ def _relinquish_session_live_state(session_id: str) -> None:
     _session_response_opener_cache.pop(session_id, None)
     _session_forwarded_input_ids.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
+    _session_explicit_blocked_on_cache.pop(session_id, None)
+    _session_explicit_status_intake.pop(session_id, None)
+    _session_latest_turn_id_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
 
 
@@ -13531,9 +13817,12 @@ async def _relay_runner_stream_once(
                     if evt_type == "session.status":
                         status_intake = _next_status_intake()
                         status_at_intake = _session_status_cache.get(session_id)
+                        # Before any await: this edge may only close prompts that exist now.
+                        sweep_baseline = _claude_sweep_baseline(session_id)
                     else:
                         status_intake = None
                         status_at_intake = None
+                        sweep_baseline = None
                     # The runner emits session.status events
                     # directly.
                     # Re-publish via _publish_status so the event
@@ -13699,6 +13988,7 @@ async def _relay_runner_stream_once(
                         )
 
                     if evt_type == "session.status":
+                        assert sweep_baseline is not None
                         status = event.get("status", "")
                         if status in {"idle", "failed"} and pending_subagent_return_id is not None:
                             await record_subagent_activity(
@@ -13775,6 +14065,19 @@ async def _relay_runner_stream_once(
                                         extra={"session_id": session_id},
                                     )
                                 else:
+                                    await _sweep_claude_prompts_after_status(
+                                        session_id,
+                                        conversation_store,
+                                        status=status,
+                                        status_intake=status_intake,
+                                        turn_completed=event.get("turn_completed") is True,
+                                        new_blocked_on=None,
+                                        baseline=sweep_baseline,
+                                        clears_dialog=True,
+                                        response_id=event.get("response_id"),
+                                        edge_accepted=_session_status_cache.get(session_id)
+                                        == "idle",
+                                    )
                                     continue
                             _publish_status(
                                 session_id,
@@ -13812,6 +14115,23 @@ async def _relay_runner_stream_once(
                                 background_agents=_parse_background_tasks(
                                     event.get("background_agents")
                                 ),
+                            )
+                            await _sweep_claude_prompts_after_status(
+                                session_id,
+                                conversation_store,
+                                status=status,
+                                status_intake=status_intake,
+                                turn_completed=event.get("turn_completed") is True,
+                                new_blocked_on=(
+                                    raw_blocked_on
+                                    if isinstance(raw_blocked_on, str) and raw_blocked_on
+                                    else None
+                                ),
+                                baseline=sweep_baseline,
+                                clears_dialog=True,
+                                response_id=raw_response_id
+                                if isinstance(raw_response_id, str)
+                                else None,
                             )
                         if status == "running":
                             conversation_events.observe(event)
@@ -20195,6 +20515,7 @@ def _read_session_snapshot_inputs(
 
 
 __all__ = [
+    "_BLOCKED_CLEAR_MIN_AGE_S",
     "_accumulate_session_usage",
     "_archive_stop",
     "_best_effort_stop",
@@ -20236,6 +20557,7 @@ __all__ = [
     "_maybe_wake_stale_resumable_managed_sandbox",
     "_native_subagent_wrapper_labels",
     "_native_terminal_runtime",
+    "_note_session_blocked_on_elicitations",
     "_persist_external_antigravity_subagent_start",
     "_persist_external_codex_subagent_start",
     "_persist_external_conversation_item",
@@ -20256,6 +20578,7 @@ __all__ = [
     "_register_policy_elicitation",
     "_relay_runner_stream",
     "_resolve_elicitation",
+    "_resolve_stale_claude_native_elicitations",
     "_run_managed_launch",
     "_run_managed_wake",
     "_runner_reject_detail",

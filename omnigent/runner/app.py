@@ -710,6 +710,8 @@ _server_accepts_input_only_failures = False
 # Queued on a session's event stream to make an open stream deliver its held
 # input-only reports; never sent.
 _INPUT_REPORTS_READY: dict[str, object] = {"type": "runner.input_reports_ready"}
+# Waits before each retry of the post that tells the server a Claude prompt is gone.
+_APPROVAL_WAIT_RESOLVE_RETRY_DELAYS_S = (0.5, 1.5)
 
 
 def _acknowledge_settings_rollback(response: Response) -> JSONResponse:
@@ -2420,14 +2422,123 @@ def create_runner_app(
                     session_id=session_id,
                 )
 
+    # Elicitations already reported closed, newest last, so repeat edges post once; and those
+    # whose post is still in flight, which only count as reported once the server accepts it.
+    _released_approval_wait_ids: OrderedDict[tuple[str, str], None] = OrderedDict()
+    _inflight_approval_wait_ids: set[tuple[str, str]] = set()
+    _RELEASED_APPROVAL_WAIT_IDS_MAX = 256
+    # Dialog waits ended by a terminal report, not by a hook-forwarder edge.
+    _claude_explicit_dialog_active: set[str] = set()
+
+    async def _post_approval_wait_resolved(session_id: str, elicitation_id: str) -> None:
+        key = (session_id, elicitation_id)
+        try:
+            if server_client is None:
+                return
+            delays = (*_APPROVAL_WAIT_RESOLVE_RETRY_DELAYS_S, None)
+            for delay in delays:
+                try:
+                    # custom-lint: disable-next=server-call-retry -- cleanup must be bounded
+                    response = await server_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "external_elicitation_resolved",
+                            "data": {"elicitation_id": elicitation_id},
+                        },
+                        timeout=10.0,
+                    )
+                    response.raise_for_status()
+                except Exception as exc:
+                    # Retry only what may be transient; a rejected request will not improve.
+                    status_code = (
+                        exc.response.status_code
+                        if isinstance(exc, httpx.HTTPStatusError)
+                        else None
+                    )
+                    transient = isinstance(exc, httpx.TransportError) or (
+                        status_code is not None and (status_code >= 500 or status_code == 429)
+                    )
+                    if delay is None or not transient:
+                        # Best-effort: the server's own grace clear still closes the card.
+                        _logger.debug(
+                            "could not report a closed Claude prompt",
+                            exc_info=True,
+                            extra={"session_id": session_id},
+                        )
+                        return
+                    await asyncio.sleep(delay)
+                    continue
+                _released_approval_wait_ids[key] = None
+                while len(_released_approval_wait_ids) > _RELEASED_APPROVAL_WAIT_IDS_MAX:
+                    _released_approval_wait_ids.popitem(last=False)
+                return
+        finally:
+            _inflight_approval_wait_ids.discard(key)
+
+    def _release_approval_wait(session_id: str, elicitation_id: str) -> None:
+        """Tell the server a Claude permission hook's prompt is gone, once."""
+        key = (session_id, elicitation_id)
+        if key in _inflight_approval_wait_ids or key in _released_approval_wait_ids:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        _inflight_approval_wait_ids.add(key)
+        task = loop.create_task(_post_approval_wait_resolved(session_id, elicitation_id))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
+    def _fresh_approval_waits(session_id: str) -> list[Any]:
+        try:
+            from omnigent.harnesses.claude_native.bridge import fresh_approval_wait_elicitations
+
+            return fresh_approval_wait_elicitations(session_id)
+        except Exception:
+            _logger.debug(
+                "could not list Claude approval waits",
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return []
+
+    def _release_approval_waits_started_by(session_id: str, cutoff: float) -> None:
+        """Release each fresh wait that began at or before *cutoff* (monotonic seconds).
+
+        A wait with no recorded start predates the markers' timestamps, so it counts.
+        """
+        for marker in _fresh_approval_waits(session_id):
+            if marker.started_at is None or marker.started_at <= cutoff:
+                _release_approval_wait(session_id, marker.elicitation_id)
+
+    def _resolve_claude_approval_waits(session_id: str, *, elicitation_id: str) -> None:
+        """Watcher-driven release of one named wait, if it is still a fresh marker."""
+        if any(
+            marker.elicitation_id == elicitation_id for marker in _fresh_approval_waits(session_id)
+        ):
+            _release_approval_wait(session_id, elicitation_id)
+
     def _record_native_pane_status(
-        session_id: str, status: str, blocked_on: object = None, *, inferred: object = False
+        session_id: str,
+        status: str,
+        blocked_on: object = None,
+        *,
+        inferred: object = False,
+        releases_prompts: bool = True,
+        observed_at: float | None = None,
     ) -> None:
         """Record a native session's status edge, ending a dialog wait it leaves.
 
         A reason inferred from the pane, such as a hidden input box, does not show
         that the turn stopped, so an inferred ``running`` edge leaves the dialog
         record as it was.
+
+        When the terminal's own report ends a dialog wait, Claude's lingering
+        permission hooks for prompts shown before that edge are reported closed.
+        ``releases_prompts=False`` is for hook-forwarder edges, which say nothing
+        about the dialog. The release needs when the watcher observed the edge (``observed_at``,
+        or the registry's record of the edge being published), so a prompt shown after it is
+        never closed by it; an edge with no such time releases nothing.
         """
         _native_pane_status[session_id] = status
         if status in ("idle", "failed") and session_id in _compaction_stopped_turns:
@@ -2444,6 +2555,22 @@ def create_runner_app(
             if status == "running" and isinstance(blocked_on, str) and blocked_on
             else None
         )
+        if releases_prompts and inferred is not True:
+            # Tracked apart from ``_native_dialog_waits``, which a forwarder edge also clears.
+            if reason is not None:
+                _claude_explicit_dialog_active.add(session_id)
+            elif session_id in _claude_explicit_dialog_active:
+                _claude_explicit_dialog_active.discard(session_id)
+                if observed_at is None:
+                    read_observed_at = getattr(resource_registry, "status_edge_observed_at", None)
+                    # A registry that keeps no watcher timestamps (a stub) has nothing to compare.
+                    observed_at = (
+                        cast(float | None, read_observed_at(session_id))
+                        if callable(read_observed_at)
+                        else time.monotonic()
+                    )
+                if observed_at is not None:
+                    _release_approval_waits_started_by(session_id, observed_at)
         current = _native_dialog_waits.get(session_id)
         if (current[0] if current is not None else None) == reason:
             return
@@ -2455,6 +2582,9 @@ def create_runner_app(
         """Drop a native session's status record and any dialog wait."""
         _native_pane_status.pop(session_id, None)
         _forwarder_turn_open.discard(session_id)
+        # The terminal is gone, so no dialog can still be showing its prompts.
+        _claude_explicit_dialog_active.discard(session_id)
+        _release_approval_waits_started_by(session_id, time.monotonic())
         _forget_dialog_wait(session_id)
 
     def _forget_dialog_wait(session_id: str) -> None:
@@ -2815,6 +2945,12 @@ def create_runner_app(
             per_session_workspace=per_session_workspace,
         )
     app.state.session_resource_registry = resource_registry
+    # Optional: registries without the hook (stubs, older builds) keep their behavior.
+    set_approval_wait_resolver = getattr(
+        resource_registry, "set_claude_approval_wait_resolver", None
+    )
+    if callable(set_approval_wait_resolver):
+        set_approval_wait_resolver(_resolve_claude_approval_waits)
 
     def _session_turn_running(session_id: str) -> bool:
         """Whether this runner is running the session's turn, including a terminal-typed one."""
@@ -10526,7 +10662,7 @@ def create_runner_app(
             if status in ("running", "waiting", "idle", "failed"):
                 # Forwarders report these edges straight to the server, so record
                 # them here too; the idle watchdog reads them for native turns.
-                _record_native_pane_status(conversation_id, status)
+                _record_native_pane_status(conversation_id, status, releases_prompts=False)
                 resource_registry.note_external_session_status(conversation_id, status)
                 if status in ("running", "waiting"):
                     _forwarder_turn_open.add(conversation_id)
@@ -11537,7 +11673,7 @@ def create_runner_app(
             }
         if is_native_harness(_session_harness_name(session_id)):
             # A calling tool proves the turn is active even if its start edge is delayed.
-            _record_native_pane_status(session_id, "running")
+            _record_native_pane_status(session_id, "running", releases_prompts=False)
             resource_registry.note_external_session_status(session_id, "running")
         already_queued = (
             session_id in _session_compact_pending or session_id in _session_compact_dispatching
@@ -12107,7 +12243,7 @@ def create_runner_app(
                 conv_id,
                 extra={"session_id": conv_id},
             )
-            _record_native_pane_status(conv_id, status)
+            _record_native_pane_status(conv_id, status, releases_prompts=False)
             resource_registry.note_external_session_status(conv_id, status)
             return False
 

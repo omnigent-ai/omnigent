@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,17 +39,41 @@ def current_boot_id() -> str | None:
         return None
 
 
-def write_owner_claim(directory: Path, *, filename: str = OWNER_PID_FILENAME) -> None:
-    """Record the current owner; older integer-only readers skip this format."""
+def write_owner_claim(
+    directory: Path,
+    *,
+    filename: str = OWNER_PID_FILENAME,
+    extra: Mapping[str, str] | None = None,
+) -> None:
+    """Record the current owner; older integer-only readers skip this format.
+
+    ``extra`` adds ``key=value`` lines for callers that annotate the claim;
+    entries whose key or value is empty, whose key contains ``=`` or a newline,
+    or whose value contains a newline are skipped.
+    """
     lines = [str(os.getpid()), f"pid_ns={current_pid_namespace() or ''}"]
     boot_id = current_boot_id()
     if boot_id is not None:
         lines.append(f"boot={boot_id}")
+    for key, value in (extra or {}).items():
+        if not key or not value or "=" in key or "\n" in key or "\r" in key:
+            continue
+        if "\n" in value or "\r" in value:
+            continue
+        lines.append(f"{key}={value}")
     (directory / filename).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def read_owner_claim(directory: Path, *, filename: str = OWNER_PID_FILENAME) -> OwnerClaim | None:
     """Read qualified ownership, conservatively skipping unknown or legacy claims."""
+    parsed = read_owner_claim_fields(directory, filename=filename)
+    return parsed[0] if parsed is not None else None
+
+
+def read_owner_claim_fields(
+    directory: Path, *, filename: str = OWNER_PID_FILENAME
+) -> tuple[OwnerClaim, dict[str, str]] | None:
+    """Read qualified ownership plus every ``key=value`` field in the claim file."""
     try:
         raw = (directory / filename).read_text(encoding="utf-8")
     except (OSError, UnicodeError):
@@ -65,7 +89,7 @@ def read_owner_claim(directory: Path, *, filename: str = OWNER_PID_FILENAME) -> 
     pid_ns = fields.get("pid_ns")
     if pid <= 0 or not pid_ns:
         return None
-    return OwnerClaim(pid=pid, pid_ns=pid_ns, boot_id=fields.get("boot") or None)
+    return OwnerClaim(pid=pid, pid_ns=pid_ns, boot_id=fields.get("boot") or None), fields
 
 
 def owner_is_gone(claim: OwnerClaim, *, process_alive: Callable[[int], bool]) -> bool:

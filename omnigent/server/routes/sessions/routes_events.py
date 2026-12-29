@@ -233,6 +233,7 @@ from omnigent.server.routes._sessions.common import (
     set_server_runner_router,
 )
 from omnigent.server.routes._sessions.helpers import (
+    _PER_PROMPT_ELICITATION_ID_RE,
     _TUI_INJECT_FORWARD_TIMEOUT_S,
     ManagedLaunchWaitTimeoutError,
     SessionLiveness,
@@ -309,10 +310,12 @@ from omnigent.server.routes._sessions.helpers import (
     require_filesystem_attachment_runtime,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    _CLAUDE_NATIVE_TERMINAL_PROMPT_POLICIES,
     _await_exit_report,
     _best_effort_stop,
     _cancel_runner_relays,
     _child_session_summaries_from_conversations,
+    _claude_sweep_baseline,
     _codex_side_chat_thread_id,
     _dispatch_session_event_to_runner,
     _enrich_terminal_status_with_subagent_output,
@@ -343,6 +346,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _session_is_moving,
     _side_chat_source_id,
     _stop_host_runner_intentionally,
+    _sweep_claude_prompts_after_status,
     _wait_for_host_bound_runner_client,
     _wait_for_host_reconnect,
     ensure_runner_connected,
@@ -3801,12 +3805,29 @@ def register_events_routes(
                     "Elicitation does not belong to this session.",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            # A parked wait publishes its own clear when it unwinds; an id in the re-park
+            # gap has no wait to do so, so the card would otherwise sit out the grace.
+            was_parked = elicitation_id in _harness_parked_elicitations
             _signal_harness_elicitation_resolved_by_id(session_id, elicitation_id)
             if (
-                entry is not None and entry[1].get("params", {}).get("native_delivery") is not None
-            ) or pending_elicitations.native_resolution_for(
-                session_id, elicitation_id
-            ) == "unanswered":
+                (
+                    entry is not None
+                    and entry[1].get("params", {}).get("native_delivery") is not None
+                )
+                or pending_elicitations.native_resolution_for(session_id, elicitation_id)
+                == "unanswered"
+                or (
+                    entry is not None
+                    and not was_parked
+                    # A runner-owned policy card is never parked here; closing it without
+                    # waking the runner's waiter would strand that wait.
+                    and (
+                        entry[1].get("params", {}).get("policy_name")
+                        in _CLAUDE_NATIVE_TERMINAL_PROMPT_POLICIES
+                        or _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id) is not None
+                    )
+                )
+            ):
                 # The attempted web verdict may differ from the terminal's answer.
                 _publish_elicitation_resolved(session_id, elicitation_id)
                 await asyncio.to_thread(
@@ -3819,6 +3840,8 @@ def register_events_routes(
         if body.type in (_EXTERNAL_SESSION_STATUS_TYPE, _SUBAGENT_STATUS_TYPE):
             status_intake = _next_status_intake()
             status_at_intake = _session_status_cache.get(session_id)
+            # Before any await: the edge may only close prompts that existed now.
+            sweep_baseline = _claude_sweep_baseline(session_id)
             status = body.data.get("status")
             if body.type == _SUBAGENT_STATUS_TYPE:
                 if body.data.get("idle") is not True:
@@ -4038,6 +4061,21 @@ def register_events_routes(
                 background_task_count=bg_count,
                 background_tasks=bg_tasks,
                 blocked_on=blocked_on,
+            )
+            # Claude never closes a permission hook the user answered in its terminal, so
+            # the end of the turn, or the dialog going away, is what closes its card.
+            await _sweep_claude_prompts_after_status(
+                session_id,
+                conversation_store,
+                status=status,
+                status_intake=status_intake,
+                turn_completed=turn_completed,
+                new_blocked_on=blocked_on,
+                baseline=sweep_baseline,
+                # A hook forwarder reports edges without observing the terminal's dialog, so
+                # only the runner's own report ends one.
+                clears_dialog=False,
+                response_id=response_id,
             )
             # The event's data isn't checked for these, so another type is logged as None.
             sent_outcome = data.get("turn_outcome")

@@ -12,6 +12,7 @@ resolving another's parked Future.
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -87,6 +88,12 @@ class _ParkedHarnessElicitation:
     :param effects: How the parking caller handled the verdict; joined retries
         answer only once it's done. ``None`` lets them answer as soon as the
         wait ends.
+    :param parked_at: ``time.monotonic()`` when the prompt parked, so a stale-prompt
+        sweep can spare one that has only just appeared.
+    :param policy_name: The prompt's ``policy_name``, e.g. ``"claude_native_permission"``,
+        so a sweep touches only Claude's terminal-mirrored prompts.
+    :param saw_blocked: Whether the session reported a blocking dialog after this
+        prompt parked, so a later unblocked report proves the dialog went away.
     """
 
     session_id: str
@@ -99,6 +106,9 @@ class _ParkedHarnessElicitation:
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     verdict: ElicitationResult | None = None
     effects: _HarnessElicitationEffects | None = None
+    parked_at: float = field(default_factory=time.monotonic)
+    policy_name: str | None = None
+    saw_blocked: bool = False
 
 
 @dataclass(frozen=True)

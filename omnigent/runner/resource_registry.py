@@ -65,6 +65,17 @@ if TYPE_CHECKING:
     from omnigent.terminals.registry import TerminalRegistry
 
 
+class ClaudeApprovalWaitResolver(Protocol):
+    """Closes the web prompt behind a Claude permission hook."""
+
+    def __call__(
+        self,
+        session_id: str,
+        *,
+        elicitation_id: str,
+    ) -> None: ...
+
+
 class _TerminalLaunchOptions(TypedDict, total=False):
     program_status_app: str
     prepare_terminal: Callable[[TerminalInstance], Awaitable[None]]
@@ -172,6 +183,11 @@ NATIVE_TERMINAL_PROMPT_BLOCKED_ON = "terminal prompt"
 # that reason is published. Claude reports its known dialogs within a poll,
 # so this delay only matters for surfaces it does not report.
 _HIDDEN_INPUT_BOX_ALERT_SECONDS = 15.0
+# A permission hook younger than this may not have drawn its terminal dialog yet,
+# so an empty pane says nothing about whether the prompt went away.
+_STALE_PERMISSION_WAIT_GRACE_S = 3.0
+# Marker-directory scans are file IO; the watcher ticks every 200ms.
+_STALE_PERMISSION_WAIT_SCAN_INTERVAL_S = 1.0
 _TERMINAL_EXIT_OUTPUT_MAX_LINES = 40
 _TERMINAL_EXIT_OUTPUT_MAX_CHARS = 4000
 
@@ -713,6 +729,11 @@ class SessionResourceRegistry:
         # Per-session pollers need re-arming after reconnects or forwarded
         # idle statuses because they keep their own edge/mtime baselines.
         self._status_pollers: dict[str, SessionStatusPoller | ClaudeProgramStatusPoller] = {}
+        # Runner-installed callback (event loop) that closes web cards for Claude
+        # permission hooks whose terminal dialog is gone.
+        self._claude_approval_wait_resolver: ClaudeApprovalWaitResolver | None = None
+        # ``time.monotonic()`` at which the watcher observed each session's latest status edge.
+        self._status_observed_at: dict[str, float] = {}
         # Each Claude poller's background-agent reader, for the agents a
         # ``waiting`` edge names. Only read while that poller holds.
         self._background_agent_readers: dict[str, BackgroundAgentsAfterTurnReader] = {}
@@ -813,6 +834,29 @@ class SessionResourceRegistry:
         """
         self._session_status_publisher = publisher
         self._accepts_inferred_status = accepts_inferred_status
+
+    def status_edge_observed_at(self, session_id: str) -> float | None:
+        """When the watcher observed the status edge being published right now.
+
+        Set on the event loop just before the publisher runs and cleared after it returns, so
+        it is only readable while that edge is being recorded.
+
+        :param session_id: Session whose edge is being recorded.
+        :returns: ``time.monotonic()`` at observation, or ``None`` outside a watcher edge.
+        """
+        return self._status_observed_at.get(session_id)
+
+    def set_claude_approval_wait_resolver(
+        self, resolver: ClaudeApprovalWaitResolver | None
+    ) -> None:
+        """Install the callback that closes a Claude hook's web prompt.
+
+        Invoked on the event loop. ``resolver(session_id, elicitation_id=eid)``
+        releases that one elicitation.
+
+        :param resolver: Callback, or ``None`` to remove it.
+        """
+        self._claude_approval_wait_resolver = resolver
 
     def set_session_failure_publisher(self, publisher: Callable[[str, str], None]) -> None:
         """Publish a native status failure with its available error detail on the event loop."""
@@ -2028,13 +2072,25 @@ class SessionResourceRegistry:
             blocked_on: str | None,
             failure_detail: str | None = None,
             observation: tuple[object, ...] | None = None,
+            observed_at: float | None = None,
         ) -> None:
             if not _owns_terminal():
                 return
-            if status == "failed" and failure_detail is not None and failure_publisher is not None:
-                failure_publisher(session_id, failure_detail)
-            elif status_publisher is not None:
-                status_publisher(session_id, status, blocked_on)
+            try:
+                if observed_at is not None:
+                    # Read by the runner while it records this edge, so a prompt shown after
+                    # the watcher saw the status is not taken as closed by it.
+                    self._status_observed_at[session_id] = observed_at
+                if (
+                    status == "failed"
+                    and failure_detail is not None
+                    and failure_publisher is not None
+                ):
+                    failure_publisher(session_id, failure_detail)
+                elif status_publisher is not None:
+                    status_publisher(session_id, status, blocked_on)
+            finally:
+                self._status_observed_at.pop(session_id, None)
             if observation is not None:
                 with contextlib.suppress(Exception):
                     _logger.info(
@@ -2059,6 +2115,7 @@ class SessionResourceRegistry:
         ) -> None:
             if status_publisher is None:
                 return
+            observed_at = _monotonic()
             if record_activity and observation is None:
                 observation = _status_observation()
             if status == "failed":
@@ -2106,10 +2163,12 @@ class SessionResourceRegistry:
                     else "pane_activity",
                 )
             if status == "failed" or replay_activity_epoch is not None:
-                _publish_status_if_current(status, blocked_on, failure_detail, observation)
+                _publish_status_if_current(
+                    status, blocked_on, failure_detail, observation, observed_at
+                )
             else:
                 loop.call_soon_threadsafe(
-                    _publish_status_if_current, status, blocked_on, None, observation
+                    _publish_status_if_current, status, blocked_on, None, observation, observed_at
                 )
 
         def _ended_with_shells(status: str) -> bool:
@@ -2169,6 +2228,18 @@ class SessionResourceRegistry:
 
         # Claude reports explicit state through OSC when opted in, with its
         # sessions/<pid>.json file as fallback. Other roles retain pane inference.
+        def _resolve_approval_wait(elicitation_id: str) -> None:
+            # Runs on the watcher thread; the resolver posts from the event loop.
+            def deliver() -> None:
+                if not _owns_terminal():
+                    return
+                resolver = self._claude_approval_wait_resolver
+                if resolver is not None:
+                    resolver(session_id, elicitation_id=elicitation_id)
+
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(deliver)
+
         status_poller = (
             self._build_claude_native_status_poller(
                 session_id=session_id,
@@ -2276,6 +2347,65 @@ class SessionResourceRegistry:
             ):
                 _publish_inferred_running(edge, turn, None)
 
+        last_wait_scan_at = 0.0
+
+        def _release_prompts_gone_from_pane() -> None:
+            # Backstop for an answer that closed the dialog before any blocked
+            # report was seen: Claude never closes the lingering permission hook.
+            # Only a pane captured after the grace, showing no dialog, counts.
+            nonlocal last_wait_scan_at
+            if (
+                self._claude_approval_wait_resolver is None
+                or status_poller is None
+                or not status_poller.active
+                or status_poller.blocked_on is not None
+            ):
+                return
+            now = time.monotonic()
+            if now - last_wait_scan_at < _STALE_PERMISSION_WAIT_SCAN_INTERVAL_S:
+                return
+            last_wait_scan_at = now
+            try:
+                from omnigent.harnesses.claude_native.bridge import (
+                    _user_prompt_visible,
+                    claude_pane_input_box_shown,
+                    fresh_approval_wait_elicitations,
+                )
+
+                aged = [
+                    marker
+                    for marker in fresh_approval_wait_elicitations(session_id)
+                    if marker.kind == "permission"
+                    and marker.started_at is not None
+                    and now - marker.started_at >= _STALE_PERMISSION_WAIT_GRACE_S
+                ]
+                if not aged:
+                    return
+                captured_at = getattr(instance, "_last_capture_at", None)
+                pane = instance.last_pane_text() or ""
+                # Affirmative evidence only: a mounted composer and no dialog controls. A
+                # clipped or unrecognized dialog has no composer and must not read as gone.
+                if (
+                    not pane.strip()
+                    or not claude_pane_input_box_shown(pane)
+                    or _user_prompt_visible(pane)
+                ):
+                    return
+                for marker in aged:
+                    assert marker.started_at is not None
+                    # A capture older than the grace may predate the dialog.
+                    if (
+                        isinstance(captured_at, float)
+                        and captured_at >= marker.started_at + _STALE_PERMISSION_WAIT_GRACE_S
+                    ):
+                        _resolve_approval_wait(marker.elicitation_id)
+            except Exception:
+                _logger.debug(
+                    "Stale approval-wait scan failed",
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+
         def _on_tick() -> None:
             nonlocal native_input_ready
             if not _owns_terminal():
@@ -2285,6 +2415,7 @@ class SessionResourceRegistry:
                 if not _owns_terminal():
                     return
             if resource_role == CLAUDE_NATIVE_TERMINAL_ROLE:
+                _release_prompts_gone_from_pane()
                 try:
                     from omnigent.harnesses.claude_native.bridge import (
                         acknowledge_auto_mode_billing_notice,

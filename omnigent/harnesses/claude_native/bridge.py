@@ -2004,8 +2004,87 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
     return fresh
 
 
+# The id every Claude hook mints for its wait; anything else is not a prompt to close.
+_PER_PROMPT_ELICITATION_ID_PATTERN = re.compile(r"^elicit_claude_[0-9a-f]{32}$")
+
+
+@dataclass(frozen=True)
+class ApprovalWaitMarker:
+    """A fresh approval-wait marker annotated with the elicitation it holds."""
+
+    name: str
+    pid: int
+    elicitation_id: str
+    started_at: float | None = None
+    kind: str | None = None
+
+
+def fresh_approval_wait_elicitations(
+    session_id: str, *, bridge_dir: Path | None = None
+) -> list[ApprovalWaitMarker]:
+    """
+    Name the elicitation behind each permission hook parked on this session.
+
+    Applies the same freshness and dead-owner rules as
+    :func:`fresh_approval_wait_markers`, but keeps only markers whose hook
+    recorded a non-empty ``elicitation_id``.
+
+    :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
+    :param bridge_dir: Derive the marker root from this bridge, matching the hook writer.
+    :returns: Markers with their elicitation id, ``started_at`` (``time.monotonic()``
+        at the hook, or ``None`` when absent) and wait ``kind``.
+    """
+    from omnigent.inner._proc import process_alive
+    from omnigent.native.owner_claim import owner_is_gone, read_owner_claim_fields
+
+    root = bridge_dir.parent / _APPROVAL_WAIT_DIR_NAME if bridge_dir else _APPROVAL_WAIT_ROOT
+    try:
+        markers = list(root.glob(f"{_approval_wait_digest(session_id)}.*.wait"))
+    except OSError:
+        return []
+    now = time.time()
+    found: list[ApprovalWaitMarker] = []
+    for marker in markers:
+        try:
+            touched_at = marker.stat().st_mtime
+        except OSError:
+            continue
+        if now - touched_at >= APPROVAL_WAIT_MARKER_TTL_S:
+            clear_approval_wait_marker(marker)
+            continue
+        parsed = read_owner_claim_fields(root, filename=marker.name)
+        if parsed is None:
+            continue
+        claim, fields = parsed
+        # The file name carries the owner's pid; a claim for another pid is not this wait's.
+        if marker.name != f"{_approval_wait_digest(session_id)}.{claim.pid}.wait":
+            continue
+        if owner_is_gone(claim, process_alive=process_alive):
+            continue
+        elicitation_id = fields.get("elicitation_id") or ""
+        if _PER_PROMPT_ELICITATION_ID_PATTERN.fullmatch(elicitation_id) is None:
+            continue
+        started_at: float | None
+        try:
+            started_at = float(fields["started_at"]) if "started_at" in fields else None
+        except ValueError:
+            started_at = None
+        found.append(
+            ApprovalWaitMarker(
+                name=marker.name,
+                pid=claim.pid,
+                elicitation_id=elicitation_id,
+                started_at=started_at,
+                kind=fields.get("kind") or None,
+            )
+        )
+    return found
+
+
 @contextlib.contextmanager
-def hold_approval_wait_marker(marker: Path) -> Iterator[None]:
+def hold_approval_wait_marker(
+    marker: Path, *, elicitation_id: str | None = None, kind: str | None = None
+) -> Iterator[None]:
     """
     Keep *marker* fresh for the duration of the block, then remove it.
 
@@ -2018,9 +2097,18 @@ def hold_approval_wait_marker(marker: Path) -> Iterator[None]:
     it and its marker simply expires.
 
     :param marker: Marker path from :func:`approval_wait_marker_path`.
+    :param elicitation_id: Elicitation this hook is parked on; recorded so the runner
+        can resolve it if the terminal prompt goes away.
+    :param kind: Wait kind (``"permission"`` or ``"mcp_elicitation"``) recorded alongside.
     :returns: ``None`` for the duration of the block.
     """
     from omnigent.native.owner_claim import write_owner_claim
+
+    extra: dict[str, str] | None = None
+    if elicitation_id:
+        extra = {"elicitation_id": elicitation_id, "started_at": f"{time.monotonic():.6f}"}
+        if kind:
+            extra["kind"] = kind
 
     stop = threading.Event()
 
@@ -2029,7 +2117,7 @@ def hold_approval_wait_marker(marker: Path) -> Iterator[None]:
             touch_approval_wait_marker(marker)
 
     with contextlib.suppress(OSError):
-        write_owner_claim(marker.parent, filename=marker.name)
+        write_owner_claim(marker.parent, filename=marker.name, extra=extra)
     touch_approval_wait_marker(marker)
     refresher = threading.Thread(
         target=_refresh, name="omnigent-approval-wait-marker", daemon=True
