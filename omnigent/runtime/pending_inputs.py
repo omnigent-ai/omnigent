@@ -100,6 +100,13 @@ later message follows: stale entries are evicted lazily on the next
 :func:`record` / :func:`snapshot_for` / :func:`resolve_oldest` for the
 same conversation.
 
+A message the runner accepted can wait in the native agent's own queue longer
+than the TTL while a long turn runs. Its active lease (the snapshot bubble)
+still expires, but it stays matchable, so its late mirror drains it instead of
+a newer entry with the same text. A later match that jumps over one drains it
+quietly as uncertain, never as undelivered. When its late mirror could belong
+to a later identical resend instead, that resend is marked uncertain too.
+
 Forwarded shell commands can wait behind a native turn longer than the TTL.
 Their identities remain matchable under the queue cap, but their active pending
 lease still expires. Failure, rejection, or cancellation retires its shell input.
@@ -125,6 +132,10 @@ from omnigent.native.input_diagnostics import input_attributes, log_input_event
 # Active pending work expires after ten minutes. Forwarded shell correlation
 # survives that lease under the per-conversation cap for delayed mirrors.
 _TTL_S: float = 600.0
+
+# A message the runner accepted can wait in the native agent's own queue far
+# longer than the lease while a long turn runs. It stays matchable this long.
+_NATIVE_MIRROR_RETENTION_S: float = 6 * 3600.0
 
 # Hard cap on unheld queued entries per conversation, enforced by
 # :func:`record`: the oldest unheld entries are evicted when a new one would
@@ -195,6 +206,8 @@ _DELIVERY_STAGES = frozenset(
 # Stages at which the native agent has accepted an input into a turn. A started
 # runner turn may still be waiting to deliver it (startup, a running shell command).
 _HANDED_OFF_STAGES = frozenset({"native_turn_accepted", "native_turn_completed"})
+# Stages at which the runner has accepted an input, so the agent may still record it.
+_ACCEPTED_STAGES = frozenset({"forward_accepted", "native_turn_started", *_HANDED_OFF_STAGES})
 _DISPOSITION_CODE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _DISPOSITION_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,256}")
 
@@ -328,6 +341,9 @@ class _Entry:
         pending, is left out of the snapshot, and a later match that jumps over
         it must not call it undelivered. A mirror of its own text still drains
         it normally: the agent did record it.
+    :param is_shell: Whether the content is a web ``!`` shell input. Computed on
+        first use and cached, so recording does no body scan and retention
+        checks never repeat one.
     """
 
     pending_id: str
@@ -352,6 +368,13 @@ class _Entry:
     lifecycle_response_id: str | None = None
     retired: bool = False
     delivery_held_at: float | None = None
+    _is_shell: bool | None = field(init=False, default=None, repr=False, compare=False)
+
+    @property
+    def is_shell(self) -> bool:
+        if self._is_shell is None:
+            self._is_shell = bool(_shell_command_text(self.content))
+        return self._is_shell
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -369,7 +392,7 @@ def _awaits_shell_mirror(entry: _Entry) -> bool:
     """Expiry cannot recall a shell already queued behind a native turn."""
     return (
         not entry.interrupted
-        and bool(_shell_command_text(entry.content))
+        and entry.is_shell
         and entry.last_delivery_stage
         in {
             "forward_accepted",
@@ -380,6 +403,32 @@ def _awaits_shell_mirror(entry: _Entry) -> bool:
         }
         and entry.cause_class not in {"rejected_before_handoff", "rejected_by_native"}
     )
+
+
+def _awaits_native_mirror(entry: _Entry, now: float) -> bool:
+    """A message the runner accepted may still be recorded after its lease ends."""
+    return (
+        not entry.interrupted
+        and not entry.retired
+        and not entry.is_shell
+        and entry.last_delivery_stage in _ACCEPTED_STAGES
+        and now - entry.created_at <= _NATIVE_MIRROR_RETENTION_S
+    )
+
+
+def _lease_expired(entry: _Entry, now: float) -> bool:
+    """Whether the entry's active pending lease has run out."""
+    return now - entry.created_at > _TTL_S
+
+
+def _matchable_entries(entries: dict[str, _Entry], now: float) -> list[tuple[str, _Entry]]:
+    """Entries a text mirror may still settle: active ones and accepted text past its lease."""
+    return [
+        (pending_id, entry)
+        for pending_id, entry in entries.items()
+        if not entry.retired
+        and (not _lease_expired(entry, now) or _awaits_native_mirror(entry, now))
+    ]
 
 
 def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[str, _Entry]]:
@@ -409,7 +458,9 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     stale = [
         pid
         for pid, entry in entries.items()
-        if now - entry.created_at > _TTL_S and not _awaits_shell_mirror(entry)
+        if _lease_expired(entry, now)
+        and not _awaits_shell_mirror(entry)
+        and not _awaits_native_mirror(entry, now)
     ]
     for pid in stale:
         entries.pop(pid, None)
@@ -521,13 +572,20 @@ def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     :param entries: One conversation's ``{pending_id: entry}`` map.
     :param conversation_id: The conversation the entries belong to.
     """
+    now = _now()
     unheld = [pid for pid, entry in entries.items() if not entry.held]
     excess = len(unheld) - _MAX_ENTRIES_PER_CONVERSATION
     if excess <= 0:
         return
-    for pending_id in unheld[:excess]:
+    # Correlation kept past its lease is no longer a waiting message; drop it first, uncounted.
+    expired = [pid for pid in unheld if _lease_expired(entries[pid], now)]
+    waiting = [pid for pid in unheld if not _lease_expired(entries[pid], now)]
+    victims = [*expired, *waiting][:excess]
+    waiting_drops = max(0, excess - len(expired))
+    for pending_id in victims:
         entries.pop(pending_id, None)
-    _cap_drops[conversation_id] = _cap_drops.get(conversation_id, 0) + excess
+    if waiting_drops:
+        _cap_drops[conversation_id] = _cap_drops.get(conversation_id, 0) + waiting_drops
 
 
 def dropped_count(conversation_id: str) -> int:
@@ -652,7 +710,7 @@ def mark_lifecycle(
         if entry is None:
             return None
         entry.last_delivery_stage = stage
-        if _shell_command_text(entry.content) and stage in {
+        if entry.is_shell and stage in {
             "native_turn_failed",
             "native_turn_cancelled",
             "native_turn_incomplete",
@@ -895,9 +953,10 @@ def pending_ids(conversation_id: str) -> list[str]:
     with _lock:
         now = _now()
         _evict_stale_locked(conversation_id, now)
+        # A retained message can still be settled by a mirror, so a Stop must cancel it too.
         return [
             pending_id
-            for pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
+            for pending_id, entry in _matchable_entries(_pending.get(conversation_id, {}), now)
             if not entry.held
         ]
 
@@ -941,7 +1000,7 @@ def mark_handed_off_interrupted(conversation_id: str) -> list[str]:
         now = _now()
         _evict_stale_locked(conversation_id, now)
         marked: list[str] = []
-        for pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
+        for pending_id, entry in _matchable_entries(_pending.get(conversation_id, {}), now):
             if not entry.held and entry.last_delivery_stage in _HANDED_OFF_STAGES:
                 entry.interrupted = True
                 marked.append(pending_id)
@@ -984,9 +1043,18 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         reason_code=drained.reason_code,
         native_turn_id=drained.native_turn_id,
         lifecycle_response_id=drained.lifecycle_response_id,
+        # Retained correlation keeps its clock: a rollback must not reactivate it.
         created_at=(
             drained.created_at
-            if _shell_command_text(drained.content) and drained.created_at is not None
+            if drained.created_at is not None
+            and (
+                _shell_command_text(drained.content)
+                or (
+                    drained.last_delivery_stage in _ACCEPTED_STAGES
+                    and not drained.interrupted
+                    and _now() - drained.created_at > _TTL_S
+                )
+            )
             else _now()
         ),
         recorded_at=drained.recorded_at if drained.recorded_at is not None else _now(),
@@ -1079,7 +1147,7 @@ def resolve_matching_text(
         entries = _pending.get(conversation_id)
         if entries is None:
             return MatchedDrain(matched=None, skipped=[])
-        candidates = list(entries.items() if shell_command else _active_entries(entries, now))
+        candidates = list(entries.items()) if shell_command else _matchable_entries(entries, now)
         if shell_command and any(
             not entry.retired and _shell_command_text(entry.content) == exact_needle
             for _pid, entry in candidates
@@ -1138,6 +1206,12 @@ def resolve_matching_text(
             [] if shell_command else ordered[:match_index][:_MAX_ENTRIES_PER_CONVERSATION]
         )
         matched_id, matched_entry = ordered[match_index]
+        if not shell_command and _lease_expired(matched_entry, now):
+            # A retained entry's record may belong to a later identical resend
+            # instead, so a later match must not declare that resend lost.
+            for index in range(match_index + 1, len(ordered)):
+                if texts[index] == texts[match_index]:
+                    ordered[index][1].uncertain = True
         for pending_id, entry in [*skipped_entries, (matched_id, matched_entry)]:
             if hold:
                 entry.held = True
@@ -1153,6 +1227,7 @@ def resolve_matching_text(
             if (
                 entry.uncertain
                 or entry.interrupted
+                or _lease_expired(entry, now)
                 or _is_command_entry(entry, claude_commands=claude_commands)
             ):
                 uncertain.append(_drained_input(entry))
