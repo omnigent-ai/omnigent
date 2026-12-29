@@ -79,6 +79,13 @@ ROLE_SESSION_PATH = "/internal/v1/role-sessions"
 DELEGATED_ROLE_SESSION_PATH = ROLE_SESSION_PATH + "/delegated"
 ROLE_DELEGATION_HEADER = "X-Omnigent-Role-Delegation"
 TICKET_WRITE_PATH = "/internal/v1/ticket-writes"
+# Older receivers ignore unknown request fields, so they would drop priority and still
+# report success. A write that sets priority goes to these operations instead, which
+# older receivers answer with an unmarked 404 before writing, so the sender falls back.
+# No proxy may retry ticket writes: a retry that reached an older receiver after the first
+# attempt ran would get that 404, and the fallback would apply the write a second time.
+PRIORITY_CREATE_OPERATION = "create-with-priority"
+PRIORITY_UPDATE_OPERATION = "update-with-priority"
 TICKET_WRITE_HEADER = "X-Omnigent-Ticket-Write"
 SESSION_PROMPT_ANSWER_PATH = "/internal/v1/session-prompts/answer"
 
