@@ -38,6 +38,7 @@ from omnigent.factory.beta.store import BetaRevisionConflictError, SqlAlchemyBet
 from omnigent.factory.beta.workers import run_sweep
 from omnigent.factory.managed_tasks import (
     MAX_MANAGED_LOOKUPS,
+    PROVIDERS,
     managed_task_message,
     manager_mutation_guard,
     manager_ownership_policy,
@@ -85,15 +86,18 @@ def _task(tasks: Any, prompt: str = "Watch", *, owner: str | None = None) -> Any
 
 
 def _rule(project: str, task: Any, provider: str, watcher: str) -> ConnectionRule:
+    """A rule on one source, for the first event its provider's watcher reads."""
+    definition = PROVIDERS[provider]
+    source = "example/repository" if provider == "github" else "EXAMPLE"
     return ConnectionRule(
         id=uuid.uuid4().hex,
         project_id=project,
         provider=cast(Literal["jira", "linear", "github", "pagerduty"], provider),
         provider_instance="example",
-        source_scope={"project": "EXAMPLE"},
+        source_scope={definition.source_name: source},
         scope_key="example",
         account_ref=ConnectionAccountRef("example", "owner@example.test"),
-        events=["updated"],
+        events=list(definition.poll_instructions)[:1] or ["updated"],
         filters={},
         desired_state="active",
         revision=1,

@@ -23,7 +23,7 @@ from omnigent.factory.beta.reply_settings import (
     stored_reply_settings,
 )
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
-from omnigent.factory.beta.slack_manager import manager_lead_started
+from omnigent.factory.beta.slack_manager import manager_lead_started, watcher_configuration
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.beta.watcher_health import (
     WatcherHealth,
@@ -157,12 +157,15 @@ def _views(
     result = []
     for rule in rules:
         task = tasks.get(rule.manager_task_id) if rule.manager_task_id else None
+        # Shallow: an unknown key may nest deeper than asdict can recurse.
+        payload = {**rule.extra, **vars(rule), "account_ref": vars(rule.account_ref)}
+        target = WatcherTarget(rule.project_id, rule.id, "connection_rule", rule.provider)
+        built = watcher_configuration(target, payload)
         health = observed_watcher_health(
             PROVIDERS[rule.provider],
-            # Shallow: an unknown key may nest deeper than asdict can recurse.
-            {**rule.extra, **vars(rule), "account_ref": vars(rule.account_ref)},
+            payload,
             task,
-            target=WatcherTarget(rule.project_id, rule.id, "connection_rule"),
+            target=target,
             session=sessions.get,
             session_grants=lambda session: (
                 (grants.get(session.id, []), None)
@@ -182,6 +185,7 @@ def _views(
             ),
             task_has_grants=shared_tasks.__contains__,
             lead_started=lambda: lead_started,
+            configuration=built and built[1],
             expected_agent=project_agent,
             can_manage=can_manage,
         )

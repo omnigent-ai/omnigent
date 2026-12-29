@@ -94,7 +94,7 @@ async def manager_fire_preflight(
     preflight = factory.slack_manager_preflight
     if preflight is None:
         return None, (
-            f"{provider.name} manager preparation is unavailable.",
+            f"{provider.name} watcher preparation is unavailable.",
             "factory_slack_binding_unavailable",
         )
     if not factory.beta_ready():
@@ -102,15 +102,7 @@ async def manager_fire_preflight(
         if not project_owned:
             return None, refusal
         raise OmnigentError(
-            f"{provider.name} manager storage is temporarily unavailable", code=ErrorCode.CONFLICT
-        )
-    if target.kind == "connection_rule":
-        # Left unpaused for a server that runs rule watchers, before any beta read.
-        if not project_owned:
-            return None, refusal
-        return None, (
-            f"This server doesn't run {provider.name} rule watchers yet; this run was skipped.",
-            "factory_slack_binding_unavailable",
+            f"{provider.name} watcher storage is temporarily unavailable", code=ErrorCode.CONFLICT
         )
     # Resolving factory.beta can wait on a lock worker threads hold, so it runs off the loop too.
     doc = await asyncio.to_thread(
@@ -180,6 +172,14 @@ async def clear_manager_checkpoint_after_send(app_state: Any) -> None:
 
 
 MAX_FIRST_START_ATTEMPTS = 3
+
+
+def exhausted_first_start(store: ScheduledTaskStore, task: ScheduledTask) -> str | None:
+    """The last failure of a first start out of attempts; None while it may try again."""
+    failed = store.list_failed_runs(task.id, limit=MAX_FIRST_START_ATTEMPTS + 1)
+    if len(failed) < MAX_FIRST_START_ATTEMPTS:
+        return None
+    return failed[0].error or "the sandbox did not start"
 
 
 def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:

@@ -1963,6 +1963,7 @@ function AssistantBubble({
             {visibilityToggle}
             <div
               id={actionsId}
+              data-assistant-actions=""
               className={cn(
                 "flex mobile-app:flex-wrap items-center gap-3 mobile-app:py-0",
                 visibilityClassName,
