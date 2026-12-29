@@ -233,6 +233,31 @@ async def test_a_save_without_its_sources_stable_id_stores_nothing(
 
 
 @pytest.mark.asyncio
+async def test_a_retried_save_finishes_a_start_whose_session_failed(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project = await rule_project(make)
+    factory = app.state.factory
+    create = factory.slack_manager_create_session
+    failures = [OmnigentError("The Lead's host is unreachable", code=ErrorCode.CONFLICT)]
+
+    def fails_once(task: Any, owner: Any) -> Any:
+        if failures:
+            raise failures.pop()
+        return create(task, owner)
+
+    # The start stores its task's id, then fails to prepare the watcher's session.
+    monkeypatch.setattr(factory, "slack_manager_create_session", fails_once)
+    failed = await save(client, project, _body())
+    assert failed.status_code == 409, failed.text
+    retried = await save(client, project, _body())
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["health"]["state"] == "healthy"
+    [task] = watchers(app)
+    assert (task.state, task.session_id is not None) == ("active", True)
+
+
+@pytest.mark.asyncio
 async def test_a_single_user_servers_rule_is_saved_under_its_local_owner(make: Any) -> None:
     """An ownerless project's rule belongs to the local user, the owner disclosure reads."""
     app, client, project, _ = await make(

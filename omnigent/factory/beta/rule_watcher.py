@@ -11,7 +11,11 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRule,
     ConnectionRuleStore,
 )
-from omnigent.factory.beta.slack_manager import ensure_manager, retire_and_delete
+from omnigent.factory.beta.slack_manager import (
+    _observed_health,
+    ensure_manager,
+    retire_and_delete,
+)
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.managed_tasks import WatcherTarget
 
@@ -62,7 +66,7 @@ def save_rule(
             raise OmnigentError(
                 "This project already has a rule for that source", code=ErrorCode.CONFLICT
             ) from None
-        if stored.manager_task_id is not None and stored.manager_operation is None:
+        if stored.manager_operation is None and _started(factory, stored):
             return
     agent_id, mcp_services = agent
     ensure_manager(
@@ -73,6 +77,15 @@ def save_rule(
         placement=placement,
         mcp_services=mcp_services,
     )
+
+
+def _started(factory: FactoryRuntime, rule: ConnectionRule) -> bool:
+    """Whether *rule*'s start finished: by the view's health judge, its watcher doesn't need
+    Repair. A start that failed after storing its task's id is finished by the retry."""
+    tasks = factory.slack_manager_tasks()
+    task = tasks.get(rule.manager_task_id) if tasks is not None and rule.manager_task_id else None
+    health = _observed_health(factory, rule_target(rule), rule_payload(rule), task, lambda: True)
+    return health.state != "needs_repair"
 
 
 def retire_rule(factory: FactoryRuntime, rule: ConnectionRule, *, actor: str | None) -> str | None:
