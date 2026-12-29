@@ -3824,8 +3824,11 @@ async def _owner_hosts_are_offline(deps: FireDeps, task: ScheduledTask) -> bool:
 async def _offline_on_every_server(
     deps: FireDeps, task: ScheduledTask, exc: _CannotLaunchScheduledFire
 ) -> bool:
-    """Whether the host *exc* found offline here, or every owner host, is offline everywhere."""
-    if exc.error_code == "host_offline":
+    """Whether the pinned host *exc* found offline, or every owner host, is offline everywhere.
+
+    An unpinned task's chosen host can go offline while another owner host is live.
+    """
+    if exc.error_code == "host_offline" and task.host_id is not None:
         return await _is_offline_user_host(deps, exc.host_id)
     return await _owner_hosts_are_offline(deps, task)
 

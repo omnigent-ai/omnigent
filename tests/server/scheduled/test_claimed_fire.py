@@ -4378,6 +4378,39 @@ async def test_an_unpinned_run_is_offline_only_if_none_of_its_owners_host_rows_i
     assert (run.status, run.error_code) == ("failed", "no_online_host")
 
 
+async def test_an_unpinned_run_whose_chosen_host_disconnects_fails_while_another_is_live(
+    store, monkeypatch
+) -> None:
+    """The host chosen for an unpinned run going offline isn't enough to skip the run."""
+    claimed = _claim(store, host_id=None, workspace="/repo")
+    other_host = "host_other"
+    hosts = FakeHostStore(
+        {
+            _HOST_ID: _FakeHost(_HOST_ID, None),
+            other_host: _FakeHost(other_host, None, status="online", updated_at=int(time.time())),
+        }
+    )
+    registry = FakeHostRegistry(online={_HOST_ID})
+    make_preflight = fire_mod._make_connected_host_preflight
+
+    def disconnect_during_preflight(deps: FireDeps) -> Any:
+        preflight = make_preflight(deps)
+
+        async def run(task: ScheduledTask) -> None:
+            registry.online.discard(_HOST_ID)
+            await preflight(task)
+
+        return run
+
+    monkeypatch.setattr(fire_mod, "_make_connected_host_preflight", disconnect_during_preflight)
+    deps = _deps(store, host_store=hosts, host_registry=registry)
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "host_offline")
+
+
 def _raise_database_error(*args: Any, **kwargs: Any) -> Any:
     raise RuntimeError("database unavailable")
 
