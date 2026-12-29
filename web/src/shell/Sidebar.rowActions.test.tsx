@@ -1141,18 +1141,17 @@ describe("pin affordances when pins hold only the viewer's sessions", () => {
     expect(screen.queryByTestId("pin-conversation")).toBeNull();
   });
 
-  it("still offers both pin affordances on a row the viewer owns", () => {
-    renderSidebar(undefined, undefined, { config: { pinsIncludeShared: false } });
-
-    expect(screen.getByTestId("quick-pin-conversation")).toBeInTheDocument();
-    fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
-    expect(screen.getByTestId("pin-conversation")).toBeInTheDocument();
-  });
-
-  it("keeps the pin on a row the viewer doesn't own when pins include shared sessions", () => {
-    mockConversations([{ ...CONV, owner: "other@example.com" }]);
-    renderSidebar();
-    openSharedTab();
+  it.each([
+    { row: "a row the viewer owns", shared: false, pinsIncludeShared: false },
+    {
+      row: "a row the viewer doesn't own when pins include shared sessions",
+      shared: true,
+      pinsIncludeShared: true,
+    },
+  ])("still offers both pin affordances on $row", ({ shared, pinsIncludeShared }) => {
+    if (shared) mockConversations([{ ...CONV, owner: "other@example.com" }]);
+    renderSidebar(undefined, undefined, { config: { pinsIncludeShared } });
+    if (shared) openSharedTab();
 
     expect(screen.getByTestId("quick-pin-conversation")).toBeInTheDocument();
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
