@@ -387,6 +387,8 @@ class LoopSessionSupersededError(Exception):
 
 # The run whose agent has appended real activity; copied history never sets it.
 SCHEDULED_TASK_ACTIVITY_LABEL_KEY = "omnigent.scheduled_task_activity"
+# The outcome the agent reported for a run, which its end saves as failed.
+SCHEDULED_TASK_OUTCOME_LABEL_KEY = "omnigent.scheduled_task_outcome"
 
 # Server-owned: marks the copy an automation starts each run from (its source
 # session). The value is the task id; runs never inherit it.

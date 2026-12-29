@@ -406,6 +406,35 @@ def _saved_notice_entries(event: TicketEvent | PendingNotification) -> Sequence[
     return event.payload.get(BATCH_PAYLOAD_KEY, {}).get(NOTICE_KEY, ())
 
 
+class _WaitingNames(NamedTuple):
+    """Who an expired event may have named, before settings or roles are read: its text's
+    @mentions, or the stage a move went to, which names the first Reviewer if it's review."""
+
+    mentions: str | None
+    stage_id: str | None
+    # Agents' mentions parse strictly, as their mention lane does, so an email isn't one.
+    strict: bool = False
+
+
+def _waiting_names(event: TicketEvent) -> _WaitingNames | None:
+    """Who *event* may have named, or ``None`` when it named no one, from the event alone.
+
+    Who else it waited on depends on planning reads that expiry skips.
+    """
+    payload = event.payload
+    text = str(payload.get("text") or "") if event.kind == "comment" else ""
+    # The mention lane already delivered, or saved a miss for, each mentioned role.
+    if "@" in text and AGENT_MENTIONS_KEY not in payload.get(BATCH_PAYLOAD_KEY, {}):
+        return _WaitingNames(text, None, strict=_agent_authored(event))
+    changes = payload.get("changes")
+    if event.kind != "updated" or not isinstance(changes, dict):
+        return None
+    # Which stage is review lives in the settings, which may cost a key call to open, so
+    # that waits until a line could post.
+    stage_id = changes.get("stage_id")
+    return _WaitingNames(None, stage_id) if isinstance(stage_id, str) else None
+
+
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
     """The agent sessions that wrote *comments*, in their order."""
     return [comment.actor.session_id for comment in comments if comment.actor.session_id]
@@ -665,6 +694,7 @@ class FactoryNotifications:
         )
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[tuple[int, str], _HopRoles] = {}
+        self._expiry_roles: dict[tuple[int, str], dict[str, ProjectIdentity]] = {}
         # The deployment's session lookup, and what it reported this pass by workspace and
         # project (None: read sessions as usual).
         self._resolve_sessions = resolve_sessions
@@ -841,6 +871,7 @@ class FactoryNotifications:
                 return
             # A pass may have read the project's roles before one moved to another session.
             self._pass_roles.pop((workspace_id, project.id), None)
+            self._drop_expiry_roles((workspace_id, project.id))
             owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
             with owner_scope:
                 if not await asyncio.to_thread(self._runtime.project_active, project):
@@ -878,6 +909,7 @@ class FactoryNotifications:
                     _log_push_failure(project_id, error)
                 finally:
                     self._pass_roles.pop((workspace_id, project.id), None)
+                    self._drop_expiry_roles((workspace_id, project.id))
 
     async def _deliver_bounded(
         self, event: TicketEvent | None, session: Conversation, text: str, **options: Any
@@ -1086,6 +1118,7 @@ class FactoryNotifications:
         again = False
         exhausted: set[int] = set()
         self._pass_roles.clear()
+        self._drop_expiry_roles()
         self._end_pass_sessions()
         self._attempted_batches.clear()
         self._board_deliveries = 0
@@ -1403,7 +1436,13 @@ class FactoryNotifications:
                 return False
             decision.record(event, state)
             if state != event.notification_state and project is not None:
-                self._publish_notices(project, event, decision)
+                expired = (
+                    state == NOTIFICATION_SKIPPED
+                    and decision.reason == "expired"
+                    and event.notification_state == NOTIFICATION_PENDING
+                    and isinstance(event, TicketEvent)
+                )
+                self._publish_notices(project, event, decision, expired=expired)
             return True
 
         settled_all = True
@@ -1421,19 +1460,24 @@ class FactoryNotifications:
         decision: Decision | None = None,
         *,
         writes_enabled: bool | None = None,
+        expired: bool = False,
     ) -> None:
-        """Restore one event's saved misses and append only after its settlement commits."""
+        """Restore one event's saved misses and append only after its settlement commits.
+
+        An *expired* event also names the roles it waited on, after the saved misses.
+        """
         try:
             if event.actor.agent_id == SYSTEM_ACTOR:
                 return
             decision = decision or Decision()
             entries = _saved_notice_entries(event)
+            waiting = _waiting_names(event) if expired and isinstance(event, TicketEvent) else None
             # Most settles have nothing to post; skip the flag read for them.
-            if not entries and not decision.notices:
+            if not entries and not decision.notices and waiting is None:
                 return
             if not self._undelivered_notices_enabled():
                 return
-            if entries:
+            if entries or waiting is not None:
                 decision = replace(
                     decision,
                     missed=list(decision.missed),
@@ -1452,11 +1496,34 @@ class FactoryNotifications:
                         ):
                             decision.notices.setdefault(role, reason)
                             decision.role_names.setdefault(role, name)
-            if (
-                decision.notices
-                and (self._batch_writes_enabled() if writes_enabled is None else writes_enabled)
-                and self._runtime.enabled_for(project.user_id)
-            ):
+            writable: bool | None = None
+
+            def can_write() -> bool:
+                nonlocal writable
+                if writable is None:
+                    writable = bool(
+                        (
+                            self._batch_writes_enabled()
+                            if writes_enabled is None
+                            else writes_enabled
+                        )
+                        and self._runtime.enabled_for(project.user_id)
+                    )
+                return writable
+
+            eligible = sum(reason in _NOTICE_REASONS for reason in decision.notices.values())
+            # Saved misses that already fill every slot leave no room to name a role, and a
+            # closed write gate posts nothing, so neither reads the roles.
+            if waiting is not None and eligible < AGENT_MENTION_LIMIT and can_write():
+                try:
+                    waited = self._waiting_roles(project, event, waiting)
+                except Exception:  # noqa: BLE001 - Expiry is terminal, so saved misses post anyway.
+                    log_notice(event, "Could not name expired roles")
+                    waited = []
+                for role in waited:
+                    decision.notices.setdefault(role.id, "expired")
+                    decision.role_names.setdefault(role.id, role.name)
+            if decision.notices and can_write():
                 self._append_notices(project, event, decision)
         except Exception:  # noqa: BLE001 - Settlement has already committed.
             log_notice(event, "Could not prepare delivery notices")
@@ -1505,6 +1572,70 @@ class FactoryNotifications:
                     self._runtime.ticket_activity_hinted(project.id, (event.ticket_id,))
             except Exception:  # noqa: BLE001 - A notice must never reopen a settled delivery.
                 log_notice(event, "Could not append delivery notice", role_id)
+
+    def _waiting_roles(
+        self, project: Project, event: TicketEvent | PendingNotification, waiting: _WaitingNames
+    ) -> list[ProjectIdentity]:
+        """The roles in *waiting* that *event* never reached."""
+        if waiting.mentions is None:
+            settings = factory_settings(project.config)
+            stage = review_stage(settings, project_stages(settings))
+            reviewers = reviewer_identities(settings)
+            if stage is None or not reviewers or waiting.stage_id != stage.id:
+                return []
+            named = reviewers[:1]
+            roles = self._expiry_roles_for(project)
+        else:
+            roles = self._expiry_roles_for(project)
+            named = mentioned_roles(
+                waiting.mentions,
+                {role.id: role.name for role in roles.values()},
+                strict=waiting.strict,
+            )
+        # A session that saved the event, or wrote it, wasn't waited on; one that refused it
+        # never got it. These are the roles' sessions now, so a role reassigned since delivery
+        # can be named.
+        metadata = (
+            event.payload.get(BATCH_PAYLOAD_KEY, {}) if isinstance(event, TicketEvent) else {}
+        )
+        done = metadata.get("immediate_route", {}).get("done", {})
+        reached = {session for session, saved in done.items() if saved is True}
+        if event.actor.session_id:
+            reached.add(event.actor.session_id)
+        return [
+            roles[role_id]
+            for role_id in named
+            if role_id in roles and roles[role_id].active_session_id not in reached
+        ]
+
+    def _expiry_roles_for(self, project: Project) -> dict[str, ProjectIdentity]:
+        """The project's roles for naming expired events, read at most once per pass.
+
+        With the session lookup on, :meth:`_unit_roles` drops the pass's roles before each
+        event so planning sees reassignments. A name doesn't need that, so expiries keep
+        their own copy, starting from the pass's roles when it already read them.
+        """
+        key = (current_workspace_id(), project.id)
+        # A drop while the roles are read rebinds the memo, so this read lands in the old one.
+        memo = self._expiry_roles
+        roles = memo.get(key)
+        if roles is None:
+            planned = self._pass_roles.get(key)
+            roles = planned.read_so_far() if planned is not None else None
+            if roles is None:
+                roles = self._roles(project)
+            memo[key] = roles
+        return roles
+
+    def _drop_expiry_roles(self, key: tuple[int, str] | None = None) -> None:
+        """Drop the expiry roles, one project's or all. Runs on the event loop, so it rebinds:
+        a read still on a worker thread writes into the old dict."""
+        if key is None:
+            self._expiry_roles = {}
+            return
+        remaining = dict(self._expiry_roles)
+        remaining.pop(key, None)
+        self._expiry_roles = remaining
 
     def _pass_roles_for(self, project: Project) -> _HopRoles:
         """The project's roles for this delivery pass, loaded at most once."""

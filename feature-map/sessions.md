@@ -60,9 +60,15 @@ the header menu), and each place is a separate entry point.
   independent chats fit in two rows and two columns. Grids live at `/grid/<id>`
   and are saved only in this browser, scoped to server and user.
 - `pin`: standalone sessions and family representatives move to Pinned and back;
-  pinning a representative moves its whole family.
+  pinning a representative moves its whole family. When an embedding client keeps
+  pins to the viewer's own sessions (`pinsIncludeShared` or `sharedAvailable` set to
+  false), a row the viewer doesn't own offers no Pin, as its hover button or in its row
+  and right-click menus. A shared session pinned earlier keeps its pin but stays out of
+  Pinned and offers no Unpin on its row.
 - `pin-undo`: unpinning shows an Undo toast that re-pins the session into its
-  old Pinned slot. Dragging a pinned row into a folder unpins it without one.
+  old Pinned slot. The toast closes after 5 seconds, even while the pointer rests on
+  it, and its × closes it at once. Dragging a pinned row into a folder unpins it
+  without one.
 - `pin-reorder`: drag a pinned row onto another pinned row to change the Pinned
   order, which persists across reloads; dropping an unpinned row onto a pinned
   row pins it above or below that row, by the half it's released over, and
@@ -128,8 +134,9 @@ the header menu), and each place is a separate entry point.
   where ⌘K was opened.
 - `palette-session-actions`: with `quick_pick_palette` on, ⌘↵ (Ctrl+Enter) on
   any session's ⌘K row lists that session's row-menu actions, such as Open in
-  new window, Pin, Rename, Add to project, Mute, Archive and Delete; Back
-  returns to the row. Verb-first rows such as **Archive a Session…** ask which
+  new window, Pin, Rename, Add to project, Mute, Archive and Delete (or Leave
+  session; see `delete`); Back returns to the row. Verb-first rows such as
+  **Archive a Session…** ask which
   session first, searching as ⌘K does (a pasted `#123` or pull request link
   finds the loaded session linked to it), then list the picked session's
   actions on that verb, or say why it doesn't apply. Each action is checked
@@ -591,7 +598,11 @@ the header menu), and each place is a separate entry point.
   session opened from search lists on All and Shared, without Unarchive unless
   you own it. A shared session opened by direct link gets no row unless you
   have owner-level access, because the session response carries no owner.
-- `delete`: confirmed, then removed from the list and the server.
+- `delete`: confirmed, then removed from the list and the server. Only the
+  owner gets Delete. Someone the session is shared with gets **Leave session**
+  in Delete's place, in the row menu and in the palette's session actions. On
+  a server that turns leaving off, they get Delete greyed with the owner-only
+  reason instead.
 - `export`: Export in the header menu saves the transcript as a local file.
 - `share`: Share in the header menu or ⌘K opens the session's Share dialog. The
   role menu on the add form and each person's role menu offer Viewer and Editor.
@@ -1392,6 +1403,8 @@ the latest summary and the turns it kept. Past the import caps it keeps the last
 compaction onward and says so.
 Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
+From a script, `omnigent host attach <session-id> --workspace <dir> [--host <id>]`
+does the same on an online host.
 
 **Sidebar row:** hover a row and open its menu, or right-click the row. On a
 non-touch desktop with a sidebar narrower than 320px, hover opens actions in an

@@ -75,7 +75,6 @@ import {
   stripAutomationContext,
 } from "@/lib/systemMessage";
 import { Button } from "@/components/ui/button";
-import { BrandLogo } from "@/components/BrandLogo";
 import { RunningDot } from "@/components/RunningDot";
 import { formatDuration, formatMessageTimestamp } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
@@ -132,7 +131,6 @@ import {
 } from "@/components/chat/conversationScope";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import { isSessionScopedDecision, showsRoutingDecisionChip } from "@/lib/routingDecision";
-import { useWorkingLabelTick } from "@/hooks/useWorkingLabelTick";
 import { useForkDialog } from "@/shell/ForkDialogContext";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
@@ -772,29 +770,7 @@ export function bubbleKey(bubble: Bubble): string {
   return `assistant:${bubble.stableId}`;
 }
 
-/**
- * Playful labels the idle-but-busy indicator rotates through (one per
- * `ROTATE_MS`). Index 0 MUST stay "Working…": it's the label a fresh tick
- * (and every unit test) lands on.
- */
-export const WORKING_MESSAGES = [
-  "Working…",
-  "Cooking…",
-  "Crunching…",
-  "Tinkering…",
-  "Pondering…",
-  "Brewing…",
-  "Noodling…",
-  "Wrangling…",
-  "Conjuring…",
-  "Assembling…",
-  "Percolating…",
-  "Untangling…",
-  "Scheming…",
-  "Finagling…",
-  "Whirring…",
-  "Puzzling…",
-] as const;
+const WORKING_LABEL = "Working…";
 
 /**
  * Busy only because background tasks outlive a FINISHED turn. While the turn
@@ -859,19 +835,10 @@ function hasPendingElicitationBlock(blocks: readonly AnyBlock[]): boolean {
   return pending;
 }
 
-/**
- * The label shown next to the working shimmer. When the agent is parked on a
- * dialog (`blockedOn`) it says so; otherwise it rotates through
- * `WORKING_MESSAGES` by wall-clock `tick`.
- *
- * @param options.answerableInChat - A pending chat card can answer the block.
- * @param options.terminalView - The Chat/Terminal toggle reaches the agent's terminal.
- */
 /** Shown while an Interrupt waits for the server to take it. */
 const STOPPING_LABEL = "Stopping…";
 
 export function workingIndicatorLabel(
-  tick = 0,
   blockedOn: string | null = null,
   { answerableInChat = false, terminalView = false } = {},
 ): string {
@@ -893,7 +860,7 @@ export function workingIndicatorLabel(
         : `Waiting for you in the agent's terminal (${blockedOn}).`;
     return terminalView ? `${waiting} Open the Terminal view to respond.` : waiting;
   }
-  return WORKING_MESSAGES[tick % WORKING_MESSAGES.length]!;
+  return WORKING_LABEL;
 }
 
 export function WorkingIndicator() {
@@ -919,7 +886,6 @@ export function WorkingIndicator() {
   const agentWorking = scopedConversationId
     ? computeIsTurnActive(scopedState.sessionStatus, scopedState.status === "streaming")
     : rootAgentWorking;
-  const tick = useWorkingLabelTick();
   const backgroundAgents = scopedConversationId
     ? scopedState.backgroundAgents
     : rootBackgroundAgents;
@@ -975,26 +941,26 @@ export function WorkingIndicator() {
   }
   const label = stopRequested
     ? STOPPING_LABEL
-    : workingIndicatorLabel(tick, blockedOn, {
+    : workingIndicatorLabel(blockedOn, {
         answerableInChat: hasOwnPendingElicitation,
         // The toggle switches to the root session's terminal, not a side chat's.
         terminalView: !scopedConversationId && (terminalFirst?.isTerminalFirst ?? false),
       });
   return (
     <>
-      {/* Sole aria-live region: a stable "Working…" or block reason, so the rotating
-          label isn't re-announced. The visible shimmer below stays aria-hidden. */}
       <span role="status" aria-live="polite" className="sr-only">
-        {blockedOn || stopRequested ? label : "Working…"}
+        {label}
       </span>
-      <Message from="assistant" data-testid="working-indicator" aria-hidden="true">
+      <Message
+        from="assistant"
+        className={label === WORKING_LABEL ? "pb-3" : undefined}
+        data-testid="working-indicator"
+        aria-hidden="true"
+      >
         <MessageContent>
-          <div className="flex items-center gap-1.5 py-0.5">
-            <BrandLogo variant="icon" className="otto-working h-4 w-auto shrink-0" />
-            <Shimmer className="text-sm" duration={1.5}>
-              {label}
-            </Shimmer>
-          </div>
+          <span className="w-fit max-w-full whitespace-normal text-sm text-muted-foreground motion-safe:shimmer">
+            {label}
+          </span>
         </MessageContent>
       </Message>
     </>

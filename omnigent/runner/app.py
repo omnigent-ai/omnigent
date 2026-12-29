@@ -243,6 +243,7 @@ from omnigent.runner.subagent_work import (
     _deliver_subagent_completion,
     _format_async_result_wake_notice,
     _format_subagent_wake_notice,
+    _message_send_holds,
     _post_subagent_wake,
     _session_inboxes_ref,
     _session_status_to_task_status,
@@ -256,12 +257,17 @@ from omnigent.runner.subagent_work import (
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
     get_subagent_work,
+    hold_turn_report,
     latest_wake_eligible_subagent_work,
     list_subagent_work,
     mark_subagent_work_started,
     mark_subagent_work_terminal,
+    native_turn_response_id,
+    note_message_turn_ended,
+    note_message_turn_started,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
+    stale_message_turn_ack,
     subagent_needs_inbox_wake,
     unregister_child_session,
     unregister_subagent_work_for_session,
@@ -291,6 +297,10 @@ from omnigent.server.schemas import (
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills
 from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
+from omnigent.stores.conversation_store import (
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+)
 from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -3001,7 +3011,9 @@ def create_runner_app(
         :param diagnosis: The exit's :func:`classify_terminal_failure` result.
         """
         message = _format_required_terminal_exit_output(event, diagnosis)
-        error: dict[str, Any] = {"code": "required_terminal_exited", "message": message}
+        # A diagnosis with its own code (e.g. the host process limit) names the cause.
+        code = (diagnosis.error_code if diagnosis else None) or "required_terminal_exited"
+        error: dict[str, Any] = {"code": code, "message": message}
         if diagnosis is not None:
             error["title"] = diagnosis.title
             error["cause"] = diagnosis.cause
@@ -4080,6 +4092,12 @@ def create_runner_app(
         resource_registry.set_execution_source(
             session_id,
             init_context.envelope.execution_source if init_context.envelope is not None else None,
+        )
+        # An automation's run, or a session it launched.
+        resource_registry.set_scheduled_task_id(
+            session_id,
+            surface_labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+            or surface_labels.get(SCHEDULED_TASK_LAUNCH_LABEL_KEY),
         )
         if init_context.envelope is not None and _note_session_harness_override(
             session_id, init_context.envelope.snapshot.harness_override
@@ -5838,6 +5856,7 @@ def create_runner_app(
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
+        note_message_turn_started(conv_id, _turn_bind_epoch[conv_id])
         _turn_handoff_state[conv_id] = (_turn_bind_epoch[conv_id], False)
         taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
         taken.clear()
@@ -6076,24 +6095,28 @@ def create_runner_app(
                     conv_id,
                     status="failed",
                     output="Error: sub-agent turn failed: runner turn-context desync.",
+                    turn=_turn_bind_epoch.get(conv_id),
                 )
             else:
                 _mark_subagent_terminal_and_wake(
                     conv_id,
                     status="cancelled",
                     output=None,
+                    turn=_turn_bind_epoch.get(conv_id),
                 )
         elif error is not None:
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 status="failed",
                 output=f"Error: sub-agent turn failed: {error.get('message', 'unknown')}",
+                turn=_turn_bind_epoch.get(conv_id),
             )
         elif not _is_native_harness(conv_id) and not has_buffered:
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 status="completed",
                 output=_extract_last_assistant_text(conv_id),
+                turn=_turn_bind_epoch.get(conv_id),
             )
         elif _is_native_harness(conv_id):
             # A clean native turn end acknowledges prompt submission, so the
@@ -7196,7 +7219,11 @@ def create_runner_app(
         only_if_work_id: str | None = None,
         confirmed_completion: bool = False,
         confirmed_cancellation: bool = False,
+        turn: int | str | None = None,
     ) -> _SubagentDeliveryAck:
+        # A retried report of a turn that ended on an earlier dispatch must not settle this one.
+        if (stale := stale_message_turn_ack(child_session_id, turn)) is not None:
+            return stale
         ack = mark_subagent_work_terminal(
             child_session_id,
             status=status,
@@ -7205,8 +7232,30 @@ def create_runner_app(
             confirmed_completion=confirmed_completion,
             confirmed_cancellation=confirmed_cancellation,
         )
+        if ack.entry is not None or ack.delivered:
+            # A report no dispatch took is refused for a retry, which may still find one.
+            note_message_turn_ended(
+                child_session_id, turn, ack.entry.work_id if ack.entry is not None else None
+            )
         if ack.entry is not None and ack.delivered_now:
             _schedule_subagent_wake(ack.entry)
+        if child_session_id in _message_send_holds:
+            # A message send to this child is in flight: it may deliver this as its reply,
+            # unless the report is bound to one dispatch.
+            hold_turn_report(
+                child_session_id,
+                ack,
+                status=status,
+                turn=turn if only_if_work_id is None else None,
+                replay=functools.partial(
+                    _mark_subagent_terminal_and_wake,
+                    child_session_id,
+                    status=status,
+                    output=output,
+                    confirmed_completion=confirmed_completion,
+                    confirmed_cancellation=confirmed_cancellation,
+                ),
+            )
         return ack
 
     # Seam for the entrypoint's launch reaper (and tests): terminal delivery
@@ -8841,6 +8890,10 @@ def create_runner_app(
             if harness_name == "claude-native" and body.get("role", "user") == "user":
                 given_instructions = latest_session_instructions(conv_id)
                 instructions_update = session_instructions_update(conv_id)
+                if instructions_update and not (
+                    publication := claim_instructions_publication(conv_id)
+                ):
+                    instructions_update = None
                 if instructions_update:
                     from omnigent.harnesses.claude_native.bridge import (
                         BRIDGE_DIR_ENV_VAR,
@@ -8853,7 +8906,6 @@ def create_runner_app(
                     )
                     # Unresolved until the write returns, so a cancelled or failed write retries.
                     mark_delivery_unresolved(conv_id)
-                    publication = claim_instructions_publication()
                     try:
                         # Joined, so a cancelled turn keeps its slot until the write lands.
                         await to_thread_joined(
@@ -10448,6 +10500,11 @@ def create_runner_app(
             delivery_ack: _SubagentDeliveryAck | None = None
             recovered_entry: _SubagentWorkEntry | None = None
             terminal_status = None
+            edge_turn = (
+                native_turn_response_id(data.get("response_id"))
+                if isinstance(data, dict)
+                else None
+            )
             if status in ("idle", "failed"):
                 recovered_entry = get_subagent_work(conversation_id)
                 turn_outcome = data.get("turn_outcome") if isinstance(data, dict) else None
@@ -10496,6 +10553,7 @@ def create_runner_app(
                         for queued in retained:
                             queue.put_nowait(queued)
                 if status in ("running", "waiting"):
+                    note_message_turn_started(conversation_id, edge_turn)
                     note_subagent_child_start_reported(
                         conversation_id,
                         response_id=data.get("response_id")
@@ -10556,6 +10614,7 @@ def create_runner_app(
                     output=output if output is not None else "",
                     confirmed_completion=terminal_status == "completed",
                     confirmed_cancellation=terminal_status == "cancelled",
+                    turn=edge_turn,
                 )
             elif ambiguous_idle:
                 # This harness's forwarder marks genuine turn completions
@@ -10598,6 +10657,7 @@ def create_runner_app(
                         status="completed",
                         output=output if output is not None else "",
                         confirmed_completion=turn_completed is True,
+                        turn=edge_turn,
                     )
                 elif status == "failed":
                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
@@ -10605,6 +10665,7 @@ def create_runner_app(
                         conversation_id,
                         status="failed",
                         output=output or "Error: native sub-agent turn failed",
+                        turn=edge_turn,
                     )
             if delivery_ack is not None:
                 if (
@@ -10843,6 +10904,7 @@ def create_runner_app(
                 return await _handle_claude_native_permission_mode_change(
                     conversation_id,
                     mode,
+                    body.get("extended_tui_timeout") is True,
                 )
             return Response(status_code=204)
 

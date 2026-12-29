@@ -1401,6 +1401,19 @@ function mockModelQueries(
   );
 }
 
+async function serveModelCatalogsAndSessionCreate(catalogs: Record<string, unknown[]>) {
+  const actual = await vi.importActual<typeof UseHostsModule>("@/hooks/useHosts");
+  useHostModelOptionsMock.mockImplementation(actual.useHostModelOptions);
+  authenticatedFetchMock.mockImplementation(async (url, init) => {
+    const harness = String(url).match(
+      /^\/v1\/hosts\/host_1\/harnesses\/([^/]+)\/model-options$/,
+    )?.[1];
+    if (harness && catalogs[harness]) return Response.json({ models: catalogs[harness] });
+    if (url === "/v1/sessions" && init?.method === "POST") return Response.json({ id: "conv_new" });
+    return new Response(null, { status: 404 });
+  });
+}
+
 // Shared mock setup for the landing-screen tests: one online host (host_1,
 // auto-selected), two agents (Claude Code default + Codex), inert
 // directory-session / runner-health / filesystem stubs, and a persisted
@@ -4466,21 +4479,6 @@ describe("NewChatLandingScreen", () => {
     expect(tooltip).not.toHaveTextContent("Status:");
   });
 
-  it("uses one hover and focus shadow without a resting shadow or focus border", () => {
-    renderLanding();
-
-    const composer = screen.getByTestId("new-chat-landing-composer");
-    expect(composer).toHaveClass(
-      "composer-reference-surface",
-      "border",
-      "hover:shadow-[var(--composer-shadow)]",
-      "has-[[data-composer-input]:focus]:shadow-[var(--composer-shadow)]",
-    );
-    expect(composer).not.toHaveClass("bg-card", "dark:bg-card-solid");
-    expect(composer).not.toHaveClass("shadow-[var(--composer-shadow)]");
-    expect(composer.className).not.toContain("has-[[data-composer-input]:focus]:border-");
-  });
-
   it("renders the reference two-layer composer with one in-form control row", () => {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (X11; Linux x86_64)");
     vi.stubGlobal(
@@ -5321,19 +5319,28 @@ describe("NewChatLandingScreen", () => {
     }
   });
 
-  it("offers model-specific Codex effort in the adjacent selector and sends the selection", async () => {
-    authenticatedFetchMock.mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: "conv_new" }),
-    } as unknown as Response);
+  it.each([
+    { label: "High", effort: "high" },
+    { label: "Default", effort: undefined },
+  ])("submits the selected Codex model with $label effort", async ({ label, effort }) => {
+    await serveModelCatalogsAndSessionCreate({
+      "claude-native": CLAUDE_MODEL_OPTIONS_RESULT.data,
+      "codex-native": CODEX_MODEL_OPTIONS_RESULT.data,
+    });
     renderLanding();
-    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.pointerDown(await screen.findByTestId("new-chat-landing-agent-select"), {
+      button: 0,
+    });
     clickAgentConfig("a2");
 
-    expect(screen.getByTestId("new-chat-landing-agent-efforts")).toHaveTextContent("Effort");
+    await screen.findByTestId("new-chat-landing-agent-model-databricks-gpt-5-6");
+    const slider = screen.getByRole("slider", { name: "Effort" });
+    expect(slider).toHaveAttribute("aria-valuetext", "Default");
     expect(screen.getByTestId("new-chat-landing-agent-effort-low")).toBeTruthy();
     expect(screen.queryByTestId("new-chat-landing-agent-effort-xhigh")).toBeNull();
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-effort-high"));
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(slider).toHaveAttribute("aria-valuetext", "High");
+    expect(screen.queryByRole("button", { name: "Use default" })).toBeNull();
     expect(screen.getAllByRole("menu")).toHaveLength(2);
     expect(screen.getByTestId("new-chat-landing-agent-effort-high")).toHaveAttribute(
       "aria-checked",
@@ -5352,9 +5359,15 @@ describe("NewChatLandingScreen", () => {
       "aria-checked",
       "true",
     );
+    const modelEffort = screen.getByRole("slider", { name: "Effort" });
+    if (effort === undefined) fireEvent.keyDown(modelEffort, { key: "Home" });
+    expect(modelEffort).toHaveAttribute("aria-valuetext", label);
+    expect(
+      screen.getByTestId(`new-chat-landing-agent-effort-${effort ?? "default"}`),
+    ).toBeChecked();
     closeMenu();
     const { body } = await submitAndReadBody();
-    expect(body.reasoning_effort).toBe("high");
+    expect(body.reasoning_effort).toBe(effort);
     expect(body.model_override).toBe("databricks-gpt-5-6");
   });
 
@@ -5630,54 +5643,61 @@ describe("NewChatLandingScreen", () => {
       priority: false,
       ...over,
     });
-    const devinWithFusion = {
-      ...SUCCESS_QUERY_STATE,
-      data: [
-        { id: "swe-2", displayName: "SWE-2", isDefault: true },
-        {
-          id: "fusion",
-          displayName: "Fusion",
-          fusion: {
-            default: "fusion-fable-medium-swe2medium",
-            combos: [
-              fusionCombo({ modelUid: "fusion-fable-medium-swe2medium" }),
-              fusionCombo({
-                modelUid: "fusion-fable-medium-swe2high",
-                sidekick: "swe-2-high",
-                sidekickLabel: "SWE-2 High",
-              }),
-            ],
-          },
+    const devinModels = [
+      { id: "swe-2", displayName: "SWE-2", isDefault: true },
+      {
+        id: "fusion",
+        displayName: "Fusion",
+        fusion: {
+          default: "fusion-fable-medium-swe2medium",
+          combos: [
+            fusionCombo({ modelUid: "fusion-fable-medium-swe2medium" }),
+            fusionCombo({
+              modelUid: "fusion-fable-medium-swe2high",
+              sidekick: "swe-2-high",
+              sidekickLabel: "SWE-2 High",
+            }),
+            fusionCombo({
+              modelUid: "fusion-fable-high-swe2high",
+              effort: "high",
+              sidekick: "swe-2-high",
+              sidekickLabel: "SWE-2 High",
+            }),
+            fusionCombo({
+              modelUid: "fusion-fable-high-fast-swe2high",
+              effort: "high",
+              fast: true,
+              sidekick: "swe-2-high",
+              sidekickLabel: "SWE-2 High",
+            }),
+          ],
         },
-      ],
-    };
+      },
+    ];
     mockAgents([
       testAgent("a3", "devin-native-ui", { display_name: "Devin", harness: "devin-native" }),
     ]);
     mockHosts([{ ...host("online"), configured_harnesses: { "devin-native": true } } as Host]);
-    useHostModelOptionsMock.mockImplementation(
-      (_hostId, harness) =>
-        (harness === "devin-native"
-          ? devinWithFusion
-          : CLAUDE_MODEL_OPTIONS_RESULT) as unknown as ReturnType<typeof useHostModelOptions>,
-    );
-    authenticatedFetchMock.mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: "conv_new" }),
-    } as unknown as Response);
+    await serveModelCatalogsAndSessionCreate({ "devin-native": devinModels });
     renderLanding();
     openAgentModels("a3");
 
     // Selecting Fusion reveals the Lead / Effort / Sidekick sections.
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-fusion"));
+    fireEvent.click(await screen.findByTestId("new-chat-landing-agent-model-fusion"));
     expect(screen.getByTestId("new-chat-landing-agent-fusion-leads")).toBeTruthy();
     expect(screen.getByTestId("new-chat-landing-agent-fusion-sidekicks")).toBeTruthy();
     expect(screen.getByTestId("new-chat-landing-agent-fusion-lead-claude-fable-5.1")).toBeTruthy();
 
-    // Switch the sidekick; the composed variant flows to the create body.
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-fusion-sidekick-swe-2-high"));
+    const highSidekick = screen.getByTestId("new-chat-landing-agent-fusion-sidekick-swe-2-high");
+    fireEvent.click(highSidekick);
+    expect(highSidekick).toHaveAttribute("aria-checked", "true");
+    const slider = screen.getByRole("slider", { name: "Effort" });
+    expect(slider).toHaveAttribute("aria-valuetext", "Medium");
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(slider).toHaveAttribute("aria-valuetext", "High");
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-fusion-fast"));
     const { body } = await submitAndReadBody();
-    expect(body.model_override).toBe("fusion-fable-medium-swe2high");
+    expect(body.model_override).toBe("fusion-fable-high-fast-swe2high");
     expect(body.reasoning_effort).toBeUndefined();
   });
 
@@ -7170,6 +7190,17 @@ describe("NewChatLandingScreen", () => {
     expect(screen.getByTestId("connect-lakebox-connect-command")).toHaveTextContent(
       `omni sandbox connect --provider lakebox --sandbox-id <id> --server '${window.location.origin}/api?profile=dev&glob=*'`,
     );
+  });
+
+  it("shows a host-configured connect command as is, in place of `omni host --server`", () => {
+    setOmnigentHostConfig({ connectHostCommand: "mycli omni" });
+    renderLanding();
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-connect-host"));
+
+    expect(screen.getByTestId("connect-host-dialog")).toBeTruthy();
+    expect(screen.getByTestId("connect-host-command")).toHaveTextContent(/^mycli omni$/);
+    expect(screen.getByTestId("connect-host-command")).not.toHaveTextContent("omni host --server");
   });
 
   const sshDesktop = { kind: "electron", connectSshHost: vi.fn() };
@@ -8856,6 +8887,16 @@ describe("NewChatLandingScreen", () => {
     expect(screen.queryByTestId("new-chat-landing-worktree-chip")).toBeNull();
   });
 
+  it("defaults to New Sandbox when hosts load before the server info", async () => {
+    const { rerenderWith } = renderLanding("loading");
+    rerenderWith({ managed_sandboxes_enabled: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-host-chip").getAttribute("aria-label")).toContain(
+        "New Sandbox",
+      ),
+    );
+  });
+
   it("labels the sandbox option with the server's provider name", async () => {
     // sandbox_provider drives the per-provider label. "modal" must read
     // "Modal Sandbox" on both the chip and the dropdown option — if the
@@ -10537,18 +10578,27 @@ describe("NewChatLandingScreen skills menu", () => {
   });
 
   it.each(["click", "Tab"])(
-    "completes an inline skill via %s and keeps surrounding text",
+    "completes an inline skill via %s and keeps the first line of a long draft in view",
     async (method) => {
       mockAgents([skilledAgent()]);
       renderLanding();
-      typeMessage("please /rev this change");
+      const rest = "this change\n".repeat(20);
+      typeMessage(`please /rev ${rest}`);
       const input = screen.getByTestId("new-chat-landing-input") as HTMLTextAreaElement;
       await userEvent.click(input);
       fireEvent.select(input, { target: { selectionStart: 11, selectionEnd: 11 } });
+      // jsdom has no layout. Give the draft a scrollable nine-row viewport.
+      input.style.lineHeight = "20px";
+      input.style.padding = "0px";
+      Object.defineProperties(input, {
+        scrollHeight: { value: 420 },
+        clientHeight: { value: 180 },
+      });
       if (method === "click") fireEvent.click(screen.getByTestId("slash-menu-item-review-pr"));
       else fireEvent.keyDown(input, { key: method });
-      expect(input).toHaveValue("please /review-pr this change");
+      expect(input).toHaveValue(`please /review-pr ${rest}`);
       await waitFor(() => expect(input.selectionStart).toBe(18));
+      expect(input.scrollTop).toBe(0);
     },
   );
 
@@ -16314,13 +16364,18 @@ describe("starter card project mode", () => {
 
   describe("Custom", () => {
     const input = () => screen.getByTestId("new-chat-landing-input");
+    const name = () => screen.getByTestId("home-project-name");
+    const listProjects = (data: Project[] | undefined) =>
+      useProjectsMock.mockReturnValue(
+        data ? { ...SUCCESS_QUERY_STATE, data } : { ...PENDING_QUERY_STATE, data: undefined },
+      );
 
     it("names the project My project and clears a card's prompt", async () => {
       await chooseCard();
       fireEvent.click(screen.getByRole("button", { name: CUSTOM }));
       expect(input()).toHaveValue("");
       expect(input()).toHaveAttribute("placeholder", "Describe what your factory should do…");
-      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project");
+      expect(name()).toHaveTextContent(/^My project$/);
       expect(screen.getByTestId("home-project-folder")).toHaveTextContent(
         "my-project (new folder)",
       );
@@ -16329,25 +16384,101 @@ describe("starter card project mode", () => {
       expect(screen.getByRole("button", { name: CARD })).not.toHaveTextContent("In the composer");
     });
 
-    it("keeps text the person wrote, an edited card prompt included", async () => {
+    it("keeps text the person wrote with its tags, an edited card prompt included", async () => {
+      useConversationsMock.mockReturnValue({
+        data: {
+          pages: [
+            {
+              data: [
+                { id: "s_alpha", object: "conversation", title: "Alpha planning", labels: {} },
+              ],
+            },
+          ],
+        },
+      });
+      factoryProject.create.mockResolvedValue({
+        project: { id: "proj_1", name: "My project" },
+        factory: true,
+        leadSessionId: "lead_1",
+      });
       const prompt = await chooseCard();
-      fireEvent.change(input(), { target: { value: `${prompt} Start with the billing service.` } });
+      const tagging = `${prompt} @`;
+      fireEvent.change(input(), { target: { value: tagging, selectionStart: tagging.length } });
+      fireEvent.click(screen.getByTestId("session-mention-category-sessions"));
+      fireEvent.click(screen.getByTitle("Tag session Alpha planning"));
+      const edited = `${prompt} @Alpha planning first`;
+      fireEvent.change(input(), { target: { value: edited, selectionStart: edited.length } });
       fireEvent.click(screen.getByRole("button", { name: CUSTOM }));
-      expect(input()).toHaveValue(`${prompt} Start with the billing service.`);
-      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project");
+      expect(input()).toHaveValue(edited);
+      expect(name()).toHaveTextContent(/^My project$/);
+
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
+      expect(factoryProject.queueSetup.mock.calls[0][1].brief).toContain(
+        `${prompt} [Session: "Alpha planning" id=s_alpha subagent=no] first`,
+      );
     });
 
-    it("skips a name a saved project has", async () => {
-      useProjectsMock.mockReturnValue({
-        ...SUCCESS_QUERY_STATE,
-        data: [
-          { id: "proj_a", name: "My project" },
-          { id: "proj_b", name: "My project 2" },
-        ],
-      });
-      renderLanding(FACTORY_IDEAS_INFO);
+    it("skips a name a saved project has, one listed after Custom is chosen included", async () => {
+      listProjects(undefined);
+      const { rerenderWith } = renderLanding(FACTORY_IDEAS_INFO);
       fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
-      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project 3");
+      expect(name()).toHaveTextContent(/^My project$/);
+      listProjects([
+        { id: "proj_a", name: "My project" },
+        { id: "proj_b", name: "My project 2" },
+      ]);
+      rerenderWith(FACTORY_IDEAS_INFO);
+      expect(name()).toHaveTextContent(/^My project 3$/);
+      expect(screen.getByTestId("home-project-folder")).toHaveTextContent(
+        "my-project-3 (new folder)",
+      );
+    });
+
+    it("keeps a name the person chose when the projects load", async () => {
+      listProjects(undefined);
+      const { rerenderWith } = renderLanding(FACTORY_IDEAS_INFO);
+      fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
+      fireEvent.click(name());
+      fireEvent.change(screen.getByTestId("home-project-name-input"), {
+        target: { value: "Support desk" },
+      });
+      fireEvent.keyDown(screen.getByTestId("home-project-name-input"), { key: "Enter" });
+      listProjects([{ id: "proj_a", name: "My project" }]);
+      rerenderWith(FACTORY_IDEAS_INFO);
+      expect(name()).toHaveTextContent(/^Support desk$/);
+    });
+
+    it.each(["Enter", "blur"] as const)(
+      "keeps skipping a taken name when the projects load with the name editor open, closed by %s",
+      async (close) => {
+        listProjects(undefined);
+        const { rerenderWith } = renderLanding(FACTORY_IDEAS_INFO);
+        fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
+        fireEvent.click(name());
+        listProjects([{ id: "proj_a", name: "My project" }]);
+        rerenderWith(FACTORY_IDEAS_INFO);
+        const editor = screen.getByTestId("home-project-name-input");
+        if (close === "Enter") fireEvent.keyDown(editor, { key: "Enter" });
+        else fireEvent.blur(editor);
+        expect(name()).toHaveTextContent(/^My project 2$/);
+      },
+    );
+
+    it("keeps the name a project was saved with while its setup waits for a retry", async () => {
+      const saved = { id: "proj_1", name: "My project" };
+      factoryProject.create.mockRejectedValueOnce(
+        new FactorySetupError(saved, new Error("Server unavailable")),
+      );
+      const { rerenderWith } = renderLanding(FACTORY_IDEAS_INFO);
+      fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
+      fireEvent.change(input(), { target: { value: "Triage our support inbox." } });
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await screen.findByTestId("home-project-retry");
+      // The list now has the saved project itself, which mustn't rename it.
+      listProjects([saved]);
+      rerenderWith(FACTORY_IDEAS_INFO);
+      expect(name()).toHaveTextContent(/^My project$/);
     });
 
     it("creates the project and briefs its Lead with the typed description", async () => {

@@ -262,27 +262,88 @@ def test_runner_can_hide_native_message_tool(spec, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_runner_disabled_message_never_contacts_server(monkeypatch):
+@pytest.mark.parametrize("own_child", [False, True])
+async def test_runner_disabled_message_never_contacts_server(monkeypatch, own_child):
+    from omnigent.runner import subagent_work
+
     monkeypatch.setenv("OMNIGENT_FEATURES", "-peer_session_messaging")
+    target = uuid4().hex
+    if own_child:
+        # A direct child would otherwise get a dispatch before the send.
+        subagent_work.register_child_session(
+            target,
+            parent_session_id="manager",
+            title="worker:task",
+            tool="worker",
+            session_name="task",
+        )
 
     def unexpected(request):
         pytest.fail("Disabled peer messaging must not send an HTTP request")
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(unexpected), base_url="http://server"
-    ) as client:
-        result = json.loads(
-            await execute_tool(
-                tool_name="sys_session_message",
-                arguments=json.dumps({"session_id": uuid4().hex, "message": "Work"}),
-                server_client=client,
-                conversation_id="manager",
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(unexpected), base_url="http://server"
+        ) as client:
+            result = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": target, "message": "Work"}),
+                    server_client=client,
+                    conversation_id="manager",
+                )
             )
-        )
+    finally:
+        subagent_work.unregister_child_session(target)
+    assert subagent_work.get_subagent_work(target) is None
     assert result == {
         "error": "Messaging other sessions is disabled on this runner",
         "delivery": "refused",
     }
+
+
+@pytest.mark.asyncio
+async def test_cancelled_message_to_own_child_ends_its_hold():
+    """A send cancelled mid-post holds no later report and tracks no turn, as on the peer path."""
+    from omnigent.runner import subagent_work
+
+    child_id = uuid4().hex
+    posted = asyncio.Event()
+    subagent_work.register_child_session(
+        child_id,
+        parent_session_id="manager",
+        title="worker:task",
+        tool="worker",
+        session_name="task",
+    )
+
+    async def respond(request):
+        if request.method == "POST":
+            posted.set()
+            await asyncio.Event().wait()
+        return httpx.Response(200, json={})
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), base_url="http://server"
+        ) as client:
+            send = asyncio.ensure_future(
+                execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": child_id, "message": "Work"}),
+                    server_client=client,
+                    conversation_id="manager",
+                )
+            )
+            await asyncio.wait_for(posted.wait(), timeout=5.0)
+            send.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await send
+        assert child_id not in subagent_work._message_send_holds
+        assert subagent_work.get_subagent_work(child_id) is None
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work.unregister_child_session(child_id)
 
 
 @pytest.mark.asyncio
