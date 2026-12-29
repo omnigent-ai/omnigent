@@ -182,7 +182,7 @@ class WatcherTarget:
     project_id: str
     connection_id: str
     kind: WatcherKind
-    # The header's provider when it fits the kind; not part of the document's key.
+    # The header's provider; not part of the document's key.
     provider: str | None = field(default=None, compare=False)
 
 
@@ -205,26 +205,18 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
         return None
     if not isinstance(config, dict) or not isinstance(target := config.get("factoryTarget"), dict):
         return None
-    source = config.get("source")
-    project = target.get("projectId")
+    source, project = config.get("source"), target.get("projectId")
     binding, rule = target.get("bindingId"), target.get("ruleId")
-    github_rule = config.get("provider") == "github"
-    if binding is not None and not github_rule:
-        if source != "slack":
-            return None
-        connection, kind = binding, "slack_binding"
-    else:
-        # A GitHub rule's header also names a binding for older servers, and then its provider.
-        connection, kind = rule, "connection_rule"
-        source = "github" if github_rule else source
+    # A Slack link's header names its binding, and a rule's names the rule.
+    connection, kind = (rule, "connection_rule") if binding is None else (binding, "slack_binding")
+    provider = PROVIDERS.get(source) if isinstance(source, str) else None
+    if provider is None or provider.kind != kind:
+        return None
     if not isinstance(project, str) or not isinstance(connection, str):
         return None
     if parse_id(project) != project or parse_id(connection) != connection:
         return None
-    # A header's provider counts only for that provider's kind of watcher.
-    known = PROVIDERS.get(source) if isinstance(source, str) else None
-    provider = source if known is not None and known.kind == kind else None
-    return WatcherTarget(project, connection, kind, provider)
+    return WatcherTarget(project, connection, kind, provider.source)
 
 
 def watcher_header(config: Mapping[str, Any]) -> str:

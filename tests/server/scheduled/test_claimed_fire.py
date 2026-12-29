@@ -1707,11 +1707,11 @@ async def test_a_run_starts_only_while_automations_are_on_for_its_owner(
 
 def test_a_factory_manager_is_not_checked_against_the_automations_gate(store) -> None:
     from omnigent.factory.beta.slack_manager import manager_configuration
-    from omnigent.factory.slack_trigger import factory_target
+    from omnigent.factory.managed_tasks import watcher_target
 
     prompt = manager_configuration(uuid.uuid4().hex, uuid.uuid4().hex, "C0EXAMPLE")["prompt"]
     task = _claim(store, prompt=prompt).task
-    assert factory_target(task.prompt) is not None
+    assert watcher_target(task.prompt) is not None
     consulted: list[bool] = []
 
     def automations_gate() -> bool:

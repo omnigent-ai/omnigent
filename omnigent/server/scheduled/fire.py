@@ -88,7 +88,7 @@ from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.managed_tasks import START_RETRY_ADVICE
+from omnigent.factory.managed_tasks import START_RETRY_ADVICE, watcher_target
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
     clear_manager_checkpoint_after_send,
@@ -99,7 +99,7 @@ from omnigent.factory.slack_manager_fire import (
     record_first_start_failure,
     skip_disabled_manager_fire,
 )
-from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
+from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -1579,7 +1579,7 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     ):
         # A poll during a manager's start leaves its session for that start to bind.
         raise _CannotLaunchScheduledFire(
-            "The Slack manager's sandbox is still starting",
+            "The watcher's sandbox is still starting",
             error_code="first_start_in_progress",
         )
     # A marked first start that failed before its host bound, or whose first prompt was failed
@@ -1597,10 +1597,10 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
         )
     if conv is not None and not retry and not await _sandbox_never_started(deps, task, conv):
         return task
-    if factory_target(task.prompt) is not None and not retry:
-        # A manager's session is only replaced through Repair, never silently.
+    if watcher_target(task.prompt) is not None and not retry:
+        # A watcher's session is only replaced through Repair, never silently.
         raise _CannotLaunchScheduledFire(
-            "The Slack manager's session is missing; use Repair",
+            "The watcher's session is missing; use Repair",
             error_code="manager_session_missing",
         )
     if conv is not None and not await _discard_session(deps, conv):
@@ -2475,7 +2475,7 @@ def _automations_off_for_owner(deps: FireDeps, task: ScheduledTask) -> bool:
     The gate also hides the routes that pause and delete a task, so a task its owner
     can't stop doesn't run. Proactive tasks and Factory managers have their own gates.
     """
-    if is_proactive_task(task) or factory_target(task.prompt) is not None:
+    if is_proactive_task(task) or watcher_target(task.prompt) is not None:
         return False
     # The per-caller gate alone: a running scheduler already has automations on.
     gate = getattr(deps.app_state, "automations", None)
@@ -2981,11 +2981,11 @@ def _session_labels(
         from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 
         labels[REQUESTED_HOST_ID_LABEL_KEY] = managed_host_id
-    if (target := factory_target(task.prompt)) is not None:
+    if (target := watcher_target(task.prompt)) is not None:
         from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
-        # Marks a Slack manager's session from its first fire, before any forward does.
-        labels[MANAGER_TARGET_LABEL] = ":".join(target)
+        # Marks a watcher's session from its first fire, before any forward does.
+        labels[MANAGER_TARGET_LABEL] = f"{target.project_id}:{target.connection_id}"
     if not task.notifications:
         labels.update(muted_labels(task.user_id))
     return labels
@@ -4404,9 +4404,9 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
 
 
 async def _manager_removed(deps: FireDeps, task: ScheduledTask) -> bool:
-    """Whether a Slack manager's watcher was deleted while its sandbox launched."""
-    # Not gated on Factory: an Unlink that already ran still needs this launch stopped.
-    if factory_target(task.prompt) is None:
+    """Whether a watcher was deleted while its sandbox launched."""
+    # Not gated on Factory: a removal that already ran still needs this launch stopped.
+    if watcher_target(task.prompt) is None:
         return False
     current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
     return current is None or current.state == "deleted"

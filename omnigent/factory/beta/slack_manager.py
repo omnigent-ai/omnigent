@@ -17,7 +17,6 @@ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.connection_rules import RULE_CAP
 from omnigent.factory.beta.slack_link import (
     BINDING_KIND,
-    CLAIM_KIND,
     manager_operation,
     record,
 )
@@ -65,8 +64,6 @@ from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.slack_trigger import (
     ManagerPlacement,
     PreparedManagerSession,
-    factory_target,
-    is_rule_watcher,
 )
 from omnigent.server.routes.scheduled_task_permissions import (
     has_scheduled_task_grants,
@@ -256,20 +253,17 @@ def _binding_problem(
 
 
 def first_start_marker(
-    factory: FactoryRuntime, target: tuple[str, str], task_id: str, changes: Any = None
+    factory: FactoryRuntime, target: WatcherTarget, task_id: str, changes: Any = None
 ) -> bool:
-    """Whether the link marks *task_id*'s first start; *changes* are written only while it does."""
+    """Whether the connection marks *task_id*'s first start; *changes* are written only while
+    it does."""
+    key = (target.project_id, target.kind, target.connection_id)
     if changes is None:
-        doc = factory.beta.get_doc_after_gate(target[0], BINDING_KIND, target[1])
+        doc = factory.beta.get_doc_after_gate(*key)
         return doc is not None and doc.payload.get(INITIALIZING_FIELD) == task_id
     expected = {INITIALIZING_FIELD: task_id}
     return factory.beta.update_claim_metadata(
-        target[0],
-        BINDING_KIND,
-        target[1],
-        changes,
-        claim_kind=CLAIM_KIND,
-        expected_metadata=expected,
+        *key, changes, claim_kind=held_claim(target.kind), expected_metadata=expected
     )
 
 
@@ -293,49 +287,45 @@ def pause_unbound_manager(
     factory: FactoryRuntime,
     tasks: ScheduledTaskStore,
     task: ScheduledTask,
-    target: tuple[str, str],
+    target: WatcherTarget,
     *,
     binding: dict[str, Any] | None,
 ) -> str | None:
     """Classify the caller's *binding* payload read; guard any task pause against owner edits."""
     if not factory.enabled_for(task.user_id):
         return "Factory is disabled for this owner; this run was skipped."
-    if is_rule_watcher(task.prompt):
-        # Left for a server that runs rule watchers, without pausing it.
-        return "This server doesn't run GitHub rule watchers yet; this run was skipped."
-    project_id, binding_id = target
-    watcher = WatcherTarget(project_id, binding_id, BINDING_KIND)
-    project = factory.project(project_id, refresh_gate=False)
-    reason = "The Slack link or its project is no longer available; the manager is paused."
+    provider = target_provider(target)
+    label = connection_label(provider)
+    key = (target.project_id, target.kind, target.connection_id)
+    project = factory.project(target.project_id, refresh_gate=False)
+    reason = f"The {label} or its project is no longer available; the manager is paused."
     if project is not None and factory_enabled(project.config):
         if binding is not None and binding.get("v") == 1:
-            generated = is_current_watcher(SLACK, binding, task)
+            generated = is_current_watcher(provider, binding, task)
             if generated and binding.get("manager_operation") is not None:
-                return "The Slack link is being changed; polling is held."
-            problem = _binding_problem(factory, task, binding, watcher)
+                return f"The {label} is being changed; polling is held."
+            problem = _binding_problem(factory, task, binding, target)
             if problem is None:
                 return None
             # Settings already applies Pause. A stale read must not undo a newer Resume.
             if not generated or binding.get("desired_state", "active") == "active":
 
                 def recheck(current: ScheduledTask) -> None:
-                    latest = factory.beta.get_doc_after_gate(
-                        project_id, BINDING_KIND, binding_id, require_readable=True
-                    )
+                    latest = factory.beta.get_doc_after_gate(*key, require_readable=True)
                     if latest is None:
                         return
                     payload = latest.payload
-                    current_generated = is_current_watcher(SLACK, payload, current)
+                    current_generated = is_current_watcher(provider, payload, current)
                     if payload.get("v") != 1 or (
                         current_generated
                         and (
                             payload.get("manager_operation") is not None
                             or payload.get("desired_state", "active") != "active"
-                            or _binding_problem(factory, current, payload, watcher) is None
+                            or _binding_problem(factory, current, payload, target) is None
                         )
                     ):
                         raise OmnigentError(
-                            "The Slack watcher changed; retry", code=ErrorCode.CONFLICT
+                            f"The {provider.name} watcher changed; retry", code=ErrorCode.CONFLICT
                         )
 
                 try:
@@ -352,14 +342,14 @@ def pause_unbound_manager(
 def _pause_unbound_task(
     tasks: ScheduledTaskStore,
     task: ScheduledTask,
-    target: tuple[str, str],
+    target: WatcherTarget,
     *,
     recheck: Callable[[ScheduledTask], None] | None = None,
 ) -> None:
 
     def unchanged(current: ScheduledTask) -> None:
-        if current.user_id != task.user_id or factory_target(current.prompt) != target:
-            raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+        if current.user_id != task.user_id or watcher_target(current.prompt) != target:
+            raise _target_changed(target)
         _require_snapshot(current, task, task.state)
         if recheck is not None:
             recheck(current)
@@ -1081,17 +1071,14 @@ def carried_checkpoint(
     return stored
 
 
-def clear_manager_checkpoint(
-    factory: FactoryRuntime, target: tuple[str, str], task_id: str
-) -> None:
+def clear_manager_checkpoint(factory: FactoryRuntime, target: WatcherTarget, task_id: str) -> None:
     """Stop naming the checkpoint once the replacement's first prompt was accepted."""
-    project_id, binding_id = target
     factory.beta.update_claim_metadata(
-        project_id,
-        BINDING_KIND,
-        binding_id,
+        target.project_id,
+        target.kind,
+        target.connection_id,
         {CHECKPOINT_TASK_FIELD: None},
-        claim_kind=CLAIM_KIND,
+        claim_kind=held_claim(target.kind),
         expected_metadata={CHECKPOINT_TASK_FIELD: task_id},
     )
 
