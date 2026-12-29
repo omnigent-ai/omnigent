@@ -13641,6 +13641,12 @@
             "description": "Project display name.",
             "title": "Name",
             "type": "string"
+          },
+          "sessions_follow_project_acl": {
+            "default": false,
+            "description": "Whether the project's Share alone gives its sessions' access now, so they refuse their own shares. Sent only when true.",
+            "title": "Sessions Follow Project Acl",
+            "type": "boolean"
           }
         },
         "required": [
@@ -32422,10 +32428,21 @@
                   "as_template": {
                     "type": "boolean"
                   },
+                  "builtin_template": {
+                    "type": "string"
+                  },
                   "description": {
                     "type": "string"
                   },
                   "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "new_dialog_builtin_template",
+                      "new_dialog_custom",
+                      "session_rail"
+                    ],
                     "type": "string"
                   }
                 },

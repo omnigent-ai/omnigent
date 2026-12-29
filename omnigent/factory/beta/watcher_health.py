@@ -10,9 +10,9 @@ from typing import Any, Literal
 from omnigent.entities import Conversation, ScheduledTask, SessionPermission
 from omnigent.factory.beta.watcher_ownership import is_current_watcher, watcher_owned
 from omnigent.factory.managed_tasks import (
-    START_RETRY_ADVICE,
     ConnectionProvider,
     WatcherTarget,
+    start_failed_reason,
     watcher_target,
 )
 from omnigent.server.scheduled.schedule import next_scheduled_time
@@ -141,8 +141,60 @@ def watcher_session_usable(
     )
 
 
-def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
-    return f"The {provider.name} manager's sandbox didn't start: {reason}. {START_RETRY_ADVICE}"
+def observed_watcher_health(
+    provider: ConnectionProvider,
+    payload: dict[str, Any],
+    task: ScheduledTask | None,
+    *,
+    target: WatcherTarget,
+    session: Callable[[str], Conversation | None],
+    session_grants: Callable[
+        [Conversation], tuple[Sequence[SessionPermission], str | None] | None
+    ],
+    session_problem: Callable[[ScheduledTask, Conversation], tuple[str, str] | None],
+    task_has_grants: Callable[[str], bool],
+    lead_started: Callable[[], bool],
+    configuration: Mapping[str, Any] | None,
+    expected_agent: str | None = None,
+    can_manage: bool = False,
+) -> WatcherHealth:
+    """Read an owned watcher's task grants, then its session and continued-session check,
+    then judge it against its canonical *configuration*. Another account's task reads nothing
+    more: its ownership decides. Without a configuration, this server can't run the watcher."""
+    if configuration is None:
+        return WatcherHealth("needs_repair", reason=unsupported_watcher(provider))
+    source: Conversation | None = None
+    shared = usable = False
+    if task is not None and watcher_owned(provider, payload, task):
+        owned: ScheduledTask = task
+        shared = task_has_grants(owned.id)
+        source = session(owned.session_id) if owned.session_id else None
+        if source is not None:
+            current: Conversation = source
+            usable = watcher_session_usable(
+                owned,
+                current,
+                target=f"{target.project_id}:{target.connection_id}",
+                grants=lambda: session_grants(current),
+                problem=lambda: session_problem(owned, current),
+            )
+    return watcher_health(
+        provider,
+        payload,
+        task,
+        source,
+        target=target,
+        lead_started=lead_started,
+        task_has_grants=shared,
+        session_usable=usable,
+        canonical=configuration,
+        expected_agent=expected_agent,
+        can_manage=can_manage,
+    )
+
+
+def unsupported_watcher(provider: ConnectionProvider) -> str:
+    return f"This server can't run this {provider.name} watcher."
 
 
 def start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:

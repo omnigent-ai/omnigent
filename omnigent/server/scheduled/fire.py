@@ -88,10 +88,10 @@ from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.managed_tasks import START_RETRY_ADVICE
+from omnigent.factory.managed_tasks import start_failed_reason, target_provider, watcher_target
 from omnigent.factory.slack_manager_fire import (
-    MAX_FIRST_START_ATTEMPTS,
     clear_manager_checkpoint_after_send,
+    exhausted_first_start,
     initializing_first_start_retry,
     manager_factory,
     manager_fire_preflight,
@@ -99,7 +99,7 @@ from omnigent.factory.slack_manager_fire import (
     record_first_start_failure,
     skip_disabled_manager_fire,
 )
-from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
+from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -1328,6 +1328,24 @@ async def _run_fire_for_task(
             error_code="session_policies_failed",
         )
         return
+    try:
+        # Attach the cap before binding a session that later runs could continue.
+        if task.max_cost_usd is not None:
+            start_fire_stage("budget_validation", session_id=conv.id)
+            await _attach_cost_budget(deps, task, conv.id)
+    except _BudgetNotSet:
+        _logger.exception(
+            "scheduled fire: could not set task %s's cost budget on session %s",
+            task.id,
+            conv.id,
+        )
+        await _discard_session(deps, conv)
+        await recorder.finish(
+            "failed",
+            error="could not set the automation's cost budget on the session",
+            error_code="cost_budget_failed",
+        )
+        return
     # Recorded only once its owner can use it, so another run that finds it can continue it.
     # Compared as stored: ``effective`` carries this fire's resolved host.
     stored = replace(task, agent_id=effective.agent_id, updated_at=effective.updated_at)
@@ -1358,8 +1376,6 @@ async def _run_fire_for_task(
         return
     await recorder.session_created(conv.id)
 
-    start_fire_stage("budget_validation", session_id=conv.id)
-    await _attach_cost_budget(deps, task, conv.id)
     _announce_session_added(
         effective.user_id if effective.user_id is not None else deps.single_user_owner, conv.id
     )
@@ -1579,7 +1595,7 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     ):
         # A poll during a manager's start leaves its session for that start to bind.
         raise _CannotLaunchScheduledFire(
-            "The Slack manager's sandbox is still starting",
+            "The watcher's sandbox is still starting",
             error_code="first_start_in_progress",
         )
     # A marked first start that failed before its host bound, or whose first prompt was failed
@@ -1589,18 +1605,19 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
         and await initializing_first_start_retry(deps.app_state, task, preflight=True)
         and (conv.host_id is None or await asyncio.to_thread(_first_prompt_failed, deps, conv.id))
     )
-    if retry and await _give_up_first_start(deps, task, marked=True):
+    target = watcher_target(task.prompt) if retry else None
+    if target is not None and (reason := await _give_up_first_start(deps, task, marked=True)):
         # Attempts that ended in recovery or after binding count too; none launches past the cap.
         raise _CannotLaunchScheduledFire(
-            f"The Slack manager's sandbox did not start. {START_RETRY_ADVICE}",
+            start_failed_reason(target_provider(target), reason),
             error_code="first_start_attempts_exhausted",
         )
     if conv is not None and not retry and not await _sandbox_never_started(deps, task, conv):
         return task
-    if factory_target(task.prompt) is not None and not retry:
-        # A manager's session is only replaced through Repair, never silently.
+    if watcher_target(task.prompt) is not None and not retry:
+        # A watcher's session is only replaced through Repair, never silently.
         raise _CannotLaunchScheduledFire(
-            "The Slack manager's session is missing; use Repair",
+            "The watcher's session is missing; use Repair",
             error_code="manager_session_missing",
         )
     if conv is not None and not await _discard_session(deps, conv):
@@ -2475,7 +2492,7 @@ def _automations_off_for_owner(deps: FireDeps, task: ScheduledTask) -> bool:
     The gate also hides the routes that pause and delete a task, so a task its owner
     can't stop doesn't run. Proactive tasks and Factory managers have their own gates.
     """
-    if is_proactive_task(task) or factory_target(task.prompt) is not None:
+    if is_proactive_task(task) or watcher_target(task.prompt) is not None:
         return False
     # The per-caller gate alone: a running scheduler already has automations on.
     gate = getattr(deps.app_state, "automations", None)
@@ -2981,11 +2998,11 @@ def _session_labels(
         from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 
         labels[REQUESTED_HOST_ID_LABEL_KEY] = managed_host_id
-    if (target := factory_target(task.prompt)) is not None:
+    if (target := watcher_target(task.prompt)) is not None:
         from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
-        # Marks a Slack manager's session from its first fire, before any forward does.
-        labels[MANAGER_TARGET_LABEL] = ":".join(target)
+        # Marks a watcher's session from its first fire, before any forward does.
+        labels[MANAGER_TARGET_LABEL] = f"{target.project_id}:{target.connection_id}"
     if not task.notifications:
         labels.update(muted_labels(task.user_id))
     return labels
@@ -3361,7 +3378,7 @@ class _BudgetConflict(Exception):
 
 
 class _BudgetNotSet(Exception):
-    """A continued session's cap could not be set; whatever cap it had stays."""
+    """A session's cap could not be set; a task with a budget must not run uncapped."""
 
 
 async def _attach_cost_budget(
@@ -3380,15 +3397,19 @@ async def _attach_cost_budget(
     updated in place, so a failed write leaves it in force; a budget since
     cleared deletes it.
 
-    For a new session a failure only logs a warning — an uncapped new session
-    is better than a dead run.
+    A configured budget must be attached before the run proceeds. A missing
+    policy store is only tolerated for an uncapped task or clearing a budget.
 
     :raises _BudgetConflict: With ``replace``, when the session already has a
         cap under another id: another automation's, or one set before caps had
         a fixed id. That cap would keep applying, so the run should not go on.
-    :raises _BudgetNotSet: With ``replace``, when the cap could not be set.
+    :raises _BudgetNotSet: When the cap could not be set.
     """
-    if deps.policy_store is None or (task.max_cost_usd is None and not replace):
+    if task.max_cost_usd is None and not replace:
+        return
+    if deps.policy_store is None:
+        if task.max_cost_usd is not None:
+            raise _BudgetNotSet("policy store is unavailable for the configured cost budget")
         return
     from omnigent.runtime.policies.builder import invalidate_session_policy_specs_cache
 
@@ -3433,14 +3454,7 @@ async def _attach_cost_budget(
     except _BudgetConflict:
         raise
     except Exception as exc:
-        if replace:
-            raise _BudgetNotSet from exc
-        _logger.warning(
-            "scheduled fire: failed to attach cost budget for task %s (session %s)",
-            task.id,
-            conversation_id,
-            exc_info=True,
-        )
+        raise _BudgetNotSet from exc
 
 
 async def _grant_owner(deps: FireDeps, task: ScheduledTask, conversation_id: str) -> None:
@@ -4404,9 +4418,9 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
 
 
 async def _manager_removed(deps: FireDeps, task: ScheduledTask) -> bool:
-    """Whether a Slack manager's watcher was deleted while its sandbox launched."""
-    # Not gated on Factory: an Unlink that already ran still needs this launch stopped.
-    if factory_target(task.prompt) is None:
+    """Whether a watcher was deleted while its sandbox launched."""
+    # Not gated on Factory: a removal that already ran still needs this launch stopped.
+    if watcher_target(task.prompt) is None:
         return False
     current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
     return current is None or current.state == "deleted"
@@ -4437,25 +4451,20 @@ async def _end_failed_first_start(
 
 async def _give_up_first_start(
     deps: FireDeps, task: ScheduledTask, *, marked: bool | None = None
-) -> bool:
+) -> str | None:
     """Once a marked first start is out of attempts, pause it and keep why.
 
-    *marked* is the caller's own marker read, if it made one. Returns whether it gave up.
+    *marked* is the caller's own marker read, if it made one. Returns why it gave up, if it did.
     """
     if not (marked or await initializing_first_start_retry(deps.app_state, task)):
-        return False
-    failed = await asyncio.to_thread(
-        deps.scheduled_task_store.list_failed_runs,
-        task.id,
-        limit=MAX_FIRST_START_ATTEMPTS + 1,
-    )
-    if len(failed) < MAX_FIRST_START_ATTEMPTS:
-        return False
-    reason = failed[0].error or "the sandbox did not start"
+        return None
+    reason = await asyncio.to_thread(exhausted_first_start, deps.scheduled_task_store, task)
+    if reason is None:
+        return None
     # The last attempt has failed: the watcher waits for Repair instead of retrying.
     await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
     await record_first_start_failure(deps.app_state, task, reason)
-    return True
+    return reason
 
 
 def cleanup_deleted_watcher(deps: FireDeps, task: ScheduledTask) -> None:
