@@ -270,6 +270,7 @@ describe("TranscriptPaletteCommands in the transcript", () => {
               showsWorking={false}
               agentsError={null}
               sandboxLaunching={false}
+              hostOffline={false}
               spacerMeasureRef={{ current: null }}
             />
           </FlagOn>
@@ -313,6 +314,7 @@ describe("TranscriptPaletteCommands in the transcript", () => {
               showsWorking={false}
               agentsError={null}
               sandboxLaunching={false}
+              hostOffline={false}
               spacerMeasureRef={{ current: null }}
             />
           </FlagOn>
@@ -380,6 +382,7 @@ function renderTranscript(quickPick: boolean, readOnly = false, answerable = tru
               showsWorking={false}
               agentsError={null}
               sandboxLaunching={false}
+              hostOffline={false}
               spacerMeasureRef={{ current: null }}
               readOnly={readOnly}
             />

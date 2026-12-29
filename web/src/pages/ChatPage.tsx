@@ -2074,6 +2074,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                     isOwnerLevel(permissionLevel)
                   }
                   sandboxLaunching={sandboxLaunching}
+                  hostOffline={!sandboxLaunching && liveness.kind === "host_offline"}
                   spacerMeasureRef={spacerMeasureRef}
                   readOnly={approvalsReadOnly}
                 />

@@ -665,6 +665,7 @@ describe("Sidebar session list", () => {
       showsWorking: false,
       agentsError: null,
       sandboxLaunching: false,
+      hostOffline: false,
       spacerMeasureRef: { current: null },
     };
     const chatTree = (info: ServerInfo, hasMoreHistory = false) => (
