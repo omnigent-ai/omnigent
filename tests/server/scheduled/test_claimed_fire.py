@@ -3342,11 +3342,13 @@ def _set_timer(
     repeat: bool,
     host_id: str | None = _HOST_ID,
     loop_prompt: str | None = None,
+    seconds: int = 30,
 ) -> ScheduledTask:
-    """Save a 30-second timer due now for the test session, as its route does.
+    """Save a timer due now for the test session, as its route does.
 
     :param host_id: The session's host when the timer was set, or ``None`` if it had none.
     :param loop_prompt: Save a ``/loop`` timer repeating this prompt instead of an agent's.
+    :param seconds: The timer's interval, e.g. ``30``.
     """
     now = int(time.time())
     task_id = uuid.uuid4().hex
@@ -3354,7 +3356,7 @@ def _set_timer(
         task_id,
         "Timer" if loop_prompt is None else f"Loop: {loop_prompt}",
         f"[System: timer {task_id} fired]" if loop_prompt is None else loop_prompt,
-        timer_rule(30, repeat=repeat),
+        timer_rule(seconds, repeat=repeat),
         None,
         _AGENT_ID,
         "UTC",
@@ -3363,7 +3365,7 @@ def _set_timer(
         host_id=host_id,
         first_run_at=now,
         kind="timer",
-        schedule_anchor=now - 30,
+        schedule_anchor=now - seconds,
     )
     task = store.get(task_id)
     assert task is not None
@@ -3375,10 +3377,13 @@ def _claim_timer(
     *,
     repeat: bool,
     loop_prompt: str | None = None,
+    seconds: int = 30,
     host_id: str | None = _HOST_ID,
 ) -> _Claimed:
-    """Save a 30-second timer due now for the test session, then claim it as a poll would."""
-    task = _set_timer(store, repeat=repeat, loop_prompt=loop_prompt, host_id=host_id)
+    """Save a timer due now for the test session, then claim it as a poll would."""
+    task = _set_timer(
+        store, repeat=repeat, loop_prompt=loop_prompt, seconds=seconds, host_id=host_id
+    )
     now = task.next_run_at
     assert now is not None
     clock = FakeClock(now)
@@ -3397,6 +3402,14 @@ def _claim_timer(
 def _startup_outcomes(caplog: pytest.LogCaptureFixture) -> list[tuple[str, str | None]]:
     return [
         (record.attributes["outcome"], record.attributes.get("error_code"))
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "scheduled_run_startup_ended"
+    ]
+
+
+def _startup_failure_stages(caplog: pytest.LogCaptureFixture) -> list[str | None]:
+    return [
+        record.attributes.get("failure_stage")
         for record in caplog.records
         if getattr(record, "event_name", None) == "scheduled_run_startup_ended"
     ]
@@ -3467,6 +3480,200 @@ def test_only_a_one_shot_timer_retries_its_identity(store) -> None:
     assert fire_mod._timer_identity_retry_at(repeating, repeating.next_run_at) is None
     reminder = _claim(store, one_time=True).task
     assert fire_mod._timer_identity_retry_at(reminder, reminder.next_run_at) is None
+
+
+def _timer_host_retries(enabled: bool = True) -> SimpleNamespace:
+    """An app state whose ``timer_host_retries`` release feature is on by default or turned off."""
+    features = "" if enabled else "-timer_host_retries"
+    return SimpleNamespace(feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}))
+
+
+def _refuse_for_another_replica(*, after_send_began: bool = False, replay_safe: bool = False):
+    """A dispatch whose wake the session's host refuses from another replica."""
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        refused = WrongReplicaError(
+            "host is on another replica", host_id=_HOST_ID, replay_safe=replay_safe
+        )
+        if not after_send_began:
+            with telemetry.fire_stage("runner_start", session_id=conv.id):
+                raise refused
+        progress = fire_mod._PROMPT_SEND_PROGRESS.get()
+        assert progress is not None
+        with telemetry.fire_stage("prompt_send", session_id=conv.id):
+            await progress.begin()
+            raise refused
+
+    return dispatch
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
+@pytest.mark.parametrize(
+    "refusal",
+    [{}, {"after_send_began": True, "replay_safe": True}],
+    ids=["before_the_send", "certified_before_any_write"],
+)
+async def test_a_timer_wake_refused_by_another_replicas_host_is_handed_back(
+    store, caplog, repeat, refusal
+) -> None:
+    """The firing goes back unsent, due again after a backoff, with a run that says why."""
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    claimed = _claim_timer(store, repeat=repeat, seconds=600)
+    due = claimed.task.next_run_at
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, app_state=_timer_host_retries()),
+        launch_dispatch=_refuse_for_another_replica(**refusal),
+        now=claimed.clock.now,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("skipped", "host_on_another_replica")
+    assert "tries again" in (run.error or "")
+    saved = store.get(claimed.task.id)
+    assert saved is not None and saved.state == "active"
+    assert due + 15 <= saved.next_run_at <= due + 30
+    assert _startup_outcomes(caplog) == [("skipped", "host_on_another_replica")]
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
+async def test_a_handed_back_timer_wake_reaches_the_replica_holding_the_host_once(
+    store, repeat
+) -> None:
+    timer = _set_timer(store, repeat=repeat, seconds=600)
+    assert timer.next_run_at is not None
+    clock = FakeClock(timer.next_run_at)
+    woken: list[str] = []
+
+    async def deliver(conv: Any, task: ScheduledTask) -> None:
+        woken.append(conv.id)
+
+    def replica(dispatch: Any) -> PersistentTaskScheduler:
+        executor = ClaimedRunExecutor(
+            _timer_deps(store, app_state=_timer_host_retries()),
+            launch_dispatch=dispatch,
+            now=clock.now,
+        )
+        return PersistentTaskScheduler(store, executor.fire, executor.recover, now=clock.now)
+
+    refusing = replica(_refuse_for_another_replica())
+    holding = replica(deliver)
+    try:
+        await refusing.poll_once()
+        await _drain(refusing)
+        assert woken == []
+        retry_at = store.get(timer.id).next_run_at
+        clock.advance(retry_at - clock.now())
+        for scheduler in (holding, refusing, holding):
+            await scheduler.poll_once()
+            await _drain(scheduler)
+    finally:
+        await refusing.stop()
+        await holding.stop()
+    assert woken == [_CONV_ID]
+    if not repeat:
+        assert store.get(timer.id) is None
+        return
+    # The retry keeps the timer's phase: its next tick is the one after the refused one.
+    assert store.get(timer.id).next_run_at == timer.next_run_at + 600
+
+
+async def test_a_timer_wake_that_may_have_reached_the_runner_is_not_sent_again(
+    store, caplog
+) -> None:
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    claimed = _claim_timer(store, repeat=True, seconds=600)
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, app_state=_timer_host_retries()),
+        launch_dispatch=_refuse_for_another_replica(after_send_began=True),
+        now=claimed.clock.now,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "host_on_another_replica")
+    assert "not sent again" in (run.error or "")
+    # Only the timer's next tick is due; this one is never resent.
+    assert store.get(claimed.task.id).next_run_at == claimed.task.next_run_at + 600
+    assert _startup_outcomes(caplog) == [("failed", "host_on_another_replica")]
+    # Telemetry places the failure where it happened: in the send.
+    assert _startup_failure_stages(caplog) == ["prompt_send"]
+
+
+async def test_a_timer_wake_refused_too_late_to_try_again_fails(store, caplog) -> None:
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    claimed = _claim_timer(store, repeat=False, seconds=600)
+    due = claimed.task.next_run_at
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, app_state=_timer_host_retries()),
+        launch_dispatch=_refuse_for_another_replica(),
+        now=lambda: due + DEFERRED_START_DEADLINE_S - 10,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    assert _startup_outcomes(caplog) == [("failed", "host_on_another_replica")]
+    assert _startup_failure_stages(caplog) == ["runner_start"]
+
+
+def test_a_repeating_timers_refused_wake_retries_only_before_its_next_tick(store) -> None:
+    timer = _set_timer(store, repeat=True, seconds=120)
+    due = timer.next_run_at
+    retry = fire_mod._refused_timer_retry(timer, due, due + 1)
+    assert retry is not None and retry[1] == due + 119
+    # A retry is claimed within the firing it retries, and keeps that firing's deadline.
+    retried = fire_mod._refused_timer_retry(timer, due + 40, due + 41)
+    assert retried is not None and retried[1] == due + 119
+    # A later tick's claim counts from that tick.
+    later = fire_mod._refused_timer_retry(timer, due + 2 * 120, due + 2 * 120 + 1)
+    assert later is not None and later[1] == due + 2 * 120 + 119
+    # A claim whose refusal ends after its next tick has nothing left to try.
+    assert fire_mod._refused_timer_retry(timer, due, due + 121) is None
+    # Too close to the next tick to fit another try; that tick wakes the session.
+    assert fire_mod._refused_timer_retry(timer, due, due + 110) is None
+
+
+async def test_a_repeating_timers_wake_refused_after_its_next_tick_keeps_that_tick(store) -> None:
+    """A refusal that ends after the next tick fails its firing and leaves that tick due."""
+    claimed = _claim_timer(store, repeat=True, seconds=120)
+    due = claimed.task.next_run_at
+    assert due is not None
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, app_state=_timer_host_retries()),
+        launch_dispatch=_refuse_for_another_replica(),
+        now=lambda: due + 121,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "host_on_another_replica")
+    assert store.get(claimed.task.id).next_run_at == due + 120
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
+async def test_with_timer_host_retries_off_a_refused_wake_fails_without_another_try(
+    store, caplog, repeat
+) -> None:
+    """Off, a refused wake fails and nothing rearms it, even one an earlier try left waiting."""
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    claimed = _claim_timer(store, repeat=repeat, seconds=600)
+    app_state = _timer_host_retries(True)
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, app_state=app_state),
+        launch_dispatch=_refuse_for_another_replica(),
+        now=claimed.clock.now,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    app_state.feature_flags = _timer_host_retries(False).feature_flags
+    retried = _claim_deferred_timer(store, claimed)
+    await executor.fire(retried.task, retried.lease)
+
+    # Off, the refusal fails as any other wake failure does.
+    assert _startup_outcomes(caplog) == [
+        ("skipped", "host_on_another_replica"),
+        ("failed", "launch_failed"),
+    ]
+    saved = store.get(claimed.task.id)
+    if not repeat:
+        assert saved is None
+        return
+    # Only the timer's next tick is due.
+    assert saved.next_run_at == claimed.task.next_run_at + 600
 
 
 async def test_a_cancel_during_a_firing_stops_later_ticks_but_not_this_one(store, caplog) -> None:
@@ -4123,6 +4330,258 @@ async def test_a_wake_that_reaches_no_runner_fails_only_that_tick(
         _CONV_ID,
     )
     assert store.get(claimed.task.id).next_run_at == claimed.task.next_run_at + 30
+
+
+def _allow_input_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let a timer's wake pass its session's input policies, as a message's would."""
+    from omnigent.server.routes import sessions
+
+    monkeypatch.setattr(sessions, "_evaluate_input_policy", AsyncMock(return_value=None))
+
+
+def _wake_app_state(hosts: FakeHostStore, registry: FakeHostRegistry) -> SimpleNamespace:
+    """The app state the wake ladder reads, over these host stores and no sandbox config."""
+    return SimpleNamespace(
+        host_store=hosts,
+        host_registry=registry,
+        tunnel_registry=None,
+        sandbox_config=None,
+        managed_launches=ManagedLaunchTracker(),
+        agent_store=FakeAgentStore({_AGENT_ID: _FakeAgent(_AGENT_ID)}),
+        sandbox_profiles=None,
+    )
+
+
+def _wake_deps(
+    store: SqlAlchemyScheduledTaskStore, hosts: FakeHostStore, registry: FakeHostRegistry
+) -> FireDeps:
+    """A timer's deps whose wake ladder reads these host stores, with no runner to reach."""
+    return _timer_deps(
+        store,
+        host_store=hosts,
+        host_registry=registry,
+        app_state=_wake_app_state(hosts, registry),
+    )
+
+
+async def test_a_timer_whose_host_is_offline_is_skipped_and_keeps_its_schedule(
+    store, monkeypatch, caplog
+) -> None:
+    """The firing is skipped with one INFO line, not failed with a traceback.
+
+    The timer keeps its next slot, so the first firing after the host returns runs.
+    """
+    caplog.set_level(logging.INFO)
+    _allow_input_policy(monkeypatch)
+    claimed = _claim_timer(store, repeat=True)
+    hosts = FakeHostStore({_HOST_ID: _FakeHost(_HOST_ID, None)})
+
+    await ClaimedRunExecutor(_wake_deps(store, hosts, FakeHostRegistry())).fire(
+        claimed.task, claimed.lease
+    )
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code, run.conversation_id) == (
+        "skipped",
+        "host_offline",
+        _CONV_ID,
+    )
+    assert store.get(claimed.task.id).next_run_at == claimed.task.next_run_at + 30
+    assert _startup_outcomes(caplog) == [("skipped", "host_offline")]
+    [line] = [record for record in caplog.records if "is offline" in record.getMessage()]
+    assert line.levelno == logging.INFO
+    assert not [
+        record
+        for record in caplog.records
+        if record.name == fire_mod._logger.name and record.levelno >= logging.WARNING
+    ]
+
+
+async def test_a_one_time_timer_whose_host_is_offline_still_fails(
+    store, monkeypatch, caplog
+) -> None:
+    """Only a repeating timer is skipped; a one-time timer's single firing records its failure."""
+    caplog.set_level(logging.INFO)
+    _allow_input_policy(monkeypatch)
+    claimed = _claim_timer(store, repeat=False)
+    hosts = FakeHostStore({_HOST_ID: _FakeHost(_HOST_ID, None)})
+
+    await ClaimedRunExecutor(_wake_deps(store, hosts, FakeHostRegistry())).fire(
+        claimed.task, claimed.lease
+    )
+
+    assert _startup_outcomes(caplog) == [("failed", "launch_failed")]
+    assert not [record for record in caplog.records if "is offline" in record.getMessage()]
+    # Its one firing is spent, so the timer is cleaned up as any failed one-time timer is.
+    assert store.get(claimed.task.id) is None
+    assert _runs(store, claimed.task) == []
+
+
+@pytest.mark.parametrize(
+    ("host_case", "outcome"),
+    [
+        # Marked online, but its last refresh is long past the freshness window.
+        ("stale_online", ("skipped", "host_offline")),
+        # A managed sandbox that doesn't wake fails as before.
+        ("managed_sandbox", ("failed", "launch_failed")),
+    ],
+)
+async def test_a_timer_firing_is_skipped_only_when_its_own_host_is_offline(
+    store, monkeypatch, host_case, outcome
+) -> None:
+    _allow_input_policy(monkeypatch)
+    claimed = _claim_timer(store, repeat=True)
+    row = {
+        "stale_online": _FakeHost(_HOST_ID, None, status="online", updated_at=0),
+        "managed_sandbox": _FakeHost(
+            _HOST_ID, None, sandbox_provider="modal", sandbox_id="sandbox-1"
+        ),
+    }[host_case]
+    hosts = FakeHostStore({_HOST_ID: row})
+
+    await ClaimedRunExecutor(_wake_deps(store, hosts, FakeHostRegistry())).fire(
+        claimed.task, claimed.lease
+    )
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == outcome
+
+
+@pytest.mark.parametrize(
+    ("host_status", "error_code", "message"),
+    [
+        ("offline", "host_offline", "Reconnect the session's host and run the automation again."),
+        ("online", "launch_failed", "The session's runner could not be reached or restarted."),
+    ],
+)
+async def test_a_continued_automation_reports_why_its_runner_is_unreachable(
+    store, host_status, error_code, message
+) -> None:
+    claimed = _claim(store, session_mode="continue", session_id=_CONV_ID)
+    conversations = _ExistingConversationStore(
+        _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo")
+    )
+    hosts = FakeHostStore(
+        {_HOST_ID: _FakeHost(_HOST_ID, None, status=host_status, updated_at=int(time.time()))}
+    )
+    registry = FakeHostRegistry()
+    deps = _deps(
+        store,
+        conversation_store=conversations,
+        host_store=hosts,
+        host_registry=registry,
+        app_state=_wake_app_state(hosts, registry),
+    )
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code, run.error, run.conversation_id) == (
+        "failed",
+        error_code,
+        message,
+        _CONV_ID,
+    )
+
+
+async def test_a_timer_host_that_reconnects_during_its_wake_is_not_skipped_as_offline(
+    store, db_uri, monkeypatch
+) -> None:
+    """A host live elsewhere after the routing read is not offline, so its firing fails.
+
+    The route read sees the host offline. The host then reconnects on another replica while
+    the wake awaits the session's policies, so no runner is reachable here. The firing fails,
+    rather than being skipped on the stale offline read.
+    """
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes import _host_launch, sessions
+    from omnigent.stores.host_store import HostStore
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
+    claimed = _claim_timer(store, repeat=True)
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
+    hosts.set_offline(_HOST_ID)
+    registry = HostRegistry()
+
+    async def _reconnect_elsewhere_during_policy(*_args: Any, **_kwargs: Any) -> None:
+        hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
+
+    monkeypatch.setattr(sessions, "_evaluate_input_policy", _reconnect_elsewhere_during_policy)
+    deps = _timer_deps(
+        store,
+        host_store=hosts,
+        host_registry=registry,
+        app_state=_wake_app_state(hosts, registry),
+    )
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "launch_failed")
+
+
+@pytest.mark.parametrize(
+    ("legacy", "managed", "sharded"),
+    [
+        (False, True, False),
+        (False, False, True),
+        (True, False, False),
+    ],
+    ids=["wake_ladder", "sharded_route", "legacy"],
+)
+async def test_an_offline_timer_host_is_skipped_on_every_firing_path(
+    store, db_uri, monkeypatch, legacy, managed, sharded
+) -> None:
+    """An offline user host skips a repeating timer's firing on each path that wakes it."""
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.routes import _host_launch
+    from omnigent.stores.host_store import HostStore
+    from tests.server.helpers import FakeSandboxLauncher
+    from tests.server.scheduled.test_fire import _drain as _drain_fires
+
+    _allow_input_policy(monkeypatch)
+    monkeypatch.setattr(_host_launch, "_host_sharded", sharded)
+    store.configure_dispatch(not legacy)
+    if legacy:
+        task, claimed = _set_timer(store, repeat=True), None
+    else:
+        claimed = _claim_timer(store, repeat=True)
+        task = claimed.task
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
+    hosts.set_offline(_HOST_ID)
+    registry = FakeHostRegistry()
+    sandbox_config = (
+        ManagedSandboxDeployment.single(
+            ManagedSandboxConfig(
+                server_url="https://test.example.com",
+                launcher_factory=FakeSandboxLauncher,
+                token_ttl_s=3600,
+                provider="modal",
+            )
+        )
+        if managed
+        else None
+    )
+    app_state = _wake_app_state(hosts, registry)
+    app_state.sandbox_config = sandbox_config
+    deps = _timer_deps(
+        store,
+        host_store=hosts,
+        host_registry=registry,
+        app_state=app_state,
+        sandbox_config=sandbox_config,
+    )
+
+    if claimed is None:
+        await fire_mod.build_on_fire(deps)(task.workspace_id, task.id)
+        await _drain_fires()
+    else:
+        await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, task)
+    assert (run.status, run.error_code) == ("skipped", "host_offline")
 
 
 async def test_recovery_fails_an_interrupted_timer_firing_without_inspecting_it(store) -> None:

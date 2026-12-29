@@ -17,6 +17,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
+import { useTouchClient } from "@/hooks/useTouchClient";
 import { Button } from "@/components/ui/button";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { FindBar } from "@/components/FindBar";
@@ -71,6 +72,7 @@ import {
   type TerminalClipboardDecision,
   type TerminalClipboardPromptReason,
 } from "./TerminalClipboardPrompt";
+import { TerminalKeyBar } from "./TerminalKeyBar";
 import {
   type ConnectionState,
   type TerminalActivityListener,
@@ -79,6 +81,7 @@ import {
   isUnexpectedTerminalClose,
   resolveTerminalWorkspaceFileLink,
   TerminalSession,
+  type TerminalTouchKey,
   WS_CLOSE_WRONG_REPLICA,
 } from "./TerminalSession";
 
@@ -254,6 +257,15 @@ export function TerminalView({
     return true;
   }, []);
   const [state, setState] = useState<ConnectionState>({ kind: "connecting" });
+  // The connection state belongs to the session and terminal that produced it.
+  // A retarget resets it during render, so no effect sees the new target paired
+  // with the old target's close (a stale 4400 would mark the new host keyless).
+  const connectionTarget = `${sessionId}:${terminalId}`;
+  const [stateTarget, setStateTarget] = useState(connectionTarget);
+  if (stateTarget !== connectionTarget) {
+    setStateTarget(connectionTarget);
+    setState({ kind: "connecting" });
+  }
   const commandDrafts = useContext(ShellCommandDraftContext);
   const draftKey = `${sessionId}:${terminalId}`;
   const draft = commandDrafts?.drafts[draftKey];
@@ -397,6 +409,11 @@ export function TerminalView({
   // 4400 wrong-replica close. If keyless still fails with 4400, the host is
   // genuinely unreachable — stop retrying.
   const keylessRef = useRef(false);
+  // Reset this view's keyless fallback on a retarget, before the deferred attach
+  // reads it. The shared host-level keyless mark is kept.
+  useLayoutEffect(() => {
+    keylessRef.current = false;
+  }, [sessionId, terminalId]);
   // Bumped by every attach so an in-flight attach can tell it has been
   // superseded — a ref callback can re-run for the *same* node, which
   // leaves no other way to retire the previous attempt's async work.
@@ -797,6 +814,17 @@ export function TerminalView({
 
   const stateRef = useRef(state);
   stateRef.current = state;
+
+  const touchClient = useTouchClient();
+  const sendTouchKey = useCallback((key: TerminalTouchKey) => {
+    sessionRef.current?.sendTouchKey(key);
+  }, []);
+  const armTouchCtrl = useCallback((onUsed: (() => void) | null) => {
+    const session = sessionRef.current;
+    session?.armCtrl(onUsed);
+    // The chord's letter comes from the on-screen keyboard, so bring it up.
+    if (onUsed !== null) session?.focus();
+  }, []);
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
 
@@ -1070,6 +1098,16 @@ export function TerminalView({
           <FileDropOverlay container={filePane} label={dropLabel} />
         )}
       </div>
+      {touchClient && !readOnly && (
+        <TerminalKeyBar
+          // A new attach starts with Ctrl disarmed, so the bar does too.
+          key={`${connectAttempt}:${state.kind}`}
+          backgroundColor={terminalBackground}
+          enabled={state.kind === "connected"}
+          onKey={sendTouchKey}
+          onArmCtrl={armTouchCtrl}
+        />
+      )}
     </div>
   );
 }
