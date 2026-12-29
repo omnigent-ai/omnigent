@@ -1550,6 +1550,7 @@ export function FactoryTicketBoard({
   homeView?: ReactNode;
   rulesOpen: boolean;
   rulesView: ReactNode;
+  /** Already debounced by the caller; raw input stays outside the board. */
   searchQuery: string;
   selectedTicketId: string | null;
   scrollPaused: boolean;
@@ -2083,6 +2084,22 @@ export function FactoryTicketBoard({
       )}
     </div>
   );
+  const groupedUnread = useMemo<string[]>(() => [], []);
+  const renderGroupedCards = useCallback(
+    (tickets: Ticket[], emptyLabel: string, stage: FactoryStage) => (
+      <TicketCards
+        tickets={tickets}
+        desktopPresentation={!phone}
+        // Read markers page by stage only, so filtered cells show none, as search does.
+        unread={groupedUnread}
+        cancelled={stageOutcome(stages, stage) === "cancelled"}
+        kinds={kinds}
+        selectedTicketId={selectedTicketId}
+        emptyLabel={emptyLabel}
+      />
+    ),
+    [phone, groupedUnread, stages, kinds, selectedTicketId],
+  );
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {toolbar}
@@ -2120,18 +2137,7 @@ export function FactoryTicketBoard({
             group={group}
             kinds={kinds}
             stageCounts={counts}
-            renderCards={(tickets, emptyLabel, stage) => (
-              <TicketCards
-                tickets={tickets}
-                desktopPresentation={!phone}
-                // Read markers page by stage only, so filtered cells show none, as search does.
-                unread={[]}
-                cancelled={stageOutcome(stages, stage) === "cancelled"}
-                kinds={kinds}
-                selectedTicketId={selectedTicketId}
-                emptyLabel={emptyLabel}
-              />
-            )}
+            renderCards={renderGroupedCards}
             overlayClearance={overlayClearance}
           />
         </div>
