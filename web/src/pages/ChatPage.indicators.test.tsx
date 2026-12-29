@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
-import { WorkingIndicatorRow } from "@/components/chat/chatBubbleParts";
+import { WorkingIndicatorRow, replyHandoff } from "@/components/chat/chatBubbleParts";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import {
   TerminalFirstContextProvider,
@@ -210,6 +210,83 @@ describe("WorkingIndicatorRow", () => {
 
     expect(closings[0]!.cancel).toHaveBeenCalled();
     expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+  });
+
+  const user: Bubble = {
+    kind: "user",
+    itemId: "u1",
+    content: [{ type: "input_text", text: "Hello" }],
+  };
+  const reply: Extract<Bubble, { kind: "assistant" }> = {
+    kind: "assistant",
+    stableId: "r1",
+    responseId: "r1",
+    lifecycle: "streaming",
+    error: null,
+    items: [{ kind: "text", itemId: "m1", text: "Hello!", final: false }],
+  };
+
+  it.each(["idle first", "text first", "together"])(
+    "hands Working directly to a one-line reply and its actions (%s)",
+    (order) => {
+      const view = (busy: boolean, assistant?: typeof reply) => (
+        <>
+          {assistant && <BubbleView bubble={assistant} isLastAssistant actionsPersistent={!busy} />}
+          <WorkingIndicatorRow
+            show={busy}
+            handoff={replyHandoff(assistant ? [user, assistant] : [user])}
+          />
+        </>
+      );
+      const { rerender } = render(view(true));
+      const slot = screen.getByTestId("working-indicator").parentElement!;
+      if (order === "idle first") {
+        rerender(view(false, { ...reply, items: [] }));
+        expect(slot).toHaveClass("invisible");
+        expect(slot).toHaveAttribute("aria-hidden", "true");
+        expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+      }
+      if (order === "text first") {
+        rerender(view(true, reply));
+        expect(screen.getByText("Hello!")).toBeVisible();
+        expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+        expect(slot).toBeEmptyDOMElement();
+        expect(slot).toHaveClass("empty:hidden");
+      }
+      rerender(view(false, { ...reply, lifecycle: "completed" }));
+      expect(screen.getByText("Hello!")).toBeVisible();
+      expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+      expect(slot).not.toBeInTheDocument();
+      expect(closings).toHaveLength(0);
+    },
+  );
+
+  it("keeps progress for an earlier reply, a commentary message, and a trace", () => {
+    const view = (bubbles: Bubble[]) => (
+      <WorkingIndicatorRow show handoff={replyHandoff(bubbles)} />
+    );
+    const { rerender } = render(view([{ ...reply, lifecycle: "completed" }]));
+    expect(screen.getByTestId("working-indicator")).toBeVisible();
+    rerender(view([user]));
+    for (const item of [
+      { kind: "text", itemId: "m1", text: "Checking.", final: true, phase: "commentary" },
+      { kind: "reasoning", itemId: "r2", text: "Checked.", duration: 1 },
+    ] as const) {
+      rerender(view([user, { ...reply, items: [item] }]));
+      expect(screen.getByTestId("working-indicator")).toBeVisible();
+    }
+  });
+
+  it("clears the reserved space if the turn ends without a reply", () => {
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<WorkingIndicatorRow show handoff="awaiting" />);
+      rerender(<WorkingIndicatorRow show={false} handoff="awaiting" />);
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.queryByTestId("working-indicator")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("goes at once under reduced motion", () => {
