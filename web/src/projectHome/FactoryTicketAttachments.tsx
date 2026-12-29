@@ -12,6 +12,7 @@ import {
 } from "./ProjectFiles";
 import { ProjectLinkCreate } from "./ProjectLinks";
 import { ProjectFileViewer } from "./ProjectFileViewer";
+import { ticketSectionMountOptions } from "./ticketSectionMountOptions";
 
 export function factoryTicketAttachmentsOptions(projectId: string, ticketId: string) {
   return infiniteQueryOptions({
@@ -27,11 +28,13 @@ export function FactoryTicketAttachments({
   projectId,
   ticketId,
   canEdit,
+  openedAt,
   level = canEdit ? LEVEL_EDIT : LEVEL_READ,
 }: {
   projectId: string;
   ticketId: string;
   canEdit: boolean;
+  openedAt?: number;
   level?: number;
 }) {
   const [fileDialog, setFileDialog] = useState<{ id: string; action: ProjectFileAction } | null>(
@@ -41,6 +44,7 @@ export function FactoryTicketAttachments({
     setFileDialog({ id, action });
   const attachments = useInfiniteQuery({
     ...factoryTicketAttachmentsOptions(projectId, ticketId),
+    ...ticketSectionMountOptions(openedAt),
   });
   const accessLost = fileReadDenied(attachments.error);
   const entries = accessLost

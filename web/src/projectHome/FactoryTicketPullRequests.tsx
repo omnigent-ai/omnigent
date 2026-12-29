@@ -26,6 +26,7 @@ import { ApiError } from "@/lib/sessionsApi";
 import { TicketPullRequestLink } from "./TicketPullRequestLink";
 import { FactoryTicketPullRequestInput } from "./FactoryTicketPullRequestInput";
 import { useFactoryDraft } from "./factoryTicketDrafts";
+import { ticketSectionMountOptions } from "./ticketSectionMountOptions";
 
 // A glance, not a feed: nothing polls it, and reopening within a minute reuses the last read.
 const PULL_REQUEST_STATUS_STALE_MS = 60_000;
@@ -132,9 +133,11 @@ export function FactoryTicketPullRequests({
   projectId,
   ticketId,
   attachment,
+  openedAt,
 }: {
   projectId: string;
   ticketId: string;
+  openedAt?: number;
   attachment?: {
     pending: boolean;
     error?: unknown;
@@ -150,7 +153,10 @@ export function FactoryTicketPullRequests({
   const [editing, setEditing] = useState(false);
   const formId = useId();
   const attachButton = useRef<HTMLButtonElement>(null);
-  const linked = useInfiniteQuery(factoryTicketPullRequestsOptions(projectId, ticketId));
+  const linked = useInfiniteQuery({
+    ...factoryTicketPullRequestsOptions(projectId, ticketId),
+    ...ticketSectionMountOptions(openedAt),
+  });
   const pages = linked.data?.pages ?? [];
   const canAttach =
     attachment !== undefined &&

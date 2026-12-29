@@ -291,6 +291,8 @@ function FactoryTicketPanelBody({
   const { setEditing, setTitle, setDescription, changeStage, writePending } = editor;
   const removalRevision = useRef(0);
   const ticketKey = `${projectId}:${ticketId}`;
+  const [opening, setOpening] = useState(() => ({ key: ticketKey, at: Date.now() }));
+  if (opening.key !== ticketKey) setOpening({ key: ticketKey, at: Date.now() });
   const [removedKey, setRemovedKey] = useState<string | null>(null);
   const unavailable = removedKey === ticketKey;
   useEffect(() => {
@@ -418,6 +420,7 @@ function FactoryTicketPanelBody({
     <FactoryTicketAttachments
       projectId={projectId}
       ticketId={ticketId}
+      openedAt={opening.at}
       canEdit={canEdit}
       level={permissionLevel}
     />
@@ -596,6 +599,7 @@ function FactoryTicketPanelBody({
         <FactoryTicketPullRequests
           projectId={projectId}
           ticketId={ticketId}
+          openedAt={opening.at}
           attachment={
             canEdit
               ? {
@@ -792,6 +796,7 @@ function FactoryTicketPanelBody({
           <TicketActivity
             projectId={projectId}
             ticketId={ticketId}
+            openedAt={opening.at}
             lastPosition={ticket.last_position}
             paused={activityPaused}
             viewerId={viewerId}
@@ -1134,6 +1139,7 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
 function TicketActivity({
   projectId,
   ticketId,
+  openedAt,
   lastPosition,
   paused,
   viewerId,
@@ -1142,6 +1148,7 @@ function TicketActivity({
 }: {
   projectId: string;
   ticketId: string;
+  openedAt: number;
   lastPosition: number;
   paused: boolean;
   viewerId: string | null;
@@ -1153,6 +1160,7 @@ function TicketActivity({
     <FactoryTicketActivity
       projectId={projectId}
       ticketId={ticketId}
+      openedAt={openedAt}
       lastPosition={lastPosition}
       firstUnreadPosition={firstUnreadPosition}
       viewerId={viewerId}

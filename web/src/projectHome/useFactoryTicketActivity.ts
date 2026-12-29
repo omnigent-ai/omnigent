@@ -19,6 +19,7 @@ import {
 import { readActivityPage, type ActivityData, type ActivityPage } from "./ticketActivityPages";
 import { useTicketActivityPush } from "./useTicketActivityPush";
 import { ticketFinalResultKey } from "@/lib/factoryTicketResults";
+import { ticketSectionMountOptions } from "./ticketSectionMountOptions";
 
 function ticketEventsKey(projectId: string, ticketId: string, loadsOlder: boolean) {
   return [...factoryKeys.ticket(projectId, ticketId), "events", loadsOlder];
@@ -186,6 +187,7 @@ export function useFactoryTicketActivity(
   ticketId: string,
   target: number | null = null,
   lastPosition?: number,
+  openedAt?: number,
 ) {
   const info = useServerInfo();
   const loadsOlder = info !== "loading" && info.factory_ticket_events_newest_first === true;
@@ -382,6 +384,7 @@ export function useFactoryTicketActivity(
     refetchInterval: caughtUp || windowActive ? false : ACTIVITY_REFRESH_INTERVAL_MS,
     refetchOnWindowFocus: false,
     refetchOnMount: true,
+    ...ticketSectionMountOptions(openedAt),
   });
   const catchUpAttempt = useRef<string | null>(null);
   const { refetch, isFetching } = windowActive ? window : query;

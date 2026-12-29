@@ -238,6 +238,7 @@ function serve({
     ticketReadGate: null as Promise<void> | null,
     ticketStatus: null as number | null,
     sectionStatus: null as number | null,
+    sectionStatuses: {} as Record<string, number>,
     attachmentFailureGate: null as Promise<void> | null,
     ticketResponseRequestCount: 0,
     attachments: [] as TicketAttachment[],
@@ -514,6 +515,8 @@ function serve({
       }
       return json(state.ticket);
     }
+    if (state.sectionStatuses[path] !== undefined)
+      return json({ detail: "Section unavailable" }, state.sectionStatuses[path]);
     if (
       state.sectionStatus !== null &&
       ["events", "sessions", "attachments", "pull-requests"].some(
@@ -2341,6 +2344,105 @@ it("renders ticket sections from cache with one request per resource", async () 
     `GET ${TICKET}/sign-offs`,
     `POST ${TICKET}/seen`,
   ]);
+});
+
+/** A settled prefetch serves the first mount even when stale, but reopening refreshes it. */
+it("reuses settled section reads with zero stale time and refreshes them on reopen", async () => {
+  const server = serve();
+  server.outputs.push({ url: PR });
+  let finishTicket!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    finishTicket = resolve;
+  });
+  function ToggleTicket() {
+    const [open, setOpen] = useState(true);
+    return (
+      <>
+        <button type="button" onClick={() => setOpen(!open)}>
+          {open ? "Hide ticket" : "Show ticket"}
+        </button>
+        {open && <TicketView />}
+      </>
+    );
+  }
+  const view = mount(<ToggleTicket />, undefined, INFO, {
+    ...APP_QUERY_DEFAULTS,
+    staleTime: 0,
+  });
+  const sectionKeys = [
+    factoryKeys.ticketAttachments(PROJECT_ID, TICKET_ID),
+    factoryKeys.ticketPullRequests(PROJECT_ID, TICKET_ID),
+    [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "events", true],
+  ];
+  try {
+    await waitFor(() => {
+      for (const queryKey of sectionKeys)
+        expect(view.client.getQueryState(queryKey)?.status).toBe("success");
+    });
+    expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+  } finally {
+    await act(async () => finishTicket());
+  }
+  expect(await screen.findByText("Initial report")).toBeVisible();
+  expect(await screen.findByRole("link", { name: /#7/ })).toHaveAttribute("href", PR);
+  expect(await screen.findByText("No attachments loaded.")).toBeVisible();
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  for (const section of ["attachments", "pull-requests", "events"])
+    expect
+      .soft(server.requests.filter((request) => request === `GET ${TICKET}/${section}`))
+      .toHaveLength(1);
+
+  fireEvent.click(screen.getByRole("button", { name: "Hide ticket" }));
+  // Age the cache explicitly so reopening cannot accidentally reuse a fresh result.
+  for (const queryKey of sectionKeys)
+    view.client.setQueryData(queryKey, view.client.getQueryData(queryKey), {
+      updatedAt: Date.now() - 60_000,
+    });
+  server.events.push(comment(1, "Updated report"));
+  server.ticket.last_position = 1;
+  fireEvent.click(screen.getByRole("button", { name: "Show ticket" }));
+  expect(await screen.findByText("Updated report")).toBeVisible();
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  for (const section of ["attachments", "pull-requests", "events"])
+    expect
+      .soft(server.requests.filter((request) => request === `GET ${TICKET}/${section}`))
+      .toHaveLength(2);
+});
+
+/** A fast refusal is already the opening's attempt, even without cached data. */
+it("does not repeat settled attachment and pull request refusals on mount", async () => {
+  const server = serve();
+  server.sectionStatuses[`${TICKET}/attachments`] = 404;
+  server.sectionStatuses[`${TICKET}/pull-requests`] = 403;
+  server.eventStatus = 403;
+  let finishTicket!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    finishTicket = resolve;
+  });
+  const view = mount(<TicketView />, undefined, INFO, APP_QUERY_DEFAULTS);
+  try {
+    await waitFor(() => {
+      for (const queryKey of [
+        factoryKeys.ticketAttachments(PROJECT_ID, TICKET_ID),
+        factoryKeys.ticketPullRequests(PROJECT_ID, TICKET_ID),
+        [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "events", true],
+      ])
+        expect(view.client.getQueryState(queryKey)?.status).toBe("error");
+    });
+    expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+  } finally {
+    await act(async () => finishTicket());
+  }
+  expect(await screen.findByText("Couldn’t load pull requests.")).toBeVisible();
+  expect(await screen.findByText("Couldn’t load activity.")).toBeVisible();
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  const attachments = screen.getByRole("region", { name: "Attachments" });
+  expect(within(attachments).getByRole("alert")).toHaveTextContent("Section unavailable");
+  expect(within(attachments).getByRole("button", { name: "Retry attachments" })).toBeEnabled();
+  for (const section of ["attachments", "pull-requests", "events"])
+    expect
+      .soft(server.requests.filter((request) => request === `GET ${TICKET}/${section}`))
+      .toHaveLength(1);
 });
 
 /** Refused section reads are not retried and stay hidden behind the ticket's error layout. */
