@@ -13384,7 +13384,7 @@ describe("Pinned final result", () => {
 
   function renderRetryError(retryAfter: string) {
     const path = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/final-result`;
-    serve({
+    const recorded = serve({
       owned: true,
       level: LEVEL_EDIT,
       override: (method, url) =>
@@ -13409,12 +13409,12 @@ describe("Pinned final result", () => {
         />
       </QueryClientProvider>,
     );
-    return client;
+    return { client, recorded };
   }
 
   it("keeps retry disabled after an early wake and enables it at the deadline", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    const client = renderRetryError("1");
+    const { client, recorded } = renderRetryError("1");
     const retry = await screen.findByRole("button", { name: "Try final update again" });
     const now = Date.now();
     const query = client
@@ -13431,19 +13431,19 @@ describe("Pinned final result", () => {
       await vi.advanceTimersByTimeAsync(5);
     });
     expect(retry).toBeEnabled();
-    const failures = query.state.errorUpdateCount;
+    const reads = recorded.length;
     fireEvent.click(retry);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10);
     });
-    expect(query.state.errorUpdateCount).toBe(failures + 1);
+    expect(recorded).toHaveLength(reads + 1);
     expect(retry).toBeDisabled();
     client.clear();
   });
 
   it("keeps a long retry window through a backward clock jump", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    const client = renderRetryError("4000000");
+    const { client } = renderRetryError("4000000");
     const retry = await screen.findByRole("button", { name: "Try final update again" });
     expect(retry).toBeDisabled();
     vi.setSystemTime(Date.now() - 40 * 24 * 60 * 60 * 1000);

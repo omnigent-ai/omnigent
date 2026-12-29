@@ -88,11 +88,11 @@ it("keeps a grouped card list out of unrelated layout commits", async () => {
   const requests: string[] = [];
   const rendered = vi.fn();
   const groupedTicket: Ticket = {
-    id: "one",
-    get title() {
+    get id() {
       rendered();
-      return "Synthetic grouped ticket";
+      return "one";
     },
+    title: "Synthetic grouped ticket",
     description: "",
     stage_id: "open",
     latest_update: null,
@@ -121,7 +121,7 @@ it("keeps a grouped card list out of unrelated layout commits", async () => {
         lanes: [{ value: "owner@example.com", stages: [{ id: "open", count: 1, more: false }] }],
       });
     const response = Response.json({ data: [groupedTicket], next_cursor: null });
-    // Keep the title getter so the real card, including its memo boundary, records renders.
+    // Keep the id getter so mapping the real list records renders before card memoization.
     response.json = async () => ({ data: [groupedTicket], next_cursor: null });
     return response;
   });
