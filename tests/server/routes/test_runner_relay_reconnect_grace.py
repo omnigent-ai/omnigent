@@ -414,6 +414,8 @@ async def test_relay_give_up_names_the_drop_that_cut_its_stream(
             assert record.attributes["drop_close_code"] == "1006"
             assert record.attributes["drop_close_reason_category"] == "abnormal"
             assert record.attributes["drop_connection_age_s"] == "42.5"
+            # The relay knows nothing of a host hold, so it does not claim one.
+            assert "hold_outcome" not in record.attributes
         else:
             assert not any(key.startswith("drop_") for key in record.attributes)
     # The user-visible failure text is unchanged.

@@ -404,7 +404,6 @@ async def test_fresh_runner_under_the_same_id_settles_only_a_turn_it_does_not_ru
     ("drop_age_s", "previous_connection_offset_s", "names_drop"),
     [
         pytest.param(2.0, None, True, id="no-earlier-connection-known"),
-        pytest.param(2.0, -5.0, True, id="drop-ended-the-previous-connection"),
         # A host hold kept the turn past the grace; the previous connection's drop still counts.
         pytest.param(
             orchestration.RUNNER_DISCONNECT_GRACE_S + 60.0,

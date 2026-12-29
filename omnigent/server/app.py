@@ -145,6 +145,8 @@ from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
 from omnigent.server.disconnect_evidence import (
     DisconnectEvidence,
     drop_attributes,
+    drop_fields,
+    note_runner_continued_elsewhere,
     recent_runner_drop,
     record_runner_connection,
     remember_runner_drop,
@@ -6624,6 +6626,7 @@ def create_app(
         if _runner_live_on_another_replica_from_conversations(
             affected, runner_id, reference_stamp
         ):
+            note_runner_continued_elsewhere(runner_id)
             for conv in affected:
                 _relinquish_session_live_state(conv.id)
             _logger.info(
@@ -6652,6 +6655,7 @@ def create_app(
             if _runner_live_on_another_replica_from_conversations(
                 affected, runner_id, reference_stamp
             ):
+                note_runner_continued_elsewhere(runner_id)
                 for conv in affected:
                     _relinquish_session_live_state(conv.id)
                 return
@@ -6670,6 +6674,7 @@ def create_app(
                     and conv.live_status in ("idle", "failed")
                 ):
                     # Another replica settled this turn while this replica kept its old cache.
+                    note_runner_continued_elsewhere(runner_id)
                     _relinquish_session_live_state(conv.id)
                     _clear_departed_runner_background_work(conv, int(time.time()))
                     continue
@@ -7198,9 +7203,9 @@ def create_app(
         connect_intake = _next_status_intake()
         # A turn this reconnect finds lost was ended by the previous connection's drop,
         # however long a host hold kept it; fall back to the grace when that is unknown.
-        # A handoff drop is skipped: the turn may have run on another replica since.
+        # Skip a drop the runner continued on another replica after; the turn may have run there.
         previous_connected_at = record_runner_connection(runner_id, connection.connected_at)
-        lost_turn_drop = drop_attributes(
+        lost_turn_drop = drop_fields(
             recent_runner_drop(
                 runner_id,
                 since=(
@@ -7209,9 +7214,7 @@ def create_app(
                     else previous_connected_at
                 ),
                 include_handoffs=False,
-            ),
-            hold_s=None,
-            hold_outcome=None,
+            )
         )
         _logger.info(
             "Runner connected",

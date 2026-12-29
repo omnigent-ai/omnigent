@@ -89,7 +89,13 @@ def drop_attributes(
     return evidence.log_attributes(hold_s=hold_s, hold_outcome=hold_outcome)
 
 
-# Each runner's latest drop, and whether it handed the runner to another replica.
+def drop_fields(evidence: DisconnectEvidence | None) -> Mapping[str, str]:
+    """Return only the ``drop_*`` attributes, for a failure decided without a host hold."""
+    attributes = drop_attributes(evidence, hold_s=None, hold_outcome=None)
+    return {key: value for key, value in attributes.items() if key.startswith("drop_")}
+
+
+# Each runner's latest drop, and whether the runner continued on another replica since.
 _recent_drops: OrderedDict[str, tuple[DisconnectEvidence, bool]] = OrderedDict()
 # Each runner's newest connect time, so a reconnect only names its predecessor's drop.
 _last_connections: OrderedDict[str, float] = OrderedDict()
@@ -101,18 +107,32 @@ def remember_runner_drop(
 ) -> None:
     """Keep *runner_id*'s latest tunnel drop for failures decided after the tunnel is gone.
 
-    A *handed_off* runner continues on another replica, so this replica's history of it
-    no longer says what preceded a later return here.
+    A *handed_off* runner continues on another replica (see
+    :func:`note_runner_continued_elsewhere`).
     """
     with _recent_drops_lock:
-        if handed_off:
-            _last_connections.pop(runner_id, None)
-        if evidence is None:
-            return
-        _recent_drops[runner_id] = (evidence, handed_off)
-        _recent_drops.move_to_end(runner_id)
-        while len(_recent_drops) > _RECENT_DROP_LIMIT:
-            _recent_drops.popitem(last=False)
+        if evidence is not None:
+            _recent_drops[runner_id] = (evidence, False)
+            _recent_drops.move_to_end(runner_id)
+            while len(_recent_drops) > _RECENT_DROP_LIMIT:
+                _recent_drops.popitem(last=False)
+    if handed_off:
+        note_runner_continued_elsewhere(runner_id)
+
+
+def note_runner_continued_elsewhere(runner_id: str | None) -> None:
+    """Record that *runner_id* ran on another replica after its last drop here.
+
+    This replica's history then no longer says what preceded a later return, so a
+    reconnect names no drop; this replica's own relay still reads it.
+    """
+    if runner_id is None:
+        return
+    with _recent_drops_lock:
+        _last_connections.pop(runner_id, None)
+        entry = _recent_drops.get(runner_id)
+        if entry is not None:
+            _recent_drops[runner_id] = (entry[0], True)
 
 
 def record_runner_connection(runner_id: str, connected_at: float) -> float | None:
@@ -131,7 +151,7 @@ def recent_runner_drop(
 ) -> DisconnectEvidence | None:
     """Return *runner_id*'s latest drop at or after *since* (Unix epoch seconds), else ``None``.
 
-    With ``include_handoffs=False``, a drop that handed the runner to another replica is skipped.
+    With ``include_handoffs=False``, a drop the runner continued elsewhere after is skipped.
     """
     if runner_id is None:
         return None
