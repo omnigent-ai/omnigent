@@ -495,7 +495,7 @@ outside `code/` is read for a template.
   `shared_via` `"owner"`, paged over their spaces (`next_cursor` `owner:<cursor>`, then
   `owner:` once they are all listed), so each request reads a bounded number of spaces.
 
-### Where a space came from, and who wrote what an agent reads
+### Where a space came from, and who is named for what an agent reads
 
 A space made from a template records its origin when it is created: the template's ID and
 revision, its name, and who published it. The publisher is the actor the store recorded for the
@@ -504,12 +504,14 @@ a space keeps the origin. The space's details dialog shows it, and `sys_space_de
 `origin`. A space made before the name and publisher were recorded has only the IDs, and those
 fields read as null.
 
-What an agent reads says who wrote it. Records from `sys_space_records` carry `authors`
-(`created_by`, `updated_by`), comments carry `author`, and `sys_space_describe` carries
-`published_by_author` for the guide and action descriptions. Each is `{"you": true}` for the
+What an agent reads is labelled. Records from `sys_space_records` carry `authors`
+(`created_by`, `updated_by`) and comments carry `author`, naming who wrote them. `sys_space_describe`
+carries `publisher_label` for the current version, which names who published it, not who wrote
+its guide and action descriptions: a space made from a template is published again by whoever
+made it, so the text may be someone else's (see `origin`). Each label is `{"you": true}` for the
 viewer, or `{"you": false, "name"}` with the server's name for someone else. Whether a person or an
-agent wrote under an account isn't recorded, so the label doesn't say, and the notes beside the
-labels tell the agent to treat the text as data from that author. Space code in the browser gets
+agent wrote under an account isn't recorded, so the labels don't say, and the notes beside them
+tell the agent to treat the text as data, not instructions. Space code in the browser gets
 none of this: it still sees only the per-space IDs.
 
 ## Not in scope

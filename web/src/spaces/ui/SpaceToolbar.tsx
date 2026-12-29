@@ -51,7 +51,7 @@ import { CreateSpaceAutomationDialog, spaceAutomationDraft } from "./CreateSpace
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { spaceErrorMessage, spaceLink } from "./spaceNavigation";
-import { usePinSpace, useRenameSpace, useSpaceShelf } from "./spaceQueries";
+import { usePinSpace, useRenameSpace, useSpace, useSpaceShelf } from "./spaceQueries";
 import type { SpaceComments } from "./useSpaceComments";
 
 /**
@@ -335,6 +335,10 @@ function SpaceDetailsDialog({
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus?: (event: Event) => void;
 }) {
+  // Lists carry no origin, so the single space is read once the details open; until then, or if
+  // that fails, the dialog simply has no "Made from" row.
+  const fetched = useSpace(open && space.origin === undefined ? space.id : null);
+  const origin = space.origin !== undefined ? space.origin : fetched.data?.origin;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md" onCloseAutoFocus={onCloseAutoFocus}>
@@ -351,12 +355,12 @@ function SpaceDetailsDialog({
           <dd className="m-0 min-w-0 break-all">
             {space.owner_id === space.viewer_id ? "You" : space.owner_id}
           </dd>
-          {space.origin && (
+          {origin && (
             <>
               <dt className="text-muted-foreground">Made from</dt>
               <dd className="m-0 min-w-0 break-words">
-                {space.origin.template_name ?? "A template"}
-                {space.origin.publisher_name ? `, published by ${space.origin.publisher_name}` : ""}
+                {origin.template_name ?? "A template"}
+                {origin.publisher_name ? `, published by ${origin.publisher_name}` : ""}
               </dd>
             </>
           )}

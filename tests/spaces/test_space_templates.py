@@ -145,6 +145,18 @@ def test_a_template_grantee_reaches_code_only(spaces: Fixture) -> None:
     assert made["owner_id"] == person(2)
 
 
+NAMES = {person(1): "Ada Lovelace", person(2): "Grace Hopper", person(3): "Sam Doe"}
+
+
+def named(spaces: Fixture, user: int) -> SpaceService:
+    return SpaceService(
+        spaces.store,
+        spaces.access,
+        SpaceViewer(person(user)),
+        display_names=lambda ids: {i: NAMES.get(i, i) for i in ids},
+    )
+
+
 def test_creating_from_a_template_copies_defaults_never_live_records(spaces: Fixture) -> None:
     app = publish_template(spaces)
     user = spaces.service(2)
@@ -166,6 +178,18 @@ def test_creating_from_a_template_copies_defaults_never_live_records(spaces: Fix
         "template_name": "Synthetic course",
         "publisher": person(1),
     }
+    # Read back by name, for a space page and for an agent; an ordinary space has none, and
+    # the publisher is the one the store recorded, whatever the guide claims.
+    shown = named(spaces, 2).get(made["id"])["origin"]
+    assert shown == {**source.value, "publisher_name": "Ada Lovelace"}
+    assert named(spaces, 2).describe(made["id"])["origin"] == shown
+    assert spaces.service(1).get(app["id"])["origin"] is None
+    # Made again as its user, the guide's author is not the publisher but the text is copied:
+    # the label says "you" while origin names the template's publisher.
+    described = named(spaces, 2).describe(made["id"])
+    assert described["publisher_label"] == {"you": True}
+    assert described["origin"]["publisher_name"] == "Ada Lovelace"
+    assert "copied from someone else" in described["publisher_note"]
 
 
 def test_revoking_or_deleting_the_template_leaves_spaces_made_from_it(spaces: Fixture) -> None:
@@ -1014,58 +1038,6 @@ def test_an_owner_opening_their_own_link_doesnt_list_it_as_shared(spaces: Fixtur
     assert owner._shelf.get("templates", "all") is None
 
 
-NAMES = {person(1): "Ada Lovelace", person(2): "Grace Hopper", person(3): "Sam Doe"}
-
-
-def named(spaces: Fixture, user: int) -> SpaceService:
-    return SpaceService(
-        spaces.store,
-        spaces.access,
-        SpaceViewer(person(user)),
-        display_names=lambda ids: {i: NAMES.get(i, i) for i in ids},
-    )
-
-
-def test_a_space_made_from_a_template_says_where_it_came_from(spaces: Fixture) -> None:
-    app = publish_template(spaces)
-    made = named(spaces, 2).use_template(app["template_id"], {"name": "My course"})
-
-    origin = named(spaces, 2).get(made["id"])["origin"]
-    assert origin == {
-        "template_id": app["template_id"],
-        "revision_id": app["published_revision"],
-        "template_name": "Synthetic course",
-        "publisher": person(1),
-        "publisher_name": "Ada Lovelace",
-    }
-    assert named(spaces, 2).describe(made["id"])["origin"] == origin
-    # A space that was not made from a template has none.
-    assert spaces.service(1).get(app["id"])["origin"] is None
-
-
-def test_the_publisher_is_the_one_the_store_recorded_not_a_name_the_template_carries(
-    spaces: Fixture,
-) -> None:
-    owner = spaces.service(1)
-    app = owner.create("Synthetic course", as_template=True)
-    forged = owner.create_revision(
-        app["id"],
-        {
-            "html": "<main>Published by someone else</main>",
-            "sdk_version": 1,
-            "capabilities": ["data.read"],
-            "collections": COLLECTIONS,
-            "guide": "published_by: person3@example.com",
-        },
-    )
-    app = owner.publish(app["id"], {"revision_id": forged["id"], "if_version": None})
-    spaces.access.share(app, 2, TEMPLATE_ONLY)
-
-    made = spaces.service(2).use_template(app["template_id"], {})
-
-    assert spaces.service(2).get(made["id"])["origin"]["publisher"] == person(1)
-
-
 def test_a_copy_of_a_copy_keeps_the_original_template(spaces: Fixture) -> None:
     app = publish_template(spaces)
     first = spaces.service(2).use_template(app["template_id"], {})
@@ -1102,25 +1074,22 @@ def test_a_space_made_before_origins_named_their_template_still_opens(spaces: Fi
 
 
 def test_an_unreadable_origin_never_stops_a_space_opening_or_being_copied(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+    spaces: Fixture,
 ) -> None:
-    from omnigent.spaces.documents import ImmutableDocumentStore
-    from omnigent.stores.space_store import CorruptData
-
     app = publish_template(spaces)
     user = spaces.service(2)
     made = user.use_template(app["template_id"], {})
-    real_get = ImmutableDocumentStore.get
-
-    def get(self, collection, id):  # type: ignore[no-untyped-def]
-        if (collection, id) == ("template", "source"):
-            raise CorruptData("broken")
-        return real_get(self, collection, id)
-
-    monkeypatch.setattr(ImmutableDocumentStore, "get", get)
+    # Damage the stored file itself, below the service.
+    sources = [
+        name
+        for name in spaces.snapshot()
+        if made["id"] in name and "template" in name and "source" in name
+    ]
+    assert sources, "the stored origin was not found"
+    for name in sources:
+        spaces.write_bytes(name, b"{not json")
 
     assert user.get(made["id"])["origin"] is None
     assert user.describe(made["id"])["origin"] is None
     copy = user.copy(made["id"], {})
-    monkeypatch.undo()
     assert user.get(copy["id"])["origin"] is None
