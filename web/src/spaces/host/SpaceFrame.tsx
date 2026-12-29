@@ -148,8 +148,9 @@ export const SPACE_CONTENT_SECURITY_POLICY = [
   "form-action 'none'",
   "manifest-src 'none'",
   "base-uri 'none'",
-  // Not every browser enforces this; where it does, it closes WebRTC as a way out.
-  "webrtc 'none'",
+  // For browsers that add this directive. As of December 2026 Chromium, Firefox and WebKit ignore
+  // it, so WebRTC in a nested document stays a way out (`designs/SPACES.md`).
+  "webrtc 'block'",
 ].join("; ");
 
 /** Scripts only: an opaque origin, no forms, pop-ups, top navigation, or same-origin access. */
