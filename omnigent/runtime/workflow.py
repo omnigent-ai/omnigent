@@ -53,7 +53,7 @@ from omnigent.inner.model_egress import (
     registered_model_provider_binding,
 )
 from omnigent.llms import Client as LLMClient
-from omnigent.models.model_catalog import model_family_token, resolve_catalog_model
+from omnigent.models.model_catalog import resolve_catalog_model
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.models.model_resolver import ModelResolutionError
 from omnigent.onboarding.ambient import claude_managed_gateway
@@ -2984,22 +2984,10 @@ def _configure_copilot_compatible_provider(env: dict[str, str], provider: Provid
         no model is set and the family has no default.
     :raises OmnigentError: If the family's credential does not resolve.
     """
+    from omnigent.onboarding.copilot_auth import copilot_compatible_family_name
+
     model = env.get("HARNESS_COPILOT_MODEL")
-    is_claude = model is not None and model_family_token(model) == "claude"
-    candidates = (
-        (ANTHROPIC_FAMILY, OPENAI_FAMILY) if is_claude else (OPENAI_FAMILY, ANTHROPIC_FAMILY)
-    )
-    configured = [name for name in candidates if name in provider.families]
-
-    def names_no_model(family_name: str) -> bool:
-        raw_family = provider.families[family_name]
-        if model is None:
-            return raw_family.default_model is None
-        return raw_family.resolve_model_tier(model) == model
-
-    # A family with a default (no model set) or an alias for the model goes first.
-    configured.sort(key=names_no_model)
-    family_name = configured[0] if configured else None
+    family_name = copilot_compatible_family_name(provider, model)
     family = provider.family(family_name) if family_name is not None else None
     if family_name is None or family is None:
         raise HarnessConfigurationError(

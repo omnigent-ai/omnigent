@@ -107,10 +107,13 @@ export function FactoryTeamCardView({
     enabled: ready !== null,
   });
   const byId = new Map(team.data?.data.map((identity) => [identity.id, identity]));
-  const rows = fence.roles.flatMap(({ id, summary }): Row[] => {
-    const identity = byId.get(id);
-    return identity ? [{ identity, summary }] : [];
-  });
+  const rows = fence.roles
+    .flatMap(({ id, summary }): Row[] => {
+      const identity = byId.get(id);
+      return identity ? [{ identity, summary }] : [];
+    })
+    // The Lead comes first however the block orders it; the other roles keep the block's order.
+    .sort((left, right) => Number(right.identity.is_lead) - Number(left.identity.is_lead));
   // Each badge shows the harness the role's session runs on. That's all the card needs, so
   // the read doesn't ask the server to refresh the session's runner-backed state.
   const sessions = useQueries({
