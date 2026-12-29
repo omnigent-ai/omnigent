@@ -40,23 +40,15 @@ describe("space consent store", () => {
     expect(isSpaceConsentRemembered(SCOPE)).toBe(true);
   });
 
-  it("asks again for another revision unless the viewer owns the space", () => {
-    rememberSpaceConsent(scope({ ownsSpace: true }));
-    expect(isSpaceConsentRemembered(scope({ revisionId: "revision-2" }))).toBe(false);
-    expect(isSpaceConsentRemembered(scope({ revisionId: "revision-2", ownsSpace: true }))).toBe(
-      true,
-    );
-  });
-
-  it("asks again when the owner's new revision asks for a capability the Allow did not cover", () => {
+  it("asks again for another revision unless the owner's Allow covers what it asks for", () => {
     rememberSpaceConsent(scope({ ownsSpace: true }));
     const next = { revisionId: "revision-2", ownsSpace: true };
-    // The same or fewer capabilities keep the Allow.
+    expect(isSpaceConsentRemembered(scope({ ...next, ownsSpace: false }))).toBe(false);
+    // The owner's Allow covers the same or fewer capabilities, not one more.
     expect(isSpaceConsentRemembered(scope(next))).toBe(true);
     expect(isSpaceConsentRemembered(scope({ ...next, capabilities: ["sessions.read"] }))).toBe(
       true,
     );
-    // One more does not, even in the owner's own space.
     expect(
       isSpaceConsentRemembered(
         scope({ ...next, capabilities: ["data.read", "data.write", "sessions.read"] }),
