@@ -1041,6 +1041,11 @@ def _acknowledge_codex_model_migration(codex_home: Path, model: str, target: str
     config_path.write_text(tomlkit.dumps(document), encoding="utf-8")
 
 
+# Codex 0.147+ sends the first message after about a second, without the tools of any MCP
+# server still starting. 0.151+ reads this limit; Codex's own default startup limit is 10 s.
+_MCP_STARTUP_GRACE_MS = 10_000
+
+
 def _inject_mcp_server_config(
     codex_home: Path,
     bridge_dir: Path,
@@ -1057,6 +1062,8 @@ def _inject_mcp_server_config(
     overrides (which ``codex app-server`` may not honor) by writing
     directly to the config file. The write is idempotent so terminal
     relaunches do not corrupt TOML with duplicate table headers.
+    Unless the user chose a limit, it also makes the first message wait for
+    MCP servers that are still starting.
 
     :param codex_home: Private per-session CODEX_HOME directory.
     :param bridge_dir: Bridge directory containing ``bridge.json``
@@ -1079,6 +1086,7 @@ def _inject_mcp_server_config(
     document.pop("mcp_servers", None)
     if servers:
         document["mcp_servers"] = servers
+    document.setdefault("mcp_optional_startup_grace_ms", _MCP_STARTUP_GRACE_MS)
     updated = tomlkit.dumps(document).rstrip()
     section = _codex_mcp_server_config_section(
         bridge_dir,
