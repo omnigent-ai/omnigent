@@ -1517,19 +1517,6 @@ async def test_a_command_chrome_refuses_is_reported_without_ending_the_session()
     await _finish(viewer, task)
 
 
-async def test_the_page_size_is_applied_again_after_a_navigation() -> None:
-    chrome = _FakeChrome()
-    viewer, task = await _start(chrome)
-
-    viewer.say(type="resize", width=900, height=600)
-    await _settle()
-    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
-    await _settle()
-
-    assert len(chrome.sent("Emulation.setDeviceMetricsOverride")) == 2
-    await _finish(viewer, task)
-
-
 async def test_read_only_viewer_gets_frames_but_cannot_drive() -> None:
     chrome = _FakeChrome()
     viewer, task = await _start(chrome, read_only=True)

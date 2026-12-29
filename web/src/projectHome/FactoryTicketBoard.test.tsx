@@ -1,5 +1,11 @@
 // Ticket board journeys guard permissions, mandate notices, setup, live updates and panel navigation.
-import { useState, type ReactNode } from "react";
+import {
+  Profiler,
+  useState,
+  type ComponentProps,
+  type ProfilerOnRenderCallback,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 import {
   act,
@@ -25,6 +31,7 @@ import {
   type RoutingApi,
 } from "@/lib/routing";
 import type * as IdentityModule from "@/lib/identity";
+import type * as DndCoreModule from "@dnd-kit/core";
 import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
 import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
@@ -109,6 +116,24 @@ const identity = vi.hoisted(() => ({
   owner: null as string | null,
   listeners: new Set<() => void>(),
 }));
+const boardProfiler = vi.hoisted(() => ({
+  onRender: undefined as ProfilerOnRenderCallback | undefined,
+}));
+// The real lane subtree excludes the toolbar's raw search input subscription.
+vi.mock("@dnd-kit/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof DndCoreModule>();
+  return {
+    ...actual,
+    DndContext: (props: ComponentProps<typeof actual.DndContext>) =>
+      boardProfiler.onRender ? (
+        <Profiler id="board" onRender={boardProfiler.onRender}>
+          <actual.DndContext {...props} />
+        </Profiler>
+      ) : (
+        <actual.DndContext {...props} />
+      ),
+  };
+});
 vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => {
   const actual = await importOriginal<typeof MobileViewportModule>();
   return {
@@ -707,6 +732,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
+  boardProfiler.onRender = undefined;
   viewport.phone = false;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -2393,10 +2419,6 @@ describe("Factory project navigation", () => {
     };
   }
 
-  function memoryRow(path: string) {
-    return within(screen.getByRole("heading", { name: path }).closest("[data-memory-row]")!);
-  }
-
   it("opens Memory for a reader and retries a failed entry as literal text", async () => {
     const reader = serveReaderMemory({ delayEntry: true });
     const { recorded, listReads } = reader;
@@ -2408,9 +2430,10 @@ describe("Factory project navigation", () => {
     expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
     expect(memory).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("heading", { name: "Memory" })).toHaveFocus();
-    await screen.findByRole("heading", { name: "/project/notes" });
-    expect(screen.getByRole("heading", { name: "/identities/reviewer/checkpoint" })).toBeVisible();
-    fireEvent.click(memoryRow("/project/notes").getByRole("button", { name: "View memory" }));
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    expect(screen.getByRole("button", { name: "identities" })).toBeVisible();
+    const notes = screen.getByRole("button", { name: "notes" });
+    fireEvent.click(notes);
     expect(screen.getByRole("heading", { name: "/project/notes" })).toHaveFocus();
     await screen.findByText("Loading memory...");
     await waitFor(() => expect(reader.finishEntry).toBeTypeOf("function"));
@@ -2422,10 +2445,12 @@ describe("Factory project navigation", () => {
     expect(recorded.find(({ path }) => path.startsWith(`${readerMemoryBase}/entry?`))?.path).toBe(
       `${readerMemoryBase}/entry?path=%2Fproject%2Fnotes`,
     );
-    expect(listReads()).toHaveLength(1);
-    const hide = memoryRow("/project/notes").getByRole("button", { name: "View memory" });
-    fireEvent.click(hide);
-    expect(hide).toHaveAttribute("aria-expanded", "false");
+    expect(listReads().map(({ path }) => path)).toEqual([
+      `${readerMemoryBase}/entries?path_prefix=%2F&page_size=50`,
+      `${readerMemoryBase}/entries?path_prefix=%2Fproject&page_size=50`,
+    ]);
+    fireEvent.click(notes);
+    expect(notes).toHaveAttribute("aria-pressed", "false");
     expect(screen.queryByText(literalText)).toBeNull();
     expect(screen.queryByRole("button", { name: "Delete selected memories" })).toBeNull();
     expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
@@ -2437,16 +2462,18 @@ describe("Factory project navigation", () => {
   it("pages a reader's Memory list through failures and retry", async () => {
     const { recorded, listReads } = serveReaderMemory();
     fireEvent.click(await screen.findByRole("tab", { name: "Memory" }));
-    await screen.findByRole("heading", { name: "/project/notes" });
+    await screen.findByRole("button", { name: "identities" });
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     const retry = await screen.findByRole("button", { name: "Retry loading memories" });
     expect(screen.getByRole("alert")).toHaveTextContent("Could not load memories.");
     fireEvent.click(retry);
-    expect(await screen.findByRole("heading", { name: "/project/later" })).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    expect(screen.queryByRole("button", { name: "identities" })).toBeNull();
+    expect(screen.getByRole("button", { name: "later" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
-    expect(await screen.findByRole("heading", { name: "/project/notes" })).toBeVisible();
-    expect(screen.getByRole("heading", { name: "/identities/reviewer/checkpoint" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "identities" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "later" })).toBeNull();
     expect(
       listReads()
         .slice(0, 3)
@@ -2461,41 +2488,36 @@ describe("Factory project navigation", () => {
     ).toEqual([]);
   });
 
-  it("restores a reader's Memory entry across keyboard navigation, reopen and ticket search", async () => {
+  it("returns focus to the rail on Close and Escape, and reopens a reader's Memory entry", async () => {
     const { recorded } = serveReaderMemory();
     const views = within(await screen.findByRole("navigation", { name: "Project views" }));
     const memory = screen.getByRole("tab", { name: "Memory" });
     fireEvent.click(memory);
-    await screen.findByRole("heading", { name: "/project/notes" });
-    const view = memoryRow("/project/notes").getByRole("button", { name: "View memory" });
-    act(() => view.focus());
+    expect(screen.getByRole("dialog", { name: "Memory" })).toBeVisible();
+    expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    act(() => screen.getByRole("button", { name: "notes" }).focus());
     await userEvent.setup().keyboard("{Enter}");
     expect(await screen.findByText(literalText)).toBeVisible();
     expect(screen.getByRole("heading", { name: "/project/notes" })).toHaveFocus();
-    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
-    fireEvent.click(screen.getByRole("button", { name: "Close memory" }));
-    expect(memory).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(memory).toHaveFocus());
     expect(memory).toHaveAttribute("aria-selected", "false");
-    expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Memory" })).toBeNull();
     expect(screen.getByTestId("location").textContent).not.toContain("tool=");
+    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
     fireEvent.click(memory);
     expect(memory).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByText(literalText)).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("heading", { name: "/project/notes" }), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Memory" })).toBeNull();
+    await waitFor(() => expect(memory).toHaveFocus());
     expect(
       recorded.filter(({ method, path }) => path.startsWith(readerMemoryBase) && method !== "GET"),
     ).toEqual([]);
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
-      target: { value: "login redirect" },
-    });
-    advanceTicketSearch();
-    expect(await screen.findByRole("region", { name: "Ticket search results" })).toBeVisible();
-    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
-    expect(screen.getByRole("tabpanel", { name: "Memory" })).toBeVisible();
   });
 
-  it("cancels a stale Memory refresh when another tool opens and restores the selected entry", async () => {
+  it("cancels a stale Memory refresh when Memory closes and restores the selected entry", async () => {
     const memoryBase = `/v1/projects/${PROJECT_ID}/memory`;
     let refreshing = false;
     let finishRefresh: ((reply: Reply) => void) | undefined;
@@ -2519,10 +2541,14 @@ describe("Factory project navigation", () => {
       },
     });
     const client = renderHome(true, "/projects/Payments?tool=memory");
-    await screen.findByRole("heading", { name: "/project/notes" });
-    fireEvent.click(memoryRow("/project/notes").getByRole("button", { name: "View memory" }));
+    const closeMemory = async () => {
+      fireEvent.keyDown(screen.getByRole("heading", { name: "/project/notes" }), { key: "Escape" });
+      await waitFor(() => expect(screen.getByRole("tab", { name: "Memory" })).toHaveFocus());
+    };
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    fireEvent.click(screen.getByRole("button", { name: "notes" }));
     expect(await screen.findByText("Cached memory")).toBeVisible();
-    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    await closeMemory();
     await act(() =>
       client.invalidateQueries({ queryKey: factoryKeys.memory(PROJECT_ID), refetchType: "none" }),
     );
@@ -2533,19 +2559,19 @@ describe("Factory project navigation", () => {
       .mocked(fetch)
       .mock.calls.filter(([input]) => String(input).startsWith(`${memoryBase}/entries?`))
       .at(-1)?.[1]?.signal;
-    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
-    expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
+    await closeMemory();
     await waitFor(() => expect(refreshSignal?.aborted).toBe(true));
     await act(async () => finishRefresh!([200, { entries: [], next_page_token: null }]));
     refreshing = false;
     fireEvent.click(screen.getByRole("tab", { name: "Memory" }));
     expect(await screen.findByText("Cached memory")).toBeVisible();
+    // The root list on each open, the folder once, and the refresh that was cancelled.
     expect(recorded.filter(({ path }) => path.startsWith(`${memoryBase}/entries?`))).toHaveLength(
-      3,
+      4,
     );
   });
 
-  it("opens Memory full-screen from a phone's project menu and closes with Escape", async () => {
+  it("opens Memory as a dialog from a phone's project menu and closes with Escape", async () => {
     viewport.phone = true;
     mockProjectFolderMenu();
     serve({
@@ -2561,16 +2587,17 @@ describe("Factory project navigation", () => {
     await screen.findByTestId("factory-ticket-board");
     openProjectMenu();
     fireEvent.click(await screen.findByRole("menuitem", { name: "Memory" }));
-    const panel = await screen.findByRole("tabpanel", { name: "Memory" });
-    expect(panel).toHaveClass("fixed", "inset-0");
-    expect(within(panel).getByRole("heading", { name: "Memory" })).toHaveFocus();
-    expect(await within(panel).findByText("No memories on this page.")).toBeVisible();
-    expect(screen.getByTestId("factory-ticket-board")).not.toBeVisible();
-    expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
-    fireEvent.keyDown(within(panel).getByRole("heading"), { key: "Escape" });
-    expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus();
+    const dialog = await screen.findByRole("dialog", { name: "Memory" });
+    const heading = within(dialog).getByRole("heading", { name: "Memory" });
+    await waitFor(() => expect(heading).toHaveFocus());
+    expect(await within(dialog).findByText("No memories on this page.")).toBeVisible();
     expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
+    fireEvent.keyDown(heading, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Memory" })).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus(),
+    );
   });
 
   it.each(["tool=memory"])("keeps Memory unavailable without beta support: %s", async (search) => {
@@ -4986,6 +5013,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
   });
@@ -5123,7 +5152,11 @@ describe("Set up my project", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
-    const pinned = { pinnedConversationId: "lead-1" };
+    const pinned = {
+      pinnedConversationId: "lead-1",
+      onError: expect.any(Function),
+      onDenied: expect.any(Function),
+    };
     if (sent === "skill") {
       await waitFor(() =>
         expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
@@ -5227,7 +5260,11 @@ describe("Set up my project", () => {
           "setup-project",
           BRIEF,
           "agent-lead",
-          { pinnedConversationId: "lead-1" },
+          {
+            pinnedConversationId: "lead-1",
+            onError: expect.any(Function),
+            onDenied: expect.any(Function),
+          },
         ),
       );
     },
@@ -5254,6 +5291,8 @@ describe("Set up my project", () => {
         "agent-lead",
         {
           pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
+          onDenied: expect.any(Function),
         },
       ),
     );
@@ -5326,7 +5365,11 @@ describe("Set up my project", () => {
           "setup-project",
           BRIEF,
           "agent-lead",
-          { pinnedConversationId: "lead-1" },
+          {
+            pinnedConversationId: "lead-1",
+            onError: expect.any(Function),
+            onDenied: expect.any(Function),
+          },
         );
         expect(error).not.toHaveBeenCalled();
       } else {
@@ -5501,6 +5544,8 @@ describe("Set up my project", () => {
         "agent-lead",
         {
           pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
+          onDenied: expect.any(Function),
         },
       ),
     );
@@ -5630,7 +5675,11 @@ describe("Set up my project", () => {
         "setup-project",
         BRIEF,
         "agent-lead",
-        { pinnedConversationId: "lead-1" },
+        {
+          pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
+          onDenied: expect.any(Function),
+        },
       ),
     );
     expect(send).not.toHaveBeenCalled();
@@ -5669,6 +5718,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
     // The view the viewer chose stays; the Lead's chat doesn't replace it.
@@ -5711,6 +5762,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
     expect(starts).toBe(1);
@@ -5742,6 +5795,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
@@ -5749,10 +5804,155 @@ describe("Set up my project", () => {
     fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
     await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
-    expect(await screen.findByRole("note", { name: "Project mandate" })).toHaveTextContent(
-      "No mandate yet. The team has no instructions.",
+    expect(await screen.findByRole("region", { name: "Project setup" })).toHaveTextContent(
+      "Setup in progress in the Lead’s chat.",
     );
+    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
   });
+
+  it.each([
+    { state: "setup has gone out with no mandate", step: "send", button: null },
+    { state: "a proposal arrives during setup", step: "propose", button: "Review" },
+    { state: "the prompt goes without setup running", step: "add role", button: "Write a mandate" },
+    { state: "the Lead's session ends during setup", step: "end", button: "Write a mandate" },
+    { state: "another session replaces the Lead's", step: "replace", button: "Write a mandate" },
+  ] as const)("shows the right prompt above the board once $state", async ({ step, button }) => {
+    let proposals: Record<string, unknown>[] = [];
+    let roles: Record<string, unknown>[] = [];
+    // The Lead as the roster lists it once setup has gone out, for rows that change its session.
+    let lead: Record<string, unknown> | null = null;
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`)
+          return [200, { items: proposals, next_cursor: null }];
+        if (lead !== null && path === `/v1/projects/${PROJECT_ID}/identities`)
+          return [
+            200,
+            {
+              object: "list",
+              data: [rosterIdentity(lead)],
+              next_cursor: null,
+              router_identity_id: null,
+            },
+          ];
+        return serveRoster(...roles)(method, path) ?? leadChat(method, path);
+      },
+    });
+    const client = renderHome(true);
+
+    const setUp = await screen.findByRole("button", { name: "Set up my project" });
+    if (step === "add role") {
+      // The team grows outside setup, so the prompt goes with no run ever sent.
+      roles = [{ id: "builder", name: "Builder" }];
+      await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
+    } else {
+      fireEvent.click(setUp);
+      await waitFor(() => expect(sendSlashCommand).toHaveBeenCalledOnce());
+      expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+      expect(await screen.findByRole("region", { name: "Project setup" })).toHaveTextContent(
+        "Setup in progress in the Lead’s chat.",
+      );
+      if (step === "propose") {
+        proposals = [{ id: "p1", text: "Ship daily.", source_session_id: "lead-1", updated_at: 1 }];
+        await act(() =>
+          client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+        );
+      }
+      if (step === "end" || step === "replace") {
+        // The run's session is no longer the Lead's live one.
+        lead = {
+          id: "orchestrator",
+          name: "Lead",
+          is_lead: true,
+          router: true,
+          ...(step === "end"
+            ? { active_session_id: "lead-1", active_session: null }
+            : { active_session_id: "lead-2" }),
+        };
+        await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
+      }
+    }
+    if (button === null) {
+      expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Write a mandate" })).toBeNull();
+      return;
+    }
+    const banner = await screen.findByRole("note", { name: "Project mandate" });
+    expect(within(banner).getByRole("button", { name: button })).toBeEnabled();
+    expect(screen.queryByRole("region", { name: "Project setup" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it.each([
+    [
+      "policy denies the skill",
+      ["setup-project"],
+      200,
+      { queued: false, denied: true },
+      { type: "slash_command", data: { name: "setup-project", arguments: BRIEF } },
+    ],
+    [
+      "policy denies the text",
+      [],
+      200,
+      { queued: false, denied: true },
+      {
+        type: "message",
+        data: { content: [{ type: "input_text", text: `/setup-project ${BRIEF}` }] },
+      },
+    ],
+    [
+      // A coded 4xx comes before the server forwards the command, so the runner never got it.
+      "a coded 400 refuses the skill",
+      ["setup-project"],
+      400,
+      { error: { code: "skill_not_found", message: "Skill setup-project is not available" } },
+      { type: "slash_command", data: { name: "setup-project", arguments: BRIEF } },
+    ],
+  ] as const)(
+    "ends the run and offers setup again with its brief when %s",
+    async (_case, skills, status, answer, body) => {
+      const error = vi.spyOn(toast, "error");
+      const roster = serveRoster();
+      const leadChat = serveLeadChat([...skills]);
+      const eventsPath = "/v1/sessions/lead-1/events";
+      const recorded = serve({
+        mandate: "",
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) =>
+          method === "POST" && path === eventsPath
+            ? [status, answer]
+            : (roster(method, path) ?? leadChat(method, path)),
+      });
+      // The real store sends, to a Lead chat whose stream is already live.
+      useChatStore.setState({ send: chat.send, sendSlashCommand: chat.sendSlashCommand });
+      conversationRegistry.acquire("lead-1").setState({ abortController: new AbortController() });
+      queueProjectSetup(PROJECT_ID, { leadSessionId: null, brief: BRIEF });
+      renderHome(true);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+      // The prompt comes back in the Lead's chat once that opens beside the board.
+      const panel = await screen.findByTestId("project-session-panel");
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again."),
+      );
+      const back = await within(panel).findByRole("region", { name: "Set up this project" });
+      expect(screen.queryByRole("region", { name: "Project setup" })).toBeNull();
+      // The retry sends the brief again.
+      fireEvent.click(within(back).getByRole("button", { name: "Set up my project" }));
+      const posts = () =>
+        recorded.filter(({ method, path }) => method === "POST" && path === eventsPath);
+      await waitFor(() => expect(posts()).toHaveLength(2));
+      for (const post of posts()) expect(post.body).toMatchObject(body);
+    },
+  );
 
   it.each([
     ["a project with a mandate", "Ship the board.", []],
@@ -6004,6 +6204,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
   });
@@ -15840,3 +16042,162 @@ describe("Config contents", () => {
   it("hides a manager's refused Config without rereading on navigation", () =>
     checkRules({ level: LEVEL_MANAGE, owner: false }, "refusal"));
 });
+
+it("keeps eight raw search characters outside board rendering until the existing debounce", async () => {
+  const commits = vi.fn();
+  boardProfiler.onRender = commits;
+  const recorded = serve({ owned: true, level: LEVEL_MANAGE });
+  const client = renderHome(true);
+  await screen.findByRole("link", { name: "Fix the login redirect" });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  vi.useFakeTimers();
+  const before = commits.mock.calls.length;
+  const search = screen.getByTestId("project-board-search");
+  const requestsBefore = recorded.length;
+  for (const character of "workflow") {
+    fireEvent.change(search, { target: { value: (search as HTMLInputElement).value + character } });
+    // eslint-disable-next-line no-await-in-loop -- Each keystroke starts its own debounce window.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(25);
+    });
+  }
+  expect(commits.mock.calls.length).toBe(before);
+  expect(recorded).toHaveLength(requestsBefore);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(224);
+  });
+  expect(recorded).toHaveLength(requestsBefore);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(recorded.filter(({ path }) => path.includes("/tickets/search?"))).toEqual([
+    expect.objectContaining({ path: `/v1/projects/${PROJECT_ID}/tickets/search?q=workflow` }),
+  ]);
+  client.clear();
+});
+
+it.each([false, true])(
+  "guards request timing for search, lanes and hidden refreshes (Kind: %s)",
+  async (kind) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
+    const started = Date.now();
+    identity.owner = "owner@example.com";
+    const log: { at: number; endpoint: string }[] = [];
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      extraSettings: () => ({
+        ticket_filters: true,
+        ticket_filter_groups: kind ? ["owner", "kind"] : ["owner"],
+        ticket_action_filters: { needs: ["input", "you"], unknown_counts: true },
+        ...(kind
+          ? { work_rules: { format: 3, approvals: [], kinds: [{ id: "bug", name: "Defect" }] } }
+          : {}),
+      }),
+      override: (method, path, _body, url) => {
+        if (method === "GET" && (path.includes("/tickets") || path.endsWith("/read-state")))
+          log.push({ at: Date.now() - started, endpoint: path.split(PROJECT_ID)[1] + url.search });
+        if (kind && path.endsWith("/tickets/counts"))
+          return [
+            200,
+            {
+              group: "kind",
+              lanes: [
+                {
+                  value: "bug",
+                  stages: [
+                    { id: "open", count: 1, more: false },
+                    { id: "done", count: 0, more: false },
+                  ],
+                },
+              ],
+            },
+          ];
+        if (kind && path.endsWith("/tickets") && url.searchParams.has("kind"))
+          return [
+            200,
+            {
+              group: "kind",
+              value: "bug",
+              data:
+                url.searchParams.get("stage_id") === "open"
+                  ? [ticket({ labels: [{ key: "kind", value: "bug" }] })]
+                  : [],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    const client = renderHome(true, kind ? "/projects/Payments?kind=bug" : "/projects/Payments");
+    // Let query notifications commit between steps on both supported React versions.
+    for (let elapsed = 0; elapsed < 1000; elapsed += 100) {
+      // eslint-disable-next-line no-await-in-loop -- Each step lets React commit the next query.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+    }
+    expect(screen.getByRole("link", { name: "Fix the login redirect" })).toBeInTheDocument();
+    const refreshAt = log.find(({ endpoint }) => endpoint.startsWith("/tickets?"))!.at + 30_000;
+    log.length = 0;
+    const search = screen.getByTestId("project-board-search") as HTMLInputElement;
+    for (const character of "workflow") {
+      fireEvent.change(search, { target: { value: search.value + character } });
+      // eslint-disable-next-line no-await-in-loop -- Each keystroke starts its own debounce window.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(25);
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(224);
+    });
+    expect(log).toEqual([]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(
+      log
+        .map(({ at, endpoint }) => ({ at, endpoint }))
+        .sort((a, b) => a.endpoint.localeCompare(b.endpoint)),
+    ).toEqual([
+      { at: 1425, endpoint: "/tickets/search?q=workflow" },
+      { at: 1425, endpoint: "/tickets/summary?q=workflow" },
+    ]);
+    fireEvent.change(search, { target: { value: "" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    log.length = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(refreshAt - 1426);
+    });
+    expect(log).toEqual([]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    const tick = [
+      ...(kind ? [] : ["/read-state?stage_id=done&limit=50", "/read-state?stage_id=open&limit=50"]),
+      `/tickets?stage_id=done&limit=50${kind ? "&kind=bug" : ""}`,
+      `/tickets?stage_id=open&limit=50${kind ? "&kind=bug" : ""}`,
+      kind ? "/tickets/counts?group=kind&value=bug" : "/tickets/summary",
+    ].sort();
+    expect(log.map(({ endpoint }) => endpoint).sort()).toEqual(tick);
+    expect(log.every(({ at }) => at === refreshAt)).toBe(true);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    fireEvent(document, new Event("visibilitychange"));
+    log.length = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(31_000);
+    });
+    expect(log).toEqual([]);
+    visibility.mockReturnValue("visible");
+    await act(async () => {
+      fireEvent(document, new Event("visibilitychange"));
+    });
+    expect(log.map(({ endpoint }) => endpoint).sort()).toEqual(tick);
+    expect(log.every(({ at }) => at === refreshAt + 31_000)).toBe(true);
+    client.clear();
+  },
+);

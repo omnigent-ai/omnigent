@@ -11,6 +11,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ConnectionRow, ConnectionList, ConnectionListState } from "./ConnectionRow";
+import { ReplySettingsSection } from "./ReplySettingsFields";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
@@ -20,6 +21,7 @@ import {
   linkSlackChannel,
   listSlackLinks,
   repairSlackManager,
+  saveSlackReplySettings,
   setSlackWatcherPaused,
   unlinkSlackChannel,
   writeErrorMessage,
@@ -99,24 +101,32 @@ function RepairNotice({ recovery }: { recovery: SlackManagerRecovery }) {
 export function FactorySlackLinksSettings({
   projectId,
   canManage,
+  selectedId,
 }: {
   projectId: string;
   canManage: boolean;
+  selectedId?: string;
 }) {
   const info = useServerInfo();
   const sharedFactoryOn = useFactoryFeature();
   const featureOn = canManage ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
   return featureOn ? (
-    <ProjectSlackLinksSettings projectId={projectId} canManage={canManage} />
+    <ProjectSlackLinksSettings
+      projectId={projectId}
+      canManage={canManage}
+      selectedId={selectedId}
+    />
   ) : null;
 }
 
 function ProjectSlackLinksSettings({
   projectId,
   canManage,
+  selectedId,
 }: {
   projectId: string;
   canManage: boolean;
+  selectedId?: string;
 }) {
   const settings = useQuery({
     queryKey: factoryKeys.optIn(projectId),
@@ -139,15 +149,23 @@ function ProjectSlackLinksSettings({
       </p>
     );
   }
-  return <EnabledSlackLinksSettings projectId={projectId} canManage={canManage} />;
+  return (
+    <EnabledSlackLinksSettings
+      projectId={projectId}
+      canManage={canManage}
+      selectedId={selectedId}
+    />
+  );
 }
 
 function EnabledSlackLinksSettings({
   projectId,
   canManage,
+  selectedId,
 }: {
   projectId: string;
   canManage: boolean;
+  selectedId?: string;
 }) {
   const queryClient = useQueryClient();
   const linksKey = factoryKeys.slackLinks(projectId);
@@ -257,6 +275,7 @@ function EnabledSlackLinksSettings({
         </p>
       )}
       <ConnectionList
+        selectedId={selectedId}
         query={links}
         label="Slack connections"
         rows={currentLinks.map((current) => {
@@ -327,6 +346,13 @@ function EnabledSlackLinksSettings({
                   Open watcher
                 </Link>
               )}
+              <ReplySettingsSection
+                row={current}
+                editable={canManage}
+                label={label}
+                queryKey={linksKey}
+                save={(settings) => saveSlackReplySettings(projectId, current.id, settings)}
+              />
             </ConnectionRow>
           );
         })}
