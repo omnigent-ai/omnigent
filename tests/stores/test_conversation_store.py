@@ -11539,14 +11539,16 @@ def test_pending_count_period_uses_one_update(
 
 @pytest.mark.parametrize("known_column", [False, True])
 @pytest.mark.parametrize("failure", ["clear_dbapi", "clear_wrapper", "both"])
+@pytest.mark.parametrize("repair_count", [0, 1])
 def test_pending_count_zero_write_failure_does_not_cache_column_absence(
     conversation_store: SqlAlchemyConversationStore,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     known_column: bool,
     failure: str,
+    repair_count: int,
 ) -> None:
-    """A failed clear preserves counts and cache state; the next zero retries clearing."""
+    """Any later off-path write repairs a failed clear before a new period starts."""
     from omnigent.stores.conversation_store import sqlalchemy_store
     from tests.factory._beta_helpers import FakeClock
 
@@ -11589,13 +11591,22 @@ def test_pending_count_zero_write_failure_does_not_cache_column_absence(
         int(clock()),
     )
 
+    clock.now += 3600
     with recorded_statements(db_uri, own_work_only=True) as statements:
-        store.set_pending_elicitation_count(session_id, 0)
+        store.set_pending_elicitation_count(session_id, repair_count)
     updates = [sql for sql in statements if sql.lstrip().upper().startswith("UPDATE ")]
-    assert len(updates) == 1 and "pending_elicitation_since" in updates[0], statements
+    assert len(updates) == 1, statements
     saved = reader.get_conversation(session_id, factory_pending_period=True)
     assert saved is not None
-    assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (0, None)
+    assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (
+        repair_count,
+        None,
+    )
+    assert "pending_elicitation_since" in updates[0], statements
+    store.factory_pending_periods_enabled = lambda: True
+    store.set_pending_elicitation_count(session_id, 1)
+    reopened = reader.get_conversation(session_id, factory_pending_period=True)
+    assert reopened is not None and reopened.pending_elicitation_since == int(clock())
 
 
 def test_pending_count_cold_factory_off_zero_statement_budget(
@@ -12985,7 +12996,7 @@ def test_get_item_returns_the_persisted_item_or_none(
     conversation_store: SqlAlchemyConversationStore,
     reject_ambiguous: bool,
 ) -> None:
-    """``get_item`` is the point lookup the native mirror path uses to spot a retry."""
+    """Item reads distinguish duplicate ids while bounded existence reads accept them."""
     from sqlalchemy.exc import MultipleResultsFound
 
     from omnigent.db.db_models import SqlConversationItem, current_workspace_id
@@ -13035,6 +13046,11 @@ def test_get_item_returns_the_persisted_item_or_none(
         values = {column.key: getattr(row, column.key) for column in row.__table__.columns}
         values["created_at"] += 1
         session.add(SqlConversationItem(**values))
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        assert conversation_store.has_item(conv.id, stable) is True
+    [item_read] = [sql for sql in statements if "FROM conversation_items" in sql]
+    assert "LIMIT" in item_read and "conversation_items.data" not in item_read
+    assert conversation_store.has_item(conv.id, "ef" * 16) is False
     if reject_ambiguous:
         assert conversation_store.get_item(conv.id, stable, reject_ambiguous=True) is None
     else:

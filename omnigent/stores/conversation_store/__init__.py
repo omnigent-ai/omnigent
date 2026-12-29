@@ -1702,6 +1702,10 @@ class ConversationStore(ABC):
         """
         ...
 
+    def has_item(self, conversation_id: str, item_id: str) -> bool:
+        """Whether any persisted item matches the conversation and item id."""
+        return self.get_item(conversation_id, item_id) is not None
+
     @abstractmethod
     def get_item(
         self, conversation_id: str, item_id: str, *, reject_ambiguous: bool = False
@@ -2906,6 +2910,7 @@ class ConversationStore(ABC):
         replica's session list shows parked approvals. Must NOT bump
         ``updated_at``. Maintain the continuous nonzero-count period's start
         in the same write; overlapping prompts share a session period.
+        While tracking is off, attempt to clear the saved start on every write.
 
         :param conversation_id: Session/conversation identifier.
         :param count: Outstanding elicitations, ``>= 0``.

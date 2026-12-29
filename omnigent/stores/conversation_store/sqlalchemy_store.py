@@ -6182,6 +6182,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
 
+    def has_item(self, conversation_id: str, item_id: str) -> bool:
+        with self._conv_session("has_item") as session:
+            return (
+                session.scalar(
+                    select(literal(1))
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == conversation_id,
+                        SqlConversationItem.id == item_id,
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+
     def get_item(
         self, conversation_id: str, item_id: str, *, reject_ambiguous: bool = False
     ) -> ConversationItem | None:
@@ -9268,9 +9283,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         pending_periods_enabled = self._pending_periods_on()
         clears_pending_period = (
-            not pending_periods_enabled
-            and count <= 0
-            and self._pending_elicitation_since_exists is not False
+            not pending_periods_enabled and self._pending_elicitation_since_exists is not False
         )
         if pending_periods_enabled:
             now = now_epoch()
@@ -9315,7 +9328,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise
             if isinstance(exc, DBAPIError) and _is_missing_pending_elicitation_since(exc):
                 self._pending_elicitation_since_exists = False
-            # Keep count-only writes working; the next zero repairs a transiently missed clear.
+            # The next off-path write repairs a missed clear before an old start can be reused.
             statement = (
                 update(SqlConversationMetadata)
                 .where(*conditions)

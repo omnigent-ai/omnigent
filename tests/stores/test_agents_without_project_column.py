@@ -7,7 +7,7 @@ store method, the conversation store paths that write agent rows, and the agent 
 bundle routes against a database migrated only to the revision before the column.
 The database would reject a statement that names the column, and a listener also
 checks that no statement on ``agents`` mentions it. The same database also lacks
-``pending_elicitation_since``. For that column, at most one rejected zero-count UPDATE
+``pending_elicitation_since``. For that column, at most one rejected UPDATE
 per store instance names the column; no other statement does.
 """
 
@@ -94,7 +94,7 @@ def no_column_db_uri(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
 @pytest.fixture
 def statements(no_column_db_uri: str) -> Iterator[list[str]]:
-    """Allow only a store's first rejected zero-count UPDATE to name the period column."""
+    """Allow only a store's first rejected UPDATE to name the period column."""
     engine = get_or_create_engine(no_column_db_uri)
     rejected: list[str] = []
 
@@ -102,9 +102,6 @@ def statements(no_column_db_uri: str) -> Iterator[list[str]]:
         statement = context.statement
         if statement and "pending_elicitation_since" in statement:
             assert statement.lstrip().upper().startswith("UPDATE ")
-            assert (
-                context.execution_context.compiled_parameters[0]["pending_elicitation_count"] == 0
-            )
             rejected.append(statement)
 
     sa.event.listen(engine, "handle_error", record_rejection)
