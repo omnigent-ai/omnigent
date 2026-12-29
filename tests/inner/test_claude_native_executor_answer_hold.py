@@ -530,12 +530,7 @@ def _add_directory_prompt() -> ClaudeAddDirectoryPrompt:
 async def test_an_add_directory_question_says_once_that_the_message_waits_for_the_answer(
     pane: _Pane, tmp_path: Path
 ) -> None:
-    """
-    The chat says what Claude Code asks and which choices answer it, then the message goes.
-
-    On main the turn held silently, or failed at once when the question surfaced
-    as an overlay.
-    """
+    """The chat says what Claude Code asks and which choices answer it, then the message goes."""
     pane.refusals = [_add_directory_prompt(), _add_directory_prompt()]
     pane.pending_polls = 0
     pane.dialog_polls = 2

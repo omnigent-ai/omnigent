@@ -175,7 +175,6 @@ def test_a_settings_warning_is_still_dismissed(
     [
         pytest.param(_SETTINGS_ERROR, id="settings-error"),
         pytest.param(_FOLDER_TRUST, id="folder-trust"),
-        pytest.param(_ADDED_DIRECTORY_TRUST, id="added-directory-trust"),
         pytest.param(_short_trust_prompt("folder"), id="short-folder-trust"),
         pytest.param(_short_trust_prompt("repository"), id="repository-trust"),
     ],
@@ -198,7 +197,7 @@ def test_a_message_behind_such_a_dialog_is_reported_not_escaped(
 
     assert sent == []
     # Only the add-directory question gets its own guidance.
-    assert isinstance(refused.value, ClaudeAddDirectoryPrompt) is (pane is _ADDED_DIRECTORY_TRUST)
+    assert not isinstance(refused.value, ClaudeAddDirectoryPrompt)
 
 
 def test_a_settings_command_behind_such_a_dialog_is_refused_without_a_key(
@@ -259,7 +258,7 @@ def test_escape_quits_claude(pane: str, expected: bool) -> None:
             "/tmp/omnigent-1000/claude-native/0123456789abcdef0123456789abcdef/agent-skills",
             ("No, exit", "Yes, add it"),
             'sent once you answer, unless "No, exit" quits Claude Code.',
-            id="exit",
+            id="added-directory-trust",
         ),
     ],
 )
