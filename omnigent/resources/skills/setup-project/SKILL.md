@@ -167,12 +167,15 @@ enough. If their change leaves the plan unclear, confirm it first.
 
 When work is moving from another queue, the plan also says how it comes over:
 
-- **Jira, Linear, GitHub or PagerDuty:** a watcher the owner adds in the
-  board's **Connections** menu, which files new items as tickets.
-- **Another queue or factory:** a one-time import, where you file each open item
-  straight into the stage it belongs in. If the old queue keeps running, add a
-  sync automation in **Continue one session** mode, every 10 to 30 minutes, that
-  files new items and moves or closes their tickets as the source changes.
+- **Open items, from any source:** a one-time import, where you file each chosen
+  open item straight into the stage it belongs in.
+- **New items from Jira, Linear, GitHub or PagerDuty:** a watcher the owner adds
+  in the board's **Connections** menu. It files only items created after it
+  starts, so it doesn't replace the import.
+- **New items from another queue or factory:** if the old queue keeps running,
+  add a sync automation in **Continue one session** mode, every 10 to 30
+  minutes, that files new items and moves or closes their tickets as the source
+  changes.
 - Either way, you hand out the work from then on, so the old dispatcher stops.
 
 Name the limits in a line: you need read access to the old queue, the sync runs
@@ -211,7 +214,8 @@ roles they confirmed, yourself:
 - Keep each role's id from the reply, or read them again with
   `omnigent_factory__identity_list`.
 - **Moving work:** run an agreed import yourself, filing each open item once
-  with its source link, after searching the board for that link. Create an
+  with its source link in the ticket description, after searching the board for
+  that link. Create an
   agreed sync automation with `sys_scheduled_task_create`. A Connections watcher
   is the owner's to add; the summary says where.
 

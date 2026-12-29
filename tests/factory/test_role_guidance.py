@@ -156,15 +156,17 @@ def test_setup_asks_about_moving_work_and_plans_a_watcher_or_an_import() -> None
     assert "which items come over and which side is the source of truth" in ask
     plan = _flat(skill.split("## 4. Suggest the team\n", 1)[1].split("## 5.", 1)[0])
     for required in (
-        "**Jira, Linear, GitHub or PagerDuty:** a watcher the owner adds in the board's "
-        "**Connections** menu",
-        "a one-time import",
+        "**Open items, from any source:** a one-time import",
+        "**New items from Jira, Linear, GitHub or PagerDuty:** a watcher the owner adds in "
+        "the board's **Connections** menu",
+        "so it doesn't replace the import",
         "a sync automation in **Continue one session** mode, every 10 to 30 minutes",
         "the old dispatcher stops",
         "the sync runs one way",
     ):
         assert required in plan
     setup = _flat(skill.split("## 5. Set up the stages and team\n", 1)[1].split("## 6.", 1)[0])
+    assert "with its source link in the ticket description" in setup
     assert "Create an agreed sync automation with `sys_scheduled_task_create`" in setup
     lead = _flat(LEAD_SKILL)
     assert "run its import yourself and file each open item only once" in lead
