@@ -185,10 +185,10 @@ def start_rule_watcher(
 ) -> ConnectionRule:
     """Give *rule* its one watcher; a retried or concurrent start finishes the same one.
 
-    The task id is reserved on the rule before the task is created, so every start of the
-    rule creates that task, and a start that stopped partway is finished by the next.
+    As Slack's start does, the rule records the task, with a start marker, before creating
+    it, so its connection owns the task from the start, and the next start finishes it.
     """
-    if rule.manager_task_id is not None:
+    if rule.manager_operation is None and rule.manager_task_id is not None:
         _resume_paused_watcher(factory, rule)
         return rule
     configuration = _configuration(rule)
@@ -203,7 +203,9 @@ def start_rule_watcher(
             user_id=scheduled_task_owner_id(project.user_id), name=name
         )
         operation = {"start_task_id": task_id, "started_at": int(factory.beta.now())}
-        reserving = replace(rule, manager_operation=operation, revision=rule.revision + 1)
+        reserving = replace(
+            rule, manager_task_id=task_id, manager_operation=operation, revision=rule.revision + 1
+        )
         try:
             _put_watcher(rules, reserving, rule)
             rule = reserving
@@ -212,7 +214,7 @@ def start_rule_watcher(
             # A concurrent start reserved first; finish its watcher instead.
             current = rules.get(rule.project_id, rule.id)
             reserved = _reserved_task(current) if current is not None else None
-            if current is not None and current.manager_task_id is not None:
+            if current is not None and not current.manager_operation and current.manager_task_id:
                 return current
             if current is None or reserved is None:
                 raise _changed() from None
@@ -231,7 +233,7 @@ def start_rule_watcher(
     if not watcher_matches(
         task, WatcherTarget(rule.project_id, rule.id, "connection_rule"), canonical=configuration
     ):
-        # Until the rule records it, the reserved task is the server's: undo an edit made since.
+        # Until its start finishes, the task is the server's: undo an edit made while unlocked.
         restore = {name: value for name, value in configuration.items() if name != "kind"}
         task = tasks.update(task_id, project_id=None, **restore) or task
     if task.session_id is None:
@@ -243,7 +245,7 @@ def start_rule_watcher(
         _put_watcher(rules, started, rule)
     except BetaRevisionConflictError:
         current = rules.get(rule.project_id, rule.id)
-        if current is None or current.manager_task_id != task_id:
+        if current is None or current.manager_task_id != task_id or current.manager_operation:
             raise _changed() from None
         return current
     return started

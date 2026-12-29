@@ -26,7 +26,7 @@ from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_beta import ALICE, BOB
-from tests.server.test_factory_beta_slack_link import _features
+from tests.server.test_factory_beta_slack_link import _features, _mount_automations
 from tests.server.test_factory_beta_slack_link import make as make
 
 REPOSITORY_ID = 1296269
@@ -162,7 +162,7 @@ async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
         await save(client, project, _body())
     [partial] = rules.list_by_project(project).items
     reserved = rule_watcher._reserved_task(partial)
-    assert reserved is not None and partial.manager_task_id is None
+    assert reserved is not None and partial.manager_task_id == reserved
     # The next stops after the task is created; the Owner then edits that reserved task.
     prepare = factory.slack_manager_create_session
     monkeypatch.setattr(factory, "slack_manager_create_session", None)
@@ -170,6 +170,14 @@ async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
     monkeypatch.setattr(factory, "slack_manager_create_session", prepare)
     stored = tasks.get(reserved)
     assert stored is not None and stored.session_id is None
+    # The rule records its task first, so Automations refuses to delete it mid-start.
+    _mount_automations(app)
+    owner = {"X-Forwarded-Email": ALICE}
+    refused = await client.delete(f"/v1/scheduled-tasks/{reserved}", headers=owner)
+    assert refused.status_code == 409, refused.text
+    path = f"/v1/projects/{project}/connections/rules/{partial.id}"
+    view = await client.get(path, headers=owner)
+    assert view.json()["health"]["state"] == "starting", view.text
     tasks.update(reserved, rrule="FREQ=MINUTELY;INTERVAL=5")
     # A retry restores and finishes the reserved watcher, and later ones change nothing.
     for _ in range(2):

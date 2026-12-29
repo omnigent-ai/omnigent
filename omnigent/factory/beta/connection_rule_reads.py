@@ -217,6 +217,9 @@ def _views(
             expected_agent=project_agent,
             can_manage=can_manage,
         )
+        if rule.manager_operation is not None and health.state == "needs_repair":
+            # A start in progress, or one its same-key retry finishes, isn't broken.
+            health = WatcherHealth("starting")
         result.append(rule_view(rule, health, can_manage=can_manage, factory=factory))
     return result
 
