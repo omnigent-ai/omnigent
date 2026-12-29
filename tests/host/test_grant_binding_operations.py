@@ -18,7 +18,12 @@ from omnigent.host.grant_binding import (
     LocalGrantTarget,
 )
 from omnigent.host.local_network_control import LocalNetworkControlProvider
-from omnigent.host.network_control import HttpNetworkDestination, NetworkControlLaunch
+from omnigent.host.network_control import (
+    HttpNetworkDestination,
+    NetworkControlCapabilities,
+    NetworkControlLaunch,
+    change_confirmed,
+)
 from omnigent.inner import tcp_egress_wire
 from omnigent.inner.egress.grants import SandboxNetworkGrants
 from omnigent.inner.egress.rules import parse_rules
@@ -261,6 +266,250 @@ async def test_duplicate_delivery_to_one_live_owner_never_mutates_twice(real_lau
     with pytest.raises(GrantBindingError, match="expired_grant"):
         state.adapter.apply_sandbox_network_change(state.intent, state.binding)
     assert not await state.allowed()
+
+
+@pytest.mark.parametrize("difference", ["expiration", "operation"])
+async def test_notification_retry_requires_the_entire_provider_command(
+    real_launch, monkeypatch, difference
+):
+    state = real_launch
+    grants = state.owned.grants
+    original = state.binding.change
+    writes, notifications = [], []
+    grant, revoke, notify = grants.grant, grants.revoke, grants._on_change
+
+    def counted_grant(*args, **kwargs):
+        writes.append("grant")
+        return grant(*args, **kwargs)
+
+    def counted_revoke(*args, **kwargs):
+        writes.append("revoke")
+        return revoke(*args, **kwargs)
+
+    def failed_notification():
+        notifications.append("failed")
+        raise RuntimeError("notification response lost")
+
+    def delivered_notification():
+        notifications.append("delivered")
+        notify()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(grants, "grant", counted_grant)
+        patch.setattr(grants, "revoke", counted_revoke)
+        patch.setattr(grants, "_on_change", failed_notification)
+        result = (
+            await asyncio.to_thread(state.apply) if state.mode == "named-tcp" else state.apply()
+        )
+        assert result is None
+        applied = grants.inspect(state.target.destination.host, state.target.destination.port)
+        assert applied.version == 1 and applied.expires_at == original.expires_at
+        assert state.store.record.last_acknowledged_version == 0
+        candidate = replace(
+            original, expires_at=original.expires_at - 1 if difference == "expiration" else None
+        )
+        result = (
+            await asyncio.to_thread(state.provider.change, candidate)
+            if state.mode == "named-tcp"
+            else state.provider.change(candidate)
+        )
+        assert result is None
+        assert notifications == ["failed", "failed"]
+        assert writes == ["grant", "grant" if difference == "expiration" else "revoke"]
+        assert (
+            grants.inspect(state.target.destination.host, state.target.destination.port) == applied
+        )
+        inspections = _count_inspections(patch, state.provider)
+        # The adapter retries by inspection; it cannot resend even an exact mutation.
+        assert state.apply(retry=True) is None
+        assert notifications == ["failed", "failed"] and len(writes) == 2
+        assert len(inspections) == 1
+        inspections.clear()
+        patch.setattr(grants, "_on_change", delivered_notification)
+        observed = (
+            await asyncio.to_thread(state.provider.change, original)
+            if state.mode == "named-tcp"
+            else state.provider.change(original)
+        )
+        assert change_confirmed(original, observed) and not change_confirmed(candidate, observed)
+        assert notifications == ["failed", "failed", "delivered"] and len(writes) == 2
+        assert observed.last_change == original and observed.grant == applied
+        assert state.store.record.last_acknowledged_version == 0
+        assert len(inspections) == 1
+        inspections.clear()
+        assert state.apply(retry=True).confirmation == "confirmed"
+        assert state.store.record.last_acknowledged_version == 1
+        assert len(inspections) == 1
+        assert len(writes) == 2 and len(notifications) == 3
+        assert state.binding.change.expires_at == original.expires_at
+
+
+async def test_failed_candidate_claim_preserves_both_owners_until_explicit_retirement(real_launch):
+    state = real_launch
+    applied = await asyncio.to_thread(state.apply) if state.mode == "named-tcp" else state.apply()
+    assert applied.confirmation == "confirmed"
+    candidate = await state.create("candidate")
+    candidate_launch = replace(state.target.host_launch, session_id="candidate-session")
+    candidate_owner = LocalNetworkControlProvider(clock=lambda: state.reading[0].monotonic)
+    enforcement = {state.mode.replace("-", "_"): candidate.enforcement}
+    destination = state.target.destination
+    original = state.owned.grants.inspect(destination.host, destination.port)
+    try:
+        if state.mode == "named-tcp":
+            await asyncio.to_thread(candidate_owner.bind, candidate_launch, **enforcement)
+        else:
+            candidate_owner.bind(candidate_launch, **enforcement)
+        before = candidate_owner.inspect(candidate_launch, destination)
+        with pytest.raises(ValueError, match="already controlled"):
+            if state.mode == "named-tcp":
+                await asyncio.to_thread(state.provider.bind, candidate_launch, **enforcement)
+            else:
+                state.provider.bind(candidate_launch, **enforcement)
+        assert state.owned.grants.inspect(destination.host, destination.port) == original
+        assert candidate_owner.inspect(candidate_launch, destination).grant == before.grant
+        expected = NetworkControlCapabilities(
+            http=state.mode == "http", named_tcp=state.mode == "named-tcp"
+        )
+        assert candidate_owner.capabilities(candidate_launch) == expected
+        assert state.provider.capabilities(state.target.host_launch) == expected
+        assert state.provider.inspect(candidate_launch, destination) is None
+        assert candidate_owner.inspect(state.target.host_launch, destination) is None
+        assert await state.allowed() and not await state.allowed(candidate.enforcement)
+        state.adapter.retire()
+        assert state.owned.grants.allows(destination.host, destination.port)
+        # Retirement is the owner's decision, independent of claiming the candidate.
+        if state.mode == "named-tcp":
+            await asyncio.to_thread(state.provider.close)
+        else:
+            state.provider.close()
+        assert state.owned.grants.inspect(destination.host, destination.port).closed
+        assert (
+            state.provider.capabilities(state.target.host_launch) == NetworkControlCapabilities()
+        )
+        assert candidate_owner.inspect(candidate_launch, destination).grant == before.grant
+        with pytest.raises(GrantBindingError, match="retired_binding"):
+            state.adapter.bind(state.intent)
+        assert not await state.allowed()
+    finally:
+        if state.mode == "named-tcp":
+            await asyncio.to_thread(candidate_owner.close)
+        else:
+            candidate_owner.close()
+
+
+@pytest.mark.parametrize("same_deadline", [False, True], ids=["different-command", "same-command"])
+async def test_competing_grant_identity_does_not_create_an_independent_provider_lease(
+    real_launch, monkeypatch, same_deadline
+):
+    state = real_launch
+    applied = await asyncio.to_thread(state.apply) if state.mode == "named-tcp" else state.apply()
+    assert applied.confirmation == "confirmed"
+    destination = state.target.destination
+    before = state.owned.grants.inspect(destination.host, destination.port)
+    competitor_intent = replace(
+        state.intent,
+        key=replace(state.intent.key, grant_id="competing-grant"),
+        operation_id="competing-approval",
+        request_id="competing-request",
+        expires_at=state.intent.expires_at - timedelta(seconds=0 if same_deadline else 1),
+    )
+    competitor = LaunchGrantAdapter(
+        LocalGrantTarget(competitor_intent.key, state.target, "sandbox", before.generation, 60),
+        state.provider,
+        LaunchClock(state.reading[0], 0, 160, project_clock_bound_us=0),
+        lambda: state.reading[0],
+    )
+    binding = competitor.bind(competitor_intent)
+    assert competitor_intent.key != state.intent.key
+    assert (binding.change == state.binding.change) is same_deadline
+    writes = []
+    grant = state.owned.grants.grant
+
+    def counted(*args, **kwargs):
+        writes.append(kwargs)
+        return grant(*args, **kwargs)
+
+    monkeypatch.setattr(state.owned.grants, "grant", counted)
+    observed = (
+        await asyncio.to_thread(
+            competitor.apply_sandbox_network_change, competitor_intent, binding
+        )
+        if state.mode == "named-tcp"
+        else competitor.apply_sandbox_network_change(competitor_intent, binding)
+    )
+    assert (observed is not None) is same_deadline
+    assert len(writes) == (0 if same_deadline else 1)
+    assert state.owned.grants.inspect(destination.host, destination.port) == before
+    withdrawal = _commit_withdrawal(state, "withdraw-shared-destination")
+    closed = (
+        await asyncio.to_thread(_deliver_withdrawal, state, withdrawal)
+        if state.mode == "named-tcp"
+        else _deliver_withdrawal(state, withdrawal)
+    )
+    assert closed.confirmation == "confirmed"
+    assert not await state.allowed()
+    assert competitor.inspect_sandbox_network_change(competitor_intent, binding).grant.version == 2
+    assert competitor.apply_sandbox_network_change(competitor_intent, binding) is None
+    assert state.binding.change.expires_at == before.expires_at
+    competitor.retire()
+
+
+@pytest.mark.parametrize("finish", ["withdraw", "expiry"])
+async def test_denied_renewal_preserves_real_original_deadline_and_withdrawal(
+    real_launch, monkeypatch, finish
+):
+    state = real_launch
+    applied = await asyncio.to_thread(state.apply) if state.mode == "named-tcp" else state.apply()
+    assert applied.confirmation == "confirmed"
+    original = state.store.record
+    deadline = state.binding.change.expires_at
+    state.advance(1)
+    requester = state.store.current.requester
+    renewal = replace(
+        original.request,
+        request_id="renewal",
+        previous_request_id=original.request.request_id,
+        requested_at=state.reading[0].wall,
+        expires_at=original.request.expires_at + timedelta(seconds=1),
+        expected_version=original.last_acknowledged_version,
+    )
+    monkeypatch.setattr(
+        state.owned.grants, "grant", lambda *args, **kwargs: pytest.fail("denial renewed access")
+    )
+    state.operations.execute(
+        authenticated(requester),
+        command(state.store, requester, "request", "renew-request", renewal),
+    )
+    denial = command(state.store, state.reviewer, "deny", "renew-denial")
+    assert state.operations.execute(authenticated(state.reviewer), denial).status == "approved"
+    assert state.store.record.request == original.request
+    assert state.store.record.intent == state.store.record.approval_intent == state.intent
+    assert state.store.record.actual_expires_at == original.actual_expires_at
+    assert state.store.record.last_acknowledged_version == 1
+    observed = state.adapter.inspect_sandbox_network_change(state.intent, state.binding)
+    assert observed.grant.version == 1 and observed.grant.expires_at == deadline
+    assert state.operations.inspect(
+        authenticated(state.reviewer), state.intent.key, state.binding, observed
+    ).effective
+    if finish == "withdraw":
+        withdrawal = _commit_withdrawal(state, "withdraw-original")
+        assert withdrawal.request_id == original.request.request_id
+        assert withdrawal.expected_version == 1
+        receipt = (
+            await asyncio.to_thread(_deliver_withdrawal, state, withdrawal)
+            if state.mode == "named-tcp"
+            else _deliver_withdrawal(state, withdrawal)
+        )
+        assert receipt.confirmation == "confirmed"
+    else:
+        state.advance(deadline - state.reading[0].monotonic)
+        expired = state.adapter.inspect_sandbox_network_change(state.intent, state.binding)
+        assert expired.grant.version == 2 and expired.grant.expires_at is None
+        assert not state.operations.inspect(
+            authenticated(state.reviewer), state.intent.key, state.binding, expired
+        ).effective
+    assert not await state.allowed()
+    assert state.binding.change.expires_at == deadline
 
 
 @pytest.mark.parametrize("provider_limit", [29.75, 60], ids=["capped", "aligned"])

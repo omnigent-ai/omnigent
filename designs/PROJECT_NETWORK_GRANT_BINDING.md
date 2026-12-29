@@ -129,6 +129,21 @@ lifetimes. An observed provider replacement also retires it. Correlation expiry
 fences grants while retaining the exact withdrawal history until launch retirement.
 No timer or registry retains adapters.
 
+A failed candidate claim leaves both the original controller and the candidate's
+existing controller intact. It does not retire the original launch. If the trusted
+owner has retired that launch, it must retire its adapter and close the old provider
+independently of candidate claim success; retiring the adapter alone does not close
+enforcement. A successful replacement still requires a fresh, unclaimed generation.
+
+The provider owns one approval per destination. Distinct project grant IDs are not
+independent provider lease IDs: identical host commands alias the same approval,
+while a different deadline at the old version fails its conditional write. The
+trusted launch owner must retain one grant lineage for that provider destination.
+This adapter supplies no cross-lineage registry or per-approval control. Independent
+temporary approvals and nonexpiring baseline rules keep their existing semantics.
+An unapproved or denied renewal never changes the original provider deadline; the
+original approved request remains withdrawable at its acknowledged version.
+
 No reply is cached as success. The first delivery invokes `change` once and uses
 only that returned observation. Every subsequent delivery of the operation invokes
 `inspect` once, including after an exception or lost reply, and cannot mutate.
@@ -138,6 +153,12 @@ Provider-internal grant snapshots are distinct from that one explicit inspection
 A lost reply, timeout, unsupported provider, unknown closure state or mismatched
 version leaves confirmation pending. A later authorized explicit inspection may
 resolve an exact accepted change; a command never applied stays pending.
+After a failed lifecycle notification, a direct provider retry of the entire
+accepted command may resend that notification without another grant mutation.
+An adapter retry only inspects; it cannot repair notification delivery by resending
+the mutation. Same-version commands with a different expiration or grant/revoke
+operation are not exact retries. Rejected conditional writes can still notify the
+enforcement owner, so writer-attempt counts distinguish them from exact retries.
 Temporary overlapping grants remain finite access and cannot confirm revocation;
 separately authorized, nonexpiring baseline access remains distinct under the existing confirmation
 contract. The adapter does not merge or synthesize effective-access evidence.
@@ -205,6 +226,21 @@ approval reaches the owner. They do not overwrite project versions. A stale
 withdrawal fails, the adapter supplies real proof, and one newly authorized
 conditional withdrawal closes the gate before its deadline. Held HTTP and TCP
 streams prove that closure stays unconfirmed while actual retirement is pending.
+
+## Local execution limits
+
+HTTP provider calls belong on the proxy's serving loop. TCP mutations and teardown
+can wait for the broker condition and must run off the host event loop; a launch
+owner must also bound listener cleanup. The TCP admission callback uses a try-lock
+on grant state to avoid opposite lock-order waits. Contention fails closed and can
+tear down otherwise authorized optional traffic; it is not a reliable revocation
+receipt or a guarantee against connection disruption.
+
+HTTP closure tracking requires a supported transport close-waiter. Unsupported
+waiters retain unknown closure for the destination and emit a debug traceback per
+tracking attempt. Retained unknown state is bounded, but enabled debug output can
+still incur formatting and logging cost on each attempt. No polling or recovery
+loop is added by this adapter.
 
 ## Remaining integration boundaries
 
