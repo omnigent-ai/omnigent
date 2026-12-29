@@ -146,29 +146,19 @@ def _evidence(at: float, code: int = 1006) -> DisconnectEvidence:
     )
 
 
-def test_a_runner_drop_is_recalled_only_from_its_window() -> None:
-    disconnect_evidence.remember_runner_drop("runner-window", _evidence(at=2_000.0))
-    disconnect_evidence.remember_runner_drop("runner-window", None)
-
-    recalled = disconnect_evidence.recent_runner_drop("runner-window", since=2_000.0)
-    assert recalled is not None and recalled.close_code == 1006
-    assert disconnect_evidence.recent_runner_drop("runner-window", since=2_000.5) is None
-    assert disconnect_evidence.recent_runner_drop("runner-other", since=0.0) is None
-    assert disconnect_evidence.recent_runner_drop(None, since=0.0) is None
-
-
-def test_a_runner_connection_returns_the_one_before_it() -> None:
-    assert disconnect_evidence.record_runner_connection("runner-a", 10.0) is None
-    assert disconnect_evidence.record_runner_connection("runner-a", 20.0) == 10.0
-    assert disconnect_evidence.record_runner_connection("runner-b", 30.0) is None
-    disconnect_evidence.reset_for_tests()
-    assert disconnect_evidence.record_runner_connection("runner-a", 40.0) is None
-
-
 def test_remembered_drops_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(disconnect_evidence, "_RECENT_DROP_LIMIT", 2)
     for index in range(3):
         disconnect_evidence.remember_runner_drop(f"runner-{index}", _evidence(at=float(index)))
 
+    # A later empty drop keeps the earlier evidence; the cutoff is inclusive.
+    disconnect_evidence.remember_runner_drop("runner-2", None)
     assert disconnect_evidence.recent_runner_drop("runner-0", since=0.0) is None
-    assert disconnect_evidence.recent_runner_drop("runner-2", since=0.0) is not None
+    assert disconnect_evidence.recent_runner_drop("runner-2", since=2.0) is not None
+    assert disconnect_evidence.recent_runner_drop("runner-2", since=2.5) is None
+    assert disconnect_evidence.recent_runner_drop(None, since=0.0) is None
+
+    for index in range(3):
+        disconnect_evidence.record_runner_connection(f"runner-{index}", float(index))
+    assert disconnect_evidence.record_runner_connection("runner-0", 9.0) is None
+    assert disconnect_evidence.record_runner_connection("runner-2", 9.0) == 2.0

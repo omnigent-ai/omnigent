@@ -401,24 +401,32 @@ async def test_fresh_runner_under_the_same_id_settles_only_a_turn_it_does_not_ru
 
 
 @pytest.mark.parametrize(
-    ("previous_connection_offset_s", "names_drop"),
+    ("drop_age_s", "previous_connection_offset_s", "names_drop"),
     [
-        pytest.param(None, True, id="no-earlier-connection-known"),
-        pytest.param(-5.0, True, id="drop-ended-the-previous-connection"),
+        pytest.param(2.0, None, True, id="no-earlier-connection-known"),
+        pytest.param(2.0, -5.0, True, id="drop-ended-the-previous-connection"),
+        # A host hold kept the turn past the grace; the previous connection's drop still counts.
+        pytest.param(
+            orchestration.RUNNER_DISCONNECT_GRACE_S + 60.0,
+            -5.0,
+            True,
+            id="drop-older-than-the-grace",
+        ),
         # The dropped tunnel's successor recovered the turn, then went away without a drop.
-        pytest.param(1.0, False, id="drop-predates-the-previous-connection"),
+        pytest.param(2.0, 1.0, False, id="drop-predates-the-previous-connection"),
     ],
 )
 async def test_a_turn_lost_on_reconnect_names_the_drop_before_it(
     budget_app: FastAPI,
     caplog: pytest.LogCaptureFixture,
+    drop_age_s: float,
     previous_connection_offset_s: float | None,
     names_drop: bool,
 ) -> None:
-    # The runner's tunnel dropped with 1006 shortly before a fresh runner took its id.
+    # The runner's tunnel dropped with 1006 before a fresh runner took its id.
     root = _running_root(budget_app)
     sessions._session_status_cache[root.id] = "running"
-    dropped_at = time.time() - 2.0
+    dropped_at = time.time() - drop_age_s
     disconnect_evidence.remember_runner_drop(
         _RUNNER,
         DisconnectEvidence(
