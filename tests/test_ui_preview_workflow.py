@@ -711,3 +711,13 @@ def test_dispatch_cleanup_reports_foreign_creator_without_claiming_deletion() ->
 
 def test_dispatch_cleanup_has_a_separate_concurrency_group() -> None:
     assert "format('cleanup-{0}', inputs.pr_number)" in WORKFLOW
+
+
+def test_main_preview_deploys_share_one_concurrency_group() -> None:
+    group = DEPLOY_WORKFLOW["concurrency"]["group"]
+    cancel = DEPLOY_WORKFLOW["concurrency"]["cancel-in-progress"]
+    assert "github.event.workflow_run.head_sha" not in group
+    assert group.rstrip().endswith("|| 'main' }}")
+    assert cancel == (
+        "${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}"
+    )

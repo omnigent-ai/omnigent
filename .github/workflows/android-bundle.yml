@@ -28,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-bundle-${{ github.event.pull_request.number || github.sha }}
+  group: android-bundle-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
