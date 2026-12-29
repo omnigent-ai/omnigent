@@ -33,11 +33,13 @@ from omnigent.host.frames import (
 )
 from omnigent.onboarding.sandboxes.base import render_host_config_write_command
 from omnigent.runner.transports.ws_tunnel.frames import (
+    HelloFrame,
     RequestFrame,
     ResponseEndFrame,
     ResponseHeadFrame,
     decode_frame,
 )
+from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -4668,33 +4670,34 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
         # 30 s into a 60 s ping cycle the host has nothing to answer yet.
         (60.0, [60.0], 30.0, False),
         (60.0, [60.0], 59.0, False),
-        # Just past one interval, the tunnel counts as stale. A healthy host's next
-        # pong may come a little later than that, by its round-trip jitter and the
-        # ping loop's lateness: the same slack 30 s pings have against the flat 30 s.
-        (60.0, [60.0], 60.01, True),
+        # A healthy host's next pong may come a little past one interval, by its
+        # round-trip jitter and the ping loop's lateness, so the wait is 5 s longer.
+        (60.0, [60.0], 64.9, False),
+        (60.0, [60.0], 65.01, True),
         # After a cut to 30 s, the pong to the last 60 s-paced ping may still come.
-        (60.0, [60.0, 30.0], 59.0, False),
-        (60.0, [60.0, 30.0, 30.0], 30.01, True),
-        # A 120 s hook pings every 60 s (half the window), so the wait is 60 s too.
-        (120.0, [120.0], 59.0, False),
-        (120.0, [120.0], 60.01, True),
-        # The default cadence keeps the flat 30 s.
-        (30.0, [30.0], 29.0, False),
-        (30.0, [30.0], 30.01, True),
-        # A hook below 30 s still pings every 30 s, so the wait stays 30 s.
-        (10.0, [10.0], 29.0, False),
+        (60.0, [60.0, 30.0], 64.0, False),
+        (60.0, [60.0, 30.0, 30.0], 35.01, True),
+        # A 120 s hook pings every 60 s (half the window), so the wait is 65 s too.
+        (120.0, [120.0], 64.0, False),
+        (120.0, [120.0], 65.01, True),
+        # The default cadence keeps the flat 30 s, plus the same margin.
+        (30.0, [30.0], 34.9, False),
+        (30.0, [30.0], 35.01, True),
+        # A hook below 30 s still pings every 30 s, so the wait stays 35 s.
+        (10.0, [10.0], 34.0, False),
     ],
     ids=[
         "30s-into-60s-pings",
         "just-under-one-60s-interval",
-        "one-60s-interval-plus-epsilon",
+        "one-60s-interval-within-the-late-reply-margin",
+        "one-60s-interval-past-the-late-reply-margin",
         "cut-to-30s-awaiting-the-last-60s-pong",
-        "cut-to-30s-one-interval-plus-epsilon-after-a-30s-ping",
-        "120s-hook-just-under-its-60s-ceiling",
-        "120s-hook-one-60s-interval-plus-epsilon",
-        "default-just-under-30s",
-        "default-one-30s-interval-plus-epsilon",
-        "10s-hook-keeps-the-30s-wait",
+        "cut-to-30s-past-the-margin-after-a-30s-ping",
+        "120s-hook-within-its-65s-wait",
+        "120s-hook-past-its-65s-wait",
+        "default-within-the-late-reply-margin",
+        "default-past-the-late-reply-margin",
+        "10s-hook-keeps-the-35s-wait",
     ],
 )
 async def test_resumable_managed_wake_waits_out_the_host_tunnels_ping_gap(
@@ -4799,6 +4802,306 @@ async def test_resumable_managed_wake_waits_out_the_host_tunnels_ping_gap(
         assert await wake() is False
         assert wakes == []
         assert registry.get(host_id) is conn
+
+
+_RUNNER_WAKE_HOST_ID = "9d4b2e7f1a6c4835b0e9f3a2c7d1e584"
+_RUNNER_WAKE_RUNNER_ID = "runner_4f8a1c2e9b7d3065"
+
+
+@dataclass
+class _RunnerWakeEnv:
+    """A session on a resumable host, with a local runner tunnel silent for a while."""
+
+    conv: Conversation
+    conv_store: SqlAlchemyConversationStore
+    app_state: SimpleNamespace
+    host_registry: HostRegistry
+    tunnel_registry: TunnelRegistry
+    runner_session: RunnerSession
+    wakes: list[str]
+    retired: list[str]
+
+    async def wake(self, **kwargs: Any) -> bool:
+        """Run the wake check for this session."""
+        from omnigent.server.routes import sessions as sessions_module
+
+        return await sessions_module._maybe_wake_stale_resumable_managed_sandbox(
+            session_id=self.conv.id,
+            conv=self.conv,
+            app_state=self.app_state,
+            conversation_store=self.conv_store,
+            **kwargs,
+        )
+
+
+def _runner_wake_env(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    runner_silent_s: float,
+    host_silent_s: float = 0.0,
+    host_tunnel: bool = True,
+    host_row_online: bool = True,
+    sandbox_running: bool = True,
+) -> _RunnerWakeEnv:
+    """Bind a session to a resumable host and age its runner tunnel by *runner_silent_s*."""
+    from omnigent.runner.transports.ws_tunnel import registry as registry_module
+    from omnigent.server.routes import sessions as sessions_module
+
+    host_store = HostStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    _register_managed_wake_host(host_store, _RUNNER_WAKE_HOST_ID, connected=host_row_online)
+    created = conv_store.create_conversation(
+        agent_id=None, host_id=_RUNNER_WAKE_HOST_ID, workspace="/root/workspace"
+    )
+    conv_store.set_runner_id(created.id, _RUNNER_WAKE_RUNNER_ID)
+    conv = conv_store.get_conversation(created.id)
+    assert conv is not None
+    fake = FakeSandboxLauncher(can_resume=True)
+    fake.provider = "islo"  # type: ignore[misc]
+    fake.is_running = lambda _sandbox_id: sandbox_running  # type: ignore[method-assign]
+    config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://managed-test.example.com",
+            launcher_factory=lambda: fake,
+            token_ttl_s=3600,
+            provider="islo",
+        )
+    )
+    tracker = ManagedLaunchTracker()
+    wakes: list[str] = []
+
+    def _finish_wake(**kwargs: object) -> None:
+        del kwargs
+        wakes.append("wake")
+        tracker.begin(conv.id)
+        tracker.finish(conv.id)
+
+    monkeypatch.setattr(sessions_module, "_kick_managed_wake", _finish_wake)
+    host_registry = HostRegistry()
+    if host_tunnel:
+        host_conn = host_registry.register(
+            _RUNNER_WAKE_HOST_ID,
+            ws=Mock(),
+            hello=HostHelloFrame(version="0", frame_protocol_version=1, name="runner-wake-host"),
+            owner=None,
+            workspace_id=0,
+        )
+        host_conn.last_frame_at = time.time() - host_silent_s
+    retired: list[str] = []
+    tunnel_registry = TunnelRegistry(on_retire=retired.append)
+    runner_session = tunnel_registry.register(
+        _RUNNER_WAKE_RUNNER_ID,
+        AsyncMock(),
+        HelloFrame(runner_version="0", frame_protocol_version=1, connection_id="conn-first"),
+    )
+    # Keep the runner's silence boundary independent of scheduling delays.
+    frozen_monotonic = 1000.0
+    monkeypatch.setattr(
+        registry_module,
+        "time",
+        SimpleNamespace(time=time.time, monotonic=lambda: frozen_monotonic),
+    )
+    runner_session.last_frame_monotonic = frozen_monotonic - runner_silent_s
+    app_state = SimpleNamespace(
+        host_store=host_store,
+        sandbox_config=config,
+        managed_launches=tracker,
+        host_registry=host_registry,
+        tunnel_registry=tunnel_registry,
+    )
+    return _RunnerWakeEnv(
+        conv=conv,
+        conv_store=conv_store,
+        app_state=app_state,
+        host_registry=host_registry,
+        tunnel_registry=tunnel_registry,
+        runner_session=runner_session,
+        wakes=wakes,
+        retired=retired,
+    )
+
+
+def _stale_runner_drops(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Return the records that report a runner-only tunnel drop."""
+    return [
+        r
+        for r in caplog.records
+        if getattr(r, "event_name", None) == "runner_tunnel_stale_dropped"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("runner_silent_s", "dropped"),
+    [
+        # Runner tunnels ping every 30 s, so a healthy one is quiet up to that long.
+        (29.0, False),
+        # Its pong may come a little after that.
+        (34.9, False),
+        (35.0, True),
+    ],
+    ids=["within-one-30s-interval", "within-the-late-reply-margin", "past-the-margin"],
+)
+async def test_resumable_managed_wake_drops_only_a_stale_runner_tunnel_on_a_live_host(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    runner_silent_s: float,
+    dropped: bool,
+) -> None:
+    """A silent runner on a live host loses only its own tunnel, without a host wake."""
+    caplog.set_level(logging.INFO)
+    env = _runner_wake_env(db_uri, monkeypatch, runner_silent_s=runner_silent_s)
+    host_conn = env.host_registry.get(_RUNNER_WAKE_HOST_ID)
+    assert host_conn is not None
+
+    assert await env.wake(expected_host_id=_RUNNER_WAKE_HOST_ID) is False
+
+    assert env.wakes == []
+    assert env.host_registry.get(_RUNNER_WAKE_HOST_ID) is host_conn
+    if not dropped:
+        assert env.tunnel_registry.get(_RUNNER_WAKE_RUNNER_ID) is env.runner_session
+        assert _stale_runner_drops(caplog) == []
+        return
+    assert env.tunnel_registry.get(_RUNNER_WAKE_RUNNER_ID) is None
+    # Closed as a recycle the runner reconnects from, and not reported as a retire.
+    ws = env.runner_session.ws
+    assert isinstance(ws, AsyncMock)
+    await poll_until_async(lambda: ws.close.await_count == 1)
+    ws.close.assert_awaited_once_with(code=1001, reason="tunnel retired by server; reconnect")
+    assert env.retired == []
+    [record] = _stale_runner_drops(caplog)
+    attributes = getattr(record, "attributes", {})
+    assert attributes["runner_id"] == _RUNNER_WAKE_RUNNER_ID
+    assert attributes["host_id"] == _RUNNER_WAKE_HOST_ID
+    assert attributes["connection_id"] == "conn-first"
+    assert attributes["stale_after_s"] == 35.0
+    assert attributes["runner_idle_s"] == 35.0
+    assert getattr(record, "session_id", None) == env.conv.id
+
+
+async def test_resumable_managed_wake_drops_a_stale_runner_tunnel_for_an_unbound_caller(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A caller naming no host gets the same drop, timed by the runner's wait, not the host's."""
+    caplog.set_level(logging.INFO)
+    env = _runner_wake_env(db_uri, monkeypatch, runner_silent_s=40.0)
+    host_conn = env.host_registry.get(_RUNNER_WAKE_HOST_ID)
+    assert host_conn is not None
+    host_conn.ping_gap_s = 60.0
+
+    assert await env.wake() is False
+
+    assert env.wakes == []
+    assert env.host_registry.get(_RUNNER_WAKE_HOST_ID) is host_conn
+    assert env.tunnel_registry.get(_RUNNER_WAKE_RUNNER_ID) is None
+    [record] = _stale_runner_drops(caplog)
+    assert getattr(record, "attributes", {})["stale_after_s"] == 35.0
+
+
+@pytest.mark.parametrize(
+    ("host_silent_s", "host_tunnel", "host_row_online", "sandbox_running"),
+    [
+        (40.0, True, True, True),
+        (0.0, False, True, True),
+        (0.0, True, False, True),
+        (0.0, True, True, False),
+    ],
+    ids=["host-tunnel-stale", "no-local-host-tunnel", "host-row-offline", "sandbox-not-running"],
+)
+async def test_resumable_managed_wake_wakes_the_host_when_it_is_not_live_too(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    host_silent_s: float,
+    host_tunnel: bool,
+    host_row_online: bool,
+    sandbox_running: bool,
+) -> None:
+    """A silent runner whose host is not live too still drops both tunnels and wakes."""
+    caplog.set_level(logging.INFO)
+    env = _runner_wake_env(
+        db_uri,
+        monkeypatch,
+        runner_silent_s=40.0,
+        host_silent_s=host_silent_s,
+        host_tunnel=host_tunnel,
+        host_row_online=host_row_online,
+        sandbox_running=sandbox_running,
+    )
+
+    if host_row_online:
+        # The online row sends the caller to the replica the host reconnects to.
+        with pytest.raises(OmnigentError) as exc:
+            await env.wake()
+        assert exc.value.code == ErrorCode.WRONG_REPLICA
+    else:
+        assert await env.wake() is True
+    assert env.wakes == ["wake"]
+    assert env.host_registry.get(_RUNNER_WAKE_HOST_ID) is None
+    assert env.tunnel_registry.get(_RUNNER_WAKE_RUNNER_ID) is None
+    assert _stale_runner_drops(caplog) == []
+
+
+async def test_resumable_managed_wake_keeps_a_runner_tunnel_reopened_during_its_check(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A runner that reconnects while the binding is re-read keeps its new tunnel."""
+    from omnigent.server.routes._sessions import orchestration
+
+    caplog.set_level(logging.INFO)
+    env = _runner_wake_env(db_uri, monkeypatch, runner_silent_s=40.0)
+    check_binding = orchestration._check_wake_host_binding
+    reopened: list[RunnerSession] = []
+
+    async def _reconnect_then_check(
+        session_id: str, conversation_store: Any, expected_host_id: str
+    ) -> Conversation:
+        reopened.append(
+            env.tunnel_registry.register(
+                _RUNNER_WAKE_RUNNER_ID,
+                AsyncMock(),
+                HelloFrame(
+                    runner_version="0", frame_protocol_version=1, connection_id="conn-second"
+                ),
+            )
+        )
+        return await check_binding(session_id, conversation_store, expected_host_id)
+
+    monkeypatch.setattr(orchestration, "_check_wake_host_binding", _reconnect_then_check)
+
+    assert await env.wake(expected_host_id=_RUNNER_WAKE_HOST_ID) is False
+
+    [new_session] = reopened
+    assert env.tunnel_registry.get(_RUNNER_WAKE_RUNNER_ID) is new_session
+    assert new_session.close_code is None
+    assert env.wakes == []
+    assert env.host_registry.get(_RUNNER_WAKE_HOST_ID) is not None
+    assert _stale_runner_drops(caplog) == []
+
+
+async def test_resumable_managed_wake_keeps_the_runner_tunnel_when_the_session_moved(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session moved to another host during the check leaves the runner tunnel alone."""
+    from omnigent.server.routes._sessions.orchestration import _WakeBindingChanged
+
+    env = _runner_wake_env(db_uri, monkeypatch, runner_silent_s=40.0)
+    other_host_id = "1e7c4a9b3f2d4086a5b8c0d6e9f1a273"
+    _register_managed_wake_host(HostStore(db_uri), other_host_id, connected=True)
+    env.conv_store.set_host_id(env.conv.id, other_host_id)
+
+    with pytest.raises(_WakeBindingChanged):
+        await env.wake(expected_host_id=_RUNNER_WAKE_HOST_ID)
+
+    assert env.tunnel_registry.get(_RUNNER_WAKE_RUNNER_ID) is env.runner_session
+    assert env.runner_session.close_code is None
+    assert env.wakes == []
 
 
 _KEYED_HOST_ID = "5f2a9c81d4e64b0f9a7c3e1b2d8f4a60"
