@@ -492,6 +492,12 @@ class PermissionStore(ABC):
 
         return factory_projects(self.storage_location, project_ids)
 
+    def session_policy_project(self, project_id: str) -> Project | None:
+        """The project row this access check already read, whatever its flags; no store read."""
+        from omnigent.server.session_sharing import read_session_policy_project
+
+        return read_session_policy_project(self.storage_location, project_id)
+
     def filter_session_access(
         self,
         user_id: str | None,
