@@ -157,6 +157,30 @@ an existing built-in, startup refreshes that stable row with the extra bundle;
 it does not create a second agent. Use a distinct name unless that override is
 intentional.
 
+## Publishing agents to every user
+
+`OMNIGENT_AGENT_PUBLISHERS` lets chosen principals publish an agent that every
+user lists and can start, with no restart. It is comma-separated user ids, plus
+`role:admin` for every admin. Unset or empty, nobody can publish (the default).
+
+```dotenv
+# Admins and a CI identity (for example the machine client's OMNIGENT_MACHINE_SUB):
+OMNIGENT_AGENT_PUBLISHERS=role:admin,agent-publisher@example.com
+```
+
+A publisher sends the usual install with `publish=true`:
+
+```bash
+curl -X POST "$SERVER/v1/agents?publish=true" -H "Authorization: Bearer $TOKEN" \
+  -F bundle=@agent.tar.gz
+```
+
+Publishing the same name again updates the agent in place (same id, next
+version). `DELETE /v1/agents/{id}` by a publisher unpublishes it.
+Everyone else gets 403 on `publish=true`, and their own installs stay personal.
+A published bundle may not reference the server environment (`$VAR` / `${VAR}`),
+and it never replaces an agent the operator registered.
+
 ## Multi-user mode (accounts — default)
 
 Built-in accounts auth: no IdP to register, no proxy to host.
@@ -467,6 +491,7 @@ trusts whatever value reaches it.
 | `OMNIGENT_OIDC_*` | unset | OIDC config — required in oidc mode (issuer set, or `AUTH_PROVIDER=oidc`). See `.env.example`. |
 | `OMNIGENT_BUILTIN_AGENT_DIRS` | unset | Colon-separated paths (in-container) to extra always-available built-in agents, seeded once at startup. See [Extra built-in agents](#extra-built-in-agents). |
 | `OMNIGENT_SEEDED_AGENTS` | unset (keep all) | Comma-separated allowlist of packaged built-in agent names to keep. Empty value keeps none. Never filters `OMNIGENT_BUILTIN_AGENT_DIRS` agents. See [Trimming the packaged built-in agents](#trimming-the-packaged-built-in-agents). |
+| `OMNIGENT_AGENT_PUBLISHERS` | unset (nobody) | Comma-separated user ids, plus `role:admin` for every admin, that may publish agents to every user. See [Publishing agents to every user](#publishing-agents-to-every-user). |
 | `OMNIGENT_HIDE_COST` | unset (show cost) | `1` reports sessions as unpriced in the session view (agent-info popover, per-model breakdown): token counts stay, USD cost is hidden. For deployments where neither the model catalog nor the harness cost is authoritative. Cost-budget policies still enforce against the recorded cost, and the `omnigent usage` / `/v1/usage` spend report is unchanged. |
 | `PYPI_INDEX_URL` | `https://pypi.org/simple` | Build-time PyPI index — override only behind a corporate proxy. |
 
