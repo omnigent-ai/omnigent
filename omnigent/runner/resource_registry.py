@@ -2288,24 +2288,33 @@ class SessionResourceRegistry:
                 try:
                     from omnigent.harnesses.claude_native.bridge import (
                         acknowledge_auto_mode_billing_notice,
+                        auto_deny_countdown_visible,
                         auto_mode_billing_notice_visible,
                         bridge_dir_for_conversation_id,
                         bridge_dir_from_launch_args,
+                        cancel_auto_deny_countdown,
                     )
 
-                    # Recheck a cached match before sending any acknowledgement.
-                    if auto_mode_billing_notice_visible(instance.last_pane_text() or ""):
+                    # The bridge rechecks a cached match before pressing any key.
+                    pane = instance.last_pane_text() or ""
+                    if auto_mode_billing_notice_visible(pane):
+                        press_key = acknowledge_auto_mode_billing_notice
+                    elif auto_deny_countdown_visible(pane):
+                        press_key = cancel_auto_deny_countdown
+                    else:
+                        press_key = None
+                    if press_key is not None:
                         bridge_dir = bridge_dir_from_launch_args(instance.args)
                         if bridge_dir is None:
                             bridge_dir = bridge_dir_for_conversation_id(session_id)
-                        acknowledge_auto_mode_billing_notice(
+                        press_key(
                             bridge_dir,
                             expected_socket_path=str(instance.socket_path),
                             expected_tmux_target=instance.tmux_target,
                         )
                 except Exception:
                     _logger.debug(
-                        "Claude auto-mode billing notice acknowledgement failed",
+                        "Claude terminal dialog keypress failed",
                         exc_info=True,
                         extra={"session_id": session_id},
                     )

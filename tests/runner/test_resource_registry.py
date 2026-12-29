@@ -4264,6 +4264,51 @@ async def test_claude_native_acknowledges_billing_notice_after_input_was_ready(
     assert pollers[0].ticks == 3
 
 
+_AUTO_DENY_COUNTDOWN_PANE = """────────────────────────────────────────
+ Bash command
+   rm -rf $STALE_DIR/*stale*
+ ⚠ Claude Code will automatically deny this request in 1:55, to avoid blocking
+ progress on an unattended session
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+ Esc to cancel · Tab to amend
+"""
+
+
+@pytest.mark.asyncio
+async def test_claude_native_hands_auto_deny_countdown_to_the_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import omnigent.harnesses.claude_native.bridge as claude_bridge
+
+    callbacks, _, _, registry = await _observe_native_with_fake_poller(tmp_path, "child")
+    instance = registry.terminal_registry.get("child", "claude", "main")
+    assert instance is not None
+    on_tick = callbacks["on_tick"]
+    assert callable(on_tick)
+    launch_bridge = tmp_path / "launch-bridge"
+    instance.args = ["--settings", str(launch_bridge / "claude-settings.json")]
+    acknowledge = Mock()
+    cancel = Mock(return_value=True)
+    monkeypatch.setattr(claude_bridge, "acknowledge_auto_mode_billing_notice", acknowledge)
+    monkeypatch.setattr(claude_bridge, "cancel_auto_deny_countdown", cancel)
+    send_keys = Mock(side_effect=AssertionError("watcher must delegate guarded input"))
+    monkeypatch.setattr(claude_bridge, "_run_tmux", send_keys)
+
+    instance._remember_pane_snapshot(_AUTO_DENY_COUNTDOWN_PANE)
+    on_tick()
+
+    cancel.assert_called_once_with(
+        launch_bridge,
+        expected_socket_path=str(instance.socket_path),
+        expected_tmux_target=instance.tmux_target,
+    )
+    acknowledge.assert_not_called()
+    send_keys.assert_not_called()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transfer", [False, True])
 @pytest.mark.parametrize("replace_during_tick", [False, True])
@@ -4344,14 +4389,17 @@ async def test_claude_native_ignores_other_panes_without_attempting_acknowledgem
     assert callable(on_tick)
     resolve_bridge = Mock()
     acknowledge = Mock()
+    cancel = Mock()
     monkeypatch.setattr(claude_bridge, "bridge_dir_for_conversation_id", resolve_bridge)
     monkeypatch.setattr(claude_bridge, "acknowledge_auto_mode_billing_notice", acknowledge)
+    monkeypatch.setattr(claude_bridge, "cancel_auto_deny_countdown", cancel)
 
     instance._remember_pane_snapshot(pane)
     on_tick()
 
     resolve_bridge.assert_not_called()
     acknowledge.assert_not_called()
+    cancel.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -4379,7 +4427,7 @@ async def test_claude_native_billing_acknowledgement_error_preserves_watcher(
     assert pollers[0].ticks == 2
     acknowledge.assert_called_once()
     failure = next(
-        r for r in caplog.records if "billing notice acknowledgement failed" in r.message
+        r for r in caplog.records if "Claude terminal dialog keypress failed" in r.message
     )
     assert failure.session_id == "child"
     assert any(getattr(r, "event_name", None) == "native_input_ready" for r in caplog.records)
