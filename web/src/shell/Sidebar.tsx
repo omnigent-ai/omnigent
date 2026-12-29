@@ -1886,7 +1886,7 @@ function SidebarImpl({
           // the same distance it translates, keeping the divider under the
           // finger while the chat expands into the space it vacates.
           sideBySide && [
-            "max-md:relative max-md:inset-auto max-md:z-auto max-md:w-[var(--sidebar-width)] max-md:shrink-0 max-md:overflow-hidden",
+            "max-md:relative max-md:inset-auto max-md:z-auto max-md:w-[var(--omnigent-sidebar-width)] max-md:shrink-0 max-md:overflow-hidden",
             !resizing &&
               "max-md:transition-[margin-right,opacity,transform] max-md:duration-150 max-md:ease-out",
             !effectiveOpen && "max-md:border-0 max-md:opacity-0",
@@ -1907,7 +1907,7 @@ function SidebarImpl({
           // floating-card positioning below (same `md:` layer, source order wins).
           !peek && "md:relative md:inset-auto",
           open || peek
-            ? "md:m-0 md:w-[var(--sidebar-width)] "
+            ? "md:m-0 md:w-[var(--omnigent-sidebar-width)] "
             : "md:m-0 md:w-0 md:border-0 md:opacity-0",
           // Peek: float as a card 4px off the viewport edge (capped at 300px wide),
           // ringed and shadowed, sliding+fading in from the left so it reads as an
@@ -1921,7 +1921,7 @@ function SidebarImpl({
         )}
         style={
           {
-            "--sidebar-width": `${sidebarWidth}px`,
+            "--omnigent-sidebar-width": `${sidebarWidth}px`,
             ...(keyboardInset > 0 ? { paddingBottom: keyboardInset } : null),
             // Track the finger: map the 0→1 open fraction to translateX
             // -100%→0% and kill the transition so it follows the drag exactly.
@@ -1944,7 +1944,7 @@ function SidebarImpl({
                     marginRight: `${effectiveOpen ? 0 : -sidebarWidth}px`,
                   }
                 : null),
-          } as CSSProperties & { "--sidebar-width": string }
+          } as CSSProperties & { "--omnigent-sidebar-width": string }
         }
         // Hide from the accessibility tree when closed so screen readers
         // don't see the empty-state contents while focus is elsewhere.
