@@ -2192,9 +2192,39 @@ body {
   font-size: 1em;
 }
 
-/* Keep Streamdown's actions aligned with our header overlays; sticky controls
- * otherwise drift into the block body when the transcript scrolls. */
-.chat-code-block > [data-streamdown="code-block"] > .sticky,
+/* The header and code share one frame. The body's top border divides them. */
+.chat-code-block > [data-streamdown="code-block"] {
+  @apply gap-1 overflow-clip px-0 pt-1 pb-0;
+}
+
+.chat-code-block > [data-streamdown="code-block"] > [data-streamdown="code-block-header"] {
+  @apply mx-2;
+}
+
+.chat-code-block > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] {
+  @apply rounded-none border-x-0 border-b-0 px-0;
+}
+
+/* Streamdown puts each line number in ::before. Table layout sizes one shared
+ * column to the widest number and wraps the syntax tokens in the next cell. */
+.chat-code-block [data-streamdown="code-block-body"] pre > code {
+  display: table;
+  width: 100%;
+}
+
+.chat-code-block [data-streamdown="code-block-body"] pre > code > span {
+  display: table-row;
+}
+
+.chat-code-block [data-streamdown="code-block-body"] pre > code > span::before {
+  display: table-cell;
+  width: 0;
+  padding-inline: 0.5rem 1rem;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+/* Keep Streamdown's diagram actions aligned with the fullscreen control. */
 .chat-mermaid > [data-streamdown="mermaid-block"] > .sticky {
   position: static;
 }
@@ -2210,14 +2240,6 @@ body {
 .chat-code-wrap > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] code {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-/* Hang-indent wrapped continuation lines past the line-number gutter so they
- * align with the code, not under the numbers. Gutter = before:w-6 (1.5rem) +
- * before:mr-4 (1rem) = 2.5rem; the negative text-indent pulls the first line
- * (and its ::before number) back to the left edge. */
-.chat-code-wrap > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] code > span {
-  padding-left: 2.5rem;
-  text-indent: -2.5rem;
 }
 
 /* Reserve the 1.5rem fullscreen button plus Streamdown's 0.5rem action gap.
@@ -2353,6 +2375,13 @@ body {
       --chat-prose-width: 120ch;
     }
   }
+}
+
+/* Open export menus toward the table so a chat fold cannot clip them below the footer. */
+.chat-table-actions button + .absolute {
+  top: auto;
+  bottom: 100%;
+  margin-block: 0 0.25rem;
 }
 
 /* Wide tables break out of the reading column, Pageless-style: a table grows
