@@ -60,7 +60,13 @@ const FACTS: SessionCommandFacts = {
   nestable: false,
   stoppable: true,
   canOpenWindow: false,
-  server: { singleUser: false, sharingOff: false, siblingSessions: true, sessionMute: true },
+  server: {
+    singleUser: false,
+    sharingOff: false,
+    leaveOff: false,
+    siblingSessions: true,
+    sessionMute: true,
+  },
 };
 
 const listed = (facts: SessionCommandFacts) =>
@@ -193,6 +199,16 @@ describe("sessionCommands", () => {
     expect(listed(solo)).toContain("Delete");
   });
 
+  it("greys the owner's Delete instead of offering Leave where nobody can leave", () => {
+    const kept = { ...FACTS, owner: false, server: { ...FACTS.server, leaveOff: true } };
+    expect(listed(kept)).not.toContain("Leave session");
+    expect(reasonOf(kept, "delete")).toBe(OWNER_ONLY_REASONS.delete);
+    // The owner still deletes, and nothing changes while leaving is on.
+    expect(reasonOf({ ...kept, owner: true }, "delete")).toBeUndefined();
+    expect(listed({ ...FACTS, owner: false })).toContain("Leave session");
+    expect(listed({ ...FACTS, owner: false })).not.toContain("Delete");
+  });
+
   it("offers Move to nest on the owner's top-level session where the server moves nests", () => {
     const nestable = { ...FACTS, nestable: true };
     expect(listed(nestable)).toContain("Move to nest");
@@ -259,6 +275,7 @@ function rowMenu(facts: SessionCommandFacts, roleActiveSession?: string) {
           factory_available: true,
           session_mute: facts.server.sessionMute,
           sibling_sessions: facts.server.siblingSessions,
+          session_leave_enabled: !facts.server.leaveOff,
         }}
       >
         <PinCapacityContext.Provider value={facts.atPinCapacity}>
@@ -384,12 +401,27 @@ describe("sessionCommands against the sidebar row's menu", () => {
       "a single-user server without nested agents or mute",
       {
         ...FACTS,
-        server: { singleUser: true, sharingOff: false, siblingSessions: false, sessionMute: false },
+        server: {
+          singleUser: true,
+          sharingOff: false,
+          leaveOff: false,
+          siblingSessions: false,
+          sessionMute: false,
+        },
       },
     ],
     [
       "a server with sharing turned off",
       { ...FACTS, owner: false, server: { ...FACTS.server, sharingOff: true } },
+    ],
+    [
+      "a shared session on a server where nobody can leave",
+      {
+        ...FACTS,
+        owner: false,
+        canCreateAutomation: false,
+        server: { ...FACTS.server, leaveOff: true },
+      },
     ],
   ] as const)("lists and greys what the row menu does for %s", (_name, facts) => {
     expectMenuToList(rowMenu(facts), listedCommands(facts));

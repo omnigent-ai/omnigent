@@ -31,8 +31,10 @@ anti-flap direction: a host seen within the window still reads
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -44,6 +46,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import SqlHost
 from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import health_liveness_cache
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes import _host_launch
@@ -164,6 +167,7 @@ def _age_host_last_seen(db_uri: str, host_id: str, age_seconds: int) -> None:
 async def test_crashed_host_session_reads_host_offline(
     host_aware_client: httpx.AsyncClient,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A session whose host crashed must report ``host_online: false``.
 
@@ -207,6 +211,11 @@ async def test_crashed_host_session_reads_host_offline(
     # A host last seen an hour ago is not live, so host_online must flip
     # to False. Before the freshness gate this would have stayed True —
     # the check trusted the stale 'online' status with no TTL.
+    # /health keeps host reads for the TTL.
+    after_ttl = time.monotonic() + health_liveness_cache.HEALTH_LIVENESS_TTL_S + 1
+    monkeypatch.setattr(
+        health_liveness_cache, "time", SimpleNamespace(monotonic=lambda: after_ttl)
+    )
     assert await _session_host_online(host_aware_client, session_id) is False, (
         "a host last seen "
         f"{_CRASHED_LONG_AGO_S}s ago still reads host_online: true — "

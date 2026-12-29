@@ -138,6 +138,9 @@ Before creating anything, check whether this session already has an active
 - Check `sys_user_inbox_list` first so you do not post a duplicate for an item
   that is already open. Include a link to the relevant session or PR and a clear
   topic so related updates deduplicate cleanly.
+- When an item asks the user to answer or approve something, add an action with
+  `target: "source_session"`: its prompt is sent to this session as the user's
+  own message, without editing, and the card shows it before the click.
 
 ### Survive compaction with journal and memory
 

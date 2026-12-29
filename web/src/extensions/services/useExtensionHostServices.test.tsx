@@ -440,6 +440,55 @@ describe("useExtensionHostServices", () => {
     expect((error as Error).cause !== undefined).toBe(status !== 200);
   });
 
+  it("does not hand out a pull request's URL once the call is cancelled", async () => {
+    let resolvePullRequest!: (response: Response) => void;
+    authenticatedFetchMock.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        resolvePullRequest = resolve;
+      }),
+    );
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const { result } = renderHook(() => useExtensionHostServices(extension), { wrapper });
+    const controller = new AbortController();
+
+    const pullRequest = result.current.methods["sessions.pullRequest"]?.(
+      { sessionId: "conv_cancelled" },
+      controller.signal,
+    );
+    await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalledOnce());
+    controller.abort();
+    resolvePullRequest(
+      new Response(
+        JSON.stringify({
+          object: "session.github.info",
+          available: true,
+          pr: {
+            number: 7,
+            title: "Late answer",
+            state: "OPEN",
+            url: "https://github.com/acme/repo/pull/7",
+            is_draft: false,
+            author: "me",
+            base_ref: "main",
+            head_ref: "feat",
+            checks: { passing: 0, failing: 0, pending: 0, total: 0, runs: [] },
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await expect(pullRequest).rejects.toMatchObject({ name: "AbortError" });
+    await expect(
+      result.current.methods["navigation.openExternal"]?.(
+        { url: "https://github.com/acme/repo/pull/7" },
+        signal(),
+      ),
+    ).rejects.toMatchObject({ code: "PermissionDenied" });
+    expect(open).not.toHaveBeenCalled();
+    open.mockRestore();
+  });
+
   it("does not make session pages wait behind pull-request enrichment", async () => {
     let resolvePullRequest!: (response: Response) => void;
     const pullRequestResponse = new Promise<Response>((resolve) => {

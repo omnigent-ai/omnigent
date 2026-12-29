@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
 from omnigent.factory.access import FactoryCaller, agent_caller, not_found
@@ -57,6 +57,11 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.router_source import require_router_source
 from omnigent.factory.runtime import COORDINATION_LABEL_KEYS, collect_ticket_writes
 from omnigent.factory.session_control import interrupt_session
+from omnigent.factory.session_prompts import (
+    answer_session_prompt,
+    log_prompt_answer,
+    prepare_prompt_answer,
+)
 from omnigent.factory.stage_edits import StageEdit, set_stages
 from omnigent.factory.stages import STAGE_EDIT_TICKET_MAX, project_stages
 from omnigent.factory.ticket_routes import (
@@ -71,6 +76,7 @@ from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
 from omnigent.factory.work_rules import project_work_rules
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.api import (
+    SessionPromptAnswer,
     TicketCommentRequest,
     TicketCreateRequest,
     TicketIntakeRequest,
@@ -129,6 +135,7 @@ class _TicketPage(_Arguments):
 
 
 class _TicketList(_TicketPage):
+    order: Literal["newest", "priority"] = "newest"
     completed_since: int | None = Field(default=None, ge=0, le=COMPLETED_SINCE_MAX)
 
 
@@ -933,7 +940,9 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "ticket_list",
         "List the project's tickets, newest first, optionally in one stage. Pass "
-        "next_cursor as after for the next page. With completed_since (Unix seconds), "
+        'next_cursor as after for the next page. Use order: "priority" with stage_id for '
+        "Urgent, High, Medium, Low, then none, newest first within each level; this cannot "
+        "combine with other filters. With completed_since (Unix seconds), "
         "list only tickets that finished at or after it, each with its completed_at: "
         "when it entered the end stages it's in now (a stage made an end stage later "
         "counts from when the ticket moved there), still newest filed first. That reads "
@@ -1174,6 +1183,16 @@ TOOLS: tuple[_Tool, ...] = (
         _SessionInterrupt,
         _interrupt,
     ),
+    _Tool(
+        "session_prompt_answer",
+        "Answer one pending prompt in this Factory project. Router only. Use its generation "
+        "from pending_elicitations. Approving an action or permission prompt follows your "
+        "project's rules; the tool doesn't check them. Never retry an accept after "
+        "delivery_unknown. Mode changes, saved approvals, Pi confirmations and "
+        "turn-scoped permission grants cannot be accepted.",
+        SessionPromptAnswer,
+        None,
+    ),
 )
 _BY_NAME = {tool.name: tool for tool in TOOLS}
 
@@ -1251,6 +1270,38 @@ class FactoryTools:
             return exc.message
         return None
 
+    async def preflight_prompt_answer(
+        self,
+        conversation: Conversation,
+        arguments: dict[str, Any],
+        actor: dict[str, str] | None,
+        request: Request,
+        *,
+        project: Project | None,
+    ) -> str | None:
+        """Refuse unauthorized answers before policy approval or policy writes."""
+        parsed = None
+        try:
+            parsed = parse_tool_arguments("session_prompt_answer", arguments)
+            assert isinstance(parsed, SessionPromptAnswer)
+            turn = tool_turn((actor or {}).get("run_as") or None, actor)
+            request.state.factory_prompt_answer = await to_thread_joined(
+                prepare_prompt_answer,
+                request,
+                self._factory,
+                conversation,
+                project,
+                turn.user_id,
+                turn.level_cap,
+                getattr(request.state, "factory_credential_owner", None),
+                parsed,
+            )
+        except OmnigentError as exc:
+            if isinstance(parsed, SessionPromptAnswer):
+                log_prompt_answer(conversation.project_id, parsed, "refused")
+            return exc.message
+        return None
+
     async def call(
         self,
         conversation: Conversation,
@@ -1294,6 +1345,11 @@ class FactoryTools:
             return _error(exc.message)
         assert parsed is not None
         try:
+            if isinstance(parsed, SessionPromptAnswer):
+                if request is None:
+                    raise OmnigentError("A runner request is required", code=ErrorCode.FORBIDDEN)
+                output = await answer_session_prompt(request, parsed)
+                return {**_result(output), "isError": output["outcome"] != "accepted"}
             if isinstance(parsed, (BoardRead, FileTicket)):
                 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
 
