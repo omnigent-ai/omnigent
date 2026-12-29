@@ -872,8 +872,9 @@ def test_only_the_owners_own_read_repairs_the_owner_a_template_names(spaces: Fix
     assert named() == person(1)
 
 
+@pytest.mark.parametrize("reason", [(), ("Sharing is off",)])
 def test_a_withheld_template_is_hidden_but_its_link_is_kept(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, reason: tuple[str, ...]
 ) -> None:
     from tests.spaces.test_space_opened import UnlistedAccess
 
@@ -888,15 +889,18 @@ def test_a_withheld_template_is_hidden_but_its_link_is_kept(
 
     def withhold(self, viewer_id, template_id, *args):  # type: ignore[no-untyped-def]
         if template_id == withheld["template_id"]:
-            raise AccessWithheld("Template not found")
+            raise AccessWithheld(*reason)
         return False
 
     with monkeypatch.context() as policy:
         policy.setattr(UnlistedAccess, "can_use_template", withhold)
         assert user.templates()["items"] == []
         for refused in (user.template, lambda found: user.use_template(found, {})):
-            with pytest.raises(NotFound):
-                refused(withheld["template_id"])
+            # The same answer as for one no longer shared, whatever the policy's error says.
+            for found in (withheld, revoked):
+                with pytest.raises(NotFound) as error:
+                    refused(found["template_id"])
+                assert str(error.value) == "Template not found"
 
     links = user._shelf.get("templates", "all").value["items"]
     assert [link["template_id"] for link in links] == [withheld["template_id"]]

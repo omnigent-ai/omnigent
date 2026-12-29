@@ -1888,12 +1888,17 @@ class SpaceService:
         owner = settings["owner_id"]
         registration = settings.get("owner_registration")
         mine = owner == self.viewer.user_id and registration == self.viewer.registration
-        if not mine and (
-            settings.get("mode") != "template"
-            or not self.access.can_use_template(
-                self.viewer.user_id, template_id, owner, registration
+        try:
+            usable = mine or (
+                settings.get("mode") == "template"
+                and self.access.can_use_template(
+                    self.viewer.user_id, template_id, owner, registration
+                )
             )
-        ):
+        except AccessWithheld:
+            # The viewer reads this message: it must not say the policy is why.
+            raise AccessWithheld("Template not found") from None
+        if not usable:
             raise NotFound("Template not found")
         if publication is None:
             raise NotFound("This template has not been published")
