@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from omnigent.stores.host_store import HostStore
 
 _logger = logging.getLogger(__name__)
+_TERMINAL_PENDING_INPUT_STATUSES = frozenset({"failed", "cancelled"})
 
 
 def turn_evidence_host_id(conv: Conversation, runner_id: str) -> str | None:
@@ -410,8 +411,11 @@ class HostSessionRecoverer:
         if owner is not None and owner != connection.owner:
             return
         queued = await asyncio.to_thread(self.store.list_pending_inputs, session_id)
-        if queued:
-            await self._deliver_queued_input(conv, queued, live_runners)
+        actionable_queued = [
+            item for item in queued if item.status not in _TERMINAL_PENDING_INPUT_STATUSES
+        ]
+        if actionable_queued:
+            await self._deliver_queued_input(conv, actionable_queued, live_runners)
             return
         recovery = await asyncio.to_thread(self.store.get_session_recovery, session_id)
         if recovery is not None:
@@ -574,7 +578,10 @@ class HostSessionRecoverer:
         startup = self.startup_inputs
         if startup is None or self.app is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
             return
-        head = next((item for item in queued if item.status != "failed"), None)
+        head = next(
+            (item for item in queued if item.status not in _TERMINAL_PENDING_INPUT_STATUSES),
+            None,
+        )
         if head is None:
             return
         if conv.runner_id and self.runners.runner_is_online(conv.runner_id):

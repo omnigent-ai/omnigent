@@ -1220,3 +1220,72 @@ async def test_refused_launch_fails_the_queued_input_and_is_not_retried(recovery
         assert restarted.submitted == []
     finally:
         await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_failed_pending_input_does_not_block_interrupted_turn_recovery(
+    recovery: Any,
+) -> None:
+    """A historical failed queued input must not skip interrupted-turn recovery."""
+    session_id = recovery.conv.id
+    item = queue_input(recovery.store, session_id)
+    assert recovery.store.transition_pending_input(
+        session_id,
+        item.id,
+        expected="in_progress",
+        status="failed",
+        created_at=item.created_at,
+    )
+    restarted = restart_after_outage(recovery)
+    try:
+        await restarted.service.recover(recovery.connection, [])
+        recovery.launch.assert_awaited_once()
+        recovery.initializer.initialize.assert_awaited_once()
+        assert restarted.submitted == []
+    finally:
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_pending_input_does_not_block_interrupted_turn_recovery(
+    recovery: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled queued-input leftover must not skip interrupted-turn recovery."""
+    session_id = recovery.conv.id
+    cancelled_item = queue_input(recovery.store, session_id).model_copy(
+        update={"status": "cancelled"}
+    )
+    monkeypatch.setattr(recovery.store, "list_pending_inputs", lambda _sid: [cancelled_item])
+    restarted = restart_after_outage(recovery)
+    try:
+        await restarted.service.recover(recovery.connection, [])
+        recovery.launch.assert_awaited_once()
+        recovery.initializer.initialize.assert_awaited_once()
+        assert restarted.submitted == []
+    finally:
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_active_pending_input_alongside_failed_row_still_delivers_queued_input(
+    recovery: Any,
+) -> None:
+    """An actionable queued input next to a failed leftover still routes to delivery."""
+    session_id = recovery.conv.id
+    failed_item = queue_input(recovery.store, session_id)
+    assert recovery.store.transition_pending_input(
+        session_id,
+        failed_item.id,
+        expected="in_progress",
+        status="failed",
+        created_at=failed_item.created_at,
+    )
+    queue_input(recovery.store, session_id)
+    restarted = restart_after_outage(recovery)
+    try:
+        await restarted.service.recover(recovery.connection, [])
+        assert restarted.launches == [session_id]
+        assert restarted.submitted == [QUEUED_TEXT]
+        recovery.initializer.initialize.assert_not_awaited()
+    finally:
+        await restarted.inputs.shutdown()
