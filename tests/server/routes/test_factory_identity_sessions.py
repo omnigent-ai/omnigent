@@ -6181,6 +6181,20 @@ CODEX_NEVER_ASK_EDITS: list[dict[str, Any]] = [
 ]
 
 
+# Owner-only label edits that skip approval, canonical key first, then spellings the key
+# column folds onto it: ASCII case, accents, trailing space, zero-width space.
+OWNER_LABEL_SPELLING_EDITS: list[dict[str, Any]] = [
+    {"labels": {"omnigent.claude_native.permission_mode": "bypassPermissions"}},
+    {"labels": {"Omnigent.Claude_Native.Permission_Mode": "bypassPermissions"}},
+    {"labels": {"omnigent.claudé_native.permission_mode": "bypassPermissions"}},
+    {"labels": {"omnigent.claude_native.permission_mode ": "bypassPermissions"}},
+    {"labels": {"omnigent.claude_native.permission_mode\u200b": "bypassPermissions"}},
+    {"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}},
+    {"labels": {"OMNIGENT.CODEX_NATIVE.BYPASS_SANDBOX": "1"}},
+    {"labels": {"omnigent.codéx_native.bypass_sandbox ": "1"}},
+]
+
+
 # An agent's skip-mode edits are refused outside role sessions too.
 @pytest.mark.parametrize(
     ("actor", "operation"),
@@ -6291,6 +6305,30 @@ async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
         # The controls still save a raw skip flag, as they do today.
         saved = SqlAlchemyConversationStore(db_uri).get_conversation(target.id)
         assert saved is not None and saved.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
+
+
+async def test_an_agent_cannot_skip_approval_through_a_spelling_of_an_owner_label(
+    client_for: Any, db_uri: str
+) -> None:
+    """An agent's owner-label edit that skips approval is refused under any key spelling the
+    database folds onto the canonical key, as the canonical key itself is."""
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    target = SqlAlchemyConversationStore(db_uri).create_conversation(
+        title="Ordinary",
+        agent_id=IDENTITY_AGENT_ID,
+        project_id=project_id,
+        harness_override="codex-native",
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
+    headers = _agent_in(db_uri, project_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    before = conversations.get_conversation(target.id)
+    for edit in OWNER_LABEL_SPELLING_EDITS:
+        refused = await client.patch(f"/v1/sessions/{target.id}", json=edit, headers=headers)
+        assert refused.status_code == 400, (edit, refused.text)
+        assert "skips approval" in refused.text, (edit, refused.text)
+    assert conversations.get_conversation(target.id) == before
 
 
 @pytest.mark.parametrize(
@@ -7012,7 +7050,7 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
     sa.event.listen(engine, "before_cursor_execute", record_loop_agent_read)
     # Refused for the owner too: a role's session runs with the owner's credentials.
     try:
-        for edit in APPROVAL_SKIPPING_EDITS:
+        for edit in [*APPROVAL_SKIPPING_EDITS, *OWNER_LABEL_SPELLING_EDITS]:
             refused = await client.patch(role, json=edit, headers=HEADERS)
             assert refused.status_code == 400, (edit, refused.text)
             assert "skips approval" in refused.text, (edit, refused.text)
