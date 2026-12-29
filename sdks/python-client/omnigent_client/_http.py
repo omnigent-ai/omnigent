@@ -62,9 +62,17 @@ def session_url(base_url: str, session_id: str, *subpath: str) -> str:
         ``"http://localhost:8000/v1/sessions/conv_abc123/items"``.
     :raises ValueError: If any segment is not a single path component.
     """
-    segments = (session_id, *subpath)
+    return _resource_url(base_url, "session", session_id, *subpath)
+
+
+def project_url(base_url: str, project_id: str, *subpath: str) -> str:
+    """Build a project URL with the same opaque segment rules as session URLs."""
+    return _resource_url(base_url, "project", project_id, *subpath)
+
+
+def _resource_url(base_url: str, resource: str, *segments: str) -> str:
     for segment in segments:
         if not segment or segment in (".", "..") or "/" in segment:
-            raise ValueError(f"invalid session URL segment {segment!r}")
+            raise ValueError(f"invalid {resource} URL segment {segment!r}")
     encoded = (quote(segment, safe="") for segment in segments)
-    return "/".join((f"{base_url}/v1/sessions", *encoded))
+    return "/".join((f"{base_url}/v1/{resource}s", *encoded))

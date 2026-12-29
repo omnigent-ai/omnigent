@@ -484,6 +484,30 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         return await run_write(background, request, caller, tickets.create_ticket, **fields)
 
     # Before the ticket routes, so these sub-paths aren't read as ticket ids.
+    @router.get(tickets_path + "/stalled")
+    async def list_stalled_tickets(
+        request: Request,
+        caller: reader,
+        stage_id: StageFilter = None,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """List unheld tickets whose board stall clock has elapsed, newest filed first.
+
+        A match is a snapshot, not a claim. Recheck ownership and live work before
+        dispatching. The limit bounds tickets examined, so follow next_cursor even
+        on an empty page. Unavailable activity or session reads return 503.
+        """
+        page = await run(
+            request, caller, tickets.list_tickets, stage_id=stage_id, after=after, limit=limit
+        )
+        factory = factory_for(request, caller.project.user_id)
+        return _listing(
+            await asyncio.to_thread(
+                enrich_ticket_page, factory, caller, access, page, stalled_only=True
+            )
+        )
+
     @router.get(tickets_path + "/search")
     async def search_tickets(
         request: Request,
