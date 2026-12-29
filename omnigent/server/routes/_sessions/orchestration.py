@@ -16416,7 +16416,11 @@ async def _create_session_from_existing_agent(
     assert body.agent_id is not None
 
     _reject_reserved_cost_control_label_seed(body.labels)
-    _reject_server_reserved_label_seed(body.labels, at_creation=True)
+    _reject_server_reserved_label_seed(
+        body.labels,
+        at_creation=True,
+        seeds_initial_items=bool(getattr(body, "initial_items", None)),
+    )
     _scope_muted_label_seed(body.labels, user_id)
     from omnigent.server.routes._mac_chrome_input import stamp_provenance_tracking
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels

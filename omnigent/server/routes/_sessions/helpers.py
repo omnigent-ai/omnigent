@@ -12751,6 +12751,7 @@ def _reject_server_reserved_label_seed(
     labels: dict[str, str] | None,
     *,
     at_creation: bool = False,
+    seeds_initial_items: bool = False,
 ) -> None:
     """
     Reject a client-supplied label map that touches server-internal keys.
@@ -12763,6 +12764,8 @@ def _reject_server_reserved_label_seed(
     :param at_creation: Whether a session is being created, when a continuation
         may carry its predecessor's browser-tool label and copied startup, loop and
         lifecycle attribution labels are discarded.
+    :param seeds_initial_items: Whether the create seeds ``initial_items``, the
+        only create on which ``omnigent.fork.carry_history`` is kept.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
@@ -13016,6 +13019,23 @@ def _reject_server_reserved_label_seed(
     # an arbitrary Codex thread on the parent's app-server (the parent's own main
     # thread, a sibling fork) and inject a turn into it — a turn-injection escape
     # of the per-conversation boundary. Reserve it so only server internals set it.
+    fork_label_keys = [
+        key for key in labels if key == "omnigent.fork" or key.startswith("omnigent.fork.")
+    ]
+    if fork_label_keys and not at_creation:
+        raise OmnigentError(
+            "Fork provenance labels (omnigent.fork.*) are server-owned",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # A fork keeps these labels and its GET returns them, so native /clear and
+    # `omnigent session import` (from hosts of any version) send them on create.
+    # Dropping them there keeps provenance server-owned without breaking those
+    # creates. carry_history is kept only when the create seeds initial_items,
+    # where it rebuilds from the session's own items.
+    for key in fork_label_keys:
+        if key == "omnigent.fork.carry_history" and seeds_initial_items:
+            continue
+        del labels[key]
     if _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY in labels:
         raise OmnigentError(
             f"label {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY!r} is server-internal "

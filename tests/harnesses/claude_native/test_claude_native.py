@@ -9025,6 +9025,7 @@ def test_clone_claude_transcript_rewrites_session_and_cwd_into_clone_project_dir
         source_external_session_id=source_uuid,
         target_external_session_id=target_uuid,
         clone_workspace=clone_workspace.resolve(),
+        source_workspace=source_workspace.resolve(),
     )
 
     expected_target = (
@@ -9092,6 +9093,7 @@ def _clone_side_chat_source_with_boundary(
         source_external_session_id=source_uuid,
         target_external_session_id=target_uuid,
         clone_workspace=clone_workspace.resolve(),
+        source_workspace=source_workspace.resolve(),
         side_chat_boundary=claude_native._SideChatCloneBoundary(
             omnigent_session_id="5cdbea97a2fb0c659bc09605401e2bb2",
             text=SIDE_REFERENCE_ONLY_INSTRUCTIONS,
@@ -9618,6 +9620,7 @@ def test_clone_boundary_write_failure_publishes_nothing(
             source_external_session_id=source_uuid,
             target_external_session_id=target_uuid,
             clone_workspace=clone_workspace.resolve(),
+            source_workspace=source_workspace.resolve(),
             side_chat_boundary=claude_native._SideChatCloneBoundary(
                 omnigent_session_id="5cdbea97a2fb0c659bc09605401e2bb2",
                 text=SIDE_REFERENCE_ONLY_INSTRUCTIONS,
@@ -9697,6 +9700,7 @@ def test_clone_claude_transcript_returns_none_when_source_missing(
         source_external_session_id="00000000-0000-0000-0000-000000000000",
         target_external_session_id="99999999-9999-9999-9999-999999999999",
         clone_workspace=clone_workspace.resolve(),
+        source_workspace=clone_workspace.resolve(),
     )
 
     # No source → no clone; the runner launches fresh.
@@ -9863,6 +9867,7 @@ def test_clone_claude_transcript_detaches_live_background_subagent_handles(
         source_external_session_id=source_uuid,
         target_external_session_id=target_uuid,
         clone_workspace=clone_workspace.resolve(),
+        source_workspace=source_workspace.resolve(),
     )
 
     assert result is not None and result.is_file()
@@ -9967,6 +9972,7 @@ def test_clone_claude_transcript_drops_the_source_cost(
         source_external_session_id=source_uuid,
         target_external_session_id="22222222-2222-2222-2222-222222222222",
         clone_workspace=clone_workspace.resolve(),
+        source_workspace=source_workspace.resolve(),
     )
     moved = tmp_path / "moved.jsonl"
     claude_native._copy_transcript_with_cwd(source=source_path, target=moved, current=tmp_path)
@@ -10162,6 +10168,7 @@ def test_clone_claude_transcript_repairs_stale_image_duplication(
         source_external_session_id=source_uuid,
         target_external_session_id=target_uuid,
         clone_workspace=clone_workspace.resolve(),
+        source_workspace=source_workspace.resolve(),
     )
 
     assert result is not None
@@ -10270,6 +10277,7 @@ def test_clone_claude_transcript_leaves_invalid_image_shaped_text_unchanged(
         source_external_session_id=source_uuid,
         target_external_session_id=target_uuid,
         clone_workspace=clone_workspace.resolve(),
+        source_workspace=source_workspace.resolve(),
     )
 
     assert result is not None
@@ -10631,6 +10639,7 @@ def test_clone_and_cwd_copy_paths_both_collapse_a_dropped_payload(
         source_external_session_id=source_uuid,
         target_external_session_id=target_uuid,
         clone_workspace=clone_workspace.resolve(),
+        source_workspace=source_workspace.resolve(),
     )
     assert cloned is not None
     assert cloned.read_text(encoding="utf-8").count(payload) == 0
@@ -10677,6 +10686,7 @@ def test_clone_claude_transcript_repairs_progressive_jpeg_duplication(
         source_external_session_id=source_uuid,
         target_external_session_id=target_uuid,
         clone_workspace=clone_workspace.resolve(),
+        source_workspace=source_workspace.resolve(),
     )
 
     assert result is not None
