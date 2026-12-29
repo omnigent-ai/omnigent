@@ -154,12 +154,15 @@ def observed_watcher_health(
     session_problem: Callable[[ScheduledTask, Conversation], tuple[str, str] | None],
     task_has_grants: Callable[[str], bool],
     lead_started: Callable[[], bool],
-    canonical: Mapping[str, Any] | None = None,
+    configuration: Mapping[str, Any] | None,
     expected_agent: str | None = None,
     can_manage: bool = False,
 ) -> WatcherHealth:
     """Read an owned watcher's task grants, then its session and continued-session check,
-    then judge it. Another account's task reads nothing more: its ownership decides."""
+    then judge it against its canonical *configuration*. Another account's task reads nothing
+    more: its ownership decides. Without a configuration, this server can't run the watcher."""
+    if configuration is None:
+        return WatcherHealth("needs_repair", reason=unsupported_watcher(provider))
     source: Conversation | None = None
     shared = usable = False
     if task is not None and watcher_owned(provider, payload, task):
@@ -184,10 +187,14 @@ def observed_watcher_health(
         lead_started=lead_started,
         task_has_grants=shared,
         session_usable=usable,
-        canonical=canonical,
+        canonical=configuration,
         expected_agent=expected_agent,
         can_manage=can_manage,
     )
+
+
+def unsupported_watcher(provider: ConnectionProvider) -> str:
+    return f"This server can't run this {provider.name} watcher."
 
 
 def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:

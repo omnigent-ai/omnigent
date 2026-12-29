@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import Mock, patch
 
 import httpx
@@ -24,9 +24,15 @@ from fastapi import FastAPI
 
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta import slack_link
+from omnigent.factory.beta.connection_rules import (
+    ConnectionAccountRef,
+    ConnectionRule,
+    ConnectionRuleStore,
+)
 from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
 from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE, BetaClaimTakenError
+from omnigent.factory.managed_tasks import PROVIDERS
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
@@ -1602,22 +1608,45 @@ async def test_unknown_binding_never_authorizes_task_retirement(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("provider", "name"), [("github", "GitHub"), ("jira", "Jira")])
-async def test_a_rule_watcher_is_skipped_unpaused_before_any_beta_read(
-    make: Any, provider: str, name: str
+@pytest.mark.parametrize(
+    ("provider", "reason"),
+    [
+        ("github", "Use Connections to repair this GitHub watcher."),
+        ("jira", "This server can't run this Jira watcher."),
+    ],
+)
+async def test_a_rule_watchers_fire_is_judged_against_its_rule(
+    make: Any, provider: Literal["github", "jira"], reason: str
 ) -> None:
-    """No rule watcher runs on this server: its fire is skipped and the watcher stays active."""
+    """A rule watcher's fire is judged against its stored rule. A provider this server can't run
+    is refused; a live provider's watcher passes that check, and this one needs Repair."""
     app, _client, project, _binding, task = await _manager(make)
-    tasks = app.state.scheduled_task_store
-    header = {"source": provider, "factoryTarget": {"projectId": project, "ruleId": task.id}}
+    factory, tasks = app.state.factory, app.state.scheduled_task_store
+    owner = factory.project(project).user_id
+    definition = PROVIDERS[provider]
+    rule = ConnectionRule(
+        id=uuid.uuid4().hex,
+        project_id=project,
+        provider=provider,
+        provider_instance="example",
+        source_scope={definition.source_name: "EXAMPLE"},
+        scope_key="example",
+        account_ref=ConnectionAccountRef("example", owner),
+        events=list(definition.poll_instructions),
+        filters={},
+        desired_state="active",
+        revision=1,
+        manager_task_id=task.id,
+        created_by=owner,
+        created_at=1,
+        request_key=uuid.uuid4().hex,
+    )
+    assert ConnectionRuleStore(factory.beta).put(rule, expected_revision=None)
+    header = {"source": provider, "factoryTarget": {"projectId": project, "ruleId": rule.id}}
     prompt = f"<!-- omnigent-trigger v1 {json.dumps(header, separators=(',', ':'))} -->\nWatch"
-    task = tasks.update(task.id, prompt=prompt)
-    with recorded_statements(engines=[sa.Engine]) as statements:
-        delivered, run = await _fire(app, task)
-    assert delivered == [] and run.status == "skipped"
-    assert run.error == f"This server doesn't run {name} rule watchers yet; this run was skipped."
-    assert tasks.get(task.id).state == "active"
-    assert not any(table.startswith("beta_factory_") for table in _factory_tables(statements))
+    delivered, run = await _fire(app, tasks.update(task.id, prompt=prompt))
+    assert delivered == [] and (run.status, run.error) == ("skipped", reason)
+    assert tasks.get(task.id).state == "paused"
 
 
 @pytest.mark.asyncio

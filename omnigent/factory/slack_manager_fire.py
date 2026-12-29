@@ -104,14 +104,6 @@ async def manager_fire_preflight(
         raise OmnigentError(
             f"{provider.name} manager storage is temporarily unavailable", code=ErrorCode.CONFLICT
         )
-    if target.kind == "connection_rule":
-        # Left unpaused for a server that runs rule watchers, before any beta read.
-        if not project_owned:
-            return None, refusal
-        return None, (
-            f"This server doesn't run {provider.name} rule watchers yet; this run was skipped.",
-            "factory_slack_binding_unavailable",
-        )
     # Resolving factory.beta can wait on a lock worker threads hold, so it runs off the loop too.
     doc = await asyncio.to_thread(
         lambda: factory.beta.get_doc_after_gate(project.id, target.kind, target.connection_id)

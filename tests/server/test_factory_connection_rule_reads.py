@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Collection
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +23,7 @@ from omnigent.factory.beta.connection_rule_reads import batch_session_permission
 from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
+from omnigent.factory.beta.slack_manager import watcher_configuration
 from omnigent.factory.beta.store import (
     BetaRevisionConflictError,
     BetaStoreError,
@@ -33,6 +34,7 @@ from omnigent.factory.beta.watcher_health import (
     watcher_session_label_keys,
     watcher_session_usable,
 )
+from omnigent.factory.managed_tasks import WatcherTarget
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -166,7 +168,18 @@ async def rule_server(runtime_init: None, db_uri: str, tmp_path: Path) -> Any:
         factory.close()
 
 
-def _seed(server: Any, provider: str = "jira", *, state: str = "missing") -> ConnectionRule:
+def _watcher(rule: ConnectionRule) -> dict[str, Any]:
+    """*rule*'s canonical watcher, or for a provider this server can't run, a continuation
+    whose header names the rule."""
+    target = WatcherTarget(rule.project_id, rule.id, "connection_rule", rule.provider)
+    built = watcher_configuration(target, {**rule.extra, **asdict(rule)})
+    if built is None:
+        return {"prompt": watcher_prompt(rule), "session_mode": "continue"}
+    # Every test task is already an automation.
+    return {name: value for name, value in built[1].items() if name != "kind"}
+
+
+def _seed(server: Any, provider: str = "github", *, state: str = "missing") -> ConnectionRule:
     """Store a rule and, for live states, a private watcher continuing its own session."""
     app, _, project, tasks, permissions, agent_id = server
     task = _task(tasks, owner=OWNER)
@@ -185,13 +198,10 @@ def _seed(server: Any, provider: str = "jira", *, state: str = "missing") -> Con
             labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id},
         )
         tasks.update(
-            task.id,
-            prompt=watcher_prompt(rule),
-            agent_id=agent_id,
-            session_mode="continue",
-            session_id=conv.id,
-            state=desired,
+            task.id, **_watcher(rule), agent_id=agent_id, session_id=conv.id, state=desired
         )
+        if state == "edited":
+            tasks.update(task.id, rrule="FREQ=DAILY")
         permissions.grant(OWNER, conv.id, LEVEL_OWNER)
         if state == "shared":
             permissions.grant(VIEWER, conv.id, LEVEL_READ)
@@ -606,19 +616,28 @@ def test_bounded_session_grants(connections: Any, db_uri: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("state", "expected"),
+    ("provider", "state", "expected"),
     [
-        ("missing", {**REPAIR, "state": "lead_not_started"}),
-        ("deleted", {**REPAIR, "state": "lead_not_started"}),
-        ("shared", REPAIR),
-        ("paused", {"state": "paused", "action": None, "reason": None}),
-        ("usable", {"state": "lead_not_started", "action": "delivery_recovery", "reason": None}),
+        ("github", "missing", {**REPAIR, "state": "lead_not_started"}),
+        ("github", "deleted", {**REPAIR, "state": "lead_not_started"}),
+        ("github", "shared", REPAIR),
+        ("github", "edited", REPAIR),
+        ("github", "paused", {"state": "paused", "action": None, "reason": None}),
+        (
+            "github",
+            "usable",
+            {"state": "lead_not_started", "action": "delivery_recovery", "reason": None},
+        ),
+        ("jira", "usable", {**REPAIR, "reason": "This server can't run this Jira watcher."}),
     ],
 )
-async def test_route_health_states(rule_server: Any, state: str, expected: dict[str, Any]) -> None:
-    """No Lead runs here, so a usable watcher reports Lead recovery rather than healthy."""
+async def test_route_health_states(
+    rule_server: Any, provider: str, state: str, expected: dict[str, Any]
+) -> None:
+    """No Lead runs here, so a usable watcher reports Lead recovery rather than healthy, and
+    one whose provider this server can't run needs Repair."""
     project = rule_server[2]
-    rule = _seed(rule_server, state=state)
+    rule = _seed(rule_server, provider, state=state)
     for user in (OWNER, MANAGER, VIEWER):
         for url in (_url(project), _url(project, rule)):
             response = await _get(rule_server, url, user)

@@ -48,6 +48,7 @@ from omnigent.factory.beta.watcher_prompt import (
     PRIVATE_CONTINUATION,
     SESSION_TOOLS,
     WATCHER_INTERVAL_MINUTES,
+    rule_watcher_configuration,
     watcher_prompt,
 )
 from omnigent.factory.managed_tasks import (
@@ -142,7 +143,26 @@ def watcher_configuration(
     target: WatcherTarget, payload: dict[str, Any]
 ) -> tuple[str, dict[str, Any]] | None:
     """The name and canonical configuration of *target*'s watcher, or None when its
-    document can't build them."""
+    document can't build them, as for a rule whose provider isn't live."""
+    if target.kind == "connection_rule":
+        provider = document_provider(target.kind, payload)
+        scope, events = payload.get("source_scope"), payload.get("events")
+        source = scope.get(provider.source_name) if provider and isinstance(scope, dict) else None
+        if (
+            provider is None
+            or not provider.live
+            or not isinstance(source, str)
+            or not isinstance(events, list)
+            or not events
+            or not all(
+                isinstance(event, str) and event in provider.poll_instructions for event in events
+            )
+        ):
+            return None
+        configuration = rule_watcher_configuration(
+            provider, target.project_id, target.connection_id, source, events
+        )
+        return f"{provider.name} watcher: {source}", configuration
     channel_id = payload.get("channel_id")
     if target.kind != "slack_binding" or not isinstance(channel_id, str):
         return None
@@ -209,8 +229,6 @@ def _observed_health(
 ) -> WatcherHealth:
     """Read an owned watcher's grants and session, then judge it against *payload*."""
     built = watcher_configuration(target, payload)
-    if built is None:
-        return WatcherHealth("needs_repair")
     conversations, permissions = factory.conversation_store, factory.slack_manager_permissions
     check = factory.slack_manager_session_problem
     return observed_watcher_health(
@@ -229,7 +247,7 @@ def _observed_health(
         session_problem=lambda task, source: check(task, source) if check else None,
         task_has_grants=lambda task_id: has_scheduled_task_grants(permissions, task_id),
         lead_started=lead_started,
-        canonical=built[1],
+        configuration=built and built[1],
     )
 
 
@@ -982,6 +1000,7 @@ def ensure_manager(
                 session_mode="continue",
                 mcp_services=mcp_services,
                 kind="automation",
+                overlap_mode=configuration.get("overlap_mode", "allow"),
                 # A marked first start is active now: its first fire creates the session.
                 state="active" if marked else "paused",
                 host_id=placement.host_id,
