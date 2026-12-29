@@ -520,6 +520,30 @@ Like legacy fires, it stamps `last_run_at` and `last_run_conversation_id` on the
 task. Both paths create sessions with the same helper, so per-task settings such as
 the model override apply to both.
 
+### Automations that keep failing to start
+
+With the default-off `automation_failure_backoff` release feature, an automation whose
+scheduled runs keep failing to start slows down instead of repeating at full pace:
+
+- **Waiting.** From the third failed start in a row, the next run waits 5 minutes, doubling
+  with each further failure up to 4 hours, then runs at the schedule's next time.
+  Occurrences inside the wait are passed over without a run. Any run that starts, including
+  Run now, ends the wait.
+- **Pausing.** Five in a row over at least an hour pause the automation if the last one
+  needs a person to fix it: `continued_session_archived`, `continued_session_context_full`,
+  `continued_session_incompatible` or `host_not_found`. If the automation was edited after
+  that run was claimed, it waits instead.
+- **Counting.** Any run that started ends the count, even if its turn failed later. Skipped
+  runs, failed retries and failed Run now requests are passed over. A start that recovery
+  fails after its server stopped counts, but sets no wait.
+- **Telling the owner.** The failed run's error says that the next one waits or that the
+  automation is paused. The Inbox shows that text once the automation is paused.
+
+Timers and the hidden proactive task are left alone. Each failed scheduled start adds one
+indexed read of at most 50 of the automation's runs; a run that starts adds none. Turning
+the feature off stops new waits and pauses. A wait already set still ends, and a paused
+automation stays paused until it is resumed.
+
 ### Acting as the owner
 
 The executor runs under the owner's account and host-owner scopes, like legacy
@@ -1361,7 +1385,7 @@ not have the new delivery correlation.
 | `scheduled_run_claim_skipped` | The occurrence was already claimed, or the task changed, paused, or was deleted. | `target` |
 | `scheduled_run_session_created` | A new session was created, before owner grants and host/sandbox startup. Continued-session sends do not emit this event. | `session_id`, `session_delay_seconds` |
 | `scheduled_run_session_attached` | The executor attached or replaced its session. | `target`, `session_delay_seconds` |
-| `scheduled_run_startup_ended` | Startup ended on its executing server. | `target`, `outcome`, `error_code`, known `failure_stage`, `startup_delay_seconds` |
+| `scheduled_run_startup_ended` | Startup ended on its executing server. | `target`, `outcome`, `error_code`, known `failure_stage`, `startup_delay_seconds`, `task_paused=True` if recording it paused the automation |
 | `scheduled_run_prompt_dispatch_started` | The server begins a direct send or processes a saved input through normal dispatch. A competing saved-input worker may lose the claim and send nothing. | `session_id`, `dispatch_id`, saved `input_id` when applicable |
 | `scheduled_run_prompt_sent` | Dispatch returned explicit runner acceptance, before saved-input housekeeping. Failures inside dispatch after acceptance can suppress this event (see below). Handled native startup refusals do not count. | `session_id`, `dispatch_id`, `input_id` when saved, `prompt_delay_seconds`, `target`, `session_mode` |
 | `scheduled_run_prompt_not_accepted` | Direct dispatch returns a handled refusal. Logs the non-delivery without raising or changing the existing run-status flow. | `session_id`, `dispatch_id`, `failure_stage=prompt_send`, `outcome=not_sent` |

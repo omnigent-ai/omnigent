@@ -3743,6 +3743,9 @@ def create_app(
                     batch_size=dispatch_config.batch_size,
                     max_startups=dispatch_config.max_startups,
                     recovery_seconds=dispatch_config.recovery_seconds,
+                    failure_backoff=lambda: app_inst.state.feature_flags.enabled(
+                        Feature.AUTOMATION_FAILURE_BACKOFF
+                    ),
                 )
                 # Events recorded, or a continued session gone idle, start a poll at once.
                 session_triggers.install_scheduler_wake(
