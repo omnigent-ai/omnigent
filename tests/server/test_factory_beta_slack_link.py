@@ -1764,7 +1764,8 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
 
 
 @pytest.mark.asyncio
-async def test_repair_refuses_a_watcher_another_owner_holds(make: Any) -> None:
+@pytest.mark.parametrize("connection", ["slack_link", "github_rule"])
+async def test_repair_refuses_a_watcher_another_owner_holds(make: Any, connection: str) -> None:
     """Repair checks a saved watcher's host only for a watcher the project's owner holds."""
     app, client, project, binding, task = await _manager(make)
     factory = app.state.factory
@@ -1780,12 +1781,36 @@ async def test_repair_refuses_a_watcher_another_owner_holds(make: Any) -> None:
             session_mode="continue",
             host_id=task.host_id,
         )
-    key = (project, slack_link.BINDING_KIND, binding["id"])
-    assert factory.beta.update_claim_metadata(
-        *key, {"manager_task_id": foreign.id}, claim_kind=slack_link.CLAIM_KIND
-    )
+    if connection == "slack_link":
+        key = (project, slack_link.BINDING_KIND, binding["id"])
+        assert factory.beta.update_claim_metadata(
+            *key, {"manager_task_id": foreign.id}, claim_kind=slack_link.CLAIM_KIND
+        )
+        path = f"{_links(project)}/{binding['id']}/repair"
+    else:
+        owner = factory.project(project).user_id
+        rule = ConnectionRule(
+            id=uuid.uuid4().hex,
+            project_id=project,
+            provider="github",
+            provider_instance="github.com",
+            source_scope={"repository_id": 1296269, "repository": "example/widgets"},
+            scope_key="github:1296269",
+            account_ref=ConnectionAccountRef("octo", owner),
+            events=["issue_opened"],
+            filters={},
+            desired_state="active",
+            revision=1,
+            manager_task_id=foreign.id,
+            created_by=owner,
+            created_at=1,
+            request_key=uuid.uuid4().hex,
+        )
+        assert ConnectionRuleStore(factory.beta).put(rule, expected_revision=None)
+        key = (project, "connection_rule", rule.id)
+        path = f"/v1/projects/{project}/connections/rules/{rule.id}/repair"
     before = factory.beta.get_doc(*key)
-    refused = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    refused = await client.post(path)
     assert refused.status_code == 409, refused.text
     assert refused.json()["error"]["message"] == "The watcher changed; retry"
     assert factory.beta.get_doc(*key) == before
