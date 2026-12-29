@@ -1799,9 +1799,10 @@ session up to the one a person started, each in that root's mode or a stricter
 one. A Claude SDK, Pi or ACP session anywhere in that chain keeps the prompt, and
 so does a link the server cannot trace. A wakeup the ordinary rules already allow,
 such as the native reminder exceptions above, stays allowed without that check.
-In a chain that qualifies, the worker's task creates and updates get the strictest review
-that any session in it would get if a person had started it, so they still ask if
-any session in the chain would ask.
+With the `worker_task_chain_review` release flag on, in a chain that qualifies, the
+worker's task creates and updates get the strictest review that any session in it
+would get if a person had started it, so they still ask if any session in the chain
+would ask. With it off, they ask.
 Once a session runs 5 watches, the next one asks; watch calls sent together also
 count the ones still under review ahead of them. When the call reports no count
 (Pi sends its tools straight to the server), a Claude SDK session asks and a

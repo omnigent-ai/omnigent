@@ -23,6 +23,7 @@ from omnigent.native.permission_modes import (
     created_session_launch_args,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import worker_task_chain_review_enabled
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
@@ -628,7 +629,8 @@ def worker_scheduled_task_review(
 
     Each session's own launch settings choose its review, as for a session a person
     started. The worker gets ``"ask"`` unless its chain lets its watches skip the card and
-    no session in it asks or runs Claude SDK, whose mode the server cannot confirm.
+    no session in it asks or runs Claude SDK, whose mode the server cannot confirm. While
+    ``worker_task_chain_review`` is off it always gets ``"ask"``, without reading the chain.
 
     :param worker_id: The worker session, started by an agent.
     :param worker_harness: The harness the worker runs, from its spec, or ``None``.
@@ -636,6 +638,8 @@ def worker_scheduled_task_review(
     :param loaded_rows: Sessions the policy build already read for this request, by id.
     :returns: The review to apply, as :func:`scheduled_task_review` names them.
     """
+    if not worker_task_chain_review_enabled():
+        return "ask"
     try:
         chain = _qualifying_chain(worker_id, worker_harness, conversation_store, loaded_rows)
     except Exception:

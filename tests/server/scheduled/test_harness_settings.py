@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +20,7 @@ from omnigent.errors import OmnigentError
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature
 from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY
 from omnigent.server.scheduled.harness_settings import (
     MAX_WATCH_APPROVAL_CHAIN_SESSIONS,
@@ -43,6 +44,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.session import bundle_files
 
 _NULL_HINT = "JSON null (not the string 'null') for the agent default"
@@ -1024,6 +1026,14 @@ _CURSOR_YOLO_WITH_EXTRA_ARGS = _Member(
 )
 
 
+@pytest.fixture
+def worker_task_chain_review_on() -> Iterator[None]:
+    """Serve ``worker_task_chain_review`` as on for the test."""
+    with serving_features({Feature.WORKER_TASK_CHAIN_REVIEW}):
+        yield
+
+
+@pytest.mark.usefixtures("worker_task_chain_review_on")
 @pytest.mark.parametrize(
     ("members", "links", "worker_harness", "expected"),
     [
@@ -1105,6 +1115,28 @@ def test_worker_task_review_is_the_strictest_in_its_chain(
     assert worker_scheduled_task_review(ids[-1], worker_harness, store) == expected
 
 
+def test_worker_task_review_asks_without_reading_while_its_flag_is_off(db_uri: str) -> None:
+    """Off, a worker that would qualify still asks, and its chain isn't read."""
+    ids = _persist_chain(db_uri, [_Member("auto"), _Member("auto")], links=["label"])
+    store = SqlAlchemyConversationStore(db_uri)
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement)
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        with serving_features(set()):
+            assert worker_scheduled_task_review(ids[-1], "claude-native", store) == "ask"
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert statements == []
+    with serving_features({Feature.WORKER_TASK_CHAIN_REVIEW}):
+        assert worker_scheduled_task_review(ids[-1], "claude-native", store) == "check_updates"
+
+
+@pytest.mark.usefixtures("worker_task_chain_review_on")
 def test_worker_task_review_asks_when_its_chain_cannot_be_traced(
     db_uri: str, caplog: pytest.LogCaptureFixture
 ) -> None:

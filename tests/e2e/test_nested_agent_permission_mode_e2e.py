@@ -189,7 +189,7 @@ def test_nested_agent_runs_unattended_like_its_creator(
     base_env = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG", "TMPDIR"}}
     with tempfile.TemporaryDirectory(prefix="nested-mode-", dir="/tmp") as native_state:
         env = {
-            "OMNIGENT_FEATURES": "sibling_sessions",
+            "OMNIGENT_FEATURES": "sibling_sessions,worker_task_chain_review",
             "OMNIGENT_CONFIG_HOME": str(config),
             "OMNIGENT_CODEX_NATIVE_STATE_DIR": native_state,
             "OMNIGENT_DISABLE_CATALOG_LOOKUP": "1",

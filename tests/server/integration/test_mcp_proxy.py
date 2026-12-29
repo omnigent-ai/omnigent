@@ -25,6 +25,7 @@ import pytest
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import get_conversation_store
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
@@ -32,6 +33,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_session
 
@@ -548,16 +550,22 @@ async def _call_guarded_tool(
 
 
 @pytest.mark.parametrize(
-    ("root_mode", "middle_labels", "skips_watcher_card"),
+    ("root_mode", "middle_labels", "skips_watcher_card", "task_review_on"),
     [
-        pytest.param("auto", None, True, id="same-mode-person-chain"),
+        pytest.param("auto", None, True, True, id="same-mode-person-chain"),
+        pytest.param("auto", None, True, False, id="same-mode-person-chain-task-review-off"),
         pytest.param(
-            "bypassPermissions", None, False, id="automatic-worker-under-full-access-root"
+            "bypassPermissions",
+            None,
+            False,
+            True,
+            id="automatic-worker-under-full-access-root",
         ),
         pytest.param(
             "auto",
             {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "sched_0123456789abcdef"},
             False,
+            True,
             id="automation-in-chain",
         ),
     ],
@@ -569,12 +577,15 @@ async def test_a_watcher_from_a_person_started_chain_runs_without_its_card(
     root_mode: str,
     middle_labels: dict[str, str] | None,
     skips_watcher_card: bool,
+    task_review_on: bool,
 ) -> None:
     """A worker's ``sys_watch_set`` skips its card only in a person's chain.
 
-    In that chain, creating an automation from the same worker gets the review a person's
-    session in that mode would, so one that would run skipping approval still asks.
+    In that chain, with ``worker_task_chain_review`` on, creating an automation from the
+    same worker gets the review a person's session in that mode would, so one that would
+    run skipping approval still asks. Off, every automation it creates asks.
     """
+    flags = {Feature.WORKER_TASK_CHAIN_REVIEW} if task_review_on else set()
     root_id = (await create_test_session(client, name="watch-root"))["id"]
     worker_id = await asyncio.to_thread(
         _build_person_chain,
@@ -608,17 +619,19 @@ async def test_a_watcher_from_a_person_started_chain_runs_without_its_card(
             assert executions == []
 
         call = _TASK_CALL
-        if skips_watcher_card:
-            task = await _call_guarded_tool(
-                client, worker_id, runner_client, monkeypatch, _TASK_CALL
-            )
+        if skips_watcher_card and task_review_on:
+            with serving_features(flags):
+                task = await _call_guarded_tool(
+                    client, worker_id, runner_client, monkeypatch, _TASK_CALL
+                )
             assert task["result"].get("resultType") != "input_required", task
             [execution] = executions
             assert execution["params"]["name"] == "sys_scheduled_task_create"
             executions.clear()
             widened = {**_VALID_TASK, "permission_mode": "bypassPermissions"}
             call = {**_TASK_CALL, "arguments": widened}
-        task = await _call_guarded_tool(client, worker_id, runner_client, monkeypatch, call)
+        with serving_features(flags):
+            task = await _call_guarded_tool(client, worker_id, runner_client, monkeypatch, call)
         assert task["result"]["resultType"] == "input_required", task
         [(task_elicitation_id, task_card)] = task["result"]["inputRequests"].items()
         assert _TASK_CARD in task_card["params"]["message"], task_card
@@ -660,3 +673,44 @@ async def test_a_watch_hop_statement_count_is_fixed(
     # Connection checkouts emit PRAGMAs, which vary with the pool and are not counted.
     queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
     assert len(queries) == _WATCH_HOP_QUERIES, queries
+
+
+async def test_the_task_change_chain_review_reads_one_owner_per_session_and_none_while_off(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Load guard: off, a worker's task create reads no owners; on, one per chain session.
+
+    The create widens its permission mode, so it asks either way and only the chain review
+    differs. The chain's rows were already loaded by the policy build.
+    """
+    root_id = (await create_test_session(client, name="task-review-root"))["id"]
+    worker_id = await asyncio.to_thread(
+        _build_person_chain, db_uri, root_id, root_mode="auto", middle_labels=None
+    )
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": {"output": "ran"}})
+
+    widened = {
+        **_TASK_CALL,
+        "arguments": {**_VALID_TASK, "permission_mode": "bypassPermissions"},
+    }
+    owner_reads: dict[bool, int] = {}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner.test"
+    ) as runner_client:
+        for on in (False, True):
+            with (
+                serving_features({Feature.WORKER_TASK_CHAIN_REVIEW} if on else set()),
+                recorded_statements(db_uri) as statements,
+            ):
+                task = await _call_guarded_tool(
+                    client, worker_id, runner_client, monkeypatch, widened
+                )
+            assert task["result"]["resultType"] == "input_required", task
+            [elicitation_id] = task["result"]["inputRequests"]
+            _pending_policy_ask_writes.pop(elicitation_id, None)
+            owner_reads[on] = sum("FROM session_permissions" in sql for sql in statements)
+    assert owner_reads == {False: 0, True: 2}
