@@ -367,7 +367,7 @@ def test_generic_model_ambiguous_catalog_does_not_guess_capability(monkeypatch, 
 @pytest.mark.parametrize(
     ("claude_url", "sdk_provider_adaptive"),
     [
-        pytest.param("https://gateway.example/anthropic", None, id="generic"),
+        pytest.param("https://gateway.example/anthropic", False, id="generic"),
         # A Databricks gateway surface also gets native Pi's provider default.
         pytest.param("https://gateway.example/ai-gateway/anthropic", True, id="databricks"),
     ],
@@ -396,7 +396,11 @@ def test_native_and_sdk_agree_on_anthropic_thinking(
         catalog_models=[catalog] if catalog_available else [],
     )["providers"]["databricks-anthropic"]
     assert native["compat"]["forceAdaptiveThinking"] is True
-    assert sdk.get("compat", {}).get("forceAdaptiveThinking") is sdk_provider_adaptive
+    sdk_compat = sdk.get("compat", {})
+    if sdk_provider_adaptive:
+        assert sdk_compat["forceAdaptiveThinking"] is True
+    else:
+        assert "forceAdaptiveThinking" not in sdk_compat
     for provider in (native, sdk):
         entry = next(row for row in provider["models"] if row["id"] == model)
         assert entry.get("compat", {}).get("forceAdaptiveThinking") is adaptive
