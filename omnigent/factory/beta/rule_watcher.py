@@ -37,6 +37,8 @@ from omnigent.factory.slack_manager_fire import RULE_WATCHER_BUSY
 from omnigent.server.routes.scheduled_task_permissions import scheduled_task_owner_id
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from omnigent.entities import Conversation, Project, ScheduledTask
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.factory.slack_trigger import ManagerPlacement
@@ -145,6 +147,21 @@ def _reserved_task(rule: ConnectionRule) -> str | None:
     return task_id if isinstance(task_id, str) else None
 
 
+def _unattached(task: ScheduledTask) -> Callable[[ScheduledTask], None]:
+    """Guard that *task* still has no session, the same owner and the pin it was read with."""
+    pin = (task.host_id, task.execution_target)
+
+    def guard(current: ScheduledTask) -> None:
+        if (
+            current.session_id is not None
+            or current.user_id != task.user_id
+            or (current.host_id, current.execution_target) != pin
+        ):
+            raise _changed()
+
+    return guard
+
+
 def _attach_session(
     factory: FactoryRuntime,
     tasks: ScheduledTaskStore,
@@ -155,19 +172,15 @@ def _attach_session(
     """Prepare the watcher's private session beside the Lead, then let it run as its rule says."""
     prepared = _prepare_manager_session(factory, task, project)
     attached = False
-
-    def unattached(current: ScheduledTask) -> None:
-        if current.session_id is not None or current.user_id != task.user_id:
-            raise _changed()
-
     try:
+        # A session prepared on a pin a retry has since moved loses to the retry's own.
         attached = (
             tasks.update(
                 task.id,
                 session_id=prepared.session_id,
                 host_id=prepared.host_id,
                 state=state,
-                guard=unattached,
+                guard=_unattached(task),
             )
             is not None
         )
@@ -242,6 +255,10 @@ def start_rule_watcher(
         restore = {name: value for name, value in configuration.items() if name != "kind"}
         task = tasks.update(task_id, project_id=None, **restore) or task
     if task.session_id is None:
+        pin = {"host_id": placement.host_id, "execution_target": placement.execution_target}
+        if any(getattr(task, name) != value for name, value in pin.items()):
+            # A retry places the watcher where this save validated, not where the first start did.
+            task = tasks.update(task_id, guard=_unattached(task), **pin) or task
         _attach_session(factory, tasks, task, project, rule.desired_state)
     started = replace(
         rule, manager_task_id=task_id, manager_operation=None, revision=rule.revision + 1

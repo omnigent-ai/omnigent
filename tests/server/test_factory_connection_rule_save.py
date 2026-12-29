@@ -12,6 +12,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import connection_rule_reads, rule_watcher
 from omnigent.factory.beta.connection_rule_reads import _RULE_ID_NAMESPACE
 from omnigent.factory.beta.connection_rules import ConnectionRuleStore
@@ -68,6 +69,18 @@ async def save(
 
 def watchers(app: FastAPI) -> list[Any]:
     return [task for task in app.state.scheduled_task_store.list() if is_rule_watcher(task.prompt)]
+
+
+def move_lead(app: FastAPI, project: str) -> str:
+    """Move the project's Lead to another connected host of the Owner's, and return its id."""
+    factory, host_id = app.state.factory, uuid.uuid4().hex
+    # A host's name is its key per owner, so the second gets its own.
+    app.state.host_store.upsert_on_connect(host_id, "desktop", ALICE)
+    app.state.host_store.update_harness_readiness(host_id, {"claude-native": True})
+    app.state.host_registry.online.add(host_id)
+    lead = factory.live_router_session(factory.project(project))
+    factory.conversation_store.set_host_id(lead.id, host_id, workspace="/home/owner")
+    return host_id
 
 
 @pytest.mark.asyncio
@@ -213,12 +226,16 @@ async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
     view = await client.get(path, headers=owner)
     assert view.json()["health"]["state"] == "starting", view.text
     tasks.update(reserved, rrule="FREQ=MINUTELY;INTERVAL=5")
-    # A retry restores and finishes the reserved watcher, and later ones change nothing.
+    moved = move_lead(app, project)
+    # A retry restores and finishes the reserved watcher beside the moved Lead.
     for _ in range(2):
         response = await save(client, project, _body())
         assert response.status_code == 200, response.text
         assert response.json()["id"] == partial.id
     assert [(task.id, task.rrule) for task in watchers(app)] == [(reserved, stored.rrule)]
+    task = tasks.get(reserved)
+    assert (task.host_id, task.execution_target) == (moved, "connected_host")
+    assert factory.conversation_store.get_conversation(task.session_id).host_id == moved
     assert tasks.get(neighbour.id) == neighbour
 
     # A duplicate start that runs while the first is creating the watcher shares it.
@@ -269,6 +286,50 @@ async def test_a_retry_refuses_a_reserved_task_shared_meanwhile(
     assert response.status_code == 409, response.text
     task = app.state.scheduled_task_store.get(rule.manager_task_id)
     assert task is not None and task.session_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_start_on_the_old_pin_cannot_attach_after_a_retry_moved_the_watcher(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    factory, tasks = app.state.factory, app.state.scheduled_task_store
+    prepare = factory.slack_manager_create_session
+    monkeypatch.setattr(factory, "slack_manager_create_session", None)
+    assert (await save(client, project, _body())).status_code == 409
+    [rule] = ConnectionRuleStore(factory.beta).list_by_project(project).items
+    old_pin = tasks.get(rule.manager_task_id)
+    moved = move_lead(app, project)
+    prepared: list[str] = []
+
+    def recorded_prepare(task: Any, project: Any) -> Any:
+        session = prepare(task, project)
+        prepared.append(session.session_id)
+        return session
+
+    monkeypatch.setattr(factory, "slack_manager_create_session", recorded_prepare)
+    update, lost = tasks.update, []
+
+    def old_start_attaches_after_the_re_pin(task_id: str, **fields: Any) -> Any:
+        updated = update(task_id, **fields)
+        if "execution_target" in fields and not lost:
+            entity = factory.project(project)
+            try:
+                rule_watcher._attach_session(factory, tasks, old_pin, entity, "active")
+            except OmnigentError as error:
+                lost.append(error.code)
+        return updated
+
+    monkeypatch.setattr(tasks, "update", old_start_attaches_after_the_re_pin)
+    response = await save(client, project, _body())
+    assert response.status_code == 200, response.text
+    # Only the retry's own session attaches; the old pin's is discarded with a 409.
+    assert lost == [ErrorCode.CONFLICT]
+    [old_session, retry_session] = prepared
+    assert factory.conversation_store.get_conversation(old_session) is None
+    task = tasks.get(rule.manager_task_id)
+    assert (task.host_id, task.session_id) == (moved, retry_session)
+    assert [watcher.id for watcher in watchers(app)] == [task.id]
 
 
 @pytest.mark.asyncio
