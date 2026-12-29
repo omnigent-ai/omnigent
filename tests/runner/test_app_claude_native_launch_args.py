@@ -1909,26 +1909,57 @@ async def test_auto_create_claude_terminal_seeds_trust_with_launch_env(
         assert added_dirs == ()
 
 
+@pytest.mark.parametrize("publication_stage", ["before-reset", "during-launch"])
 async def test_auto_create_claude_terminal_logs_stage_timings(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    publication_stage: str,
 ) -> None:
-    """A launched Claude pane logs how long each launch stage took."""
+    """A launch logs its stages, fences stale writes and restores publication authority."""
     import logging
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock, Mock
 
-    from omnigent.entities.session_resources import SessionResourceView
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.runner import session_instructions as instructions
     from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.terminals import TerminalRegistry
+    from tests.runner.helpers import make_test_terminal_instance
 
-    registry = Mock(spec=SessionResourceRegistry)
-    registry.launch_required_terminal.return_value = SessionResourceView(
-        id="terminal_claude_main",
-        type="terminal",
-        session_id="conv_timed_launch",
-        name="claude:main",
-        metadata={"running": True},
-    )
+    session_id = "conv_timed_launch"
+    for state in ("_latest", "_given", "_pending"):
+        monkeypatch.setattr(instructions, state, {})
+    monkeypatch.setattr(instructions, "_retired", set())
+    instructions.remember_given_instructions(session_id, "A")
+    instructions.transfer_session_instructions(session_id, "conv_replacement")
+    instructions.remember_session_instructions(session_id, "C")
+    delayed = instructions.claim_instructions_publication()
+    prepare_bridge_dir = bridge.prepare_bridge_dir
+
+    def prepare_with_delayed_write(*args, **kwargs):
+        prepared = prepare_bridge_dir(*args, **kwargs)
+        if publication_stage == "before-reset":
+            instructions.deliver_in_claim_order(prepared, "B", publication=delayed)
+            for name in (
+                bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+                bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
+            ):
+                assert not (prepared / name).exists()
+        return prepared
+
+    monkeypatch.setattr(bridge, "prepare_bridge_dir", prepare_with_delayed_write)
+    terminals = TerminalRegistry()
+    registry = SessionResourceRegistry(terminal_registry=terminals)
+
+    async def launch(**kwargs):
+        nonlocal delayed
+        if publication_stage == "during-launch":
+            delayed = instructions.claim_instructions_publication()
+        instance = make_test_terminal_instance("claude", "main", bridge_dir)
+        terminals._by_conversation[session_id] = {("claude", "main"): instance}
+        return instance
+
+    monkeypatch.setattr(terminals, "launch", AsyncMock(side_effect=launch))
     # Stop right after the launch row: the steps past it need a live pane.
     publish_event = Mock(side_effect=RuntimeError("stop after launch"))
     # Keep the real trust seeder away from the developer's ~/.claude.json.
@@ -1943,11 +1974,28 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
     ):
         await _auto_create_claude_terminal_for_test(
             monkeypatch,
-            session_id="conv_timed_launch",
+            session_id=session_id,
             workspace=bridge_dir,
             registry=registry,
             publish_event=publish_event,
         )
+
+    shared = bridge.bridge_dir_for_bridge_id(session_id)
+    instructions.deliver_in_claim_order(shared, "B", publication=delayed)
+    for name in (
+        bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+        bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
+    ):
+        assert not (shared / name).exists()
+    assert instructions._given[session_id] == "C"
+    newest = instructions.claim_instructions_publication(session_id)
+    assert newest > 0
+    instructions.deliver_in_claim_order(shared, "D", publication=newest)
+    for name in (
+        bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+        bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
+    ):
+        assert (shared / name).read_text().endswith("D")
 
     (record,) = [
         record

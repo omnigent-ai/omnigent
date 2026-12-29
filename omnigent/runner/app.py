@@ -8853,6 +8853,10 @@ def create_runner_app(
             if harness_name == "claude-native" and body.get("role", "user") == "user":
                 given_instructions = latest_session_instructions(conv_id)
                 instructions_update = session_instructions_update(conv_id)
+                if instructions_update and not (
+                    publication := claim_instructions_publication(conv_id)
+                ):
+                    instructions_update = None
                 if instructions_update:
                     from omnigent.harnesses.claude_native.bridge import (
                         BRIDGE_DIR_ENV_VAR,
@@ -8865,7 +8869,6 @@ def create_runner_app(
                     )
                     # Unresolved until the write returns, so a cancelled or failed write retries.
                     mark_delivery_unresolved(conv_id)
-                    publication = claim_instructions_publication()
                     try:
                         # Joined, so a cancelled turn keeps its slot until the write lands.
                         await to_thread_joined(
