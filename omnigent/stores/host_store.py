@@ -1018,10 +1018,14 @@ class HostStore:
         row = self.get_host(host_id)
         return row is not None and host_is_live(row)
 
-    def owner_may_have_online_host(self, owner_id: str) -> bool:
+    def owner_may_have_online_host(
+        self, owner_id: str, *, user_hosts_only: bool = False, ttl_s: int | None = None
+    ) -> bool:
         """Refuse only when a bounded owner scan proves no host is live.
 
         More than twenty rows leaves liveness unknown, preserving ordinary creation.
+        ``user_hosts_only`` leaves out server-managed sandboxes; ``ttl_s`` is the
+        liveness window, as in :func:`host_is_live`.
         """
         with self._session("owner_may_have_online_host") as session:
             rows = session.scalars(
@@ -1034,8 +1038,11 @@ class HostStore:
                 .limit(21)
             ).all()
             now = now_epoch()
+            hosts = (_row_to_host(row) for row in rows if row.deleted_at is None)
             return len(rows) > 20 or any(
-                row.deleted_at is None and host_is_live(_row_to_host(row), now) for row in rows
+                host_is_live(host, now, ttl_s)
+                for host in hosts
+                if not (user_hosts_only and host.sandbox_provider is not None)
             )
 
     def online_host_ids(self, host_ids: list[str]) -> set[str]:

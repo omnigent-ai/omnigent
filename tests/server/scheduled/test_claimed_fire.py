@@ -68,6 +68,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.scheduled_task_store import LatestRunSummary
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.budgets import budget
@@ -4448,16 +4449,35 @@ async def test_a_timer_firing_is_skipped_only_when_its_own_host_is_offline(
 
 
 @pytest.mark.parametrize(
-    ("host_status", "error_code", "message"),
+    ("one_time", "host_status", "outcome"),
     [
-        ("offline", "host_offline", "Reconnect the session's host and run the automation again."),
-        ("online", "launch_failed", "The session's runner could not be reached or restarted."),
+        (
+            False,
+            "offline",
+            ("skipped", "host_offline", "The host was offline, so this run was skipped."),
+        ),
+        (
+            True,
+            "offline",
+            (
+                "failed",
+                "host_offline",
+                "Reconnect the session's host and run the automation again.",
+            ),
+        ),
+        (
+            False,
+            "online",
+            ("failed", "launch_failed", "The session's runner could not be reached or restarted."),
+        ),
     ],
+    ids=["repeating_offline", "one_time_offline", "repeating_online"],
 )
-async def test_a_continued_automation_reports_why_its_runner_is_unreachable(
-    store, host_status, error_code, message
+async def test_a_continued_automation_whose_runner_is_unreachable_says_why(
+    store, one_time, host_status, outcome
 ) -> None:
-    claimed = _claim(store, session_mode="continue", session_id=_CONV_ID)
+    """A repeating automation skips while its host is offline; otherwise the failure says why."""
+    claimed = _claim(store, one_time=one_time, session_mode="continue", session_id=_CONV_ID)
     conversations = _ExistingConversationStore(
         _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo")
     )
@@ -4476,12 +4496,305 @@ async def test_a_continued_automation_reports_why_its_runner_is_unreachable(
     await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
 
     [run] = _runs(store, claimed.task)
-    assert (run.status, run.error_code, run.error, run.conversation_id) == (
-        "failed",
-        error_code,
-        message,
-        _CONV_ID,
+    assert (run.status, run.error_code, run.error, run.conversation_id) == (*outcome, _CONV_ID)
+
+
+# ── A new-session automation whose host is offline ───────────────────────────
+
+_OFFLINE_HOST_CASES = pytest.mark.parametrize(
+    ("host_id", "workspace", "error_code"),
+    [
+        (_HOST_ID, "/repo", "host_offline"),
+        # Without a workspace, the run looks up the host's home directory first.
+        (_HOST_ID, None, "host_offline"),
+        # An unpinned task finds none of its owner's hosts online.
+        (None, None, "no_online_host"),
+    ],
+    ids=["pinned", "pinned_home_workspace", "unpinned"],
+)
+
+
+def _offline_host_deps(store: SqlAlchemyScheduledTaskStore) -> FireDeps:
+    """The owner's one host is known but not connected."""
+    return _deps(
+        store,
+        host_store=FakeHostStore({_HOST_ID: _FakeHost(_HOST_ID, None)}),
+        host_registry=FakeHostRegistry(),
     )
+
+
+@_OFFLINE_HOST_CASES
+async def test_a_repeating_automation_skips_its_run_quietly_while_its_host_is_offline(
+    store, caplog, host_id, workspace, error_code
+) -> None:
+    caplog.set_level(logging.INFO)
+    claimed = _claim(store, host_id=host_id, workspace=workspace)
+
+    await ClaimedRunExecutor(_offline_host_deps(store)).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code, run.conversation_id) == ("skipped", error_code, None)
+    assert _startup_outcomes(caplog) == [("skipped", error_code)]
+    # Not a failure: no warning, no Inbox item, and the card shows why it was skipped.
+    assert not [
+        record
+        for record in caplog.records
+        if record.name == fire_mod._logger.name and record.levelno >= logging.WARNING
+    ]
+    assert store.list_inbox_failures(owner_user_id=None)[0] == []
+    assert store.list_latest_runs_for_tasks([claimed.task.id]) == {
+        claimed.task.id: LatestRunSummary(status="skipped", error_code=error_code)
+    }
+
+
+@pytest.mark.parametrize("workspace", ["/repo", None], ids=["workspace", "home_workspace"])
+@pytest.mark.parametrize("host_row", ["live", "missing"])
+async def test_a_host_missing_from_this_server_is_offline_only_if_its_row_says_so(
+    store, workspace, host_row
+) -> None:
+    """A live host connected to another server, or one with no row, fails the run."""
+    claimed = _claim(store, workspace=workspace)
+    rows = (
+        {_HOST_ID: _FakeHost(_HOST_ID, None, status="online", updated_at=int(time.time()))}
+        if host_row == "live"
+        else {}
+    )
+    deps = _deps(store, host_store=FakeHostStore(rows), host_registry=FakeHostRegistry())
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert run.status == "failed"
+
+
+@pytest.mark.parametrize("owner_hosts", ["live_elsewhere", "read_error"])
+async def test_an_unpinned_run_is_offline_only_if_none_of_its_owners_host_rows_is_live(
+    store, owner_hosts
+) -> None:
+    """A host live on another server, or a failed host-row read, fails the unpinned run."""
+    claimed = _claim(store, host_id=None, workspace=None)
+    live = _FakeHost(_HOST_ID, None, status="online", updated_at=int(time.time()))
+    hosts = FakeHostStore({_HOST_ID: live})
+    if owner_hosts == "read_error":
+        hosts.owner_may_have_online_host = _raise_database_error
+    deps = _deps(store, host_store=hosts, host_registry=FakeHostRegistry())
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "no_online_host")
+
+
+async def test_an_unpinned_run_whose_chosen_host_disconnects_fails_while_another_is_live(
+    store, monkeypatch
+) -> None:
+    """The host chosen for an unpinned run going offline isn't enough to skip the run."""
+    claimed = _claim(store, host_id=None, workspace="/repo")
+    other_host = "host_other"
+    hosts = FakeHostStore(
+        {
+            _HOST_ID: _FakeHost(_HOST_ID, None),
+            other_host: _FakeHost(other_host, None, status="online", updated_at=int(time.time())),
+        }
+    )
+    registry = FakeHostRegistry(online={_HOST_ID})
+    make_preflight = fire_mod._make_connected_host_preflight
+
+    def disconnect_during_preflight(deps: FireDeps) -> Any:
+        preflight = make_preflight(deps)
+
+        async def run(task: ScheduledTask) -> None:
+            registry.online.discard(_HOST_ID)
+            await preflight(task)
+
+        return run
+
+    monkeypatch.setattr(fire_mod, "_make_connected_host_preflight", disconnect_during_preflight)
+    deps = _deps(store, host_store=hosts, host_registry=registry)
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "host_offline")
+
+
+@pytest.mark.parametrize(
+    ("seen_ago_s", "outcome"), [(120, "failed"), (200, "skipped")], ids=["live", "stale"]
+)
+async def test_an_unpinned_run_judges_its_owners_hosts_by_the_configured_window(
+    store, db_uri, monkeypatch, seen_ago_s, outcome
+) -> None:
+    """With a 180 s liveness window, a host row seen 120 s ago is live, so the run fails."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlHost
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.routes import _host_launch
+    from omnigent.stores.host_store import HostStore
+
+    monkeypatch.setattr(_host_launch, "host_liveness_ttl_s", lambda: 180)
+    claimed = _claim(store, host_id=None, workspace=None)
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id == _HOST_ID)
+            .values(updated_at=int(time.time()) - seen_ago_s)
+        )
+    deps = _deps(store, host_store=hosts, host_registry=FakeHostRegistry())
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == (outcome, "no_online_host")
+
+
+def _raise_database_error(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("database unavailable")
+
+
+async def test_a_failed_host_read_while_choosing_an_unpinned_host_is_left_for_recovery(
+    store,
+) -> None:
+    """A database error checking a connected candidate is neither offline nor a refusal.
+
+    The run stays starting, so lease recovery decides it and retries it if unsent.
+    """
+    claimed = _claim(store, host_id=None, workspace=None)
+    hosts = FakeHostStore()
+    hosts.get_host = _raise_database_error
+    deps = _deps(store, host_store=hosts, host_registry=FakeHostRegistry(online={_HOST_ID}))
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("starting", None)
+
+
+@_OFFLINE_HOST_CASES
+async def test_a_one_time_automation_still_fails_while_its_host_is_offline(
+    store, host_id, workspace, error_code
+) -> None:
+    """A one-time task has no later slot, so its failure stays in the Inbox."""
+    claimed = _claim(store, one_time=True, host_id=host_id, workspace=workspace)
+
+    await ClaimedRunExecutor(_offline_host_deps(store)).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", error_code)
+    [failure] = store.list_inbox_failures(owner_user_id=None)[0]
+    assert (failure.run_id, failure.error_code) == (run.id, error_code)
+
+
+async def test_run_now_still_fails_while_its_host_is_offline(store) -> None:
+    """Someone pressed Run now and is waiting on it, so its failure is shown."""
+    claimed = _claim(store)
+    lease = _second_claim(store, claimed)
+
+    await ClaimedRunExecutor(_offline_host_deps(store)).fire(claimed.task, lease)
+
+    [run] = [run for run in _runs(store, claimed.task) if run.id == lease.run.id]
+    assert (run.status, run.error_code) == ("failed", "host_offline")
+
+
+async def test_an_offline_host_run_is_retried_and_stays_skipped_when_retries_run_out(
+    store,
+) -> None:
+    """A retry still covers a short drop; if the host stays offline, the slot is skipped."""
+    claimed = _claim(store, max_retries=1)
+    executor = ClaimedRunExecutor(_offline_host_deps(store))
+
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
+    first = runs.pop(scheduled_trigger_key(claimed.task.next_run_at))
+    assert (first.status, first.error_code) == ("skipped", "host_offline")
+    [retry] = runs.values()
+    assert (retry.trigger_key, retry.status) == (
+        f"retry:1:schedule:{claimed.task.next_run_at}",
+        "scheduled",
+    )
+
+    claim = store.claim_pending_run(retry, now=retry.scheduled_at, lease_seconds=_LEASE_SECONDS)
+    assert claim is not None
+    lease = StartupLease(
+        store, claim[1], now=FakeClock(retry.scheduled_at).now, lease_seconds=_LEASE_SECONDS
+    )
+    await executor.fire(claim[0], lease)
+
+    runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
+    # The last allowed retry is skipped too, and schedules no more.
+    assert [(run.status, run.error_code) for run in runs.values()] == [
+        ("skipped", "host_offline"),
+        ("skipped", "host_offline"),
+    ]
+    assert store.list_inbox_failures(owner_user_id=None)[0] == []
+    assert store.list_latest_runs_for_tasks([claimed.task.id]) == {
+        claimed.task.id: LatestRunSummary(status="skipped", error_code="host_offline")
+    }
+
+
+async def test_an_offline_host_retry_runs_once_the_host_is_back(store) -> None:
+    """A host that reconnects within the retry window runs the slot as usual."""
+    claimed = _claim(store, max_retries=1)
+    deps = _offline_host_deps(store)
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+    [retry] = [run for run in _runs(store, claimed.task) if run.status == "scheduled"]
+
+    deps.host_registry.online.add(_HOST_ID)
+    fired: list[str] = []
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        fired.append(task.prompt)
+
+    claim = store.claim_pending_run(retry, now=retry.scheduled_at, lease_seconds=_LEASE_SECONDS)
+    assert claim is not None
+    lease = StartupLease(
+        store, claim[1], now=FakeClock(retry.scheduled_at).now, lease_seconds=_LEASE_SECONDS
+    )
+    await ClaimedRunExecutor(deps, launch_dispatch=dispatch).fire(claim[0], lease)
+
+    assert fired == ["do the thing"]
+    assert store.list_latest_runs_for_tasks([claimed.task.id]) == {
+        claimed.task.id: LatestRunSummary(status="running", error_code=None)
+    }
+
+
+async def test_a_skipped_automation_runs_at_its_next_slot_once_its_host_is_back(store) -> None:
+    """No catch-up for the skipped slot: the next one runs normally."""
+    claimed = _claim(store)
+    deps = _offline_host_deps(store)
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    deps.host_registry.online.add(_HOST_ID)
+    next_slot = store.get(claimed.task.id)
+    now = next_slot.next_run_at
+    run = store.claim_scheduled_run(
+        next_slot,
+        now=now,
+        next_run_at=now + 3600,
+        host_id=next_slot.host_id,
+        lease_seconds=_LEASE_SECONDS,
+    )
+    assert run is not None
+    fired: list[str] = []
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        fired.append(task.prompt)
+
+    lease = StartupLease(store, run, now=FakeClock(now).now, lease_seconds=_LEASE_SECONDS)
+    await ClaimedRunExecutor(deps, launch_dispatch=dispatch).fire(next_slot, lease)
+
+    assert fired == ["do the thing"]
+    assert [(run.status, run.error_code) for run in _runs(store, claimed.task)] == [
+        ("running", None),
+        ("skipped", "host_offline"),
+    ]
+    assert store.list_latest_runs_for_tasks([claimed.task.id]) == {
+        claimed.task.id: LatestRunSummary(status="running", error_code=None)
+    }
 
 
 async def test_a_timer_host_that_reconnects_during_its_wake_is_not_skipped_as_offline(

@@ -1374,6 +1374,23 @@ def test_owner_host_probe_counts_deleted_rows_in_its_bounded_window(
     assert host_store.owner_may_have_online_host("alice@example.com") is expected
 
 
+@pytest.mark.parametrize("user_hosts_only", [False, True])
+def test_owner_host_probe_can_leave_out_managed_sandboxes(
+    host_store: HostStore, db_uri: str, user_hosts_only: bool
+) -> None:
+    """A live sandbox is one of the owner's hosts unless only user hosts are asked for."""
+    host_id = uuid.uuid4().hex
+    host_store.upsert_on_connect(host_id, "sandbox", "alice@example.com")
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlHost)
+            .where(SqlHost.workspace_id == current_workspace_id(), SqlHost.host_id == host_id)
+            .values(sandbox_provider="modal")
+        )
+    probe = host_store.owner_may_have_online_host
+    assert probe("alice@example.com", user_hosts_only=user_hosts_only) is not user_hosts_only
+
+
 def test_is_online_true_for_fresh_online_host(host_store: HostStore) -> None:
     """
     Verify is_online is True for an online host seen just now.
