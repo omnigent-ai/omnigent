@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 import uuid
@@ -24,6 +25,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, DeploymentGate, resolve_feature_flags
 from tests._helpers.statements import recorded_statements
 from tests._helpers.websocket import receive_json_before
+from tests.server.helpers import websocket_scope
 from tests.server.routes.test_session_updates_ws import _recv_until
 from tests.server.routes.test_session_updates_ws import fast_rescan as fast_rescan
 from tests.server.test_factory_access import AS_ALICE, AS_BOB, _app, _shares
@@ -393,6 +395,83 @@ async def test_board_listener_lifecycle_stays_off_loop_and_joins_registration(
         if cleanup is not None:
             await cleanup
         await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_handler_cancellation_joins_board_registration_and_removes_listeners(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _client, project, ticket = board
+    runtime = app.state.factory
+    app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "factory,factory_board_push"}
+    )
+    app.state.factory_updates_rescan_seconds = lambda: -1
+    incoming: asyncio.Queue[Any] = asyncio.Queue()
+    outgoing: asyncio.Queue[Any] = asyncio.Queue()
+    scope = websocket_scope(f"/v1/projects/{project}/factory/updates")
+    scope["headers"] = [(key.lower().encode(), value.encode()) for key, value in AS_ALICE.items()]
+    incoming.put_nowait({"type": "websocket.connect"})
+    handler = asyncio.create_task(app(scope, incoming.get, outgoing.put))
+    entered, release = threading.Event(), threading.Event()
+    original = runtime.watch_ticket_activity
+    loop_thread = threading.get_ident()
+
+    def held(listener: Any, projects: Any) -> None:
+        if projects:
+            assert threading.get_ident() != loop_thread
+            entered.set()
+            assert release.wait(10)
+        original(listener, projects)
+
+    gathering = asyncio.Event()
+    original_gather = asyncio.gather
+
+    def record_cleanup_gather(*tasks: Any, **kwargs: Any) -> Any:
+        result = original_gather(*tasks, **kwargs)
+        if asyncio.current_task() is handler:
+            gathering.set()
+        return result
+
+    try:
+        incoming.put_nowait(
+            {
+                "type": "websocket.receive",
+                "text": json.dumps(
+                    {"type": "watch", "tickets": [{"project_id": project, "ticket_id": ticket}]}
+                ),
+            }
+        )
+        async with asyncio.timeout(10):
+            while True:
+                frame = await outgoing.get()
+                if (
+                    frame["type"] == "websocket.send"
+                    and json.loads(frame["text"])["type"] == "ticket_activity"
+                ):
+                    break
+        await asyncio.to_thread(_until, lambda: bool(app.state.factory_updates_sweep._projects_of))
+        assert runtime._activity_by_project
+        monkeypatch.setattr(runtime, "watch_ticket_activity", held)
+        monkeypatch.setattr(asyncio, "gather", record_cleanup_gather)
+        incoming.put_nowait(
+            {"type": "websocket.receive", "text": json.dumps({"type": "watch", "board": True})}
+        )
+        assert await asyncio.to_thread(entered.wait, 10)
+        handler.cancel()
+        # Cancel again only once teardown is joining the reader's held registration.
+        await asyncio.wait_for(gathering.wait(), 10)
+        handler.cancel()
+        release.set()
+        result = await asyncio.wait_for(original_gather(handler, return_exceptions=True), 10)
+        assert result[0] is None or isinstance(result[0], asyncio.CancelledError)
+        assert runtime._activity_by_project == {}
+        assert app.state.factory_updates_sweep._projects_of == {}
+    finally:
+        release.set()
+        if not handler.done():
+            handler.cancel()
+        await original_gather(handler, return_exceptions=True)
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")

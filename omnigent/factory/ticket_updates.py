@@ -50,7 +50,7 @@ from omnigent.factory.runtime import (
     factory_background_context,
 )
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, parse_id
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
@@ -1460,13 +1460,16 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 elif error is not None and not isinstance(error, WebSocketDisconnect):
                     _logger.warning("Factory updates task failed", exc_info=error)
         finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            # Synchronous cleanup first: a cancel in the board's teardown can't strand a listener.
             sweep.leave(tickets)
             tickets.close()
-            await board.close()
+            for task in tasks:
+                task.cancel()
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                # A reader can hold the board's lifecycle; its teardown runs after,
+                # even if this is cancelled.
+                await await_joined(board.close())
             with contextlib.suppress(RuntimeError):
                 await websocket.close(code=close_code)
 
