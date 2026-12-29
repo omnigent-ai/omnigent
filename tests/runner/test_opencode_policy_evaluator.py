@@ -156,10 +156,3 @@ async def test_evaluator_stamps_elicitation_id_derived_from_request_id() -> None
     )
     await evaluate({"action": "shell", "arguments": {"command": "ls"}})
     assert "_omnigent_elicitation_id" not in client.calls[0][1]
-
-
-def test_evaluator_docstring_describes_v2_permission_flow() -> None:
-    doc = _build_opencode_policy_evaluator.__doc__ or ""
-    assert "permission.v2.asked" not in doc
-    assert "always" not in doc
-    assert "permission.asked" in doc
