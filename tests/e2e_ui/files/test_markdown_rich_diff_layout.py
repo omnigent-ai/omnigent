@@ -115,8 +115,9 @@ def _open_review(
     sidebar, review = open_diffs(page, base_url, session_id, _WINDOW)
     sidebar.get_by_role("button", name="Full screen", exact=True).click()
     expect(page.locator("[data-maximized]")).to_have_count(1)
+    # The review's count of files, as the viewed count of a review that keeps marks.
     expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
-        f"{len(files)} file" + ("s" if len(files) > 1 else ""), timeout=60_000
+        f"0 / {len(files)} viewed", timeout=60_000
     )
     if reveal is not None:
         choose_in_tree(page, sidebar, reveal)
@@ -762,6 +763,23 @@ def test_width_changes_restore_once_and_yield_to_the_reader(
     settled = _settled_offset(page, _HELD)
     assert max(settled) - min(settled) <= 1, settled
     assert settled[-1] < before - 1_000, (settled, before)
+
+    # A scroll with no input, as find in page or assistive technology makes, in the same task as
+    # the width change, is the reader's new place: the restore doesn't put the old one back.
+    _hold_at_the_top(page, _HELD)
+    page.evaluate(
+        f"""([width, put, held, offset]) => {{
+          {_REVIEW}.style.maxWidth = width;
+          new Function(`return (${{put}})`)()([held, offset]);
+        }}""",
+        [f"{_NARROWER}px", _PUT_SECTION_AT, _HELD, _JUMPED_TO],
+    )
+    offsets = _settled_offset(page, _HELD, frames=40)
+    assert all(abs(offset - _JUMPED_TO) <= 100 for offset in offsets[-5:]), offsets
+
+
+# Where a jump with no input puts the held section: a short step down from the top.
+_JUMPED_TO = 248
 
 
 # Records each group that passes through `content-visibility: hidden`, the style pass that makes

@@ -1,6 +1,8 @@
 // Plain-text CodeMirror adapter with injected composer services.
 
 import { history, historyKeymap, isolateHistory, standardKeymap } from "@codemirror/commands";
+import { search, searchKeymap } from "@codemirror/search";
+import { composerFindPanel, composerFindTheme } from "./composerFindPanel";
 import {
   Annotation,
   ChangeSet,
@@ -47,6 +49,12 @@ import {
   stripQuoteMarks,
 } from "@/lib/replyDraftDocument";
 import { cn } from "@/lib/utils";
+import { useComposerPresentation } from "@/shell/composerPresentation";
+import {
+  REMOVE_QUOTE_BUTTON_CLASS,
+  REPLY_QUOTE_CARD_CLASS,
+  REPLY_QUOTE_TEXT_CLASS,
+} from "@/components/composer/replyQuoteCard";
 
 import type {
   ComposerEditorSurface,
@@ -58,6 +66,7 @@ import type {
   ComposerTokenAt,
 } from "./composerInput";
 import { killStops, readlineKeys } from "./codeMirrorReadline";
+import { byWordBinding } from "./codeMirrorWords";
 
 /** What the editor takes from the app, handed in by the loader. */
 export interface CodeMirrorComposerEnvironment {
@@ -274,12 +283,13 @@ class QuoteCardWidget extends WidgetType {
 
   override toDOM(view: EditorView): HTMLElement {
     const row = document.createElement("div");
-    row.className = "flex w-full min-w-0 max-w-full select-none items-start gap-2 py-1.5";
+    row.className = "w-full min-w-0 max-w-full select-none py-1.5";
     row.setAttribute("data-testid", "composer-reply-quote");
-    const card = document.createElement("blockquote");
-    card.className =
-      "min-w-0 max-w-full flex-1 overflow-hidden bg-muted/40 rounded-md border-l-2 border-l-primary/60 px-2 py-1.5 text-sm text-muted-foreground";
-    card.title = this.text;
+    const card = document.createElement("div");
+    card.className = REPLY_QUOTE_CARD_CLASS;
+    const quote = document.createElement("blockquote");
+    quote.className = REPLY_QUOTE_TEXT_CLASS;
+    quote.title = this.text;
     const preview = document.createElement("span");
     preview.className = "block min-w-0 truncate";
     preview.setAttribute("aria-hidden", "true");
@@ -290,11 +300,10 @@ class QuoteCardWidget extends WidgetType {
     const full = document.createElement("span");
     full.className = "sr-only";
     full.textContent = this.text;
-    card.append(preview, full);
+    quote.append(preview, full);
     const remove = document.createElement("button");
     remove.type = "button";
-    remove.className =
-      "mt-0.5 shrink-0 rounded-full text-muted-foreground hover:text-foreground disabled:opacity-60";
+    remove.className = REMOVE_QUOTE_BUTTON_CLASS;
     remove.setAttribute("aria-label", "Remove quote");
     remove.disabled = this.readOnly;
     remove.innerHTML = REMOVE_QUOTE_ICON;
@@ -316,7 +325,8 @@ class QuoteCardWidget extends WidgetType {
       view.dispatch({ selection: { anchor: Math.min(line.to + 1, view.state.doc.length) } });
       view.focus();
     });
-    row.append(card, remove);
+    card.append(quote, remove);
+    row.append(card);
     return row;
   }
 }
@@ -493,11 +503,16 @@ function bindsControlOption(binding: KeyBinding): boolean {
  * CodeMirror's editing keys, minus two kinds. Enter would insert a newline before the composer
  * decides to send; an unclaimed Enter still inserts one through the browser's own input
  * handling. And no Control+Option chord, such as the macOS Emacs keymap's ⌃⌥H, is claimed.
+ * The word keys stop at word boundaries inside Chinese and Japanese text.
  */
-export const COMPOSER_EDITING_KEYMAP: readonly KeyBinding[] = [
-  ...historyKeymap,
-  ...standardKeymap,
-].filter((binding) => binding.key !== "Enter" && !bindsControlOption(binding));
+export const COMPOSER_EDITING_KEYMAP: readonly KeyBinding[] = [...historyKeymap, ...standardKeymap]
+  .filter((binding) => binding.key !== "Enter" && !bindsControlOption(binding))
+  .map(byWordBinding);
+
+/** Find, next and previous. Not Mod-d or Mod-Shift-l, which select occurrences. */
+export const COMPOSER_SEARCH_KEYMAP: readonly KeyBinding[] = searchKeymap.filter((binding) =>
+  ["Mod-f", "Mod-g", "F3", "Escape"].includes(binding.key ?? ""),
+);
 
 function theme(heightMode: ComposerInputHeightMode): Extension {
   const unbounded = heightMode === "unbounded";
@@ -509,7 +524,10 @@ function theme(heightMode: ComposerInputHeightMode): Extension {
       lineHeight: "inherit",
       overflowX: "hidden",
       overflowY: unbounded ? "visible" : "auto",
-      maxHeight: unbounded ? "none" : `${COMPOSER_MAX_HEIGHT_PX}px`,
+      // A host can lower the cap with `--composer-editor-max-height`, as a space's popover does.
+      maxHeight: unbounded
+        ? "none"
+        : `min(${COMPOSER_MAX_HEIGHT_PX}px, var(--composer-editor-max-height, ${COMPOSER_MAX_HEIGHT_PX}px))`,
       scrollbarWidth: "thin",
       scrollbarColor: "color-mix(in srgb, var(--foreground) 28%, transparent) transparent",
     },
@@ -521,7 +539,11 @@ function theme(heightMode: ComposerInputHeightMode): Extension {
     ".cm-content": { padding: "0", caretColor: "currentColor", minHeight: "1lh" },
     ".cm-content:focus-visible": { outline: "none" },
     ".cm-line": { padding: "0" },
-    ".cm-placeholder": { color: "var(--muted-foreground)" },
+    // Beside an inline-block or an image the caret is as tall as the line, not as its text.
+    ".cm-placeholder": { color: "var(--muted-foreground)", display: "inline" },
+    ".cm-widgetBuffer:has(+ .cm-placeholder)": { display: "none" },
+    // The default panel is a light grey box; this one reads as part of the composer.
+    ".cm-panels": { backgroundColor: "transparent", color: "inherit" },
   });
 }
 
@@ -566,8 +588,8 @@ function attributes(
     EditorState.readOnly.of(locked),
     EditorView.contentAttributes.of({
       [environment.inputAttribute]: "",
-      // CodeMirror turns these off by default; a textarea keeps the browser's behaviour.
-      spellcheck: "true",
+      // CodeMirror turns these off by default; the prompt wants autocorrect and capitalization but not spellcheck.
+      spellcheck: "false",
       autocorrect: "on",
       autocapitalize: "sentences",
       "aria-disabled": props.disabled ? "true" : "false",
@@ -739,6 +761,8 @@ function CodeMirrorComposer({
   const latest = useRef(props);
   const fieldsetDisabled = useFieldsetDisabled(hostRef);
   const disabled = props.disabled === true || fieldsetDisabled;
+  // Only the floating panel's prompt has its own find; elsewhere ⌘F stays the window's find bar.
+  const findable = useComposerPresentation().kind === "floating";
   useLayoutEffect(() => {
     latest.current = props;
   });
@@ -774,6 +798,8 @@ function CodeMirrorComposer({
                 if (keyEvent.isComposing || editor.composing || keyEvent.keyCode === 229) {
                   return false;
                 }
+                // The find panel's field is inside the editor, but Enter there finds, not sends.
+                if (!editor.contentDOM.contains(keyEvent.target as Node)) return false;
                 const composerEvent: ComposerKeyboardEvent = {
                   key: keyEvent.key,
                   code: keyEvent.code,
@@ -822,6 +848,13 @@ function CodeMirrorComposer({
           ),
           readlineKeys(environment.mac),
           keymap.of(COMPOSER_EDITING_KEYMAP),
+          findable
+            ? [
+                search({ top: true, literal: true, createPanel: composerFindPanel }),
+                composerFindTheme,
+                keymap.of(COMPOSER_SEARCH_KEYMAP),
+              ]
+            : [],
           compartments.history.of(history()),
           EditorView.lineWrapping,
           EditorState.transactionFilter.of((transaction) =>
@@ -872,7 +905,7 @@ function CodeMirrorComposer({
       viewRef.current = null;
       surfaceRef.current = null;
     };
-  }, [compartments, environment]);
+  }, [compartments, environment, findable]);
   // React re-attaches the surface when the forwarded ref changes, as for a textarea.
   useImperativeHandle(forwardedRef, () => surfaceRef.current!, []);
 

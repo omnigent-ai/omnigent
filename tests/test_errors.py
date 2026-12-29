@@ -49,16 +49,6 @@ def test_harness_protocol_violation_string_value() -> None:
     assert ErrorCode.HARNESS_PROTOCOL_VIOLATION == "harness_protocol_violation"
 
 
-def test_harness_protocol_violation_maps_to_500() -> None:
-    """Harness protocol violations are server-side bugs in the harness wrap.
-
-    They surface as HTTP 500 (no client action can fix them — the harness
-    implementation needs investigation). If this drifts to 4xx, callers
-    might mistakenly retry or attempt user-side remediation.
-    """
-    assert _CODE_TO_HTTP_STATUS[ErrorCode.HARNESS_PROTOCOL_VIOLATION] == 500
-
-
 def test_omnigent_error_with_harness_violation_code_returns_500() -> None:
     """End-to-end: OmnigentError(code=HARNESS_PROTOCOL_VIOLATION).http_status == 500.
 
@@ -89,6 +79,7 @@ def test_omnigent_error_with_harness_violation_code_returns_500() -> None:
         (ErrorCode.UPSTREAM_CANCELLED, 499),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, 403),
         (ErrorCode.STALE_CURSOR, 400),
+        (ErrorCode.RATE_LIMITED, 429),
     ],
 )
 def test_all_error_codes_have_http_status_mapping(code: str, expected_status: int) -> None:
@@ -135,6 +126,7 @@ def test_every_error_code_has_a_concrete_category() -> None:
         (ErrorCode.UPSTREAM_CANCELLED, ErrorCategory.UPSTREAM),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, ErrorCategory.UPSTREAM),
         (ErrorCode.STALE_CURSOR, ErrorCategory.USER),
+        (ErrorCode.RATE_LIMITED, ErrorCategory.USER),
     ],
 )
 def test_code_category_mapping(code: str, expected_category: ErrorCategory) -> None:
@@ -206,6 +198,7 @@ def test_every_error_code_has_an_impact() -> None:
         (ErrorCode.HOST_OFFLINE, ErrorImpact.TRANSIENT),
         (ErrorCode.WRONG_REPLICA, ErrorImpact.TRANSIENT),
         (ErrorCode.UPSTREAM_CANCELLED, ErrorImpact.TRANSIENT),
+        (ErrorCode.RATE_LIMITED, ErrorImpact.TRANSIENT),
         # Benign: a rejected request that leaves the session healthy.
         (ErrorCode.NOT_FOUND, ErrorImpact.BENIGN),
         (ErrorCode.INVALID_INPUT, ErrorImpact.BENIGN),
@@ -443,6 +436,7 @@ def test_every_error_code_has_a_phase() -> None:
         (ErrorCode.INTERNAL_ERROR, ErrorPhase.UNKNOWN, False),
         (ErrorCode.UPSTREAM_CANCELLED, ErrorPhase.UNKNOWN, False),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, ErrorPhase.UNKNOWN, False),
+        (ErrorCode.RATE_LIMITED, ErrorPhase.UNKNOWN, False),
     ],
 )
 def test_code_phase_and_harness_boundary(

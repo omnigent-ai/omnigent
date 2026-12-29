@@ -3,6 +3,7 @@
 import asyncio
 import io
 import time
+from collections.abc import Callable
 from uuid import uuid4
 
 import httpx
@@ -10,6 +11,7 @@ import pytest
 
 from omnigent import session_host
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER, UNKEYED_REQUEST_EXTENSION
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.session_requests import post_on_host, remember_session_host
 from omnigent.session_host import (
     REQUEST_HOST_EXTENSION,
@@ -102,7 +104,7 @@ def wrong_replica() -> httpx.Response:
     return httpx.Response(400, json={"error": {"code": "wrong_replica"}})
 
 
-def named_refusal(slice_key: str | None) -> httpx.Response:
+def named_refusal(slice_key: object) -> httpx.Response:
     """A keyed host's refusal: the body names the key to resend with, or null for keyless."""
     error = {"code": "wrong_replica", "slice_key": slice_key}
     return httpx.Response(400, json={"error": error})
@@ -174,6 +176,99 @@ async def test_named_retry_refused_again_goes_keyless_once_without_a_lookup():
     assert replicas.lookups == []
 
 
+def answer_in_order(
+    answers: list, sends: list[str | None]
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Answer each send with the next of ``answers``, recording its slice key."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request.headers.get(OMNIGENT_SLICE_KEY_HEADER))
+        assert len(sends) <= len(answers), "unexpected extra delivery attempt"
+        answer = answers[len(sends) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return respond
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["lead", "orchestrator"])
+async def test_alias_named_host_asking_for_keyless_gets_one_final_keyless_send(alias):
+    answers = [named_refusal(TARGET_HOST), named_refusal(None), httpx.Response(202, json={})]
+    sends: list[str | None] = []
+    seen: list[tuple[str, str, bytes]] = []
+    answer = answer_in_order(answers, sends)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        source = request.headers[ORCHESTRATION_SOURCE_HEADER]
+        seen.append((request.headers["authorization"], source, request.content))
+        if len(seen) == 3:
+            assert "omnigent_slice_key" not in request.url.params
+        return answer(request)
+
+    body = httpx.Request("POST", "http://server", json=PAYLOAD).content
+    async with make_client(respond) as client:
+        response = await client.post(
+            f"/v1/sessions/{alias}/events",
+            params={"omnigent_slice_key": RUNNER_HOST},
+            headers={"Authorization": "Bearer source", ORCHESTRATION_SOURCE_HEADER: PARENT},
+            json=PAYLOAD,
+        )
+    assert response.status_code == 202
+    assert sends == [RUNNER_HOST, TARGET_HOST, None]
+    assert seen == [("Bearer source", PARENT, body)] * 3
+    assert session_host._session_hosts == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answers", "keys"),
+    [
+        pytest.param(
+            [named_refusal(TARGET_HOST), named_refusal(MOVED_HOST)],
+            [RUNNER_HOST, TARGET_HOST],
+            id="second-names-a-host",
+        ),
+        pytest.param(
+            [named_refusal(TARGET_HOST), wrong_replica()],
+            [RUNNER_HOST, TARGET_HOST],
+            id="second-hint-missing",
+        ),
+        pytest.param(
+            [named_refusal(TARGET_HOST), named_refusal(7)],
+            [RUNNER_HOST, TARGET_HOST],
+            id="second-hint-malformed",
+        ),
+        pytest.param(
+            [named_refusal(TARGET_HOST), httpx.Response(500, json={"error": {"slice_key": None}})],
+            [RUNNER_HOST, TARGET_HOST],
+            id="second-arbitrary-error",
+        ),
+        pytest.param(
+            [named_refusal(TARGET_HOST), httpx.ReadTimeout("delivery uncertain")],
+            [RUNNER_HOST, TARGET_HOST],
+            id="second-delivery-uncertain",
+        ),
+        pytest.param(
+            [named_refusal(None), named_refusal(None)], [RUNNER_HOST, None], id="keyless-refused"
+        ),
+        pytest.param([named_refusal(7)], [RUNNER_HOST], id="first-hint-malformed"),
+    ],
+)
+async def test_alias_retries_stop_unless_the_named_host_asks_for_keyless(answers, keys):
+    sends: list[str | None] = []
+    async with make_client(answer_in_order(answers, sends)) as client:
+        if isinstance(answers[-1], Exception):
+            with pytest.raises(httpx.ReadTimeout):
+                await client.post("/v1/sessions/lead/events", json=PAYLOAD)
+        else:
+            response = await client.post("/v1/sessions/lead/events", json=PAYLOAD)
+            assert response.status_code == answers[-1].status_code
+    assert sends == keys
+    assert session_host._session_hosts == {}
+
+
 @pytest.mark.asyncio
 async def test_session_on_another_host_costs_one_wrong_replica_then_routes_correctly():
     """A session the runner did not create costs one refusal, then routes correctly."""
@@ -197,6 +292,47 @@ async def test_moved_host_is_re_resolved_and_retried_once_on_the_new_owner():
     assert response.status_code == 202
     assert replicas.sends == [TARGET_HOST, MOVED_HOST]
     assert get_session_host(CHILD) == MOVED_HOST
+
+
+def make_unkeyed_client(respond) -> httpx.AsyncClient:
+    """A runner whose host connected unkeyed, so its own requests carry no key."""
+    return httpx.AsyncClient(
+        transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
+        base_url="http://server",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal_names_the_key", [True, False])
+async def test_opted_out_runner_still_reaches_a_keyed_host_on_another_replica(
+    monkeypatch: pytest.MonkeyPatch, refusal_names_the_key: bool
+):
+    """The opt-out keeps the runner's own key off, not the key of the host a refusal points to."""
+    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "0")
+    if refusal_names_the_key:
+        replicas = Replicas(TARGET_HOST, named=TARGET_HOST)
+    else:
+        replicas = Replicas(TARGET_HOST, {CHILD: snapshot(TARGET_HOST)})
+    async with make_unkeyed_client(replicas) as client:
+        # The second message starts with the target's host already cached.
+        first = await client.post(EVENTS, json=PAYLOAD)
+        second = await client.post(EVENTS, json=PAYLOAD)
+    assert first.status_code == second.status_code == 202
+    assert replicas.sends == [None, TARGET_HOST, None, TARGET_HOST]
+    assert len(replicas.lookups) == (0 if refusal_names_the_key else 2)
+
+
+@pytest.mark.asyncio
+async def test_opted_out_runner_sends_requests_no_refusal_redirected_unkeyed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "0")
+    set_session_host(CHILD, RUNNER_HOST)
+    replicas = Replicas(None)
+    async with make_unkeyed_client(replicas) as client:
+        response = await client.post(EVENTS, json=PAYLOAD)
+    assert response.status_code == 202
+    assert replicas.sends == [None]
 
 
 @pytest.mark.asyncio

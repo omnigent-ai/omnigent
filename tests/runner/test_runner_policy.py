@@ -12,6 +12,10 @@ errors or returns non-200 the default verdict must be *phase-aware*:
 - TOOL_RESULT fails OPEN: the tool has already executed by then, so
   denying only blocks an already-incurred side effect.
 
+A 429 is not such a failure: the server did not evaluate the request, so the
+runner sends the check again once the limit allows, and falls back to the
+phase default only when the limit outlasts its budget.
+
 Verdict *delivery* failures must also be attributed by cause: a dead
 harness channel is an upstream disconnect/teardown consequence logged at
 WARNING with a structured reason, while a live harness rejecting the
@@ -26,17 +30,233 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.runner import policy_proxy
 from omnigent.runner.policy_proxy import (
     _evaluate_policy_via_omnigent,
 )
+from omnigent.util import http_retry
 
 _RUNNER_LOGGER = "omnigent.runner.app"
+
+
+@pytest.mark.parametrize(
+    "state,role,expected",
+    [
+        ("resolved", "role", True),
+        ("resolved", None, False),
+        ("disabled", "role", False),
+        ("unread", "role", False),
+    ],
+)
+def test_session_automation_hint_follows_launch_state(state, role, expected, db_uri):
+    from omnigent.automation_permissions import FACTORY_ROLE_AUTOMATION_KEY
+    from omnigent.runner.session_init_protocol import (
+        LaunchWindowState,
+        SessionInitLaunch,
+        build_runner_session_init_payload,
+        with_launch_window,
+    )
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    session = SqlAlchemyConversationStore(db_uri).create_conversation(
+        agent_id="abcdef0123456789abcdef0123456789",
+        labels={PROJECT_IDENTITY_LABEL_KEY: role} if role else {},
+    )
+    payload = build_runner_session_init_payload(
+        session, server_version="test", suppress_recovery_turn=True
+    )
+    payload[FACTORY_ROLE_AUTOMATION_KEY] = True
+    init = with_launch_window(payload, SessionInitLaunch(state=LaunchWindowState(state)))
+    assert init.get(FACTORY_ROLE_AUTOMATION_KEY, False) is expected
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "background"])
+async def test_session_automation_hint_survives_dispatch_origins(stream, db_uri):
+    import json
+    from dataclasses import replace
+
+    from omnigent.automation_permissions import (
+        FACTORY_ROLE_AUTOMATION_HEADER,
+        FACTORY_ROLE_AUTOMATION_KEY,
+    )
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+    from omnigent.server.routes._sessions.orchestration import (
+        _dispatch_session_event_to_runner_impl,
+    )
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests._helpers.polling import poll_until_async
+    from tests._helpers.statements import recorded_statements
+    from tests.runner.conftest import _build_app_with_mcp_tool, _runner_client, _sse
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    app, _manager, harness, server = _build_app_with_mcp_tool("sys_scheduled_task_create")
+    flag = {"enabled": False}
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: flag["enabled"],
+        may_be_enabled=lambda: flag["enabled"],
+        access_provider=SqlProjectShareProvider(db_uri),
+        register_session_delete_hook=False,
+    )
+    project = SqlAlchemyProjectStore(db_uri).create(
+        "0123456789abcdef0123456789abcdef", "Automation project", "owner@example.com"
+    )
+    session = conversations.create_conversation(
+        agent_id="abcdef0123456789abcdef0123456789",
+        project_id=project.id,
+        harness_override="openai-agents",
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role"},
+    )
+    session_id = session.id
+    event = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Next turn"}],
+            FACTORY_ROLE_AUTOMATION_KEY: True,
+        },
+    )
+    native_event = event.model_copy(
+        update={
+            "data": {
+                key: value
+                for key, value in event.data.items()
+                if key != FACTORY_ROLE_AUTOMATION_KEY
+            }
+        }
+    )
+    dispatch_args = {
+        "agent_name": "test-agent",
+        "file_store": None,
+        "artifact_store": None,
+        "factory": factory,
+        "user_authored": True,
+    }
+    harness._sse_frames = [
+        _sse(
+            {
+                "type": "policy_evaluation.requested",
+                "evaluation_id": "automation",
+                "phase": "PHASE_TOOL_CALL",
+                "data": {"name": "sys_scheduled_task_create", "arguments": {}},
+            }
+        ),
+        _sse(
+            {"type": "response.completed", "response": {"id": "response", "status": "completed"}}
+        ),
+    ]
+    policy_sources, native_events = [], []
+
+    async def receive(request):
+        if request.url.path.endswith("/policies/evaluate"):
+            policy_sources.append(request.headers.get("X-Omnigent-Orchestration-Source"))
+            return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
+        native_events.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(receive), base_url="https://example.com"
+        ) as wire:
+            server.post = wire.post
+            async with _runner_client(app) as client:
+                if stream:
+                    client.params = {"stream": "true"}
+                created = await client.post(
+                    "/v1/sessions",
+                    json=build_runner_session_init_payload(
+                        session, server_version="test", suppress_recovery_turn=True
+                    ),
+                )
+                assert created.status_code == 201, created.text
+                for index, (enabled, role) in enumerate(
+                    ((False, True), (True, True), (True, True), (False, True), (True, False))
+                ):
+                    if not role:
+                        conversations.delete_label(session_id, PROJECT_IDENTITY_LABEL_KEY)
+                        session = replace(session, labels={})
+                    flag["enabled"] = enabled
+                    if enabled:
+                        factory.settings.update(
+                            project.id,
+                            actor_user_id="owner@example.com",
+                            changes={"enabled": True},
+                        )
+                    loaded = factory.session_events_project(project.id) if index == 2 else None
+                    with recorded_statements(db_uri) as statements:
+                        await _dispatch_session_event_to_runner_impl(
+                            session_id,
+                            session,
+                            event,
+                            conversations,
+                            client,
+                            agent_revision=str(index),
+                            factory_project=loaded,
+                            **dispatch_args,
+                        )
+                        await poll_until_async(
+                            lambda: session_id not in app.state.active_turns, timeout_s=5
+                        )
+                    expected = enabled and role
+                    await _dispatch_session_event_to_runner_impl(
+                        session_id,
+                        replace(session, harness_override="claude-native"),
+                        native_event,
+                        conversations,
+                        wire,
+                        native_terminal_ready=True,
+                        **dispatch_args,
+                    )
+                    assert native_events[-1].get(FACTORY_ROLE_AUTOMATION_KEY, False) is expected
+                    assert policy_sources[-1] == (session_id if expected else None)
+                    assert harness.posted_headers[-1].get(FACTORY_ROLE_AUTOMATION_HEADER) == (
+                        "true" if expected else None
+                    )
+                    assert harness.patched_events[-1]["action"] == "POLICY_ACTION_ALLOW"
+                    authority = [
+                        s
+                        for s in statements
+                        if "FROM projects" in s or "FROM project_identities" in s
+                    ]
+                    assert len(authority) == (2 if expected and loaded is None else 0), authority
+                    if index == 1:
+                        # Reactivation isolates the explicit revocation check.
+                        legacy = await client.post(
+                            f"/v1/sessions/{session_id}/events",
+                            json={
+                                "type": "message",
+                                "role": "user",
+                                "agent_id": session.agent_id,
+                                "content": [{"type": "input_text", "text": "legacy turn"}],
+                            },
+                        )
+                        assert legacy.status_code == (200 if stream else 202), legacy.text
+                        await poll_until_async(
+                            lambda: session_id not in app.state.active_turns, timeout_s=5
+                        )
+                        assert policy_sources[-1] is None
+                        assert FACTORY_ROLE_AUTOMATION_HEADER not in harness.posted_headers[-1]
+    finally:
+        factory.close()
 
 
 class _RaisingServerClient:
     """Server client whose ``/policies/evaluate`` POST always errors."""
 
-    async def post(self, _url: str, *, json: dict[str, Any], timeout: float) -> httpx.Response:
+    async def post(
+        self,
+        _url: str,
+        *,
+        json: dict[str, Any],
+        timeout: float,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
         raise httpx.ConnectError("AP unreachable")
 
 
@@ -47,7 +267,14 @@ class _StatusServerClient:
         self._status = status
         self._body = body or {}
 
-    async def post(self, _url: str, *, json: dict[str, Any], timeout: float) -> httpx.Response:
+    async def post(
+        self,
+        _url: str,
+        *,
+        json: dict[str, Any],
+        timeout: float,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
         return httpx.Response(self._status, json=self._body)
 
 
@@ -121,6 +348,86 @@ async def test_success_deny_verdict_passed_through() -> None:
     verdict = await _run(server, "PHASE_TOOL_CALL")
     assert verdict["action"] == "POLICY_ACTION_DENY", verdict
     assert verdict["reason"] == "blocked"
+
+
+# ── Rate limits ──────────────────────────────────────────────────────────
+
+
+class _ScriptedServerClient:
+    """Server client answering each evaluate POST from a script; the last answer repeats."""
+
+    def __init__(self, *responses: httpx.Response) -> None:
+        self._responses = list(responses)
+        self.posts = 0
+
+    async def post(
+        self,
+        _url: str,
+        *,
+        json: dict[str, Any],
+        timeout: Any,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        self.posts += 1
+        return self._responses.pop(0) if len(self._responses) > 1 else self._responses[0]
+
+
+def _rate_limited(retry_after_s: int) -> httpx.Response:
+    return httpx.Response(429, headers={"retry-after": str(retry_after_s)}, json={})
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record the rate-limit waits on a fake clock that each wait advances."""
+    now = [1000.0]
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(http_retry, "_sleep", sleep)
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    return slept
+
+
+async def test_a_rate_limited_check_is_sent_again_and_its_verdict_applies(
+    waits: list[float],
+) -> None:
+    """A 429 isn't a verdict: the check waits out the limit, and the server's DENY applies.
+
+    LLM_REQUEST fails open, so treating the 429 as a failure would let the model request
+    through without the check.
+    """
+    denied = httpx.Response(200, json={"result": "POLICY_ACTION_DENY", "reason": "PII"})
+    server = _ScriptedServerClient(_rate_limited(2), _rate_limited(2), denied)
+    verdict = await _run(server, "PHASE_LLM_REQUEST")
+    assert verdict["action"] == "POLICY_ACTION_DENY", verdict
+    assert verdict["reason"] == "PII"
+    assert server.posts == 3
+    assert len(waits) == 2 and min(waits) >= 2.0, f"each wait honors Retry-After: {waits}"
+
+
+@pytest.mark.parametrize(
+    ("phase", "expected_action"),
+    [("PHASE_TOOL_CALL", "POLICY_ACTION_DENY"), ("PHASE_LLM_REQUEST", "POLICY_ACTION_ALLOW")],
+)
+async def test_a_limit_that_outlasts_the_budget_falls_back_as_a_rate_limit(
+    waits: list[float], caplog: pytest.LogCaptureFixture, phase: str, expected_action: str
+) -> None:
+    """Past the budget the phase default applies, reported as a rate limit, not a verdict."""
+    server = _ScriptedServerClient(_rate_limited(5))
+    with caplog.at_level(logging.WARNING, logger=_RUNNER_LOGGER):
+        verdict = await _run(server, phase)
+    assert verdict["action"] == expected_action, verdict
+    if expected_action == "POLICY_ACTION_DENY":
+        assert "rate limited" in verdict["reason"], verdict
+    # The last send goes out as the budget ends, so the waits add up to at most the budget.
+    assert server.posts > 2 and sum(waits) <= policy_proxy._RATE_LIMIT_BUDGET_S + 1e-6, waits
+    assert any(
+        getattr(record, "policy_fallback_reason", None) == "rate_limited"
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
 
 
 # ── ExecutorAdapter._stable_policy_evaluator fail-closed ──────────────────

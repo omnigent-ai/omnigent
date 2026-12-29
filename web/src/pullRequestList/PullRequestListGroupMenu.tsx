@@ -47,7 +47,7 @@ export function PullRequestListGroupMenu({
   );
 }
 
-/** The header's ellipsis button, shown on hover or focus like its Remove All. */
+/** The header's ellipsis button, shown on hover or focus like its Remove all. */
 export function PullRequestListGroupActionsButton({
   actions,
   groupTitle,
@@ -63,7 +63,7 @@ export function PullRequestListGroupActionsButton({
           type="button"
           className="pr-list-group-action pr-list-group-more"
           aria-label={`More actions for ${groupTitle}`}
-          title="More Actions"
+          title="More actions"
         >
           <EllipsisIcon aria-hidden />
         </button>

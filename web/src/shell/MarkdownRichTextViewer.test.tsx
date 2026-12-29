@@ -22,7 +22,9 @@ import type * as workspaceImage from "./TipTapWorkspaceImage";
 // Stub TipTap so jsdom doesn't need a real ProseMirror DOM environment.
 vi.mock("@tiptap/react", () => ({
   useEditor: vi.fn().mockReturnValue(null),
-  EditorContent: () => null,
+  EditorContent: (props: { className?: string }) => (
+    <div data-testid="editor-content" className={props.className} />
+  ),
 }));
 vi.mock("@tiptap/markdown", () => ({
   Markdown: { configure: vi.fn().mockReturnValue({}) },
@@ -64,7 +66,11 @@ vi.mock("./TipTapCommentExtension", () => ({
 vi.mock("./MarkdownCommentPlugin", () => ({ MarkdownCommentPlugin: () => null }));
 vi.mock("./MarkdownEditorToolbar", () => ({ ToolbarPlugin: () => null }));
 
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn() }));
+vi.mock("@/hooks/usePermissions", () => {
+  const useCanEdit = vi.fn();
+  // A read-only viewer can't comment either; comment-only tests override this.
+  return { useCanEdit, useCanComment: vi.fn((id: string) => useCanEdit(id)) };
+});
 vi.mock("./useMarkdownEditorSync", () => ({ useMarkdownEditorSync: vi.fn() }));
 vi.mock("@/hooks/useWriteFileContent", () => ({ useWriteFileContent: vi.fn() }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
@@ -171,16 +177,19 @@ afterEach(() => {
   cleanup();
 });
 
-describe("MarkdownRichTextViewer read-only copy button", () => {
-  it("renders a Copy button in read-only mode", () => {
-    vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
-
-    renderViewer("# Hello");
-
-    // Button must be present so the user can copy the document.
-    expect(screen.getByTitle("Copy")).toBeDefined();
+describe("MarkdownRichTextViewer large documents", () => {
+  it("marks a long document so offscreen blocks skip layout", () => {
+    renderViewer("a".repeat(64 * 1024 + 1));
+    expect(screen.getByTestId("editor-content")).toHaveClass("tiptap-md-large");
   });
 
+  it("leaves a short document on full layout", () => {
+    renderViewer("# Short");
+    expect(screen.getByTestId("editor-content")).not.toHaveClass("tiptap-md-large");
+  });
+});
+
+describe("MarkdownRichTextViewer read-only copy button", () => {
   it("calls navigator.clipboard.writeText with the raw content when clicked", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });

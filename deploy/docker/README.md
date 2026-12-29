@@ -549,17 +549,17 @@ Two environment variables tune the pull:
 
 ### Using it with the Daytona sandbox provider
 
-The same host image backs Daytona-managed sessions (server config
-`sandbox.provider: daytona`; Daytona is managed-only — there is no
-`omnigent sandbox create --provider daytona` CLI flow). Daytona ingests
-the registry image into an internal snapshot on first use (the first
-launch from a given image takes minutes; later launches reuse the
-snapshot and take seconds). Override the ref with
+The same host image backs Daytona sandboxes, both CLI-launched
+(`omnigent sandbox create --provider daytona --server https://omnigent.example.com`) and server-managed
+(server config `sandbox.provider: daytona`). Omnigent registers
+the registry image as a Daytona image on first use (the first launch
+from a given image waits about a minute for the import; later launches
+reuse the image and take seconds). Override the ref with
 `OMNIGENT_DAYTONA_HOST_IMAGE` or the server config's
 `sandbox.daytona.image`. See
 [`deploy/daytona/README.md`](../daytona/README.md) for the
-full provider guide (credentials, the free-tier egress relay, and
-security considerations).
+full provider guide (credentials, lifecycle, and security
+considerations).
 
 ## Related design docs
 

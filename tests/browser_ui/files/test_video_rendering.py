@@ -123,7 +123,7 @@ def test_recording_action_navigation(
     _post_message(session, "[Screen recording](demo.webm)")
     page.set_viewport_size({"width": width, "height": 1000})
     page.goto(f"{session.contract.base_url}/c/{session.session_id}")
-    page.get_by_role("button", name="Screen recording", exact=True).click()
+    page.get_by_role("button", name="Screen recording", exact=True).first.click()
     title = "demo.webm"
     actions = page.get_by_role("group", name=f"Recording actions: {title}", exact=True).filter(
         visible=True
@@ -256,8 +256,10 @@ def test_recording_header_size_and_optional_controls(
     _post_message(session, "[Annotated](demo.webm)\n\n[Plain](plain.webm)")
     page.set_viewport_size({"width": width, "height": 1000})
     page.goto(f"{session.contract.base_url}/c/{session.session_id}")
-    annotated = page.get_by_role("button", name="Annotated", exact=True)
-    plain = page.get_by_role("button", name="Plain", exact=True)
+    # The links stay in the text; the players sit in the row after the message.
+    videos = page.get_by_test_id("message-videos")
+    annotated = videos.get_by_role("button", name="Annotated", exact=True)
+    plain = videos.get_by_role("button", name="Plain", exact=True)
     acard, pcard = annotated.locator("../../.."), plain.locator("../../..")
     expect(acard.get_by_role("button", name="Download recording: Annotated")).to_be_visible()
     expect(plain).to_be_visible()
@@ -270,8 +272,8 @@ def test_recording_header_size_and_optional_controls(
     assert acard.bounding_box()["width"] <= 320
     initial_height = acard.bounding_box()["height"]
     for title in ["Annotated", "Plain"]:
-        label = page.get_by_role("button", name=title, exact=True)
-        expect(page.get_by_text(title, exact=True)).to_have_count(1)
+        label = videos.get_by_role("button", name=title, exact=True)
+        expect(page.get_by_text(title, exact=True)).to_have_count(2)
         page.get_by_role("button", name=f"Play video: {title}", exact=True).click()
         video = page.locator(f'video[aria-label="{title}"]')
         _assert_playback(page, video)
@@ -386,7 +388,7 @@ def test_workspace_recording_playback(
     suffix = "?file=demo.webm" if entry in {"deep-link", "mobile"} else ""
     page.goto(f"{base_url}/c/{sid}{suffix}")
     if entry == "file-link":
-        page.get_by_role("button", name="Screen recording", exact=True).click()
+        page.get_by_role("button", name="Screen recording", exact=True).first.click()
     elif entry in {"files", "changes", "mobile-files", "mobile-changes"}:
         tab = "Files" if entry.endswith("files") else re.compile(r"^Changes")
         if mobile:

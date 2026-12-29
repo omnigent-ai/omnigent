@@ -1,7 +1,7 @@
 // A workspace sidebar hosted with no chat session: the shared frame, tab model and tab
 // actions on their own, as a page that only opens links hosts them.
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { GitPullRequestIcon } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,16 +11,28 @@ import { registeredPaletteCommands } from "@/test/paletteCommands";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 
 import { commandRegionProps } from "../commandContext";
+import {
+  FULL_STRIP_SWITCH_APP_REASON,
+  SWITCH_APP_LABEL,
+  tabActionCommandFor,
+  UNSUPPORTED_SWITCH_APP_REASON,
+} from "../workspaceCommands/model";
 import { useTabStripWidth } from "../workspaceTabs/useTabStripWidth";
 import { StripTab, StripTabMenu } from "../workspaceTabs/WorkspaceStripTab";
 import type { WorkspacePlace } from "../workspaceTabs/workspacePlace";
 import { reorderStripEntries } from "../workspaceTabs/stripReorder";
 import { isPinnedTab } from "../workspaceTabs/pinnedTabs";
-import { isUnknownTab } from "../workspaceTabs/workspaceTab";
+import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
+import {
+  MAX_WORKSPACE_TABS,
+  parseSessionState,
+  type WorkspaceTabsSessionState,
+} from "../workspaceTabs/workspaceTabsPersistence";
 import {
   createWorkspaceTabsStore,
   type WorkspaceTabsStore,
 } from "../workspaceTabs/workspaceTabsStore";
+import type { StripDragOut } from "./stripDrag";
 import { TAB_STRIP_MOTION } from "./tabStripMotion";
 
 /** How long each phase stays marked: its animation, and the slack for its late start. */
@@ -29,7 +41,10 @@ const LEAVE_WINDOW = TAB_STRIP_MOTION.leaveMs + TAB_STRIP_MOTION.settleSlackMs;
 const REFLOW_WINDOW = TAB_STRIP_MOTION.reflowMs + TAB_STRIP_MOTION.settleSlackMs;
 // dnd-kit's pointer sensor removes its click guard 50ms after a drag; a little longer here.
 const DRAG_CLICK_GUARD_MS = 60;
-import { useWorkspaceSidebarTabActions } from "./useWorkspaceSidebarTabActions";
+import {
+  useWorkspaceSidebarTabActions,
+  type WorkspaceSidebarTabActions,
+} from "./useWorkspaceSidebarTabActions";
 import { WorkspaceSidebarFrame, WorkspaceSidebarTabPanel } from "./WorkspaceSidebarFrame";
 
 const pull = (number: number): WorkspacePlace => ({
@@ -38,14 +53,20 @@ const pull = (number: number): WorkspacePlace => ({
   view: "summary",
 });
 
-function makeStore(): WorkspaceTabsStore {
+/** A store with `pullCount` pull request tabs open, the first selected, or the `initial` state. */
+function makeStore(pullCount = 0, initial?: WorkspaceTabsSessionState): WorkspaceTabsStore {
   let next = 0;
+  const tabs: WorkspaceTab[] = Array.from({ length: pullCount }, (_, index) => ({
+    id: `p${index + 1}`,
+    place: pull(index + 1),
+    openedBy: "restore",
+  }));
   return createWorkspaceTabsStore({
     scopeId: "test-page",
     resting: "empty",
-    initial: {
-      tabs: [],
-      selectedTabId: null,
+    initial: initial ?? {
+      tabs,
+      selectedTabId: tabs[0]?.id ?? null,
       timeline: [],
       cursor: 0,
       closed: [],
@@ -61,10 +82,16 @@ function Host({
   store,
   pinsStayPut,
   closeEntry,
+  onActions,
+  dragOut,
 }: {
   store: WorkspaceTabsStore;
   pinsStayPut?: boolean;
+  /** Where a tab dragged out of the strip may go, such as a pane beside the chat. */
+  dragOut?: StripDragOut;
   closeEntry?: (tabId: string) => Promise<{ ok: boolean }> | null;
+  /** Receives the tab actions each render, for the commands ⌘K and the menus share. */
+  onActions?: (actions: WorkspaceSidebarTabActions) => void;
 }) {
   const { tabs, selectedTabId, canReopen } = useSyncExternalStore(store.subscribe, store.snapshot);
   const stripWidth = useTabStripWidth(tabs.length, 0);
@@ -84,6 +111,7 @@ function Host({
     selectedLabel: selectedTabId ? `#${label(selectedTabId)}` : undefined,
     closeEntry,
   });
+  onActions?.(actions);
   return (
     <TooltipProvider>
       <aside aria-label="Sidebar" {...commandRegionProps("workspace")} className="flex flex-col">
@@ -95,6 +123,7 @@ function Host({
             componentId: "test.sidebar",
             scope: "test-page",
             pinsStayPut,
+            dragOut,
             onReorder: (activeKey, overKey) => {
               const entries = tabs.map((tab) => ({ key: tab.id, tabIds: [tab.id] }));
               const order = reorderStripEntries(entries, activeKey, overKey);
@@ -147,7 +176,8 @@ const command = (label: string) => {
   if (!found) throw new Error(`No ⌘K command "${label}"`);
   return found;
 };
-const stripTab = (number: number) => screen.getByRole("tab", { name: new RegExp(`#${number}`) });
+const stripTab = (number: number, container: HTMLElement = document.body) =>
+  within(container).getByRole("tab", { name: new RegExp(`#${number}(?!\\d)`) });
 
 afterEach(() => {
   cleanup();
@@ -236,6 +266,77 @@ describe("a workspace sidebar without a session", () => {
     fireEvent.contextMenu(stripTab(1));
     fireEvent.click(await screen.findByRole("menuitem", { name: /Reopen closed tab/ }));
     await waitFor(() => expect(stripTab(2)).toBeInTheDocument());
+  });
+
+  it("refuses Switch app in a full sidebar, where Reopen would find no room for the tab", async () => {
+    const store = makeStore(MAX_WORKSPACE_TABS);
+    let actions: WorkspaceSidebarTabActions | undefined;
+    const { container } = render(<Host store={store} onActions={(each) => (actions = each)} />);
+    // ⌘K's row keeps the command, saying why it can't run.
+    expect(tabActionCommandFor(actions!.commands, "switch-app").availability).toEqual({
+      available: false,
+      reason: FULL_STRIP_SWITCH_APP_REASON,
+    });
+    fireEvent.contextMenu(
+      stripTab(1, container.querySelector<HTMLElement>("[data-tab-strip-entry]")!),
+    );
+    const menu = within(await screen.findByRole("menu"));
+    await menu.findByRole("menuitem", { name: /Move right/ });
+    expect(menu.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+    await act(async () => actions!.switchApp("p1"));
+    expect(store.findTab("p1")?.place).toEqual(pull(1));
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+  });
+
+  it("disables Switch app when the selected tab is unsupported", async () => {
+    const saved = parseSessionState({
+      tabs: [
+        { id: "p1", place: pull(1), openedBy: "restore" },
+        { id: "U", place: { kind: "from-a-newer-app" }, openedBy: "user" },
+      ],
+      selectedTabId: "U",
+      timeline: [],
+      cursor: 0,
+      closed: [],
+    })!;
+    const store = makeStore(0, saved);
+    let actions: WorkspaceSidebarTabActions | undefined;
+    render(<Host store={store} onActions={(each) => (actions = each)} />);
+    expect(store.selectedTabId()).toBe("U");
+    expect(tabActionCommandFor(actions!.commands, "switch-app").availability).toEqual({
+      available: false,
+      reason: UNSUPPORTED_SWITCH_APP_REASON,
+    });
+    // Its own menu leaves the row out, as for any tab that can't switch.
+    fireEvent.contextMenu(screen.getAllByRole("tab")[1]!);
+    await screen.findByRole("menuitem", { name: /Move left/ });
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+    await act(async () => actions!.switchApp("U"));
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["p1", "U"]);
+  });
+
+  it("offers Switch app one tab short of a full sidebar, and Reopen then fills it", async () => {
+    const store = makeStore(MAX_WORKSPACE_TABS - 1);
+    let actions: WorkspaceSidebarTabActions | undefined;
+    const { container } = render(<Host store={store} onActions={(each) => (actions = each)} />);
+    expect(tabActionCommandFor(actions!.commands, "switch-app").availability).toEqual({
+      available: true,
+    });
+    fireEvent.contextMenu(
+      stripTab(1, container.querySelector<HTMLElement>("[data-tab-strip-entry]")!),
+    );
+    const menu = within(await screen.findByRole("menu"));
+    fireEvent.click(await menu.findByRole("menuitem", { name: SWITCH_APP_LABEL }));
+    await waitFor(() => expect(store.findTab("p1")).toBeUndefined());
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS - 1);
+    expect(store.tabs()[0]).toMatchObject({ place: { kind: "new" } });
+
+    let reopened: string | null = null;
+    act(() => {
+      reopened = store.reopenClosed();
+    });
+    expect(store.findTab(reopened!)?.place).toEqual(pull(1));
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
   });
 
   it("moves a focused tab with ⌥⇧→ and from its menu", async () => {
@@ -436,6 +537,113 @@ describe("dragging a strip tab", () => {
       await openFourPinningTwo(store);
       await dragOnto(1, 2);
       expect(store.tabs().map((tab) => tab.id)).toEqual(["t2", "t1", "t3", "t4"]);
+      rects.mockRestore();
+    });
+  });
+
+  describe("dragged out of the strip, toward a pane", () => {
+    function dragOutTarget() {
+      return {
+        over: vi.fn<StripDragOut["over"]>(),
+        drop: vi.fn<StripDragOut["drop"]>(() => false),
+      };
+    }
+
+    /** Lifts tab 1 and follows it out of the strip to `point`, as over the chat beside it. */
+    async function dragOutOfStrip(point: { clientX: number; clientY: number }) {
+      const start = centerOf(1);
+      fireEvent.mouseDown(stripTab(1), { button: 0, ...start });
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: start.clientX + 10, clientY: 12 });
+      });
+      expect(entryOf(1)).toHaveAttribute("data-tab-dragging");
+      fireEvent.pointerMove(window, { pointerType: "mouse", buttons: 1, ...point });
+    }
+
+    it("ends the drag when the pointer moves with no button held, its release never seen", async () => {
+      const rects = stubTabRects();
+      const store = makeStore();
+      const target = dragOutTarget();
+      render(<Host store={store} dragOut={target} />);
+      await openThree(store);
+      const reorder = vi.spyOn(store, "reorder");
+      await dragOutOfStrip({ clientX: 600, clientY: 300 });
+      expect(target.over).toHaveBeenLastCalledWith("t1", { x: 600, y: 300 });
+
+      // The button came up where the page didn't see it, as in another app.
+      await act(async () => {
+        fireEvent.pointerMove(window, {
+          pointerType: "mouse",
+          buttons: 0,
+          clientX: 620,
+          clientY: 320,
+        });
+      });
+      expect(target.over).toHaveBeenLastCalledWith("t1", null);
+      expect(entryOf(1)).not.toHaveAttribute("data-tab-dragging");
+      // The pointer is no longer followed, and nothing dropped or moved.
+      target.over.mockClear();
+      fireEvent.pointerMove(window, {
+        pointerType: "mouse",
+        buttons: 0,
+        clientX: 640,
+        clientY: 340,
+      });
+      expect(target.over).not.toHaveBeenCalled();
+      expect(target.drop).not.toHaveBeenCalled();
+      expect(reorder).not.toHaveBeenCalled();
+      expect(stripOrder()).toEqual(["#1", "#2", "#3"]);
+      rects.mockRestore();
+    });
+
+    it("ends the drag when the window goes inactive mid-drag", async () => {
+      const rects = stubTabRects();
+      const store = makeStore();
+      const target = dragOutTarget();
+      render(<Host store={store} dragOut={target} />);
+      await openThree(store);
+      await dragOutOfStrip({ clientX: 600, clientY: 300 });
+      const focused = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      try {
+        await act(async () => {
+          fireEvent.blur(window);
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+          });
+        });
+      } finally {
+        focused.mockRestore();
+      }
+      expect(target.over).toHaveBeenLastCalledWith("t1", null);
+      expect(entryOf(1)).not.toHaveAttribute("data-tab-dragging");
+      expect(target.drop).not.toHaveBeenCalled();
+      rects.mockRestore();
+    });
+
+    it("keeps the drag while the window still has focus, as when a frame takes the keyboard", async () => {
+      const rects = stubTabRects();
+      const store = makeStore();
+      const target = dragOutTarget();
+      render(<Host store={store} dragOut={target} />);
+      await openThree(store);
+      await dragOutOfStrip({ clientX: 600, clientY: 300 });
+      const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      try {
+        await act(async () => {
+          fireEvent.blur(window);
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+          });
+        });
+      } finally {
+        focused.mockRestore();
+      }
+      expect(entryOf(1)).toHaveAttribute("data-tab-dragging");
+      expect(target.over).not.toHaveBeenLastCalledWith("t1", null);
+      await act(async () => {
+        fireEvent.mouseUp(document, { clientX: 600, clientY: 300 });
+      });
+      expect(target.drop).toHaveBeenCalledWith("t1", { x: 600, y: 300 });
       rects.mockRestore();
     });
   });

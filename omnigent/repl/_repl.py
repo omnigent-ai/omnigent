@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC
 from typing import TYPE_CHECKING, Any, Protocol, TextIO, TypeAlias
@@ -81,6 +82,7 @@ from omnigent.remote_launch import (
     no_online_runner_message,
     resolve_remote_launch_host,
 )
+from omnigent.sdk_rate_limit import quiet_context
 from omnigent.session_host import set_session_host
 from omnigent.spec.types import SkillSpec
 
@@ -813,6 +815,10 @@ def _resolved_elsewhere_label(action: str | None, reason: str | None) -> str:
     return "resolved elsewhere · no verdict recorded · refused"
 
 
+# Each concurrently handled prompt records whether it actually asked the user.
+_elicitation_prompted: ContextVar[bool] = ContextVar("elicitation_prompted", default=False)
+
+
 class _ApprovalState:
     """
     Per-REPL holder for pending approvals and the session
@@ -1208,6 +1214,7 @@ def _make_elicitation_prompt(
                     f"n = refuse[/{fmt.accent}]",
                 ),
             )
+        _elicitation_prompted.set(True)
         future = state.begin(
             ctx.policy_name,
             ctx.phase,
@@ -1356,6 +1363,12 @@ def _server_event_to_sdk_event(event: object) -> object | None:
     if isinstance(event, (OutputItemDoneEvent, ClientTaskCancelEvent)):
         return event
     return None
+
+
+#: How long a send's POST goes unanswered before the REPL says it is still sending,
+#: as the web composer does.
+_STILL_SENDING_AFTER_S = 10.0
+_STILL_SENDING_MESSAGE = "Still sending, waiting for the agent's runner…"
 
 
 class _SessionsChatReplAdapter:
@@ -1823,6 +1836,7 @@ class _SessionsChatReplAdapter:
                 self._recover_task = asyncio.create_task(
                     self._runner_recover_watch(),
                     name=f"sessions-adapter-recover-{self._session_id}",
+                    context=quiet_context(),
                 )
             self._notify_session_start_once()
             assert self._session_id is not None
@@ -2333,9 +2347,11 @@ class _SessionsChatReplAdapter:
         lose e.g. the approval prompt for the message posted right after this.
         """
         self._stream_ready.clear()
+        # Its reconnects run in the background, so a rate limit on them is waited out silently.
         self._stream_task = asyncio.create_task(
             self._stream_pump(),
             name=f"sessions-adapter-stream-{self._session_id}",
+            context=quiet_context(),
         )
         ready = asyncio.ensure_future(self._stream_ready.wait())
         try:
@@ -2549,7 +2565,11 @@ class _SessionsChatReplAdapter:
                     file=sys.stderr,
                     flush=True,
                 )
-            await self._client.sessions.post_event(session_id, event_payload)
+            still_sending = asyncio.ensure_future(self._say_still_sending())
+            try:
+                await self._client.sessions.post_event(session_id, event_payload)
+            finally:
+                still_sending.cancel()
             if _dbg:
                 print(
                     "[sessions-adapter] POST returned; waiting for terminal event",
@@ -2583,6 +2603,20 @@ class _SessionsChatReplAdapter:
             )
         finally:
             self._is_streaming = False
+
+    async def _say_still_sending(self) -> None:
+        """Say the send is still going once its POST has waited a while.
+
+        The server holds a message while the session's runner reconnects or is
+        relaunched, which can take minutes during a runner rate limit.
+        """
+        await asyncio.sleep(_STILL_SENDING_AFTER_S)
+        if self._host is None or self._fmt is None:
+            return
+        from rich.text import Text
+
+        muted = self._fmt.muted
+        self._host.output(Text.from_markup(f"  [{muted}]{_STILL_SENDING_MESSAGE}[/{muted}]"))
 
     async def send_skill_slash_command(
         self,
@@ -2734,7 +2768,44 @@ class _SessionsChatReplAdapter:
 
         task.add_done_callback(_discard_task)
 
-    async def _handle_elicitation(
+    async def _handle_elicitation(self, session_id: str, event: object) -> None:
+        """Reopen human prompts after contention without repeatedly posting automatic answers."""
+        from omnigent.server.schemas import ErrorEvent, RetryErrorDetail
+
+        for attempt in range(3):
+            token = _elicitation_prompted.set(False)
+            try:
+                await self._submit_elicitation(session_id, event)
+                return
+            except OmnigentError as exc:
+                if exc.code != "parent_answer_in_flight":
+                    raise
+                retry = _elicitation_prompted.get() and attempt < 2
+                if self._on_event is not None:
+                    self._on_event(
+                        ErrorEvent(
+                            type="response.error",
+                            source="execution",
+                            error=RetryErrorDetail(
+                                code=exc.code,
+                                message=(
+                                    "Another answer is being delivered. Please answer again."
+                                    if retry
+                                    else "Another answer is being delivered. "
+                                    "Check the web UI if the request is still pending."
+                                ),
+                            ),
+                        )
+                    )
+                else:
+                    _log.warning("Another answer is being delivered; leaving the prompt pending")
+                if not retry:
+                    return
+            finally:
+                _elicitation_prompted.reset(token)
+            await asyncio.sleep(0.1)
+
+    async def _submit_elicitation(
         self,
         session_id: str,
         event: object,
@@ -2905,6 +2976,7 @@ class _SessionsChatReplAdapter:
             # everything: a single typo on field N shouldn't decline the
             # whole form. The user aborts the turn with Esc (→ ``aborted``).
             while True:
+                _elicitation_prompted.set(True)
                 raw = await fis.begin(key)
                 if fis.aborted:
                     return None
@@ -3313,6 +3385,12 @@ def _render_failed_status_error(
     for err_item in err_items:
         host.output(err_item)
     return err_items
+
+
+def _attach_failure_notice(action: str, conversation_id: str, exc: BaseException) -> Text:
+    """Red notice for a failed ``--resume`` / ``/open`` attach, built as plain styled
+    text so a message quoting Rich markup (e.g. ``[/dim]``) displays instead of raising."""
+    return Text(f"  {action} {conversation_id[:16]}…: {exc}", style="bold red")
 
 
 async def run_repl(
@@ -4701,9 +4779,7 @@ async def run_repl(
                 interactive=interactive,
             )
         except Exception as exc:  # noqa: BLE001 — REPL boundary: render the failure, stay alive
-            host.output(
-                Text.from_markup(f"  [bold red]Failed to open {target_id[:16]}…: {exc}[/]")
-            )
+            host.output(_attach_failure_notice("Failed to open", target_id, exc))
             return
         await _attach_to_conversation(
             target_id,
@@ -4882,9 +4958,7 @@ async def run_repl(
             except Exception as exc:  # noqa: BLE001 — REPL boundary: never crash on resume failure; render and proceed
                 _log.exception("Failed to resume conversation %s", resume_conversation_id)
                 host.output(
-                    Text.from_markup(
-                        f"  [bold red]Failed to resume {resume_conversation_id[:16]}…: {exc}[/]"
-                    )
+                    _attach_failure_notice("Failed to resume", resume_conversation_id, exc)
                 )
         # Hold a reference to the auto-send task for the lifetime of
         # ``host.run`` — ``asyncio.create_task`` only weakly roots its
@@ -4896,7 +4970,7 @@ async def run_repl(
             auto_send_task = asyncio.create_task(on_input(initial_message))
         # Background poll that keeps the sub-agent tree (badge + ↓ menu)
         # current at nested depths for the lifetime of ``host.run``.
-        subagent_poll_task = asyncio.create_task(_subagent_poll_loop())
+        subagent_poll_task = asyncio.create_task(_subagent_poll_loop(), context=quiet_context())
         try:
             await host.run(on_input)
         finally:

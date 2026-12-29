@@ -335,6 +335,26 @@ def _run_keenable(query: str, config: dict[str, str]) -> str:
     return _search_keenable(query, config)
 
 
+def _run_webrouter(query: str, config: dict[str, str]) -> str:
+    """
+    Run a WebRouter search across a chain of search backends.
+
+    Opt-in and keyless by default: needs the optional ``webrouter`` extra.
+    Without credentials only WebRouter's keyless backends run; with
+    ``webrouter_backend`` and ``api_key`` that backend is tried first.
+
+    :param query: The search query.
+    :param config: May contain ``webrouter_backend``, ``api_key`` and
+        ``max_results`` (all optional).
+    :returns: Formatted results or an error message.
+    """
+    from omnigent.tools.builtins.web_search_webrouter import (
+        _search_webrouter,
+    )
+
+    return _search_webrouter(query, config)
+
+
 # Single source of truth for the selectable backends. To add an engine, write
 # its ``_run_*`` above and add one row here — the dispatch in ``_search`` and
 # the error hint below both derive from this map, so nothing else needs editing.
@@ -342,6 +362,7 @@ def _run_keenable(query: str, config: dict[str, str]) -> str:
 _BACKENDS: dict[str, _Backend] = {
     "duckduckgo": _Backend(_run_duckduckgo, keyless=True),
     "keenable": _Backend(_run_keenable, keyless=True),
+    "webrouter": _Backend(_run_webrouter, keyless=True),
     "google": _Backend(_run_google, keyless=False),
     "perplexity": _Backend(_run_perplexity, keyless=False),
     "nimble": _Backend(_run_nimble, keyless=False),

@@ -6,6 +6,7 @@ import {
   commentActionRowsKey,
   commentReactionActions,
   commentPermalink,
+  opensCommentLink,
 } from "./commentActions";
 
 const PR_URL = "https://github.com/acme/app/pull/7";
@@ -26,15 +27,15 @@ const labels = (from: CommentActionTarget) =>
   commentActionRows(from).map((row) => row.definition.menuLabel);
 
 describe("a comment's actions", () => {
-  it("offers Quote Reply, Copy Link and Open in Browser, in that order", () => {
-    expect(labels(target())).toEqual(["Quote Reply", "Copy Link", "Open in Browser"]);
+  it("offers Quote reply, Copy link and Open in browser, in that order", () => {
+    expect(labels(target())).toEqual(["Quote reply", "Copy link", "Open in browser"]);
   });
 
   it("names each comment action on its own in ⌘K", () => {
     expect(commentActionRows(target()).map((row) => row.definition.paletteLabel)).toEqual([
-      "Quote Reply",
-      "Copy Comment Link",
-      "Open Comment in Browser",
+      "Quote reply",
+      "Copy comment link",
+      "Open comment in browser",
     ]);
   });
 
@@ -46,37 +47,37 @@ describe("a comment's actions", () => {
     expect(actions.openLink).toHaveBeenCalledWith(COMMENT_URL);
   });
 
-  it("leads with Show in Changes for a conversation's comment where the page offers it", () => {
+  it("leads with Show in changes for a conversation's comment where the page offers it", () => {
     const showInChanges = vi.fn();
     const rows = commentActionRows(target({ showInChanges }));
     expect(rows.map((row) => row.definition.menuLabel)).toEqual([
-      "Show in Changes",
-      "Quote Reply",
-      "Copy Link",
-      "Open in Browser",
+      "Show in changes",
+      "Quote reply",
+      "Copy link",
+      "Open in browser",
     ]);
     expect(rows[0]!.definition).toMatchObject({
-      paletteLabel: "Show Conversation in Changes",
+      paletteLabel: "Show conversation in changes",
       movesFocus: true,
     });
     rows[0]!.run();
     expect(showInChanges).toHaveBeenCalledTimes(1);
     // A comment that's already in Changes, or not in a conversation, offers none.
-    expect(labels(target({ showInChanges: null }))).not.toContain("Show in Changes");
+    expect(labels(target({ showInChanges: null }))).not.toContain("Show in changes");
   });
 
-  it("offers Add Reaction… after Quote Reply where the viewer may react, opening the picker", () => {
+  it("offers Add reaction… after Quote reply where the viewer may react, opening the picker", () => {
     const openPicker = vi.fn();
     const rows = commentActionRows(target({ reactions: commentReactionActions({ openPicker }) }));
     expect(rows.map((row) => row.definition.menuLabel)).toEqual([
-      "Quote Reply",
-      "Add Reaction…",
-      "Copy Link",
-      "Open in Browser",
+      "Quote reply",
+      "Add reaction…",
+      "Copy link",
+      "Open in browser",
     ]);
     const add = rows[1]!;
     expect(add.definition).toMatchObject({
-      paletteLabel: "Add Reaction to Comment…",
+      paletteLabel: "Add reaction to comment…",
       movesFocus: true,
     });
     add.run();
@@ -84,24 +85,24 @@ describe("a comment's actions", () => {
     // Counts only, or no reactions in the read: no row.
     expect(
       labels(target({ reactions: commentReactionActions({ openPicker: null }) })),
-    ).not.toContain("Add Reaction…");
-    expect(labels(target({ reactions: null }))).not.toContain("Add Reaction…");
+    ).not.toContain("Add reaction…");
+    expect(labels(target({ reactions: null }))).not.toContain("Add reaction…");
   });
 
   it("offers no link actions for a comment without a link of its own", () => {
-    expect(labels(target({ permalink: null }))).toEqual(["Quote Reply"]);
+    expect(labels(target({ permalink: null }))).toEqual(["Quote reply"]);
   });
 
-  it("offers no Quote Reply for a hidden or empty comment, or where there's no box", () => {
-    expect(labels(target({ quotableBody: null }))).toEqual(["Copy Link", "Open in Browser"]);
-    expect(labels(target({ quoteDestination: null }))).toEqual(["Copy Link", "Open in Browser"]);
+  it("offers no Quote reply for a hidden or empty comment, or where there's no box", () => {
+    expect(labels(target({ quotableBody: null }))).toEqual(["Copy link", "Open in browser"]);
+    expect(labels(target({ quoteDestination: null }))).toEqual(["Copy link", "Open in browser"]);
   });
 
   it("offers nothing, so no ⋯ shows, when it has neither", () => {
     expect(labels(target({ permalink: null, quoteDestination: null }))).toEqual([]);
   });
 
-  it("shows Quote Reply unavailable, with why, while the box's reply posts", () => {
+  it("shows Quote reply unavailable, with why, while the box's reply posts", () => {
     const [quote] = commentActionRows(
       target({ quoteDestination: { blockedReason: "Wait for the reply to post", quote: vi.fn() } }),
     );
@@ -164,9 +165,9 @@ describe("Edit and Delete among a comment's actions", () => {
     const rows = commentActionRows(target({ edit: edit() }));
     expect(rows.map((row) => row.definition.menuLabel)).toEqual([
       "Edit",
-      "Quote Reply",
-      "Copy Link",
-      "Open in Browser",
+      "Quote reply",
+      "Copy link",
+      "Open in browser",
       "Delete…",
     ]);
     expect(rows.at(-1)?.definition.destructive).toBe(true);
@@ -185,38 +186,38 @@ describe("Edit and Delete among a comment's actions", () => {
 
   it("offers Cancel in ⌘K while editing, and the conflict's two choices", () => {
     expect(palette(target({ edit: edit({ editing: true, conflict: true }) }))).toEqual([
-      "Quote Reply",
-      "Copy Comment Link",
-      "Open Comment in Browser",
-      "Delete Comment…",
-      "Cancel Comment Edit",
-      "Keep My Comment Edit",
-      "Load Latest Comment",
+      "Quote reply",
+      "Copy comment link",
+      "Open comment in browser",
+      "Delete comment…",
+      "Cancel comment edit",
+      "Keep my comment edit",
+      "Load latest comment",
     ]);
   });
 
-  it("offers Check Again only where this Mac can read the comment as the account that changed it", () => {
-    expect(palette(target({ edit: edit({ unconfirmed: true }) }))).toContain("Check Comment Again");
+  it("offers Check again only where this Mac can read the comment as the account that changed it", () => {
+    expect(palette(target({ edit: edit({ unconfirmed: true }) }))).toContain("Check comment again");
     expect(palette(target({ edit: edit({ unconfirmed: true, canCheck: false }) }))).not.toContain(
-      "Check Comment Again",
+      "Check comment again",
     );
   });
 
   it("offers only Copy and Discard for text kept after the comment was deleted", () => {
     const kept = commentActionRows(target({ edit: edit({ kept: true, hasKeptText: true }) }));
     expect(kept.map((row) => row.definition.paletteLabel)).toEqual([
-      "Quote Reply",
-      "Copy Comment Link",
-      "Open Comment in Browser",
-      "Copy Unsaved Comment Text",
-      "Discard Unsaved Comment Text",
+      "Quote reply",
+      "Copy comment link",
+      "Open comment in browser",
+      "Copy unsaved comment text",
+      "Discard unsaved comment text",
     ]);
     expect(kept.filter((row) => row.definition.paletteOnly)).toHaveLength(2);
   });
 });
 
 describe("a change GitHub didn't confirm, among the rows", () => {
-  it("offers Copy and Discard for its text, whether or not Check Again can run", () => {
+  it("offers Copy and Discard for its text, whether or not Check again can run", () => {
     const rows = (over: Partial<CommentEditActions>) =>
       commentActionRows(
         target({
@@ -246,10 +247,36 @@ describe("a change GitHub didn't confirm, among the rows", () => {
         }),
       ).map((row) => row.definition.paletteLabel);
     expect(rows({})).toEqual(
-      expect.arrayContaining(["Copy Unsaved Comment Text", "Discard Unsaved Comment Text"]),
+      expect.arrayContaining(["Copy unsaved comment text", "Discard unsaved comment text"]),
     );
-    expect(rows({})).not.toContain("Check Comment Again");
-    expect(rows({ canCheck: true })).toContain("Check Comment Again");
-    expect(rows({ hasKeptText: false })).not.toContain("Copy Unsaved Comment Text");
+    expect(rows({})).not.toContain("Check comment again");
+    expect(rows({ canCheck: true })).toContain("Check comment again");
+    expect(rows({ hasKeptText: false })).not.toContain("Copy unsaved comment text");
+  });
+});
+
+describe("opensCommentLink", () => {
+  const click = {
+    defaultPrevented: false,
+    button: 0,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+    ctrlKey: false,
+  };
+
+  it("opens on a plain primary click and the platform's command-click", () => {
+    expect(opensCommentLink(click, true)).toBe(true);
+    expect(opensCommentLink({ ...click, metaKey: true }, true)).toBe(true);
+    expect(opensCommentLink({ ...click, ctrlKey: true }, false)).toBe(true);
+  });
+
+  it("leaves other clicks to the browser's own link handling", () => {
+    expect(opensCommentLink({ ...click, ctrlKey: true }, true)).toBe(false);
+    expect(opensCommentLink({ ...click, metaKey: true }, false)).toBe(false);
+    expect(opensCommentLink({ ...click, shiftKey: true }, true)).toBe(false);
+    expect(opensCommentLink({ ...click, altKey: true }, true)).toBe(false);
+    expect(opensCommentLink({ ...click, button: 1 }, true)).toBe(false);
+    expect(opensCommentLink({ ...click, defaultPrevented: true }, true)).toBe(false);
   });
 });

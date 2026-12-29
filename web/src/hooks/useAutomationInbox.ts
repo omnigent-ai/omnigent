@@ -1,25 +1,14 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { withBasePath } from "@/lib/basePath";
-import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
-import { useRebasePath } from "@/lib/routing";
 import { listAutomationFailures } from "@/lib/scheduledTasksApi";
-import { useViewerId } from "./useViewerId";
-import { useSeenAutomationFailures } from "./useSeenAutomationFailures";
+import { useInboxReadStateScope, useSeenAutomationFailures } from "./useSeenAutomationFailures";
 
 export function useAutomationInbox(identityReady: boolean) {
   const info = useServerInfo();
-  const viewerId = useViewerId();
-  const rebasePath = useRebasePath();
-  const server = getOmnigentServerIdentity();
-  const scope = JSON.stringify([
-    server ?? `mount:${getOmnigentHostGeneration()}`,
-    withBasePath(rebasePath("/")),
-    viewerId,
-  ]);
+  const { scope, persist, viewerId } = useInboxReadStateScope();
   const enabled =
     identityReady && viewerId !== null && info !== "loading" && info.scheduled_task_inbox === true;
-  const { seen, markRead } = useSeenAutomationFailures(scope, server !== null);
+  const { seen, markRead } = useSeenAutomationFailures(scope, persist);
   const query = useInfiniteQuery({
     queryKey: ["automation-inbox", scope],
     queryFn: ({ pageParam }) => listAutomationFailures(pageParam),

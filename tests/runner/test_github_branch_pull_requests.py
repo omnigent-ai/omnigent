@@ -74,7 +74,11 @@ class FakeGh:
         self.listed: Any = []
         self.filtered = True
         self.list_exit_code = 0
+        self.token_exit_code = 0
         self.raw_output: str | None = None
+        # ssh's config: the ``user@host`` it matches to the ``HostName`` that stands for.
+        self.ssh_aliases: dict[str, str] = {}
+        self.ssh_destinations: list[str] = []
         real_run = github._run
 
         def run(
@@ -82,10 +86,17 @@ class FakeGh:
         ) -> tuple[int | None, str, str]:
             if argv[0] == "git":
                 return real_run(argv, cwd=cwd, timeout=timeout, env=env)
+            if argv[:2] == ["ssh", "-G"]:
+                destination = argv[-1]
+                self.ssh_destinations.append(destination)
+                hostname = self.ssh_aliases.get(destination, destination.rpartition("@")[2])
+                return 0, f"user git\nhostname {hostname}\nport 22\n", ""
             assert argv[0] == "gh", argv
             self.calls.append(argv[1:])
             self.envs.append(env)
             if argv[1:3] == ["auth", "token"]:
+                if self.token_exit_code:
+                    return self.token_exit_code, "", "no oauth token found for octocat"
                 return 0, TOKEN + "\n", ""
             assert argv[1] == "api", argv
             if self.list_exit_code:
@@ -119,13 +130,6 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
 @pytest.fixture
 def fake(monkeypatch: pytest.MonkeyPatch) -> FakeGh:
     return FakeGh(monkeypatch)
-
-
-def _commit(root: str) -> None:
-    """A first commit, so git can name the checked-out branch."""
-    identity = ["-c", "user.name=Example", "-c", "user.email=dev@example.com"]
-    commit = ["commit", "-q", "--allow-empty", "-m", "start"]
-    subprocess.run(["git", *identity, *commit], cwd=root, check=True)
 
 
 def _git_config(root: str, key: str, value: str) -> None:
@@ -228,6 +232,57 @@ def test_every_remote_form_lists_the_same_repository(
     assert fake.list_request()[:2] == ("github.com", f"repos/{REPOSITORY}/pulls")
 
 
+@pytest.mark.parametrize(
+    "remote",
+    [f"git@github-work:{REPOSITORY}.git", f"ssh://git@github-work/{REPOSITORY}.git"],
+    ids=["scp", "ssh"],
+)
+def test_a_remote_through_an_ssh_host_alias_lists_the_aliased_hosts_pull_requests(
+    tmp_path: Path, fake: FakeGh, remote: str
+) -> None:
+    """ssh's config makes ``git@github-work`` github.com, as gh reads it; ``github-work`` alone,
+    as the local user, it leaves as it is."""
+    fake.ssh_aliases["git@github-work"] = "github.com"
+    root = _checkout(tmp_path, origin=remote)
+    fake.listed = [_entry(7)]
+
+    rows = github_search.branch_pull_requests(root, branch="feature/login")["data"]
+
+    assert [row["url"] for row in rows] == [f"https://github.com/{REPOSITORY}/pull/7"]
+    assert fake.list_request()[:2] == ("github.com", f"repos/{REPOSITORY}/pulls")
+
+
+@pytest.mark.parametrize(
+    "remote",
+    [f"git@-Fconfig:{REPOSITORY}.git", f"-oProxyCommand@github-work:{REPOSITORY}.git"],
+    ids=["host", "user"],
+)
+def test_a_remote_that_reads_as_an_ssh_option_never_runs_ssh(
+    tmp_path: Path, fake: FakeGh, remote: str
+) -> None:
+    root = _checkout(tmp_path)
+    # Set directly: ``git remote add`` would read a leading ``-`` as its own option.
+    _git_config(root, "remote.origin.url", remote)
+
+    with pytest.raises(PullRequestError):
+        github_search.branch_pull_requests(root, branch="main")
+
+    assert fake.ssh_destinations == []
+    assert fake.calls == []
+
+
+def test_a_remote_naming_the_repository_in_other_case_lists_its_pull_requests(
+    tmp_path: Path, fake: FakeGh
+) -> None:
+    """GitHub names repositories without regard to case, and answers with its own case."""
+    root = _checkout(tmp_path, origin="https://github.com/Example-Org/Example-Repo.git")
+    fake.listed = [_entry(7)]
+
+    rows = github_search.branch_pull_requests(root, branch="feature/login")["data"]
+
+    assert [row["url"] for row in rows] == [f"https://github.com/{REPOSITORY}/pull/7"]
+
+
 def test_the_base_remote_gh_resolved_is_listed_before_tracking_and_origin(
     tmp_path: Path, fake: FakeGh
 ) -> None:
@@ -238,7 +293,6 @@ def test_the_base_remote_gh_resolved_is_listed_before_tracking_and_origin(
         fork="https://github.com/another/example-repo.git",
         upstream=f"https://github.com/{REPOSITORY}.git",
     )
-    _commit(root)
     _git_config(root, "branch.main.remote", "fork")
     _git_config(root, "remote.upstream.gh-resolved", "base")
 
@@ -262,7 +316,6 @@ def test_without_a_base_remote_the_branchs_tracking_remote_is_listed(
     root = _checkout(
         tmp_path, origin="https://github.com/someone/example-repo.git", tracked=tracking
     )
-    _commit(root)
     _git_config(root, "branch.main.remote", "tracked")
 
     github_search.branch_pull_requests(root, branch="feature/login")
@@ -423,10 +476,24 @@ def test_a_remote_on_a_host_never_set_up_runs_no_gh_with_an_enterprise_token(
     monkeypatch.setenv("GH_ENTERPRISE_TOKEN", TOKEN)
     root = _checkout(tmp_path, origin=remote)
 
-    with pytest.raises(PullRequestError, match="isn't on a GitHub host set up here"):
+    with pytest.raises(
+        PullRequestError,
+        match=rf"remote is on {GHES}, which isn't set up for GitHub here",
+    ):
         github_search.branch_pull_requests(root, branch="main")
 
     assert fake.calls == []
+
+
+def test_an_unknown_hosts_refusal_names_no_command_to_run(tmp_path: Path, fake: FakeGh) -> None:
+    """The host comes from the remote's URL, so a command naming it could run what it holds."""
+    root = _checkout(tmp_path, origin=f"https://$(id).example.com/{REPOSITORY}.git")
+
+    with pytest.raises(PullRequestError) as refused:
+        github_search.branch_pull_requests(root, branch="main")
+
+    assert "$(id).example.com" in str(refused.value)
+    assert "gh auth" not in str(refused.value)
 
 
 def test_a_remote_on_the_gh_host_set_up_is_listed(
@@ -467,15 +534,48 @@ def test_the_list_runs_as_the_account_saved_for_the_repository(
     assert fake.envs[1] is not None and fake.envs[1]["GH_TOKEN"] == TOKEN
 
 
-def test_with_no_saved_account_the_list_runs_as_ghs_active_one(
-    tmp_path: Path, fake: FakeGh
+_AMBIENT_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+
+
+@pytest.mark.parametrize(
+    ("case", "gh_commands"),
+    [
+        pytest.param("no-saved-account", ["api"], id="no-saved-account"),
+        pytest.param("sandbox", ["api"], id="sandbox"),
+        pytest.param("unreadable-token", ["auth", "api"], id="unreadable-token"),
+    ],
+)
+def test_without_a_readable_saved_account_the_list_runs_as_ghs_active_one(
+    tmp_path: Path,
+    fake: FakeGh,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    gh_commands: list[str],
 ) -> None:
+    """A sandbox has one broker identity, and a saved account gh can't sign in as is skipped."""
+    if case != "no-saved-account":
+        monkeypatch.setattr(github._config, "github_account_preference", lambda _key: "octocat")
+    if case == "sandbox":
+        monkeypatch.setattr(github, "_in_sandbox", lambda: True)
+        # A stray token in the sandbox's own environment must not reach gh either.
+        for name in _AMBIENT_TOKENS:
+            monkeypatch.setenv(name, "ambient-token")
+    if case == "unreadable-token":
+        fake.token_exit_code = 1
     root = _checkout(tmp_path, origin=f"https://github.com/{REPOSITORY}")
+    fake.listed = [_entry(7)]
 
-    github_search.branch_pull_requests(root, branch="feature/login")
+    rows = github_search.branch_pull_requests(root, branch="feature/login")["data"]
 
-    assert [call[0] for call in fake.calls] == ["api"]
-    assert fake.envs == [None]
+    assert [row["number"] for row in rows] == [7]
+    assert [call[0] for call in fake.calls] == gh_commands
+    if case == "sandbox":
+        # A sandbox hands gh its own environment, with every ambient token taken out.
+        list_env = fake.envs[-1]
+        assert list_env is not None
+        assert [name for name in _AMBIENT_TOKENS if name in list_env] == []
+    else:
+        assert fake.envs == [None] * len(gh_commands)
 
 
 @pytest.mark.parametrize("failure", ["exit", "not-json"])

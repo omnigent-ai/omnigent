@@ -402,6 +402,24 @@ def test_resolve_removes_entry_idempotently() -> None:
     assert pending_inputs.resolve("conv_a", drop) is None
     assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == [keep]
 
+    # A late duplicate acknowledgement must not remove a newer attempt at the same stable id.
+    original = pending_inputs.record("conv_a", [_text_block("retry")], stable_id="a" * 32)
+    attempt = str(
+        pending_inputs.delivery_attributes_for("conv_a", original)["delivery_attempt_id"]
+    )
+    assert pending_inputs.resolve("conv_a", original) is not None
+    replacement = pending_inputs.record("conv_a", [_text_block("retry")], stable_id="a" * 32)
+    assert replacement == original
+    before = pending_inputs.snapshot_for("conv_a")
+    assert pending_inputs.resolve("conv_a", original, delivery_attempt_id=attempt) is None
+    assert pending_inputs.snapshot_for("conv_a") == before
+    current = str(
+        pending_inputs.delivery_attributes_for("conv_a", replacement)["delivery_attempt_id"]
+    )
+    assert current != attempt
+    assert pending_inputs.resolve("conv_a", replacement, delivery_attempt_id=current) is not None
+    assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == [keep]
+
 
 def test_entries_are_scoped_per_conversation() -> None:
     """
@@ -509,6 +527,53 @@ def test_stale_entries_evicted_after_ttl(monkeypatch: pytest.MonkeyPatch) -> Non
     # Past the TTL: the lazy sweep on the next access evicts the ghost.
     clock["t"] = 1000.0 + pending_inputs._TTL_S + 0.1
     assert pending_inputs.snapshot_for("conv_a") == []
+
+
+def test_runner_hold_reports_renew_only_the_held_entrys_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    stable_id = "a" * 32
+    held = pending_inputs.record("conv", [_text_block("held")], stable_id=stable_id)
+    pending_inputs.record("conv", [_text_block("idle")])
+    assert pending_inputs.seconds_since_delivery_held("conv", held) is None
+
+    clock[0] += pending_inputs._TTL_S - 1
+    assert pending_inputs.mark_delivery_held("conv", stable_id) == held
+    clock[0] += 2
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv")] == [held]
+    assert pending_inputs.seconds_since_delivery_held("conv", held) == 2
+
+    clock[0] += pending_inputs._TTL_S
+    assert pending_inputs.snapshot_for("conv") == []
+    assert pending_inputs.mark_delivery_held("conv", stable_id) is None
+
+
+def test_heartbeat_renewal_is_metadata_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A heartbeat renews live queued leases without evicting or refreshing others.
+
+    Renewal leaves expired entries to the eviction paths and does not refresh a
+    cancelled entry, which must expire on its own lease. The index dict is read
+    directly because every public reader already hides expired entries.
+    """
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    stale = pending_inputs.record("conv", [_text_block("stale")])
+    clock[0] += 100
+    cancelled = pending_inputs.record("conv", [_text_block("cancelled")], stable_id="c" * 32)
+    pending_inputs.mark_interrupted("conv", [cancelled])
+    clock[0] += 500
+    live = pending_inputs.record("conv", [_text_block("live")])
+
+    clock[0] += 1  # stale is 601 s old, cancelled 501 s, live 1 s
+    pending_inputs.renew_queued("conv")
+    assert set(pending_inputs._pending["conv"]) == {stale, cancelled, live}
+
+    clock[0] += pending_inputs._TTL_S  # cancelled 1101 s old: expired unless renewal refreshed it
+    assert pending_inputs.pending_id_for_stable_id("conv", "c" * 32) is None
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv")] == [live]
 
 
 @pytest.mark.parametrize(
@@ -695,7 +760,7 @@ def test_restore_returns_a_drained_entry_to_the_front() -> None:
     belongs to the NEXT user message): the entry was the oldest when
     drained, so it must come back ahead of everything queued after it.
     """
-    first = pending_inputs.record("conv_r", [_text_block("first")])
+    first = pending_inputs.record("conv_r", [_text_block("first")], origin="loop")
     second = pending_inputs.record("conv_r", [_text_block("second")])
 
     drained = pending_inputs.resolve_oldest("conv_r")
@@ -705,9 +770,9 @@ def test_restore_returns_a_drained_entry_to_the_front() -> None:
     order = [e["pending_id"] for e in pending_inputs.snapshot_for("conv_r")]
     assert order == [first, second]
 
-    # The restored entry drains again as the oldest.
+    # The restored entry drains again as the oldest, with what sent it intact.
     redrained = pending_inputs.resolve_oldest("conv_r")
-    assert redrained is not None and redrained.pending_id == first
+    assert redrained is not None and (redrained.pending_id, redrained.origin) == (first, "loop")
 
 
 def test_interrupted_flag_survives_nonheld_resolve_and_restore() -> None:
@@ -1186,6 +1251,27 @@ def test_mark_interrupted_skips_held_and_unknown_entries() -> None:
 
     assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == [held]
     assert pending_inputs.pending_ids("conv_a") == [held, queued]
+
+
+def test_native_interrupt_cancels_only_inputs_the_agent_had_taken() -> None:
+    """A turn interrupted outside web Stop cancels the steers it held, not later sends."""
+    steered = pending_inputs.record("conv_a", [_text_block("steered")], stable_id="a" * 32)
+    pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage="native_turn_completed")
+    not_forwarded = pending_inputs.record("conv_a", [_text_block("not forwarded")])
+    pending_inputs.mark_delivery_stage("conv_a", not_forwarded, "forward_accepted")
+    # The runner started its turn but is still waiting to hand the input to the agent.
+    waiting = pending_inputs.record("conv_a", [_text_block("waiting")], stable_id="b" * 32)
+    pending_inputs.mark_lifecycle("conv_a", "b" * 32, stage="native_turn_started")
+    later = pending_inputs.record("conv_a", [_text_block("later")])
+
+    assert pending_inputs.mark_handed_off_interrupted("conv_a") == [steered]
+    assert waiting in [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")]
+    matched = pending_inputs.resolve_matching_text("conv_a", "later")
+
+    assert matched.matched is not None and matched.matched.pending_id == later
+    assert [entry.pending_id for entry in matched.uncertain] == [steered]
+    # Input still on its way to the agent is reported lost if it never arrives.
+    assert [entry.pending_id for entry in matched.skipped] == [not_forwarded, waiting]
 
 
 def test_has_pending_and_snapshot_ignore_interrupted_entries() -> None:

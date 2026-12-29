@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import { MOUNTED_SHELL_TAB_LIMIT, mountedShellKeys, noteShownShell } from "./shellTabBudget";

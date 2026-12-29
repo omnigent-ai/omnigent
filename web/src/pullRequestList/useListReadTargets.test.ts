@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Which list rows read GitHub: rows that stay in view, spread out to a few new reads a minute,
 // plus the rows the user is working with; never a row scrolled past or merely selected.
 

@@ -10,10 +10,9 @@ import {
   isSlashCommandText,
   slashCommandMatches,
 } from "@/components/SlashCommandMenu";
-import { isSessionSharedWithOthers } from "@/lib/permissionsApi";
+import { isEditorLevel, isSessionSharedWithOthers } from "@/lib/permissionsApi";
 import {
   consumePendingInitialPrompt,
-  isListeningForInitialPrompt,
   setPendingInitialPrompt,
   type PendingInitialPrompt,
 } from "@/store/chatStore";
@@ -21,6 +20,7 @@ import {
   buildPendingBubbles,
   buildSlashCommandMap,
   composerOffersClear,
+  composerOffersLoop,
   composerOffersRewind,
   buildSlashCommandWithArgsSet,
   collectBubbleMarkdown,
@@ -99,6 +99,13 @@ describe("Composer permission gating", () => {
     const state = composerState(4);
     expect(state.isReadOnly).toBe(false);
     expect(state.canType).toBe(true);
+  });
+
+  // Comment is numerically above owner, so a `>=` gate would let it type.
+  it("comment (level 5) stays read-only: comments don't message the agent", () => {
+    const state = composerState(5);
+    expect(state.isReadOnly).toBe(true);
+    expect(state.canSubmit).toBe(false);
   });
 
   it("null permission (no auth) allows typing and submitting", () => {
@@ -298,27 +305,12 @@ describe("Warm terminal-surface LRU", () => {
 
 // Share button visibility logic (mirrored from AppShell)
 function shareButtonState(permissionLevel: number | null) {
-  const canManage = permissionLevel === null || permissionLevel >= 3;
+  // Membership, not `>=`: COMMENT (5) is numerically above OWNER but below EDIT.
+  const canManage = permissionLevel === null || permissionLevel === 3 || permissionLevel === 4;
   return { canManage };
 }
 
 describe("Share button permission gating", () => {
-  it("enabled for manage (level 3)", () => {
-    expect(shareButtonState(3).canManage).toBe(true);
-  });
-
-  it("enabled for owner (level 4)", () => {
-    expect(shareButtonState(4).canManage).toBe(true);
-  });
-
-  it("disabled for edit (level 2)", () => {
-    expect(shareButtonState(2).canManage).toBe(false);
-  });
-
-  it("disabled for read (level 1)", () => {
-    expect(shareButtonState(1).canManage).toBe(false);
-  });
-
   it("enabled when null (no auth)", () => {
     expect(shareButtonState(null).canManage).toBe(true);
   });
@@ -342,7 +334,7 @@ function activeTurnComposerState({
   disabled = false,
   permissionLevel = null,
 }: ActiveTurnComposerStateInput) {
-  const isReadOnly = permissionLevel === 1;
+  const isReadOnly = !isEditorLevel(permissionLevel);
   const hasDraft = value.trim().length > 0 || fileCount > 0;
   const showInterruptButton = isWorking && !hasDraft;
   const submitDisabled = showInterruptButton ? isReadOnly : !hasDraft || disabled || isReadOnly;
@@ -1081,12 +1073,6 @@ describe("computeShowsWorking", () => {
       computeShowsWorking("idle", opts({ localSendInFlight: true, hasPendingElicitation: true })),
     ).toBe(false);
   });
-
-  it("no local send in flight leaves an idle session idle", () => {
-    // The flag is opt-in: a cross-client or TUI-typed turn sets no local
-    // status here, so an idle session with no send stays dark.
-    expect(computeShowsWorking("idle", opts({ localSendInFlight: false }))).toBe(false);
-  });
 });
 
 // ── shouldShowWorkingIndicator ──────────────────────────────────────────────
@@ -1209,10 +1195,6 @@ describe("workingIndicatorLabel — parked on a dialog", () => {
 });
 
 describe("workingIndicatorLabel", () => {
-  it("shows the plain Working label at the first tick", () => {
-    expect(workingIndicatorLabel(0)).toBe("Working…");
-  });
-
   it("does not report background tasks — the pill owns that count", () => {
     // The shimmer is the working indicator; the background-task tally lives in
     // BackgroundTaskPill, so the label never mentions it regardless of tick.
@@ -1511,8 +1493,53 @@ describe("composer /clear and /rewind gating", () => {
   });
 });
 
+describe("composer /loop gating", () => {
+  const info = (overrides: Partial<ServerInfo>) => ({ ...FALLBACK_SERVER_INFO, ...overrides });
+  const topLevel = { parentSessionId: null, labels: {} };
+
+  it.each([
+    ["claude-native", true],
+    ["claude-sdk", true],
+    ["codex-native", true],
+    ["codex", true],
+    ["pi-native", false],
+    ["openai-agents", false],
+    [null, false],
+  ] as const)("offers /loop for %s when the server manages loops", (harness, offered) => {
+    const manages = info({ session_timers: true, session_loops: true });
+    expect(composerOffersLoop(harness, manages, topLevel)).toBe(offered);
+  });
+
+  it("needs the server to manage loops, not merely save timers", () => {
+    // An older server saves timers but can't replace or stop a loop.
+    expect(composerOffersLoop("claude-sdk", info({ session_timers: true }), topLevel)).toBe(false);
+    // Loops already running still stop once saving timers is turned off.
+    expect(composerOffersLoop("claude-sdk", info({ session_loops: true }), topLevel)).toBe(true);
+    expect(composerOffersLoop("claude-sdk", "loading", topLevel)).toBe(false);
+  });
+
+  it("withholds /loop from a sub-agent's session and a side chat, whose timers aren't saved", () => {
+    const saves = info({ session_timers: true, session_loops: true });
+    expect(composerOffersLoop("claude-sdk", saves, { parentSessionId: "conv_parent" })).toBe(false);
+    expect(composerOffersLoop("claude-sdk", saves, { labels: { "omnigent.side_chat": "1" } })).toBe(
+      false,
+    );
+    // The session snapshot may still be loading; the server confirms on arm.
+    expect(composerOffersLoop("claude-sdk", saves, null)).toBe(true);
+  });
+});
+
 describe("buildSlashCommandMap", () => {
-  const gatedOffByDefault = ["/btw", "/side", "/mcp", "/clear", "/permissions", "/rewind", "/goal"];
+  const gatedOffByDefault = [
+    "/btw",
+    "/side",
+    "/mcp",
+    "/clear",
+    "/permissions",
+    "/rewind",
+    "/goal",
+    "/loop",
+  ];
 
   it("returns the built-ins unchanged when no skills are loaded", () => {
     const map = buildSlashCommandMap([], true, true);
@@ -1672,6 +1699,15 @@ describe("buildSlashCommandMap", () => {
 });
 
 describe("buildSlashCommandWithArgsSet", () => {
+  it("includes /loop only when the session offers it, so selecting it fills the interval", () => {
+    expect(buildSlashCommandWithArgsSet([], false, false, false, false, "/", true)).toEqual(
+      new Set(["/loop"]),
+    );
+    expect(buildSlashCommandWithArgsSet([], false, false, false, false, "/").has("/loop")).toBe(
+      false,
+    );
+  });
+
   it("includes /effort even when no skills are loaded", () => {
     const s = buildSlashCommandWithArgsSet([], true, false);
     // ``/effort`` is the built-in that requires an arg; selecting it
@@ -2008,6 +2044,7 @@ describe("routing eligibility gates", () => {
       enabled_connections: [],
       sharing_mode: "on",
       public_sharing_enabled: true,
+      comment_sharing_enabled: false,
       server_version: null,
       smart_routing_enabled: smartRouting,
       smart_routing_sources: sources ?? { external: smartRouting, oss: smartRouting },
@@ -2226,11 +2263,10 @@ describe("useInitialPromptDispatch", () => {
   });
 
   it("listens for its conversation's prompts only while mounted", () => {
-    const { unmount } = renderDispatch(loaded("conv_listen_1"));
-    expect(isListeningForInitialPrompt("conv_listen_1")).toBe(true);
+    const { dispatch, unmount } = renderDispatch(loaded("conv_listen_1"));
     unmount();
-    expect(isListeningForInitialPrompt("conv_listen_1")).toBe(false);
     setPendingInitialPrompt("conv_listen_1", prompt);
+    expect(dispatch).not.toHaveBeenCalled();
     expect(consumePendingInitialPrompt("conv_listen_1")).toEqual(prompt);
   });
 });

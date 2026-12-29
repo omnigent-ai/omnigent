@@ -1179,7 +1179,11 @@ def test_malformed_url_does_not_prevent_command_or_output_collection(tmp_path, m
     assert json.loads((attempt / "attempt.json").read_text())["command"][-1] == "[redacted-url]"
 
 
-def test_redaction_failure_does_not_prevent_spawn_or_stop_pipe_drain(tmp_path, monkeypatch):
+def test_redaction_failure_does_not_prevent_spawn_or_stop_pipe_drain(
+    tmp_path, monkeypatch, restore_recursion_limit
+):
+    # CEL raises the process-wide limit; pin the default so redacting this input still fails.
+    sys.setrecursionlimit(1000)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "execution-context.json").write_text("{}")
     nested = "[" * 2000 + "0" + "]" * 2000

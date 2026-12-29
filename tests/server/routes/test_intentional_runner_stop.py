@@ -20,6 +20,7 @@ from omnigent.server.routes._sessions import common, helpers, orchestration
 from omnigent.server.schemas import ErrorDetail
 from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests.budgets import budget
 
 _RUNNER = "runner-stopped"
 
@@ -54,6 +55,9 @@ def family(
     try:
         yield store, ids
     finally:
+        # A failed test's traceback can keep a runner lock bound to its own event loop.
+        for runner_id in (_RUNNER, "runner-other"):
+            common._intentional_runner_stop_locks.pop(runner_id, None)
         for session_id in ids.values():
             sessions._intentional_stop_sessions.pop(session_id, None)
             sessions._session_status_cache.pop(session_id, None)
@@ -1051,10 +1055,14 @@ async def test_overlapping_stop_failure_preserves_successful_stop(
         )
     )
     try:
-        # Let an independent stop finish while the first delivery is held open.
-        await asyncio.wait({second}, timeout=1)
-        if not same_runner:
-            assert second.done(), "Stopping another runner must not wait for the first runner"
+        if same_runner:
+            # Give the queued stop a chance to reach the held runner lock.
+            await asyncio.wait({second}, timeout=1)
+        else:
+            # The first delivery stays held, so this completes only if the stop doesn't wait on it.
+            done, _ = await asyncio.wait({second}, timeout=budget(10))
+            assert done, "Stopping another runner must not wait for the first runner"
+            assert not first.done()
         if first_cancelled:
             first.cancel()
             with pytest.raises(asyncio.CancelledError):

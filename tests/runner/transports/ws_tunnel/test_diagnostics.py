@@ -327,20 +327,25 @@ async def test_concurrent_send_sampling_is_bounded(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.parametrize(
-    ("silent_s", "loop_lag_s", "expected"),
+    ("silent_s", "loop_lag_s", "ping_interval_s", "expected"),
     [
         # This process froze for ~5 min and woke to find its peer "silent".
-        (312.0, 307.0, "local_event_loop"),
+        (312.0, 307.0, None, "local_event_loop"),
         # The peer's last frame predates the stall by up to one ping interval.
-        (97.0, 64.0, "local_event_loop"),
+        (97.0, 64.0, None, "local_event_loop"),
         # A sleeping laptop: this loop was healthy the whole time.
-        (105.0, 0.2, "peer"),
-        (105.0, None, "peer"),
+        (105.0, 0.2, None, "peer"),
+        (105.0, None, None, "peer"),
+        # The allowance follows a configured cadence, shorter or longer.
+        (30.001, 0.0, 10.0, "peer"),
+        (180.0, 120.0, 60.0, "local_event_loop"),
     ],
 )
 def test_silence_source_blames_a_local_stall_only_when_it_covers_the_silence(
-    silent_s: float, loop_lag_s: float | None, expected: str
+    silent_s: float, loop_lag_s: float | None, ping_interval_s: float | None, expected: str
 ) -> None:
     """A tunnel timeout is a local fault only when this loop was stalled for it."""
-    attrs = cast(TunnelDiagnosticAttrs, {"loop_lag_s": loop_lag_s})
-    assert silence_source(silent_s, attrs) == expected
+    attrs: dict[str, float | None] = {"loop_lag_s": loop_lag_s}
+    if ping_interval_s is not None:
+        attrs["app_ping_interval_s"] = ping_interval_s
+    assert silence_source(silent_s, cast(TunnelDiagnosticAttrs, attrs)) == expected

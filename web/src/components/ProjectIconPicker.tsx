@@ -44,13 +44,12 @@ export function EmojiPicker({ onSelect }: { onSelect: (native: string) => void }
 /**
  * The project-header icon on the new-chat landing. Reads/writes the emoji
  * through the project's `config.icon`, merging so the other stored defaults
- * (host / workspace / agent) survive an icon change or removal. A label-only
- * folder (`projectId === null`) is promoted on demand by the mutation.
+ * (host / workspace / agent) survive an icon change or removal.
  *
  * `configReady` gates editing: the PATCH replaces the whole config blob, so a
  * write before the config has loaded would merge onto `{}` and silently wipe
  * those defaults. The caller passes `true` only once the config has resolved
- * (or when there's no first-class config to lose).
+ * for the selected project.
  */
 export function ProjectLandingIcon({
   projectId,
@@ -74,7 +73,7 @@ export function ProjectLandingIcon({
     if (configReady) setOpen(true);
   };
   const save = (native: string) => {
-    if (!configReady) return;
+    if (!configReady || projectId === null) return;
     update.mutate({
       id: projectId,
       name: projectName,
@@ -83,7 +82,7 @@ export function ProjectLandingIcon({
     setOpen(false);
   };
   const clear = () => {
-    if (!configReady) return;
+    if (!configReady || projectId === null) return;
     const next = { ...(config ?? {}) };
     delete next.icon;
     update.mutate({ id: projectId, name: projectName, config: next });
@@ -91,9 +90,9 @@ export function ProjectLandingIcon({
 
   return (
     <span className={cn("group/icon relative flex shrink-0 items-center", small ? "h-14" : "h-16")}>
-      {/* Edit / remove affordances, revealed above the tile on hover. Remove is
+      {/* Edit / remove affordances, revealed below the tile on hover. Remove is
           hidden until an emoji is set (nothing to reset to). */}
-      <div className="absolute -top-1 left-1/2 flex -translate-x-1/2 -translate-y-full items-center gap-0.5 rounded-lg bg-popover p-0.5 opacity-0 shadow-menu ring-1 ring-foreground/10 transition-opacity focus-within:opacity-100 group-hover/icon:opacity-100">
+      <div className="absolute bottom-2 left-1/2 flex -translate-x-1/2 translate-y-full items-center gap-0.5 rounded-lg bg-popover p-0.5 opacity-0 shadow-menu ring-1 ring-foreground/10 transition-opacity focus-within:opacity-100 group-hover/icon:opacity-100">
         <Button
           type="button"
           variant="ghost"

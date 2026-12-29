@@ -67,6 +67,9 @@ uv run --no-sync python -m dev.benchmarks.omnigent.shell_request \
 The sampler uses a temporary workspace and starts no server or provider calls.
 It reports individual timings and medians without a performance threshold.
 Helper reuse and retirement are covered separately by runner correctness tests.
+On macOS, add `--backend none` or `--backend darwin_seatbelt` to compare the
+standalone runner launcher with the previous full-helper startup path. Both
+modes include request cleanup and verify the command's output.
 
 ### HTTP/API (server + DB, runner-free)
 
@@ -79,8 +82,8 @@ Helper reuse and retirement are covered separately by runner correctness tests.
 | `search_sessions` | `GET /v1/sessions?search_query=` — unindexed `LIKE` | total item count |
 | `fork_session` | `POST /v1/sessions/{id}/fork` — fork (deep-copy items); forks deleted in teardown, untimed | items/session |
 | `add_comment` | `POST /v1/sessions/{id}/comments` — create a review comment | write path |
-| `list_projects` | `GET /v1/sessions/projects` — sidebar project list (dual-read union) | project count |
-| `list_project_sessions` | `GET /v1/sessions?project=` — a project folder's sessions (dual-read filter) | sessions/project |
+| `list_projects` | `GET /v1/sessions/projects` — sidebar project list | project count |
+| `list_project_sessions` | `GET /v1/sessions?project=` — a project folder's sessions | sessions/project |
 
 Read journeys target a **pre-seeded** session when the DB has a corpus; against
 an empty DB they self-seed a small fallback session over HTTP (the

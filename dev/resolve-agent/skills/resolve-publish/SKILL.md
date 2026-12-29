@@ -63,6 +63,7 @@ never decode another token or change credential configuration.
 | Open a PR after the required checks | `create --title TITLE --body-file FILE --base main` |
 | Update its description | `edit --number N --body-file FILE` |
 | Reply to findings | `comment --number N --body-file FILE` |
+| Upload a demo clip as a GitHub asset | `comment --number N --body-file FILE --attach <clip>` |
 | Submit a review without approval | `review --number N --head SHA --event COMMENT --body-file FILE` |
 | Mark a draft ready | `ready --number N` |
 
@@ -70,6 +71,16 @@ Run the helper from the fix checkout. Use `review_cycle.py request` for review
 requests; CI routes it through the host. Follow CI's review budget and warning
 policy. Actions the helper does not support remain maintainer actions; never
 recover a broader credential, approve, or merge to work around that boundary.
+
+Each attached clip must be cited in the comment body exactly as passed to
+`--attach` — `![CUJ-n](<clip path>)` on its own unindented line outside code;
+the helper refuses a clip the body does not cite. The host uploads the
+attachment as a GitHub asset with its own credential; copy each returned URL
+from the result's `asset_urls` into the PR description's Demo section with
+`edit --number N --body-file FILE`, and never commit the clip itself. If an
+upload fails, report the exact failing command and its error output; only with
+that reported failure may the Demo section link the CI artifact bundle
+instead of the uploaded clip.
 
 ### Legacy direct publication: GitHub write token
 
@@ -239,14 +250,19 @@ Once the set is genuinely green:
    the pre-fix fail reason, the post-fix pass). Check
    "Bug fix" and the test-coverage boxes that apply. Generate the body from the
    actual diff and this reproduction — do not skip template sections. Put the
-   before/after recordings in the **Demo** section: upload the files when your
-   environment can attach media to the PR; otherwise link where they live (the
-   CI run's artifact bundle, or the repro session) so reviewers can watch the
-   failure and the fix. For internal/API-only results with no visible user
-   interaction, put the written before/after evidence in **Demo**. If recording
-   was blocked, explain why and include the available evidence. When the bug
-   is a Linear ticket and a Linear key is available, also attach both recordings
-   to the ticket (GraphQL `fileUpload` + `attachmentCreate`).
+   before/after recordings in the **Demo** section. With the checked
+   publication helper, upload each redacted clip with
+   `comment --number N --body-file FILE --attach <clip>` and copy the returned
+   `asset_urls` into the Demo section with `edit` (see "Checked publication
+   provided by CI"); never commit the clips. A CI artifact-bundle or
+   repro-session link may replace an uploaded clip only alongside the concrete
+   reported reason — the exact failing command and its error output, or that
+   the checked helper was not supplied — never a generic claim that this
+   environment cannot upload. For internal/API-only results with no visible
+   user interaction, put the written before/after evidence in **Demo**. If
+   recording was blocked, explain why and include the available evidence. When
+   the bug is a Linear ticket and a Linear key is available, also attach both
+   recordings to the ticket (GraphQL `fileUpload` + `attachmentCreate`).
 
    If the target checkout has `.github/scripts/pr-template/hygiene.py`, run it
    on the committed diff and finished body before publication:

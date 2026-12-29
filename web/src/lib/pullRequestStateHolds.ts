@@ -3,7 +3,7 @@
 
 import { useSyncExternalStore } from "react";
 
-import type { CodeHostPullRequest } from "@/lib/codeHosts";
+import { type CodeHostPullRequest, pullRequestLinkParts } from "@/lib/codeHosts";
 import { PullRequestWriteError } from "@/lib/pullRequestWriteAnswers";
 import { draftOwner, useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 
@@ -361,23 +361,10 @@ export function unconfirmedStateChangesChanged(): void {
   holdsChanged();
 }
 
-const PULL_REQUEST_PATH = /^\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/;
-
 /** A PR's identity from its link alone, whichever route reads it now, or null. */
 export function pullRequestUrlKey(url: string): string | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return null;
-  }
-  const match = PULL_REQUEST_PATH.exec(parsed.pathname);
-  if (parsed.protocol !== "https:" || !match) return null;
-  return pullRequestWriteKey({
-    host: parsed.host,
-    repository: `${match[1]}/${match[2]}`,
-    number: Number(match[3]),
-  });
+  const parts = pullRequestLinkParts(url);
+  return parts && pullRequestWriteKey(parts);
 }
 
 /** One key per pull request, whatever case or trailing part its link was opened with. */
@@ -482,6 +469,27 @@ export function pullRequestStateChangesHeld(prUrl: string): boolean {
     if (held === key) return true;
   }
   return unconfirmedFor(key);
+}
+
+/**
+ * Whether any PR of a repository has a change in flight, or one GitHub may have made, for the
+ * current workspace user. `repository` is a PR identity without its number: `host\nowner/name`.
+ */
+export function pullRequestRepositoryChangesHeld(repository: string): boolean {
+  const inRepository = (identity: string) =>
+    identity.slice(0, identity.lastIndexOf("\n")) === repository;
+  for (const held of heldStateChanges.values()) {
+    if (inRepository(held)) return true;
+  }
+  const owner = draftOwner();
+  for (const source of unconfirmedStateChangeSources) {
+    for (const change of source()) {
+      if (change.owner !== owner) continue;
+      const identity = "identity" in change ? change.identity : pullRequestUrlKey(change.prUrl);
+      if (identity !== null && inRepository(identity)) return true;
+    }
+  }
+  return false;
 }
 
 /** Forget every hold and unconfirmed queue change, so a test starts clean. */
