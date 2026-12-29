@@ -130,12 +130,13 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
     source = config.get("source")
     project = target.get("projectId")
     binding, rule = target.get("bindingId"), target.get("ruleId")
-    if binding is not None:
+    if binding is not None and "provider" not in config:
         if source != "slack":
             return None
         connection, kind = binding, "slack_binding"
     else:
-        connection, kind = rule, "connection_rule"
+        # A rule's header may also name a binding for older servers, and then its provider.
+        connection, kind, source = rule, "connection_rule", config.get("provider", source)
     if not isinstance(project, str) or not isinstance(connection, str):
         return None
     if parse_id(project) != project or parse_id(connection) != connection:
