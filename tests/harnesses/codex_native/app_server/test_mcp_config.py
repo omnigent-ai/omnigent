@@ -293,6 +293,25 @@ def test_mcp_refresh_reads_utf8_independently_of_locale(
     assert config["developer_instructions"] == "保持设置"
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [("", 10_000), ("mcp_optional_startup_grace_ms = 250\n", 250)],
+    ids=["default", "user-limit"],
+)
+def test_first_message_waits_for_starting_mcp_servers(
+    tmp_path: Path, source: str, expected: int
+) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(source + '[projects."/ws"]\ntrust_level = "trusted"\n')
+
+    for _ in range(2):  # A relaunch rewrites the same file.
+        app_server._inject_mcp_server_config(tmp_path, tmp_path / "bridge", mcp_servers={})
+
+    config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    assert config["mcp_optional_startup_grace_ms"] == expected
+    assert config["projects"] == {"/ws": {"trust_level": "trusted"}}
+
+
 def test_mcp_parse_diagnostic_does_not_expose_config_values(tmp_path: Path) -> None:
     config_path = tmp_path / "config.toml"
     config_path.write_text('[mcp_servers.test.env]\nTOKEN = "private-value', encoding="utf-8")
@@ -491,7 +510,7 @@ async def test_start_writes_fresh_mcp_config_without_leading_blanks(
     await server.close()
 
     rendered = (codex_home / "config.toml").read_text(encoding="utf-8")
-    assert rendered.startswith("[mcp_servers.omnigent]\n")
+    assert not rendered[0].isspace()
     assert stat.S_IMODE(codex_home.stat().st_mode) == 0o700
     assert stat.S_IMODE((codex_home / "config.toml").stat().st_mode) == 0o600
     parsed = tomllib.loads(rendered)

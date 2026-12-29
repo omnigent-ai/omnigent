@@ -2770,35 +2770,51 @@ describe("BlockRenderer dispatch", () => {
       expect(screen.getByText("All done.")).toBeDefined();
     });
 
-    it("keeps the closing trace laid out as it was, and indents it once opened", async () => {
-      // Hold the mount-open frame: the fold closes in the next animation frame.
-      const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 0);
-      try {
-        const items: RenderItem[] = [
-          tool(1),
-          { kind: "text", itemId: "m1", text: "Done.", final: true },
-        ];
-        const view = (lifecycle: "streaming" | "completed") => (
-          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-            <BlockRenderer items={items} sessionStatus="running" turnLifecycle={lifecycle} />
-          </FileViewerContext.Provider>
-        );
-        const { rerender } = render(view("streaming"));
-        rerender(view("completed"));
-        const trigger = await screen.findByRole("button", { name: "Worked" });
-        expect(trigger).toHaveAttribute("aria-expanded", "true");
-        expect(screen.queryByTestId("turn-worked-fold-pin-line")).toBeNull();
-        expect(trigger.closest(".turn-fold-row")).toHaveClass("turn-fold-row-enter");
+    it.each([true, false])(
+      "settles a compact row in place and animates a taller trace (compact: %s)",
+      async (compact) => {
+        // Hold the mount-open frame: the fold closes in the next animation frame.
+        const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 0);
+        const measure = vi
+          .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+          .mockImplementation(function (this: HTMLElement) {
+            return new DOMRect(
+              0,
+              0,
+              200,
+              this.parentElement?.classList.contains("turn-fold-content") && !compact ? 96 : 28,
+            );
+          });
+        try {
+          const items: RenderItem[] = [
+            tool(1),
+            { kind: "text", itemId: "m1", text: "Done.", final: true },
+          ];
+          const view = (lifecycle: "streaming" | "completed") => (
+            <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+              <BlockRenderer items={items} sessionStatus="running" turnLifecycle={lifecycle} />
+            </FileViewerContext.Provider>
+          );
+          const { rerender } = render(view("streaming"));
+          rerender(view("completed"));
+          const trigger = await screen.findByRole("button", { name: "Worked" });
+          expect(trigger).toHaveAttribute("aria-expanded", String(!compact));
+          expect(screen.queryByTestId("turn-worked-fold-pin-line")).toBeNull();
+          expect(trigger.closest(".turn-fold-row")?.classList.contains("turn-fold-row-enter")).toBe(
+            !compact,
+          );
 
-        fireEvent.click(trigger);
-        fireEvent.click(trigger);
-        expect(trigger).toHaveAttribute("aria-expanded", "true");
-        expect(screen.getByTestId("turn-worked-fold-pin-line")).toBeDefined();
-        expect(trigger.closest(".turn-fold-row")).not.toHaveClass("turn-fold-row-enter");
-      } finally {
-        raf.mockRestore();
-      }
-    });
+          if (!compact) fireEvent.click(trigger);
+          fireEvent.click(trigger);
+          expect(trigger).toHaveAttribute("aria-expanded", "true");
+          expect(screen.getByTestId("turn-worked-fold-pin-line")).toBeDefined();
+          expect(trigger.closest(".turn-fold-row")).not.toHaveClass("turn-fold-row-enter");
+        } finally {
+          raf.mockRestore();
+          measure.mockRestore();
+        }
+      },
+    );
 
     it("still closes a fold that re-renders before its closing frame", async () => {
       const frames: (FrameRequestCallback | null)[] = [];

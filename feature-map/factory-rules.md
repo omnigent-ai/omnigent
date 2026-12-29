@@ -96,7 +96,11 @@ kind an approval references become proposal cards only the owner can accept.
   On phones, open Team from the project tool picker, then the same Edit team or
   No session entry. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
-  only owners see board readers when returned. These are not product-approver roles.
+  only owners see board readers when returned. Readers with unresolved names show
+  `Loading project name…` while a scan or Retry loads, unless the last scan completed
+  untruncated; `<id> (name not loaded)` after a failed or truncated scan;
+  `Unavailable project` after a complete, successful scan, including its background
+  refreshes. Expand **Project ID** on these rows to see the full ID. These are not product-approver roles.
 - `copy-url`: Copy URL in Ownership & access copies a shareable project link with
   `tab=rules&rules_section=people`, not an open ticket or chat. A successful copy
   shows "Link copied"; a failed copy shows "Couldn't copy the link" with the URL

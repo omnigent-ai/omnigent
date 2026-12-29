@@ -703,7 +703,23 @@ function TurnWorkedFold({
   // Closing over the trace it replaces, the fold keeps that trace laid out as it was on
   // screen, so only its height changes; an opened fold indents it under the row.
   const [inPlace, setInPlace] = useState(animateCollapse && !defaultOpen);
+  const [compactPadding, setCompactPadding] = useState<number | null>(null);
+  const headingRef = useRef<HTMLDivElement>(null);
+  const traceRef = useRef<HTMLDivElement>(null);
   const userChangedOpenRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!inPlace || !open || defaultOpen) return;
+    const traceHeight = traceRef.current?.getBoundingClientRect().height ?? 0;
+    const heading = headingRef.current?.firstElementChild;
+    if (!heading || !traceHeight) return;
+    const headingHeight = heading.getBoundingClientRect().height;
+    if (headingHeight > 0 && traceHeight <= headingHeight + 1) {
+      const padding = Number.parseFloat(getComputedStyle(heading).paddingTop) || 0;
+      setCompactPadding(Math.max(0, padding + (traceHeight - headingHeight) / 2));
+      setInPlace(false);
+      setOpen(false);
+    }
+  }, [defaultOpen, inPlace, open]);
   useLayoutEffect(() => {
     // History hydration can identify an interjection after this fold mounted.
     // Honor that late default unless the user has already made their own choice.
@@ -721,6 +737,7 @@ function TurnWorkedFold({
 
   const handleOpenChange = (next: boolean) => {
     userChangedOpenRef.current = true;
+    setCompactPadding(null);
     setInPlace(false);
     setOpen(next);
   };
@@ -744,8 +761,11 @@ function TurnWorkedFold({
         }}
       >
         {/* The grow-in collapses this wrapper; the trigger's padding would floor it. */}
-        <div>
-          <TraceDisclosureTrigger className="mobile-touch-target flex w-fit max-w-full cursor-pointer items-center gap-1 rounded-md py-1 text-left text-muted-foreground text-ui outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors">
+        <div ref={headingRef}>
+          <TraceDisclosureTrigger
+            className="mobile-touch-target flex w-fit max-w-full cursor-pointer items-center gap-1 rounded-md py-1 text-left text-muted-foreground text-ui outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors"
+            style={compactPadding !== null && !open ? { paddingBlock: compactPadding } : undefined}
+          >
             <span className="shrink-0">{label}</span>
             <ChevronRightIcon
               aria-hidden="true"
@@ -760,18 +780,23 @@ function TurnWorkedFold({
       {/* Keep pt-2/pl-4 and the vertical pin inside the collapsible
           content so the spacing and guide shrink with its existing
           height animation. */}
-      <CollapsibleContent className="turn-fold-content">
-        <div className={cn("relative flex flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}>
-          {!inPlace && (
-            <span
-              aria-hidden
-              className="absolute top-2 bottom-0 left-1 w-px bg-border"
-              data-testid="turn-worked-fold-pin-line"
-            />
-          )}
-          {children}
-        </div>
-      </CollapsibleContent>
+      {(compactPadding === null || open) && (
+        <CollapsibleContent className="turn-fold-content">
+          <div
+            ref={traceRef}
+            className={cn("relative flex flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}
+          >
+            {!inPlace && (
+              <span
+                aria-hidden
+                className="absolute top-2 bottom-0 left-1 w-px bg-border"
+                data-testid="turn-worked-fold-pin-line"
+              />
+            )}
+            {children}
+          </div>
+        </CollapsibleContent>
+      )}
     </Collapsible>
   );
 }
