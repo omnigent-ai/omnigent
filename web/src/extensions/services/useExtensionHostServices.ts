@@ -221,6 +221,8 @@ export function useExtensionHostServices(extension: ExtensionCatalogItem) {
                 }
               : null;
           }
+          // A cancelled call must not grant the extension a URL it never received.
+          throwIfAborted(signal);
           if (!pr || !/^https:\/\//.test(pr.url)) return null;
           externalUrlsRef.current.add(pr.url);
           return { number: pr.number, title: pr.title.slice(0, 256), state: pr.state, url: pr.url };

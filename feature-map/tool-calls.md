@@ -14,7 +14,7 @@ Every tool call an agent makes renders in the chat transcript as a muted row: an
 - `tool-long-output`: a result too long to show in full keeps the truncated preview with Expand.
 - `tool-states`: running (spinner and waiting indicator), cancelled, failed turn, and no output recorded.
 - `tool-file-link`: a single-file row shows its path workspace-relative and opens it in the file viewer. This includes Codex `view_image`: clicking its image path opens the image preview. Right-clicking a file-tool heading or a path in the tool's output offers Copy path, which copies the host-absolute path without its line suffix (see `markdown-editor.md`).
-- `tool-run-fold`: runs fold into one summary line; the live run keeps its last three rows visible, and durable routing or dispatch cards never fold.
+- `tool-run-fold`: the latest call rolls beneath a shimmering summary of earlier calls. An opened preview stays in place as other calls finish or a routing or dispatch card arrives. Opening a trace pauses following in main and side chat. Routing and dispatch cards stay visible.
 
 ## How to get to it (user POV)
 

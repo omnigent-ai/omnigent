@@ -19,13 +19,14 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from . import tcp_egress_wire
 from .datamodel import TcpEgressLoopbackBinding, TcpEgressRoute
+from .egress.grants import GrantEnforcementStatus, SandboxNetworkGrants
 from .sandbox import cleanup_private_tmpdir, create_private_tmpdir
 from .tcp_egress_policy import (
     is_blocked_tcp_address,
@@ -61,6 +62,13 @@ _HOSTS_HEADER = "# omnigent tcp_egress loopback redirects"
 
 class TcpEgressDenied(ValueError):
     """The request exceeds this sandbox's TCP route grants."""
+
+
+@dataclass
+class _PolicyStream:
+    route: TcpEgressRoute
+    sockets: set[socket.socket]
+    denied: bool = False
 
 
 def resolve_pinned_addresses(route: TcpEgressRoute) -> tuple[str, ...]:
@@ -143,6 +151,7 @@ class _TcpHandler(socketserver.BaseRequestHandler):
         route_name = "unknown"
         transferred = [0]
         accepted = False
+        stream = None
         try:
             deadline = time.monotonic() + _HANDSHAKE_SECONDS
             length = struct.unpack("!I", _read_exact(client, 4, deadline=deadline))[0]
@@ -161,10 +170,20 @@ class _TcpHandler(socketserver.BaseRequestHandler):
                 raise TcpEgressDenied("TCP egress route is not allowed")
             route_name = requested_route
             route = broker.routes[route_name]
-            upstream = broker._connect_route(route)
+            if broker._policy_streams is not None:
+                with broker._condition:
+                    stream = _PolicyStream(route, {client})
+                    broker._require_stream_access(stream)
+                    broker._policy_streams[client] = stream
+            upstream = broker._connect_route(route, stream=stream)
             with upstream:
                 try:
-                    client.sendall(b"\x00")
+                    if stream is None:
+                        client.sendall(b"\x00")
+                    else:
+                        with broker._condition:
+                            broker._require_stream_access(stream)
+                            client.sendall(b"\x00")
                     accepted = True
                     client.settimeout(10)
                     upstream.settimeout(10)
@@ -201,27 +220,84 @@ class _TcpHandler(socketserver.BaseRequestHandler):
             broker._slots.release()
             with broker._condition:
                 broker._connections.discard(client)
+                if stream is not None:
+                    assert broker._policy_streams is not None
+                    broker._policy_streams.pop(client, None)
                 broker._condition.notify_all()
 
 
 class TcpEgressBroker:
-    """Per-sandbox authenticated Unix-socket broker for opaque TCP streams."""
+    """Per-sandbox authenticated Unix-socket broker for opaque TCP streams.
 
-    def __init__(self, routes: Sequence[TcpEgressRoute], socket_path: Path) -> None:
+    Optional ``destination_allowed`` narrows the static routes using their exact
+    normalized host and port, before DNS and pinned dialing. Supply a live effective
+    decision, including any baseline access (for example, baseline OR grants.allows).
+    It must be fast, thread-safe, nonblocking and must not re-enter this broker;
+    exceptions and non-True results deny access. It runs under the broker lock.
+
+    After updating policy, the trusted owner calls ``policy_changed`` to interrupt
+    affected opens and streams immediately. The existing server loop also checks
+    active streams on its 50 ms serve loop, so idle expiry needs no controller update. Without
+    the option there is no policy tracking, callback, timer or extra task.
+
+    Optional ``network_grants`` owns that predicate and its update notification.
+    It requires distinct host/port pairs; ``baseline_routes`` names static routes
+    whose access remains independent of approvals. No production caller opts in.
+    """
+
+    def __init__(
+        self,
+        routes: Sequence[TcpEgressRoute],
+        socket_path: Path,
+        *,
+        destination_allowed: Callable[[str, int], bool] | None = None,
+        network_grants: SandboxNetworkGrants | None = None,
+        baseline_routes: frozenset[str] = frozenset(),
+    ) -> None:
         if sys.platform == "win32":
             raise TcpEgressDenied("TCP egress requires a Unix sandbox backend")
+        if destination_allowed is not None and not callable(destination_allowed):
+            raise ValueError("destination_allowed must be callable")
         self.routes = {route.name: route for route in normalize_tcp_egress(routes)}
+        if baseline_routes and network_grants is None:
+            raise ValueError("baseline routes require owned network grants")
+        if network_grants is not None and destination_allowed is not None:
+            raise ValueError("owned grants and a custom destination policy are mutually exclusive")
+        self.network_grants = network_grants
+        self._baseline_destinations: frozenset[tuple[str, int]] = frozenset()
+        if network_grants is not None:
+            destinations = {(route.host, route.port) for route in self.routes.values()}
+            if len(destinations) != len(self.routes):
+                raise ValueError("owned grants require distinct TCP host and port pairs")
+            if not baseline_routes <= self.routes.keys():
+                raise ValueError("baseline routes must belong to the static route set")
+            for host, port in destinations:
+                network_grants.inspect(host, port)
+            self._baseline_destinations = frozenset(
+                (self.routes[name].host, self.routes[name].port) for name in baseline_routes
+            )
+            destination_allowed = self._granted_destination_allowed
         self.socket_path = socket_path
         self.token = secrets.token_urlsafe(32)
         self._condition = threading.Condition()
         self._connections: set[socket.socket] = set()
+        self._destination_allowed = destination_allowed
+        self._policy_streams: dict[socket.socket, _PolicyStream] | None = (
+            {} if destination_allowed is not None else None
+        )
         self._slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
         self._closed = False
         self._hosts_tmpdir: Path | None = None
         self.hosts_path: Path | None = None
         self._server = _TcpServer(str(socket_path), _TcpHandler)
         self._server.broker = self
+        if destination_allowed is not None:
+            self._server.service_actions = self.policy_changed
+        claimed_grants = False
         try:
+            if network_grants is not None:
+                network_grants._claim(self.policy_changed)
+                claimed_grants = True
             os.chmod(socket_path, 0o600)
             self._thread = threading.Thread(
                 target=self._server.serve_forever,
@@ -230,15 +306,81 @@ class TcpEgressBroker:
             )
             self._thread.start()
         except BaseException:
+            if claimed_grants and network_grants is not None:
+                network_grants.close()
             self._server.server_close()
             socket_path.unlink(missing_ok=True)
             raise
 
-    def _connect_route(self, route: TcpEgressRoute) -> socket.socket:
+    def _granted_destination_allowed(self, host: str, port: int) -> bool:
+        # The broker condition is held: never wait for a grant writer's lock.
+        assert self.network_grants is not None
+        return (
+            host,
+            port,
+        ) in self._baseline_destinations or self.network_grants.allows_without_waiting(host, port)
+
+    @property
+    def network_control_available(self) -> bool:
+        """Require the owned broker lifetime to be serving."""
+        return self.network_grants is not None and not self._closed and self._thread.is_alive()
+
+    def network_grant_status(self, route: TcpEgressRoute) -> GrantEnforcementStatus | None:
+        """Observe an exact owned route, retaining draining handlers as uncertain."""
+        if self.network_grants is None or self.routes.get(route.name) != route:
+            return None
+        with self._condition:
+            assert self._policy_streams is not None
+            enforcing = self.network_control_available
+            streams = [stream for stream in self._policy_streams.values() if stream.route == route]
+            baseline = enforcing and (route.host, route.port) in self._baseline_destinations
+            return GrantEnforcementStatus(
+                enforcing=enforcing and not any(stream.denied for stream in streams),
+                optional=True,
+                baseline=baseline,
+                traffic_stopped=baseline or not streams,
+            )
+
+    def policy_changed(self) -> None:
+        """Recheck live effective access after a trusted in-process policy update.
+
+        Release the policy's own lock before calling. Notifications carry no policy
+        snapshot or version: stale notifications simply recheck the current decision.
+        A denied open stays denied even if policy subsequently permits it again.
+        """
+        if self._policy_streams is None:
+            return
+        with self._condition:
+            for stream in self._policy_streams.values():
+                if not stream.denied and not self._stream_allowed(stream):
+                    for connection in stream.sockets:
+                        with contextlib.suppress(OSError):
+                            connection.shutdown(socket.SHUT_RDWR)
+
+    def _stream_allowed(self, stream: _PolicyStream) -> bool:
+        if stream.denied:
+            return False
+        allowed = False
+        if not self._closed:
+            assert self._destination_allowed is not None
+            with contextlib.suppress(Exception):
+                allowed = self._destination_allowed(stream.route.host, stream.route.port) is True
+        stream.denied = not allowed
+        return allowed
+
+    def _require_stream_access(self, stream: _PolicyStream) -> None:
+        if not self._stream_allowed(stream):
+            raise TcpEgressDenied("TCP egress destination is not currently allowed")
+
+    def _connect_route(
+        self, route: TcpEgressRoute, *, stream: _PolicyStream | None = None
+    ) -> socket.socket:
         addresses = resolve_pinned_addresses(route)
         deadline = time.monotonic() + 10
         for index, address in enumerate(addresses):
             try:
+                if stream is not None:
+                    return self._dial_pinned(address, route.port, deadline=deadline, stream=stream)
                 return self._dial_pinned(address, route.port, deadline=deadline)
             except OSError:
                 if index == len(addresses) - 1:
@@ -246,7 +388,12 @@ class TcpEgressBroker:
         raise TcpEgressDenied("TCP egress destination has no usable address")
 
     def _dial_pinned(
-        self, pinned_ip: str, port: int, *, deadline: float | None = None
+        self,
+        pinned_ip: str,
+        port: int,
+        *,
+        deadline: float | None = None,
+        stream: _PolicyStream | None = None,
     ) -> socket.socket:
         if deadline is None:
             deadline = time.monotonic() + 10
@@ -256,14 +403,24 @@ class TcpEgressBroker:
             socket.AF_INET6 if ipaddress.ip_address(pinned_ip).version == 6 else socket.AF_INET
         )
         upstream = socket.socket(family, socket.SOCK_STREAM)
-        with self._condition:
-            if self._closed:
-                upstream.close()
-                raise TcpEgressDenied("TCP egress broker is closed")
-            self._connections.add(upstream)
+        if stream is None:
+            with self._condition:
+                if self._closed:
+                    upstream.close()
+                    raise TcpEgressDenied("TCP egress broker is closed")
+                self._connections.add(upstream)
         try:
             upstream.setblocking(False)
-            error = upstream.connect_ex((pinned_ip, port))
+            if stream is None:
+                error = upstream.connect_ex((pinned_ip, port))
+            else:
+                with self._condition:
+                    if self._closed:
+                        raise TcpEgressDenied("TCP egress broker is closed")
+                    self._require_stream_access(stream)
+                    stream.sockets.add(upstream)
+                    self._connections.add(upstream)
+                    error = upstream.connect_ex((pinned_ip, port))
             if error not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
                 raise OSError(error, "TCP egress dial failed")
             with selectors.DefaultSelector() as readiness:
@@ -271,6 +428,9 @@ class TcpEgressBroker:
                 while error:
                     if self._closed:
                         raise TcpEgressDenied("TCP egress broker is closed")
+                    if stream is not None:
+                        with self._condition:
+                            self._require_stream_access(stream)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("TCP egress dial timed out")
@@ -278,11 +438,16 @@ class TcpEgressBroker:
                         error = upstream.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                         if error:
                             raise OSError(error, "TCP egress dial failed")
+            if stream is not None:
+                with self._condition:
+                    self._require_stream_access(stream)
             upstream.settimeout(10)
             return upstream
         except BaseException:
             with self._condition:
                 self._connections.discard(upstream)
+                if stream is not None:
+                    stream.sockets.discard(upstream)
                 self._condition.notify_all()
             upstream.close()
             raise
@@ -395,6 +560,8 @@ class TcpEgressBroker:
             self.hosts_path = None
 
     def stop(self) -> None:
+        if self.network_grants is not None:
+            self.network_grants.close()
         with self._condition:
             if self._closed:
                 return
@@ -574,8 +741,13 @@ def attach_tcp_egress_to_policy(
     )
 
 
-def start_tcp_egress_broker(routes: Sequence[TcpEgressRoute], tmpdir: Path) -> TcpEgressBroker:
-    return TcpEgressBroker(routes, tmpdir / _SOCKET_NAME)
+def start_tcp_egress_broker(
+    routes: Sequence[TcpEgressRoute],
+    tmpdir: Path,
+    *,
+    destination_allowed: Callable[[str, int], bool] | None = None,
+) -> TcpEgressBroker:
+    return TcpEgressBroker(routes, tmpdir / _SOCKET_NAME, destination_allowed=destination_allowed)
 
 
 def apply_tcp_egress_env(env: dict[str, str], broker: TcpEgressBroker) -> None:

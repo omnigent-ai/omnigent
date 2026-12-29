@@ -57,7 +57,12 @@ from typing import Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse as _urlparse
 
 from omnigent._platform import IS_WINDOWS
-from omnigent.databricks_ai_gateway import PI_AGENT, gateway_attribution_headers, is_ug_route
+from omnigent.databricks_ai_gateway import (
+    PI_AGENT,
+    gateway_attribution_headers,
+    is_databricks_anthropic_url,
+    is_ug_route,
+)
 from omnigent.debug_logging import debug_event
 from omnigent.harnesses.pi_native.credentials import (
     _databricks_workspace_url_for_gateway,
@@ -977,7 +982,17 @@ def _build_models_json(
     elif is_generic_provider:
         codex_gateway_url = openai_base_url
         mlflow_gateway_url = openai_base_url
-    claude_base_url = (base_urls or {}).get("claude") or f"{h}/serving-endpoints/anthropic"
+    raw_claude_base_url = (base_urls or {}).get("claude")
+    claude_base_url = raw_claude_base_url or f"{h}/serving-endpoints/anthropic"
+    # Only live Databricks Claude surfaces need the gateway compat below: a gateway
+    # URL or a Databricks workspace's endpoint, set or defaulted. Generic vendors
+    # keep Pi's defaults, as does the unused default entry of an openai-only provider.
+    if raw_claude_base_url:
+        is_databricks_claude = _is_databricks_gateway_base_url(
+            raw_claude_base_url
+        ) or is_databricks_anthropic_url(raw_claude_base_url)
+    else:
+        is_databricks_claude = not is_generic_provider
     _openai_responses_compat: _JsonObject = {
         "supportsDeveloperRole": False,
         "supportsStore": False,
@@ -1039,6 +1054,20 @@ def _build_models_json(
                 "apiKey": token,
                 "api": "anthropic-messages",
                 "authHeader": True,
+                # The Databricks gateway rejects Pi's per-tool eager_input_streaming
+                # field, so Pi sends the fine-grained tool streaming beta header instead.
+                # As in native Pi, unlisted Claude models default to adaptive thinking;
+                # model-level flags win.
+                **(
+                    {
+                        "compat": {
+                            "forceAdaptiveThinking": True,
+                            "supportsEagerToolInputStreaming": False,
+                        }
+                    }
+                    if is_databricks_claude
+                    else {}
+                ),
                 "models": provider_models["databricks-anthropic"],
             },
             # system.ai.* models not needing Responses API (Gemini, Llama) → mlflow gateway.
