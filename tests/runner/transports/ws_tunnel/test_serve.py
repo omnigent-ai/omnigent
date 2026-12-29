@@ -28,6 +28,7 @@ from websockets.exceptions import (
 from websockets.frames import Close
 from websockets.http11 import Response
 
+from omnigent.factory.connection_deliveries import CAP_CONNECTION_DELIVERY_NOTICE
 from omnigent.runner.identity import (
     OMNIGENT_INTERNAL_WS_ORIGIN,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -1516,6 +1517,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
     from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 
     assert CAP_PROJECT_INSTRUCTION_REFRESH in hello.capabilities
+    assert CAP_CONNECTION_DELIVERY_NOTICE in hello.capabilities
     from omnigent.runner.transports.ws_tunnel.frames import CAP_REQUEST_BODY_CHUNKS
 
     assert CAP_REQUEST_BODY_CHUNKS in hello.capabilities
