@@ -683,11 +683,11 @@ describe("BlockRenderer dispatch", () => {
   it.each([false, true])(
     "rolls one live call below a shimmering history heading (notice after = %s)",
     (noticeAfter) => {
-      const tool = (n: number): Extract<RenderItem, { kind: "tool" }> => ({
+      const tool = (n: number, name = `tool_${n}`): Extract<RenderItem, { kind: "tool" }> => ({
         kind: "tool",
         itemId: `fc_${n}`,
         execution: {
-          name: `tool_${n}`,
+          name,
           arguments: {},
           argsSummary: "",
           callId: `c_${n}`,
@@ -754,6 +754,33 @@ describe("BlockRenderer dispatch", () => {
       expect(settled).not.toHaveClass("motion-safe:shimmer");
       fireEvent.click(settled);
       expect(button(6).querySelector(".animate-spin")).toBeNull();
+
+      const second = tool(2);
+      const running = { ...second, state: "input-available", output: null } as const;
+      const third = tool(3);
+      const dispatch = tool(4, "sys_session_send");
+      rerender(view([first, running, third]));
+      const inspected = button(3);
+      fireEvent.click(inspected);
+      const tail = [third, dispatch, tool(5), tool(6)];
+      rerender(view([first, running, ...tail]));
+      expect(button(2)).toBeVisible();
+      expect(button(3)).toBe(inspected);
+      expect(inspected).toHaveAttribute("aria-expanded", "true");
+
+      const latest = button(6);
+      fireEvent.click(latest);
+      rerender(view([first, second, ...tail]));
+      expect(button(3)).toBe(inspected);
+      expect(inspected).toHaveAttribute("aria-expanded", "true");
+      expect(button(6)).toBe(latest);
+      expect(latest).toHaveAttribute("aria-expanded", "true");
+      expect(document.getElementById(inspected.getAttribute("aria-controls")!)).toHaveTextContent(
+        "ok",
+      );
+      fireEvent.click(inspected);
+      expect(screen.queryByRole("button", { name: "Tool 3" })).toBeNull();
+      expect(button(6)).toBe(latest);
     },
   );
 

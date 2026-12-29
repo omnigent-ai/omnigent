@@ -43,7 +43,7 @@ import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
 import { ActivityNotice } from "./TaskActivityMessage";
 import { TerminalCommandCard } from "./TerminalCommandCard";
 import { ErrorBanner, PolicyDeniedBanner, RetryIndicator } from "./StatusBlocks";
-import { LiveToolRun, ToolCard, ToolGroupSummary } from "./ToolCard";
+import { runItemKey, ToolCard, ToolRun } from "./ToolCard";
 import { foldNoticeRuns, type TaskMarkerItem, type TurnSegment } from "./turnSegments";
 
 // Re-exported for the existing import sites; it lives in ./ChatMarkdown so
@@ -216,15 +216,6 @@ export function rendersOnlyWorkedFold(inputs: FoldInputs): boolean {
   );
 }
 
-type ToolRunFragment =
-  | { kind: "group"; tools: RenderItem[] }
-  | { kind: "live"; tools: RenderItem[] }
-  | {
-      kind: "standalone";
-      tool: RenderItem;
-      index: number;
-    };
-
 export function BlockRenderer({
   items,
   sessionStatus,
@@ -388,11 +379,6 @@ function renderSequence(
 ): ReactNode[] {
   const rendered: ReactNode[] = [];
   let previousRenderedItemWasText = false;
-  const streamingRunStart = liveEdge ? findStreamingRunStart(items) : -1;
-  // Reasoning is "currently streaming" iff the turn is live AND this
-  // reasoning is the very last item in the bubble. Mirrors the
-  // `streamingRunStart` rule for tool runs: the trailing live edge stays
-  // expanded; once anything else lands after it, it collapses.
   const lastIdx = lastWorkIndex(items);
   const reasoningStreamingIdx =
     liveEdge && lastIdx >= 0 && items[lastIdx]!.kind === "reasoning" ? lastIdx : -1;
@@ -400,22 +386,24 @@ function renderSequence(
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i]!;
 
-    if (isToolItem(item)) {
-      // Consume contiguous run of tool / native_tool items.
-      const runStart = i;
-      while (i < items.length && isToolItem(items[i]!)) i += 1;
-      const run = items.slice(runStart, i);
-      i -= 1; // outer loop will i += 1
-
-      // Only the run at `streamingRunStart` (when set) keeps a visible
-      // tail. Earlier runs, and any run followed by assistant
-      // text/reasoning, fold entirely the same way they would when idle.
-      const isStreamingRun = runStart === streamingRunStart;
-      const fragments = partitionToolRun(run, isStreamingRun);
-
-      for (let idx = 0; idx < fragments.length; idx += 1) {
-        rendered.push(renderToolRunFragment(fragments[idx]!, indexBase + runStart, idx));
+    if (isToolItem(item) && !isPersistentToolCard(item)) {
+      // A dispatch or routing card starts a new stretch. Keep each stretch's
+      // identity as calls finish on either side of the card.
+      const start = i;
+      while (
+        i + 1 < items.length &&
+        isToolItem(items[i + 1]!) &&
+        !isPersistentToolCard(items[i + 1]!)
+      ) {
+        i += 1;
       }
+      rendered.push(
+        <ToolRun
+          key={`tool-run:${runItemKey(item, indexBase + start)}`}
+          tools={items.slice(start, i + 1)}
+          live={liveEdge && i === lastIdx}
+        />,
+      );
       previousRenderedItemWasText = false;
       continue;
     }
@@ -726,46 +714,6 @@ function TurnWorkedFold({
   );
 }
 
-/** Persistent cards split runs. Only the trailing ordinary calls share the live preview. */
-function partitionToolRun(run: RenderItem[], isStreamingRun: boolean): ToolRunFragment[] {
-  const liveStart = isStreamingRun ? run.findLastIndex(isPersistentToolCard) + 1 : run.length;
-  const fragments: ToolRunFragment[] = [];
-  let group: RenderItem[] = [];
-  const flushGroup = () => {
-    if (group.length === 0) return;
-    fragments.push({ kind: "group", tools: group });
-    group = [];
-  };
-  for (let index = 0; index < liveStart; index += 1) {
-    const item = run[index]!;
-    if (isInProgressTool(item) || isPersistentToolCard(item)) {
-      flushGroup();
-      fragments.push({ kind: "standalone", tool: item, index });
-    } else {
-      group.push(item);
-    }
-  }
-  flushGroup();
-  if (liveStart < run.length) fragments.push({ kind: "live", tools: run.slice(liveStart) });
-  return fragments;
-}
-
-function renderToolRunFragment(
-  fragment: ToolRunFragment,
-  runStart: number,
-  fragmentIndex: number,
-): ReactNode {
-  if (fragment.kind === "live") {
-    return <LiveToolRun key={`tool-live:${runStart}:${fragmentIndex}`} tools={fragment.tools} />;
-  }
-  if (fragment.kind === "group") {
-    return (
-      <ToolGroupSummary key={`tool-group:${runStart}:${fragmentIndex}`} tools={fragment.tools} />
-    );
-  }
-  return renderItem(fragment.tool, runStart + fragment.index, false, false);
-}
-
 const ADVISE_MODELS_NAMES = new Set(["sys_advise_models", "mcp__omnigent__sys_advise_models"]);
 const SESSION_SEND_NAMES = new Set(["sys_session_send", "mcp__omnigent__sys_session_send"]);
 
@@ -780,20 +728,6 @@ function isPersistentToolCard(item: RenderItem): boolean {
 
 function isToolItem(item: RenderItem): boolean {
   return item.kind === "tool" || item.kind === "native_tool";
-}
-
-/**
- * If the transcript ends in a contiguous tool run (trailing sub-agent
- * notices aside), return its start index: that run is the live
- * activity and should keep its streaming tail. Otherwise return -1:
- * the agent has spoken (or reasoned) after the most recent tools, so
- * they're no longer "current".
- */
-function findStreamingRunStart(items: RenderItem[]): number {
-  let i = lastWorkIndex(items);
-  if (i < 0 || !isToolItem(items[i]!)) return -1;
-  while (i > 0 && isToolItem(items[i - 1]!)) i -= 1;
-  return i;
 }
 
 /** The live edge: a sub-agent notice landing after it doesn't end it. */

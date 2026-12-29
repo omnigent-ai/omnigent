@@ -482,7 +482,7 @@ function RawToggleButton({ pressed, onToggle }: { pressed: boolean; onToggle: ()
   );
 }
 
-function runItemKey(item: RenderItem, index: number): string {
+export function runItemKey(item: RenderItem, index: number): string {
   return item.kind === "tool" ? `tool:${item.execution.callId}` : `native:${item.itemId ?? index}`;
 }
 
@@ -531,17 +531,75 @@ const LIVE_TOOL_HEADINGS = {
   other: "Using tools",
 };
 
-/** A single rolling call below the history. Opening a call holds it in place for inspection. */
-export function LiveToolRun({ tools }: { tools: RenderItem[] }) {
+/** An ordinary tool stretch keeps its inspected row even when a dispatch follows it. */
+export function ToolRun({ tools, live }: { tools: RenderItem[]; live: boolean }) {
   const [pinnedKey, setPinnedKey] = useState<string | null>(null);
   const pinnedIndex =
     pinnedKey === null ? -1 : tools.findIndex((tool, i) => runItemKey(tool, i) === pinnedKey);
+  if (!live && pinnedIndex < 0) return settledToolRows(tools);
+
   const index = pinnedIndex < 0 ? tools.length - 1 : pinnedIndex;
   const item = tools[index]!;
-  const currentKey = runItemKey(item, index);
-  const history =
-    index === tools.length - 1 ? tools.slice(0, -1) : tools.filter((_, i) => i !== index);
+  const history = tools.filter((_, i) => i !== index);
+  return (
+    <div>
+      {live ? (
+        history.length ? (
+          <ToolGroupSummary tools={history} live />
+        ) : (
+          <div className="py-1 text-ui text-muted-foreground">
+            <span className="motion-safe:shimmer">
+              {LIVE_TOOL_HEADINGS[toolCallCategory(toolRunCall(item))]}
+            </span>
+          </div>
+        )
+      ) : (
+        settledToolRows(history)
+      )}
+      <RollingToolRow
+        tools={tools}
+        index={index}
+        livePreview={live && index === tools.length - 1}
+        setPinnedKey={setPinnedKey}
+      />
+    </div>
+  );
+}
 
+/** Completed calls fold together. A running call remains visible until it finishes. */
+function settledToolRows(tools: RenderItem[]): ReactNode[] {
+  const rows: ReactNode[] = [];
+  for (let i = 0; i < tools.length; i += 1) {
+    const item = tools[i]!;
+    const key = runItemKey(item, i);
+    if (item.kind === "tool" && item.state === "input-available") {
+      rows.push(<RunToolRow key={key} item={item} />);
+      continue;
+    }
+    const start = i;
+    while (i + 1 < tools.length) {
+      const next = tools[i + 1]!;
+      if (next.kind === "tool" && next.state === "input-available") break;
+      i += 1;
+    }
+    rows.push(<ToolGroupSummary key={key} tools={tools.slice(start, i + 1)} />);
+  }
+  return rows;
+}
+
+function RollingToolRow({
+  tools,
+  index,
+  livePreview,
+  setPinnedKey,
+}: {
+  tools: RenderItem[];
+  index: number;
+  livePreview: boolean;
+  setPinnedKey: (key: string | null) => void;
+}) {
+  const item = tools[index]!;
+  const currentKey = runItemKey(item, index);
   const reduceMotion = usePrefersReducedMotion();
   const inertRef = useInertRef<HTMLDivElement>(true);
   const [slide, setSlide] = useState<{ current: string; leaving: string | null }>({
@@ -557,45 +615,34 @@ export function LiveToolRun({ tools }: { tools: RenderItem[] }) {
       : undefined;
 
   return (
-    <div>
-      {history.length ? (
-        <ToolGroupSummary tools={history} live />
-      ) : (
-        <div className="py-1 text-ui text-muted-foreground">
-          <span className="motion-safe:shimmer">
-            {LIVE_TOOL_HEADINGS[toolCallCategory(toolRunCall(item))]}
-          </span>
-        </div>
-      )}
-      <div className="min-w-0 py-1">
-        <div className={cn("relative", leaving && "overflow-clip")}>
-          {leaving && (
-            <div
-              key={`leaving:${slide.leaving}`}
-              ref={inertRef}
-              aria-hidden="true"
-              className="tool-row-leaving pointer-events-none absolute inset-x-0 top-0"
-            >
-              <RunToolRow item={leaving} livePreview />
-            </div>
-          )}
+    <div className="min-w-0 py-1">
+      <div className={cn("relative", leaving && "overflow-clip")}>
+        {leaving && (
           <div
-            key={currentKey}
-            className={leaving ? "tool-row-entering" : undefined}
-            onAnimationEnd={(event) => {
-              if (leaving && event.target === event.currentTarget)
-                setSlide({ current: currentKey, leaving: null });
-            }}
+            key={`leaving:${slide.leaving}`}
+            ref={inertRef}
+            aria-hidden="true"
+            className="tool-row-leaving pointer-events-none absolute inset-x-0 top-0"
           >
-            <RunToolRow
-              item={item}
-              livePreview={index === tools.length - 1}
-              onExpandedChange={(open) => {
-                setPinnedKey(open ? currentKey : null);
-                if (open && leaving) setSlide({ current: currentKey, leaving: null });
-              }}
-            />
+            <RunToolRow item={leaving} livePreview />
           </div>
+        )}
+        <div
+          key={currentKey}
+          className={leaving ? "tool-row-entering" : undefined}
+          onAnimationEnd={(event) => {
+            if (leaving && event.target === event.currentTarget)
+              setSlide({ current: currentKey, leaving: null });
+          }}
+        >
+          <RunToolRow
+            item={item}
+            livePreview={livePreview}
+            onExpandedChange={(open) => {
+              setPinnedKey(open ? currentKey : null);
+              if (open && leaving) setSlide({ current: currentKey, leaving: null });
+            }}
+          />
         </div>
       </div>
     </div>
