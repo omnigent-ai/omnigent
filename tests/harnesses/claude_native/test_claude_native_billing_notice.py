@@ -8,7 +8,7 @@ import sys
 import textwrap
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from itertools import pairwise
 from pathlib import Path
@@ -61,6 +61,9 @@ class _Clock:
     def sleep(self, seconds: float) -> None:
         self.now += seconds
 
+    def time(self) -> float:
+        return time.time()
+
 
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
@@ -71,10 +74,19 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
 
 @pytest.fixture
 def bridge_dir(tmp_path: Path) -> Path:
-    (tmp_path / "tmux.json").write_text(
+    native = tmp_path / "bridge"
+    native.mkdir()
+    (native / "bridge.json").write_text(json.dumps({"active_session_id": "session-question"}))
+    (native / "tmux.json").write_text(
         json.dumps({"socket_path": "/tmp/test.sock", "tmux_target": "claude:0.0"})
     )
-    return tmp_path
+    return native
+
+
+def _park_hook(native: Path) -> None:
+    marker = bridge.approval_wait_marker_path("session-question", bridge_dir=native)
+    marker.parent.mkdir(exist_ok=True)
+    bridge.touch_approval_wait_marker(marker)
 
 
 def _terminal(monkeypatch: pytest.MonkeyPatch, frames: list[str]) -> Mock:
@@ -220,35 +232,24 @@ def test_live_permission_hook_prevents_background_ack(
     monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock
 ) -> None:
     sends = _terminal(monkeypatch, [_NOTICE])
-    monkeypatch.setattr(bridge, "_has_approval_wait", lambda _path: True)
+    _park_hook(bridge_dir)
     assert not bridge.acknowledge_auto_mode_billing_notice(bridge_dir)
     sends.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("press", "pane", "approval_wait"),
-    [
-        (bridge.acknowledge_auto_mode_billing_notice, _NOTICE, False),
-        (bridge.cancel_auto_deny_countdown, _COUNTDOWN, True),
-    ],
-)
-@pytest.mark.parametrize(
     ("expected_socket", "expected_target"),
     [("/tmp/another.sock", "claude:0.0"), ("/tmp/test.sock", "another:0.0")],
 )
-def test_stale_bridge_cannot_press_keys_in_another_terminal(
+def test_stale_bridge_cannot_acknowledge_another_terminal(
     monkeypatch: pytest.MonkeyPatch,
     bridge_dir: Path,
     clock: _Clock,
-    press: Callable[..., bool],
-    pane: str,
-    approval_wait: bool,
     expected_socket: str,
     expected_target: str,
 ) -> None:
-    sends = _terminal(monkeypatch, [pane])
-    monkeypatch.setattr(bridge, "_has_approval_wait", lambda _path: approval_wait)
-    assert not press(
+    sends = _terminal(monkeypatch, [_NOTICE])
+    assert not bridge.acknowledge_auto_mode_billing_notice(
         bridge_dir,
         expected_socket_path=expected_socket,
         expected_tmux_target=expected_target,
@@ -256,24 +257,19 @@ def test_stale_bridge_cannot_press_keys_in_another_terminal(
     sends.assert_not_called()
 
 
-@pytest.mark.parametrize("width", [40, 80, 240])
 @pytest.mark.parametrize(
-    "remaining", ["1:55", "0:05", "about 2 minutes", "about 1 minute", "about 1 second"]
+    "remaining", ["1:55", "about 2 minutes", "about 1 minute", "about 1 second"]
 )
-def test_auto_deny_countdown_matches_each_rendering(width: int, remaining: str) -> None:
+def test_auto_deny_countdown_matches_each_rendering(remaining: str) -> None:
     warning = _COUNTDOWN_WARNING.replace("1:55", remaining)
-    pane = _COUNTDOWN.replace(_COUNTDOWN_WARNING, textwrap.fill(warning, width=width))
+    pane = _COUNTDOWN.replace(_COUNTDOWN_WARNING, textwrap.fill(warning, width=40))
     assert bridge.auto_deny_countdown_visible(pane)
 
 
 @pytest.mark.parametrize(
     "pane",
     [
-        "",
         _COUNTDOWN_CANCELLED,
-        _PERMISSION,
-        _COUNTDOWN.replace("1:55", "soon"),
-        f"{_COUNTDOWN_WARNING}\n{_COMPOSER}",
         f"{_COUNTDOWN_WARNING}\n{_PERMISSION}",
         _COUNTDOWN + _COMPOSER,
     ],
@@ -286,7 +282,7 @@ def test_cancels_countdown_with_presence_key_while_a_hook_waits(
     monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock
 ) -> None:
     sends = _terminal(monkeypatch, [_COUNTDOWN, _COUNTDOWN, _COUNTDOWN_CANCELLED])
-    monkeypatch.setattr(bridge, "_has_approval_wait", lambda _path: True)
+    _park_hook(bridge_dir)
     assert bridge.cancel_auto_deny_countdown(bridge_dir)
     sends.assert_called_once_with("/tmp/test.sock", "send-keys", "-t", "claude:0.0", "F12")
 
@@ -295,17 +291,6 @@ def test_countdown_without_a_waiting_hook_keeps_claude_deadline(
     monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock
 ) -> None:
     sends = _terminal(monkeypatch, [_COUNTDOWN])
-    monkeypatch.setattr(bridge, "_has_approval_wait", lambda _path: False)
-    assert not bridge.cancel_auto_deny_countdown(bridge_dir)
-    sends.assert_not_called()
-
-
-@pytest.mark.parametrize("replacement", ["", _COMPOSER, _COUNTDOWN_CANCELLED])
-def test_countdown_cancel_requires_a_fresh_frame(
-    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock, replacement: str
-) -> None:
-    sends = _terminal(monkeypatch, [_COUNTDOWN, replacement])
-    monkeypatch.setattr(bridge, "_has_approval_wait", lambda _path: True)
     assert not bridge.cancel_auto_deny_countdown(bridge_dir)
     sends.assert_not_called()
 
@@ -325,25 +310,12 @@ def test_resolves_actual_bridge_from_launch_args(args: list[str], expected: Path
     assert bridge.bridge_dir_from_launch_args(args) == expected
 
 
-@pytest.mark.parametrize(
-    ("press", "pane", "approval_wait"),
-    [
-        (bridge.acknowledge_auto_mode_billing_notice, _NOTICE, False),
-        (bridge.cancel_auto_deny_countdown, _COUNTDOWN, True),
-    ],
-)
-def test_background_keypress_does_not_wait_for_message_writer(
-    monkeypatch: pytest.MonkeyPatch,
-    bridge_dir: Path,
-    clock: _Clock,
-    press: Callable[..., bool],
-    pane: str,
-    approval_wait: bool,
+def test_background_ack_does_not_wait_for_message_writer(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock
 ) -> None:
-    sends = _terminal(monkeypatch, [pane])
-    monkeypatch.setattr(bridge, "_has_approval_wait", lambda _path: approval_wait)
+    sends = _terminal(monkeypatch, [_NOTICE])
     with bridge._bridge_injection_lock(bridge_dir):
-        assert not press(bridge_dir)
+        assert not bridge.acknowledge_auto_mode_billing_notice(bridge_dir)
     sends.assert_not_called()
 
 

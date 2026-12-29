@@ -4264,20 +4264,24 @@ async def test_claude_native_acknowledges_billing_notice_after_input_was_ready(
     assert pollers[0].ticks == 3
 
 
-_AUTO_DENY_COUNTDOWN_PANE = """────────────────────────────────────────
+_CLAUDE_RM_PERMISSION_PANE = """────────────────────────────────────────
  Bash command
    rm -rf $STALE_DIR/*stale*
- ⚠ Claude Code will automatically deny this request in 1:55, to avoid blocking
- progress on an unattended session
  Do you want to proceed?
  ❯ 1. Yes
    2. No
  Esc to cancel · Tab to amend
 """
+_AUTO_DENY_COUNTDOWN_PANE = _CLAUDE_RM_PERMISSION_PANE.replace(
+    " Do you want to proceed?",
+    " ⚠ Claude Code will automatically deny this request in 1:55, to avoid blocking\n"
+    " progress on an unattended session\n"
+    " Do you want to proceed?",
+)
 
 
 @pytest.mark.asyncio
-async def test_claude_native_hands_auto_deny_countdown_to_the_bridge(
+async def test_claude_native_cancels_auto_deny_countdown_while_a_hook_waits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4289,24 +4293,27 @@ async def test_claude_native_hands_auto_deny_countdown_to_the_bridge(
     on_tick = callbacks["on_tick"]
     assert callable(on_tick)
     launch_bridge = tmp_path / "launch-bridge"
+    launch_bridge.mkdir()
     instance.args = ["--settings", str(launch_bridge / "claude-settings.json")]
-    acknowledge = Mock()
-    cancel = Mock(return_value=True)
-    monkeypatch.setattr(claude_bridge, "acknowledge_auto_mode_billing_notice", acknowledge)
-    monkeypatch.setattr(claude_bridge, "cancel_auto_deny_countdown", cancel)
-    send_keys = Mock(side_effect=AssertionError("watcher must delegate guarded input"))
+    (launch_bridge / "bridge.json").write_text(json.dumps({"active_session_id": "child"}))
+    (launch_bridge / "tmux.json").write_text(
+        json.dumps({"socket_path": str(instance.socket_path), "tmux_target": instance.tmux_target})
+    )
+    marker = claude_bridge.approval_wait_marker_path("child", bridge_dir=launch_bridge)
+    marker.parent.mkdir()
+    claude_bridge.touch_approval_wait_marker(marker)
+    frames = [_AUTO_DENY_COUNTDOWN_PANE, _AUTO_DENY_COUNTDOWN_PANE, _CLAUDE_RM_PERMISSION_PANE]
+    send_keys = Mock()
+    monkeypatch.setattr(claude_bridge, "_capture_pane", Mock(side_effect=frames))
     monkeypatch.setattr(claude_bridge, "_run_tmux", send_keys)
+    monkeypatch.setattr(claude_bridge, "_CLAUDE_READY_POLL_INTERVAL_S", 0.0)
 
     instance._remember_pane_snapshot(_AUTO_DENY_COUNTDOWN_PANE)
     on_tick()
 
-    cancel.assert_called_once_with(
-        launch_bridge,
-        expected_socket_path=str(instance.socket_path),
-        expected_tmux_target=instance.tmux_target,
+    send_keys.assert_called_once_with(
+        str(instance.socket_path), "send-keys", "-t", instance.tmux_target, "F12"
     )
-    acknowledge.assert_not_called()
-    send_keys.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -4389,17 +4396,14 @@ async def test_claude_native_ignores_other_panes_without_attempting_acknowledgem
     assert callable(on_tick)
     resolve_bridge = Mock()
     acknowledge = Mock()
-    cancel = Mock()
     monkeypatch.setattr(claude_bridge, "bridge_dir_for_conversation_id", resolve_bridge)
     monkeypatch.setattr(claude_bridge, "acknowledge_auto_mode_billing_notice", acknowledge)
-    monkeypatch.setattr(claude_bridge, "cancel_auto_deny_countdown", cancel)
 
     instance._remember_pane_snapshot(pane)
     on_tick()
 
     resolve_bridge.assert_not_called()
     acknowledge.assert_not_called()
-    cancel.assert_not_called()
 
 
 @pytest.mark.asyncio
