@@ -38,6 +38,7 @@ import {
   isSingleUserMode,
   userDirectoryAvailable,
 } from "@/lib/capabilities";
+import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { useIsAdmin } from "@/hooks/useIsAdmin";
 import { isElectronShell, isMacElectronShell } from "@/lib/nativeBridge";
 import { cn } from "@/lib/utils";
@@ -330,7 +331,12 @@ export function useSettingsNavGroups(harnessesOffered = true): SettingsNavGroup[
     harnessesOffered,
     isMacElectronShell(),
     info !== "loading" && info.memory === true,
-    userDirectoryAvailable(info),
+    // Members waits for the server's answer, like memory and integrations. Until
+    // /v1/info answers, the app can't tell whether the server has a user
+    // directory, and showing Members early makes it drop out again on a server
+    // without one. A direct /settings/members link still keeps the Members
+    // section while the probe loads (see useSettingsRoute).
+    info !== "loading" && !isBootFallbackInfo(info) && userDirectoryAvailable(info),
   );
 }
 
