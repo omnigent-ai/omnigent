@@ -35,6 +35,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from tests.server.helpers import create_test_session
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.test_factory_beta import ALICE, BOB
@@ -503,6 +504,20 @@ async def test_a_forward_reads_its_rule_once_before_runner_setup_and_afresh_afte
     # read the rule afresh. The record's write then reads the counters and record again.
     checked, revalidated, recorded = [RULE, FORWARD, FORWARD, FORWARD], [RULE, RULE], [FORWARD] * 3
     assert [kind for kind in kinds if kind in (RULE, FORWARD)] == checked + revalidated + recorded
+
+
+async def test_an_oversized_forward_is_refused_before_forwarding_reads_it(github: Any) -> None:
+    env = github
+    message = _event(rest="a" * SESSION_MESSAGE_MAX_CHARS)
+    assert len(message) > SESSION_MESSAGE_MAX_CHARS
+    kinds, recording = _doc_reads(env)
+    with recording:
+        refused = await _send(env, message)
+    assert refused.json()["error"]["code"] == ErrorCode.INVALID_INPUT, refused.text
+    assert f"Provide a message of 1–{SESSION_MESSAGE_MAX_CHARS} characters" in refused.text
+    assert RULE not in kinds and FORWARD not in kinds, kinds
+    assert _record(env, _key(env)) is None and _counts(env) == [0, 0]
+    assert env.conversations.list_pending_inputs(env.router) == []
 
 
 async def test_the_purge_deletes_expired_counters_and_then_records(github: Any) -> None:

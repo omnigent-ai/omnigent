@@ -436,13 +436,8 @@ def require_orchestration_source(
     return source
 
 
-def orchestration_message(
-    source_id: str, message: object, *, context: str | None = None, text: str | None = None
-) -> SessionStartupInput:
-    """Build a text-only task with a display label, not proof of message origin.
-
-    :param text: A forward the server rebuilt from *message*, sent in its place.
-    """
+def session_message_text(message: object) -> str:
+    """The text of a session message, refused unless it is 1 to the limit's characters."""
     if (
         not isinstance(message, str)
         or not message.strip()
@@ -452,6 +447,17 @@ def orchestration_message(
             f"Provide a message of 1–{SESSION_MESSAGE_MAX_CHARS} characters",
             code=ErrorCode.INVALID_INPUT,
         )
+    return message
+
+
+def orchestration_message(
+    source_id: str, message: object, *, context: str | None = None, text: str | None = None
+) -> SessionStartupInput:
+    """Build a text-only task with a display label, not proof of message origin.
+
+    :param text: A forward the server rebuilt from *message*, sent in its place.
+    """
+    message = session_message_text(message)
     if text is not None:
         message = text
     elif context is not None:

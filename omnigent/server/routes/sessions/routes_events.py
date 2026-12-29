@@ -368,6 +368,7 @@ from omnigent.server.session_orchestration import (
     peer_message_context,
     preliminary_rule_reads,
     require_orchestration_source,
+    session_message_text,
 )
 from omnigent.server.session_wake import start_session_wake, wake_due, wake_start_failures
 from omnigent.server.startup_inputs import (
@@ -1582,6 +1583,10 @@ def register_events_routes(
             SESSION_MESSAGE_ROUTER_ALIASES,
         )
 
+        # Checked before the alias or a connection forward reads or rebuilds the message.
+        for event in body if isinstance(body, list) else (body,):
+            if event.type == "session_message":
+                session_message_text(event.data.get("message"))
         manager_alias = session_id in SESSION_MESSAGE_ROUTER_ALIASES
         if manager_alias:
             if isinstance(body, list) or body.type != "session_message":
