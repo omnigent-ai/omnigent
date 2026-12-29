@@ -279,6 +279,7 @@ function serve({
     ticketListGate: null as Promise<void> | null,
     lanePages: new Map<string, { data: Ticket[]; next_cursor: string | null }>(),
   };
+  const ticketKind = () => state.ticket.labels.find((label) => label.key === "kind")?.value ?? "";
   const settings = () => ({
     enabled: state.enabled,
     beta_available: betaAvailable,
@@ -454,16 +455,33 @@ function serve({
           more: false,
         })),
       });
+    if (path === `${PROJECT}/tickets/counts`)
+      return json({
+        group: requestUrl.searchParams.get("group"),
+        lanes: requestUrl.searchParams.getAll("value").map((value) => ({
+          value,
+          stages: state.stages.map((stage) => ({
+            id: stage.id,
+            count: value === ticketKind() && stage.id === state.ticket.stage_id ? 1 : 0,
+            more: false,
+          })),
+        })),
+      });
     if (path === `${PROJECT}/tickets`) {
       state.ticketQueries.push(new URLSearchParams(requestUrl.search));
-      const response = json(
-        state.lanePages.get(
+      const kind = requestUrl.searchParams.get("kind");
+      const response = json({
+        ...(state.lanePages.get(
           `${requestUrl.searchParams.get("stage_id")}:${requestUrl.searchParams.get("after") ?? ""}`,
         ) ??
           page(
-            requestUrl.searchParams.get("stage_id") === state.ticket.stage_id ? [state.ticket] : [],
-          ),
-      );
+            requestUrl.searchParams.get("stage_id") === state.ticket.stage_id &&
+              (kind === null || kind === ticketKind())
+              ? [state.ticket]
+              : [],
+          )),
+        ...(kind === null ? {} : { group: "kind", value: kind }),
+      });
       const gate = state.ticketListGate;
       state.ticketListGate = null;
       if (gate) await gate;
@@ -1220,6 +1238,7 @@ async function mountPushBoard(
   withAgent = false,
   acknowledge = true,
   stageCount = 3,
+  kind?: string,
 ) {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.setSystemTime(Date.now() + 6 * 60_000);
@@ -1250,7 +1269,12 @@ async function mountPushBoard(
     }
   }
   vi.stubGlobal("WebSocket", BoardSocket);
-  const server = serve({ push: true, betaAvailable });
+  const server = serve({ push: true, betaAvailable, headerControls: kind !== undefined });
+  if (kind !== undefined)
+    server.ticket.labels = [
+      ...server.ticket.labels.filter((label) => label.key !== "kind"),
+      { key: "kind", value: kind },
+    ];
   server.stages.push({
     id: "review",
     name: "Review",
@@ -1299,7 +1323,7 @@ async function mountPushBoard(
     <Routes>
       <Route path="/projects/:projectName" element={<BoardView />} />
     </Routes>,
-    "/projects/Payments",
+    `/projects/Payments${kind === undefined ? "" : `?kind=${kind}`}`,
     {
       ...CONNECTIONS_INFO,
       ticket_activity_push: true,
@@ -1398,6 +1422,38 @@ it.each([false, true])("board push moves an unopened non-beta card (flag: %s)", 
     expect(within(review).queryByText(server.ticket.title)).toBeNull();
     expect(screen.getAllByText(server.ticket.title)).toHaveLength(1);
   }
+});
+
+it("board push moves an unopened kind-filtered card and updates its stage counts", async () => {
+  const { server, sockets, open, review, client } = await mountPushBoard(
+    true,
+    false,
+    false,
+    true,
+    3,
+    "bug",
+  );
+  expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+  expect(screen.getByLabelText("Current route")).toHaveTextContent("kind=bug");
+  expect(within(within(open).getByRole("heading")).getByText("1")).toBeVisible();
+  expect(within(within(review).getByRole("heading")).getByText("0")).toBeVisible();
+  server.ticket.stage_id = "review";
+  server.ticket.last_position += 1;
+  act(() =>
+    sockets[0].frame({
+      type: "board_ticket_changed",
+      project_id: PROJECT_ID,
+      tickets: [{ id: TICKET_ID, stage_id: "review" }],
+    }),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2100);
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  await within(review).findByText(server.ticket.title);
+  expect(within(open).queryByText(server.ticket.title)).toBeNull();
+  expect(within(within(open).getByRole("heading")).getByText("0")).toBeVisible();
+  expect(within(within(review).getByRole("heading")).getByText("1")).toBeVisible();
 });
 
 it.each([false, true])(

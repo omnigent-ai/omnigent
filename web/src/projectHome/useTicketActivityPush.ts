@@ -10,6 +10,7 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   showFactoryProject,
+  watchFactoryBoard,
   watchProjectSettings,
   watchTicketActivity,
 } from "@/lib/ticketActivityUpdates";
@@ -39,7 +40,7 @@ interface BoardChange {
   stage_id: string | null;
 }
 
-/** Keep the displayed board's route and optional push subscription together. */
+/** Set the board route and retain its optional push subscription. */
 export function useFactoryUpdatesProject(
   projectId: string | null,
   visible = true,
@@ -63,11 +64,15 @@ export function useFactoryUpdatesProject(
     return () => document.removeEventListener("visibilitychange", changed);
   }, []);
   useLayoutEffect(() => {
+    if (!enabled || !projectId) return;
+    return showFactoryProject(projectId);
+  }, [enabled, projectId]);
+  useLayoutEffect(() => {
     setBoardAck(null);
     if (!enabled || !projectId) return;
     if (!push) {
       if (pushEnabled && (!visible || !tabVisible)) wasHidden.current = true;
-      return showFactoryProject(projectId);
+      return;
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pending: Map<string, string | null> | null | undefined;
@@ -138,7 +143,9 @@ export function useFactoryUpdatesProject(
         );
         const filter: QueryFilters = {
           queryKey: factoryKeys.board(projectId),
+          // Kind-filtered views include lanes and counts after the filter in their keys.
           predicate: (query) =>
+            query.queryKey[kindIndex] === "kind" ||
             query.queryKey[kindIndex] === "summary" ||
             (query.queryKey[kindIndex] === "lane" &&
               (interruptedKeys.has(query.queryHash) ||
@@ -244,7 +251,7 @@ export function useFactoryUpdatesProject(
           if (tickets.length) schedule(tickets, false);
         })
       : () => {};
-    const stop = showFactoryProject(projectId, onFrame);
+    const stop = watchFactoryBoard(onFrame);
     return () => {
       disposed = true;
       clearTimeout(timer);

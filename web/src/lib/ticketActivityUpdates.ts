@@ -31,13 +31,14 @@ function updateProject(projectId: string | null): void {
   projectTimer = setTimeout(applyProject, 500);
 }
 
-/** Select the project route, optionally retaining a board subscription. */
-export function showFactoryProject(
-  projectId: string,
-  listener?: (frame: SessionUpdatesFrame) => void,
-): () => void {
+/** The displayed board selects the route. Only ticket subscriptions own the connection. */
+export function showFactoryProject(projectId: string): () => void {
   updateProject(projectId);
-  if (!listener) return () => updateProject(null);
+  return () => updateProject(null);
+}
+
+/** Retain a board watch independently of the displayed project's route. */
+export function watchFactoryBoard(listener: (frame: SessionUpdatesFrame) => void): () => void {
   boardSubscriptions += 1;
   const unsubscribe = factoryUpdatesSocket.subscribe(listener);
   factoryUpdatesSocket.setWatchedBoard(true);
@@ -46,8 +47,10 @@ export function showFactoryProject(
     unsubscribe();
     boardSubscriptions -= 1;
     factoryUpdatesSocket.setWatchedBoard(boardSubscriptions > 0);
-    if (boardSubscriptions === 0 && subscriptions.size === 0) factoryUpdatesSocket.stop();
-    updateProject(null);
+    if (boardSubscriptions === 0 && subscriptions.size === 0) {
+      factoryUpdatesSocket.stop();
+      if (projectTimer !== undefined) applyProject();
+    }
   };
 }
 

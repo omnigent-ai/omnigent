@@ -830,10 +830,12 @@ describe("sharing the updates socket between tabs", () => {
     stubBrowser(false, true);
     await loadTab();
     const { resolveServerInfo } = await import("./capabilities");
-    const { showFactoryProject, watchTicketActivity } = await import("./ticketActivityUpdates");
+    const { showFactoryProject, watchFactoryBoard, watchTicketActivity } =
+      await import("./ticketActivityUpdates");
     await resolveServerInfo();
     const listener = vi.fn();
-    const leave = showFactoryProject("project", listener);
+    const leave = showFactoryProject("project");
+    const stopBoard = watchFactoryBoard(listener);
     const socket = latestWs();
     socket.open();
     expect(new URL(socket.url).pathname).toBe("/v1/projects/project/factory/updates");
@@ -853,6 +855,7 @@ describe("sharing the updates socket between tabs", () => {
     stopTicket();
     expect(socket.closeCount).toBe(0);
     leave();
+    stopBoard();
     expect(socket.closeCount).toBe(1);
   });
 
