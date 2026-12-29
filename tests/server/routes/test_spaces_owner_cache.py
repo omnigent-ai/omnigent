@@ -26,6 +26,7 @@ import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+import omnigent.stores.space_store.local as local_module
 from omnigent.db.utils import get_or_create_engine
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -4468,6 +4469,10 @@ def test_a_republish_without_read_ends_the_old_sockets(
     # The held case runs uncached (no attestation): a cache would answer R1's publication until
     # the store's create returns, and so hide the window this case is about.
     uncached = republish == "is-held-after-its-commit"
+    if uncached:
+        # The parked publisher holds two locks while R2 writes: one file per lock name keeps
+        # that write's record lock off theirs.
+        monkeypatch.setattr(local_module, "_LOCK_STRIPES", 2**32)
     with _one_loop_client(
         stores,
         tmp_path,
