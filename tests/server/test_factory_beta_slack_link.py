@@ -1742,7 +1742,7 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
 
 
 @pytest.mark.asyncio
-async def test_repair_refuses_another_owners_watcher_before_checking_its_host(make: Any) -> None:
+async def test_repair_refuses_a_watcher_another_owner_holds(make: Any) -> None:
     """Repair checks a saved watcher's host only for a watcher the project's owner holds."""
     app, client, project, binding, task = await _manager(make)
     factory = app.state.factory

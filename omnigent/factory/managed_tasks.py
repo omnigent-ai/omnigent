@@ -72,7 +72,8 @@ class ConnectionProvider:
     account_instructions: str = ""
     #: What its watcher reads for each event it handles, keyed by CAPABILITIES' event names.
     poll_instructions: Mapping[str, str] = field(default_factory=dict, hash=False)
-    #: Whether this server runs its rules' watchers; every step refuses any other provider's.
+    #: Whether this server runs its rules' watchers. Start, Repair and the fire refuse any
+    #: other provider's, and Resume leaves its watcher paused; stop and retire still run.
     live: bool = False
 
     def owner(self, payload: Mapping[str, Any]) -> str | None:
