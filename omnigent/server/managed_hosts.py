@@ -5476,7 +5476,8 @@ async def resume_managed_host(
     :param repos: Recorded repositories to restore when an agent-sandbox wake
         recreates its Pod with ephemeral HOME. Existing clones are kept.
     :param force: Skip the DB-liveness no-op gate when the caller has local
-        evidence that the tunnel is gone.
+        evidence that the tunnel is gone. A forced wake still does nothing once the
+        host heartbeats after the wake first read it: another wake has then recovered it.
     :param skip_if_running: With a provider status hook for this sandbox, an automatic
         wake may restart the host only once the provider confirms the sandbox stopped.
         Running or unknown status leaves the host and its credential alone, regardless
@@ -5524,9 +5525,12 @@ async def resume_managed_host(
         slice_key_enabled=slice_key_enabled,
     )
     if not managed_resume_single_flight_enabled():
-        await resume(launch_state=launch_state)
+        await resume(launch_state=launch_state, seen_at=None)
         return
 
+    # A forced wake's view of the host before it waits on an unrelated flight, so that
+    # flight's recovery shows as a newer heartbeat. Joining a compatible flight reads nothing.
+    seen_at: int | None = None
     resumes = _resume_tasks
     parameters = _HostResumeParameters(
         config,
@@ -5550,7 +5554,9 @@ async def resume_managed_host(
         flight = resumes.get(host_id)
         if flight is None or flight.task.done():
             state = launch_state if launch_state is not None else ManagedLaunch(asyncio.Event())
-            task = asyncio.create_task(resume(launch_state=state), name=f"host-resume-{host_id}")
+            task = asyncio.create_task(
+                resume(launch_state=state, seen_at=seen_at), name=f"host-resume-{host_id}"
+            )
             flight = _HostResume(task, state, parameters)
             resumes[host_id] = flight
             task.add_done_callback(forget)
@@ -5560,6 +5566,9 @@ async def resume_managed_host(
             if compatible:
                 await asyncio.shield(flight.task)
                 return
+            if force and seen_at is None:
+                seen = await asyncio.to_thread(host_store.get_host, host_id)
+                seen_at = seen.updated_at if seen is not None else None
             # An unrelated attempt's failure or deferral must not consume this intent.
             await asyncio.shield(asyncio.gather(flight.task, return_exceptions=True))
         finally:
@@ -5573,7 +5582,7 @@ async def resume_managed_host(
                     await await_cleanup_task(flight.task)
             if compatible and launch_state is not None:
                 launch_state.left_running_host = flight.launch_state.left_running_host
-    await resume(launch_state=launch_state)
+    await resume(launch_state=launch_state, seen_at=seen_at)
 
 
 async def _resume_managed_host(
@@ -5584,17 +5593,43 @@ async def _resume_managed_host(
     session_id: str | None,
     repos: Sequence[RepoWorkspace],
     force: bool,
+    seen_at: int | None,
     skip_if_running: bool,
     on_stage: SandboxStageObserver | None,
     agent_name: str | None,
     slice_key_enabled: bool,
     launch_state: ManagedLaunch | None,
 ) -> None:
-    """Run one resume attempt, retaining the uncoordinated path when the gate is off."""
+    """Run one resume attempt, retaining the uncoordinated path when the gate is off.
+
+    :param seen_at: The host row's ``updated_at`` when a forced wake first read it, or
+        ``None`` to read it here, before the lock.
+    """
+    if force:
+        if seen_at is None:
+            seen = await asyncio.to_thread(host_store.get_host, host_id)
+            seen_at = seen.updated_at if seen is not None else None
     # Cross-replica DB liveness (freshness-gated): never trust the per-replica
     # registry alone. Cheap gate before taking the lock.
-    if not force and await asyncio.to_thread(host_store.is_online, host_id):
+    elif await asyncio.to_thread(host_store.is_online, host_id):
         return
+
+    def recovered(host: Host) -> bool:
+        # A forced wake's evidence is that the tunnel was gone when it read seen_at. A
+        # newer heartbeat means another wake has since recovered the host; waking it
+        # again would rotate its token and displace that wake's session. A wake that
+        # sets up its own session's workspace or classifier must still run.
+        return (
+            force
+            and seen_at is not None
+            and host_is_live(host)
+            and host.updated_at > seen_at
+            and not (
+                _wake_prepares_workspace(host.sandbox_provider)
+                and (bool(repos) or agent_name is not None)
+            )
+        )
+
     # Single-flight per host (see _resume_locks).
     resume_lock = _resume_locks.setdefault(host_id, asyncio.Lock())
     async with resume_lock:
@@ -5616,7 +5651,7 @@ async def _resume_managed_host(
         if not managed_resume_single_flight_enabled():
             # Off: only this process's lock keeps the resume single-flight, as before.
             target = await _resumable_host(host_store, host_id, config)
-            if target is not None:
+            if target is not None and not recovered(target[0]):
                 host, launcher, sandbox_id = target
                 await wake(launcher, host, sandbox_id=sandbox_id)
             return
@@ -5632,7 +5667,7 @@ async def _resume_managed_host(
             if target is None:
                 return
             fresh_host, fresh_launcher, fresh_sandbox_id = target
-            if (
+            if recovered(fresh_host) or (
                 observed_after is not None
                 and host_is_live(fresh_host)
                 and fresh_host.updated_at > observed_after
@@ -5650,6 +5685,8 @@ async def _resume_managed_host(
             if target is None:
                 return
             host, launcher, sandbox_id = target
+            if recovered(host):
+                return
             if observed_after is None:
                 observed_after = host.updated_at
             elif host_is_live(host) and host.updated_at > observed_after:
@@ -5783,6 +5820,15 @@ async def _resumable_host(
     return host, launcher, host.sandbox_id
 
 
+def _wake_prepares_workspace(provider: str | None) -> bool:
+    """Whether a wake of *provider*'s sandbox sets up the waking session's workspace.
+
+    Agent-sandbox recreates its Pod and may lose HOME. Other resumable providers
+    retain their filesystem and do not need workspace prep.
+    """
+    return provider == "agent_sandbox"
+
+
 async def _wake_dormant_host(
     launcher: SandboxHostLauncher,
     host: Host,
@@ -5808,9 +5854,7 @@ async def _wake_dormant_host(
     set_session_id = getattr(launcher, "set_session_id", None)
     if set_session_id is not None and session_id is not None:
         set_session_id(session_id)
-    # Agent-sandbox recreates its Pod and may lose HOME. Other resumable
-    # providers retain their filesystem and do not need workspace prep.
-    workspace_repos = repos if launcher.provider == "agent_sandbox" else ()
+    workspace_repos = repos if _wake_prepares_workspace(launcher.provider) else ()
     entry = config.recorded(host.sandbox_provider)
     await _select_launch_profile(
         launcher, entry, host.user_id, sandbox_id=sandbox_id, host_id=host.host_id

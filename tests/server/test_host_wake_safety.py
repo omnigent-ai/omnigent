@@ -26,6 +26,7 @@ from omnigent.onboarding.sandboxes.base import RemoteCommandResult
 from omnigent.onboarding.sandboxes.types import RepoWorkspace
 from omnigent.runtime import session_stream
 from omnigent.server import feature_flags
+from omnigent.server import managed_hosts as managed
 from omnigent.server.feature_flags import Feature, FeatureFlags, serve_feature_flags
 from omnigent.server.managed_hosts import (
     REQUESTED_HOST_ID_LABEL_KEY,
@@ -620,8 +621,9 @@ async def test_incompatible_session_work_is_delivered_after_the_active_resume(
 
 @pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
 async def test_overlapping_compatible_wakes_resume_their_host_once(
-    db_uri: str, single_flight: bool, resume_features: None
+    db_uri: str, single_flight: bool, resume_features: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A second forced wake of the same session leaves the host the first one recovered."""
     if not single_flight:
         serve_feature_flags(lambda: FeatureFlags())
     # Provider status can lag a successful resume; registration proves this wake succeeded.
@@ -631,21 +633,12 @@ async def test_overlapping_compatible_wakes_resume_their_host_once(
     session = conversations.create_conversation(
         agent_id=None, host_id=launch.host_id, workspace=launch.workspace
     )
+    lock = _QueuedWakeLock()
+    monkeypatch.setitem(managed._resume_locks, launch.host_id, lock)
     provider.resume_gate = threading.Event()
-    first = asyncio.create_task(
-        resume_managed_host(
-            launch.host_id,
-            hosts,
-            deployment,
-            session_id=session.id,
-            force=True,
-            skip_if_running=True,
-        )
-    )
-    second: asyncio.Task[None] | None = None
-    try:
-        assert await asyncio.to_thread(provider.resume_entered.wait, 10)
-        second = asyncio.create_task(
+
+    def wake() -> asyncio.Task[None]:
+        return asyncio.create_task(
             resume_managed_host(
                 launch.host_id,
                 hosts,
@@ -655,13 +648,123 @@ async def test_overlapping_compatible_wakes_resume_their_host_once(
                 skip_if_running=True,
             )
         )
-        await asyncio.sleep(0)
+
+    tasks = [wake()]
+    try:
+        assert await asyncio.to_thread(provider.resume_entered.wait, 10)
+        tasks.append(wake())
+        if single_flight:
+            flight = managed._resume_tasks.get(launch.host_id)
+            assert flight is not None
+            async with asyncio.timeout(5):
+                while flight.waiters < 2:
+                    await asyncio.sleep(0.01)
+        else:
+            await asyncio.wait_for(lock.queued.wait(), 5)
     finally:
         provider.resume_gate.set()
-        await asyncio.gather(first, *([second] if second is not None else []))
+        await asyncio.gather(*tasks)
 
-    assert (len(provider.resumed), provider.start_count) == ((1, 2) if single_flight else (2, 3))
+    assert (len(provider.resumed), provider.start_count) == (1, 2)
     assert hosts.is_online(launch.host_id)
+
+
+class _QueuedWakeLock(asyncio.Lock):
+    """Signal when a wake queues behind the current holder of a real lock."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.queued = asyncio.Event()
+
+    async def acquire(self) -> bool:
+        if self.locked():
+            self.queued.set()
+        return await super().acquire()
+
+
+@pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
+async def test_overlapping_forced_wakes_from_different_sessions_preserve_first_token(
+    db_uri: str, single_flight: bool, resume_features: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recovered host keeps its first wake's credential when another session wakes it."""
+    if not single_flight:
+        serve_feature_flags(lambda: FeatureFlags())
+    hosts, provider, deployment, launch = await _launch(db_uri, running=False)
+    _age_heartbeat(db_uri, launch.host_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    sessions = [
+        conversations.create_conversation(host_id=launch.host_id, workspace=launch.workspace)
+        for _ in range(2)
+    ]
+    lock = _QueuedWakeLock()
+    monkeypatch.setitem(managed._resume_locks, launch.host_id, lock)
+    provider.resume_gate = threading.Event()
+    first = asyncio.create_task(
+        resume_managed_host(
+            launch.host_id, hosts, deployment, session_id=sessions[0].id, force=True
+        )
+    )
+    tasks = [first]
+    try:
+        assert await asyncio.to_thread(provider.resume_entered.wait, 10)
+        tasks.append(
+            asyncio.create_task(
+                resume_managed_host(
+                    launch.host_id, hosts, deployment, session_id=sessions[1].id, force=True
+                )
+            )
+        )
+        if single_flight:
+            # A different session waits on the active flight before it can reach the lock.
+            flight = managed._resume_tasks.get(launch.host_id)
+            assert flight is not None
+            async with asyncio.timeout(5):
+                while flight.waiters < 2:
+                    await asyncio.sleep(0.01)
+        else:
+            await asyncio.wait_for(lock.queued.wait(), 5)
+    finally:
+        provider.resume_gate.set()
+        await asyncio.gather(*tasks)
+
+    assert (len(provider.resumed), provider.start_count) == (1, 2)
+    assert hosts.is_online(launch.host_id)
+    assert hosts.resolve_launch_token(launch.host_id, provider.host_starts[1].token) is not None
+
+
+@pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
+async def test_forced_wake_queued_on_host_lock_preserves_recovered_host(
+    db_uri: str, single_flight: bool, resume_features: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A heartbeat while a forced wake waits on the host lock prevents a second restart."""
+    # Start outside the flight registry so the contender queues on the per-host lock.
+    serve_feature_flags(lambda: FeatureFlags())
+    hosts, provider, deployment, launch = await _launch(db_uri, running=False)
+    _age_heartbeat(db_uri, launch.host_id)
+    lock = _QueuedWakeLock()
+    monkeypatch.setitem(managed._resume_locks, launch.host_id, lock)
+    provider.resume_gate = threading.Event()
+    first = asyncio.create_task(resume_managed_host(launch.host_id, hosts, deployment))
+    tasks = [first]
+    try:
+        assert await asyncio.to_thread(provider.resume_entered.wait, 10)
+        if single_flight:
+            serve_feature_flags(
+                lambda: FeatureFlags(
+                    enabled_features=frozenset({Feature.MANAGED_RESUME_SINGLE_FLIGHT})
+                )
+            )
+        tasks.append(
+            asyncio.create_task(resume_managed_host(launch.host_id, hosts, deployment, force=True))
+        )
+        await asyncio.wait_for(lock.queued.wait(), 5)
+    finally:
+        provider.resume_gate.set()
+        await asyncio.gather(*tasks)
+
+    assert (len(provider.resumed), provider.start_count) == (1, 2)
+    assert hosts.is_online(launch.host_id)
+    assert hosts.resolve_launch_token(launch.host_id, provider.host_starts[1].token) is not None
 
 
 @pytest.mark.parametrize("outcome", ["resumed", "failed", "running", "unknown"])

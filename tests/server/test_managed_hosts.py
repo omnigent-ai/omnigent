@@ -4902,7 +4902,10 @@ async def test_resume_without_a_classifier_leaves_the_woken_runner_unstamped(
     assert fake.agent_names == [None, None]
 
 
-async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> None:
+@pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
+async def test_resume_managed_host_force_wakes_fresh_online_row(
+    db_uri: str, single_flight: bool
+) -> None:
     """A local missing-tunnel wake can bypass stale cross-replica DB freshness."""
     host_store = HostStore(db_uri)
 
@@ -4931,9 +4934,11 @@ async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> 
     assert host_store.is_online("62d4405ba38711fe34bebfeb5a7adaf2") is True
     fake = _IsloFakeLauncher(on_host_start=_register, can_resume=True)
 
-    await resume_managed_host(
-        "62d4405ba38711fe34bebfeb5a7adaf2", host_store, _injected_config(fake), force=True
-    )
+    features = {Feature.MANAGED_RESUME_SINGLE_FLIGHT} if single_flight else set()
+    with serving_features(features):
+        await resume_managed_host(
+            "62d4405ba38711fe34bebfeb5a7adaf2", host_store, _injected_config(fake), force=True
+        )
 
     assert fake.resumed == ["sb-resume-force"]
     assert len(fake.host_starts) == 1
@@ -5598,7 +5603,8 @@ async def test_wake_that_loses_the_claim_settles_by_whether_the_winners_host_reg
     assert launch.settled.is_set() and fake.resumed == []
     assert (launch.error is None) is (gives_up is None)
     if gives_up == "claims":
-        assert len(host_reads) == managed._RESUME_CLAIM_ATTEMPTS
+        # One read per claim, after the forced wake's read of the host before the lock.
+        assert len(host_reads) == managed._RESUME_CLAIM_ATTEMPTS + 1
 
 
 @pytest.mark.usefixtures("resume_single_flight")
@@ -5620,7 +5626,8 @@ async def test_wake_that_loses_the_claim_leaves_a_host_that_registers_after_its_
     def _read(host_id: str, *, include_deleted: bool = False) -> Host | None:
         nonlocal reads
         reads += 1
-        if reads == 2:
+        # Read 1 precedes the lock and read 2 is the first claim's.
+        if reads == 3:
             # The winner's host registers on its replica, and its resume finishes.
             winner.upsert_on_connect(host_id=host_id, name=host.name, user_id=_OWNER)
             assert winner.update_managed_recovery(
@@ -5633,7 +5640,7 @@ async def test_wake_that_loses_the_claim_leaves_a_host_that_registers_after_its_
 
     await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
 
-    assert (reads, fake.resumed) == (2, [])
+    assert (reads, fake.resumed) == (3, [])
 
 
 async def test_single_flight_is_read_at_each_resume_and_off_resumes_as_before(
