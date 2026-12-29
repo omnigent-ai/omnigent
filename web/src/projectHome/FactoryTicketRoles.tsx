@@ -3,7 +3,7 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // read under the viewer's own access reports it (unavailable when it can't be read),
 // and a way into its chat.
 
-import { useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon } from "lucide-react";
 import { awaitingStateCopy, SessionStateBadge } from "@/components/SessionStateBadge";
@@ -15,6 +15,7 @@ import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
 import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
 import { StreamedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
 import {
+  FACTORY_PROMPT_WAIT_SECONDS,
   factoryKeys,
   listTicketSessions,
   type IdentityPage,
@@ -226,17 +227,53 @@ function statusText(
   return status.charAt(0).toUpperCase() + status.slice(1);
 }
 
+/** Age a live prompt period from the server's duration, without relying on clock agreement. */
+function usePromptWaiting(
+  count: number | undefined,
+  pendingSeconds: number | null | undefined,
+  receivedAt: number,
+): boolean {
+  const period = useRef<{ receivedAt: number; start: number | null }>({
+    receivedAt: 0,
+    start: null,
+  });
+  const [waiting, setWaiting] = useState(false);
+  useEffect(() => {
+    const now = Date.now();
+    if (period.current.receivedAt !== receivedAt) {
+      period.current = {
+        receivedAt,
+        start: pendingSeconds == null ? null : receivedAt - pendingSeconds * 1000,
+      };
+    }
+    // Seeing zero ends the fetched period; a later prompt starts its own wait.
+    if (count === 0) period.current.start = null;
+    else if (count !== undefined && period.current.start === null) period.current.start = now;
+    const threshold =
+      count && period.current.start !== null
+        ? period.current.start + FACTORY_PROMPT_WAIT_SECONDS * 1000
+        : null;
+    setWaiting(threshold !== null && now >= threshold);
+    if (threshold === null || now >= threshold) return;
+    const timer = setTimeout(() => setWaiting(true), threshold - now);
+    return () => clearTimeout(timer);
+  }, [count, pendingSeconds, receivedAt]);
+  return Boolean(count && waiting);
+}
+
 function SessionCard({
   card,
   askStatus,
-  linkedState,
+  pendingSeconds,
+  receivedAt,
   returnFocus,
   onFocusReturned,
 }: {
   card: TicketRoleCard & { sessionId: string };
   /** Shown when the card's session raised the ticket's open question and has no other status. */
   askStatus: string | null;
-  linkedState?: string;
+  pendingSeconds?: number | null;
+  receivedAt: number;
   /** Its chat just closed, so focus comes back here once. */
   returnFocus: boolean;
   onFocusReturned?: () => void;
@@ -259,11 +296,11 @@ function SessionCard({
   const respond = live && state?.kind === "awaiting";
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
   const sessionStatus = statusText(unavailable, session ?? undefined, state?.kind);
-  const promptWaiting =
-    respond &&
-    state?.kind === "awaiting" &&
-    state.count > 0 &&
-    linkedState === "waiting on a prompt";
+  const promptWaiting = usePromptWaiting(
+    session ? (state?.kind === "awaiting" ? state.count : 0) : undefined,
+    pendingSeconds,
+    receivedAt,
+  );
   const status =
     respond && state?.kind === "awaiting"
       ? promptWaiting
@@ -381,7 +418,7 @@ export function FactoryTicketRoles({
     else void sessions.refetch();
   }
   const links = sessions.data?.pages.flatMap((page) => page.data) ?? [];
-  const linkedStates = new Map(links.map((link) => [link.session_id, link.state]));
+  const pendingSeconds = new Map(links.map((link) => [link.session_id, link.pending_seconds]));
   // Only a question raised by a session marks that session's card.
   const askSessionId = ask?.reason === "question" ? (ask.raised_by_session_id ?? null) : null;
   const cards = ticketRoleCards({ identities: identities.data, links, labels, askSessionId });
@@ -421,7 +458,8 @@ export function FactoryTicketRoles({
               <SessionCard
                 card={{ ...card, sessionId: card.sessionId }}
                 askStatus={card.sessionId === askSessionId ? askStatus : null}
-                linkedState={linkedStates.get(card.sessionId)}
+                pendingSeconds={pendingSeconds.get(card.sessionId)}
+                receivedAt={sessions.dataUpdatedAt}
                 returnFocus={card.sessionId === returnFocusSessionId}
                 onFocusReturned={onFocusReturned}
               />

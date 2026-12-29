@@ -49,6 +49,7 @@ from omnigent.factory.stall import (
     untimed_wait_watched,
     without_holds,
 )
+from omnigent.factory.ticket_card_status import PROMPT_WAIT_SECONDS
 from omnigent.factory.ticket_outputs import linked_pull_requests
 from omnigent.factory.ticket_store import EventActor, PendingNotification, ScanEvent, Ticket
 from omnigent.planes.api import TurnDeliveryRequest
@@ -58,7 +59,6 @@ from omnigent.stores.conversation_store import PENDING_PERIOD_PAGE_SIZE, PROJECT
 _logger = logging.getLogger(__name__)
 SCAN_SECONDS = 60
 REMINDERS_PER_PASS = 10
-PROMPT_WAIT_SECONDS = 30 * 60
 SCAN_LEASE = "factory-board-stall-scan"
 SYSTEM_ACTOR = uuid.uuid5(uuid.NAMESPACE_URL, "omnigent:board-stall-scanner").hex
 #: The most linked pull requests whose state one tick reads per project.
@@ -165,6 +165,11 @@ class _ReminderBudget:
     remaining: int = REMINDERS_PER_PASS
 
 
+@dataclass(frozen=True)
+class _RouterSnapshot:
+    session: Conversation | None
+
+
 class _ScanSessions:
     """One project's routing snapshot. Local reads stay lazy without a delivery hook."""
 
@@ -175,14 +180,17 @@ class _ScanSessions:
         roles: Roles,
         router: Callable[[Project], Conversation | None],
         delivery: BoardScanDelivery | None,
+        router_snapshot: _RouterSnapshot | None = None,
     ) -> None:
         self._runtime = runtime
         self._project = project
         self._roles = roles
         self._router = router
         self._delivery = delivery
-        self._router_loaded = False
-        self._router_id: str | None = None
+        self._router_loaded = router_snapshot is not None and delivery is None
+        self._router_id = (
+            router_snapshot.session.id if router_snapshot and router_snapshot.session else None
+        )
         self._checked: set[str] = set()
         self._live: dict[str, str | None] = {}
 
@@ -226,6 +234,8 @@ class _ScanSessions:
             if session_id not in self._checked:
                 await self.resolve()
             return session_id if self._live.get(session_id) == role_id else None
+        if role_id == self._roles.router and self._router_loaded:
+            return self._router_id
         session = await asyncio.to_thread(
             self._runtime.project_session,
             self._project,
@@ -387,10 +397,10 @@ class BoardScan:
 
     async def _prompt_period_notice(
         self, workspace: int, project: Project, deadline: float, budget: _ReminderBudget
-    ) -> None:
+    ) -> _RouterSnapshot | None:
         store = self._runtime.conversation_store
         if store is None or self._prompt_notice is None or not budget.remaining:
-            return
+            return None
         scope = (workspace, project.id)
         page = await asyncio.to_thread(
             store.list_project_pending_periods_page,
@@ -412,44 +422,51 @@ class BoardScan:
         ]
         period = aged[0] if aged else None
         if period is None or period.since is None:
-            return
+            return None
         if len(aged) > 1:
             self._prompt_after[scope] = period.session_id
         router = await asyncio.to_thread(self._router, project)
+        snapshot = _RouterSnapshot(router)
         if router is None:
-            return
-        source = await asyncio.to_thread(
-            self._runtime.project_session,
-            project,
-            period.session_id,
-            label_keys=(),
-            factory_pending_period=True,
-        )
-        if (
-            source is None
-            or source.pending_elicitation_count != period.count
-            or source.pending_elicitation_since != period.since
-            or self._monotonic() >= deadline
-            or not await asyncio.to_thread(self._open)
-        ):
-            # A stale candidate must not keep hiding later members of its page.
-            self._prompt_after[scope] = period.session_id
-            return
-        stable_id = uuid.uuid5(
-            uuid.NAMESPACE_URL,
-            f"factory-prompt-wait-v1:{workspace}:{project.id}:{source.id}:{period.since}",
-        ).hex
-        started = datetime.fromtimestamp(period.since, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-        # This is a session period, not an individual prompt. Admission owns durable deduplication.
-        text = f"Session {source.id} has been waiting on a prompt since {started}."
-        budget.remaining -= 1
-        self._prompt_attempted[(workspace, project.id, source.id, period.since)] = True
+            return snapshot
         try:
-            await self._prompt_notice(project, router, text, stable_id)
-        except Exception as error:  # noqa: BLE001 - Other reminders must still run.
-            _logger.warning(
-                "Prompt wait notice failed for session %s (%s)", source.id, type(error).__name__
+            source = await asyncio.to_thread(
+                self._runtime.project_session,
+                project,
+                period.session_id,
+                label_keys=(),
+                factory_pending_period=True,
             )
+            if (
+                source is None
+                or source.pending_elicitation_count != period.count
+                or source.pending_elicitation_since != period.since
+                or self._monotonic() >= deadline
+                or not await asyncio.to_thread(self._open)
+            ):
+                # A stale candidate must not keep hiding later members of its page.
+                self._prompt_after[scope] = period.session_id
+                return snapshot
+            stable_id = uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"factory-prompt-wait-v1:{workspace}:{project.id}:{source.id}:{period.since}",
+            ).hex
+            started = datetime.fromtimestamp(period.since, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+            # Admission deduplicates the session period across individual prompts.
+            text = f"Session {source.id} has been waiting on a prompt since {started}."
+            budget.remaining -= 1
+            self._prompt_attempted[(workspace, project.id, source.id, period.since)] = True
+            try:
+                await self._prompt_notice(project, router, text, stable_id)
+            except Exception as error:  # noqa: BLE001 - Other reminders must still run.
+                _logger.warning(
+                    "Prompt wait notice failed for session %s (%s)",
+                    source.id,
+                    type(error).__name__,
+                )
+        except Exception as error:  # noqa: BLE001 - Prompt notices must not suppress stalls.
+            _logger.warning("Prompt period notice unavailable (%s)", type(error).__name__)
+        return snapshot
 
     async def _project(
         self, workspace: int, project_id: str, deadline: float, budget: _ReminderBudget
@@ -465,8 +482,11 @@ class BoardScan:
         with scope:
             if not await asyncio.to_thread(self._runtime.project_active, project):
                 return
+            router_snapshot = None
             try:
-                await self._prompt_period_notice(workspace, project, deadline, budget)
+                router_snapshot = await self._prompt_period_notice(
+                    workspace, project, deadline, budget
+                )
             except Exception as error:  # noqa: BLE001 - Prompt notices must not suppress stalls.
                 _logger.warning("Prompt period notice unavailable (%s)", type(error).__name__)
             raw = project.config.get("reliability")
@@ -499,7 +519,9 @@ class BoardScan:
                     for key in self._runtime.backlog.stalls
                     if key[:2] == (workspace, project_id)
                 }
-            sessions = _ScanSessions(self._runtime, project, roles, self._router, self._delivery)
+            sessions = _ScanSessions(
+                self._runtime, project, roles, self._router, self._delivery, router_snapshot
+            )
             deferred = untriageable = unwritten_waits = 0
             invalid_waits = 0
             unreadable_tickets: list[int | None] = []

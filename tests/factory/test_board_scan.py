@@ -6,7 +6,7 @@ import asyncio
 import time
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -253,16 +253,19 @@ async def test_prompt_period_revalidates_a_reopened_prompt(scan_board, monkeypat
     engine = get_or_create_engine(board.db_uri)
     reopened = False
 
-    def reopen_on_router_read(connection, _cursor, statement, parameters, _context, _many):
+    def reopen_on_router_read(connection, _cursor, statement, parameters, context, _many):
         nonlocal reopened
-        if (
-            not reopened
-            and "FROM conversations" in statement
-            and any(
-                isinstance(value, memoryview) and bytes(value) == uuid.UUID(lead).bytes
-                for value in parameters
-            )
-        ):
+        parameter_sets = context.compiled_parameters or [parameters]
+        values = (
+            value
+            for bound in parameter_sets
+            for value in (bound.values() if isinstance(bound, Mapping) else bound)
+        )
+        keys = {
+            value.hex() if isinstance(value, (bytes, memoryview)) else str(value).replace("-", "")
+            for value in values
+        }
+        if not reopened and "FROM conversations" in statement and lead in keys:
             reopened = True
             connection.execute(
                 sa.update(SqlConversationMetadata)
@@ -321,6 +324,49 @@ async def test_prompt_period_scan_rotates_past_a_full_session_page(scan_board, m
 
 
 @pytest.mark.asyncio
+async def test_prompt_notice_and_router_stall_share_one_conversation_read(scan_board, monkeypatch):
+    """A prompt notice and a stall assigned to the router must share its conversation read."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    board, clock = scan_board
+    clock.now = time.time()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    project = board.project()
+    lead, inputs, deliver = _lead_delivery(board, project)
+    board.worker = _worker(board, clock, deliver=deliver)
+    role = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+    ticket = _ticket(board, project, role, stage_id="in_progress")
+    source = board.session(project)
+    board.conversations.set_pending_elicitation_count(source, 1)
+    clock.now += 1801
+    await _flush_usage(board)
+    read = board.conversations.get_conversation
+    router_reads = []
+
+    def observe_read(session_id, **options):
+        # Role-qualified reads exclude admission's independent recipient checks.
+        if session_id == lead and PROJECT_IDENTITY_LABEL_KEY in (options.get("label_keys") or ()):
+            with recorded_statements(board.db_uri, own_work_only=True) as statements:
+                result = read(session_id, **options)
+            router_reads.extend(sql for sql in statements if "FROM conversations" in sql)
+            return result
+        return read(session_id, **options)
+
+    monkeypatch.setattr(board.conversations, "get_conversation", observe_read)
+    try:
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert len(router_reads) == 1, router_reads
+        pending = inputs.conversations.list_pending_inputs(lead)
+        assert len(pending) == 1 and source in str(pending[0].data)
+        reminders = _reminders(board, project, ticket)
+        assert len(reminders) == 1
+        assert ticket_store.notification_singleton_recipient(reminders[0]) == lead
+        assert "has stalled" in reminders[0].payload["text"]
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_prompt_router_read_failure_preserves_same_pass_stall_reminder(scan_board):
     """A failed prompt-router read must not suppress an unrelated ticket's stall reminder."""
     board, clock = scan_board
@@ -338,6 +384,7 @@ async def test_prompt_router_read_failure_preserves_same_pass_stall_reminder(sca
         with one_shot_fault(board.db_uri, "conversations") as fault:
             fault["armed"] = True
             await board.worker._board_scan.maybe_scan(leased=False)
+        assert not fault["armed"]
         reminders = _reminders(board, project, ticket)
         assert len(reminders) == 1
         assert ticket_store.notification_singleton_recipient(reminders[0]) == lead

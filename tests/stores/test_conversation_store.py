@@ -11465,7 +11465,8 @@ def test_pending_count_period_uses_one_update(
     monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
     store = conversation_store
     engine = get_or_create_engine(db_uri)
-    store.factory_pending_periods_enabled = lambda: True
+    enabled = True
+    store.factory_pending_periods_enabled = lambda: enabled
     session_id = store.create_conversation().id
     start = int(clock())
     with engine.begin() as connection:
@@ -11474,12 +11475,15 @@ def test_pending_count_period_uses_one_update(
             .where(SqlConversationMetadata.id == session_id)
             .values(pending_elicitation_count=old_count, pending_elicitation_since=start - 3600)
         )
-    for count, expected in (
-        (1, start),
-        (2, start),
-        (1, start),
-        (0, None),
-        (1, start + 4),
+    for enabled, count, expected in (
+        (True, 1, start),
+        (True, 2, start),
+        (True, 1, start),
+        (True, 0, None),
+        (True, 1, start + 4),
+        (False, 0, start + 4),
+        (True, 1, start + 6),
+        (False, 0, start + 6),
     ):
         with recorded_statements(db_uri, own_work_only=True) as statements:
             store.set_pending_elicitation_count(session_id, count)
@@ -11499,7 +11503,11 @@ def test_pending_count_period_uses_one_update(
         assert [
             engine.dialect.identifier_preparer.unformat_identifiers(column)[-1]
             for column in columns
-        ] == ["pending_elicitation_since", "pending_elicitation_count"]
+        ] == (
+            ["pending_elicitation_since", "pending_elicitation_count"]
+            if enabled
+            else ["pending_elicitation_count"]
+        )
         clock.now += 1
 
 

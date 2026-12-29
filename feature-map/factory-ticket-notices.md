@@ -12,6 +12,7 @@ next activity digest can show the same short explanation.
   See [ticket priority](./factory-ticket-priority.md).
 - `expired-role` shows a System line when an event expires before reaching a role it named.
 - `hourly-limit` allows one line per ticket, role and reason in each UTC hour.
+- A session prompt waiting 30 minutes sends the project's router one notice per continuous wait; after all prompts are answered, a new prompt starts a new wait.
 
 ## How to get to it (user POV)
 

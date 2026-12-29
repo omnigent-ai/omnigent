@@ -2482,7 +2482,10 @@ async def test_list_card_session_facts_follow_live_read_access(
     named = await board.request("GET", f"/{ticket['id']}/sessions?names=true", user=AS_BOB)
     assert aged["state"] == named["data"][0]["state"] == "waiting on a prompt"
     assert aged["can_respond"] is True
+    assert 1800 <= named["data"][0]["pending_seconds"] <= now_epoch() - now + 1800
     sessions.set_pending_elicitation_count(session.id, 0)
+    cleared = await board.request("GET", f"/{ticket['id']}/sessions?names=true", user=AS_BOB)
+    assert cleared["data"][0]["pending_seconds"] is None
     sessions.set_session_live_status(session.id, "running")
     sessions.set_labels(session.id, {"omnigent.latest_activity_error": ""}, updated_at=now - 3600)
     sessions.touch_runner_liveness(["facts-runner"], now_epoch())
@@ -2502,6 +2505,8 @@ async def test_list_card_session_facts_follow_live_read_access(
     assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][
         0
     ] == unknown
+    hidden = await board.request("GET", f"/{ticket['id']}/sessions?names=true", user=AS_BOB)
+    assert hidden["data"][0]["pending_seconds"] is None
     cannot_open = await board.client.get(f"/v1/sessions/{session.id}", headers=AS_BOB)
     assert cannot_open.status_code in (403, 404)
     permissions.grant(BOB, session.id, LEVEL_READ)

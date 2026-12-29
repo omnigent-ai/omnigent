@@ -35,6 +35,7 @@ from omnigent.stores.conversation_store.activity_error import LATEST_ACTIVITY_ER
 
 _logger = logging.getLogger(__name__)
 CARD_CANDIDATES_MAX = 200
+PROMPT_WAIT_SECONDS = 30 * 60
 
 
 def _readable(
@@ -121,7 +122,7 @@ def _agent_state(session: Conversation, now: int) -> str:
     if (
         (session.pending_elicitation_count or 0) > 0
         and session.pending_elicitation_since is not None
-        and session.pending_elicitation_since <= now - 1800
+        and session.pending_elicitation_since <= now - PROMPT_WAIT_SECONDS
     ):
         return "waiting on a prompt"
     if (session.pending_elicitation_count or 0) > 0 or (
@@ -274,7 +275,15 @@ def name_linked_sessions(
         )
         row["identity_id"] = named.roles.get(session_id) if readable else None
         row["redacted"] = not readable
-        row["state"] = _agent_state(named.sessions[session_id], now) if readable else "unknown"
+        session = named.sessions[session_id] if readable else None
+        row["state"] = _agent_state(session, now) if session else "unknown"
+        row["pending_seconds"] = (
+            max(0, now - session.pending_elicitation_since)
+            if session
+            and (session.pending_elicitation_count or 0) > 0
+            and session.pending_elicitation_since is not None
+            else None
+        )
     return page
 
 

@@ -19,7 +19,7 @@ import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { getCachedServerInfo, resolveServerInfo } from "@/lib/capabilities";
 import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { conversation } from "@/test/sidebarMockHelpers";
-import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
+import type { ProjectIdentity } from "@/lib/factoryApi";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 
 async function pollingPolicy(enabled: boolean) {
@@ -79,8 +79,11 @@ async function renderRoleRows(
     | "terminal-question"
     | "approval-question",
   harness: string | null = null,
+  pendingSeconds = 0,
 ) {
-  let linkedState = "waiting for approval";
+  let pendingCount =
+    responseReason === "approval" || responseReason === "approval-question" ? 1 : 0;
+  const linkedRequests: string[] = [];
   const terminalWait = responseReason === "terminal" || responseReason === "terminal-question";
   const title = "Helper session with a very long title describing its implementation work";
   const description =
@@ -99,6 +102,7 @@ async function renderRoleRows(
   };
   vi.stubGlobal("fetch", async (input: string | Request) => {
     const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    if (url.pathname.endsWith("/sessions")) linkedRequests.push(url.href);
     const body = url.pathname.endsWith("/identities")
       ? {
           data: [
@@ -123,8 +127,7 @@ async function renderRoleRows(
                 status: terminalWait ? "running" : "idle",
                 blocked_on: terminalWait ? TERMINAL_PROMPT_BLOCKED_ON : null,
               }),
-              pending_elicitations:
-                responseReason === "approval" || responseReason === "approval-question" ? [{}] : [],
+              pending_elicitations: pendingCount ? [{}] : [],
             }
           : url.pathname.endsWith("/sessions")
             ? {
@@ -133,7 +136,9 @@ async function renderRoleRows(
                   {
                     session_id: "helper-session",
                     involvement: "Implements the fix",
-                    state: url.searchParams.get("names") === "true" ? linkedState : undefined,
+                    state: pendingSeconds >= 1800 ? "waiting on a prompt" : "waiting for approval",
+                    pending_seconds:
+                      url.searchParams.get("names") === "true" ? pendingSeconds : undefined,
                   },
                 ],
                 next_cursor: null,
@@ -173,17 +178,31 @@ async function renderRoleRows(
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  const helper = await screen.findByRole("link", { name: new RegExp(title) });
-  await waitFor(() =>
-    expect(screen.getAllByTestId("factory-role-status")[0]).toBeEmptyDOMElement(),
-  );
-  async function setLinkedState(state: string) {
-    linkedState = state;
-    await client.refetchQueries({
-      queryKey: [...factoryKeys.ticket("demo", "ticket"), "sessions"],
-    });
+  if (vi.isFakeTimers()) await act(() => vi.advanceTimersByTimeAsync(300));
+  const helper = vi.isFakeTimers()
+    ? screen.getByRole("link", { name: new RegExp(title) })
+    : await screen.findByRole("link", { name: new RegExp(title) });
+  const leadIsIdle = () =>
+    expect(screen.getAllByTestId("factory-role-status")[0]).toBeEmptyDOMElement();
+  if (vi.isFakeTimers()) leadIsIdle();
+  else await waitFor(leadIsIdle);
+  function setPendingCount(count: number) {
+    pendingCount = count;
+    client.setQueryData<ReturnType<typeof conversation>>(
+      ["conversation-backfill", "helper-session"],
+      (previous) => previous && { ...previous, pending_elicitations_count: count },
+    );
   }
-  return { ...view, client, title, description, reviewerName, helper, setLinkedState };
+  return {
+    ...view,
+    client,
+    title,
+    description,
+    reviewerName,
+    helper,
+    setPendingCount,
+    linkedRequests,
+  };
 }
 
 async function cardSocketJourney(
@@ -976,7 +995,11 @@ it.each([
 ] as const)(
   "shows a session's own pending prompt, or that it asked the ticket's question, for a pending %s",
   async (reason, expectedStatus, highlighted) => {
-    const { client, unmount, helper } = await renderRoleRows(reason);
+    const { client, unmount, helper } = await renderRoleRows(
+      reason,
+      null,
+      reason === "question" || reason === "others-question" ? 1800 : 0,
+    );
     const status = within(helper).getByTestId("factory-role-status");
     await waitFor(() => expect(status).toHaveTextContent(new RegExp(`^${expectedStatus}$`)));
     expect(helper.classList.contains("bg-brand-accent/10")).toBe(highlighted);
@@ -990,35 +1013,56 @@ it.each([
   },
 );
 
-// Server aging stays on Factory data; a stale roster cannot keep an answered prompt highlighted.
+/** An open row ages using the fetched duration without refreshing its linked sessions. */
+it("ages an open prompt row at the threshold without a roster refetch", async () => {
+  vi.useFakeTimers();
+  const { client, unmount, helper, linkedRequests } = await renderRoleRows("approval", null, 1799);
+  const status = within(helper).getByTestId("factory-role-status");
+  expect(status).toHaveTextContent(/^Needs response$/);
+  await act(() => vi.advanceTimersByTimeAsync(600));
+  expect(status).toHaveTextContent(/^Needs response$/);
+  await act(() => vi.advanceTimersByTimeAsync(100));
+  expect(status).toHaveTextContent(/^Waiting on a prompt$/);
+  expect(helper).toHaveClass("bg-brand-accent/10");
+  expect(status).toHaveClass("text-brand-accent");
+  expect(linkedRequests).toHaveLength(1);
+  unmount();
+  client.clear();
+});
+
+/** An answered prompt ends its age even when the cached roster still describes the old wait. */
 it.each([
-  ["approval", "Needs response", "Waiting on a prompt", "", true],
-  ["question", "Asked you a question", "Asked you a question", "Asked you a question", false],
-  ["others-question", "Asked a question", "Asked a question", "Asked a question", false],
-  ["approval-question", "Needs response", "Waiting on a prompt", "Asked you a question", true],
-] as const)(
-  "shows the Factory aged state for a pending %s and clears on answer",
-  async (reason, initialStatus, agedStatus, clearedStatus, highlighted) => {
-    const { client, unmount, helper, setLinkedState } = await renderRoleRows(reason);
-    const status = within(helper).getByTestId("factory-role-status");
-    await waitFor(() => expect(status).toHaveTextContent(new RegExp(`^${initialStatus}$`)));
-    await act(() => setLinkedState("waiting on a prompt"));
-    await waitFor(() => expect(status).toHaveTextContent(new RegExp(`^${agedStatus}$`)));
-    expect(helper.classList.contains("bg-brand-accent/10")).toBe(highlighted);
-    expect(status.classList.contains("text-brand-accent")).toBe(highlighted);
-    act(() => {
-      client.setQueryData<ReturnType<typeof conversation>>(
-        ["conversation-backfill", "helper-session"],
-        (previous) => previous && { ...previous, pending_elicitations_count: 0 },
-      );
-    });
-    await waitFor(() => {
-      if (clearedStatus) expect(status).toHaveTextContent(new RegExp(`^${clearedStatus}$`));
-      else expect(status).toBeEmptyDOMElement();
-      expect(helper.classList.contains("bg-brand-accent/10")).toBe(false);
-      expect(status.classList.contains("text-brand-accent")).toBe(false);
-    });
-    unmount();
-    client.clear();
-  },
-);
+  ["approval", ""],
+  ["approval-question", "Asked you a question"],
+] as const)("starts a fresh wait after answering an aged %s", async (reason, clearedStatus) => {
+  vi.useFakeTimers();
+  const { client, unmount, helper, setPendingCount, linkedRequests } = await renderRoleRows(
+    reason,
+    null,
+    1800,
+  );
+  const status = within(helper).getByTestId("factory-role-status");
+  expect(status).toHaveTextContent(/^Waiting on a prompt$/);
+  await act(async () => {
+    setPendingCount(0);
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  if (clearedStatus) expect(status).toHaveTextContent(new RegExp(`^${clearedStatus}$`));
+  else expect(status).toBeEmptyDOMElement();
+  expect(helper).not.toHaveClass("bg-brand-accent/10");
+  expect(status).not.toHaveClass("text-brand-accent");
+  await act(async () => {
+    setPendingCount(1);
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(status).toHaveTextContent(/^Needs response$/);
+  await act(() => vi.advanceTimersByTimeAsync(1_799_999));
+  expect(status).toHaveTextContent(/^Needs response$/);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(status).toHaveTextContent(/^Waiting on a prompt$/);
+  expect(helper).toHaveClass("bg-brand-accent/10");
+  expect(status).toHaveClass("text-brand-accent");
+  expect(linkedRequests).toHaveLength(1);
+  unmount();
+  client.clear();
+});

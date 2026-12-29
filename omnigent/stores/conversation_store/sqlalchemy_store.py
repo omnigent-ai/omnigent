@@ -3482,7 +3482,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             meta.id, meta.pending_elicitation_count, meta.pending_elicitation_since
         ).where(meta.workspace_id == current_workspace_id(), meta.project_id == project_id)
         if after is not None:
-            statement = statement.where(meta.id > after)
+            statement = statement.where(
+                keyset_after(self._engine.dialect.name, (meta.id,), (after,))
+            )
         with self._session("list_project_pending_periods_page") as session:
             return [
                 SessionPendingPeriod(
