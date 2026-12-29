@@ -94,6 +94,7 @@ def _build_app(
     auth_provider: AuthProvider | None = None,
     comment_sharing: bool | Callable[[], bool] | None = None,
     feature_flags: FeatureFlags | None = None,
+    session_leave: bool | Callable[[], bool] = True,
 ) -> FastAPI:
     """Build a real ``create_app`` wired to per-test SQLite stores."""
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -110,6 +111,7 @@ def _build_app(
         public_sharing_max_level=public_sharing_max_level,
         comment_sharing=comment_sharing,
         feature_flags=feature_flags,
+        session_leave=session_leave,
     )
 
 
@@ -1417,3 +1419,92 @@ async def test_grant_accepts_only_the_grantable_set(
         else:
             assert resp.status_code == 200, resp.text
             assert resp.json()["level"] == stored
+
+
+# ── Leaving a shared session: create_app(session_leave=…) ──
+
+_LEAVE_OFF = "Leaving a shared session is turned off on this server."
+
+
+def _seed_shared_session(
+    db_uri: str, tmp_path: Path, *, session_leave: bool | Callable[[], bool] = True
+) -> tuple[FastAPI, str, SqlAlchemyPermissionStore]:
+    """An ``_OWNER`` session shared read-only with ``_GRANTEE``, on a header-auth app."""
+    permission_store = SqlAlchemyPermissionStore(db_uri)
+    conv = SqlAlchemyConversationStore(db_uri).create_conversation()
+    permission_store.ensure_user(_OWNER)
+    permission_store.ensure_user(_GRANTEE)
+    permission_store.grant(_OWNER, conv.id, LEVEL_OWNER)
+    permission_store.grant(_GRANTEE, conv.id, LEVEL_READ)
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        permission_store=permission_store,
+        auth_provider=UnifiedAuthProvider(source="header"),
+        session_leave=session_leave,
+    )
+    return app, conv.id, permission_store
+
+
+async def test_info_reports_session_leave(db_uri: str, tmp_path: Path) -> None:
+    """On by default; a static value or a live callable is reported per request."""
+    async with _client(_build_app(db_uri, tmp_path)) as c:
+        assert (await c.get("/v1/info")).json()["session_leave_enabled"] is True
+    async with _client(_build_app(db_uri, tmp_path, session_leave=False)) as c:
+        assert (await c.get("/v1/info")).json()["session_leave_enabled"] is False
+    allowed = {"value": False}
+    async with _client(_build_app(db_uri, tmp_path, session_leave=lambda: allowed["value"])) as c:
+        assert (await c.get("/v1/info")).json()["session_leave_enabled"] is False
+        allowed["value"] = True
+        assert (await c.get("/v1/info")).json()["session_leave_enabled"] is True
+
+
+def _unreachable() -> bool:
+    raise RuntimeError("access list unreachable")
+
+
+@pytest.mark.parametrize("session_leave", [False, _unreachable], ids=["off", "failing-gate"])
+async def test_self_leave_refused_when_turned_off(
+    db_uri: str, tmp_path: Path, session_leave: bool | Callable[[], bool]
+) -> None:
+    """Leaving off, or a gate that raises: the grant stays and the owner still revokes it."""
+    app, sid, store = _seed_shared_session(db_uri, tmp_path, session_leave=session_leave)
+    async with _client(app, _GRANTEE) as c:
+        resp = await c.delete(f"/v1/sessions/{sid}/permissions/{_GRANTEE}")
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["error"]["message"] == _LEAVE_OFF
+    kept = store.get(_GRANTEE, sid)
+    assert kept is not None and kept.level == LEVEL_READ
+    async with _client(app, _OWNER) as c:
+        revoked = await c.delete(f"/v1/sessions/{sid}/permissions/{_GRANTEE}")
+    assert revoked.status_code == 204, revoked.text
+    assert store.get(_GRANTEE, sid) is None
+
+
+async def test_session_leave_is_resolved_per_request(db_uri: str, tmp_path: Path) -> None:
+    allowed = {"value": False}
+    app, sid, store = _seed_shared_session(
+        db_uri, tmp_path, session_leave=lambda: allowed["value"]
+    )
+    async with _client(app, _GRANTEE) as c:
+        refused = await c.delete(f"/v1/sessions/{sid}/permissions/{_GRANTEE}")
+        assert refused.status_code == 403, refused.text
+        allowed["value"] = True
+        left = await c.delete(f"/v1/sessions/{sid}/permissions/{_GRANTEE}")
+        assert left.status_code == 204, left.text
+    assert store.get(_GRANTEE, sid) is None
+
+
+async def test_earlier_leave_refusals_keep_precedence(db_uri: str, tmp_path: Path) -> None:
+    """With leaving off, the owner's refusal and the no-access 404 still come first."""
+    app, sid, _ = _seed_shared_session(db_uri, tmp_path, session_leave=False)
+    async with _client(app, _OWNER) as c:
+        owner = await c.delete(f"/v1/sessions/{sid}/permissions/{_OWNER}")
+    assert owner.status_code == 403, owner.text
+    assert owner.json()["error"]["message"] == (
+        "Cannot leave a session you own. Delete or archive it instead."
+    )
+    stranger = "stranger@sharing.test"
+    async with _client(app, stranger) as c:
+        resp = await c.delete(f"/v1/sessions/{sid}/permissions/{stranger}")
+    assert resp.status_code == 404, resp.text
