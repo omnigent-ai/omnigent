@@ -4711,22 +4711,27 @@ def test_framework_context_hook_consumes_hidden_notice(
 
 
 @pytest.mark.parametrize(
-    ("submitted", "delivered"),
-    [("\\/permissions", True), ("\\/help", False)],
-    ids=["escaped-prompt", "other-prompt"],
+    ("sent", "submitted", "delivered"),
+    [
+        ("/permissions", "\\/permissions", True),
+        ("/permissions", "\\/help", False),
+        ("\\/permissions", "\\/permissions", True),
+    ],
+    ids=["escaped-prompt", "other-prompt", "literal-backslash-prompt"],
 )
 def test_framework_context_hook_matches_an_escaped_command_to_its_message(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
+    sent: str,
     submitted: str,
     delivered: bool,
 ) -> None:
-    """Context written for ``/permissions`` is added to the escaped prompt Claude submits."""
+    """Context written for a message is added to the prompt Claude submits for it."""
     path = tmp_path / claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_FILE
     path.write_text("sender notice", encoding="utf-8")
     prompt_path = tmp_path / claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
-    prompt_path.write_text("/permissions", encoding="utf-8")
+    prompt_path.write_text(sent, encoding="utf-8")
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": submitted})))
 
     assert claude_native_hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
@@ -4737,6 +4742,7 @@ def test_framework_context_hook_matches_an_escaped_command_to_its_message(
     else:
         assert output == ""
     assert path.exists() is not delivered
+    assert prompt_path.exists() is not delivered
 
 
 def test_session_start_hook_preserves_generated_startup_context(

@@ -25,8 +25,8 @@ from omnigent.harnesses.claude_native.bridge import (
     CLAUDE_INSTRUCTIONS_UPDATE_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
     CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
+    _escape_slash_command_text,
     _offset_after_last_main_reply,
-    _unescape_slash_command_text,
     approval_wait_marker_path,
     declined_project_mcp_warning,
     hold_approval_wait_marker,
@@ -1558,8 +1558,9 @@ def _context_matches_prompt(prompt_path: Path, payload: str) -> bool:
         return False
     if not isinstance(prompt, str):
         return False
-    prompt = _unescape_slash_command_text(prompt)
-    return " ".join(prompt.split()) == " ".join(expected.split())
+    # The bridge may have escaped the prompt it typed; compare against both forms.
+    candidates = (expected, _escape_slash_command_text(expected))
+    return " ".join(prompt.split()) in {" ".join(text.split()) for text in candidates}
 
 
 def _parse_evaluate_policy_args(argv: list[str]) -> argparse.Namespace:
