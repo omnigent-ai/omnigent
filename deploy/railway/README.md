@@ -1,36 +1,20 @@
 # Omnigent on Railway
 
-## One-click deployment (recommended)
+Deploy Omnigent to Railway. Railway pulls the pre-built image, runs it next to
+a managed Postgres, and serves it over HTTPS on `*.up.railway.app`.
 
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/sJZQNA)
+> **Railway is not yet a true one-click.** Unlike Render's `render.yaml` (fully
+> declarative — Postgres, port, and env all wired automatically), a bare
+> `railway.toml` leaves several things to wire by hand (steps below). A real
+> one-click experience needs a **published Railway template** that pre-wires the
+> Postgres reference, `HOST`, and target port — tracked as a follow-up. Until
+> then, use the manual steps here. (Render is the smoother path today.)
 
-Click the button to deploy Omnigent on Railway using the one-click template.
-Set your admin password and deploy. The template automatically provisions
-Omnigent and PostgreSQL, configures the database connection and environment
-variables, attaches persistent volumes, and sets up public HTTPS access.
-No manual infrastructure configuration is required.
+<!-- TODO(oss-release): publish a Railway template (pre-wiring Postgres + HOST +
+     port) and add the button:
+     [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/<template-id>) -->
 
-Once both services are online, open the Omnigent service's public URL
-(`*.up.railway.app`) in the Railway dashboard and log in as `root`
-using the password you set before deployment.
-
-### What the template provisions
-
-- **Omnigent** — web service running the official Docker image
-  `ghcr.io/omnigent-ai/omnigent-server:latest`.
-- **Postgres** — PostgreSQL database with a preconfigured `DATABASE_URL`
-  reference on the Omnigent service.
-- **Persistent storage** — volumes for PostgreSQL data and Omnigent
-  artifacts (`/data/artifacts`).
-- **Networking** — public HTTPS endpoint on `*.up.railway.app`.
-- **Authentication** — built-in accounts provider with a user-defined
-  admin password.
-  
-For custom infrastructure setup, see Manual deployment.
-
-## Manual deployment
-
-### Required services and configuration
+## What gets provisioned
 
 - **omnigent** — web service that pulls `ghcr.io/omnigent-ai/omnigent-server`
   via `deploy/docker/Dockerfile.prebuilt`, served on `https://<project>.up.railway.app`.
@@ -49,7 +33,7 @@ across redeploys). For persistence, add a Railway Volume mounted at
 > integrated provisioning (a separate signup + connection string) and add some
 > cross-provider latency, so the Railway plugin stays the simpler default.
 
-### Setup (built-in accounts — the default)
+## Setup (built-in accounts — the default)
 
 Defaults to the `accounts` auth provider: multi-user, no external IdP. The
 steps below are validated end-to-end:
@@ -176,3 +160,61 @@ Railway Hobby plan: ~$5/month base + per-minute CPU/memory usage. A lightly
 loaded Omnigent instance (few concurrent users) typically stays under
 $10–15/month total including the Postgres plugin.
 
+## Publishing the template
+
+One-time setup done by the repo owner.
+
+The tested template used the pre-built Docker image
+`ghcr.io/omnigent-ai/omnigent-server:latest` directly.
+
+After creating a working Omnigent project at `railway.com/new`
+using the manual deployment instructions above,
+convert it into a reusable template:
+
+1. Open the project's **Settings**. Under **Generate Template from Project**,
+   click **Create template**, then **Generate**.
+
+2. In the template composer that opens, click the Omnigent service,
+   then the **Variables** tab.
+   Restore any missing values from the working project
+   (`HOST` and `PORT` in the tested template):
+
+   | Variable | Value |
+   |---|---|
+   | `HOST` | `0.0.0.0` |
+   | `PORT` | `8000` |
+
+   Keep the remaining variables unchanged, with
+   `OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD` empty and required.
+   Pre-fill default env vars with descriptions for the optional OIDC fields.
+   Click **Apply**.
+
+3. Click the Postgres service, then the **Variables** tab.
+   Restore any missing values from the working project.
+   The following values needed restoring in the tested template:
+
+   | Variable | Value |
+   |---|---|
+   | `PGDATA` | `/var/lib/postgresql/data/pgdata` |
+   | `PGPORT` | `5432` |
+   | `POSTGRES_DB` | `railway` |
+   | `POSTGRES_USER` | `postgres` |
+   | `SSL_CERT_DAYS` | `820` |
+   | `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `60` |
+
+   Keep the remaining variables unchanged, including
+   automatic password generation in `POSTGRES_PASSWORD`.
+   Click **Apply**.
+
+4. In each service's **Settings** tab, verify that networking and deployment
+   settings match the working project. Check the volume mount paths
+   at the bottom of each service card.
+
+5. Set the template name and description in the template's **Settings**.
+   Click **Stage changes**, then **Apply**. Click **Share**, open the
+   generated template URL and click **Deploy Now** to test a fresh
+   deployment.
+
+6. Click **Publish to Marketplace**. Copy the generated deploy URL
+   and add the **Deploy on Railway** button at the top of this file
+   and in `deploy/README.md`.
