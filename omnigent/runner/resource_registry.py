@@ -50,6 +50,9 @@ from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR, EXECUTION_SOURCES
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR, CLIENT_SURFACES
 
+# The automation a session's launches run for.
+SCHEDULED_TASK_ID_ENV_VAR = "OMNIGENT_SCHEDULED_TASK_ID"
+
 if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import BackgroundAgentsAfterTurnReader
     from omnigent.harnesses.claude_native.program_status import ClaudeProgramStatusPoller
@@ -658,6 +661,7 @@ class SessionResourceRegistry:
         self._primary_env_specs: dict[str, OSEnvSpec | None] = {}
         self._client_surfaces: dict[str, str] = {}
         self._execution_sources: dict[str, str] = {}
+        self._scheduled_task_ids: dict[str, str] = {}
         self._tool_envs: dict[str, ToolEnvironmentLease] = {}
         self._codex_skills_dirs: dict[str, tempfile.TemporaryDirectory[str]] = {}
         self._terminal_roles: dict[tuple[str, str], str] = {}
@@ -694,6 +698,8 @@ class SessionResourceRegistry:
         # under ``self._lock``.
         self._last_session_status: dict[str, str] = {}
         self._session_activity_epoch: dict[str, int] = {}
+        # Turns a dispatched prompt or forwarded edge started, never a status poll.
+        self._prompted_session_turns: set[str] = set()
         self._active_session_turns: set[str] = set()
         # Bumped each time a session's turn becomes active, so a watcher can
         # tell a new turn from the one it was timing.
@@ -745,12 +751,25 @@ class SessionResourceRegistry:
         with self._lock:
             return self._execution_sources.get(session_id, "unknown")
 
+    def set_scheduled_task_id(self, session_id: str, task_id: str | None) -> None:
+        """Retain the automation the session runs for, if any, across relaunches."""
+        with self._lock:
+            if task_id:
+                self._scheduled_task_ids[session_id] = task_id
+            else:
+                self._scheduled_task_ids.pop(session_id, None)
+
     def client_surface_env(self, session_id: str) -> dict[str, str]:
         """Build launch metadata without inheriting another session's client identity."""
-        return {
+        env = {
             CLIENT_SURFACE_ENV_VAR: self.client_surface(session_id),
             EXECUTION_SOURCE_ENV_VAR: self.execution_source(session_id),
         }
+        with self._lock:
+            task_id = self._scheduled_task_ids.get(session_id)
+        if task_id:
+            env[SCHEDULED_TASK_ID_ENV_VAR] = task_id
+        return env
 
     def set_terminal_activity_publisher(
         self,
@@ -867,7 +886,13 @@ class SessionResourceRegistry:
             )
         if status in {"idle", "failed"}:
             self._active_session_turns.discard(session_id)
+            self._prompted_session_turns.discard(session_id)
         self._last_session_status[session_id] = status
+
+    def _note_session_turn_start(self, session_id: str) -> None:
+        with self._lock:
+            self._prompted_session_turns.add(session_id)
+            self._set_session_status_memo_locked(session_id, "running", True)
 
     def _take_session_status_memo(self, session_id: str) -> str | None:
         """Pop and return the session's recorded PTY status (or ``None``)."""
@@ -877,6 +902,7 @@ class SessionResourceRegistry:
         """Pop the session's status state, returning ``(memo, last published status)``."""
         with self._lock:
             self._active_session_turns.discard(session_id)
+            self._prompted_session_turns.discard(session_id)
             published = self._published_session_status.pop(session_id, None)
             self._status_pollers.pop(session_id, None)
             self._background_agent_readers.pop(session_id, None)
@@ -891,6 +917,7 @@ class SessionResourceRegistry:
         *,
         explicit_activity: bool = False,
         replay_activity_epoch: int | None = None,
+        ended_with_shells: bool = False,
     ) -> bool:
         """Record an edge as published, reporting whether it was a change.
 
@@ -903,10 +930,14 @@ class SessionResourceRegistry:
         :param explicit_activity: Record native working state, even if deduplicated.
         :param replay_activity_epoch: Activity at an unchanged native read; a replay
             cannot clear failure or overwrite work that started after that read.
+        :param ended_with_shells: Idle from a working report that only background
+            shells outlive; it cannot end a turn a prompt started since the last idle.
         :returns: ``True`` when this differs from the last published edge
             (so the caller should publish), ``False`` when it is a duplicate.
         """
         with self._lock:
+            if ended_with_shells and session_id in self._prompted_session_turns:
+                return False
             published = self._published_session_status.get(session_id)
             if replay_activity_epoch is not None and (
                 self._session_activity_epoch.get(session_id, 0) != replay_activity_epoch
@@ -1064,7 +1095,7 @@ class SessionResourceRegistry:
 
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
         """
-        self._set_session_status_memo(session_id, "running")
+        self._note_session_turn_start(session_id)
         self._note_terminal_status(session_id, "running", "runner_turn_start")
 
     def note_external_session_status(self, session_id: str, status: str) -> None:
@@ -1085,7 +1116,9 @@ class SessionResourceRegistry:
         """
         if status in {"idle", "failed"}:
             self._set_session_status_memo(session_id, status)
-        elif status in {"running", "waiting"}:
+        elif status == "running":
+            self._note_session_turn_start(session_id)
+        elif status == "waiting":
             self._set_session_status_memo(session_id, "running")
         self._sync_status_edge(session_id, status)
         self._note_terminal_status(session_id, status, "forwarded_status")
@@ -1672,7 +1705,7 @@ class SessionResourceRegistry:
         essential part of that runtime. This is agent-independent: callers
         declare a lifecycle relationship, not a vendor or harness type.
         """
-        return await self._launch_terminal_with_lifecycle(
+        terminal_view = await self._launch_terminal_with_lifecycle(
             TerminalLifecycle.REQUIRED,
             session_id=session_id,
             terminal_name=terminal_name,
@@ -1684,6 +1717,18 @@ class SessionResourceRegistry:
             resource_role=resource_role,
             prepare_terminal=prepare_terminal,
         )
+        if resource_role == CLAUDE_NATIVE_TERMINAL_ROLE:
+            from omnigent.runner.session_instructions import restore_publication_authority
+
+            # A reused pane can transfer while its liveness probe is awaited.
+            with self._lock:
+                if (
+                    self._terminal_registry is not None
+                    and self._terminal_registry.get(session_id, terminal_name, session_key)
+                    is not None
+                ):
+                    restore_publication_authority(session_id)
+        return terminal_view
 
     async def launch_auxiliary_terminal(
         self,
@@ -2010,6 +2055,7 @@ class SessionResourceRegistry:
             failure_detail: str | None = None,
             replay_activity_epoch: int | None = None,
             observation: tuple[object, ...] | None = None,
+            ended_with_shells: bool = False,
         ) -> None:
             if status_publisher is None:
                 return
@@ -2046,6 +2092,7 @@ class SessionResourceRegistry:
                 blocked_on,
                 explicit_activity=explicit_activity,
                 replay_activity_epoch=replay_activity_epoch,
+                ended_with_shells=ended_with_shells,
             ):
                 return
             with contextlib.suppress(Exception):
@@ -2065,12 +2112,16 @@ class SessionResourceRegistry:
                     _publish_status_if_current, status, blocked_on, None, observation
                 )
 
+        def _ended_with_shells(status: str) -> bool:
+            return status == "idle" and getattr(status_poller, "idle_with_shells", False)
+
         def _publish_replayed_status(status: str, blocked_on: str | None) -> None:
             if status_poller is None:
                 return
             observation_version = status_poller.observation_version
             observation = _status_observation(True)
             epoch = self.session_activity_epoch(session_id)
+            ended_with_shells = _ended_with_shells(status)
 
             def publish() -> None:
                 # Compare and publish on the loop, without yielding to a newer turn.
@@ -2082,6 +2133,7 @@ class SessionResourceRegistry:
                     record_activity=True,
                     replay_activity_epoch=epoch,
                     observation=observation,
+                    ended_with_shells=ended_with_shells,
                 )
 
             loop.call_soon_threadsafe(publish)
@@ -2122,7 +2174,10 @@ class SessionResourceRegistry:
                 session_id=session_id,
                 instance=instance,
                 on_status=lambda status, blocked_on=None: _publish_status(
-                    status, blocked_on, record_activity=True
+                    status,
+                    blocked_on,
+                    record_activity=True,
+                    ended_with_shells=_ended_with_shells(status),
                 ),
                 on_replay=_publish_replayed_status,
                 on_failure=lambda detail: _publish_status(
@@ -2891,6 +2946,7 @@ class SessionResourceRegistry:
             self._session_turn_generation.pop(session_id, None)
             self._client_surfaces.pop(session_id, None)
             self._execution_sources.pop(session_id, None)
+            self._scheduled_task_ids.pop(session_id, None)
             primary = self._primary_envs.pop(session_id, None)
             self._primary_env_specs.pop(session_id, None)
             tool_lease = self._tool_envs.pop(session_id, None)
