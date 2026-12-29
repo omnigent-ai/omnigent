@@ -37,7 +37,6 @@ from omnigent.factory.beta.watcher_health import (
     manager_operation_expired,
     observed_watcher_health,
     run_refusal,
-    start_failed_reason,
     watcher_session_label_keys,
 )
 from omnigent.factory.beta.watcher_ownership import is_current_watcher, watcher_owned
@@ -58,6 +57,7 @@ from omnigent.factory.managed_tasks import (
     connection_label,
     document_provider,
     is_connection_watcher,
+    start_failed_reason,
     target_provider,
     watcher_target,
 )
@@ -289,16 +289,11 @@ def _first_start_refusal(
     factory: FactoryRuntime, task: ScheduledTask, provider: ConnectionProvider
 ) -> str | None:
     """Refuse a marked first start once its attempts run out, naming the last failure."""
-    from omnigent.factory.slack_manager_fire import MAX_FIRST_START_ATTEMPTS
+    from omnigent.factory.slack_manager_fire import exhausted_first_start
 
     store = factory.slack_manager_tasks()
-    if store is None:
-        return None
-    failed = store.list_failed_runs(task.id, limit=MAX_FIRST_START_ATTEMPTS + 1)
-    if len(failed) < MAX_FIRST_START_ATTEMPTS:
-        return None
-    reason = failed[0].error or "the sandbox did not start"
-    return start_failed_reason(provider, reason)
+    reason = exhausted_first_start(store, task) if store is not None else None
+    return start_failed_reason(provider, reason) if reason is not None else None
 
 
 def pause_unbound_manager(
@@ -382,7 +377,7 @@ def _prepare_manager_session(
 ) -> PreparedManagerSession:
     create = factory.slack_manager_create_session
     if create is None:
-        raise OmnigentError("Slack manager preparation is unavailable", code=ErrorCode.CONFLICT)
+        raise OmnigentError("Watcher preparation is unavailable", code=ErrorCode.CONFLICT)
     return create(task, project)
 
 
@@ -390,7 +385,9 @@ MANAGER_GRANT_PAGE_SIZE = 100
 
 
 def _require_snapshot(current: ScheduledTask, previous: ScheduledTask, state: str) -> None:
-    _require_owner(current, previous.user_id, SLACK)
+    owner = scheduled_task_owner_id(previous.user_id)
+    if not owns_scheduled_task(current, owner, include_deleted=True):
+        raise OmnigentError("The watcher belongs to another owner", code=ErrorCode.CONFLICT)
     if current.state != state or any(
         getattr(current, name) != getattr(previous, name)
         for name in (
@@ -420,7 +417,7 @@ def _require_snapshot(current: ScheduledTask, previous: ScheduledTask, state: st
             "project_id",
         )
     ):
-        raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+        raise OmnigentError("The watcher changed; retry", code=ErrorCode.CONFLICT)
 
 
 def _require_repair_snapshot(current: ScheduledTask, previous: ScheduledTask) -> None:
@@ -449,9 +446,7 @@ def _cleanup_manager_grants(
             permissions.revoke_for_scheduled_task(grant.user_id, task_id)
         return cursor is None
     except Exception as error:  # noqa: BLE001 - Keep the original result.
-        _logger.warning(
-            "Slack manager %s grant cleanup deferred (%s)", task_id, type(error).__name__
-        )
+        _logger.warning("Watcher %s grant cleanup deferred (%s)", task_id, type(error).__name__)
         return False
 
 
@@ -473,7 +468,7 @@ def _require_retirement_snapshot(current: ScheduledTask | None, previous: Schedu
             getattr(current, name) != getattr(previous, name)
             for name in ("id", "workspace_id", "user_id", "account_generation")
         ):
-            raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+            raise OmnigentError("The watcher changed; retry", code=ErrorCode.CONFLICT)
         # Scheduler timestamps and firing history do not change the owner's configuration.
         _require_snapshot(current, previous, previous.state)
     except OmnigentError as error:
@@ -559,8 +554,7 @@ def _removal_failed(provider: ConnectionProvider, retry: str) -> OmnigentError:
 def retire_watcher(
     factory: FactoryRuntime,
     tasks: ScheduledTaskStore,
-    kind: str,
-    target: tuple[str, str],
+    target: WatcherTarget,
     document: dict[str, Any],
     *,
     owner: str | None,
@@ -578,12 +572,12 @@ def retire_watcher(
     and it stops the sandbox only once, keeping its cleanup lease off a second blocking stop.
     *defer_history* cleans up in bounded steps and leaves the run history to the scheduler.
     """
-    provider = document_provider(kind, document)
+    provider = document_provider(target.kind, document)
     assert provider is not None
-    project_id, connection_id = target
+    key = project_id, connection_id = target.project_id, target.connection_id
     task_id = document["manager_task_id"]
     if sandbox is not None:
-        teardown_watcher_sandbox(factory, sandbox, document, target, provider)
+        teardown_watcher_sandbox(factory, sandbox, document, key, provider)
     action: RetirementAction
     try:
         action = stop_manager(
@@ -598,7 +592,7 @@ def retire_watcher(
             drain_history=not factory.slack_manager_history_purged(),
             permissions=factory.slack_manager_permissions,
             snapshot=snapshot,
-            target=target,
+            target=key,
         )
     except _ManagerRetirementConflict:
         raise
@@ -624,7 +618,7 @@ def retire_watcher(
         # Again once the watcher is gone: a first start that registered in between
         # saw it still present. A failed stop here is not retried.
         try:
-            teardown_watcher_sandbox(factory, sandbox, document, target, provider)
+            teardown_watcher_sandbox(factory, sandbox, document, key, provider)
         except _TeardownFailed:
             _logger.warning(
                 "Could not stop %s %s %s's sandbox",
@@ -685,8 +679,7 @@ def cleanup_pending_manager(
     action = retire_watcher(
         factory,
         tasks,
-        target.kind,
-        (target.project_id, target.connection_id),
+        target,
         displaced,
         owner=actor,
         actor=actor,
@@ -1176,8 +1169,7 @@ def repair_sandbox_manager(
                 retire_watcher(
                     factory,
                     tasks,
-                    target.kind,
-                    (target.project_id, target.connection_id),
+                    target,
                     payload,
                     owner=project.user_id,
                     actor=project.user_id,
@@ -1429,10 +1421,11 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                 )
                 continue
             owner = provider.owner(doc.payload)
+            target = WatcherTarget(project_id, doc.key, provider.kind, provider.source)
             try:
                 cleanup_pending_manager(
                     factory,
-                    WatcherTarget(project_id, doc.key, provider.kind, provider.source),
+                    target,
                     doc.payload,
                     actor=owner,
                     bounded=True,
@@ -1459,8 +1452,7 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                     retire_watcher(
                         factory,
                         tasks,
-                        kind,
-                        (project_id, doc.key),
+                        target,
                         doc.payload,
                         owner=owner,
                         actor=None,

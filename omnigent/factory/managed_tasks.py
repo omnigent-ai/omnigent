@@ -15,8 +15,6 @@ from omnigent.factory.ticket_store import parse_id
 MAX_MANAGED_LOOKUPS = 500
 #: ``managed_by`` kind for a marked task whose ownership the server can't verify.
 UNVERIFIED = "unverified"
-#: Ends a watcher's failed-start reason; server code shows it too, outside the beta package.
-START_RETRY_ADVICE = "Use Repair to try again."
 _HEADER_PREFIX = "<!-- omnigent-trigger v1 "
 _HEADER = re.compile(r"<!-- omnigent-trigger v1 ([^\n]*) -->\n")
 # A manager's header is under 500 characters; a longer one is never decoded.
@@ -261,6 +259,13 @@ def first_line_text(
 def connection_label(provider: ConnectionProvider) -> str:
     """How messages name one of *provider*'s connections, such as "Slack link"."""
     return f"{provider.name} {provider.noun}"
+
+
+def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
+    """Why a watcher's first start gave up, for health and the fire path alike."""
+    return (
+        f"The {provider.name} manager's sandbox didn't start: {reason}. Use Repair to try again."
+    )
 
 
 def manager_mutation_guard(request: Any, task: Any, action: str) -> Callable[[Any], None] | None:

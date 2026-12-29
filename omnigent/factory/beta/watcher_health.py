@@ -10,9 +10,9 @@ from typing import Any, Literal
 from omnigent.entities import Conversation, ScheduledTask, SessionPermission
 from omnigent.factory.beta.watcher_ownership import is_current_watcher, watcher_owned
 from omnigent.factory.managed_tasks import (
-    START_RETRY_ADVICE,
     ConnectionProvider,
     WatcherTarget,
+    start_failed_reason,
     watcher_target,
 )
 from omnigent.server.scheduled.schedule import next_scheduled_time
@@ -195,10 +195,6 @@ def observed_watcher_health(
 
 def unsupported_watcher(provider: ConnectionProvider) -> str:
     return f"This server can't run this {provider.name} watcher."
-
-
-def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
-    return f"The {provider.name} manager's sandbox didn't start: {reason}. {START_RETRY_ADVICE}"
 
 
 def start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:

@@ -922,8 +922,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     retired = retire_watcher(
                         request.app.state.factory,
                         tasks,
-                        BINDING_KIND,
-                        (caller.project.id, key),
+                        target,
                         payload,
                         owner=caller.user_id,
                         actor=caller.user_id,

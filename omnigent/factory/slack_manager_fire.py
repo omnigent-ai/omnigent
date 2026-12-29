@@ -174,6 +174,14 @@ async def clear_manager_checkpoint_after_send(app_state: Any) -> None:
 MAX_FIRST_START_ATTEMPTS = 3
 
 
+def exhausted_first_start(store: ScheduledTaskStore, task: ScheduledTask) -> str | None:
+    """The last failure of a first start out of attempts; None while it may try again."""
+    failed = store.list_failed_runs(task.id, limit=MAX_FIRST_START_ATTEMPTS + 1)
+    if len(failed) < MAX_FIRST_START_ATTEMPTS:
+        return None
+    return failed[0].error or "the sandbox did not start"
+
+
 def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:
     """The factory, for a watcher whose owner has Factory on; ``None`` costs no read."""
     factory = getattr(app_state, "factory", None)
