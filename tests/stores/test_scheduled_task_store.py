@@ -30,7 +30,7 @@ from omnigent.server.scheduled.schedule import (
     next_scheduled_time,
     timer_rule,
 )
-from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+from omnigent.stores.scheduled_task_store import LatestRunSummary, ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
     SqlAlchemyScheduledTaskStore,
     SqlScheduledTask,
@@ -1761,10 +1761,10 @@ def test_update_run_unknown_run_returns_none(
     assert store.update_run(_uid("nope"), status="succeeded", finished_at=1) is None
 
 
-# ── list_running_runs_for_tasks (lazy-on-read LIST backstop source) ──────────
+# ── list_stale_running_runs_for_tasks (lazy-on-read LIST backstop source) ──────────
 
 
-def test_list_running_runs_for_tasks_filters_status_and_tasks(
+def test_list_stale_running_runs_for_tasks_filters_status_and_tasks(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
     """Returns only ``running`` runs, and only for the requested tasks.
@@ -1807,7 +1807,7 @@ def test_list_running_runs_for_tasks_filters_status_and_tasks(
     # 499 ids that sort first put the two tasks on either side of the 500-id batch boundary.
     task_ids = [_uid("task_a"), _uid("task_b"), *(f"{i:032x}" for i in range(499))]
     with recorded_statements(engines=[store._engine]) as statements:
-        got = store.list_running_runs_for_tasks(task_ids)
+        got = store.list_stale_running_runs_for_tasks(task_ids)
         latest = store.list_latest_run_status_for_tasks(task_ids)
     ids = {r.id for r in got}
     assert ids == {_uid("run_a_running"), _uid("run_b_running")}  # terminal excluded
@@ -1818,14 +1818,54 @@ def test_list_running_runs_for_tasks_filters_status_and_tasks(
     assert len([sql for sql in statements if "scheduled_task_runs" in sql]) == 4
 
 
-def test_list_running_runs_for_tasks_empty_ids_returns_empty(
+def test_list_stale_running_runs_for_tasks_reads_at_most_one_page(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exclude live runs and stop querying once one page of stale runs is full."""
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: 100_000)
+    monkeypatch.setattr(sqlalchemy_store, "_RUNNING_RUN_PAGE_SIZE", 2)
+    monkeypatch.setattr(sqlalchemy_store, "_TASK_ID_BATCH_SIZE", 1)
+    task_a, task_b, task_c = sorted(_uid(f"task_{seed}") for seed in ("a", "b", "c"))
+    for task_id in (task_a, task_b, task_c):
+        store.create(
+            scheduled_task_id=task_id,
+            name="task",
+            prompt="p",
+            rrule="FREQ=MINUTELY",
+            user_id="u",
+            agent_id=_uid("ag"),
+            timezone="UTC",
+        )
+    runs = ((task_a, 100_000), (task_a, 1), (task_b, 2), (task_b, 3), (task_c, 4))
+    for index, (task_id, scheduled_at) in enumerate(runs):
+        store.create_run(
+            run_id=_uid(f"run_{index}"),
+            scheduled_task_id=task_id,
+            status="running",
+            scheduled_at=scheduled_at,
+        )
+
+    with recorded_statements(engines=[store._engine]) as statements:
+        got = store.list_stale_running_runs_for_tasks([task_a, task_b, task_c])
+    assert len(got) == 2
+    assert all(run.status == "running" for run in got)
+    assert _uid("run_0") not in {run.id for run in got}
+    assert [run.scheduled_at for run in got] == sorted(
+        (run.scheduled_at for run in got), reverse=True
+    )
+    assert len([sql for sql in statements if "scheduled_task_runs" in sql]) == 2
+
+
+def test_list_stale_running_runs_for_tasks_empty_ids_returns_empty(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
     """An empty task-id list short-circuits to an empty result (no query)."""
-    assert store.list_running_runs_for_tasks([]) == []
+    assert store.list_stale_running_runs_for_tasks([]) == []
 
 
-def test_list_running_runs_for_tasks_is_workspace_scoped(
+def test_list_stale_running_runs_for_tasks_is_workspace_scoped(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
     """A task's running run is invisible from another workspace."""
@@ -1846,9 +1886,9 @@ def test_list_running_runs_for_tasks_is_workspace_scoped(
             scheduled_at=100,
         )
     # Default workspace cannot see the workspace-11 run.
-    assert store.list_running_runs_for_tasks([_uid("task_w11")]) == []
+    assert store.list_stale_running_runs_for_tasks([_uid("task_w11")]) == []
     with workspace_scope(11):
-        got = store.list_running_runs_for_tasks([_uid("task_w11")])
+        got = store.list_stale_running_runs_for_tasks([_uid("task_w11")])
         assert [r.id for r in got] == [_uid("run_w11")]
 
 
@@ -2006,6 +2046,7 @@ def test_list_latest_run_status_work_stays_flat_as_run_history_grows(
         scheduled_task_id=task.id,
         status="failed",
         scheduled_at=10_000,
+        error_code="host_offline",
     )
 
     def measure() -> tuple[int, str]:
@@ -2018,8 +2059,9 @@ def test_list_latest_run_status_work_stays_flat_as_run_history_grows(
 
         event.listen(store._engine, "before_cursor_execute", capture)
         try:
-            assert store.list_latest_run_status_for_tasks([task.id, idle.id]) == {
-                task.id: "failed"
+            # The error code comes from the same statement as the status.
+            assert store.list_latest_runs_for_tasks([task.id, idle.id]) == {
+                task.id: LatestRunSummary(status="failed", error_code="host_offline")
             }
         finally:
             event.remove(store._engine, "before_cursor_execute", capture)
@@ -2785,8 +2827,9 @@ def _failed_claim(
     retryable: bool = True,
     after: int = 30,
     error_code: str = "host_offline",
+    status: str = "failed",
 ):
-    """Claim *task*'s due occurrence and fail its startup *after* seconds later."""
+    """Claim *task*'s due occurrence and fail (or skip) its startup *after* seconds later."""
     now = task.next_run_at
     run = store.claim_scheduled_run(
         task, now=now, next_run_at=now + 3600, host_id=task.host_id, lease_seconds=after + 90
@@ -2794,7 +2837,7 @@ def _failed_claim(
     return store.transition_starting_run(
         run,
         now=lambda: now + after,
-        status="failed",
+        status=status,
         error_code=error_code,
         retryable=retryable,
     )
@@ -3110,6 +3153,153 @@ def test_the_next_occurrence_supersedes_a_pending_retry(
     )
 
 
+@pytest.mark.parametrize("retryable", [True, False])
+def test_a_startup_skipped_for_an_offline_host_is_retried_and_stays_the_latest_run(
+    store: SqlAlchemyScheduledTaskStore, retryable: bool
+) -> None:
+    task = store.update(_due_task(store).id, max_retries=1)
+    _failed_claim(store, task, status="skipped", retryable=retryable)
+
+    retries = _pending_retries(store, task.id)
+    assert [retry.trigger_key for retry in retries] == (
+        [f"retry:1:schedule:{task.next_run_at}"] if retryable else []
+    )
+    # Turning retries off drops the waiting one; the skip it followed is the latest run.
+    store.update(task.id, max_retries=0)
+    assert store.list_latest_runs_for_tasks([task.id]) == {
+        task.id: LatestRunSummary(status="skipped", error_code="host_offline")
+    }
+    assert store.list_inbox_failures(owner_user_id=None)[0] == []
+
+
+def test_an_offline_skipped_retry_stays_the_latest_run_once_a_later_retry_is_paused(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A retry skipped for an offline host stays the latest run once a later retry is paused."""
+    task = store.update(_due_task(store).id, max_retries=2)
+    _failed_claim(store, task, error_code="launch_failed")
+    [offline_retry] = _pending_retries(store, task.id)
+    _, claimed = store.claim_pending_run(
+        offline_retry, now=offline_retry.scheduled_at, lease_seconds=120
+    )
+    store.transition_starting_run(
+        claimed,
+        now=lambda: offline_retry.scheduled_at + 5,
+        status="skipped",
+        error_code="host_offline",
+        retryable=True,
+    )
+    [paused_retry] = _pending_retries(store, task.id)
+
+    store.update(task.id, state="paused")
+
+    assert store.get_run(paused_retry.id).error_code == "task_paused"
+    assert store.list_latest_runs_for_tasks([task.id]) == {
+        task.id: LatestRunSummary(status="skipped", error_code="host_offline")
+    }
+    assert store.list_inbox_failures(owner_user_id=None)[0] == []
+
+
+@pytest.mark.parametrize(
+    ("newer_skipped_retries", "expected"),
+    [
+        # Still among the newest 20 skipped retries, so the offline skip is the latest run.
+        (
+            19,
+            LatestRunSummary(status="skipped", error_code="host_offline"),
+        ),
+        # Past the 20-retry lookback, so the latest run is the failure the skip retried.
+        (
+            20,
+            LatestRunSummary(status="failed", error_code="launch_failed"),
+        ),
+    ],
+)
+def test_an_offline_skip_is_found_only_within_the_retry_lookback(
+    store: SqlAlchemyScheduledTaskStore,
+    newer_skipped_retries: int,
+    expected: LatestRunSummary,
+) -> None:
+    """The latest-run reads search only the task's newest skipped retries for an offline skip."""
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import (
+        encode_scheduled_task_run_status,
+        encode_scheduled_task_run_trigger_kind,
+    )
+
+    task = store.update(_due_task(store).id, max_retries=1)
+    _failed_claim(store, task, error_code="launch_failed")
+    [offline_retry] = _pending_retries(store, task.id)
+    _, claimed = store.claim_pending_run(
+        offline_retry, now=offline_retry.scheduled_at, lease_seconds=120
+    )
+    store.transition_starting_run(
+        claimed,
+        now=lambda: offline_retry.scheduled_at + 5,
+        status="skipped",
+        error_code="host_offline",
+        retryable=True,
+    )
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlScheduledTaskRun),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "id": _uid(f"newer_paused_retry_{index}"),
+                    "scheduled_task_id": task.id,
+                    "status": encode_scheduled_task_run_status("skipped"),
+                    "trigger_kind": encode_scheduled_task_run_trigger_kind("retry"),
+                    "error_code": "task_paused",
+                    "scheduled_at": offline_retry.scheduled_at + 10 + index,
+                }
+                for index in range(newer_skipped_retries)
+            ],
+        )
+
+    assert store.list_latest_runs_for_tasks([task.id]) == {task.id: expected}
+
+
+def _offline_retried_task(store: SqlAlchemyScheduledTaskStore, seed: str):
+    """A task whose run and its one retry were both skipped while its host was offline."""
+    task = store.update(_due_task(store, seed).id, max_retries=1)
+    _failed_claim(store, task, status="skipped")
+    [retry] = _pending_retries(store, task.id)
+    _, claimed = store.claim_pending_run(retry, now=retry.scheduled_at, lease_seconds=120)
+    store.transition_starting_run(
+        claimed,
+        now=lambda: retry.scheduled_at + 5,
+        status="skipped",
+        error_code="host_offline",
+        retryable=True,
+    )
+    assert _pending_retries(store, task.id) == []
+    return task
+
+
+def test_latest_run_reads_stay_flat_while_hosts_stay_offline(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A retry skipped for an offline host is the latest run, so it needs no extra reads."""
+
+    def run_reads(tasks) -> int:
+        with recorded_statements(engines=[store._engine]) as statements:
+            latest = store.list_latest_runs_for_tasks([task.id for task in tasks])
+            failures = store.list_inbox_failures(owner_user_id=None)[0]
+        assert latest == {
+            task.id: LatestRunSummary(status="skipped", error_code="host_offline")
+            for task in tasks
+        }
+        assert failures == []
+        return len([sql for sql in statements if "scheduled_task_runs" in sql])
+
+    tasks = [_offline_retried_task(store, "offline_0")]
+    assert run_reads(tasks) == 2
+    tasks += [_offline_retried_task(store, f"offline_{index}") for index in range(1, 5)]
+    # One latest-run read and one Inbox read, however many tasks are offline.
+    assert run_reads(tasks) == 2
+
+
 @pytest.mark.parametrize(
     ("edit", "error_code"),
     [
@@ -3326,17 +3516,18 @@ def test_retry_bookkeeping_seeks_the_runs_it_needs_and_no_others(
     assert kinds == {"newest", "later", "waiting"}
 
     # Behind a retry that never started, the latest-run lookups seek the newest run of
-    # every other status and kind instead of reading back through the history.
+    # every other status and kind, and of an offline-skipped retry, not the history.
     store.update(task.id, max_retries=0)
     reads = _bounded_run_reads(store, lambda: store.list_inbox_failures(owner_user_id=None))
     [(statement, plan)] = [read for read in reads if "UNION ALL" in read[0]]
-    assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) == 23
+    # The offline-skipped retries add one LIMIT, their lookback.
+    assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 1 == 24
     if plan:
         seek = (
             "SEARCH scheduled_task_runs USING INDEX ix_scheduled_task_runs_task_status "
             "(workspace_id=? AND scheduled_task_id=? AND status=? AND trigger_kind=?)"
         )
-        assert plan.count(seek) == len(_LATEST_RUN_CLASSES), plan
+        assert plan.count(seek) == len(_LATEST_RUN_CLASSES) + 1, plan
         assert "SCAN scheduled_task_runs" not in plan and "TEMP B-TREE" not in plan, plan
 
 
@@ -4759,7 +4950,7 @@ def test_inbox_failures_reuse_batched_newest_runs_for_skipped_retries(
     assert reads[0][0].count("LIMIT") == len(tasks)
     _assert_seeks(reads[0][1], "ix_scheduled_task_runs_scheduled_task_id", "scheduled_task_id=?")
     for statement, plan in reads[1:]:
-        assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES)
+        assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 1
         _assert_seeks(
             plan,
             "ix_scheduled_task_runs_task_status",

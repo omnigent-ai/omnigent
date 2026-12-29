@@ -267,3 +267,33 @@ class ScheduledTaskRun:
     lease_expires_at: int | None = None
     prompt_dispatch: str | None = None
     follows_hand_back: bool = field(default=False, compare=False)
+
+
+# The error codes a run gets when its agent reports it blocked or failed.
+AGENT_REPORTED_ERROR_CODES: dict[str, str] = {
+    "blocked": "agent_reported_blocked",
+    "failed": "agent_reported_failed",
+}
+# Fits a 256-character label value after the run id and outcome.
+AGENT_REPORTED_REASON_MAX_CHARS = 200
+
+
+def encode_agent_reported_outcome(run_id: str, outcome: str, reason: str) -> str:
+    """The label value for a run's reported outcome, e.g. ``"<run id> blocked <reason>"``."""
+    return f"{run_id} {outcome} {reason}"
+
+
+def agent_reported_failure(value: str | None, run_id: str) -> tuple[str, str] | None:
+    """The ``(error_code, reason)`` a label value reports for *run_id*, if any."""
+    parts = (value or "").split(" ", 2)
+    if len(parts) != 3 or parts[0] != run_id or parts[1] not in AGENT_REPORTED_ERROR_CODES:
+        return None
+    reason = parts[2]
+    if (
+        not reason.strip()
+        or len(reason) > AGENT_REPORTED_REASON_MAX_CHARS
+        or "\r" in reason
+        or "\n" in reason
+    ):
+        return None
+    return AGENT_REPORTED_ERROR_CODES[parts[1]], reason

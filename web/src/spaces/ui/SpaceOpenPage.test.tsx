@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
-import { Link, Route, Routes, useLocation } from "react-router-dom";
+import { Route, Routes, useLocation as useRouterLocation } from "react-router-dom";
 import { useMemo } from "react";
-import type { QueryClient } from "@tanstack/react-query";
+import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -9,12 +9,22 @@ import { SpaceApiError, getSpace, getSpaceContent, getSpaceShelf } from "@/space
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import {
+  basenamedRouting,
+  Link,
+  reactRouterRouting,
+  RoutingProvider,
+  useLocation,
+  useNavigate,
+} from "@/lib/routing";
+import {
   rememberSpaceFullScreen,
   resetSpaceRailRequests,
   spaceOpensFullScreen,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
 import { SpaceOpenPage } from "./SpaceOpenPage";
+import * as spaceNavigation from "./spaceNavigation";
+import { resetSpaceNavigationTrackerForTests, useSpaceNavigationTracker } from "./spaceNavigation";
 import { sessionSpacesKey, spaceKey } from "./spaceQueries";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceSessionModule from "@/spaces/host/spaceSession";
@@ -64,9 +74,33 @@ afterEach(() => {
   vi.clearAllMocks();
   vi.mocked(useIsMobileViewport).mockReturnValue(false);
   resetSpaceRailRequests();
+  resetSpaceNavigationTrackerForTests();
 });
 
 describe("a space's link", () => {
+  it("starts only one real open in StrictMode with cached details", async () => {
+    const real = await vi.importActual<typeof SpaceSessionModule>("@/spaces/host/spaceSession");
+    onTestFinished(() => {
+      real.forgetSpaceSessionStarts();
+      transport.fetch.mockReset();
+    });
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen).mockImplementation(real.openSpaceFullScreen);
+    serve(() => Promise.resolve(answer(CONV_7_IS_ITS_SESSION)));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(spaceKey("board"), BOARD);
+    renderWithSpaces(<SpaceOpenPage />, {
+      path: "/space/board",
+      route: "/space/:spaceId",
+      queryClient,
+      strictMode: true,
+    });
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
+    expect(openSpaceFullScreen).toHaveBeenCalledTimes(1);
+    expect(lookups()).toHaveLength(1);
+    expect(links()).toHaveLength(1);
+  });
+
   it("starts loading the space's content before the session opens", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
     let contentRequestedAtOpen = false;
@@ -222,11 +256,74 @@ describe("a space's link", () => {
   const lookups = () => sent("GET", /\/spaces\/board\/session(\?|$)/);
   const links = () => sent("PUT", /\/spaces\/board\/sessions\/conv_7/);
 
+  it("retries failed details and session links with the real opener", async () => {
+    const real = await vi.importActual<typeof SpaceSessionModule>("@/spaces/host/spaceSession");
+    onTestFinished(() => {
+      real.forgetSpaceSessionStarts();
+      transport.fetch.mockReset();
+    });
+    vi.mocked(getSpace).mockRejectedValue(new Error("Space details failed"));
+    vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: true });
+    vi.mocked(openSpaceFullScreen).mockImplementation(real.openSpaceFullScreen);
+    transport.fetch.mockImplementation((input, init) => {
+      const method = init?.method ?? "GET";
+      if (method === "GET" && /\/spaces\/board\/session(\?|$)/.test(String(input))) {
+        return Promise.resolve(answer(CONV_7_IS_ITS_SESSION));
+      }
+      return Promise.reject(new Error("Session link failed"));
+    });
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Space details failed");
+    expect(openSpaceFullScreen).not.toHaveBeenCalled();
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Session link failed"));
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space\/board$/);
+    serve(() => Promise.resolve(answer(CONV_7_IS_ITS_SESSION)));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(useSpaceRailRequest.getState().opening).toMatchObject({ spaceId: "board" });
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
+    expect(links()).toHaveLength(2);
+  });
+
   /**
    * Opens the space from its link once, with the real session helpers over a stand-in server,
    * and leaves a link back to it on the session's page.
    */
-  async function openOnce() {
+  const stableHostRouting = basenamedRouting("/embed", {
+    ...reactRouterRouting,
+    useLocation: () => ({ ...useRouterLocation(), key: "default" }),
+  });
+
+  function NavigationTracker() {
+    const { pathname, search } = useLocation();
+    useSpaceNavigationTracker(pathname, search);
+    return null;
+  }
+
+  function NavigationControls() {
+    const navigate = useNavigate();
+    return (
+      <>
+        <Link to="/c/elsewhere">Elsewhere</Link>
+        <Link to="?space=board">Show fullscreen</Link>
+        <Link to="?panel=files">Show docked</Link>
+        <Link to="?space=other">Another space</Link>
+        <button type="button" onClick={() => navigate(-1)}>
+          Back
+        </button>
+        <button type="button" onClick={() => navigate(1)}>
+          Forward
+        </button>
+        <button type="button" onClick={() => navigate("/c/elsewhere")}>
+          Navigate elsewhere
+        </button>
+      </>
+    );
+  }
+
+  async function openOnce({ host = false, inApp = true } = {}) {
     const real = await vi.importActual<typeof SpaceSessionModule>("@/spaces/host/spaceSession");
     onTestFinished(() => {
       real.forgetSpaceSessionStarts();
@@ -236,19 +333,24 @@ describe("a space's link", () => {
     vi.mocked(openSpaceFullScreen).mockImplementation(real.openSpaceFullScreen);
     serve(() => Promise.resolve(answer(CONV_7_IS_ITS_SESSION)));
     loadedSessions = ["conv_7"];
+    const prefix = host ? "/embed" : "";
     const view = renderWithSpaces(
-      <Routes>
-        <Route path="/space/:spaceId" element={<PageInSidebar />} />
-        <Route
-          path="*"
-          element={
-            <Link to="/space/board" state={{ inApp: true }}>
-              Board
-            </Link>
-          }
-        />
-      </Routes>,
-      { path: { pathname: "/space/board", state: { inApp: true } } },
+      <RoutingProvider value={host ? stableHostRouting : reactRouterRouting}>
+        <NavigationTracker />
+        <NavigationControls />
+        <Routes>
+          <Route path={`${prefix}/space/:spaceId`} element={<PageInSidebar />} />
+          <Route
+            path="*"
+            element={
+              <Link to="/space/board" state={{ inApp }}>
+                Board
+              </Link>
+            }
+          />
+        </Routes>
+      </RoutingProvider>,
+      { path: { pathname: `${prefix}/space/board`, state: { inApp } } },
     );
     await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
     expect(links()).toHaveLength(1);
@@ -259,8 +361,13 @@ describe("a space's link", () => {
 
   it("goes at once to the session it last opened the space beside, asking the server afterwards", async () => {
     await openOnce();
-    // What the server answers, and the link that follows, are the session helpers' to test.
-    serve(neverAnswers);
+    let answerLookup: () => void = () => {};
+    serve(
+      () =>
+        new Promise((resolve) => {
+          answerLookup = () => resolve(answer(CONV_7_IS_ITS_SESSION));
+        }),
+    );
 
     fireEvent.click(screen.getByRole("link", { name: "Board" }));
 
@@ -269,6 +376,152 @@ describe("a space's link", () => {
     expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board");
     expect(openSpaceFullScreen).toHaveBeenCalledTimes(1);
     expect(links()).toHaveLength(1);
+    await act(async () => answerLookup());
+  });
+
+  it.each([
+    ["in-app", false, true, "conv_8"],
+    ["direct link in an embedded host", true, false, "conv_8"],
+    ["the server confirms the same session", false, true, "conv_7"],
+  ])(
+    "never corrects an abandoned remembered session after Back (%s)",
+    async (_label, host, inApp, sessionId) => {
+      await openOnce({ host, inApp });
+      let answerLookup: () => void = () => {};
+      serve(
+        () =>
+          new Promise((resolve) => {
+            answerLookup = () => resolve(answer({ session_id: sessionId, version: "v" }));
+          }),
+        sessionId,
+      );
+      fireEvent.click(screen.getByRole("link", { name: "Board" }));
+      await waitFor(() => expect(lookups()).toHaveLength(2));
+      const location = screen.getByLabelText("location");
+      expect(location).toHaveTextContent("/c/conv_7?space=board");
+      fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
+      expect(location).toHaveTextContent("/c/elsewhere");
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+      expect(location).toHaveTextContent("/c/conv_7?space=board");
+      await act(async () => answerLookup());
+      await act(async () => {});
+      expect(location).toHaveTextContent("/c/conv_7?space=board");
+      expect(sent("PUT", /\/spaces\/board\/sessions\/conv_8/)).toHaveLength(0);
+      expect(links()).toHaveLength(1);
+    },
+  );
+
+  it("ends an open after Back and Forward leave and return to its session", async () => {
+    await openOnce();
+    fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
+    let answerLookup: () => void = () => {};
+    serve(
+      () =>
+        new Promise((resolve) => {
+          answerLookup = () => resolve(answer({ session_id: "conv_8", version: "v" }));
+        }),
+      "conv_8",
+    );
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+    await waitFor(() => expect(lookups()).toHaveLength(2));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/elsewhere");
+    fireEvent.click(screen.getByRole("button", { name: "Forward" }));
+    await act(async () => answerLookup());
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board");
+    expect(sent("PUT", /\/spaces\/board\/sessions\/conv_8/)).toHaveLength(0);
+  });
+
+  it("allows fullscreen and docked query changes without abandoning the open", async () => {
+    await openOnce({ host: true });
+    let answerLookup: () => void = () => {};
+    serve(
+      () =>
+        new Promise((resolve) => {
+          answerLookup = () => resolve(answer({ session_id: "conv_8", version: "v" }));
+        }),
+      "conv_8",
+    );
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+    await waitFor(() => expect(lookups()).toHaveLength(2));
+    fireEvent.click(screen.getByRole("link", { name: "Show docked" }));
+    fireEvent.click(screen.getByRole("link", { name: "Show fullscreen" }));
+    await act(async () => answerLookup());
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/embed/c/conv_8?space=board"),
+    );
+    expect(sent("PUT", /\/spaces\/board\/sessions\/conv_8/)).toHaveLength(1);
+  });
+
+  it("permanently abandons an open after another fullscreen space is shown", async () => {
+    await openOnce();
+    let answerLookup: () => void = () => {};
+    serve(
+      () =>
+        new Promise((resolve) => {
+          answerLookup = () => resolve(answer({ session_id: "conv_8", version: "v" }));
+        }),
+      "conv_8",
+    );
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+    await waitFor(() => expect(lookups()).toHaveLength(2));
+    fireEvent.click(screen.getByRole("link", { name: "Another space" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    await act(async () => answerLookup());
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board");
+    expect(sent("PUT", /\/spaces\/board\/sessions\/conv_8/)).toHaveLength(0);
+  });
+
+  it("does not navigate after leaving and returning while a correction is linking", async () => {
+    await openOnce();
+    let answerLink: () => void = () => {};
+    transport.fetch.mockImplementation((input, init) => {
+      const method = init?.method ?? "GET";
+      const url = String(input);
+      if (method === "GET" && /\/spaces\/board\/session(\?|$)/.test(url)) {
+        return Promise.resolve(answer({ session_id: "conv_8", version: "v" }));
+      }
+      if (method === "PUT" && url.includes("/spaces/board/sessions/conv_8")) {
+        return new Promise((resolve) => {
+          answerLink = () => resolve(answer({ items: [] }));
+        });
+      }
+      return Promise.reject(new Error(`unexpected ${method} ${url}`));
+    });
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+    await waitFor(() => expect(sent("PUT", /\/spaces\/board\/sessions\/conv_8/)).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Navigate elsewhere" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    await act(async () => answerLink());
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board");
+  });
+
+  it("removes its navigation listener after the remembered-session check settles", async () => {
+    const subscribe = spaceNavigation.onSpaceNavigation;
+    const active = new Set<() => void>();
+    const spy = vi.spyOn(spaceNavigation, "onSpaceNavigation").mockImplementation((listener) => {
+      const unsubscribe = subscribe(listener);
+      active.add(unsubscribe);
+      return () => {
+        unsubscribe();
+        active.delete(unsubscribe);
+      };
+    });
+    onTestFinished(() => spy.mockRestore());
+    await openOnce();
+    await waitFor(() => expect(active.size).toBe(0));
+    let answerLookup: () => void = () => {};
+    serve(
+      () =>
+        new Promise((resolve) => {
+          answerLookup = () => resolve(answer(CONV_7_IS_ITS_SESSION));
+        }),
+    );
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+    await waitFor(() => expect(lookups()).toHaveLength(2));
+    expect(active.size).toBe(1);
+    await act(async () => answerLookup());
+    await waitFor(() => expect(active.size).toBe(0));
   });
 
   it("moves the viewer on when the session it went to at once is no longer the space's", async () => {
@@ -409,22 +662,6 @@ describe("a space's link", () => {
     fireEvent.click(screen.getByRole("link", { name: "Back to your spaces" }));
     expect(screen.getByLabelText("location")).toHaveTextContent("/space");
     expect(openSpaceFullScreen).not.toHaveBeenCalled();
-  });
-
-  it("offers Retry when opening it fails, and begins the opening screen again on Retry", async () => {
-    vi.mocked(getSpace).mockResolvedValue(BOARD);
-    vi.mocked(openSpaceFullScreen)
-      .mockRejectedValueOnce(new Error("Network error"))
-      .mockImplementationOnce(async (_space, go) => {
-        // Retry opens the space again, so the opening screen covers the session it moves to.
-        expect(useSpaceRailRequest.getState().opening).toMatchObject({ spaceId: "board" });
-        go("/c/conv_7");
-      });
-    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
-
-    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(openSpaceFullScreen).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
   });
 
   it("says a deleted or unshared space isn't available, without retrying, and offers Unpin", async () => {

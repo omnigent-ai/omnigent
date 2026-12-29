@@ -30,11 +30,10 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
 )
 from omnigent.factory.beta.watcher_health import (
-    STARTUP_LABEL_KEYS,
     WatcherHealth,
+    watcher_session_label_keys,
     watcher_session_usable,
 )
-from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -47,7 +46,6 @@ from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_wi
 from omnigent.server.scheduled.fire import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     check_continued_session,
-    continued_session_label_keys,
 )
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from omnigent.stores.host_store import HostStore
@@ -684,7 +682,7 @@ async def test_sql_store_statement_budget(rule_server: Any, db_uri: str, user: s
             assert shared["health"]["state"] == "needs_repair"
     assert batch_session_permissions(rule_server[4])
     # Past 18 and 36 sessions the label read takes another chunk (the 500-key IN limit).
-    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL, *STARTUP_LABEL_KEYS)
+    label_keys = watcher_session_label_keys()
     assert 500 // len(label_keys) == 18
     assert counts["list", 50] == counts["list", 1] + 2 * LABEL_CHUNK_STATEMENTS
     assert counts["item", 1] == counts["item", 50]
