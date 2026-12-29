@@ -7,7 +7,7 @@ owner before any Factory data is read. Shared visitors do not need their own opt
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
 from fastapi import Request
@@ -28,6 +28,7 @@ from omnigent.server.auth import (
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+from omnigent.server.schemas import SessionResponse
 from omnigent.stores import ConversationStore, PermissionStore
 from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 
@@ -178,6 +179,16 @@ class FactoryAccess:
     conversation_store: ConversationStore
     permission_store: PermissionStore | None
     announce_projects_changed: Callable[[str | None], None] | None = None
+    session_access: (
+        Callable[[str | None, list[Conversation]], tuple[dict[str, int | None], set[str]]] | None
+    ) = None
+    session_summaries: (
+        Callable[
+            [Request, list[Conversation], Mapping[str, int | None], set[str], str | None],
+            Awaitable[dict[str, SessionResponse]],
+        ]
+        | None
+    ) = None
 
 
 def _source_level_cap(request: Request, source_session_id: str) -> int | None:

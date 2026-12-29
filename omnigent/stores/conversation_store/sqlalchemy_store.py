@@ -5841,6 +5841,136 @@ class SqlAlchemyConversationStore(ConversationStore):
                         neighbors[item_id][direction].append(neighbor_id)
         return items, neighbors
 
+    def pending_input_snapshots(
+        self, startup_states: Mapping[str, str | None]
+    ) -> dict[str, tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]]:
+        """Read saved queues through bounded index seeks, omitting queues over the read cap."""
+        result: dict[
+            str, tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]
+        ] = {sid: ([], {}) for sid in startup_states}
+        delivery = self.saved_message_delivery_enabled
+        delivery_enabled = delivery is not None and delivery()
+        failed_status = encode_item_status("failed")
+        failures = []
+        # Each 20 queues shares one SELECT; failures add neighbor reads below.
+        for ids in batched(startup_states, 20):
+            parts = []
+            for sid in ids:
+                if delivery_enabled:
+                    queries = [
+                        _pending_input_status_query(sid, status, MAX_PENDING_INPUTS)
+                        for status in _waiting_input_status_codes(startup_states[sid])
+                    ]
+                    queries.append(
+                        _pending_input_status_query(
+                            sid, failed_status, MAX_STORED_PENDING_INPUTS + 1
+                        )
+                    )
+                    parts.extend(select(query.subquery()) for query in queries)
+                else:
+                    query = (
+                        select(SqlConversationItem)
+                        .where(
+                            SqlConversationItem.workspace_id == current_workspace_id(),
+                            SqlConversationItem.conversation_id == sid,
+                            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        )
+                        .order_by(SqlConversationItem.id)
+                    )
+                    if bounded_store_reads_enabled():
+                        query = query.limit(MAX_STORED_PENDING_INPUTS + 1)
+                    parts.append(select(query.subquery()))
+            with self._conv_session("pending_input_snapshots") as session:
+                rows = list(
+                    session.scalars(select(SqlConversationItem).from_statement(union_all(*parts)))
+                )
+            grouped: dict[str, list[SqlConversationItem]] = {sid: [] for sid in ids}
+            for row in rows:
+                grouped[row.conversation_id].append(row)
+            selected = []
+            for sid, queue in grouped.items():
+                queue.sort(key=lambda row: (row.position, row.id))
+                failed = [row for row in queue if row.status == failed_status]
+                if len(failed if delivery_enabled else queue) > MAX_STORED_PENDING_INPUTS and (
+                    delivery_enabled or bounded_store_reads_enabled()
+                ):
+                    result.pop(sid)
+                    _logger.warning("Could not read saved inputs (%s)", OmnigentError.__name__)
+                    continue
+                waiting = [row for row in queue if row.status != failed_status]
+                selected.extend(
+                    sorted(
+                        (waiting[:MAX_PENDING_INPUTS] if delivery_enabled else waiting) + failed,
+                        key=lambda row: (row.position, row.id),
+                    )
+                )
+                failures.extend(failed)
+            decoded = self._decode_item_data_batch([row.data for row in selected])
+            for row, data in zip(selected, decoded, strict=True):
+                result[row.conversation_id][0].append(_to_item(row, data))
+        # Failures share their anchor and bounded neighbor reads across sessions too.
+        for batch in batched(failures, 20):
+            with self._conv_session("pending_input_snapshot_neighbors") as session:
+                anchors = session.execute(
+                    select(
+                        SqlConversationItem.conversation_id,
+                        SqlConversationItem.id,
+                        SqlConversationItem.position,
+                    ).where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        tuple_(
+                            SqlConversationItem.conversation_id,
+                            SqlConversationItem.id,
+                            SqlConversationItem.created_at,
+                        ).in_([(row.conversation_id, row.id, row.created_at) for row in batch]),
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        SqlConversationItem.status == failed_status,
+                    )
+                ).all()
+                parts = []
+                for sid, item_id, position in anchors:
+                    result[sid][1][item_id] = ([], [])
+                    for direction in (0, 1):
+                        part = (
+                            select(
+                                literal(sid).label("session_id"),
+                                literal(item_id).label("anchor_id"),
+                                SqlConversationItem.id.label("neighbor_id"),
+                                literal(direction).label("direction"),
+                                SqlConversationItem.position.label("neighbor_position"),
+                            )
+                            .where(
+                                SqlConversationItem.workspace_id == current_workspace_id(),
+                                SqlConversationItem.conversation_id == sid,
+                                SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+                                SqlConversationItem.position < position
+                                if direction == 0
+                                else SqlConversationItem.position > position,
+                            )
+                            .order_by(
+                                SqlConversationItem.position.desc()
+                                if direction == 0
+                                else SqlConversationItem.position.asc()
+                            )
+                            .limit(20)
+                            .subquery()
+                        )
+                        parts.append(select(part))
+                if parts:
+                    combined = union_all(*parts).subquery()
+                    query = select(combined).order_by(
+                        combined.c.session_id,
+                        combined.c.anchor_id,
+                        combined.c.direction,
+                        case(
+                            (combined.c.direction == 0, -combined.c.neighbor_position),
+                            else_=combined.c.neighbor_position,
+                        ),
+                    )
+                    for sid, item_id, neighbor_id, direction, _position in session.execute(query):
+                        result[sid][1][item_id][direction].append(neighbor_id)
+        return result
+
     def retry_pending_inputs(self, conversation_id: str) -> int:
         def write(session: Session) -> int:
             self._lock_conversation(session, conversation_id)

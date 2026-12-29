@@ -3,13 +3,18 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // read under the viewer's own access reports it (unavailable when it can't be read),
 // and a way into its chat.
 
-import { useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon } from "lucide-react";
 import { awaitingStateCopy, SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { fetchConversationById, sessionReadSucceeded } from "@/hooks/useOpenSessionRow";
+import {
+  fetchConversationById,
+  seedSessionRow,
+  sessionReadSucceeded,
+} from "@/hooks/useOpenSessionRow";
+import { muteReadMarker } from "@/lib/sessionMute";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
 import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
@@ -36,6 +41,8 @@ import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
 
 /** How often an open ticket rereads session status while HTTP polling is active. */
 const SESSION_STATUS_REFRESH_MS = 30_000;
+// Roles may arrive first; let the linked roster seed their session queries before reading.
+const TicketSessionRowsReadyContext = createContext(true);
 const LEAD_INVOLVEMENT = "Coordinates work and handles questions";
 const ROLE_ROW_CLASS =
   "col-span-full grid min-w-0 grid-cols-subgrid items-center gap-y-0.5 rounded-lg px-2 py-2 text-sm";
@@ -62,14 +69,15 @@ export function rolesBySession(page: IdentityPage | undefined): Map<string, Proj
 
 /**
  * A session's row as the viewer can read it: null once a read finds it gone, undefined
- * until one succeeds. The cached list row only seeds it; a read under the viewer's
- * access still follows.
+ * until one succeeds. A list row seeds a stale query; an authorized roster snapshot
+ * stays fresh until the next status refresh.
  */
 export function useTicketSessionRow(sessionId: string | null) {
   const reducedPolling = useReducedUiPolling();
   const queryClient = useQueryClient();
   const connected = useSessionUpdatesConnected();
   const streamedIds = useContext(StreamedSessionIdsContext);
+  const rosterReady = useContext(TicketSessionRowsReadyContext);
   const query = useQuery({
     queryKey: ["conversation-backfill", sessionId],
     meta: { sessionUpdates: reducedPolling === true },
@@ -92,7 +100,7 @@ export function useTicketSessionRow(sessionId: string | null) {
         ? false
         : SESSION_STATUS_REFRESH_MS,
     retry: false,
-    enabled: sessionId !== null && reducedPolling !== undefined,
+    enabled: rosterReady && sessionId !== null && reducedPolling !== undefined,
   });
   return { query, denied: sessionDenied(query.data, query.error) };
 }
@@ -361,9 +369,21 @@ export function FactoryTicketRoles({
   onFocusReturned?: () => void;
 }) {
   const identities = useFactoryIdentities(projectId);
+  const queryClient = useQueryClient();
   const sessions = useInfiniteQuery({
     queryKey: [...factoryKeys.ticket(projectId, ticketId), "sessions"],
-    queryFn: ({ pageParam }) => listTicketSessions(projectId, ticketId, pageParam),
+    queryFn: async ({ pageParam, queryKey }) => {
+      const summaries = queryClient.getQueryData(queryKey) === undefined;
+      const startedAt = Date.now();
+      const marker = muteReadMarker();
+      const page = await listTicketSessions(projectId, ticketId, pageParam, summaries);
+      const receivedAt = Date.now();
+      for (const link of page.data) {
+        if (summaries && link.session)
+          seedSessionRow(queryClient, link.session, receivedAt, marker, startedAt);
+      }
+      return page;
+    },
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
   });
@@ -408,12 +428,14 @@ export function FactoryTicketRoles({
             className="col-span-full grid min-w-0 grid-cols-subgrid"
           >
             {card.sessionId !== null ? (
-              <SessionCard
-                card={{ ...card, sessionId: card.sessionId }}
-                askStatus={card.sessionId === askSessionId ? askStatus : null}
-                returnFocus={card.sessionId === returnFocusSessionId}
-                onFocusReturned={onFocusReturned}
-              />
+              <TicketSessionRowsReadyContext.Provider value={!sessions.isPending}>
+                <SessionCard
+                  card={{ ...card, sessionId: card.sessionId }}
+                  askStatus={card.sessionId === askSessionId ? askStatus : null}
+                  returnFocus={card.sessionId === returnFocusSessionId}
+                  onFocusReturned={onFocusReturned}
+                />
+              </TicketSessionRowsReadyContext.Provider>
             ) : (
               card.role && <UnboundRoleCard card={{ ...card, role: card.role }} />
             )}

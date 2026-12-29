@@ -6417,6 +6417,9 @@ def create_app(
             prefix="/v1",
             tags=["projects"],
         )
+    from omnigent.server.routes._sessions.orchestration import get_session_summaries
+    from omnigent.server.routes.sessions.routes_core import session_list_access
+
     # Mounted on every server; each Factory route answers 404 while Factory is gated off.
     factory_module.register(
         app,
@@ -6425,6 +6428,19 @@ def create_app(
             conversation_store=conversation_store,
             permission_store=permission_store,
             announce_projects_changed=announce_projects_changed,
+            session_access=partial(
+                session_list_access,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            ),
+            session_summaries=partial(
+                get_session_summaries,
+                conversation_store=conversation_store,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                liveness_lookup=_bulk_session_liveness,
+                runner_exit_reports=runner_exit_reports,
+            ),
         ),
     )
     # Each beta route answers 404 while Factory is off for the caller or the project.

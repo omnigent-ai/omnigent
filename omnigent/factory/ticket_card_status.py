@@ -6,11 +6,14 @@ Unavailable link totals are null, distinct from a known count of zero.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+
+from fastapi import Request
 
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ResolvedAccess
@@ -28,7 +31,12 @@ from omnigent.factory.stall import (
     untimed_wait_watched,
 )
 from omnigent.factory.ticket_store import CARD_AGENTS_TOTAL_MAX, CARD_SESSIONS_MAX, parse_id
-from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC, effective_admin
+from omnigent.server.auth import (
+    LEVEL_READ,
+    RESERVED_USER_PUBLIC,
+    effective_admin,
+    level_satisfies,
+)
 from omnigent.server.permissions import project_session_levels, resolved_allows
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY, runner_seen_is_fresh
 from omnigent.stores.conversation_store.activity_error import LATEST_ACTIVITY_ERROR_LABEL_KEY
@@ -193,14 +201,24 @@ class _NamedSessions:
     readable: set[str] = field(default_factory=set)
     names: dict[str, str] = field(default_factory=dict)
     roles: dict[str, str] = field(default_factory=dict)
+    levels: dict[str, int | None] = field(default_factory=dict)
+    owners: set[str] = field(default_factory=set)
 
 
 def _named_sessions(
-    factory: FactoryRuntime, caller: FactoryCaller, access: FactoryAccess, session_ids: list[str]
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    access: FactoryAccess,
+    session_ids: list[str],
+    *,
+    summaries: bool = False,
 ) -> _NamedSessions:
     """Read the sessions, which of them the caller can read, and those ones' names."""
     sessions = access.conversation_store.get_conversations(
-        session_ids, label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
+        session_ids,
+        label_keys=None
+        if summaries
+        else (LATEST_ACTIVITY_ERROR_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY),
     )
     eligible = [
         session
@@ -208,9 +226,21 @@ def _named_sessions(
         if session.parent_conversation_id is None
         and parse_id(session.project_id) == parse_id(caller.project.id)
     ]
-    readable = _readable(access, caller.principal_id, eligible)
+    levels: dict[str, int | None] = {}
+    owners: set[str] = set()
+    if summaries:
+        assert access.session_access is not None
+        levels, owners = access.session_access(caller.principal_id, eligible)
+        readable = {
+            session.id
+            for session in eligible
+            if access.permission_store is None
+            or level_satisfies(levels.get(session.id), LEVEL_READ)
+        }
+    else:
+        readable = _readable(access, caller.principal_id, eligible)
     if not readable:
-        return _NamedSessions(sessions, readable)
+        return _NamedSessions(sessions, readable, levels=levels, owners=owners)
     names: dict[str, str] = {}
     try:
         role_names = factory.identities.active_session_names(caller.project.id, list(readable))
@@ -232,7 +262,7 @@ def _named_sessions(
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         # Readable sessions keep their states and fall back to their titles.
         _logger.warning("Could not read linked session names (%s)", type(exc).__name__)
-        return _NamedSessions(sessions, readable)
+        return _NamedSessions(sessions, readable, levels=levels, owners=owners)
     names.update(role_names)
     # Only a role's current session carries its name, so only that one carries its id.
     roles = {
@@ -240,7 +270,7 @@ def _named_sessions(
         for session_id in role_names
         if (identity_id := sessions[session_id].labels.get(PROJECT_IDENTITY_LABEL_KEY))
     }
-    return _NamedSessions(sessions, readable, names, roles)
+    return _NamedSessions(sessions, readable, names, roles, levels, owners)
 
 
 def name_linked_sessions(
@@ -249,14 +279,17 @@ def name_linked_sessions(
     access: FactoryAccess,
     page: dict[str, Any],
 ) -> dict[str, Any]:
-    """Add the card's name and role id to each link; ones the caller can't read are redacted."""
-    rows = page["data"]
+    """Add the card's name and role id to each link; unreadable ones are redacted."""
     named = (
-        _named_sessions(factory, caller, access, [row["session_id"] for row in rows])
-        if rows
+        _named_sessions(factory, caller, access, [row["session_id"] for row in page["data"]])
+        if page["data"]
         else _NamedSessions()
     )
-    for row in rows:
+    return _apply_session_names(page, named)
+
+
+def _apply_session_names(page: dict[str, Any], named: _NamedSessions) -> dict[str, Any]:
+    for row in page["data"]:
         session_id = row["session_id"]
         readable = session_id in named.readable
         row["name"] = (
@@ -264,6 +297,43 @@ def name_linked_sessions(
         )
         row["identity_id"] = named.roles.get(session_id) if readable else None
         row["redacted"] = not readable
+    return page
+
+
+async def summarize_linked_sessions(
+    request: Request,
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    access: FactoryAccess,
+    page: dict[str, Any],
+) -> dict[str, Any]:
+    """Reuse the roster's bulk reads for the authorized session snapshots."""
+    named = (
+        await asyncio.to_thread(
+            _named_sessions,
+            factory,
+            caller,
+            access,
+            [row["session_id"] for row in page["data"]],
+            summaries=True,
+        )
+        if page["data"]
+        else _NamedSessions()
+    )
+    _apply_session_names(page, named)
+    if access.auth_provider is None:
+        named.owners.update(named.readable)
+    assert access.session_summaries is not None
+    snapshots = await access.session_summaries(
+        request,
+        [s for s in named.sessions.values() if s.id in named.readable],
+        named.levels,
+        named.owners,
+        caller.principal_id,
+    )
+    for row in page["data"]:
+        snapshot = snapshots.get(row["session_id"])
+        row["session"] = snapshot.model_dump(mode="json") if snapshot is not None else None
     return page
 
 

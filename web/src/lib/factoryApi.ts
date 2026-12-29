@@ -8,6 +8,7 @@ import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
 import { grantCovers, LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
+import type { SessionRowSnapshot } from "@/hooks/useOpenSessionRow";
 import type { Comment } from "@/hooks/useComments";
 import { observeFactoryRoleResource } from "./factoryRoleAccess";
 import { partitionProposals } from "./mandateProposals";
@@ -387,6 +388,7 @@ export interface TicketEvent {
 }
 
 export interface TicketSession {
+  session?: SessionRowSnapshot | null;
   session_id: string;
   involvement: string | null;
 }
@@ -1366,8 +1368,15 @@ export function listTicketSessions(
   projectId: string,
   ticketId: string,
   after: string | null = null,
+  summaries = false,
 ): Promise<Page<TicketSession>> {
-  return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
+  return request(
+    ticketPath(
+      projectId,
+      ticketId,
+      `/sessions${query({ after, limit: PAGE, names: summaries ? "true" : undefined, summaries: summaries ? "true" : undefined })}`,
+    ),
+  );
 }
 
 export interface TicketSignOffs {

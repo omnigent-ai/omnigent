@@ -1204,6 +1204,20 @@ class ManagedStartupInputs:
         )
         return any(item.status in ("in_progress", "incomplete") for item in items)
 
+    async def snapshot_many(
+        self, conversations: list[Conversation]
+    ) -> dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+        """Render a page's saved queues, omitting those the batch could not read."""
+        saved = await asyncio.to_thread(
+            self.conversations.pending_input_snapshots,
+            {conv.id: conv.labels.get(STARTUP_LABEL) for conv in conversations},
+        )
+        return {
+            conv.id: self._render_snapshot(conv.id, conv, *saved[conv.id])
+            for conv in conversations
+            if conv.id in saved
+        }
+
     async def snapshot(self, session_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """
         Render the session's saved inputs for its snapshot.
@@ -1220,11 +1234,20 @@ class ManagedStartupInputs:
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return [], []
-        queued: list[dict[str, Any]] = []
-        failed: list[dict[str, Any]] = []
         items, neighbor_ids = await asyncio.to_thread(
             self.conversations.pending_input_snapshot, session_id, conv.labels.get(STARTUP_LABEL)
         )
+        return self._render_snapshot(session_id, conv, items, neighbor_ids)
+
+    @staticmethod
+    def _render_snapshot(
+        session_id: str,
+        conv: Conversation,
+        items: list[ConversationItem],
+        neighbor_ids: dict[str, tuple[list[str], list[str]]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        queued: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
         for item in items:
             waiting = pending_input_is_waiting(item.status, conv.labels.get(STARTUP_LABEL))
             if not waiting and item.status != "failed":
