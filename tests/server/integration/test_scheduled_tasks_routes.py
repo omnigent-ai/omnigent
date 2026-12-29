@@ -67,6 +67,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    SCHEDULED_TASK_OUTCOME_LABEL_KEY,
     SCHEDULED_TASK_POLICIES_CLEARED,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
 )
@@ -8427,6 +8428,49 @@ async def test_changing_where_a_task_runs_starts_a_new_session(
     assert (moved.json()["session_mode"], moved.json()["session_id"]) == ("continue", None)
 
 
+async def test_a_run_its_agent_reports_shows_in_the_inbox_with_its_reason(auth_client, db_uri):
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    task_id = created.json()["id"]
+    session_id = _owned_session(db_uri)
+    url = f"/v1/sessions/{session_id}/scheduled-run-outcome"
+    body = {"outcome": "blocked", "reason": "No read access to the tracker"}
+    # Outside a running scheduled run nothing is recorded.
+    idle = await auth_client.post(url, json=body, headers=_headers())
+    assert idle.json() == {"recorded": False, "reason": "no_running_run"}
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    run_id = uuid.uuid4().hex
+    store.create_run(
+        run_id=run_id,
+        scheduled_task_id=task_id,
+        status="running",
+        scheduled_at=100,
+        conversation_id=session_id,
+    )
+    assert (
+        await auth_client.post(url, json=body, headers=_headers("bob@example.com"))
+    ).status_code in (403, 404)
+    for bad in ({**body, "reason": "two\nlines"}, {**body, "outcome": "done"}):
+        assert (await auth_client.post(url, json=bad, headers=_headers())).status_code == 422
+    recorded = await auth_client.post(url, json=body, headers=_headers())
+    assert recorded.json() == {"recorded": True, "run_id": run_id}
+    labels = SqlAlchemyConversationStore(db_uri).get_conversation(session_id).labels
+    assert labels[SCHEDULED_TASK_OUTCOME_LABEL_KEY] == f"{run_id} blocked {body['reason']}"
+    # The run's end saves it as the completion hook does; a session no longer hides it.
+    store.update_run(
+        run_id,
+        status="failed",
+        finished_at=101,
+        error=body["reason"],
+        error_code="agent_reported_blocked",
+    )
+    inbox = await auth_client.get("/v1/scheduled-tasks/inbox", headers=_headers())
+    assert [(item["run_id"], item["reason"]) for item in inbox.json()["data"]] == [
+        (run_id, body["reason"])
+    ]
+
+
 async def test_automation_inbox_owner_scope_and_cursor(auth_client, db_uri):
     created = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
@@ -8454,6 +8498,7 @@ async def test_automation_inbox_owner_scope_and_cursor(auth_client, db_uri):
                 "scheduled_at": 100,
                 "finished_at": 101,
                 "error_code": "host_offline",
+                "reason": None,
             }
         ],
         "next_cursor": None,

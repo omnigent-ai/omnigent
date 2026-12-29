@@ -830,7 +830,9 @@ export function InboxPage() {
     if (entry.kind === "automation") {
       const { item } = entry;
       const failure = describeRunFailure(item.errorCode, "failed");
-      const reason = failure.stage ? `${failure.stage} · ${failure.reason}` : failure.reason;
+      // A failure the agent reported shows the agent's own reason.
+      const detail = item.reason ?? failure.reason;
+      const reason = failure.stage ? `${failure.stage} · ${detail}` : detail;
       return (
         <InboxCard
           key={entry.key}

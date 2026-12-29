@@ -61,6 +61,7 @@ import httpx
 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.entities.scheduled_task import (
+    AGENT_REPORTED_REASON_MAX_CHARS,
     DEFAULT_AUTOMATION_PROJECT_NAME,
     create_uses_default_automation_project,
 )
@@ -117,6 +118,7 @@ from omnigent.tools.builtins.os_env import (
     SysOsShellTool,
     SysOsWriteTool,
 )
+from omnigent.tools.builtins.scheduled_run_report import SysScheduledRunReportTool
 from omnigent.tools.builtins.scheduled_tasks import (
     canonical_scheduled_task_id,
     reminder_name,
@@ -413,7 +415,9 @@ _SESSION_QUERY_TOOLS = frozenset(
     }
 )
 
-_SESSION_SELF_WRITE_TOOLS = frozenset({SysSessionRenameTool.name(), SysSessionCompactTool.name()})
+_SESSION_SELF_WRITE_TOOLS = frozenset(
+    {SysSessionRenameTool.name(), SysSessionCompactTool.name(), SysScheduledRunReportTool.name()}
+)
 # Project and session organizing proxy the sidebar's owner-gated REST endpoints.
 _PROJECT_TOOLS = frozenset(
     {
@@ -804,6 +808,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionGetInfoTool,
             SysSessionCompactTool,
             SysSessionRenameTool,
+            SysScheduledRunReportTool,
             SysSessionMessageTool,
             SysProjectListTool,
             SysSessionLinkPrTool,
@@ -8823,6 +8828,42 @@ async def _rename_current_session_via_rest(
     return json.dumps({"renamed": True, "title": updated_title, "reason": None})
 
 
+async def _report_scheduled_run_via_rest(
+    args: _JsonObject,
+    conversation_id: str | None,
+    server_client: httpx.AsyncClient | None,
+) -> str:
+    """Record the calling session's scheduled-run outcome through the server API."""
+    tool = SysScheduledRunReportTool.name()
+    if server_client is None or conversation_id is None:
+        return json.dumps({"error": f"{tool} requires server access and a session id"})
+    outcome, reason = args.get("outcome"), args.get("reason")
+    if outcome not in ("blocked", "failed"):
+        return json.dumps({"error": f"{tool} outcome must be 'blocked' or 'failed'"})
+    max_chars = AGENT_REPORTED_REASON_MAX_CHARS
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > max_chars:
+        return json.dumps({"error": f"{tool} requires a 'reason' of 1-{max_chars} characters"})
+    if "\n" in reason or "\r" in reason:
+        return json.dumps({"error": f"{tool} reason must be a single line"})
+    try:
+        response = await server_client.post(
+            f"{_session_url(conversation_id)}/scheduled-run-outcome",
+            json={"outcome": outcome, "reason": reason},
+            timeout=30.0,
+        )
+    except httpx.HTTPError as exc:
+        return json.dumps({"error": f"{tool} failed: {exc}"})
+    if response.status_code >= 400:
+        return json.dumps(
+            {"error": f"{tool} returned {response.status_code}", "detail": response.text[:200]}
+        )
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        return json.dumps({"error": f"{tool} returned invalid JSON: {exc}"})
+    return json.dumps(payload)
+
+
 async def _collect_sub_agents(
     conversation_id: str,
     server_client: httpx.AsyncClient,
@@ -9724,6 +9765,8 @@ async def execute_tool(
                 conversation_id,
                 server_client,
             )
+        elif tool_name == SysScheduledRunReportTool.name():
+            output = await _report_scheduled_run_via_rest(args, conversation_id, server_client)
         elif tool_name in _SESSION_QUERY_TOOLS:
             output = await _execute_session_query_tool(
                 tool_name,
