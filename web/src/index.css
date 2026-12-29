@@ -1319,12 +1319,6 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
   }
 }
 
-/* Snap target for the "Worked for" fold row (scrollIntoView block:"start").
- * Keep it below the overlaid glass header after programmatic navigation. */
-.turn-fold-row {
-  scroll-margin-top: 88px;
-}
-
 /* Turn rail's edges dissolve so it's clear the ticks scroll past both ends.
  * Short symmetric ramps since the ticks are small and evenly spaced. The ramp
  * width comes from --turn-rail-fade, set inline from TurnRail's FADE constant
@@ -1834,10 +1828,6 @@ html[data-electron-mac] .breadcrumb-folder {
     );
   }
 
-  [data-ios-native] .turn-fold-row {
-    scroll-margin-top: calc(88px + var(--omnigent-inset-top));
-  }
-
   /* Android: the floating server-switcher pill sits at the top. Start the
      fade at the pill bottom (safe-top + margin + height) so content scrolls
      smoothly into view below it. */
@@ -2171,7 +2161,8 @@ body {
 /* The virtualized transcript holds its own read position across history
  * prepends, row re-measures and changes above the list (Transcript.tsx), so
  * native anchoring would double-count each of them. */
-[data-virtualized-transcript] {
+[data-virtualized-transcript],
+[data-expanding-trace] {
   overflow-anchor: none;
 }
 
@@ -3331,18 +3322,36 @@ body {
     opacity: 0;
   }
 }
+@keyframes tool-row-enter {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+@keyframes tool-row-leave {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(-100%);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tool-row-entering {
+    animation: tool-row-enter 200ms ease-out;
+  }
+  .tool-row-leaving {
+    animation: tool-row-leave 200ms ease-out forwards;
+  }
+}
+
 .turn-fold-content {
   overflow: hidden;
 }
 .turn-fold-content[data-state="open"] {
   animation: turn-fold-expand 200ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-/* User-click expands open at full height in one frame: the animation
-   starts at height 0, so the snap-to-top that accompanies a user expand
-   would clamp against a scroller that has no room yet, then lose the
-   200ms growth to the stick-to-bottom pin / scroll anchoring. */
-.turn-fold-content-instant[data-state="open"] {
-  animation: none;
 }
 .turn-fold-content[data-state="closed"] {
   animation: turn-fold-collapse 200ms cubic-bezier(0.4, 0, 0.2, 1);
