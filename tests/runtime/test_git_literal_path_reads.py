@@ -80,8 +80,8 @@ def _session_runner(
     )
 
 
-def test_forged_names_read_nothing_from_other_refs(repo: Path) -> None:
-    # The base behavior this guards against: git itself prints the secret branch's diff.
+def test_revision_like_names_match_no_tree_entry(repo: Path) -> None:
+    # Fixture check: plain ``git show`` parses this name as a revision, not a path.
     assert (
         _SECRET.strip()
         in subprocess.run(
