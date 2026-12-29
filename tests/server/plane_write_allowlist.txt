@@ -646,6 +646,7 @@ worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.convers
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.update_conversation_with_changes.update_metadata | omnigent_conversation_metadata[project_id]
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.file_store.sqlalchemy_store:SqlAlchemyFileStore.create.write | files
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.file_store.sqlalchemy_store:_delete_rows_returning_orphans | files
+worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._apply_failure_backoff | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._purge_deleted_task_page.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._record_due_occurrence.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._refresh_schedule | scheduled_tasks
