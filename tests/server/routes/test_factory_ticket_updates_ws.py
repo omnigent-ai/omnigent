@@ -174,6 +174,7 @@ def test_off_and_no_ticket_watch_do_not_read_factory(
         info = client.get("/v1/info").json()
         assert info["ticket_activity_push"] is enabled
         assert info["factory_project_updates"] is enabled
+        assert info["factory_project_settings_changes"] is enabled
         with recorded_statements(db_uri) as statements:
             with client.websocket_connect("/v1/sessions/updates", headers=AS_ALICE) as socket:
                 message: dict[str, Any] = {"type": "watch", "session_ids": []}
@@ -280,6 +281,48 @@ def test_deployment_rescan_interval_paces_remote_reads_but_not_heartbeats(
                     deadline=time.monotonic() + 5,
                 )
                 assert frame["type"] == "heartbeat"
+
+
+@pytest.mark.parametrize(
+    "interval, factor, until_heartbeat, wait",
+    [(4, 1, 30, 4), (4, 4, 30, 16), (4, 8, 30, 30), (4, 8, 2, 4), (60, 8, 30, 60)],
+    ids=["first", "doubled", "heartbeat-cap", "never-below-interval", "slow-deployment"],
+)
+def test_an_idle_rescan_waits_longer_up_to_the_heartbeat(
+    interval: float, factor: int, until_heartbeat: float, wait: float
+) -> None:
+    assert ticket_updates._rescan_wait_s(interval, factor, until_heartbeat) == wait
+
+
+def test_an_idle_socket_backs_off_its_rescan_and_still_sees_remote_writes(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The production 4 s : 30 s ratio, scaled down.
+    monkeypatch.setattr(ticket_updates, "RESCAN_INTERVAL_S", 0.05)
+    monkeypatch.setattr(ticket_updates, "HEARTBEAT_INTERVAL_S", 0.4)
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    store = type(app.state.factory.tickets)
+    reads: list[float] = []
+    newest_positions = store.newest_positions
+
+    def read(self: Any, project_id: str, ticket_ids: Any) -> Any:
+        reads.append(time.monotonic())
+        return newest_positions(self, project_id, ticket_ids)
+
+    monkeypatch.setattr(store, "newest_positions", read)
+    socket, initial = _watching(client, project, ticket)
+    try:
+        reads.clear()
+        for _ in range(6):
+            _recv_until(socket, {"heartbeat"}, max_frames=30, deadline=time.monotonic() + 5)
+        # About one read per heartbeat once backed off; a fixed 0.05 s rescan reads ~48 times.
+        assert len(reads) <= 14, len(reads)
+        _remote_comment(db_uri, project, ticket)
+        changed = _next_ticket(socket, deadline=time.monotonic() + 2)
+        assert changed == {**initial, "position": initial["position"] + 1}
+    finally:
+        socket.__exit__(None, None, None)
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -633,7 +676,7 @@ async def test_the_sweep_reads_each_project_once_for_every_open_socket(
         actor_user_id=ALICE,
         changes={
             "work_rules": {
-                "format": 2,
+                "format": 3,
                 "kinds": [],
                 "approvals": [
                     {"name": "Review", "when": [{}], "approvers": {"roles": ["editor"]}}

@@ -1,7 +1,12 @@
-// Guards when a Lead's newest reply leaves a question open for the owner.
+// Guards when a Lead's newest reply leaves a question open for the owner, and which of its
+// Factory blocks the chat can pin.
 import { describe, expect, it } from "vitest";
 import { type AnyBlock, type BlockContext, LIVE_ITEM_PREFIX } from "./blocks";
-import { openFactoryQuestion, openFactoryQuestionReply } from "./factoryReply";
+import {
+  newestReplyItemFences,
+  openFactoryQuestion,
+  openFactoryQuestionReply,
+} from "./factoryReply";
 
 const ctx: BlockContext = {
   agent: null,
@@ -116,5 +121,39 @@ describe("openFactoryQuestionReply", () => {
     const other = `${ask("Who reviews?")}\n${ask("Who is it for?")}`;
     expect(openFactoryQuestionReply([user("Go"), text(twice)], 0)?.repeatsQuestion).toBe(true);
     expect(openFactoryQuestionReply([user("Go"), text(other)], 0)?.repeatsQuestion).toBe(false);
+  });
+});
+
+describe("newestReplyItemFences", () => {
+  const at = (itemId: string) => ({ ctx: { ...ctx, itemId } });
+
+  it("pairs the newest reply's blocks with their text items, leaving out text without one", () => {
+    const blocks = [
+      text(TEAM, at("earlier")),
+      user("Go"),
+      text(TEAM, at("t1")),
+      toolGroup,
+      text(ask("Ship it?"), at("t2")),
+      text(TEAM),
+    ];
+    expect(newestReplyItemFences(blocks).map(({ itemId, fence }) => [itemId, fence.kind])).toEqual([
+      ["t1", "team"],
+      ["t2", "question"],
+    ]);
+  });
+
+  it("starts the newest reply after a shell command, as the transcript does", () => {
+    const command: AnyBlock = {
+      type: "terminal_command",
+      ctx,
+      kind: "input",
+      input: "git status",
+      stdout: null,
+      stderr: null,
+    };
+    const blocks = [user("Go"), text(TEAM, at("t1")), command];
+    expect(newestReplyItemFences(blocks)).toEqual([]);
+    const after = [...blocks, text(ask("Ship it?"), at("t2"))];
+    expect(newestReplyItemFences(after).map(({ itemId }) => itemId)).toEqual(["t2"]);
   });
 });

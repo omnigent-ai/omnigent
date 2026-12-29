@@ -92,6 +92,30 @@ def _tickets_in(tickets: SqlAlchemyProjectTicketStore, project_id: str, stage: s
     return sorted(ticket.id for ticket in tickets.list_tickets(project_id, stage_id=stage).items)
 
 
+def test_home_space_mismatch_preserves_the_stored_link(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    settings.update(project_id, actor_user_id=OWNER, changes={"home_space_id": "ops_2"})
+    conflict = None
+    try:
+        settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"home_space_id": None},
+            expected_home_space_id="overview_1",
+        )
+    except OmnigentError as error:
+        conflict = error
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None
+    assert factory_settings(stored.config).get("home_space_id") == "ops_2"
+    assert conflict is not None and conflict.code == ErrorCode.CONFLICT
+    assert conflict.details == {"home_space_id": "ops_2"}
+
+
 def test_a_ticket_with_a_full_history_still_moves_when_its_stage_is_removed(
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,
@@ -990,6 +1014,7 @@ def test_work_rules_settings_validation_grid(
     projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
 ) -> None:
     from omnigent.factory.work_rules import (
+        OWNER_CONFIRMATION_KEY,
         TicketKindChange,
         default_work_rules,
         project_work_rules,
@@ -1004,7 +1029,7 @@ def test_work_rules_settings_validation_grid(
     original = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
     assert original is not None
     assert project_work_rules(factory_settings(original.config)) == default_work_rules()
-    assert default_work_rules().document() == {"format": 2, "kinds": [], "approvals": []}
+    assert default_work_rules().document() == {"format": 3, "kinds": [], "approvals": []}
     template = software_template().document()
     boundary = [{"id": f"kind_{i}", "name": str(i)} for i in range(32)]
     assert len(validate_work_rules({**template, "kinds": boundary, "approvals": []}).kinds) == 32
@@ -1012,9 +1037,12 @@ def test_work_rules_settings_validation_grid(
         {"format": 99},
         {"kinds": []},
         {"kinds": [*boundary, boundary[0]], "approvals": []},
-        {"kinds": [{"id": "Feature", "name": "Feature"}]},
-        {"kinds": [{"id": "feature", "name": " "}]},
-        {"kinds": [{"id": "feature", "name": "Feature", "start": {"instructions": "é" * 257}}]},
+        {"kinds": [{"id": "Feature", "name": "Feature"}], "approvals": []},
+        {"kinds": [{"id": "feature", "name": " "}], "approvals": []},
+        {
+            "kinds": [{"id": "feature", "name": "Feature", "start": {"instructions": "é" * 257}}],
+            "approvals": [],
+        },
         {
             "kinds": [{**kind, "start": {"instructions": "x" * 512}} for kind in boundary],
             "approvals": [],
@@ -1022,7 +1050,7 @@ def test_work_rules_settings_validation_grid(
         {
             "approvals": [
                 {
-                    "key": "approved",
+                    "id": "approved",
                     "name": "Review",
                     "when": [{"no_kind": True, "kinds": ["feature"]}],
                 }
@@ -1031,6 +1059,14 @@ def test_work_rules_settings_validation_grid(
     ):
         with pytest.raises(OmnigentError):
             validate_work_rules({**template, **invalid})
+    with pytest.raises(OmnigentError, match="Reload work rules before saving") as refused:
+        settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": template})
+    assert refused.value.code == ErrorCode.CONFLICT
+    unchanged = projects.get(project_id, user_id=OWNER)
+    assert (
+        unchanged
+        and project_work_rules(factory_settings(unchanged.config)) == default_work_rules()
+    )
     saved = settings.update(
         project_id,
         actor_user_id=OWNER,
@@ -1038,6 +1074,19 @@ def test_work_rules_settings_validation_grid(
         expected_config='"' + work_rules_fingerprint({}) + '"',
     )
     assert saved and project_work_rules(factory_settings(saved.config)) == software_template()
+    for stage_id in ("missing", "done"):
+        invalid_stage = {
+            **template,
+            "approvals": [
+                {
+                    "id": "approved",
+                    "name": "Review",
+                    "when": [{"stages": [stage_id]}],
+                }
+            ],
+        }
+        with pytest.raises(OmnigentError, match="non-end stages"):
+            store_work_rules({}, invalid_stage)
     stored = {"work_rules": template}
     with pytest.raises(OmnigentError, match="Product approval"):
         store_work_rules(stored, TicketKindChange(action="remove", value="feature"))
@@ -1077,11 +1126,15 @@ def test_work_rules_settings_validation_grid(
     assert configured["work_rules"]["approvals"] == before["approvals"]
     for key in ("bug", "brief"):
         assert pending_sign_offs(
-            [{"key": "kind", "value": key}], requested_by=MANAGER, owner=OWNER, settings=configured
+            [{"key": "kind", "value": key}],
+            requested_by=MANAGER,
+            owner=OWNER,
+            stage_id="open",
+            settings=configured,
         ) == ["owner-ok"]
     configured = {"work_rules": {"format": 1, "kinds": saved_profiles}, "work_rules_approvals": []}
     explicit = project_work_rules(configured).document()
-    assert explicit and explicit["approvals"][0]["required"]
+    assert explicit and explicit["approvals"][0]["id"]
     store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
     assert configured["work_rules"]["approvals"] == explicit["approvals"]
     # A full saved list still has room for the converted owner requirement.
@@ -1089,6 +1142,7 @@ def test_work_rules_settings_validation_grid(
         {
             "key": f"{index:032x}",
             "name": f"Review {index}" if index else "Project owner confirmation",
+            "required": True,
             "when": [{}],
         }
         for index in range(20)
@@ -1099,28 +1153,38 @@ def test_work_rules_settings_validation_grid(
     }
     converted = project_work_rules(configured).document()
     assert converted
-    assert [rule["key"] for rule in converted["approvals"][:-1]] == [rule["key"] for rule in full]
+    assert [rule["id"] for rule in converted["approvals"][:-1]] == [rule["key"] for rule in full]
     confirmation = converted["approvals"][-1]
-    assert confirmation["required"] and confirmation["enabled"]
+    assert confirmation["id"]
     assert "bug" in confirmation["when"][0]["kinds"]
     store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
     assert configured["work_rules"]["approvals"] == converted["approvals"]
     with pytest.raises(OmnigentError):
         validate_work_rules(
-            {**template, "approvals": [*full, {"key": "approved", "name": "Extra", "when": [{}]}]}
+            {
+                **template,
+                "approvals": [
+                    {"id": rule["key"], "name": rule["name"], "when": rule["when"]}
+                    for rule in full
+                ]
+                + [{"id": "approved", "name": "Extra", "when": [{}]}],
+            }
         )
-    # The old 11,967-character list fits, but extending owner-ok would overflow it.
+    # New owner restrictions stay separate when merging would overflow the registry.
     for index, rule in enumerate(full):
         rule.update(name=f"{index}" + "é" * 77, required=True)
     full[0]["key"] = "owner-ok"
+    for rule in full[1:3]:
+        rule["when"] = [{} for _ in range(8)]
     configured = {
         "work_rules": {"format": 1, "kinds": saved_profiles},
         "work_rules_approvals": full,
     }
     store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
     approvals = configured["work_rules"]["approvals"]
-    assert approvals[0]["key"] == "owner-ok" and len(approvals[0]["when"]) == 1
-    assert approvals[-1]["key"] == confirmation["key"]
+    assert approvals[0]["id"] == "owner-ok" and len(approvals[0]["when"]) == 1
+    assert len(approvals) == 21 and approvals[-1]["id"] == OWNER_CONFIRMATION_KEY
+    assert "bug" in approvals[-1]["when"][0]["kinds"]
     # A saved registry must not lose explicit decisions or acquire fresh defaults.
     previous = {
         "work_rules": {
@@ -1161,7 +1225,7 @@ def test_work_rules_settings_validation_grid(
         }
     ]
     reopened = project_work_rules(previous).document()
-    assert reopened and not reopened["approvals"][0]["enabled"]
+    assert reopened and not reopened["approvals"]
     assert [item["id"] for item in reopened["kinds"]] == ["feature", "brief"]
     store_work_rules(previous, reopened)
     assert project_work_rules(previous).document() == reopened

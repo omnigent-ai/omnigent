@@ -25,8 +25,12 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
-from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+from omnigent.server.scheduled.schedule import (
+    DEFERRED_START_DEADLINE_S,
+    next_scheduled_time,
+    timer_rule,
+)
+from omnigent.stores.scheduled_task_store import LatestRunSummary, ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
     SqlAlchemyScheduledTaskStore,
     SqlScheduledTask,
@@ -2002,6 +2006,7 @@ def test_list_latest_run_status_work_stays_flat_as_run_history_grows(
         scheduled_task_id=task.id,
         status="failed",
         scheduled_at=10_000,
+        error_code="host_offline",
     )
 
     def measure() -> tuple[int, str]:
@@ -2014,8 +2019,9 @@ def test_list_latest_run_status_work_stays_flat_as_run_history_grows(
 
         event.listen(store._engine, "before_cursor_execute", capture)
         try:
-            assert store.list_latest_run_status_for_tasks([task.id, idle.id]) == {
-                task.id: "failed"
+            # The error code comes from the same statement as the status.
+            assert store.list_latest_runs_for_tasks([task.id, idle.id]) == {
+                task.id: LatestRunSummary(status="failed", error_code="host_offline")
             }
         finally:
             event.remove(store._engine, "before_cursor_execute", capture)
@@ -2781,8 +2787,9 @@ def _failed_claim(
     retryable: bool = True,
     after: int = 30,
     error_code: str = "host_offline",
+    status: str = "failed",
 ):
-    """Claim *task*'s due occurrence and fail its startup *after* seconds later."""
+    """Claim *task*'s due occurrence and fail (or skip) its startup *after* seconds later."""
     now = task.next_run_at
     run = store.claim_scheduled_run(
         task, now=now, next_run_at=now + 3600, host_id=task.host_id, lease_seconds=after + 90
@@ -2790,7 +2797,7 @@ def _failed_claim(
     return store.transition_starting_run(
         run,
         now=lambda: now + after,
-        status="failed",
+        status=status,
         error_code=error_code,
         retryable=retryable,
     )
@@ -3106,6 +3113,153 @@ def test_the_next_occurrence_supersedes_a_pending_retry(
     )
 
 
+@pytest.mark.parametrize("retryable", [True, False])
+def test_a_startup_skipped_for_an_offline_host_is_retried_and_stays_the_latest_run(
+    store: SqlAlchemyScheduledTaskStore, retryable: bool
+) -> None:
+    task = store.update(_due_task(store).id, max_retries=1)
+    _failed_claim(store, task, status="skipped", retryable=retryable)
+
+    retries = _pending_retries(store, task.id)
+    assert [retry.trigger_key for retry in retries] == (
+        [f"retry:1:schedule:{task.next_run_at}"] if retryable else []
+    )
+    # Turning retries off drops the waiting one; the skip it followed is the latest run.
+    store.update(task.id, max_retries=0)
+    assert store.list_latest_runs_for_tasks([task.id]) == {
+        task.id: LatestRunSummary(status="skipped", error_code="host_offline")
+    }
+    assert store.list_inbox_failures(owner_user_id=None)[0] == []
+
+
+def test_an_offline_skipped_retry_stays_the_latest_run_once_a_later_retry_is_paused(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A retry skipped for an offline host stays the latest run once a later retry is paused."""
+    task = store.update(_due_task(store).id, max_retries=2)
+    _failed_claim(store, task, error_code="launch_failed")
+    [offline_retry] = _pending_retries(store, task.id)
+    _, claimed = store.claim_pending_run(
+        offline_retry, now=offline_retry.scheduled_at, lease_seconds=120
+    )
+    store.transition_starting_run(
+        claimed,
+        now=lambda: offline_retry.scheduled_at + 5,
+        status="skipped",
+        error_code="host_offline",
+        retryable=True,
+    )
+    [paused_retry] = _pending_retries(store, task.id)
+
+    store.update(task.id, state="paused")
+
+    assert store.get_run(paused_retry.id).error_code == "task_paused"
+    assert store.list_latest_runs_for_tasks([task.id]) == {
+        task.id: LatestRunSummary(status="skipped", error_code="host_offline")
+    }
+    assert store.list_inbox_failures(owner_user_id=None)[0] == []
+
+
+@pytest.mark.parametrize(
+    ("newer_skipped_retries", "expected"),
+    [
+        # Still among the newest 20 skipped retries, so the offline skip is the latest run.
+        (
+            19,
+            LatestRunSummary(status="skipped", error_code="host_offline"),
+        ),
+        # Past the 20-retry lookback, so the latest run is the failure the skip retried.
+        (
+            20,
+            LatestRunSummary(status="failed", error_code="launch_failed"),
+        ),
+    ],
+)
+def test_an_offline_skip_is_found_only_within_the_retry_lookback(
+    store: SqlAlchemyScheduledTaskStore,
+    newer_skipped_retries: int,
+    expected: LatestRunSummary,
+) -> None:
+    """The latest-run reads search only the task's newest skipped retries for an offline skip."""
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import (
+        encode_scheduled_task_run_status,
+        encode_scheduled_task_run_trigger_kind,
+    )
+
+    task = store.update(_due_task(store).id, max_retries=1)
+    _failed_claim(store, task, error_code="launch_failed")
+    [offline_retry] = _pending_retries(store, task.id)
+    _, claimed = store.claim_pending_run(
+        offline_retry, now=offline_retry.scheduled_at, lease_seconds=120
+    )
+    store.transition_starting_run(
+        claimed,
+        now=lambda: offline_retry.scheduled_at + 5,
+        status="skipped",
+        error_code="host_offline",
+        retryable=True,
+    )
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlScheduledTaskRun),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "id": _uid(f"newer_paused_retry_{index}"),
+                    "scheduled_task_id": task.id,
+                    "status": encode_scheduled_task_run_status("skipped"),
+                    "trigger_kind": encode_scheduled_task_run_trigger_kind("retry"),
+                    "error_code": "task_paused",
+                    "scheduled_at": offline_retry.scheduled_at + 10 + index,
+                }
+                for index in range(newer_skipped_retries)
+            ],
+        )
+
+    assert store.list_latest_runs_for_tasks([task.id]) == {task.id: expected}
+
+
+def _offline_retried_task(store: SqlAlchemyScheduledTaskStore, seed: str):
+    """A task whose run and its one retry were both skipped while its host was offline."""
+    task = store.update(_due_task(store, seed).id, max_retries=1)
+    _failed_claim(store, task, status="skipped")
+    [retry] = _pending_retries(store, task.id)
+    _, claimed = store.claim_pending_run(retry, now=retry.scheduled_at, lease_seconds=120)
+    store.transition_starting_run(
+        claimed,
+        now=lambda: retry.scheduled_at + 5,
+        status="skipped",
+        error_code="host_offline",
+        retryable=True,
+    )
+    assert _pending_retries(store, task.id) == []
+    return task
+
+
+def test_latest_run_reads_stay_flat_while_hosts_stay_offline(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A retry skipped for an offline host is the latest run, so it needs no extra reads."""
+
+    def run_reads(tasks) -> int:
+        with recorded_statements(engines=[store._engine]) as statements:
+            latest = store.list_latest_runs_for_tasks([task.id for task in tasks])
+            failures = store.list_inbox_failures(owner_user_id=None)[0]
+        assert latest == {
+            task.id: LatestRunSummary(status="skipped", error_code="host_offline")
+            for task in tasks
+        }
+        assert failures == []
+        return len([sql for sql in statements if "scheduled_task_runs" in sql])
+
+    tasks = [_offline_retried_task(store, "offline_0")]
+    assert run_reads(tasks) == 2
+    tasks += [_offline_retried_task(store, f"offline_{index}") for index in range(1, 5)]
+    # One latest-run read and one Inbox read, however many tasks are offline.
+    assert run_reads(tasks) == 2
+
+
 @pytest.mark.parametrize(
     ("edit", "error_code"),
     [
@@ -3322,17 +3476,18 @@ def test_retry_bookkeeping_seeks_the_runs_it_needs_and_no_others(
     assert kinds == {"newest", "later", "waiting"}
 
     # Behind a retry that never started, the latest-run lookups seek the newest run of
-    # every other status and kind instead of reading back through the history.
+    # every other status and kind, and of an offline-skipped retry, not the history.
     store.update(task.id, max_retries=0)
     reads = _bounded_run_reads(store, lambda: store.list_inbox_failures(owner_user_id=None))
     [(statement, plan)] = [read for read in reads if "UNION ALL" in read[0]]
-    assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) == 23
+    # The offline-skipped retries add one LIMIT, their lookback.
+    assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 1 == 24
     if plan:
         seek = (
             "SEARCH scheduled_task_runs USING INDEX ix_scheduled_task_runs_task_status "
             "(workspace_id=? AND scheduled_task_id=? AND status=? AND trigger_kind=?)"
         )
-        assert plan.count(seek) == len(_LATEST_RUN_CLASSES), plan
+        assert plan.count(seek) == len(_LATEST_RUN_CLASSES) + 1, plan
         assert "SCAN scheduled_task_runs" not in plan and "TEMP B-TREE" not in plan, plan
 
 
@@ -4755,7 +4910,7 @@ def test_inbox_failures_reuse_batched_newest_runs_for_skipped_retries(
     assert reads[0][0].count("LIMIT") == len(tasks)
     _assert_seeks(reads[0][1], "ix_scheduled_task_runs_scheduled_task_id", "scheduled_task_id=?")
     for statement, plan in reads[1:]:
-        assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES)
+        assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 1
         _assert_seeks(
             plan,
             "ix_scheduled_task_runs_task_status",
@@ -4881,6 +5036,7 @@ def _timer(
     repeat: bool = False,
     interval: int = 60,
     first_run_at: int = _TIMER_FIRST_RUN,
+    host_id: str | None = None,
 ):
     """Save a ``sys_timer_set`` timer whose first firing is *first_run_at*, as its route does."""
     store.configure_dispatch(True)
@@ -4894,6 +5050,7 @@ def _timer(
         timezone="UTC",
         session_mode="continue",
         session_id=_uid("conv"),
+        host_id=host_id,
         first_run_at=first_run_at,
         kind="timer",
         schedule_anchor=first_run_at - interval,
@@ -4982,6 +5139,110 @@ def test_a_timer_firing_is_handed_back_only_under_its_live_lease(
         new_host,
         _TIMER_FIRST_RUN + 1,
     )
+
+
+@pytest.mark.parametrize(
+    ("due_at", "expected_next_run_at"),
+    [(_TIMER_FIRST_RUN + 30, _TIMER_FIRST_RUN + 30), (None, _TIMER_FIRST_RUN + 1)],
+    ids=["given_due_time", "default_due_time"],
+)
+def test_a_timer_firing_can_be_handed_back_to_the_workspace_route(
+    store: SqlAlchemyScheduledTaskStore, due_at: int | None, expected_next_run_at: int
+) -> None:
+    """A firing goes back to the workspace's default route (no host), due at *due_at*."""
+    task = _timer(store, "workspace-route", host_id=_uid("sandbox-host"))
+    run = _claim_timer(store, task)
+    assert run is not None
+    handed = store.hand_back_timer_firing(
+        run, now=lambda: _TIMER_FIRST_RUN, host_id=None, due_at=due_at
+    )
+    assert handed is not None
+    assert (handed.status, handed.error_code) == ("skipped", "timer_host_moved")
+    reopened = store.get(task.id)
+    assert (reopened.state, reopened.host_id, reopened.next_run_at) == (
+        "active",
+        None,
+        expected_next_run_at,
+    )
+
+
+def test_a_timer_firing_is_deferred_only_under_its_live_lease(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _timer(store, "unreachable-owner")
+    run = _claim_timer(store, task)
+    assert run is not None and run.lease_expires_at is not None
+    claimed = store.get(task.id)
+    retry_at = _TIMER_FIRST_RUN + 120
+    deferral = {
+        "retry_at": retry_at,
+        "deadline": _TIMER_FIRST_RUN + DEFERRED_START_DEADLINE_S,
+        "error": "Could not act as the timer's owner.",
+        "error_code": "owner_identity_unavailable",
+    }
+    # Once the lease ran out, recovery owns the run, so a late deferral changes nothing.
+    expired = run.lease_expires_at
+    assert store.defer_timer_firing(run, now=lambda: expired, **deferral) is None
+    assert store.get(task.id) == claimed
+    assert [stored.status for stored in store.list_runs(task.id)[0]] == ["starting"]
+    deferred = store.defer_timer_firing(run, now=lambda: _TIMER_FIRST_RUN, **deferral)
+    assert deferred is not None
+    assert (deferred.status, deferred.error_code) == ("skipped", "owner_identity_unavailable")
+    # The one-shot keeps its host and is due again at the retry time.
+    reopened = store.get(task.id)
+    assert (reopened.state, reopened.host_id, reopened.next_run_at) == (
+        "active",
+        claimed.host_id,
+        retry_at,
+    )
+    # The firing is already deferred, so a second deferral finds nothing to change.
+    assert store.defer_timer_firing(run, now=lambda: _TIMER_FIRST_RUN, **deferral) is None
+
+
+def test_a_deferred_timer_is_due_at_least_a_second_after_the_commit(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _timer(store, "past-retry")
+    run = _claim_timer(store, task)
+    assert run is not None
+    claimed = store.get(task.id)
+    deferral = {
+        "retry_at": _TIMER_FIRST_RUN + 30,
+        "deadline": _TIMER_FIRST_RUN + 60,
+        "error": "Could not act as the timer's owner.",
+        "error_code": "owner_identity_unavailable",
+    }
+    # The retry was chosen within the deadline, but by the commit the clock reached it, and
+    # a second later is past it: nothing is written, and the run is left to fail.
+    kept = store.defer_timer_firing(run, now=lambda: _TIMER_FIRST_RUN + 60, **deferral)
+    assert kept is not None and kept.status == "starting"
+    assert store.get(task.id) == claimed
+    assert [stored.status for stored in store.list_runs(task.id)[0]] == ["starting"]
+    # Committed sooner, a retry time already past still gets its own trigger key, a second
+    # after the commit.
+    deferred = store.defer_timer_firing(run, now=lambda: _TIMER_FIRST_RUN + 45, **deferral)
+    assert deferred is not None and deferred.status == "skipped"
+    assert store.get(task.id).next_run_at == _TIMER_FIRST_RUN + 46
+
+
+def test_a_timer_cancelled_before_its_deferred_firing_stays_removed(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _timer(store, "cancelled-owner")
+    run = _claim_timer(store, task)
+    assert run is not None
+    store.delete(task.id)
+    deferred = store.defer_timer_firing(
+        run,
+        now=lambda: _TIMER_FIRST_RUN,
+        retry_at=_TIMER_FIRST_RUN + 120,
+        deadline=_TIMER_FIRST_RUN + DEFERRED_START_DEADLINE_S,
+        error="Could not act as the timer's owner.",
+        error_code="owner_identity_unavailable",
+    )
+    assert deferred is not None
+    assert (deferred.status, deferred.error_code) == ("skipped", "timer_cancelled")
+    assert store.get(task.id) is None
 
 
 def test_a_timer_claims_one_firing_at_a_time(store: SqlAlchemyScheduledTaskStore) -> None:

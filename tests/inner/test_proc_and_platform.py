@@ -59,8 +59,8 @@ def test_default_interactive_shell_honors_known_shell_on_path(
     Returns the basename (not the ``$SHELL`` path) so it stays resolvable
     when the terminal launches under a runner on a different host.
     """
-    # Patch shutil.which on the shared module so the function's local
-    # ``import shutil`` sees the fake; make every known shell "installed".
+    # An explicit SHELL takes precedence even if account lookup is unavailable.
+    monkeypatch.setattr("pwd.getpwuid", lambda uid: pytest.fail("unexpected account lookup"))
     monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
     for shell_path, expected in (
         ("/bin/zsh", "zsh"),
@@ -72,24 +72,22 @@ def test_default_interactive_shell_honors_known_shell_on_path(
 
 
 @pytest.mark.posix_only
+@pytest.mark.parametrize("shell", ["", "nologin", "zsh"])
 def test_default_interactive_shell_falls_back_to_bash(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shell: str
 ) -> None:
-    """Unset / unknown / uninstalled ``$SHELL`` all fall back to bash."""
-    # Resolution is fully hermetic: neither PATH nor the standard shell dirs
-    # yield anything, so only $SHELL's own absolute path could rescue a value.
-    monkeypatch.setattr("shutil.which", lambda name: None)
-    monkeypatch.setattr(_platform, "_resolve_interactive_shell", lambda name: None)
-    monkeypatch.setattr(os.path, "isabs", lambda path: False)
-    # Unset $SHELL → bash.
+    """Neither source can select an empty, unsupported or non-executable shell."""
+    candidate = tmp_path / shell
+    if shell:
+        candidate.touch(mode=0o755 if shell == "nologin" else 0o644)
+    login_shell = str(candidate) if shell else ""
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
+    monkeypatch.setattr("pwd.getpwuid", lambda uid: Mock(pw_shell=login_shell))
     monkeypatch.delenv("SHELL", raising=False)
     assert _platform.default_interactive_shell() == "bash"
-    # An unknown shell name is never honored, even if it resolved.
-    monkeypatch.setenv("SHELL", "/opt/weird/nushell")
-    assert _platform.default_interactive_shell() == "bash"
-    # A known shell that resolves nowhere (not on PATH, not in a standard dir,
-    # $SHELL not usable as an absolute path) also falls back.
-    monkeypatch.setenv("SHELL", "/bin/zsh")
+
+    monkeypatch.setenv("SHELL", login_shell)
     assert _platform.default_interactive_shell() == "bash"
 
 
@@ -122,6 +120,7 @@ def test_default_interactive_shell_trusts_shell_absolute_path_off_path(
     monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
     monkeypatch.setenv("SHELL", str(zsh))
     assert _platform.default_interactive_shell() == "zsh"
+    assert _platform._resolve_interactive_shell("zsh") == str(zsh)
 
 
 @pytest.mark.posix_only
@@ -129,12 +128,13 @@ def test_resolve_interactive_shell_uses_matching_absolute_login_shell(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A Nix-style login shell remains executable under a stripped PATH."""
+    """An account's Nix-style login shell remains executable with SHELL unset."""
     fish = tmp_path / "profiles" / "default" / "bin" / "fish"
     fish.parent.mkdir(parents=True)
     fish.write_text("#!/bin/sh\n")
     fish.chmod(0o755)
-    monkeypatch.setenv("SHELL", str(fish))
+    monkeypatch.delenv("SHELL", raising=False)
+    monkeypatch.setattr("pwd.getpwuid", lambda uid: Mock(pw_shell=str(fish)))
     monkeypatch.setattr("shutil.which", lambda _name: None)
     monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
 
@@ -152,38 +152,46 @@ def test_resolve_interactive_shell_rejects_paths_and_unknown_names(
     assert _platform._resolve_interactive_shell(name) is None
 
 
-def _fake_resolver(installed: set[str]):
-    """A ``_resolve_interactive_shell`` stand-in: resolve only *installed*.
-
-    Fully hermetic — the real helper probes both PATH and standard shell dirs,
-    so patching it (not just ``shutil.which``) is what keeps a test from leaking
-    whatever shells the host machine actually has installed.
-    """
-    return lambda name: f"/usr/bin/{name}" if name in installed else None
-
-
-@pytest.mark.posix_only
-def test_installed_interactive_shells_lists_default_first_then_alternatives(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The default ($SHELL) leads; installed alternatives follow, deduped."""
+def _set_installed_shells(monkeypatch: pytest.MonkeyPatch, installed: set[str]) -> None:
+    """Keep the machine's real shell installations out of inventory tests."""
+    monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
     monkeypatch.setattr(
-        _platform, "_resolve_interactive_shell", _fake_resolver({"bash", "zsh", "fish"})
+        "shutil.which", lambda name: f"/usr/bin/{name}" if name in installed else None
     )
-    monkeypatch.setenv("SHELL", "/bin/zsh")
-    # zsh is the default → first; bash/fish follow in offer order; no dupes.
-    assert _platform.installed_interactive_shells() == ["zsh", "bash", "fish"]
 
 
 @pytest.mark.posix_only
-def test_installed_interactive_shells_skips_uninstalled(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("shell", "expected"),
+    [("zsh", ["zsh", "bash", "fish"]), ("bash", ["bash", "zsh"])],
+    ids=["zsh-first", "fish-absent"],
+)
+def test_installed_interactive_shells_lists_default_first_then_alternatives(
+    monkeypatch: pytest.MonkeyPatch, shell: str, expected: list[str]
 ) -> None:
-    """Alternatives that resolve nowhere are omitted."""
-    # Only bash and zsh installed; fish absent.
-    monkeypatch.setattr(_platform, "_resolve_interactive_shell", _fake_resolver({"bash", "zsh"}))
-    monkeypatch.setenv("SHELL", "/bin/bash")
-    assert _platform.installed_interactive_shells() == ["bash", "zsh"]
+    """The default leads, followed only by installed alternatives, without duplicates."""
+    _set_installed_shells(monkeypatch, set(expected))
+    monkeypatch.setenv("SHELL", shell)
+    assert _platform.installed_interactive_shells() == expected
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("shell", [None, "", "  "], ids=["unset", "empty", "whitespace"])
+def test_installed_interactive_shells_use_account_when_shell_is_blank(
+    monkeypatch: pytest.MonkeyPatch, shell: str | None
+) -> None:
+    """A service started without SHELL offers the account's login shell first."""
+    if shell is None:
+        monkeypatch.delenv("SHELL", raising=False)
+    else:
+        monkeypatch.setenv("SHELL", shell)
+    getpwuid = Mock()
+    getpwuid.return_value.pw_shell = "/bin/zsh"
+    monkeypatch.setattr("pwd.getpwuid", getpwuid)
+    _set_installed_shells(monkeypatch, {"bash", "zsh"})
+
+    assert _platform.installed_interactive_shells() == ["zsh", "bash"]
+    getpwuid.assert_called_once_with(os.getuid())
 
 
 @pytest.mark.posix_only
@@ -210,13 +218,13 @@ def test_installed_interactive_shells_offers_shells_off_stripped_path(
 
 
 @pytest.mark.posix_only
+@pytest.mark.parametrize("error", [KeyError, OSError])
 def test_installed_interactive_shells_always_nonempty(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
-    """With nothing resolvable anywhere the bash fallback is still offered alone."""
-    monkeypatch.setattr("shutil.which", lambda name: None)
-    monkeypatch.setattr(_platform, "_resolve_interactive_shell", lambda name: None)
-    monkeypatch.setattr(os.path, "isabs", lambda path: False)
+    """A missing account or failed lookup still leaves a usable fallback."""
+    monkeypatch.setattr("pwd.getpwuid", Mock(side_effect=error))
+    _set_installed_shells(monkeypatch, set())
     monkeypatch.delenv("SHELL", raising=False)
     assert _platform.installed_interactive_shells() == ["bash"]
 
@@ -374,6 +382,58 @@ def test_process_create_time_is_stable_for_a_live_process() -> None:
         assert _proc.process_create_time(proc.pid) == identity
     finally:
         _proc.kill_tree(proc)
+        proc.wait(timeout=5)
+
+
+def _machine_wide_scan(*_args: object, **_kwargs: object) -> list[psutil.Process]:
+    raise AssertionError("listed children by scanning every process on the machine")
+
+
+@pytest.mark.skipif(
+    not os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children"),
+    reason="needs Linux per-thread children lists",
+)
+def test_direct_child_pids_reads_only_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Children spawned from the main and a worker thread are listed without a machine scan."""
+    import threading
+
+    procs = [subprocess.Popen(_spin_cmd())]
+    worker = threading.Thread(target=lambda: procs.append(subprocess.Popen(["true"])))
+    worker.start()
+    worker.join()
+    procs[1].wait(timeout=5)  # an exited, reaped child must drop out
+    zombie = subprocess.Popen(["true"])
+    deadline = time.monotonic() + 5
+    while psutil.Process(zombie.pid).status() != psutil.STATUS_ZOMBIE:
+        assert time.monotonic() < deadline, "child never exited"
+        time.sleep(0.01)
+    monkeypatch.setattr(psutil.Process, "children", _machine_wide_scan)
+    try:
+        child_pids = _proc.direct_child_pids()
+        assert procs[0].pid in child_pids
+        assert zombie.pid in child_pids
+        assert procs[1].pid not in child_pids
+    finally:
+        procs[0].kill()
+        procs[0].wait(timeout=5)
+        zombie.wait(timeout=5)
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("unreadable", ["no_children_lists", "read_error"])
+def test_direct_child_pids_falls_back_to_psutil(
+    monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    if unreadable == "no_children_lists":
+        monkeypatch.setattr(_proc, "_proc_children_root", lambda: None)
+    else:
+        monkeypatch.setattr(_proc, "_proc_children_root", lambda: "/proc")
+        monkeypatch.setattr(_proc, "_proc_child_pids", lambda _procfs, _pid: None)
+    proc = subprocess.Popen(_spin_cmd())
+    try:
+        assert proc.pid in _proc.direct_child_pids()
+    finally:
+        proc.kill()
         proc.wait(timeout=5)
 
 

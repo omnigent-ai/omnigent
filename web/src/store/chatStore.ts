@@ -57,6 +57,7 @@ import type {
   ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
+import { refreshAnsweredSessions } from "@/lib/answeredSessionRefresh";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
 import { type ApprovalSendFailure, approvalSendFailureReason } from "@/lib/approvalSendFailure";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
@@ -231,7 +232,7 @@ import {
   resolveSessionHost,
   subscribeIdentity,
 } from "@/lib/identity";
-import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
+import { isDatabricksWorkspace, isHostRoutingEnabled, withHostBackgroundTask } from "@/lib/host";
 // Routing-free emit primitive (not "@/lib/analytics", which pulls in useLocation
 // and would form a routing↔store import cycle).
 import { emitInteractionPhase, startTimedInteraction } from "@/lib/analyticsEmit";
@@ -308,7 +309,7 @@ export interface SendOptions {
    * `failedSendDraft` restored) — for callers like a codex `/side` whose failure
    * belongs to their own surface (a toast + resetting the side-chat tab), not the
    * parent transcript/composer. The optimistic bubble is still rolled back and
-   * status still settles.
+   * status still settles. For `sendSlashCommand` it only notifies; default surfacing still runs.
    */
   onError?: (message: string, refused?: boolean) => void;
   /** Fires when policy denies the input, so a caller can tell denial from acceptance. */
@@ -4370,6 +4371,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         }),
       );
       if (postResult.denied) {
+        opts?.onDenied?.();
         // Denied commands publish no receipt, so nothing will pop the
         // optimistic echo — roll it back here alongside the status settle.
         // Targets the session the command posted to: a backgrounded
@@ -4422,10 +4424,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // A quoted draft comes back only when the skill can't have run: it failed before its POST
       // (binding the session), or the error proves the runner never got it. An unanswered POST,
       // or a coded 5xx such as `runner_unavailable`, may have run the skill.
-      const neverPosted = postedSessionId === null;
-      if (opts?.replyDraft && (neverPosted || provesNotDelivered(err)) && failTarget !== null) {
+      const refused = postedSessionId === null || provesNotDelivered(err);
+      if (opts?.replyDraft && refused && failTarget !== null) {
         restoreQuotedSkillDraft(failTarget, opts.replyDraft);
       }
+      opts?.onError?.(message, refused);
       if (!alreadyStreaming) {
         finalizeActive(failSet, "failed", message, null);
         failSet({ status: "idle" });
@@ -4729,15 +4732,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       ),
     }));
     // Sidebar counts drop now, before the server confirms the verdict.
-    const holdToken = beginLocalElicitationResolution(
-      elicitationId,
-      affectedSessionIds(
-        [sessionId, targetSessionId],
-        (knownSessionId) =>
-          queryClient?.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
-      ),
-      { nativeDelivery: Boolean(originalBlock?.nativeDelivery) },
+    const answeredIds = affectedSessionIds(
+      [sessionId, targetSessionId],
+      (knownSessionId) =>
+        queryClient?.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
     );
+    const holdToken = beginLocalElicitationResolution(elicitationId, answeredIds, {
+      nativeDelivery: Boolean(originalBlock?.nativeDelivery),
+    });
     // Human-in-the-loop decision: accept = granted, decline = rejected, cancel =
     // dismissed without deciding. Fires on the user's action (live only).
     emitInteractionPhase({
@@ -4749,12 +4751,36 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     elicitationVerdictsInFlight.add(elicitationId);
     bumpElicitationVerdictRevision(sessionId, elicitationId);
     try {
-      await approveElicitation(targetSessionId, elicitationId, {
+      const reply = await approveElicitation(targetSessionId, elicitationId, {
         action,
         ...(content === undefined ? {} : { content }),
         ...(meta === undefined ? {} : { _meta: meta }),
       });
+      if (reply.alreadyAnswered) {
+        cancelLocalElicitationResolution(elicitationId, holdToken);
+        write((s) => ({
+          blocks: s.blocks.map((b) =>
+            b.type === "elicitation" &&
+            b.elicitationId === elicitationId &&
+            b.response === responseValue
+              ? {
+                  ...b,
+                  status: "pending",
+                  response: null,
+                  ...(b.nativeDelivery ? { nativeDelivery: originalBlock?.nativeDelivery } : {}),
+                }
+              : b,
+          ),
+        }));
+        toast.info(
+          "Another answer to this prompt is being delivered. Reload if it's still pending.",
+        );
+        if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
+        await recheckAnsweredElicitation(sessionId, elicitationId);
+        return;
+      }
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
+      if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
       clearAskUserQuestionDraft(elicitationId);
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
         void recheckAnsweredElicitation(sessionId, elicitationId);
@@ -7039,9 +7065,9 @@ async function bindStream(
   // snapshot so any no-longer-pending card flips to resolved. Removed when
   // the stream unbinds (abort), so it never leaks across conversations.
   if (typeof document !== "undefined") {
-    const onVisible = (): void => {
+    const onVisible = withHostBackgroundTask("focus_refresh", (): void => {
       if (document.visibilityState === "visible") void reconcilePendingElicitations(id);
-    };
+    });
     document.addEventListener("visibilitychange", onVisible);
     controller.signal.addEventListener("abort", () => {
       document.removeEventListener("visibilitychange", onVisible);
@@ -8588,9 +8614,11 @@ export async function startStreamPump(
       statusReconcileInFlight = false;
     });
   };
+  // The catch-up when a paused tab is shown again is a focus refresh, not a tick.
   const stopStatusReconcile = startVisibleInterval(
-    runGuardedStatusReconcile,
+    withHostBackgroundTask("poll", runGuardedStatusReconcile),
     ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
+    withHostBackgroundTask("focus_refresh", runGuardedStatusReconcile),
   );
   // Pending post-reconnect catch-up timers. Tracked so each reconnect cancels
   // the previous burst before scheduling a new one — otherwise recurring

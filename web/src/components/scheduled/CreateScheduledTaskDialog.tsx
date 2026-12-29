@@ -154,11 +154,7 @@ import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry
 import { withBasePath } from "@/lib/basePath";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { isFeatureEnabled, pickerCuration, sandboxOptionLabel } from "@/lib/capabilities";
-import {
-  FactoryWatcherProvider,
-  useFactoryWatcher,
-  FACTORY_WATCHER_SETTINGS_MESSAGE,
-} from "@/hooks/useFactoryWatcher";
+import { FactoryWatcherProvider, useFactoryWatcher } from "@/hooks/useFactoryWatcher";
 import { useCreateScheduledTask, useUpdateScheduledTask } from "@/hooks/useScheduledTasks";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
 import { useWorkspaceTrustPreAnsweredHarnesses } from "@/lib/agentLabels";
@@ -320,7 +316,7 @@ export function CreateScheduledTaskDialog(
   props: ComponentProps<typeof ScheduledTaskDialogContent>,
 ) {
   return (
-    <FactoryWatcherProvider task={props.editingTask} enabled={props.open}>
+    <FactoryWatcherProvider task={props.editingTask}>
       <ScheduledTaskDialogContent {...props} />
     </FactoryWatcherProvider>
   );
@@ -769,7 +765,8 @@ function ScheduledTaskDialogContent({
   );
   // A new automation's default schedule runs at a random minute, so the automations that keep
   // it don't all start together. The minute is chosen once per draft, after /v1/info settles,
-  // and replaces only the untouched default.
+  // and replaces only the untouched default. With automation_random_minute off, it stays 9:00.
+  const randomDraftMinute = isFeatureEnabled(info, "automation_random_minute");
   const draftScheduleRef = useRef<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
   const draftMinuteChosenRef = useRef(false);
 
@@ -944,10 +941,11 @@ function ScheduledTaskDialogContent({
   useEffect(() => {
     if (!open || isEdit || curationPending || draftMinuteChosenRef.current) return;
     draftMinuteChosenRef.current = true;
+    if (!randomDraftMinute) return;
     const randomized = randomMinuteScheduleModel();
     draftScheduleRef.current = randomized;
     setSchedule((current) => (current === DEFAULT_SCHEDULE_MODEL ? randomized : current));
-  }, [open, isEdit, curationPending]);
+  }, [open, isEdit, curationPending, randomDraftMinute]);
 
   // A new task starts on a server sandbox when one is offered, so it doesn't
   // depend on the creator's machine being online at fire time; otherwise it pins
@@ -2255,21 +2253,7 @@ function ScheduledTaskDialogContent({
       onChange={handleWorkerSettingsChange}
     />
   );
-  if (open && watcher.restricted)
-    return (
-      <Dialog open={open} onOpenChange={handleOpenChange}>
-        <DialogContent onCloseAutoFocus={onCloseAutoFocus}>
-          <DialogHeader>
-            <DialogTitle>Slack watcher</DialogTitle>
-            <DialogDescription>{FACTORY_WATCHER_SETTINGS_MESSAGE}</DialogDescription>
-          </DialogHeader>
-          <p className="text-sm">
-            Open the watcher from Connections to view its status and history.
-          </p>
-          <Button onClick={() => handleOpenChange(false)}>Close</Button>
-        </DialogContent>
-      </Dialog>
-    );
+  if (open && watcher.restricted) return null;
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
@@ -2513,6 +2497,11 @@ function ScheduledTaskDialogContent({
                         workflowField={workflowField}
                         instructionsAreDetails={workflowChoice !== null}
                         hideInstructions={!showsInstructions}
+                        defaultInstructions={
+                          !isEdit && factoryIntakePreset && !sourceSession && !workflowChoice
+                            ? initialPrompt
+                            : undefined
+                        }
                         mcpService={triggerMcpNote}
                         instructionsMaxChars={messageBudget.instructionsMaxChars}
                         instructionsUpgradeHint={messageBudget.upgradeHint}

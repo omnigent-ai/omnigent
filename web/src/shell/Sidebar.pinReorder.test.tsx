@@ -268,8 +268,21 @@ it.each([
 );
 
 describe("dropping an unpinned session onto a pinned row", () => {
+  it("doesn't pin a Factory role's current session", async () => {
+    vi.mocked(useConversations).mockReturnValue(
+      conversationPage([
+        conv("conv_c", { labels: { "omnigent.project_identity_id": "reviewer-role" } }),
+        conv("conv_d"),
+      ]),
+    );
+    renderSidebar({ info: { ...FALLBACK_SERVER_INFO, factory_available: true } });
+    await dropOnto("conv_c", "conv_b");
+    expect(mocks.pinFn).not.toHaveBeenCalled();
+    expect(mocks.reorderPins).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])(
-    "pins it into that slot and renumbers the existing pins (Factory role=%s)",
+    "pins it into that slot and renumbers the existing pins (Factory-off role=%s)",
     async (factoryRole) => {
       if (factoryRole)
         vi.mocked(useConversations).mockReturnValue(
@@ -282,7 +295,7 @@ describe("dropping an unpinned session onto a pinned row", () => {
       mocks.pinned[1].family = family;
       mocks.pinned.push(conv("conv_peer", { family }));
       mocks.pinFn.mockResolvedValue({});
-      renderSidebar({ info: { ...FALLBACK_SERVER_INFO, factory_available: true } });
+      renderSidebar({ info: { ...FALLBACK_SERVER_INFO, factory_available: !factoryRole } });
 
       await dropOnto("conv_c", "conv_b");
 

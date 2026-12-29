@@ -176,12 +176,14 @@ class UploadFileTool(Tool):
         schema = deepcopy(_SCHEMA)
         function = schema["function"]
         function["description"] += (
-            " To attach a PNG, JPEG, GIF or WebP to a Factory ticket, also pass "
-            "factory_project_id and factory_ticket_id together. The file is checked from "
-            "its bytes and must be at most 50 MB. Returns file_id, url and image markdown. "
+            " To attach an image, PDF, text file or supported video to a Factory ticket, "
+            "also pass factory_project_id and factory_ticket_id together. "
+            "Images must be PNG, JPEG, GIF or WebP and are checked from their bytes. "
+            "Files must fit the server's type-specific limits (at most 50 MB). "
+            "Returns file_id, url and markdown (an image embed or file link). "
             "For a new ticket: ticket_create, upload, then ticket_update with the markdown "
             "in description. For a comment: upload, then ticket_comment with the markdown. "
-            "Upload alone records an inline image output. Never put base64 in arguments."
+            "Upload alone records a ticket output. Never put base64 in arguments."
         )
         for name in ("factory_project_id", "factory_ticket_id"):
             function["parameters"]["properties"][name] = {"type": "string", "minLength": 1}
@@ -209,7 +211,7 @@ class UploadFileTool(Tool):
         ):
             return "Error: A Factory destination is required; session uploads are disabled"
         if upload_execution_name(self.name(), parsed) == FACTORY_IMAGE_UPLOAD_TOOL:
-            return "Error: Factory ticket images require the current runner upload dispatcher"
+            return "Error: Factory ticket attachments require the current runner upload dispatcher"
         rel_path = parsed.get("path", "")
         if not isinstance(rel_path, str) or not rel_path:
             return "Error: path must be a non-empty string"

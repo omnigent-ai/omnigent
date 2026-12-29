@@ -8,6 +8,8 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.managed_tasks import SLACK
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.slack_trigger import factory_target
 from omnigent.server.routes.scheduled_task_permissions import (
@@ -74,41 +76,56 @@ async def manager_fire_preflight(
         return None, None
     if manager_poll_held(app_state, task):
         return None, ("Factory is disabled; this run was skipped.", "factory_disabled")
+    from omnigent.factory.beta.slack_link import BINDING_KIND
+    from omnigent.factory.beta.watcher_ownership import watcher_owned
+
     factory = app_state.factory
     project = await asyncio.to_thread(factory.project, target[0], refresh_gate=False)
+    refusal = ("The Slack link or project is unavailable.", "factory_slack_binding_unavailable")
+    # Off for the project's owner means no beta read, whoever owns the task.
     if (
         project is None
-        or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
         or not factory_enabled(project.config)
+        or not factory.enabled_for(project.user_id)
     ):
-        return None, (
-            "The Slack link or project is unavailable.",
-            "factory_slack_binding_unavailable",
-        )
+        return None, refusal
+    project_owned = owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
     preflight = factory.slack_manager_preflight
     if preflight is None:
         return None, (
             "Slack manager preparation is unavailable.",
             "factory_slack_binding_unavailable",
         )
+    if not factory.beta_ready():
+        # Only the project's owner may learn that its storage isn't ready.
+        if not project_owned:
+            return None, refusal
+        raise OmnigentError(
+            "Slack manager storage is temporarily unavailable", code=ErrorCode.CONFLICT
+        )
+    # Resolving factory.beta can wait on a lock worker threads hold, so it runs off the loop too.
+    doc = await asyncio.to_thread(
+        lambda: factory.beta.get_doc_after_gate(project.id, BINDING_KIND, target[1])
+    )
+    payload = doc.payload if doc is not None else None
+    # Another account's watcher is refused unpaused; a missing link's watcher is paused.
+    linked = payload if payload is not None and payload.get("v") == 1 else None
+    if not (project_owned if linked is None else watcher_owned(SLACK, linked, task)):
+        return None, refusal
     await check()
-    loaded: dict[str, Any] = {}
-    problem = await asyncio.to_thread(preflight, tasks, task, target, loaded=loaded)
+    problem = await asyncio.to_thread(preflight, tasks, task, target, binding=payload)
     if problem is not None:
         _logger.warning("scheduled fire: Slack manager %s did not run: %s", task.id, problem)
         return None, (problem, "factory_slack_binding_unavailable")
-    publish_manager_checkpoint(app_state, task, loaded.get("binding"))
+    publish_manager_checkpoint(app_state, task, payload)
     return project, None
 
 
 def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any) -> None:
     """Name a replaced manager's checkpoint, or its saved record, from the preflight read."""
-    from omnigent.factory.beta.slack_manager import (
-        CHECKPOINT_FIELD,
-        CHECKPOINT_TASK_FIELD,
-        INITIALIZING_FIELD,
-    )
+    from omnigent.factory.beta.slack_manager import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
     from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_note
+    from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
     from omnigent.server.scheduled.source_session import (
         MANAGER_CHECKPOINT,
         MANAGER_CHECKPOINT_CLAIM,
@@ -156,7 +173,6 @@ async def clear_manager_checkpoint_after_send(app_state: Any) -> None:
 
 
 MAX_FIRST_START_ATTEMPTS = 3
-START_RETRY_ADVICE = "Use Repair to try again."
 
 
 def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:
@@ -209,7 +225,7 @@ def _launch_failed_notice(item: Any) -> bool:
 
 async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason: str) -> None:
     """Keep why the marked first start gave up, so the watcher reports it while it waits."""
-    from omnigent.factory.beta.slack_manager import START_FAILURE_FIELD
+    from omnigent.factory.beta.watcher_health import START_FAILURE_FIELD
 
     target = factory_target(task.prompt)
     factory = manager_factory(app_state, task)
@@ -221,7 +237,7 @@ async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason
 
 async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:
     """Drop the first-start marker once the first prompt is accepted; a record stays."""
-    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
+    from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD, START_FAILURE_FIELD
 
     target = factory_target(task.prompt)
     factory = manager_factory(app_state, task)
