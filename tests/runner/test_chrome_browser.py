@@ -16,6 +16,7 @@ import httpx
 import pytest
 from filelock import FileLock
 from PIL import Image
+from websockets.asyncio.server import ServerConnection, serve
 
 from omnigent.runner import chrome_browser, chrome_browser_state
 from omnigent.runner.chrome_browser import (
@@ -31,6 +32,7 @@ from omnigent.runner.chrome_browser import (
     clamp_device_scale_factor,
     clamp_viewport,
     configured_cdp_url,
+    connect_cdp,
     encode_frame,
     key_event_params,
     mouse_event_params,
@@ -51,6 +53,7 @@ from omnigent.runner.chrome_browser_state import (
 from tests._helpers.chrome_browser import FakeChromeBrowserViewer as _FakeViewer
 from tests._helpers.chrome_browser import decode_viewer_frame
 from tests._helpers.polling import poll_until_async
+from tests._helpers.proxy_env import clear_proxy_env
 
 _PAGE = {"targetId": "page-1", "type": "page", "title": "Home", "url": "https://example.com/"}
 _SECOND_PAGE = {
@@ -393,6 +396,28 @@ async def test_resolve_browser_websocket_url_reports_an_unreachable_chrome() -> 
             await resolve_browser_websocket_url("http://127.0.0.1:40123", http_client=client)
 
     assert unreachable.value.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE
+
+
+async def test_connect_cdp_ignores_the_proxy_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The DevTools socket is dialed directly even when a proxy is configured."""
+    clear_proxy_env(monkeypatch)
+    # Port 9: nothing listens, so a proxied dial fails.
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+
+    async def handle(websocket: ServerConnection) -> None:
+        async for raw in websocket:
+            await websocket.send(json.dumps({"id": json.loads(raw)["id"], "result": {}}))
+
+    async with serve(handle, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        cdp = await connect_cdp(f"ws://127.0.0.1:{port}/devtools/browser/test")
+        try:
+            assert await cdp.command("Browser.getVersion") == {}
+        finally:
+            await cdp.close()
 
 
 def test_encode_frame_round_trips() -> None:

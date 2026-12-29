@@ -1358,6 +1358,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
         ping_interval: float
         ping_timeout: float
         sock: socket.socket | None
+        proxy: None
 
     captured: dict[str, str | _ConnectKwargs] = {}
 
@@ -1494,6 +1495,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
         "ping_interval": serve_module.TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         "ping_timeout": serve_module.TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
         "sock": None,
+        "proxy": None,
     }
     assert isinstance(captured["sent"], str)
     from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENTS
@@ -3145,6 +3147,8 @@ async def test_serve_tunnel_dials_direct_when_proxy_fails(
         monkeypatch, "ws://server.sandbox.test:8000/v1/runners/runner_test/tunnel"
     )
     assert captured["kwargs"]["sock"] is None
+    # websockets would otherwise retry through the same proxy (its default is proxy=True).
+    assert captured["kwargs"].get("proxy", True) is None
     assert "status 403" in caplog.text
     assert "proxysecret" not in caplog.text
 

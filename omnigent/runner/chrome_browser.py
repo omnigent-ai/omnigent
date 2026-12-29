@@ -1948,6 +1948,8 @@ async def connect_cdp(websocket_url: str) -> CdpConnection:
             # Chrome answers no pings on this socket; the event stream shows liveness.
             ping_interval=None,
             open_timeout=_DISCOVERY_TIMEOUT_S,
+            # The debugger endpoint is dialed directly, never through a system proxy.
+            proxy=None,
         )
     except Exception as exc:
         raise ChromeBrowserError(

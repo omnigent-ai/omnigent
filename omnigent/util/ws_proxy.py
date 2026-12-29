@@ -1,11 +1,12 @@
 """Mandatory-egress proxy support for omnigent's own WebSocket tunnels.
 
-The pinned ``websockets<15`` client has no proxy support, so inside a sandbox
-whose only network path is a CONNECT proxy the host and runner tunnels would
-dial the origin directly and never come up. This module applies the proxy
-environment the way the host's HTTP client (httpx) does, including
+Inside a sandbox whose only network path is a CONNECT proxy, the host and
+runner tunnels must reach the origin through that proxy. This module applies
+the proxy environment the way the host's HTTP client (httpx) does, including
 ``NO_PROXY`` and the loopback exemption, and establishes the CONNECT tunnel
-so the connected socket can be handed to ``websockets`` via ``sock=``.
+so the connected socket can be handed to ``websockets`` via ``sock=``. The
+tunnels pass ``proxy=None`` so the library's own system-proxy detection,
+which differs from these rules, never applies.
 
 A pre-connected socket means WebSocket-level redirects are not followed; the
 tunnel endpoints never redirect, and HTTP(S) login redirects still surface as

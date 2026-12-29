@@ -17,6 +17,7 @@ import pytest
 import uvicorn
 
 from omnigent.server import dictation
+from tests._helpers.proxy_env import clear_proxy_env
 
 
 @pytest.fixture(autouse=True)
@@ -102,6 +103,20 @@ def test_remote_stream_close_releases_worker_slot(worker_url: str) -> None:
         handle = engine.create_stream()
         handle.feed_pcm16(_WORD)
         handle.close()
+
+
+def test_remote_engine_ignores_the_proxy_environment(
+    worker_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The configured worker URL is dialed directly even when a proxy is set."""
+    clear_proxy_env(monkeypatch)
+    # Port 9: nothing listens, so a proxied dial fails.
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+    handle = dictation.RemoteDictationEngine(worker_url).create_stream()
+    handle.feed_pcm16(_WORD)
+    _drain_partial(handle, _WORDS[0])
+    handle.close()
 
 
 def test_remote_engine_falls_back_when_worker_down() -> None:

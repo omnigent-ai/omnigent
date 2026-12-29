@@ -7065,6 +7065,7 @@ class HostProcess:
                 # Pre-connected through the mandatory egress proxy (None dials
                 # direct); TLS for wss:// is layered on top by connect().
                 sock=proxy_sock,
+                proxy=None,
                 open_timeout=open_timeout,
                 # Align the host->server tunnel's protocol keepalive to the same
                 # 90 s app-level budget as the runner tunnel (not the 20 s library

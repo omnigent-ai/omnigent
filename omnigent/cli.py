@@ -6874,6 +6874,7 @@ def upgrade(
         allow_prerelease=pre,
         extra_overrides=extra_overrides,
         target_version=target_version,
+        newer_than=current,
     )
     if not suggestion.runnable:
         raise click.ClickException(
@@ -6900,10 +6901,11 @@ def upgrade(
 
     # Trust the installed version, not the installer's exit code. The running
     # process still has the OLD version loaded, so re-read it in a fresh
-    # subprocess. A no-op upgrade (version-pinned spec, a cooldown /
-    # exclude-newer that excludes the new release, or a stale index cache)
-    # exits 0 without moving — claiming "✓ Upgraded" there is exactly the
-    # "I upgraded but it still says an update is available" bug.
+    # subprocess. A no-op upgrade (version-pinned spec, unresolvable
+    # dependencies, a cooldown / exclude-newer that excludes the new release,
+    # or a stale index cache) exits 0 without moving — claiming "✓ Upgraded"
+    # there is exactly the "I upgraded but it still says an update is
+    # available" bug.
     new_version, _ = _probe_installed_distribution()
     if new_version is None:
         click.echo(
@@ -6920,9 +6922,11 @@ def upgrade(
         return
     raise click.ClickException(
         f"The upgrade command ran but omnigent is still v{new_version} (expected "
-        f"v{expected_version}). The install is likely version-pinned, a cooldown / "
+        f"v{expected_version}). The install is likely version-pinned, the new release "
+        "needs a dependency version your package index doesn't serve, a cooldown / "
         "exclude-newer is excluding the new release, or the index cache is stale. "
-        "Reinstall it explicitly — e.g. `uv tool upgrade --reinstall omnigent` or "
+        "Request the release explicitly to see the installer's reason — e.g. "
+        f"`uv tool upgrade --reinstall 'omnigent=={expected_version}'` or "
         f"`pip install --force-reinstall 'omnigent=={expected_version}'`."
     )
 

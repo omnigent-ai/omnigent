@@ -14141,6 +14141,8 @@ async def test_connect_and_serve_dials_direct_when_proxy_fails(
 
     assert raised.value is rejection
     assert connect.call_args.kwargs["sock"] is None
+    # websockets would otherwise retry through the same proxy (its default is proxy=True).
+    assert connect.call_args.kwargs.get("proxy", True) is None
     assert "status 403" in caplog.text
     # Only a proxy timeout earns the next attempt a longer budget.
     assert host._open_timeout_s == connect_mod._INITIAL_CONNECT_OPEN_TIMEOUT_S * budget_factor

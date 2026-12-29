@@ -18,6 +18,7 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexAppServerClient,
     CodexAppServerResponseError,
 )
+from tests._helpers.proxy_env import clear_proxy_env
 
 
 @pytest.mark.parametrize(
@@ -136,6 +137,30 @@ async def test_reconnect_forgets_threads_subscribed_on_the_previous_connection()
             await client.close()
             await client.connect()
             assert not client.is_subscribed_to_thread("thread_123")
+        finally:
+            await client.close()
+
+
+async def test_connect_ignores_the_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A proxy configured for the machine does not capture the loopback app-server."""
+    clear_proxy_env(monkeypatch)
+    # Port 9: nothing listens, so a proxied dial fails.
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+
+    async def handle(websocket: ServerConnection) -> None:
+        async for raw in websocket:
+            message = json.loads(raw)
+            if "id" in message:
+                await websocket.send(json.dumps({"id": message["id"], "result": {}}))
+
+    async with serve(handle, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        client = CodexAppServerClient(ws_url=f"ws://127.0.0.1:{port}")
+        try:
+            await client.connect()
+            response = await client.request("thread/start", {})
+            assert response["result"] == {}
         finally:
             await client.close()
 

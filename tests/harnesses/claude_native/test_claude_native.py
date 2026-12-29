@@ -6348,6 +6348,7 @@ def test_websocket_connect_sets_short_close_timeout(monkeypatch: pytest.MonkeyPa
         },
         "user_agent_header": client_user_agent(),
         "close_timeout": claude_native._CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S,
+        "proxy": None,
     }
 
 

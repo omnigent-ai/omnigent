@@ -8249,10 +8249,6 @@ def _websocket_connect(
     """
     Return a websockets connection context manager.
 
-    The ``websockets`` package renamed the handshake header argument
-    across releases. This compatibility wrapper keeps attach working
-    across both supported versions.
-
     :param attach_url: Fully-qualified ``ws://`` or ``wss://`` URL.
     :param headers: Headers to send during the WebSocket handshake.
     :returns: Async context manager yielded by ``websockets.connect``.
@@ -8280,28 +8276,18 @@ def _websocket_connect(
     # whose OpenSSL default cert path is empty. ws:// passes ssl=None (the
     # library default — no TLS). See omnigent/tls.py and issue #1730.
     ssl_ctx = client_ssl_context() if attach_url.startswith("wss://") else None
-    try:
-        return cast(
-            contextlib.AbstractAsyncContextManager[_WebSocketClient],
-            websockets.connect(
-                attach_url,
-                additional_headers=handshake_headers,
-                close_timeout=_CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S,
-                ssl=ssl_ctx,
-                user_agent_header=user_agent,
-            ),
-        )
-    except TypeError:
-        return cast(
-            contextlib.AbstractAsyncContextManager[_WebSocketClient],
-            websockets.connect(
-                attach_url,
-                extra_headers=handshake_headers,
-                close_timeout=_CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S,
-                ssl=ssl_ctx,
-                user_agent_header=user_agent,
-            ),
-        )
+    return cast(
+        contextlib.AbstractAsyncContextManager[_WebSocketClient],
+        websockets.connect(
+            attach_url,
+            additional_headers=handshake_headers,
+            close_timeout=_CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S,
+            ssl=ssl_ctx,
+            user_agent_header=user_agent,
+            # A system proxy would also capture the loopback attach URL.
+            proxy=None,
+        ),
+    )
 
 
 async def _stdin_to_websocket(
