@@ -77,11 +77,13 @@ export function TicketPriorityIcon({
 }
 
 export function TicketPriorityPicker({
+  ticketId,
   priority,
   canEdit,
   active,
   write,
 }: {
+  ticketId: string;
   priority: Ticket["priority"];
   canEdit: boolean;
   active: boolean;
@@ -91,6 +93,7 @@ export function TicketPriorityPicker({
   const trigger = useRef<HTMLButtonElement>(null);
   const editable = canEdit && isTicketPriority(priority);
   const shown = open && editable && active;
+  if (!active && open) setOpen(false);
   useEffect(() => {
     if (!editable || !active || write.isPending || shown) return;
     function openOnPriorityKey(event: KeyboardEvent) {
@@ -110,11 +113,14 @@ export function TicketPriorityPicker({
         (target instanceof Element &&
           target !== document.body &&
           !panel?.contains(target) &&
-          !target.closest("[data-ticket-id][aria-current='true']")) ||
+          target
+            .closest("[data-ticket-id][aria-current='true']")
+            ?.getAttribute("data-ticket-id") !== ticketId) ||
         panel?.closest("[hidden], [inert]") ||
         isKeyOwningOverlayOpen() ||
         isFocusInDialogOrMenu() ||
         document.querySelector('[role="menu"][data-state="open"]') ||
+        // Let P work inside its ticket aside; an owner wrapping that aside is exempt too.
         isEscapeOwnerOpen(trigger.current)
       )
         return;
@@ -123,7 +129,7 @@ export function TicketPriorityPicker({
     }
     window.addEventListener("keydown", openOnPriorityKey);
     return () => window.removeEventListener("keydown", openOnPriorityKey);
-  }, [editable, active, write.isPending, shown]);
+  }, [ticketId, editable, active, write.isPending, shown]);
 
   if (!isTicketPriority(priority)) return null;
   const chip = (

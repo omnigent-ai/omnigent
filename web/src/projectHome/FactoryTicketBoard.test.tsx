@@ -10500,7 +10500,7 @@ describe("Factory board groups", () => {
     });
     expect(card).toHaveAttribute("data-cancelled");
     expect(card.parentElement!.querySelector(".lucide-tag")).toBeNull();
-    expect(within(card.parentElement!).queryByRole("img")).toBeNull();
+    expect(within(card.parentElement!).queryByRole("img", { hidden: true })).toBeNull();
   });
 
   it("folds end stages into Finished in every lane, reading none of their cells until opened", async () => {
@@ -11445,7 +11445,11 @@ describe("Factory board retained state", () => {
     expect(card).toHaveAccessibleDescription(/Reviewer · working/);
     expect(mine).toHaveAccessibleDescription(/Question for you/);
     expect(card.parentElement!.querySelector(".lucide-tag")).toBeNull();
-    expect(within(card.parentElement!).queryByRole("img", { name: /priority|context/ })).toBeNull();
+    expect(
+      card.parentElement!.querySelector(
+        '[role="img"][aria-label^="priority"], [role="img"][aria-label^="context"]',
+      ),
+    ).toBeNull();
     expect(
       within(card.parentElement!).queryByRole("img", { name: "assignee: Builder" }),
     ).toBeNull();
@@ -13064,7 +13068,7 @@ describe("Factory board controls", () => {
     )!;
     expect(within(labels).getByText("priority: Before release")).toBeVisible();
     expect(within(labels).queryByRole("button", { name: /labels/ })).toBeNull();
-    expect(within(card.parentElement!).queryByRole("img")).toBeNull();
+    expect(within(card.parentElement!).queryByRole("img", { hidden: true })).toBeNull();
     expect(
       within(screen.getByRole("tablist", { name: "Lanes" }))
         .getAllByRole("tab")

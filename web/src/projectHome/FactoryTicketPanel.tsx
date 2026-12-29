@@ -465,6 +465,7 @@ function FactoryTicketPanelBody({
               <dd className="min-w-0">
                 <TicketPriorityPicker
                   key={ticketKey}
+                  ticketId={ticketId}
                   priority={ticket.priority}
                   canEdit={canEdit}
                   active={!activityPaused}
