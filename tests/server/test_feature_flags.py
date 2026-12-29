@@ -47,6 +47,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.SIDEBAR_GROUPING_UI,
             Feature.SIDEBAR_WINDOWED_ROWS,
             Feature.SPACE_SHARING,
+            Feature.TIMER_HOST_RETRIES,
             Feature.USER_INBOX,
             Feature.WORKFLOWS,
             Feature.WORKSPACE_CONTENT_SEARCH,
@@ -127,6 +128,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sidebar_grouping_ui",
         "sidebar_windowed_rows",
         "space_sharing",
+        "timer_host_retries",
         "usage_page",
         "user_inbox",
         "workflows",
@@ -161,6 +163,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sidebar_grouping_ui",
         "sidebar_windowed_rows",
         "space_sharing",
+        "timer_host_retries",
         "user_inbox",
         "workflows",
         "workspace_content_search",
@@ -190,6 +193,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "sidebar_grouping_ui",
         "sidebar_windowed_rows",
         "space_sharing",
+        "timer_host_retries",
         "usage_page",
         "user_inbox",
         "workflows",
@@ -221,6 +225,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "sidebar_grouping_ui",
         "sidebar_windowed_rows",
         "space_sharing",
+        "timer_host_retries",
         "user_inbox",
         "workflows",
         "workspace_content_search",
@@ -295,6 +300,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "sidebar_grouping_ui",
         "sidebar_windowed_rows",
         "space_sharing",
+        "timer_host_retries",
         "user_inbox",
         "workflows",
         "workspace_content_search",
@@ -658,6 +664,13 @@ def test_memory_is_opt_in_and_backend_only() -> None:
     assert not resolve_feature_flags({}).enabled(Feature.MEMORY)
     assert resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).enabled(Feature.MEMORY)
     assert "memory" not in resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).frontend_dict()
+
+
+def test_timer_host_retries_is_on_by_default_and_backend_only() -> None:
+    assert resolve_feature_flags({}).enabled(Feature.TIMER_HOST_RETRIES)
+    disabled = resolve_feature_flags({FEATURES_ENV_VAR: "-timer_host_retries"})
+    assert not disabled.enabled(Feature.TIMER_HOST_RETRIES)
+    assert "timer_host_retries" not in disabled.frontend_dict()
 
 
 def test_space_sharing_is_on_by_default_and_backend_only() -> None:
