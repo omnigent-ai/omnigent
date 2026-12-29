@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 import uuid
 from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
@@ -23,6 +24,7 @@ from omnigent.factory.beta.acceptance import (
     OVERLAP_SECONDS,
     PAGE_OCCURRENCE_LIMIT,
     PROJECT_BACKLOG_LIMIT,
+    PROJECT_WAKES_PER_HOUR,
     AcceptForwardedResult,
     DeliveryBacklog,
     DeliveryReason,
@@ -226,6 +228,47 @@ def test_a_receipt_pending_under_another_authority_is_not_returned(ready: Any) -
     done = AcceptForwardedResult(duplicate=True)
     assert beta.accept_forwarded(changed, rule.manager_task_id, item) == done
     assert len(receipts(beta, rule)) == 1
+
+
+def test_forwards_wake_a_project_at_most_hourly_limit_times(
+    ready: Any, request: pytest.FixtureRequest, db_uri: str
+) -> None:
+    """Every rule's forwards share their project's hourly count; retries and pages add none."""
+    _, rules, rule = ready
+    tasks = request.getfixturevalue("connections")[3]
+    other = replace(
+        _rule(rule.project_id, _task(tasks), "jira", "current"), provider_instance=RESTRICTED
+    )
+    assert rules.put(other)
+    hour = int(time.time()) // 3600
+    clock = [float(hour * 3600 + 60)]
+    beta = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: True, clock=lambda: clock[0])
+    for index in range(PROJECT_WAKES_PER_HOUR):
+        source = rule if index % 2 else other
+        item = occurrence(str(index))
+        assert beta.accept_forwarded(source, source.manager_task_id, item).receipt is not None
+    refused = beta.accept_forwarded(rule, rule.manager_task_id, occurrence("over"))
+    assert refused == AcceptForwardedResult(retry_after=3540)
+    assert len(receipts(beta, rule)) == PROJECT_WAKES_PER_HOUR
+    assert beta.accept_forwarded(rule, rule.manager_task_id, occurrence("1")).receipt is not None
+    paged = beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("paged"),)))
+    assert paged.accepted == 1
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
+    assert (backlog["wake_hour"], backlog["wakes"]) == (hour, PROJECT_WAKES_PER_HOUR)
+    clock[0] += 3600
+    assert beta.accept_forwarded(rule, rule.manager_task_id, occurrence("over")).receipt
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
+    assert (backlog["wake_hour"], backlog["wakes"]) == (hour + 1, 1)
+    for index in range(PROJECT_WAKES_PER_HOUR - 1):
+        later = occurrence(f"later {index}")
+        assert beta.accept_forwarded(rule, rule.manager_task_id, later).receipt is not None
+    # A request whose clock is still in the earlier hour counts in the newer, full one.
+    clock[0] -= 3600
+    late = beta.accept_forwarded(rule, rule.manager_task_id, occurrence("late"))
+    assert late.retry_after is not None and late.receipt is None
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
+    assert (backlog["wake_hour"], backlog["wakes"]) == (hour + 1, PROJECT_WAKES_PER_HOUR)
+    assert_backlog_matches_receipts(beta, rule)
 
 
 @pytest.mark.parametrize("database_error", [OperationalError, StatementError])
@@ -1372,6 +1415,21 @@ def test_damaged_backlog_is_unreadable_on_the_unlocked_path(ready: Any, db_uri: 
             None,
         )
     assert receipts(beta, rule) == before
+
+
+@pytest.mark.parametrize(
+    "wakes",
+    [{"wake_hour": "1", "wakes": -1}, {"wakes": True}],
+    ids=["malformed", "count-type"],
+)
+def test_an_unreadable_wake_count_refuses_a_forward(ready: Any, wakes: dict[str, Any]) -> None:
+    beta, _, rule = ready
+    assert beta.accept_forwarded(rule, rule.manager_task_id, occurrence("first")).receipt
+    stored = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
+    beta.put_doc(rule.project_id, "delivery_backlog", "backlog", {**stored, **wakes})
+    with pytest.raises(BetaStoreError, match="Unreadable delivery backlog"):
+        beta.accept_forwarded(rule, rule.manager_task_id, occurrence("second"))
+    assert len(receipts(beta, rule)) == 1
 
 
 def test_delivery_records_drop_a_field_named_extra_on_write(ready: Any) -> None:

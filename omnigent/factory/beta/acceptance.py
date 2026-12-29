@@ -27,6 +27,8 @@ PAGE_OCCURRENCE_LIMIT = 500
 OVERLAP_SECONDS = 300
 #: Days a delivered or invalidated receipt stays as dedupe history.
 DELIVERY_RETENTION_DAYS = 7
+#: Forwarded occurrences a destination accepts in one clock hour, each waking its router.
+PROJECT_WAKES_PER_HOUR = 20
 DeliveryState = Literal["pending", "held", "invalidated", "delivered"]
 DeliveryTarget = Literal["held", "invalidated", "delivered"]
 OPEN_DELIVERY_STATES = frozenset({"pending", "held"})
@@ -144,6 +146,9 @@ class DeliveryBacklog:
     open: int = 0
     by_connection: dict[str, int] = field(default_factory=dict)
     project_by_connection: dict[str, str] = field(default_factory=dict)
+    #: The clock hour of ``wakes``: the forwarded receipts accepted in it.
+    wake_hour: int | None = None
+    wakes: int = 0
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
@@ -158,9 +163,16 @@ class DeliveryBacklog:
             and (repair or sum(backlog.by_connection.values()) == backlog.open)
             and isinstance(backlog.project_by_connection, dict)
             and all(isinstance(value, str) for value in backlog.project_by_connection.values())
+            and (backlog.wake_hour is None or type(backlog.wake_hour) is int)
+            and type(backlog.wakes) is int
+            and backlog.wakes >= 0
         ):
             raise ValueError("Unreadable delivery backlog")
         return backlog
+
+    def wakes_in(self, hour: int) -> int:
+        """The forwarded receipts accepted in clock *hour*; an earlier hour's don't count."""
+        return self.wakes if self.wake_hour == hour else 0
 
     def with_open_change(self, connection_id: str, delta: int) -> DeliveryBacklog:
         """This backlog with *delta* more open receipts for *connection_id*, or fewer when
@@ -194,7 +206,11 @@ class DeliveryBacklog:
         )
 
     def to_payload(self) -> dict[str, Any]:
-        return payload_with_extensions(asdict(self), version=1)
+        payload = payload_with_extensions(asdict(self), version=1)
+        if self.wake_hour is None:
+            # A backlog no forward has woken its router through stores no wake count.
+            del payload["wake_hour"], payload["wakes"]
+        return payload
 
 
 @dataclass(frozen=True)
@@ -261,6 +277,8 @@ class AcceptForwardedResult:
         an earlier forward of the same occurrence.
     :param duplicate: It already has a receipt that isn't pending.
     :param dropped: It is too large for a receipt.
+    :param retry_after: Seconds until the next clock hour, when its destination has
+        accepted :data:`PROJECT_WAKES_PER_HOUR` forwarded occurrences in this one.
     """
 
     receipt: PendingDelivery | None = field(default=None, repr=False)
@@ -269,6 +287,7 @@ class AcceptForwardedResult:
     stale: bool = False
     backlog_full: bool = False
     gated: bool = False
+    retry_after: int | None = None
 
 
 @dataclass(frozen=True)

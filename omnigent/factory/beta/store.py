@@ -109,6 +109,7 @@ from omnigent.factory.beta.acceptance import (
     OVERLAP_SECONDS,
     PAGE_OCCURRENCE_LIMIT,
     PROJECT_BACKLOG_LIMIT,
+    PROJECT_WAKES_PER_HOUR,
     AcceptForwardedResult,
     AcceptPageResult,
     DeliveryBacklog,
@@ -798,6 +799,10 @@ class _DeliveryBacklogFull(Exception):
     """Roll back a refused page's whole transaction, even a newly initialized kind lock."""
 
 
+class _WakeLimitReached(Exception):
+    """Roll back a refused forward's whole transaction, as a full backlog does."""
+
+
 @dataclass(frozen=True)
 class _Acceptance:
     """What one accept step read and wrote, for its caller's records in the same transaction.
@@ -1224,10 +1229,13 @@ class SqlAlchemyBetaFactoryStore:
             "accept_forwarded_occurrence",
             lambda *_: [occurrence],
             settle,
+            wake_limit=PROJECT_WAKES_PER_HOUR,
             read_stored=True,
         )
         if isinstance(outcome, AcceptForwardedResult):
             return outcome
+        if outcome == "wake_limit":
+            return AcceptForwardedResult(retry_after=3600 - int(self._clock()) % 3600)
         return AcceptForwardedResult(
             stale=outcome == "stale",
             gated=outcome == "gated",
@@ -1243,8 +1251,9 @@ class SqlAlchemyBetaFactoryStore:
         settle: Callable[[Session, _Acceptance], _T],
         *,
         also_writes: Sequence[str] = (),
+        wake_limit: int | None = None,
         read_stored: bool = False,
-    ) -> _T | Literal["stale", "gated", "backlog_full"]:
+    ) -> _T | Literal["stale", "gated", "backlog_full", "wake_limit"]:
         """The one accept step: fence the watcher by its task, run state and *rule*'s
         authority, then retain a receipt for each unseen occurrence atomically, within
         its destination's backlog limits.
@@ -1252,6 +1261,8 @@ class SqlAlchemyBetaFactoryStore:
         :param candidates: The occurrences to accept, chosen once the locks are held.
         :param settle: Writes the caller's own records in the same transaction.
         :param also_writes: Other kinds *settle* writes, each spending a write token.
+        :param wake_limit: The most receipts that wake the destination's router in one
+            clock hour, counted in its backlog; ``None`` for receipts that wake nothing.
         :param read_stored: Read the stored receipts' payloads with their keys, for *settle*.
         """
         # The rules module imports the store, so its reader is imported on use.
@@ -1337,6 +1348,11 @@ class SqlAlchemyBetaFactoryStore:
                     )
                 ):
                     raise _DeliveryBacklogFull
+                # Read under the backlog's lock; an older clock counts in the stored hour.
+                hour = max(int(self._clock()) // 3600, backlog.wake_hour or 0)
+                woken = backlog.wakes_in(hour)
+                if wake_limit is not None and woken + len(pending) > wake_limit:
+                    raise _WakeLimitReached
                 if pending:
                     # One counter move and one insert per page, not per receipt.
                     self._count(session, workspace, destination, receipt_spec, len(pending), now)
@@ -1366,21 +1382,15 @@ class SqlAlchemyBetaFactoryStore:
                         )
                         .values(expires_day=kept)
                     )
+                written = replace(
+                    backlog.with_open_change(current.id, len(pending)),
+                    # The connection registers only with an accepted occurrence.
+                    project_by_connection={**backlog.project_by_connection, current.id: project},
+                )
+                if wake_limit is not None and pending:
+                    written = replace(written, wake_hour=hour, wakes=woken + len(pending))
                 self._put_delivery_doc(
-                    session,
-                    workspace,
-                    destination,
-                    "delivery_backlog",
-                    b"backlog",
-                    now,
-                    replace(
-                        backlog.with_open_change(current.id, len(pending)),
-                        # The connection registers only with an accepted occurrence.
-                        project_by_connection={
-                            **backlog.project_by_connection,
-                            current.id: project,
-                        },
-                    ),
+                    session, workspace, destination, "delivery_backlog", b"backlog", now, written
                 )
                 return settle(
                     session,
@@ -1405,6 +1415,8 @@ class SqlAlchemyBetaFactoryStore:
             return self._write_delivery(operation, write)
         except _DeliveryBacklogFull:
             return "backlog_full"
+        except _WakeLimitReached:
+            return "wake_limit"
 
     def transition_delivery(
         self,
