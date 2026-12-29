@@ -62,6 +62,7 @@ _PLAIN_TOOL_APPROVALS = {
         "sys_space_comment_list",
         "sys_space_revision_get",
         "sys_session_rename",
+        "sys_scheduled_run_report",
         "sys_session_link_pr",
         "sys_project_update",
         "sys_trigger_subscription_update",

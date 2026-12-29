@@ -2,8 +2,9 @@
 
 Automations show a red warning beside the name when their latest run failed,
 including paused automations. Inbox surfaces the latest failed run without a
-session. A failure that started a session shows on that session's sidebar row
-and Kanban card instead.
+session, and a failure the run's agent reported with `sys_scheduled_run_report`.
+Another failure that started a session shows on that session's sidebar row and
+Kanban card instead.
 
 ## Sub-features
 
@@ -17,7 +18,12 @@ and Kanban card instead.
   fails its run with `workflow_missing` and pauses itself.
 - `inbox-failure`: Inbox All shows the automation name, time and failure reason.
 - `session-deduplication`: a failure linked to a session creates no automation Inbox item,
-  even when the session is already read or outside the loaded session pages.
+  even when the session is already read or outside the loaded session pages, unless the
+  run's agent reported it blocked or failed with `sys_scheduled_run_report`; that item shows
+  the agent's one-line reason.
+- `continued-session-limit`: a run that continues an existing session ends when its prompt
+  is delivered, so its agent can't report it; the tool returns
+  `continued_session_not_supported`.
 - `read-state`: Mark as read dismisses that occurrence in this browser, including after reload;
   a new failed run can surface again. Reading does not clear the automation's warning.
 - `pagination`: Check more automations examines another page, including after an empty page.

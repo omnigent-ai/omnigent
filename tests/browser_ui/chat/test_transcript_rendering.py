@@ -835,12 +835,7 @@ def test_worked_fold_forms_without_jolting_the_answer(
     chat_session_contract: ChatSessionContract,
     reduced_motion: bool,
 ) -> None:
-    """The fold that forms over a finished turn's trace moves the answer only toward its rest.
-
-    The fold mounts open over the trace and closes. It used to mount with the trace
-    indented and padded under a row that could not shrink below its padding, so the
-    answer below dropped about 16px in one frame and slid back during the collapse.
-    """
+    """Replacing a single tool summary with the worked row keeps the answer in place."""
     chat = chat_session_contract
     response_id = "fold-in-place"
     answer = "The repo has one README and nothing else."
@@ -865,18 +860,50 @@ def test_worked_fold_forms_without_jolting_the_answer(
     bubble = page.locator('[data-testid="message-bubble"]', has=page.get_by_text(answer)).first
     expect(bubble).to_be_visible()
     page.evaluate(_TRACK_ANSWER_TOP, answer)
+    page.wait_for_function("() => window.__answerTops.length > 0")
 
     chat.emit_idle(response_id)
     expect(bubble.get_by_test_id("turn-worked-fold")).to_have_count(1, timeout=15_000)
     # The trace's content is hidden once its collapse animation ends.
     expect(bubble.locator(".turn-fold-content")).to_be_hidden(timeout=15_000)
     tops = page.evaluate("() => window.__answerTops")
-    before, rest = tops[0], tops[-1]
-    low, high = min(before, rest) - 1, max(before, rest) + 1
-    assert all(low <= top <= high for top in tops), (
-        f"the answer moved past where it settled ({before:.1f} -> {rest:.1f}): "
-        f"{[round(top, 1) for top in tops]}"
+    tops.append(
+        bubble.locator("p", has_text=answer).evaluate("el => el.getBoundingClientRect().top")
     )
+    assert max(tops) - min(tops) <= 1, f"the answer moved: {[round(top, 1) for top in tops]}"
+
+
+@pytest.mark.parametrize("width", [1280, 390], ids=["desktop", "mobile"])
+def test_one_line_reply_uses_the_space_reserved_by_working(
+    page: Page, chat_session_contract: ChatSessionContract, width: int
+) -> None:
+    """A text-only reply and its actions occupy the same space before and after idle."""
+    chat = chat_session_contract
+    response_id = "one-line"
+    chat.set_items([message_item("ask", "user", "Say hello.", response_id=response_id)])
+    chat.update_session(status="running")
+    open_live(page, chat, {"width": width, "height": 800})
+    chat.emit_busy(response_id)
+    working = page.get_by_test_id("working-indicator")
+    expect(working).to_be_visible()
+    height_from_user = """el => el.getBoundingClientRect().bottom -
+      document.querySelector('[data-user-message-id="ask"]').getBoundingClientRect().bottom"""
+    reserved = working.evaluate(height_from_user)
+
+    reply = message_item("reply", "assistant", "Hello!", response_id=response_id)
+    reply["phase"] = "final_answer"
+    chat.emit({"event": "response.output_item.done", "data": {"item": reply}})
+    bubble = page.get_by_test_id("message-bubble").filter(has_text="Hello!")
+    expect(bubble.get_by_test_id("copy-message-link")).to_be_attached()
+    expect(working).to_have_count(0)
+    assert bubble.evaluate(height_from_user) == pytest.approx(reserved, abs=1)
+
+    interrupt = page.get_by_role("button", name="Interrupt", exact=True)
+    expect(interrupt).to_be_visible()
+    chat.emit_idle(response_id)
+    expect(interrupt).to_be_hidden()
+    expect(bubble.get_by_test_id("copy-message-link")).to_be_visible()
+    assert bubble.evaluate(height_from_user) == pytest.approx(reserved, abs=1)
 
 
 def test_streamed_reply_stays_mounted_as_its_turn_commits_and_ends(

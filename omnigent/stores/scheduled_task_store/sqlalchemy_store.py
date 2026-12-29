@@ -24,6 +24,7 @@ from sqlalchemy import (
     asc,
     delete,
     desc,
+    func,
     or_,
     select,
     tuple_,
@@ -80,7 +81,7 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
-from omnigent.entities.scheduled_task import ScheduledTaskPolicy
+from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.scheduled.run_reconciler import (
@@ -227,6 +228,8 @@ _NOT_DISPATCHED, _DISPATCHED = (
 _SKIP_MODE, _QUEUE_MODE = (encode_scheduled_task_overlap_mode(mode) for mode in ("skip", "queue"))
 # How many of a task's ``running`` runs the overlap check reads for one that is not stale.
 _RUNNING_RUN_READ_LIMIT = 20
+# Most stale running runs one read-time check reads.
+_RUNNING_RUN_PAGE_SIZE = 100
 # Most task ids one run lookup puts in its ``IN`` list.
 _TASK_ID_BATCH_SIZE = 500
 
@@ -2361,7 +2364,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     )
                 )
             }
-            failures = []
+            failed_runs = []
             for task in page:
                 run = newest_runs.get(task.id)
                 if run is not None and _passes_over_newest(
@@ -2370,18 +2373,41 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     run = _latest_run(session, current_workspace_id(), task.id, newest=run)
                 if run is not None and (
                     run.status == encode_scheduled_task_run_status("failed")
-                    and run.conversation_id is None
-                ):
-                    failures.append(
-                        AutomationFailure(
-                            task_id=task.id,
-                            task_name=task.name,
-                            run_id=run.id,
-                            scheduled_at=run.scheduled_at,
-                            finished_at=run.finished_at,
-                            error_code=run.error_code,
-                        )
+                    and (
+                        run.conversation_id is None
+                        or run.error_code in AGENT_REPORTED_ERROR_CODES.values()
                     )
+                ):
+                    failed_runs.append((task, run))
+            # One primary-key read for the reasons, only when an agent reported a failure.
+            reported_ids = [
+                run.id
+                for _, run in failed_runs
+                if run.error_code in AGENT_REPORTED_ERROR_CODES.values()
+            ]
+            reasons: dict[str, str | None] = {}
+            if reported_ids:
+                reasons = dict(
+                    row
+                    for row in session.execute(
+                        select(SqlScheduledTaskRun.id, SqlScheduledTaskRun.error).where(
+                            SqlScheduledTaskRun.workspace_id == current_workspace_id(),
+                            SqlScheduledTaskRun.id.in_(reported_ids),
+                        )
+                    ).tuples()
+                )
+            failures = [
+                AutomationFailure(
+                    task_id=task.id,
+                    task_name=task.name,
+                    run_id=run.id,
+                    scheduled_at=run.scheduled_at,
+                    finished_at=run.finished_at,
+                    error_code=run.error_code,
+                    reason=reasons.get(run.id),
+                )
+                for task, run in failed_runs
+            ]
             return failures, cursor
 
     def get_run(self, run_id: str) -> ScheduledTaskRun | None:
@@ -2681,42 +2707,39 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             )
             return session.execute(stmt).first() is not None
 
-    def list_running_runs_for_tasks(
+    def list_stale_running_runs_for_tasks(
         self,
         scheduled_task_ids: builtins.list[str],
     ) -> builtins.list[ScheduledTaskRun]:
-        """List ``running`` runs for the given tasks in the current workspace.
+        """Return a page of these tasks' running runs past the stale-run age.
 
-        Powers the lazy-on-read stale backstop on the scheduled-task LIST
-        endpoint: the route resolves the owner's tasks, then this returns their
-        still-``running`` runs so the route can force-fail the stale ones. Each
-        query seeks ``ix_scheduled_task_runs_task_status`` for up to 500 tasks, so
-        it reads their running runs and none of their history. An empty
-        ``scheduled_task_ids`` returns an empty list without a query.
-
-        :param scheduled_task_ids: Task ids (already owner-scoped by the caller).
-        :returns: ``running`` runs for those tasks, ordered
-            ``scheduled_at DESC, id DESC``.
+        Read at most ``_RUNNING_RUN_PAGE_SIZE`` (100), workspace-scoped and ordered
+        ``scheduled_at DESC, id DESC`` within the page. Failing them removes them
+        from the next read, so later reads reach the rest. Empty ids issue no query.
         """
         if not scheduled_task_ids:
             return []
         running_code = encode_scheduled_task_run_status("running")
+        stale_before = now_epoch() - STALE_RUN_MAX_AGE_SECONDS
         rows: builtins.list[SqlScheduledTaskRun] = []
-        with self._session("list_running_runs_for_tasks") as session:
+        with self._session("list_stale_running_runs_for_tasks") as session:
             for task_ids in batched(sorted(set(scheduled_task_ids)), _TASK_ID_BATCH_SIZE):
-                stmt = (
+                stmt = _seek_task_status(
                     select(SqlScheduledTaskRun)
                     .where(SqlScheduledTaskRun.workspace_id == current_workspace_id())
                     .where(SqlScheduledTaskRun.scheduled_task_id.in_(task_ids))
                     .where(SqlScheduledTaskRun.status == running_code)
-                    # The task/time index would read each task's whole run history.
-                    .with_hint(
-                        SqlScheduledTaskRun,
-                        "FORCE INDEX (ix_scheduled_task_runs_task_status)",
-                        "mysql",
+                    .where(
+                        func.coalesce(
+                            SqlScheduledTaskRun.fired_at, SqlScheduledTaskRun.scheduled_at
+                        )
+                        <= stale_before
                     )
+                    .limit(_RUNNING_RUN_PAGE_SIZE - len(rows))
                 )
                 rows.extend(session.scalars(stmt))
+                if len(rows) >= _RUNNING_RUN_PAGE_SIZE:
+                    break
         rows.sort(key=lambda row: (row.scheduled_at, row.id), reverse=True)
         return [_run_to_entity(r) for r in rows]
 

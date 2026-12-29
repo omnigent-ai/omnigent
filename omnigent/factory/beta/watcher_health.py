@@ -10,9 +10,9 @@ from typing import Any, Literal
 from omnigent.entities import Conversation, ScheduledTask, SessionPermission
 from omnigent.factory.beta.watcher_ownership import is_current_watcher, watcher_owned
 from omnigent.factory.managed_tasks import (
-    START_RETRY_ADVICE,
     ConnectionProvider,
     WatcherTarget,
+    start_failed_reason,
     watcher_target,
 )
 from omnigent.server.scheduled.schedule import next_scheduled_time
@@ -24,17 +24,25 @@ from omnigent.stores.conversation_store import (
     failed_unbound_startup,
 )
 
-# "starting" is reserved for watchers that provisioning marks as initializing.
+# "starting" is a marked first start, or a start or Repair still in progress.
 WatcherState = Literal["needs_repair", "starting", "paused", "healthy", "lead_not_started"]
 WatcherAction = Literal["repair_watcher", "reconnect_account", "delivery_recovery"]
 GrantObservation = Literal["ok", "revoked", "unknown"]
-# The session labels the failed-start check reads; a caller's bounded session read includes them.
-STARTUP_LABEL_KEYS = (STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
 # The connection marks the one watcher whose first start creates its session on its first fire.
 INITIALIZING_FIELD = "manager_initializing"
 START_FAILURE_FIELD = "manager_start_failure"
 # Bound the marked watcher's first start; Repair creates a watcher with a fresh clock.
 STARTING_TIMEOUT_SECONDS = 20 * 60
+# A connection's manager operation left this long may be taken over.
+MANAGER_OPERATION_TIMEOUT_SECONDS = 10 * 60
+
+
+def manager_operation_expired(operation: Any, now: float) -> bool:
+    return (
+        isinstance(operation, dict)
+        and type(operation.get("started_at")) is int
+        and operation["started_at"] <= int(now) - MANAGER_OPERATION_TIMEOUT_SECONDS
+    )
 
 
 def _first_start_deadline(task: ScheduledTask) -> int:
@@ -65,6 +73,20 @@ def watcher_matches(
         and task.state not in ("deleted", "completed")
         and watcher_target(task.prompt) == target
         and all(getattr(task, name) == value for name, value in (canonical or {}).items())
+    )
+
+
+def watcher_session_label_keys() -> tuple[str, ...]:
+    """The session labels health reads, so a bounded session read includes them."""
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+    from omnigent.server.scheduled.fire import continued_session_label_keys
+
+    return (
+        *continued_session_label_keys(),
+        MANAGER_TARGET_LABEL,
+        STARTUP_LABEL,
+        STARTUP_SETTLED_BY_LABEL,
+        *STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     )
 
 
@@ -119,8 +141,60 @@ def watcher_session_usable(
     )
 
 
-def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
-    return f"The {provider.name} manager's sandbox didn't start: {reason}. {START_RETRY_ADVICE}"
+def observed_watcher_health(
+    provider: ConnectionProvider,
+    payload: dict[str, Any],
+    task: ScheduledTask | None,
+    *,
+    target: WatcherTarget,
+    session: Callable[[str], Conversation | None],
+    session_grants: Callable[
+        [Conversation], tuple[Sequence[SessionPermission], str | None] | None
+    ],
+    session_problem: Callable[[ScheduledTask, Conversation], tuple[str, str] | None],
+    task_has_grants: Callable[[str], bool],
+    lead_started: Callable[[], bool],
+    configuration: Mapping[str, Any] | None,
+    expected_agent: str | None = None,
+    can_manage: bool = False,
+) -> WatcherHealth:
+    """Read an owned watcher's task grants, then its session and continued-session check,
+    then judge it against its canonical *configuration*. Another account's task reads nothing
+    more: its ownership decides. Without a configuration, this server can't run the watcher."""
+    if configuration is None:
+        return WatcherHealth("needs_repair", reason=unsupported_watcher(provider))
+    source: Conversation | None = None
+    shared = usable = False
+    if task is not None and watcher_owned(provider, payload, task):
+        owned: ScheduledTask = task
+        shared = task_has_grants(owned.id)
+        source = session(owned.session_id) if owned.session_id else None
+        if source is not None:
+            current: Conversation = source
+            usable = watcher_session_usable(
+                owned,
+                current,
+                target=f"{target.project_id}:{target.connection_id}",
+                grants=lambda: session_grants(current),
+                problem=lambda: session_problem(owned, current),
+            )
+    return watcher_health(
+        provider,
+        payload,
+        task,
+        source,
+        target=target,
+        lead_started=lead_started,
+        task_has_grants=shared,
+        session_usable=usable,
+        canonical=configuration,
+        expected_agent=expected_agent,
+        can_manage=can_manage,
+    )
+
+
+def unsupported_watcher(provider: ConnectionProvider) -> str:
+    return f"This server can't run this {provider.name} watcher."
 
 
 def start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
@@ -155,6 +229,13 @@ def watcher_health(
 
     def decide() -> WatcherHealth:
         repair = WatcherHealth("needs_repair", "repair_watcher" if provider.repairable else None)
+        operation = payload.get("manager_operation")
+        # A start or Repair holds polling while it runs, before its watcher may exist.
+        if operation is not None and (task is None or is_current_watcher(provider, payload, task)):
+            if manager_operation_expired(operation, time.time()):
+                reason = "A previous repair did not finish; click Repair. Polling is held."
+                return replace(repair, reason=reason)
+            return WatcherHealth("starting", reason="Repair is in progress; polling is held.")
         if task is None or not watcher_owned(provider, payload, task):
             return repair if lead_started() else replace(repair, state="lead_not_started")
         if not is_current_watcher(provider, payload, task):

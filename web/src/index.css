@@ -15,6 +15,14 @@
   syntax: "*";
   inherits: false;
 }
+@property --app-sidebar-width {
+  syntax: "*";
+  inherits: false;
+}
+@property --omnigent-sidebar-width {
+  syntax: "*";
+  inherits: false;
+}
 
 /* Streamdown ships utility classes pre-compiled in its dist; this @source
  * pragma tells Tailwind v4 to scan those files so the classes survive the
@@ -1311,12 +1319,6 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
   }
 }
 
-/* Snap target for the "Worked for" fold row (scrollIntoView block:"start").
- * Keep it below the overlaid glass header after programmatic navigation. */
-.turn-fold-row {
-  scroll-margin-top: 88px;
-}
-
 /* Turn rail's edges dissolve so it's clear the ticks scroll past both ends.
  * Short symmetric ramps since the ticks are small and evenly spaced. The ramp
  * width comes from --turn-rail-fade, set inline from TurnRail's FADE constant
@@ -1578,6 +1580,7 @@ html[data-electron-mac] .electron-sidebar-header-actions {
 /* Keep Collapse beside the traffic lights while the sidebar is open, and dock
  * the Back/Forward pair at its right edge. */
 html[data-electron-mac] .app-shell[data-sidebar-open] .electron-sidebar-header-actions {
+  --app-sidebar-width: inherit;
   right: calc(100% - var(--app-sidebar-width) + 0.75rem);
 }
 html[data-electron-mac]
@@ -1823,10 +1826,6 @@ html[data-electron-mac] .breadcrumb-folder {
       black calc(100% - 32px),
       transparent 100%
     );
-  }
-
-  [data-ios-native] .turn-fold-row {
-    scroll-margin-top: calc(88px + var(--omnigent-inset-top));
   }
 
   /* Android: the floating server-switcher pill sits at the top. Start the
@@ -2162,7 +2161,8 @@ body {
 /* The virtualized transcript holds its own read position across history
  * prepends, row re-measures and changes above the list (Transcript.tsx), so
  * native anchoring would double-count each of them. */
-[data-virtualized-transcript] {
+[data-virtualized-transcript],
+[data-expanding-trace] {
   overflow-anchor: none;
 }
 
@@ -3322,18 +3322,36 @@ body {
     opacity: 0;
   }
 }
+@keyframes tool-row-enter {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+@keyframes tool-row-leave {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(-100%);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tool-row-entering {
+    animation: tool-row-enter 200ms ease-out;
+  }
+  .tool-row-leaving {
+    animation: tool-row-leave 200ms ease-out forwards;
+  }
+}
+
 .turn-fold-content {
   overflow: hidden;
 }
 .turn-fold-content[data-state="open"] {
   animation: turn-fold-expand 200ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-/* User-click expands open at full height in one frame: the animation
-   starts at height 0, so the snap-to-top that accompanies a user expand
-   would clamp against a scroller that has no room yet, then lose the
-   200ms growth to the stick-to-bottom pin / scroll anchoring. */
-.turn-fold-content-instant[data-state="open"] {
-  animation: none;
 }
 .turn-fold-content[data-state="closed"] {
   animation: turn-fold-collapse 200ms cubic-bezier(0.4, 0, 0.2, 1);
@@ -3342,6 +3360,15 @@ body {
   .turn-fold-content[data-state="open"],
   .turn-fold-content[data-state="closed"] {
     animation: none;
+  }
+}
+
+/* A newly delivered final answer reserves its space while the worked heading settles. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-answer-waiting],
+  [data-role="assistant"]:has([data-answer-waiting], [data-answer-streaming])
+    [data-assistant-actions] {
+    visibility: hidden;
   }
 }
 

@@ -4,7 +4,7 @@
 // label freezes at its first-render value until something else re-renders.
 //
 // One MODULE-LEVEL `setInterval` drives every subscriber (same pattern as
-// `useWorkingLabelTick` / `useIsMobileViewport`): a single timer regardless of
+// `useIsMobileViewport`): a single timer regardless of
 // how many rows are on screen, rather than one interval per row. Subscribers
 // read the shared `now` via `useSyncExternalStore`; `getSnapshot` returns the
 // SAME Date reference between ticks so React doesn't loop, and the timer swaps
