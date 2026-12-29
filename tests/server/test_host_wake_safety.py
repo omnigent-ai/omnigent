@@ -306,6 +306,7 @@ def _install_wake_sdk(monkeypatch: pytest.MonkeyPatch, api: _WakeSandboxApi) -> 
 async def test_stale_wake_teardown_preserves_reconnections(
     db_uri: str, initial_host: bool, reconnect_host: bool, reconnect_runner: bool
 ) -> None:
+    """A host or runner reconnecting while stale-wake teardown awaits keeps its new tunnel."""
     hosts, provider, deployment, launch = await _launch(db_uri, running=False)
     _age_heartbeat(db_uri, launch.host_id)
     conversations = SqlAlchemyConversationStore(db_uri)

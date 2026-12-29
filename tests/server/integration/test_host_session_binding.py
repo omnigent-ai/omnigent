@@ -41,7 +41,6 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 )
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import feature_flags
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import Feature, FeatureFlags
@@ -71,6 +70,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.conversation_store import record_background_tasks
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
@@ -4563,10 +4563,15 @@ async def test_resumable_managed_wake_ignores_stale_db_liveness(
     assert calls == ["wake islo"]
 
 
-@pytest.mark.parametrize("tunnel_found", [True, False], ids=["tunnel-found", "no-tunnel"])
+@pytest.mark.parametrize(
+    ("tunnel_found", "single_flight"),
+    [(True, True), (False, True), (True, False)],
+    ids=["tunnel-found", "no-tunnel", "tunnel-found-legacy"],
+)
 async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_paused(
     db_uri: str,
     tunnel_found: bool,
+    single_flight: bool,
 ) -> None:
     """A paused Islo host wakes stale tunnels and signals re-address when online cross-replica.
 
@@ -4609,6 +4614,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
             managed_token=start.token,
         )
 
+    # The first status poll triggers teardown; later running polls expose skip_if_running.
     status_results = iter([False])
 
     class WakeProvider(FakeSandboxLauncher):
@@ -4627,7 +4633,8 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
     )
     tracker = ManagedLaunchTracker()
     host_registry = HostRegistry()
-    tunnel_registry = TunnelRegistry()
+    retired: list[str] = []
+    tunnel_registry = TunnelRegistry(on_retire=retired.append)
     if tunnel_found:
         host_registry.register(
             conv.host_id,
@@ -4648,10 +4655,8 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
         tunnel_registry=tunnel_registry,
     )
 
-    previous_flags = feature_flags._serving_feature_flags
-    flags = FeatureFlags(enabled_features=frozenset({Feature.MANAGED_RESUME_SINGLE_FLIGHT}))
-    feature_flags.serve_feature_flags(lambda: flags)
-    try:
+    enabled = {Feature.MANAGED_RESUME_SINGLE_FLIGHT} if single_flight else set()
+    with serving_features(enabled):
         with pytest.raises(OmnigentError) as exc:
             await sessions_module._maybe_wake_stale_resumable_managed_sandbox(
                 session_id=conv.id,
@@ -4661,10 +4666,10 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
             )
         assert exc.value.code == ErrorCode.WRONG_REPLICA
         assert fake.resumed == (["sb-stale-tunnel-islo"] if tunnel_found else [])
-    finally:
-        feature_flags._serving_feature_flags = previous_flags
+        assert len(fake.host_starts) == (1 if tunnel_found else 0)
     assert host_registry.get(conv.host_id) is None
     assert tunnel_registry.get("runner_stale_tunnel") is None
+    assert retired == []
 
 
 @pytest.mark.parametrize(
