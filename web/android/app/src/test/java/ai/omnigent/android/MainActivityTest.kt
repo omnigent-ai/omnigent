@@ -579,14 +579,25 @@ class MainActivityTest {
 
         assertEquals(View.GONE, activity.switchButton().visibility)
         val script = shadowOf(webView).lastEvaluatedJavascript.orEmpty()
-        val payload =
-            JSONObject(script.substringAfter("EmitServerPicker(").substringBeforeLast(");"))
+        fun pickedServer() =
+            JSONObject(
+                shadowOf(webView)
+                    .lastEvaluatedJavascript
+                    .orEmpty()
+                    .substringAfter("EmitServerPicker(")
+                    .substringBeforeLast(");"),
+            ).getString("currentServer")
         // The workspace selector tells this server apart from others on its host.
-        assertEquals(page.toString(), payload.getString("currentServer"))
+        assertEquals(page.toString(), pickedServer())
         assertTrue(script.contains("\"canSignOut\":true"))
         for (action in DatabricksAuthDebugMenu.ACTIONS) {
             assertTrue(script.contains("{\"id\":${action.id},\"label\":\"${action.label}\"}"))
         }
+
+        // Sign-in that landed on another host still names the server the user picked.
+        activity.setDeclared("pinnedOrigin", "https://landing.example.test")
+        activity.requestServerPicker()
+        assertEquals(page.toString(), pickedServer())
     }
 
     @Test

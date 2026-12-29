@@ -178,6 +178,21 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
       !managed.some((managedUrl) => recentFor(managedUrl) === url)
     );
   });
+  // A host listed with several workspaces shows the workspace, so its rows differ.
+  const listed = [currentServer ?? info.currentOrigin, ...managed, ...recentOthers.map(shownAs)];
+  const sharedHosts = new Set(
+    listed
+      .filter((url) =>
+        listed.some(
+          (other) => hostOf(other) === hostOf(url) && workspaceOf(other) !== workspaceOf(url),
+        ),
+      )
+      .map(hostOf),
+  );
+  const addressOf = (url: string) =>
+    sharedHosts.has(hostOf(url)) && workspaceOf(url) !== ""
+      ? `${hostOf(url)} · ${workspaceOf(url)}`
+      : hostOf(url);
   const currentManaged = managed.find(isCurrent);
   // Name and host come from the same URL, so they always describe one server.
   const currentAddress = hostOf(currentServer ?? info.currentOrigin);
@@ -311,7 +326,7 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
                           // No organization name: the server's own, beside its host.
                           <ServerLabel
                             name={ownName(url)}
-                            host={hostOf(url)}
+                            host={addressOf(url)}
                             className={current ? "font-medium" : undefined}
                           />
                         )}
@@ -329,7 +344,7 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
                       <CheckIcon className="size-4 shrink-0" />
                       <ServerLabel
                         name={currentOwnName}
-                        host={currentAddress}
+                        host={addressOf(currentServer ?? info.currentOrigin)}
                         className="font-medium"
                       />
                     </DropdownMenuItem>
@@ -341,7 +356,7 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
                       onSelect={() => void switchServer(url)}
                     >
                       <span className="size-4 shrink-0" aria-hidden="true" />
-                      <ServerLabel name={ownName(shownAs(url))} host={hostOf(shownAs(url))} />
+                      <ServerLabel name={ownName(shownAs(url))} host={addressOf(shownAs(url))} />
                     </DropdownMenuItem>
                   ))}
                 </>

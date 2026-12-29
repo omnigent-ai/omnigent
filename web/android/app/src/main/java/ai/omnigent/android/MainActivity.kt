@@ -833,8 +833,8 @@ class MainActivity : AppCompatActivity() {
         val payload =
             JSONObject()
                 .put("currentOrigin", origin)
-                // Names the workspace (`?o=`) when several share this origin.
-                .put("currentServer", store.currentServerUrl().takeIf { originOf(it) == origin })
+                // The server the user picked: its workspace (`?o=`), and its host if sign-in moved.
+                .put("currentServer", store.currentServerUrl())
                 .put("managedServers", JSONArray(store.managed.serverUrls))
                 .put(
                     "recentServers",

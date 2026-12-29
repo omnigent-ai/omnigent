@@ -407,6 +407,8 @@ describe("SidebarServerPicker", () => {
       .filter((item) => /shared\.example\.com/.test(item.textContent ?? ""));
     expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveAttribute("data-disabled");
+    expect(rows[0]).toHaveTextContent("shared.example.com · 1");
+    expect(rows[1]).toHaveTextContent("shared.example.com · 2");
     fireEvent.click(rows[1]);
     await waitFor(() =>
       expect(switchServer).toHaveBeenCalledWith("https://shared.example.com/?o=2"),
