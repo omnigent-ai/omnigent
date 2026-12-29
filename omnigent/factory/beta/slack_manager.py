@@ -822,6 +822,46 @@ def synchronize_manager_state(
     raise changed
 
 
+def set_desired_state(
+    factory: FactoryRuntime, target: WatcherTarget, desired_state: str, *, actor: str | None
+) -> dict[str, Any]:
+    """Save Pause or Resume on the connection, apply it to its watcher, and return the document.
+
+    The write doesn't take Repair's operation, so a Pause wins over a start in progress.
+    """
+    provider = target_provider(target)
+    key = (target.project_id, target.kind, target.connection_id)
+    for _ in range(8):
+        current = factory.beta.get_doc(*key)
+        if current is None or current.payload.get("v") != 1:
+            raise OmnigentError(
+                f"This project has no such {connection_label(provider)}", code=ErrorCode.NOT_FOUND
+            )
+        if factory.beta.update_claim_metadata(
+            *key,
+            {"desired_state": desired_state},
+            claim_kind=held_claim(target.kind),
+            expected_metadata={
+                "desired_state": current.payload.get("desired_state"),
+                "manager_task_id": current.payload.get("manager_task_id"),
+            },
+        ):
+            found = synchronize_manager_state(factory, target, owner=actor)
+            _audit(
+                factory,
+                provider,
+                target.project_id,
+                "manager_" + desired_state,
+                actor=actor,
+                binding_id=target.connection_id,
+                manager_task_id=found.get("manager_task_id"),
+            )
+            return found
+    raise OmnigentError(
+        f"The {connection_label(provider)} changed; retry", code=ErrorCode.CONFLICT
+    )
+
+
 def ensure_manager(
     factory: FactoryRuntime,
     project: Project,
@@ -1213,45 +1253,12 @@ def _settle_and_read(
 ) -> dict[str, Any]:
     """Pause the watcher, let its check finish, then read its record before any deletion.
 
-    A refusal deletes nothing, so it puts the watcher back as the link wants it now.
+    A refusal deletes nothing; Repair's last state sync then puts the watcher back.
     """
     target = watcher_target(task.prompt)
     assert target is not None
-    paused = _pause_repair_snapshot(tasks, task, target)
-    try:
-        return _settled_record(factory, tasks, task, payload, interrupt, record)
-    except OmnigentError:
-        _restore_desired_state(factory, tasks, paused, target, payload)
-        raise
-
-
-def _restore_desired_state(
-    factory: FactoryRuntime,
-    tasks: ScheduledTaskStore,
-    paused: ScheduledTask,
-    target: WatcherTarget,
-    payload: dict[str, Any],
-) -> None:
-    """Apply the link's current desired state, rechecked under the task's row lock."""
-
-    def wanted() -> str:
-        current = factory.beta.get_doc(target.project_id, target.kind, target.connection_id)
-        state = (current.payload if current is not None else payload).get("desired_state")
-        return "paused" if state not in (None, "active") else "active"
-
-    for _ in range(3):
-        desired = wanted()
-
-        def unchanged(current: ScheduledTask, desired: str = desired) -> None:
-            _require_repair_snapshot(current, paused)
-            if wanted() != desired:
-                raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
-
-        try:
-            tasks.update(paused.id, state=desired, guard=unchanged)
-            return
-        except OmnigentError:
-            continue
+    _pause_repair_snapshot(tasks, task, target)
+    return _settled_record(factory, tasks, task, payload, interrupt, record)
 
 
 def _settled_record(

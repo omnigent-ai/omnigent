@@ -1051,49 +1051,20 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     async def change_desired_state(
         request: Request, binding_id: str, caller: BetaCaller, desired_state: str
     ) -> dict[str, Any]:
-        from omnigent.factory.beta.slack_manager import manager_state, synchronize_manager_state
+        from omnigent.factory.beta.slack_manager import manager_state, set_desired_state
 
         key = parse_id(binding_id)
         if key is None:
             raise _invalid("Give a binding id")
-        store = beta(request)
-
-        def change() -> dict[str, Any]:
-            # This CAS intentionally does not take Repair's lease: Pause must win preparation.
-            for _ in range(8):
-                current = store.get_doc(caller.project.id, BINDING_KIND, key)
-                if current is None or current.payload.get("v") != 1:
-                    raise OmnigentError(
-                        "This project has no such Slack link", code=ErrorCode.NOT_FOUND
-                    )
-                if store.update_claim_metadata(
-                    caller.project.id,
-                    BINDING_KIND,
-                    key,
-                    {"desired_state": desired_state},
-                    claim_kind=CLAIM_KIND,
-                    expected_metadata={
-                        "desired_state": current.payload.get("desired_state"),
-                        "manager_task_id": current.payload.get("manager_task_id"),
-                    },
-                ):
-                    found = synchronize_manager_state(
-                        request.app.state.factory,
-                        WatcherTarget(caller.project.id, key, BINDING_KIND),
-                        owner=caller.user_id,
-                    )
-                    record(
-                        store,
-                        caller.project.id,
-                        "manager_" + desired_state,
-                        actor=caller.user_id,
-                        binding_id=key,
-                        manager_task_id=found.get("manager_task_id"),
-                    )
-                    return _link_json(key, found, request.app.state.factory)
-            raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
-
-        found = await asyncio.to_thread(change)
+        factory = request.app.state.factory
+        target = WatcherTarget(caller.project.id, key, BINDING_KIND)
+        found = _link_json(
+            key,
+            await asyncio.to_thread(
+                set_desired_state, factory, target, desired_state, actor=caller.user_id
+            ),
+            factory,
+        )
         if found.get("manager_task_id"):
             await sync_manager(request, found["manager_task_id"])
         found["manager_state"] = await asyncio.to_thread(
