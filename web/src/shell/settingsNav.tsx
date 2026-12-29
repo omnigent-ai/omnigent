@@ -111,7 +111,7 @@ interface SettingsNavGroup {
  * absent only in header single-user mode. The Admin group (Members / Policies)
  * appears for admins in ANY multi-user mode since both accounts and OIDC share
  * the `users.is_admin` flag and the server enforces admin on every route;
- * Members also needs the server's user directory (`userDirectory`). The
+ * a `userDirectory` of false (no user directory to list) also hides Members. The
  * Desktop group (Local CLI) appears only in the Electron shell. Harnesses is
  * left out when the deployment curated out every harness.
  */
@@ -259,7 +259,7 @@ export function useSettingsRoute(): {
   // pages self-gate + the server 403s, so no accounts-mode carve-out here.
   // Members and Sharing are the exception: single-user mode has no other
   // users, so a direct hit to either falls back to the default section.
-  // Members falls back too until the server advertises a user directory to list.
+  // Members falls back too where the server reports no user directory to list.
   const singleUser = isSingleUserMode(info);
   const isValidSection =
     (SECTION_IDS as readonly string[]).includes(next) &&

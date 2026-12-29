@@ -72,8 +72,9 @@ it.each([
 it.each([
   [true, ["members", "policies", "sharing"]],
   [false, ["policies", "sharing"]],
+  [undefined, ["members", "policies", "sharing"]],
 ] as const)(
-  "offers an admin Members search only where the server has a user directory: %s",
+  "hides an admin's Members search only where the server reports no user directory: %j",
   (available, sections) => {
     viewer.isAdmin = true;
     const { targets } = searchTargets({

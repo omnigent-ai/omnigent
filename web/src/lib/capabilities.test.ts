@@ -589,15 +589,26 @@ it.each([
 });
 
 describe("resolveServerInfo user_directory_available", () => {
-  it("keeps an explicit false", async () => {
-    const resolved = await probe({ user_directory_available: false });
-    expect(resolved.user_directory_available).toBe(false);
+  // Only an explicit false rules Members out. A server that predates the field
+  // omits it, and Members then follows the usual admin and single-user rules.
+  it.each([
+    [true, true, true],
+    [false, false, false],
+    [undefined, undefined, true],
+    ["false", undefined, true],
+  ] as const)("reads %j as %j, so Members can load: %j", async (advertised, decoded, available) => {
+    const resolved = await probe({
+      sharing_mode: "on",
+      ...(advertised === undefined ? {} : { user_directory_available: advertised }),
+    });
+    const { userDirectoryAvailable } = await import("./capabilities");
+    expect(resolved.user_directory_available).toBe(decoded);
+    expect(userDirectoryAvailable(resolved)).toBe(available);
   });
 
-  it("fails closed when a server omits the field", async () => {
-    // Members shows only when the server advertises its user directory.
-    const resolved = await probe({ sharing_mode: "on" });
-    expect(resolved.user_directory_available).toBe(false);
+  it("leaves Members to the usual rules while the probe loads", async () => {
+    const { userDirectoryAvailable } = await import("./capabilities");
+    expect(userDirectoryAvailable("loading")).toBe(true);
   });
 });
 

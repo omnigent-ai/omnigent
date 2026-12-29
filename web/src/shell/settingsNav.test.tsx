@@ -491,6 +491,32 @@ describe("SettingsSidebarBody", () => {
     expect(screen.getByTestId("settings-nav-sharing")).toHaveAttribute("href", "/settings/sharing");
   });
 
+  it.each([
+    ["an older header-auth server", null, false],
+    ["an older accounts server", "/login", false],
+    ["a /v1/info probe that hasn't answered yet", null, true],
+  ] as const)(
+    "shows Members to an admin on %s, where user_directory_available is unset",
+    (_case, loginUrl, loading) => {
+      // Only an explicit false hides Members; without one, an admin on a server
+      // that isn't single-user keeps it.
+      mocks.loginUrl = loginUrl;
+      mocks.singleUser = false;
+      mocks.userDirectory = undefined;
+      mocks.loading = loading;
+      mocks.isAdmin = true;
+      renderBody();
+      expect(screen.getByTestId("settings-nav-members")).toHaveAttribute(
+        "href",
+        "/settings/members",
+      );
+      expect(screen.getByTestId("settings-nav-sharing")).toHaveAttribute(
+        "href",
+        "/settings/sharing",
+      );
+    },
+  );
+
   it("hides the admin sub-categories for a non-admin", () => {
     mocks.accountsEnabled = true;
     mocks.isAdmin = false;
@@ -584,12 +610,18 @@ describe("useSettingsRoute", () => {
     expect(routeHook("/settings/policies")).toEqual({ inSettings: true, section: "policies" });
   });
 
-  it("sends /settings/members to the default section while /v1/info loads and on a server that omits the field", () => {
-    mocks.loading = true;
-    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "general" });
-    mocks.loading = false;
-    mocks.userDirectory = undefined;
-    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "general" });
+  it.each([
+    ["while /v1/info loads", true, undefined],
+    ["on an older server that doesn't send the field", false, undefined],
+    ["where the server has a user directory", false, true],
+  ] as const)("keeps /settings/members valid %s", (_case, loading, available) => {
+    // Only an explicit false sends Members to General; otherwise the usual
+    // single-user rule decides, as it did before the field.
+    mocks.loginUrl = null;
+    mocks.singleUser = false;
+    mocks.loading = loading;
+    mocks.userDirectory = available;
+    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "members" });
   });
 
   it("redirects a direct /settings/members or /settings/sharing to the default section in single-user mode", () => {
