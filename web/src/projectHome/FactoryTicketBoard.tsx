@@ -96,7 +96,7 @@ import {
   rateLimitRemainingMs,
 } from "@/lib/throttleWindow";
 import { createStoredPreference } from "@/lib/storedChoicePreference";
-import { getCurrentUserId, getIdentityStatus, subscribeIdentity } from "@/lib/identity";
+import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { ApiError } from "@/lib/sessionsApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
@@ -205,36 +205,14 @@ function projectViewTab(tab: string | null): "home" | "rules" | "" {
   return tab === "home" || tab === "rules" ? tab : "";
 }
 
-const identityKindSnapshot = () => getIdentityStatus().kind;
-
-const FACTORY_BOARD_MEMORY = "omnigent.factoryBoard";
-
 /** The view and panels *viewerId* last left *projectId* on, kept in this browser. */
 function factoryBoardMemory(viewerId: string, projectId: string) {
-  const key = (name: string) => `${FACTORY_BOARD_MEMORY}.${name}.${viewerId}.${projectId}`;
+  const key = (name: string) => `omnigent.factoryBoard.${name}.${viewerId}.${projectId}`;
   return {
     sessionPreference: createStoredPreference(key("sessionPanel"), (stored) => stored, ""),
     ticketPreference: createStoredPreference(key("ticketPanel"), (stored) => stored, ""),
     viewPreference: createStoredPreference(key("view"), projectViewTab, ""),
   };
-}
-
-/** Whether any viewer of this browser left *projectId* on Home or Config. */
-function someViewRemembered(projectId: string): boolean {
-  try {
-    for (let index = 0; index < window.localStorage.length; index++) {
-      const key = window.localStorage.key(index);
-      if (
-        key?.startsWith(`${FACTORY_BOARD_MEMORY}.view.`) &&
-        key.endsWith(`.${projectId}`) &&
-        projectViewTab(window.localStorage.getItem(key))
-      )
-        return true;
-    }
-  } catch {
-    // Unreadable storage remembers nothing.
-  }
-  return false;
 }
 
 /** Parameters with which a project link names its own panel, so no remembered one returns. */
@@ -319,9 +297,7 @@ export function FactoryProjectGate({
   const navigationType = useNavigationType();
   const initialNavigation = useIsInitialNavigation();
   const replaceSearchParams = useReplaceSearchParams();
-  // Boot resolves identity; the store names the viewer the moment it settles.
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId);
-  const identityKind = useSyncExternalStore(subscribeIdentity, identityKindSnapshot);
   // An arrival on the bare project URL takes in the Home or Config view the viewer left, and
   // its ticket, before the board mounts, so the Board never shows first. Back keeps its URL.
   const [arrivedProject, setArrivedProject] = useState<string | null>(null);
@@ -332,17 +308,11 @@ export function FactoryProjectGate({
     !composer &&
     !searchParams.has("tab") &&
     !PROJECT_PANEL_PARAMS.some((name) => searchParams.has(name));
-  const awaitingViewer =
-    projectId !== null &&
-    arriving &&
-    viewerId === null &&
-    identityKind === "unknown" &&
-    someViewRemembered(projectId);
   const returnTo =
     projectId !== null && arriving && viewerId !== null
       ? rememberedViewSearch(searchParams, viewerId, projectId)
       : null;
-  if (projectId !== null && arrivedProject !== projectId && !awaitingViewer && returnTo === null)
+  if (projectId !== null && arrivedProject !== projectId && returnTo === null)
     setArrivedProject(projectId);
   const returnSearch = returnTo?.search.toString() ?? null;
   const returnTicket = returnTo?.ticketId ?? null;
@@ -359,7 +329,7 @@ export function FactoryProjectGate({
   const placeholderTitle = (
     <DocumentTitle title={joinTitle(projectName, PROJECT_VIEW_LABELS[placeholderView])} />
   );
-  if (pending || awaitingViewer || returnTo !== null) {
+  if (pending || returnTo !== null) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
         {placeholderTitle}

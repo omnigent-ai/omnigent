@@ -6860,37 +6860,6 @@ describe("Factory team session panel", () => {
         expect(localStorage.getItem(viewStorageKey)).toBeNull();
       });
 
-      it("waits for the viewer before opening the remembered Home", async () => {
-        identity.known = false;
-        identity.owner = null;
-        localStorage.setItem(viewStorageKey, "home");
-        localStorage.setItem(ticketStorageKey, `ticket=${TICKET_ID}`);
-        const recorded = serveViews();
-        renderHome(true, undefined, withViews);
-        const settingsPath = `/v1/projects/${PROJECT_ID}/factory`;
-        await waitFor(() => expect(recorded.some(({ path }) => path === settingsPath)).toBe(true));
-        await act(
-          () =>
-            new Promise<void>((resolve) => {
-              setTimeout(resolve, 50);
-            }),
-        );
-        expect(screen.getByLabelText("Loading project")).toBeVisible();
-        expect(screen.queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
-
-        act(() => {
-          identity.known = true;
-          identity.owner = "viewer@example.test";
-          for (const listener of identity.listeners) listener();
-        });
-
-        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
-        expect(currentView()).toBe("Home");
-        await waitFor(() =>
-          expect(location()).toBe(`/projects/Payments?tab=home&ticket=${TICKET_ID}`),
-        );
-      });
-
       it.each([
         { view: "home", unavailable: "no linked Home space", betaAvailable: true },
         { view: "rules", unavailable: "no Config beta", betaAvailable: false },
