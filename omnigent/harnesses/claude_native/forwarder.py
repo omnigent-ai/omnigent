@@ -53,6 +53,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_bridge_id,
     read_claude_context_state,
     read_claude_session_id,
+    read_escaped_prompts,
     read_hook_events_from_offset,
     read_hook_events_since_with_position,
     read_message_deltas_from_offset,
@@ -6975,6 +6976,7 @@ async def _forward_available_items(
         dedupe.pending_settled_response_id = state.pending_settled_response_id
         dedupe.pending_settled_at = state.pending_settled_at
     transcript_root = sandboxed_transcript_root(bridge_dir)
+    escaped_prompts = read_escaped_prompts(bridge_dir)
     result = await asyncio.to_thread(
         _read_transcript_items_for_state,
         replace(state, settled_at=dedupe.settled_at),
@@ -6984,6 +6986,7 @@ async def _forward_available_items(
         dedupe.pending_settled_at,
         end_offset,
         *((transcript_root,) if transcript_root is not None else ()),
+        **({"escaped_prompts": escaped_prompts} if escaped_prompts else {}),
     )
     items = result.items
     if not items:
@@ -7657,6 +7660,7 @@ def _read_transcript_items_for_state(
     pending_settled_at: float | None = None,
     end_offset: int | None = None,
     transcript_root: Path | None = None,
+    escaped_prompts: Collection[str] = (),
 ) -> TranscriptReadResult:
     """
     Read transcript items using the best cursor available in ``state``.
@@ -7671,6 +7675,7 @@ def _read_transcript_items_for_state(
     :param end_offset: Byte offset the read stops at, so the items match the
         snapshot a caller already inspected. ``None`` reads to the end.
     :param transcript_root: A sandboxed session's transcript root, or ``None``.
+    :param escaped_prompts: Prompts the bridge escaped, mirrored as sent.
     :returns: Transcript items and updated cursors. States without a
         byte offset are migrated by one line-cursor compatibility scan.
     """
@@ -7685,6 +7690,7 @@ def _read_transcript_items_for_state(
             pending_settled_at=pending_settled_at,
             settled_at=state.settled_at,
             transcript_root=transcript_root,
+            escaped_prompts=escaped_prompts,
         )
     return read_transcript_items_from_offset(
         state.transcript_path,
@@ -7698,6 +7704,7 @@ def _read_transcript_items_for_state(
         settled_at=state.settled_at,
         byte_limit=None if end_offset is None else max(0, end_offset - state.byte_offset),
         transcript_root=transcript_root,
+        escaped_prompts=escaped_prompts,
     )
 
 

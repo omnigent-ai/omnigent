@@ -299,3 +299,79 @@ async def test_forwarder_posts_web_injected_terminal_transcript_items(tmp_path: 
         "agent": "claude-native-ui",
         "content": [{"type": "output_text", "text": "owned by executor"}],
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("escaped_by_bridge", "mirrored"),
+    [
+        (True, ["\\/permissions", "/permissions"]),
+        (False, ["\\\\/permissions", "\\/permissions"]),
+    ],
+    ids=["bridge-escaped", "typed-in-terminal"],
+)
+async def test_forwarder_mirrors_bridge_escaped_prompts_as_sent(
+    tmp_path: Path, escaped_by_bridge: bool, mirrored: list[str]
+) -> None:
+    """
+    A literal ``\\/permissions`` and an escaped ``/permissions`` from Chat each
+    mirror as sent, so each settles its own queued message. Prompts the bridge
+    did not escape keep their backslashes.
+    """
+    bridge_dir = tmp_path / "bridge"
+    pasted = [
+        bridge._escape_unsupported_slash_command(text)
+        for text in ("\\/permissions", "/permissions")
+    ]
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": f"user-{index}",
+                    "message": {"role": "user", "content": text},
+                }
+            )
+            + "\n"
+            for index, text in enumerate(pasted)
+        ),
+        encoding="utf-8",
+    )
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "Stop",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+        },
+    )
+    if escaped_by_bridge:
+        for text in pasted:
+            bridge._record_escaped_prompt(bridge_dir, text)
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        requests = [await _get_recorded_item_request(server) for _text in pasted]
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert [request["body"]["data"]["item_data"]["content"] for request in requests] == [
+        [{"type": "input_text", "text": text}] for text in mirrored
+    ]
+    assert pasted == ["\\\\/permissions", "\\/permissions"]

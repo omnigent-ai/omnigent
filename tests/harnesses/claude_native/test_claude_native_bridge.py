@@ -70,6 +70,7 @@ from omnigent.harnesses.claude_native.bridge import (
     prepare_bridge_dir,
     program_status_turn_error,
     read_claude_session_id,
+    read_escaped_prompts,
     read_hook_events_from_offset,
     read_launch_model,
     read_message_deltas_from_offset,
@@ -1459,21 +1460,31 @@ _PASTED_ESCAPED_PERMISSIONS = (
     ],
     ids=["string", "text-block", "queued"],
 )
-def test_read_transcript_items_since_mirrors_an_escaped_command_as_sent(
-    tmp_path: Path, record: dict[str, object]
+@pytest.mark.parametrize(
+    ("escaped_prompts", "mirrored"),
+    [(("\\/permissions",), "/permissions"), ((), "\\/permissions")],
+    ids=["bridge-escaped", "typed-with-backslash"],
+)
+def test_read_transcript_items_mirrors_an_escaped_command_as_sent(
+    tmp_path: Path, record: dict[str, object], escaped_prompts: tuple[str, ...], mirrored: str
 ) -> None:
-    """The chat shows a dropped command as sent, so it settles its queued message."""
+    """
+    The chat shows a prompt as sent, so it settles its queued message. Only a
+    prompt the bridge escaped loses its backslash; one typed that way keeps it.
+    """
     transcript_path = tmp_path / "session.jsonl"
     transcript_path.write_text(json.dumps({"uuid": "user-1", **record}) + "\n", encoding="utf-8")
 
-    _cursor, _current_response_id, items = read_transcript_items_since(
+    result = read_transcript_items_from_offset(
         transcript_path,
         0,
+        start_line=0,
         agent_name="claude-native-ui",
+        escaped_prompts=escaped_prompts,
     )
 
-    assert [item.data for item in items] == [
-        {"role": "user", "content": [{"type": "input_text", "text": "/permissions"}]}
+    assert [item.data for item in result.items] == [
+        {"role": "user", "content": [{"type": "input_text", "text": mirrored}]}
     ]
 
 
@@ -4715,7 +4726,7 @@ def test_framework_context_hook_consumes_hidden_notice(
     [
         ("/permissions", "\\/permissions", True),
         ("/permissions", "\\/help", False),
-        ("\\/permissions", "\\/permissions", True),
+        ("\\/permissions", "\\\\/permissions", True),
     ],
     ids=["escaped-prompt", "other-prompt", "literal-backslash-prompt"],
 )
@@ -6323,6 +6334,8 @@ def test_paste_file_is_removed_when_payload_write_fails(
         ("/exit", "\\/exit"),
         ("/quit now", "\\/quit now"),
         ("  /help", "  \\/help"),
+        ("\\/help", "\\\\/help"),
+        ("  \\\\/help", "  \\\\\\/help"),
         # Panels that write no transcript record, so their delivery is never confirmed.
         ("/clear", "/clear"),
         ("/compact", "/compact"),
@@ -6349,7 +6362,8 @@ def test_escaped_permissions_command_survives_leading_whitespace_trim() -> None:
 
 
 @pytest.mark.parametrize(
-    "content", ["/help", "/exit now", "  /permissions", "/not-a-real-skill hello"]
+    "content",
+    ["/help", "/exit now", "  /permissions", "/not-a-real-skill hello", "\\/permissions"],
 )
 def test_escaped_slash_command_survives_invisible_character_removal(content: str) -> None:
     """
@@ -6392,7 +6406,8 @@ def test_inject_user_message_escapes_unsupported_slash_command_payload(
 ) -> None:
     """
     Unsupported slash commands land in the tmux buffer with a leading
-    space so Claude Code treats them as user text.
+    backslash so Claude Code treats them as user text, and the bridge
+    records each one it escaped for the chat mirror.
     """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(
@@ -6427,9 +6442,15 @@ def test_inject_user_message_escapes_unsupported_slash_command_payload(
 
     inject_user_message(bridge_dir, content="/help")
     assert loaded_payloads[0].startswith(b"\\/help")
+    assert read_escaped_prompts(bridge_dir) == ("\\/help",)
 
     inject_user_message(bridge_dir, content="/clear")
     assert loaded_payloads[1].startswith(b"/clear")
+    assert read_escaped_prompts(bridge_dir) == ("\\/help",)
+
+    inject_user_message(bridge_dir, content="\\/help")
+    assert loaded_payloads[2].startswith(b"\\\\/help")
+    assert read_escaped_prompts(bridge_dir) == ("\\/help", "\\\\/help")
 
 
 def _rejection_pane(name: str, draft: str = "") -> str:
@@ -6603,6 +6624,7 @@ def test_unknown_command_rejection_redelivers_escaped(
         "/not-a-real-skill hello world",
         "\\/not-a-real-skill hello world",
     ]
+    assert read_escaped_prompts(tmp_path / "bridge") == ("\\/not-a-real-skill hello world",)
 
 
 @pytest.mark.parametrize(
