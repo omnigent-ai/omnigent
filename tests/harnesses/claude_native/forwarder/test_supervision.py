@@ -839,6 +839,131 @@ def test_an_outage_no_post_noticed_does_not_count(monkeypatch: pytest.MonkeyPatc
     assert _fail(tracker) is False
 
 
+def _delay(
+    tracker: forwarder._PostRetryTracker,
+    exc: httpx.HTTPStatusError = _FAILED,
+    *,
+    give_up_after_budget: bool = True,
+) -> float:
+    decision = tracker.record_failure(
+        "line", exc, session_id="conv_retry", give_up_after_budget=give_up_after_budget
+    )
+    assert decision.exhausted is False
+    return decision.delay_s
+
+
+def test_an_event_failing_past_its_budget_retries_in_the_slow_lane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With nothing else posting, no healthy time accrues, so the event is never given up;
+    once it has failed for the budget in wall time it retries every 300 s, give or take 25%."""
+    now, tracker = _budget_tracker(monkeypatch)
+    delays = []
+    for _ in range(12):  # failures 59 s, then 1 s, apart: over the budget from the 3rd on
+        delays.append(_delay(tracker))
+        now[0] += 59.0 if len(delays) == 1 else 1.0
+    assert all(delay <= 30.0 for delay in delays[:2]), delays
+    assert all(225.0 <= delay <= 375.0 for delay in delays[2:]), delays
+    assert len({round(delay, 3) for delay in delays[2:]}) > 1, "slow-lane waits aren't jittered"
+    assert tracker.has_retry_state("line")
+
+
+def test_a_rate_limit_restarts_the_slow_lane_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 429 isn't specific to the event, so only failures after it count toward the slow lane."""
+    now, tracker = _budget_tracker(monkeypatch)
+    _delay(tracker)
+    now[0] += 50.0
+    _delay(tracker, _LIMITED)
+    now[0] += 15.0
+    assert _delay(tracker) <= 30.0  # 65 s since the first failure, 0 s since the 429
+    now[0] += 61.0
+    assert _delay(tracker) >= 225.0
+
+
+def test_the_slow_lane_skips_permanent_rejections_and_posts_that_must_land(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post retried until it lands keeps its backoff cap, and a permanent rejection keeps
+    its few quick retries."""
+    now, tracker = _budget_tracker(monkeypatch)
+    _delay(tracker, give_up_after_budget=False)
+    now[0] += 61.0
+    assert _delay(tracker, give_up_after_budget=False) <= 30.0
+    rejected = forwarder._PostRetryTracker(transient_budget_s=60.0, max_permanent_attempts=3)
+    rejected.record_failure("line", _REJECTED, session_id="conv_retry")
+    now[0] += 61.0
+    assert rejected.record_failure("line", _REJECTED, session_id="conv_retry").delay_s <= 30.0
+
+
+def test_the_slow_lane_interval_comes_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_NATIVE_POST_IDLE_RETRY_S", "40")
+    now, tracker = _budget_tracker(monkeypatch)
+    _delay(tracker)
+    now[0] += 61.0
+    assert 30.0 <= _delay(tracker) <= 50.0
+    monkeypatch.setenv("OMNIGENT_NATIVE_POST_IDLE_RETRY_S", "soon")
+    assert forwarder._post_idle_retry_s() == 300.0
+
+
+def test_an_event_in_the_slow_lane_is_still_given_up_once_other_posts_get_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The slow lane only spaces retries out; the budget of healthy time still applies."""
+    now, tracker = _budget_tracker(monkeypatch)
+    assert _fail(tracker) is False
+    now[0] += 61.0
+    assert _fail(tracker) is False  # in the slow lane, with no healthy time yet
+    _posts_get_through(tracker, now, 62)
+    assert _fail(tracker) is True
+
+
+def test_an_event_past_its_budget_keeps_the_backoff_cap_while_other_posts_get_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Healthy time since the last failure means the session isn't idle: the budget of healthy
+    time is running, so the event keeps its pace toward being given up."""
+    now, tracker = _budget_tracker(monkeypatch)
+    _delay(tracker)
+    _posts_get_through(tracker, now, 30)
+    now[0] += 40.0  # 70 s since the first failure; 29 s of healthy time used
+    assert _delay(tracker) <= 30.0
+    now[0] += 1.0
+    assert _delay(tracker) >= 225.0  # nothing got through since: idle again
+
+
+def test_an_event_in_the_slow_lane_retries_soon_once_another_post_gets_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an outage lifts, the first confirmed post wakes the event from the slow lane: it
+    retries at its plain backoff rather than wait out the lane."""
+    now, tracker = _budget_tracker(monkeypatch)
+    _delay(tracker)
+    now[0] += 61.0
+    assert _delay(tracker) >= 225.0
+    now[0] += 31.0
+    assert tracker.retry_delay_s("line") is not None  # still waiting out the lane
+    tracker.clear("other")
+    assert tracker.retry_delay_s("line") is None
+
+
+def test_a_woken_child_retry_no_longer_holds_back_its_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sub-agent's ordered backlog waits on any pending ``subagent_item:`` retry; once a post
+    is confirmed, that wait ends at the plain backoff too, not the slow lane's."""
+    now, tracker = _budget_tracker(monkeypatch)
+    key = "subagent_item:agent-1:line-1"
+    tracker.record_failure(key, _FAILED, session_id="conv_retry")
+    now[0] += 61.0
+    assert tracker.record_failure(key, _FAILED, session_id="conv_retry").delay_s >= 225.0
+    now[0] += 31.0
+    assert tracker.has_pending_retry_prefix("subagent_item:agent-1:")
+    tracker.clear("other")
+    assert not tracker.has_pending_retry_prefix("subagent_item:agent-1:")
+
+
 def test_another_posts_rate_limit_wait_does_not_count(monkeypatch: pytest.MonkeyPatch) -> None:
     """A 429 on another post holds the session's posts back, and that wait doesn't count
     toward this event's budget."""
