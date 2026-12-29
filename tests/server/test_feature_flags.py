@@ -743,6 +743,9 @@ def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider()
         Feature.BOUNDED_STORE_READS: feature_flags.bounded_store_reads_enabled,
         Feature.SPACE_OPERATION_HISTORY: feature_flags.space_operation_history_enabled,
         Feature.MANAGED_RESUME_SINGLE_FLIGHT: feature_flags.managed_resume_single_flight_enabled,
+        Feature.ROTATION_MOVES_SCHEDULED_TASKS: (
+            feature_flags.rotation_moves_scheduled_tasks_enabled
+        ),
     }
     definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
     for feature in gates:

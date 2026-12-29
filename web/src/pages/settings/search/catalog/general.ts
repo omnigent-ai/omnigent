@@ -237,7 +237,7 @@ export const MANAGED_MEMORY_ENTRY = settingsEntry({
     pathPrefix: "Path prefix",
     filter: "Filter",
     search: "Search memories",
-    selectPage: "Select all on this page",
+    selectPage: "Select all shown",
     previous: "Previous page",
     next: "Next page",
     delete: "Delete selected memories",
@@ -262,7 +262,13 @@ export const MANAGED_MEMORY_ENTRY = settingsEntry({
   overlays: { delete: { captured: true, dialogActions: ["Cancel"] } },
   regions: {
     entries: {
-      rowActions: { view: "View memory", select: { dataName: true } },
+      rowActions: {
+        view: { dataName: true },
+        select: { dataName: true },
+        folder: { dataName: true },
+        retryFolder: { dataName: true },
+        moreInFolder: { dataName: true },
+      },
     },
   },
 });

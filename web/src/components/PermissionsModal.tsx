@@ -1114,15 +1114,17 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
         <DialogFooter className="sm:justify-between">
           {space &&
             (templateMode && space.template_id ? (
-              <SpaceCopyLinkButton
+              <ShareLinkCopyButton
                 link={(rebase) => spaceTemplateLink(space.template_id ?? "", rebase)}
                 label="Copy template link"
+                componentId="diagnostics.permissions.copy_space_link"
                 onError={setError}
               />
             ) : (
-              <SpaceCopyLinkButton
+              <ShareLinkCopyButton
                 link={(rebase) => spaceLink(space.id, rebase)}
                 label="Copy link"
+                componentId="diagnostics.permissions.copy_space_link"
                 onError={setError}
               />
             ))}
@@ -1456,13 +1458,16 @@ function getDeepLink(
   }
 }
 
-function SpaceCopyLinkButton({
+/** A share dialog's "Copy link" button: copies *link* and shows "Copied" for 2 s. */
+export function ShareLinkCopyButton({
   link,
   label,
+  componentId,
   onError,
 }: {
   link: (rebasePath: (path: string) => string) => string;
   label: string;
+  componentId: string;
   onError: (message: string | null) => void;
 }) {
   const [copied, setCopied] = useState(false);
@@ -1476,7 +1481,7 @@ function SpaceCopyLinkButton({
     <Button
       variant="ghost"
       className="gap-1.5 text-primary"
-      componentId="diagnostics.permissions.copy_space_link"
+      componentId={componentId}
       onClick={() => {
         onError(null);
         copyText(link(rebasePath)).then(

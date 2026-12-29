@@ -329,7 +329,7 @@ class WriteInventory:
             }
             for argument in [*node.args, *(item.value for item in node.keywords)]:
                 targets |= self.resolve(argument, scope) - self.classes
-            edges |= targets & self.nodes.keys() - self.classes
+            edges |= (targets & self.nodes.keys()) - self.classes
             for reference in [node.func, *node.args, *(item.value for item in node.keywords)]:
                 if not isinstance(reference, (ast.Name, ast.Attribute)):
                     continue
@@ -355,9 +355,8 @@ class WriteInventory:
                         for reference in ast.walk(value):
                             if isinstance(reference, (ast.Name, ast.Attribute)):
                                 edges |= (
-                                    self.resolve(reference, module)
-                                    & self.nodes.keys() - self.classes
-                                )
+                                    self.resolve(reference, module) & self.nodes.keys()
+                                ) - self.classes
         return edges, unresolved
 
     def store_declaration(self, target, receiver):
@@ -375,19 +374,21 @@ class WriteInventory:
             for item in getattr(self.nodes[target], "decorator_list", [])
         )
 
-    def origins(self, expression, scope, visited=frozenset()):
-        """Walk an expression and its local bindings without following alias cycles."""
-        yield expression
-        if isinstance(expression, ast.Name):
-            if expression.id in visited:
-                return
-            visited = visited | {expression.id}
-            children = self.bindings[scope].get(expression.id, [])
-        else:
-            children = ast.iter_child_nodes(expression)
-        for child in children:
-            if isinstance(child, ast.AST):
-                yield from self.origins(child, scope, visited)
+    def origins(self, expression, scope):
+        """Walk an expression and its local bindings, yielding each node once."""
+        pending, visited = [expression], set()
+        while pending:
+            node = pending.pop()
+            if id(node) in visited:
+                continue
+            visited.add(id(node))
+            yield node
+            children = (
+                self.bindings[scope].get(node.id, [])
+                if isinstance(node, ast.Name)
+                else ast.iter_child_nodes(node)
+            )
+            pending.extend(child for child in children if isinstance(child, ast.AST))
 
     def assigned_columns(self, node):
         """Only explicit keywords and inline dictionary literals have known columns."""

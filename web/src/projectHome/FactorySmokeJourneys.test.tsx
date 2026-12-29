@@ -48,6 +48,7 @@ import {
   type TicketSignOffs,
 } from "@/lib/factoryApi";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { writeAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
@@ -3469,6 +3470,54 @@ it.each<{ levels?: FactoryShareLevel[]; owner: boolean; checkLayout?: boolean }>
     expect(server.shares).toEqual(otherShares);
   },
 );
+
+// The board link is rebased, and an embedding host's transform builds the URL.
+it.each([
+  {
+    host: "standalone",
+    transform: undefined,
+    expected: `${window.location.origin}/workspace/omni/projects/Payments?projectId=${PROJECT_ID}`,
+  },
+  {
+    host: "an embedding host",
+    transform: (path: string) => `https://host.example.com/embed#${path}`,
+    expected: `https://host.example.com/embed#/workspace/omni/projects/Payments?projectId=${PROJECT_ID}`,
+  },
+])("copies the board link from the share dialog ($host)", async ({ transform, expected }) => {
+  serve();
+  setOmnigentHostConfig({ transformShareLink: transform });
+  await resolveIdentity();
+  mount(
+    <RoutingProvider value={basenamedRouting("/workspace/omni")}>
+      <ShareOpener />
+    </RoutingProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Share" }));
+  const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
+  const copy = within(dialog).getByRole("button", { name: "Copy link" });
+  expect(copy.closest('[data-slot="dialog-footer"]')).toHaveClass("sm:justify-start");
+
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const setClipboard = (value: unknown) =>
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  try {
+    setClipboard(undefined);
+    Object.defineProperty(document, "execCommand", { configurable: true, value: () => false });
+    fireEvent.click(copy);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Couldn’t copy the link.");
+
+    setClipboard({ writeText });
+    fireEvent.click(copy);
+    expect(await within(dialog).findByRole("button", { name: "Copied" })).toBeInTheDocument();
+  } finally {
+    delete (document as { execCommand?: unknown }).execCommand;
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+  }
+  expect(writeText).toHaveBeenCalledWith(expected);
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+});
 
 // A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
 it("keeps pending sharing open until its error is visible", async () => {

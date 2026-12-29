@@ -54,6 +54,7 @@ from omnigent.factory.slack_trigger import (
     ManagerPlacement,
     PreparedManagerSession,
     factory_target,
+    is_rule_watcher,
 )
 from omnigent.server.routes.scheduled_task_permissions import (
     has_scheduled_task_grants,
@@ -299,6 +300,9 @@ def pause_unbound_manager(
     """
     if not factory.enabled_for(task.user_id):
         return "Factory is disabled for this owner; this run was skipped."
+    if is_rule_watcher(task.prompt):
+        # Left for a server that runs rule watchers, without pausing it.
+        return "This server doesn't run GitHub rule watchers yet; this run was skipped."
     project_id, binding_id = target
     project = factory.project(project_id, refresh_gate=False)
     reason = "The Slack link or its project is no longer available; the manager is paused."
