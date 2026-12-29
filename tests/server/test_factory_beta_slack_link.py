@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
@@ -956,8 +957,8 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
     assert shared.status_code == 200, shared.text
     task_path = f"/v1/scheduled-tasks/{automation.id}"
     assert (await client.get(task_path, headers=headers(BOB))).status_code == 200
-    # A collaborator's request carries no account generation for the owner, so a rule
-    # watcher must still read as managed for them, and stay theirs to view only.
+    # A rule's watcher reads as managed, and like a Slack link's it stays out of a
+    # collaborator's inherited reads.
     rule_id = uuid.uuid4().hex
     header = {"source": "jira", "factoryTarget": {"projectId": project, "ruleId": rule_id}}
     with app.state.factory_owner_scope(ALICE):
@@ -981,13 +982,12 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
     watcher_path = f"/v1/scheduled-tasks/{watcher.id}"
     shared_list = {"project_id": project}
     owner_detail = (await client.get(watcher_path)).json()["managed_by"]
-    reader_detail = (await client.get(watcher_path, headers=headers(BOB))).json()["managed_by"]
+    assert owner_detail is not None and owner_detail["connection_id"] == rule_id
+    assert (await client.get(watcher_path, headers=headers(BOB))).status_code == 404
     reader_list = (
         await client.get("/v1/scheduled-tasks/shared", params=shared_list, headers=headers(BOB))
     ).json()["scheduled_tasks"]
-    [reader_row] = [item["managed_by"] for item in reader_list if item["id"] == watcher.id]
-    assert owner_detail is not None and owner_detail["connection_id"] == rule_id
-    assert reader_detail == reader_row == owner_detail
+    assert watcher.id not in [item["id"] for item in reader_list]
     for state in ("active", "paused"):
         if state == "paused":
             paused = await client.post(f"{_links(project)}/{binding['id']}/pause")
@@ -1602,6 +1602,25 @@ async def test_unknown_binding_never_authorizes_task_retirement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "name"), [("github", "GitHub"), ("jira", "Jira")])
+async def test_a_rule_watcher_is_skipped_unpaused_before_any_beta_read(
+    make: Any, provider: str, name: str
+) -> None:
+    """No rule watcher runs on this server: its fire is skipped and the watcher stays active."""
+    app, _client, project, _binding, task = await _manager(make)
+    tasks = app.state.scheduled_task_store
+    header = {"source": provider, "factoryTarget": {"projectId": project, "ruleId": task.id}}
+    prompt = f"<!-- omnigent-trigger v1 {json.dumps(header, separators=(',', ':'))} -->\nWatch"
+    task = tasks.update(task.id, prompt=prompt)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        delivered, run = await _fire(app, task)
+    assert delivered == [] and run.status == "skipped"
+    assert run.error == f"This server doesn't run {name} rule watchers yet; this run was skipped."
+    assert tasks.get(task.id).state == "active"
+    assert not any(table.startswith("beta_factory_") for table in _factory_tables(statements))
+
+
+@pytest.mark.asyncio
 async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     """Settings owns state and canonical rebuilding, while Automations exposes only reads."""
     from omnigent.factory.beta.slack_manager import manager_configuration
@@ -1761,6 +1780,22 @@ async def test_provisioning_failure_and_interrupted_repair_recover(
         linked = await _link(client, project)
     assert linked.status_code == 200 and linked.json()["manager_state"] == "needs_repair"
     binding = linked.json()
+    # Before its watcher exists, a start or Repair in flight shows starting until it expires.
+    kind, claim = slack_link.BINDING_KIND, slack_link.CLAIM_KIND
+    for started_at, state, reason in (
+        (time.time(), "starting", "Repair is in progress; polling is held."),
+        (0, "needs_repair", "A previous repair did not finish; click Repair. Polling is held."),
+        (None, "needs_repair", "Use Repair to restore this Slack manager"),
+    ):
+        marker = None if started_at is None else {"token": "other", "started_at": started_at}
+        assert factory.beta.update_claim_metadata(
+            project, kind, binding["id"], {"manager_operation": marker}, claim_kind=claim
+        )
+        with recorded_statements(engines=[factory.beta._engine]) as statements:
+            listed = (await client.get(_links(project))).json()["data"][0]
+        assert (listed["manager_state"], listed["manager_reason"]) == (state, reason)
+        # Health judges the listed link without reading it again.
+        assert sum("beta_factory_docs" in sql for sql in statements) == 1, statements
     path = f"{_links(project)}/{binding['id']}"
     repaired = await client.post(path + "/repair")
     assert repaired.status_code == 200, repaired.text
@@ -2061,3 +2096,19 @@ async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any
     # A fresh pooled connection's PRAGMAs depend on pool timing, not on the poll's work.
     queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
     assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS, "\n".join(queries)
+
+
+@pytest.mark.asyncio
+async def test_a_repairs_held_sync_leaves_an_unusable_replacement_paused(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under its own marker, Repair resumes the replacement only if it could fire."""
+    app, client, project, binding, _ = await _manager(make)
+    unusable = ("session_unusable", "The session can't continue.")
+    monkeypatch.setattr(
+        app.state.factory, "slack_manager_session_problem", lambda task, source: unusable
+    )
+    repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert repaired.status_code == 200, repaired.text
+    replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
+    assert replacement.session_id is not None and replacement.state == "paused"

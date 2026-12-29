@@ -767,8 +767,10 @@ export const NewProjectButton = memo(function NewProjectButton({
         }
       }}
     >
+      {/* The Factory form can outgrow a phone screen. Cap it inside both system bars,
+          since Android's WebView reports no safe-area env(), and scroll the rest. */}
       <DialogContent
-        className="sm:max-w-lg"
+        className="max-h-[calc(100dvh_-_2_*_max(var(--omnigent-safe-top),var(--omnigent-safe-bottom))_-_2rem)] overflow-y-auto sm:max-w-lg"
         onInteractOutside={(event) => {
           if (
             factoryAvailable &&

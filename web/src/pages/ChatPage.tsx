@@ -228,7 +228,6 @@ export {
   LatestTurnSpacer,
   ScrollToBottomOnSend,
   SessionSharedContext,
-  WORKING_MESSAGES,
   WorkingIndicator,
   bubbleKey,
   buildPendingBubbles,

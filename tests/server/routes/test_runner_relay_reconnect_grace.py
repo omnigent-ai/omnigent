@@ -340,3 +340,27 @@ async def test_an_unrecovered_stream_still_exhausts_its_grace(
         orchestration._session_status_cache.pop(session_id, None)
         orchestration._session_active_response_cache.pop(session_id, None)
         session_stream.close(session_id)
+
+
+def test_disconnect_grace_defaults_to_the_liveness_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
+
+    monkeypatch.delenv("OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S", raising=False)
+    assert orchestration.resolve_runner_disconnect_grace_s() == float(RUNNER_LIVENESS_TTL_S)
+
+
+def test_disconnect_grace_reads_the_test_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S", "8")
+    assert orchestration.resolve_runner_disconnect_grace_s() == 8.0
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-2", "", "nan", "inf", "-inf"])
+def test_disconnect_grace_ignores_an_unusable_override(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
+
+    monkeypatch.setenv("OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S", bad)
+    assert orchestration.resolve_runner_disconnect_grace_s() == float(RUNNER_LIVENESS_TTL_S)

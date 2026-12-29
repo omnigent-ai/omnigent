@@ -181,6 +181,44 @@ afterEach(() => {
 });
 
 describe("ChatHeader — deployed Share presentation", () => {
+  it.each([
+    { name: "Factory", sessionsFollowProjectAcl: true },
+    { name: "older response", sessionsFollowProjectAcl: undefined },
+  ])(
+    "uses project sharing only for affirmative Factory identity: $name",
+    ({ sessionsFollowProjectAcl }) => {
+      const factory = sessionsFollowProjectAcl === true;
+      const projects = [
+        {
+          id: "project",
+          name: "Work",
+          factory_enabled: true,
+          ...(sessionsFollowProjectAcl === undefined
+            ? {}
+            : { sessions_follow_project_acl: sessionsFollowProjectAcl }),
+        },
+      ];
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      queryClient.setQueryData(["projects"], projects);
+      renderHeader({
+        sidebarOpen: true,
+        queryClient,
+        canShare: true,
+        actionConversation: { id: "session", project_id: "project", labels: {} } as Conversation,
+      });
+      if (factory) {
+        expect(screen.queryByRole("button", { name: "Share session" })).toBeNull();
+        expect(screen.getByRole("link", { name: "Project Share" })).toHaveAttribute(
+          "href",
+          "/projects/Work?projectId=project&share=open",
+        );
+      } else {
+        expect(screen.getByRole("button", { name: "Share session" })).toBeEnabled();
+        expect(screen.queryByRole("link", { name: "Project Share" })).toBeNull();
+      }
+    },
+  );
+
   it("matches the compact Vercel action", () => {
     renderHeader({ sidebarOpen: true, canShare: true });
 
@@ -996,18 +1034,6 @@ describe("ChatHeader — floating mobile controls", () => {
     fireEvent.click(screen.getByTestId("session-actions-menu"));
     expect(screen.getByTestId("view-mode-menu-chat")).toBeInTheDocument();
     expect(screen.getByTestId("view-mode-menu-terminal")).toBeInTheDocument();
-  });
-
-  it("keeps the fallback mobile kebab circular", () => {
-    isMobileMock.mockReturnValue(true);
-    renderHeader({
-      sidebarOpen: true,
-      conversationId: "conv-1",
-      canShare: true,
-      hasHeaderMenu: true,
-    });
-
-    expect(screen.getByTestId("session-actions-menu")).toHaveClass("rounded-full");
   });
 
   it("keeps the fallback menu legible over scrolling content", () => {

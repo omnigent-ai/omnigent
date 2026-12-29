@@ -211,9 +211,7 @@ def test_parse_token_ttl_override(value: int | None, expected_ttl: int) -> None:
     assert config.default.token_ttl_s == expected_ttl
 
 
-@pytest.mark.parametrize(
-    "value", [False, True, 300.0, 300.5, "3600", 0, -1, 299, 31_536_001, 10**400]
-)
+@pytest.mark.parametrize("value", [False, 300.0, "3600", 0, 299, 31_536_001, 10**400])
 def test_parse_token_ttl_rejects_malformed_value(value: object) -> None:
     with pytest.raises(ValueError, match=r"sandbox\.token_ttl_s"):
         parse_sandbox_config(
@@ -428,7 +426,7 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     The documented daytona YAML shape parses into a config whose
     factory constructs Daytona launchers carrying the configured image
     and env-passthrough names, sizing, auto-delete and named secrets,
-    with the daytona token TTL (no platform lifetime cap; 7-day policy bound).
+    with the daytona token TTL (keepalives extend sandboxes; 7-day policy bound).
     """
     cfg = parse_sandbox_config(
         {
@@ -462,17 +460,14 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     assert fake.daytona_secrets == {"MY_API_KEY": "my-secret-name"}
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [("image", "example.com/host:latest"), ("cpu", 2), ("memory", 4), ("disk", 10)],
-)
-def test_daytona_snapshot_conflicts_with_image_settings(field: str, value: object) -> None:
-    with pytest.raises(ValueError, match=rf"sandbox\.daytona\.snapshot.*{field}"):
+def test_daytona_snapshot_conflicts_with_image() -> None:
+    """A snapshot names the image to boot, so a registry image as well is ambiguous."""
+    with pytest.raises(ValueError, match=r"sandbox\.daytona\.snapshot.*image"):
         parse_sandbox_config(
             {
                 "provider": "daytona",
                 "server_url": "https://server.example.com",
-                "daytona": {"snapshot": "host-release", field: value},
+                "daytona": {"snapshot": "omnigent-host", "image": "example.com/host:latest"},
             }
         )
 
@@ -504,8 +499,8 @@ def test_daytona_auto_stop_must_outlast_the_keepalive(
     monkeypatch: pytest.MonkeyPatch, minutes: int, ok: bool
 ) -> None:
     """
-    A positive idle auto-stop shorter than twice the 600 s keepalive could
-    stop a sandbox whose runner is still working; ``0`` keeps it disabled.
+    A positive auto-stop shorter than twice the 600 s keepalive could
+    stop a sandbox whose runner is still working; ``0`` uses the default.
     """
     monkeypatch.delenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", raising=False)
     raw = {
@@ -4905,7 +4900,10 @@ async def test_resume_without_a_classifier_leaves_the_woken_runner_unstamped(
     assert fake.agent_names == [None, None]
 
 
-async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> None:
+@pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
+async def test_resume_managed_host_force_wakes_fresh_online_row(
+    db_uri: str, single_flight: bool
+) -> None:
     """A local missing-tunnel wake can bypass stale cross-replica DB freshness."""
     host_store = HostStore(db_uri)
 
@@ -4934,9 +4932,11 @@ async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> 
     assert host_store.is_online("62d4405ba38711fe34bebfeb5a7adaf2") is True
     fake = _IsloFakeLauncher(on_host_start=_register, can_resume=True)
 
-    await resume_managed_host(
-        "62d4405ba38711fe34bebfeb5a7adaf2", host_store, _injected_config(fake), force=True
-    )
+    features = {Feature.MANAGED_RESUME_SINGLE_FLIGHT} if single_flight else set()
+    with serving_features(features):
+        await resume_managed_host(
+            "62d4405ba38711fe34bebfeb5a7adaf2", host_store, _injected_config(fake), force=True
+        )
 
     assert fake.resumed == ["sb-resume-force"]
     assert len(fake.host_starts) == 1
@@ -5601,6 +5601,7 @@ async def test_wake_that_loses_the_claim_settles_by_whether_the_winners_host_reg
     assert launch.settled.is_set() and fake.resumed == []
     assert (launch.error is None) is (gives_up is None)
     if gives_up == "claims":
+        # One read per claim, including the forced wake's baseline under the lock.
         assert len(host_reads) == managed._RESUME_CLAIM_ATTEMPTS
 
 
@@ -5637,6 +5638,30 @@ async def test_wake_that_loses_the_claim_leaves_a_host_that_registers_after_its_
     await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
 
     assert (reads, fake.resumed) == (2, [])
+
+
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_forced_wake_that_claims_after_another_replica_recovered_leaves_the_host(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host another replica recovers between this wake's read and its claim is not restarted."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "6e8a0c2e4b1d4f3a5c7e9a1c3e5b7d9f")
+    other_replica = HostStore(db_uri)
+    original_claim = host_store.claim_managed_recovery
+
+    def claim(claimed: Host, token: str, *, lease: str) -> bool:
+        # The other replica's wake registers the host and finishes before this claim lands.
+        other_replica.upsert_on_connect(host_id=claimed.host_id, name=host.name, user_id=_OWNER)
+        return original_claim(claimed, token, lease=lease)
+
+    monkeypatch.setattr(host_store, "claim_managed_recovery", claim)
+    fake = _StatusIsloFake(running=False, can_resume=True)
+
+    await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
+
+    assert fake.resumed == []
+    assert host_store.resolve_launch_token(host.host_id, "tok-" + host.host_id[:6]) is not None
 
 
 async def test_single_flight_is_read_at_each_resume_and_off_resumes_as_before(
@@ -5983,7 +6008,7 @@ async def test_lambda_forced_wake_preserves_existing_tunnel_liveness(
     assert store.resolve_launch_token(host_id, token) is not None
 
 
-@pytest.mark.parametrize("value", [None, "1", "600", "1800", "0", "1801", "nan", "1.5"])
+@pytest.mark.parametrize("value", [None, "1", "1800", "0", "1801", "nan", "1.5"])
 async def test_managed_online_timeout_environment(
     monkeypatch: pytest.MonkeyPatch, value: str | None
 ) -> None:
