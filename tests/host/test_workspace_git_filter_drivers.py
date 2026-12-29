@@ -84,6 +84,53 @@ def test_empty_named_driver_never_runs(tmp_path: Path, arguments: list[str]) -> 
     assert not marker.exists()
 
 
+def test_update_index_never_runs_a_driver_written_after_discovery(tmp_path: Path) -> None:
+    root = _repository(tmp_path / "ws", "filter=recording")
+    marker = tmp_path / "filter-ran"
+
+    async def scenario() -> None:
+        repository = await GitRepository.discover(root, Deadline(30))
+        assert repository is not None
+        _configure(root, "recording", marker)
+        await repository.run(["update-index", "--", "a.txt"], deadline=Deadline(30))
+
+    asyncio.run(scenario())
+    assert not marker.exists()
+    staged = subprocess.run(
+        ["git", "rev-parse", ":a.txt"], cwd=root, check=True, capture_output=True
+    ).stdout.strip()
+    unfiltered = subprocess.run(
+        ["git", "hash-object", "--no-filters", "a.txt"], cwd=root, check=True, capture_output=True
+    ).stdout.strip()
+    assert staged == unfiltered
+
+
+@pytest.mark.parametrize("arguments", [["diff", "--numstat"], ["status", "--porcelain"]])
+def test_symlinked_workspace_reads_the_repository_through_the_link(
+    tmp_path: Path, arguments: list[str]
+) -> None:
+    (tmp_path / "real").mkdir()
+    root = _repository(tmp_path / "real" / "ws", "filter=recording")
+    (root / "sub").mkdir()
+    (root / "sub" / "b.txt").write_text("one\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "sub")
+    (root / "sub" / "b.txt").write_text("two\n")
+    link = tmp_path / "link"
+    link.symlink_to(root / "sub")
+    marker = tmp_path / "filter-ran"
+
+    async def scenario() -> bytes:
+        # Git reports the common directory as `link/../.git`, which resolves through the link.
+        repository = await GitRepository.discover(link, Deadline(30))
+        assert repository is not None
+        _configure(root, "recording", marker)
+        return await repository.run(arguments, deadline=Deadline(30))
+
+    assert b"b.txt" in asyncio.run(scenario())
+    assert not marker.exists()
+
+
 def test_parser_keeps_the_empty_named_driver() -> None:
     # `git config --null --get-regexp` record: the key, a newline, then the value.
     records = b"filter..clean\nsh -c true\0"
@@ -121,15 +168,49 @@ def _diff_after_late_driver(root: Path, marker: Path) -> bytes:
     return asyncio.run(scenario())
 
 
+def _write_attributes(root: Path, size: int) -> None:
+    """``info/attributes`` of exactly ``size`` bytes: a real rule for ``a.txt``, then comments."""
+    head = b"a.txt -diff filter=recording\n"
+    comment = b"#" + b"x" * 1022 + b"\n"
+    padding = size - len(head)
+    tail = padding % len(comment)
+    body = comment * (padding // len(comment)) + (b"#" * (tail - 1) + b"\n" if tail else b"")
+    (root / ".git" / "info" / "attributes").write_bytes(head + body)
+
+
 def test_large_attributes_and_config_are_kept(tmp_path: Path) -> None:
-    root = _repository(tmp_path / "ws", "filter=recording")
+    root = _repository(tmp_path / "ws", "filter=")
     marker = tmp_path / "filter-ran"
-    # Each over 1 MiB, and valid: attributes for paths that don't exist, and config comments.
-    (root / ".git" / "info" / "attributes").write_text("unused-path -text\n" * 70_000)
+    # Each over 1 MiB. The attributes still apply (`a.txt` diffs as binary), but not their filter.
+    _write_attributes(root, 2 * 1024 * 1024)
     with (root / ".git" / "config").open("a") as config:
         config.write("# comment\n" * 120_000)
 
-    assert b"a.txt" in _diff_after_late_driver(root, marker)
+    assert _diff_after_late_driver(root, marker).split() == [b"-", b"-", b"a.txt"]
+    assert not marker.exists()
+
+
+def test_attributes_just_below_gits_size_limit_still_block_the_driver(tmp_path: Path) -> None:
+    root = _repository(tmp_path / "ws", "filter=")
+    marker = tmp_path / "filter-ran"
+    # With `* -filter` appended, one byte under the size at which Git ignores the whole file.
+    rule = len(runner._FILTER_FREE_ATTRIBUTE)
+    _write_attributes(root, runner._GIT_ATTRIBUTES_MAX_BYTES - 1 - rule)
+
+    assert _diff_after_late_driver(root, marker).split() == [b"-", b"-", b"a.txt"]
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("over", [0, 1, 64 * 1024])
+def test_attributes_at_gits_size_limit_are_refused(tmp_path: Path, over: int) -> None:
+    root = _repository(tmp_path / "ws", "filter=")
+    marker = tmp_path / "filter-ran"
+    rule = len(runner._FILTER_FREE_ATTRIBUTE)
+    _write_attributes(root, runner._GIT_ATTRIBUTES_MAX_BYTES - rule + over)
+
+    with pytest.raises(GitError) as raised:
+        _diff_after_late_driver(root, marker)
+    assert raised.value.problem is GitProblem.UNSAFE_CONFIGURATION
     assert not marker.exists()
 
 
@@ -181,6 +262,7 @@ def test_temporary_storage_faults_are_git_errors(
     temporary = tmp_path / "tmp"
     temporary.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    monkeypatch.setattr(runner, "_abandoned_private_commons", {})
     remove = shutil.rmtree
 
     def remove_only_when_errors_are_ignored(
@@ -294,6 +376,38 @@ def test_a_persistent_removal_fault_keeps_a_bounded_backlog(
     assert runner._abandoned_private_commons == {}
     assert list(temporary.iterdir()) == []
 
+    # Concurrent calls count against the same limit, including ones still waiting for Git.
+    faulty[0] = True
+    created = mkdtemp_counting(monkeypatch)
+
+    async def concurrent_diffs(count: int) -> list[object]:
+        repository = await GitRepository.discover(root, Deadline(30))
+        assert repository is not None
+        return await asyncio.gather(
+            *(repository.run(["diff", "--numstat"], deadline=Deadline(60)) for _ in range(count)),
+            return_exceptions=True,
+        )
+
+    results = asyncio.run(concurrent_diffs(2 * limit))
+    assert all(isinstance(result, GitError) for result in results)
+    assert max(created) <= limit
+    assert len(list(temporary.iterdir())) <= limit
+    assert runner._active_private_commons == 0
+
+
+def mkdtemp_counting(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Patch ``mkdtemp`` to record how many private directories exist once each is made."""
+    created: list[int] = []
+    make = tempfile.mkdtemp
+
+    def counting(*arguments: object, **options: object) -> str:
+        path = make(*arguments, **options)  # type: ignore[call-overload]
+        created.append(len(runner._abandoned_private_commons) + runner._active_private_commons)
+        return path
+
+    monkeypatch.setattr(tempfile, "mkdtemp", counting)
+    return created
+
 
 def test_packed_refs_written_after_setup_are_seen(tmp_path: Path) -> None:
     root = _repository(tmp_path / "ws", "filter=recording")
@@ -390,35 +504,30 @@ def test_from_process_directory_keeps_the_path_components(
     assert runner._from_process_directory(tmp_path / "x") == tmp_path / "x"
 
 
-def test_kill_switch_off_skips_the_private_common_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("arguments", [["diff", "--numstat"], ["status", "--porcelain"]])
+def test_kill_switch_off_runs_a_driver_written_after_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: list[str]
 ) -> None:
-    # OMNIGENT_UNCONTAINED_GIT_READ_HARDENING=0 restores the name-listed overrides alone.
+    # OMNIGENT_UNCONTAINED_GIT_READ_HARDENING=0 restores the name-listed overrides alone, so a
+    # driver written after discovery runs: the control for the tests that expect it never to.
     root = _repository(tmp_path / "ws", "filter=recording")
+    marker = tmp_path / "filter-ran"
+    temporary = tmp_path / "tmp"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
     monkeypatch.setenv("OMNIGENT_UNCONTAINED_GIT_READ_HARDENING", "0")
-    created: list[str] = []
-    real_mkdtemp = tempfile.mkdtemp
-    monkeypatch.setattr(
-        runner.tempfile, "mkdtemp", lambda *a, **k: created.append("x") or real_mkdtemp(*a, **k)
-    )
-    commands: list[list[str]] = []
-    real_run = runner._run
-
-    async def recording_run(working_directory, arguments, **options):
-        commands.append(list(arguments))
-        return await real_run(working_directory, arguments, **options)
-
-    monkeypatch.setattr(runner, "_run", recording_run)
 
     async def scenario() -> bytes:
         repository = await GitRepository.discover(root, Deadline(30))
         assert repository is not None
         assert not repository.private_common
-        return await repository.run(["diff", "--numstat"], deadline=Deadline(30))
+        assert repository.repository_format == b""
+        _configure(root, "recording", marker)
+        return await repository.run(arguments, deadline=Deadline(30))
 
-    assert asyncio.run(scenario()).split() == [b"1", b"1", b"a.txt"]
-    assert created == []
-    assert not any("--file" in command for command in commands)
+    assert b"a.txt" in asyncio.run(scenario())
+    assert marker.exists()
+    assert list(temporary.iterdir()) == []
 
 
 def test_kill_switch_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:

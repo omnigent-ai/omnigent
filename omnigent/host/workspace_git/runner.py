@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import enum
 import errno
+import functools
 import logging
 import os
 import re
@@ -676,11 +677,13 @@ async def _run(
     literal_pathspecs: bool = True,
     store_environment: Mapping[str, str] | None = None,
     configuration: Sequence[str] = (),
-    common_directory: Path | None = None,
+    common_directory: Callable[[], contextlib.AbstractContextManager[Path]] | None = None,
 ) -> GitOutput:
     """Start one Git child once ``slots`` allow it, and clean up its process group.
 
     :param configuration: ``name=value`` settings after the fixed ones, for this call only.
+    :param common_directory: Opens the ``GIT_COMMON_DIR`` for this call once the slots are
+        held, so a queued call holds none; it is closed after Git exits.
     """
     if deadline.expired():
         raise GitError(GitProblem.TIMEOUT)
@@ -692,6 +695,7 @@ async def _run(
                     held.callback(semaphore.release)
         except TimeoutError:
             raise GitError(GitProblem.TIMEOUT) from None
+        common = None if common_directory is None else held.enter_context(common_directory())
         argv = ["git"]
         for setting in (*_FIXED_CONFIGURATION, *configuration):
             argv += ["-c", setting]
@@ -703,7 +707,7 @@ async def _run(
                 env=_environment(
                     literal_pathspecs=literal_pathspecs,
                     store=store_environment,
-                    common_directory=common_directory,
+                    common_directory=common,
                 ),
                 stdin=stdin,
             )
@@ -834,6 +838,9 @@ _SHARED_COMMON_ENTRIES = (
     "info/grafts",
 )
 _COMMON_METADATA_CHUNK_BYTES = 64 * 1024
+# Git ignores an attributes file of this size or larger as a whole, `* -filter` included.
+_GIT_ATTRIBUTES_MAX_BYTES = 100 * 1024 * 1024
+_FILTER_FREE_ATTRIBUTE = b"* -filter\n"
 _PRIVATE_COMMON_FAILURE = "Git's private common directory couldn't be set up or removed"
 # Private common directories whose removal failed, oldest retry first. Later calls retry them,
 # so a storage fault that clears doesn't leave them on the host.
@@ -842,6 +849,8 @@ _abandoned_private_commons: dict[Path, None] = {}
 _ABANDONED_PRIVATE_COMMON_RETRIES = 4
 # With this many retained, calls refuse to create another until cleanup catches up.
 _ABANDONED_PRIVATE_COMMON_LIMIT = 16
+# Private common directories in use now; they count toward the limit with the abandoned ones.
+_active_private_commons = 0
 
 
 def _remove_private_common(private: Path) -> bool:
@@ -858,9 +867,11 @@ def _remove_private_common(private: Path) -> bool:
     return True
 
 
-def _copy_common_metadata(path: Path, destination: IO[bytes]) -> bytes:
+def _copy_common_metadata(path: Path, destination: IO[bytes], *, limit: int) -> bytes:
     """Copy a regular file in the common directory into ``destination``, a chunk at a time.
 
+    :param limit: The most bytes to copy; a longer file is a :class:`GitError`, even one
+        that grows while it is copied.
     :returns: Its last byte, or ``b""`` when it is absent or empty.
     """
     try:
@@ -868,10 +879,14 @@ def _copy_common_metadata(path: Path, destination: IO[bytes]) -> bytes:
     except FileNotFoundError:
         return b""
     last = b""
+    copied = 0
     with os.fdopen(descriptor, "rb") as source:
         if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
             raise GitError(GitProblem.UNSAFE_CONFIGURATION)
         while chunk := source.read(_COMMON_METADATA_CHUNK_BYTES):
+            copied += len(chunk)
+            if copied > limit:
+                raise GitError(GitProblem.UNSAFE_CONFIGURATION)
             destination.write(chunk)
             last = chunk[-1:]
     return last
@@ -922,11 +937,19 @@ def _populate_filter_free_common_directory(
     (private / "info").mkdir(exist_ok=True)
     with open(private / "info" / "attributes", "wb") as attributes:
         try:
-            last = _copy_common_metadata(common / "info" / "attributes", attributes)
+            last = _copy_common_metadata(
+                common / "info" / "attributes",
+                attributes,
+                limit=_GIT_ATTRIBUTES_MAX_BYTES - len(_FILTER_FREE_ATTRIBUTE),
+            )
         except PermissionError:
             # Git reads no attributes from a file it can't open; `* -filter` still follows.
             last = b""
-        attributes.write((b"" if last in (b"", b"\n") else b"\n") + b"* -filter\n")
+        rule = (b"" if last in (b"", b"\n") else b"\n") + _FILTER_FREE_ATTRIBUTE
+        # A file Git would ignore would drop the rule with it, so refuse instead.
+        if attributes.tell() + len(rule) >= _GIT_ATTRIBUTES_MAX_BYTES:
+            raise GitError(GitProblem.UNSAFE_CONFIGURATION)
+        attributes.write(rule)
     (private / "config").write_bytes(configuration)
 
 
@@ -966,30 +989,38 @@ def _filter_free_common_directory(common: Path, repository_format: bytes) -> Ite
     would read it. A fault in its own storage is a :class:`GitError`, like Git's own failures.
     """
     # Links and the include resolve from the private directory, so a relative path would miss.
-    common = Path(os.path.abspath(common))
+    # Joined rather than normalized: `link/..` must resolve through the link, as Git does.
+    common = _from_process_directory(common)
     include = os.fsencode(common / "config")
     if b"\n" in include or b"\0" in include:
         raise GitError(GitProblem.UNSAFE_CONFIGURATION)
     configuration = repository_format + b"[include]\n\tpath = " + _config_quote(include) + b"\n"
     for leftover in list(_abandoned_private_commons)[:_ABANDONED_PRIVATE_COMMON_RETRIES]:
         _remove_private_common(leftover)
-    if len(_abandoned_private_commons) >= _ABANDONED_PRIVATE_COMMON_LIMIT:
+    global _active_private_commons
+    retained = len(_abandoned_private_commons) + _active_private_commons
+    if retained >= _ABANDONED_PRIVATE_COMMON_LIMIT:
         raise GitError(GitProblem.FAILED, _PRIVATE_COMMON_FAILURE)
-    try:
-        private = Path(tempfile.mkdtemp(prefix="omnigent-git-common-"))
-    except OSError:
-        raise GitError(GitProblem.FAILED, _PRIVATE_COMMON_FAILURE) from None
+    # Reserved until removal ends; a directory that stays is then counted as abandoned.
+    _active_private_commons += 1
     try:
         try:
-            _populate_filter_free_common_directory(common, private, configuration)
+            private = Path(tempfile.mkdtemp(prefix="omnigent-git-common-"))
         except OSError:
             raise GitError(GitProblem.FAILED, _PRIVATE_COMMON_FAILURE) from None
-        yield private
-    except BaseException:
-        _remove_private_common(private)
-        raise
-    if not _remove_private_common(private):
-        raise GitError(GitProblem.FAILED, _PRIVATE_COMMON_FAILURE)
+        try:
+            try:
+                _populate_filter_free_common_directory(common, private, configuration)
+            except OSError:
+                raise GitError(GitProblem.FAILED, _PRIVATE_COMMON_FAILURE) from None
+            yield private
+        except BaseException:
+            _remove_private_common(private)
+            raise
+        if not _remove_private_common(private):
+            raise GitError(GitProblem.FAILED, _PRIVATE_COMMON_FAILURE)
+    finally:
+        _active_private_commons -= 1
 
 
 @dataclass
@@ -1208,26 +1239,25 @@ class GitRepository:
         ]
         # The repository's slot first, then the host's, always in that order.
         slots = [_background_semaphore()] if background else [self._slots, _host_semaphore()]
-        with contextlib.ExitStack() as stack:
-            common_directory = None
-            if subcommand in _CONVERTING_SUBCOMMANDS and self.private_common:
-                common_directory = stack.enter_context(
-                    _filter_free_common_directory(self.common_directory, self.repository_format)
-                )
-            return await _run(
-                self.working_directory,
-                [*repository, *command],
-                deadline=deadline,
-                slots=slots,
-                stdin=stdin,
-                stdout_bytes=stdout_bytes,
-                allow_partial=allow_partial,
-                stdout_sink=stdout_sink,
-                literal_pathspecs=subcommand not in _MAGIC_PATHSPEC_SUBCOMMANDS,
-                store_environment=self.store_environment or None,
-                configuration=configuration,
-                common_directory=common_directory,
+        common_directory = None
+        if subcommand in _CONVERTING_SUBCOMMANDS and self.private_common:
+            common_directory = functools.partial(
+                _filter_free_common_directory, self.common_directory, self.repository_format
             )
+        return await _run(
+            self.working_directory,
+            [*repository, *command],
+            deadline=deadline,
+            slots=slots,
+            stdin=stdin,
+            stdout_bytes=stdout_bytes,
+            allow_partial=allow_partial,
+            stdout_sink=stdout_sink,
+            literal_pathspecs=subcommand not in _MAGIC_PATHSPEC_SUBCOMMANDS,
+            store_environment=self.store_environment or None,
+            configuration=configuration,
+            common_directory=common_directory,
+        )
 
 
 @dataclass(frozen=True)
