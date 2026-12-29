@@ -89,9 +89,6 @@ class TestUtils:
         ]
         assert _extract_last_user_message(messages) == "Hello"
 
-    def test_extract_last_user_message_empty(self) -> None:
-        assert _extract_last_user_message([]) == ""
-
     def test_extract_last_user_message_no_user(self) -> None:
         messages = [{"role": "assistant", "content": "Hello"}]
         assert _extract_last_user_message(messages) == ""

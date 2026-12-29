@@ -52,6 +52,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.tools.browser_agent_tools import BROWSER_AGENT_TOOLS_LABEL
+from tests._helpers.conversation_store import RequestScopedStore
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.server.helpers import all_session_ids, register_test_runner
@@ -382,12 +383,33 @@ async def test_a_continuation_that_fails_once_sent_to_the_runner_leaves_nothing_
     assert live_runner.superseded == []
 
 
+@pytest_asyncio.fixture
+async def request_scoped_app(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[tuple[RequestScopedStore, httpx.AsyncClient, LiveRunner]]:
+    """An app whose conversation store reads only with a request's state, and a live runner."""
+    store = RequestScopedStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=store,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+    )
+    async with (
+        install_live_runner(app, monkeypatch) as runner,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client,
+    ):
+        yield store, client, runner
+
+
 @pytest.mark.parametrize("cancelled_during", ["fork", "runner_binding"])
 @pytest.mark.parametrize("command", COMMANDS)
 async def test_a_cancelled_request_still_finishes_the_move(
-    client: httpx.AsyncClient,
-    db_uri: str,
-    live_runner: LiveRunner,
+    request_scoped_app: tuple[RequestScopedStore, httpx.AsyncClient, LiveRunner],
     monkeypatch: pytest.MonkeyPatch,
     command: str,
     cancelled_during: str,
@@ -396,10 +418,11 @@ async def test_a_cancelled_request_still_finishes_the_move(
 
     Once allowed, the move runs to its end on its own: exactly one new session
     is placed and announced, a retry is refused while it runs, and the original
-    is superseded but can still be resumed.
+    is superseded but can still be resumed. The move keeps the state of the
+    request that started it, so it still reads after that request has ended.
     """
+    store, client, live_runner = request_scoped_app
     resolve_harness_as(monkeypatch, "claude-sdk")
-    store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(client, store)
     before = len((await client.get("/v1/sessions")).json()["data"])
     loop = asyncio.get_running_loop()
@@ -423,7 +446,12 @@ async def test_a_cancelled_request_still_finishes_the_move(
             return await resolve_runner(session_id, *args, **kwargs)
 
         monkeypatch.setattr(sessions_module, "_get_runner_client", bind_after_cancel)
-    moving = asyncio.create_task(continue_session(client, store, source_id, command))
+
+    async def continue_in_a_request() -> httpx.Response:
+        with store.request():
+            return await continue_session(client, store, source_id, command)
+
+    moving = asyncio.create_task(continue_in_a_request())
     await asyncio.wait_for(paused.wait(), timeout=budget(10))
 
     moving.cancel()
