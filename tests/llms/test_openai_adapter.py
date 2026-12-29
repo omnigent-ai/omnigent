@@ -125,6 +125,33 @@ def test_headers_with_api_key() -> None:
     assert headers["Authorization"] == "Bearer sk-test-123"
 
 
+def test_headers_merge_extra_headers() -> None:
+    """String ``extra_headers`` override built headers; non-string keys/values are dropped."""
+    adapter = OpenAICompatibleAdapter(base_url="https://localhost")
+    headers = adapter._build_headers(
+        api_key_override="sk-test-123",
+        extra_headers={
+            "Authorization": "Bearer s2s-token",
+            "host": "gateway.example.test",
+            "x-num": 7,  # non-string value: dropped
+            3: "three",  # non-string key: dropped
+        },
+    )
+    assert headers["Authorization"] == "Bearer s2s-token"
+    assert headers["host"] == "gateway.example.test"
+    assert "x-num" not in headers
+    assert 3 not in headers
+
+
+def test_headers_ignore_non_dict_extra_headers() -> None:
+    """A non-dict ``extra_headers`` value, such as a stringified spec value, adds nothing."""
+    adapter = OpenAICompatibleAdapter(base_url="https://localhost")
+    headers = adapter._build_headers(
+        api_key_override="sk-test-123", extra_headers="Authorization: Bearer x"
+    )
+    assert headers == {"Content-Type": "application/json", "Authorization": "Bearer sk-test-123"}
+
+
 def _capture_requests(monkeypatch, response_body: bytes) -> list[httpx.Request]:
     requests = []
     real_client = httpx.AsyncClient

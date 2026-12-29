@@ -1,8 +1,21 @@
 import { type RefObject, useLayoutEffect, useRef } from "react";
 import {
+  isComposerTargetFocused,
   isComposerTextarea,
   type ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
+
+function hasFocusedEndCaret(ta: HTMLTextAreaElement): boolean {
+  return (
+    isComposerTargetFocused(ta) &&
+    ta.selectionStart === ta.selectionEnd &&
+    ta.selectionEnd === ta.value.length
+  );
+}
+
+function maxScrollTop(ta: HTMLTextAreaElement): number {
+  return Math.max(0, ta.scrollHeight - ta.clientHeight);
+}
 
 /**
  * Cache scrollTop of all ancestor elements up to document.documentElement.
@@ -58,13 +71,11 @@ function cacheAncestorScrollTops(el: HTMLElement): () => void {
  * one-row box momentarily overflows its draft, and Gecko paints that overflow
  * as a caret jump (the bounce Firefox/Zen users see on wrapped lines) before
  * the new height lands. Blink suppresses the intermediate paint, so the
- * wrapper pin alone reads as fixed there. The scroll offset of the textarea
- * itself and of all scrollable ancestor nodes is preserved across the measure.
+ * wrapper pin alone reads as fixed there. Preserve the scroll offsets unless
+ * an edit at the end needs to bring the caret back into view.
  *
- * When pure text appending occurs (`testForHeightReduction` is false), collapsing
- * to `height: auto` is skipped completely because the content height can only
- * grow or stay equal. Skipping the collapse eliminates Gecko scroll-anchoring
- * jitter entirely during normal typing.
+ * Appending text can only grow the content. Skip the collapse to `height: auto`
+ * to avoid Gecko scroll-anchoring jitter during normal typing.
  *
  * Returns the key of the box it sized, or null when the element has no layout yet.
  */
@@ -72,10 +83,16 @@ function measureTextarea(
   ta: HTMLTextAreaElement,
   maxRows: number,
   onGrowth?: (px: number) => void,
-  testForHeightReduction = true,
+  edit?: "append" | "replace" | "unchanged",
 ): string | null {
+  // Pinning the wrapper or hiding overflow can already clamp the scroll offset.
+  const restoreScrollTop = ta.scrollTop;
   const wrapper = ta.parentElement;
   const wrapperHeight = wrapper?.getBoundingClientRect().height ?? 0;
+  // Unchanged text (a maxRows change) keeps the old skip: the content height is the same.
+  const collapse = edit !== "append" && edit !== "unchanged";
+  // Read before the guard writes below, which would make this read force a layout of its own.
+  const restoreAncestorScrollTops = collapse ? cacheAncestorScrollTops(ta) : undefined;
   const restoreHeight = wrapper?.style.height ?? "";
   const restoreOverflow = wrapper?.style.overflow ?? "";
   const pinned = wrapper !== null && wrapperHeight > 0;
@@ -85,17 +102,20 @@ function measureTextarea(
   }
   const restoreOverflowY = ta.style.overflowY;
   ta.style.overflowY = "hidden";
-  // Captured before the collapse: setting ``height:auto`` clamps the box's
-  // scroll offset to 0, and Gecko doesn't restore it when the height lands.
-  const restoreScrollTop = ta.scrollTop;
-  let restoreAncestorScrollTops: (() => void) | undefined;
+  let released = false;
+  const releaseGuards = () => {
+    if (released) return;
+    released = true;
+    ta.style.overflowY = restoreOverflowY;
+    if (pinned) {
+      wrapper.style.height = restoreHeight;
+      wrapper.style.overflow = restoreOverflow;
+    }
+  };
   let growth = 0;
   let sizedBox: string | null = null;
   try {
-    if (testForHeightReduction) {
-      restoreAncestorScrollTops = cacheAncestorScrollTops(ta);
-      ta.style.height = "auto";
-    }
+    if (collapse) ta.style.height = "auto";
     if (ta.scrollHeight > 0) {
       const cs = getComputedStyle(ta);
       const lineHeight = parseFloat(cs.lineHeight);
@@ -104,11 +124,16 @@ function measureTextarea(
       const maxHeight = lineHeight * maxRows + paddingTop + paddingBottom;
       const height = Math.min(ta.scrollHeight, maxHeight);
       ta.style.height = height + "px";
-      // Restore the offset the collapse clamped away, bounded by the new box
-      // the same way the browser would — the height can land below the old
-      // offset (a large deletion, or re-measuring a draft that just capped).
-      ta.scrollTop = Math.min(restoreScrollTop, Math.max(0, ta.scrollHeight - ta.clientHeight));
-      // Layout is clean here, so reading the box costs nothing.
+      // Released before the box is read back, so the next layout is the final
+      // one and serves the reads below and the caller's in onGrowth.
+      releaseGuards();
+      // A resize alone must leave a scrolled-up reader where they were. At 0 with
+      // no end caret to follow there is nothing to restore, so skip the read.
+      const followEnd = edit !== undefined && edit !== "unchanged" && hasFocusedEndCaret(ta);
+      if (restoreScrollTop > 0 || followEnd) {
+        const bottom = maxScrollTop(ta);
+        ta.scrollTop = followEnd && bottom > 0 ? bottom : Math.min(restoreScrollTop, bottom);
+      }
       sizedBox = boxKey(getComputedStyle(ta));
       if (restoreAncestorScrollTops) {
         restoreAncestorScrollTops();
@@ -123,11 +148,7 @@ function measureTextarea(
     }
   } finally {
     // Release both guards before the next layout so the composer resizes once.
-    ta.style.overflowY = restoreOverflowY;
-    if (pinned) {
-      wrapper.style.height = restoreHeight;
-      wrapper.style.overflow = restoreOverflow;
-    }
+    releaseGuards();
   }
   // Reported only after the guards release: a caller re-pinning a sibling
   // viewport (the transcript under a growing composer) must read the
@@ -141,6 +162,7 @@ function measureTextarea(
 function boxKey(cs: CSSStyleDeclaration): string {
   // Computed sizes ignore ancestor transforms (a dialog's scale-in), unlike the client rect, and
   // read back identically in the observer. Longhands: an engine may serialize shorthands as "".
+  // Compared as numbers: jsdom serializes an unset padding as "0" or "0px" depending on its cache.
   return [
     cs.width,
     cs.height,
@@ -152,7 +174,9 @@ function boxKey(cs: CSSStyleDeclaration): string {
     cs.borderRightWidth,
     cs.borderBottomWidth,
     cs.borderLeftWidth,
-  ].join(" ");
+  ]
+    .map(parseFloat)
+    .join(" ");
 }
 
 /**
@@ -193,26 +217,23 @@ export function useAutoGrowTextarea(
 
   // Re-measure on content / maxRows change.
   useLayoutEffect(() => {
-    // Only a textarea measures itself; other engines size their own input.
-    const ta = ref.current;
-    if (!ta || !isComposerTextarea(ta)) return;
+    // Keep the draft current across editor switches, even when another engine sizes itself.
     const prev = prevValueRef.current;
     prevValueRef.current = value;
+    const ta = ref.current;
+    if (!ta || !isComposerTextarea(ta)) return;
 
-    // Only test for height reduction if value shrunk or changed in a non-append way.
-    // If empty, test reduction because placeholder or reset might need re-measurement.
-    const isAppend = prev !== "" && value.startsWith(prev);
-    const testForHeightReduction = !isAppend;
-
-    // A newly mounted textarea tests for reduction, so it drops the default rows height.
-    const isNewTextarea = ta !== measuredRef.current;
+    // Fresh textareas and placeholders need a full measure even on append.
+    const editKind =
+      ta !== measuredRef.current
+        ? undefined
+        : value === prev
+          ? "unchanged"
+          : prev !== "" && value.startsWith(prev)
+            ? "append"
+            : "replace";
     measuredRef.current = ta;
-    sizedBoxRef.current = measureTextarea(
-      ta,
-      maxRows,
-      onGrowthRef.current,
-      testForHeightReduction || isNewTextarea,
-    );
+    sizedBoxRef.current = measureTextarea(ta, maxRows, onGrowthRef.current, editKind);
   }, [ref, value, maxRows]);
 
   // One observer per element, so a 0-height mount recovers once layout settles. Newly
@@ -223,34 +244,45 @@ export function useAutoGrowTextarea(
     maxRowsRef.current = maxRows;
   });
   const observedRef = useRef<HTMLTextAreaElement | null>(null);
-  const observerRef = useRef<ResizeObserver | null>(null);
+  const stopObservingRef = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
     const target = ref.current;
     const ta = target && isComposerTextarea(target) ? target : null;
     if (ta === observedRef.current) return;
     observedRef.current = ta;
-    observerRef.current?.disconnect();
-    observerRef.current = null;
+    stopObservingRef.current?.();
+    stopObservingRef.current = null;
     if (!ta) return;
+    const measure = () => {
+      sizedBoxRef.current = measureTextarea(ta, maxRowsRef.current, onGrowthRef.current);
+    };
     if (ta !== measuredRef.current) {
       measuredRef.current = ta;
-      sizedBoxRef.current = measureTextarea(ta, maxRowsRef.current, onGrowthRef.current, true);
+      measure();
     }
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
+    // An IME can commit the same text it already previewed, with no value change.
+    const onCompositionEnd = () => {
+      if (hasFocusedEndCaret(ta)) ta.scrollTop = maxScrollTop(ta);
+    };
+    ta.addEventListener("compositionend", onCompositionEnd);
+    const onResize = () => {
       // A report of the box the last measure sized (the first one after observe(), or
       // the measure's own height write) would measure the same: skip its layouts.
       // Observers run after layout, so reading the box here normally costs nothing.
       if (boxKey(getComputedStyle(ta)) === sizedBoxRef.current) return;
-      sizedBoxRef.current = measureTextarea(ta, maxRowsRef.current, onGrowthRef.current, true);
-    });
-    ro.observe(ta);
-    observerRef.current = ro;
+      measure();
+    };
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(onResize);
+    ro?.observe(ta);
+    stopObservingRef.current = () => {
+      ta.removeEventListener("compositionend", onCompositionEnd);
+      ro?.disconnect();
+    };
   });
   useLayoutEffect(
     () => () => {
-      observerRef.current?.disconnect();
-      observerRef.current = null;
+      stopObservingRef.current?.();
+      stopObservingRef.current = null;
       observedRef.current = null;
     },
     [],
