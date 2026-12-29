@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   FolderIcon,
   LightbulbIcon,
@@ -162,15 +163,40 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
       window.removeEventListener("resize", measure);
     };
   }, [open, measure]);
+  // iOS places the file picker at the tap, so a touch keeps the tapped row up until it closes.
+  const attachPointerTypeRef = useRef<string | null>(null);
+  const closedByPickerRef = useRef(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const closeWithPicker = (event: Event) => {
+      if (!(event.target instanceof HTMLInputElement) || event.target.type !== "file") return;
+      closedByPickerRef.current = true;
+      // Close before the input's own handler runs, so the menu's focus trap is already gone.
+      flushSync(() => {
+        setPickerOpen(false);
+        setOpen(false);
+      });
+    };
+    document.addEventListener("change", closeWithPicker, true);
+    document.addEventListener("cancel", closeWithPicker, true);
+    return () => {
+      document.removeEventListener("change", closeWithPicker, true);
+      document.removeEventListener("cancel", closeWithPicker, true);
+    };
+  }, [pickerOpen]);
 
   return (
     <DropdownMenu
       open={open}
       onOpenChange={(nextOpen) => {
         if (nextOpen) {
+          closedByPickerRef.current = false;
           measure();
           onOpen?.();
         } else {
+          attachPointerTypeRef.current = null;
+          setPickerOpen(false);
           setShowProjects(false);
           setShowWorkflows(false);
         }
@@ -199,7 +225,21 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
-        onCloseAutoFocus={() => {
+        onCloseAutoFocus={(event) => {
+          // After a pick, focus the composer already took stays there; other closes refocus +.
+          const closedByPicker = closedByPickerRef.current;
+          closedByPickerRef.current = false;
+          const focused = document.activeElement;
+          const content = event.currentTarget;
+          if (
+            closedByPicker &&
+            focused instanceof HTMLElement &&
+            focused !== document.body &&
+            content instanceof Node &&
+            !content.contains(focused)
+          ) {
+            event.preventDefault();
+          }
           const action = pendingActionRef.current;
           pendingActionRef.current = null;
           if (action !== null) {
@@ -256,7 +296,24 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
               <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">Add</div>
               <DropdownMenuItem
                 className="mobile-touch-target"
-                onSelect={onAttach}
+                onPointerDown={(event) => {
+                  attachPointerTypeRef.current = event.pointerType;
+                }}
+                // A touch that turns into a scroll, or a later key press, isn't a tap.
+                onPointerCancel={() => {
+                  attachPointerTypeRef.current = null;
+                }}
+                onKeyDown={() => {
+                  attachPointerTypeRef.current = null;
+                }}
+                onSelect={(event) => {
+                  if (attachPointerTypeRef.current === "touch") {
+                    event.preventDefault();
+                    setPickerOpen(true);
+                  }
+                  attachPointerTypeRef.current = null;
+                  onAttach();
+                }}
                 disabled={unavailable("attach")}
               >
                 <span className="flex size-4 shrink-0 items-center justify-center">

@@ -138,6 +138,7 @@ from omnigent.util.uuid import normalize_uuid
 
 if TYPE_CHECKING:
     import httpx
+    from packaging.version import Version
 
     from omnigent.db.utils import SchemaOptions, SchemaPolicy
     from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
@@ -759,6 +760,8 @@ _USER_LEVEL_ONLY_CONFIG_KEYS: frozenset[str] = frozenset(
     {"server", "default_agent", "session_title_instructions"}
 )
 _BOOLEAN_CONFIG_KEYS: frozenset[str] = frozenset({_AUTO_OPEN_CONVERSATION_CONFIG_KEY})
+# A non-empty value overrides the ``server`` config key (see :func:`_load_effective_config`).
+_SERVER_ENV_VAR = "OMNIGENT_SERVER"
 _CONFIG_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _CONFIG_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _ConfigValue: TypeAlias = (
@@ -938,9 +941,18 @@ def _load_effective_config() -> dict[str, Any]:  # type: ignore[explicit-any]
     arguments, which remain user-owned. Projects may select the default harness.
     :func:`omnigent.config._merge_effective_config` applies this boundary.
 
+    The ``OMNIGENT_SERVER`` env var overrides the ``server`` key, so a wrapper
+    can point every subcommand at one server by exporting a single env var
+    instead of adding ``--server`` to each command. Callers check an explicit
+    ``--server`` before falling back to this config, so it wins over the env var.
+
     :returns: Merged config dict.
     """
-    return resolve_effective_config(_load_global_config(), _load_local_config()).config
+    cfg = resolve_effective_config(_load_global_config(), _load_local_config()).config
+    server_env = os.environ.get(_SERVER_ENV_VAR)
+    if server_env:
+        cfg["server"] = server_env
+    return cfg
 
 
 def _peek_default_agent_harness(target: str) -> str | None:
@@ -4116,6 +4128,7 @@ def _build_host_daemon_env(
         _RUNNER_ENV_ALLOWLIST_PREFIXES,
         RUNNER_ENV_PASSTHROUGH_ENV_VAR,
     )
+    from omnigent.host.extension import HOST_EXTENSION_ENV_VAR
     from omnigent.host.identity import (
         HOST_ID_ENV_VAR,
         HOST_NAME_ENV_VAR,
@@ -4160,6 +4173,7 @@ def _build_host_daemon_env(
             or key in local_server_env_vars
             or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_EXTENSION_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
@@ -4175,6 +4189,7 @@ def _build_host_daemon_env(
             if key in _RUNNER_ENV_ALLOWLIST
             or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_EXTENSION_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
@@ -5179,7 +5194,10 @@ def server(
             )
         port = _picked
 
-    if pair_lease is not None and listener is None:
+    # "localhost" is left to uvicorn, which binds both its IPv4 and IPv6 addresses.
+    if listener is None and (
+        pair_lease is not None or (_is_canonical_local_server and host == "127.0.0.1")
+    ):
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])
@@ -5471,12 +5489,13 @@ def server(
 
         account_store = SqlAlchemyAccountStore(db_uri, **schema_kwargs)
 
-    from omnigent.process_logging import configure_process_logging
+    from omnigent.process_logging import configure_process_logging, quiet_http_client_loggers
 
     server_log_path = configure_process_logging(
         "server",
         logger_names=("omnigent", "uvicorn", "uvicorn.error", "uvicorn.access"),
     )
+    quiet_http_client_loggers()
 
     app = create_app(
         plane=plane,
@@ -9709,6 +9728,47 @@ def _reject_project_on_resume(project: str | None, *, resuming: bool) -> None:
 _PROJECT_AWARE_CREATE_MIN_SERVER = "0.22.0"
 
 
+def _parsed_server_version(reported: object) -> Version | None:
+    """
+    Parse a server-reported version string.
+
+    :param reported: The reported value, e.g. ``"0.22.0"``, ``"source"`` or ``None``.
+    :returns: The parsed version, or ``None`` when it isn't a valid version string.
+    """
+    from packaging.version import Version
+
+    if not isinstance(reported, str):
+        return None
+    try:
+        return Version(reported)
+    # ``InvalidVersion`` is a ``ValueError``; an oversized number raises a plain one.
+    except ValueError:
+        return None
+
+
+async def _server_info_version(client: httpx.AsyncClient) -> tuple[object, Version | None]:
+    """
+    Read ``server_version`` from ``GET /v1/info``, best effort.
+
+    :param client: Authenticated client pointed at the Omnigent server.
+    :returns: The reported value and its parsed version; ``(None, None)`` when
+        the request fails or the field is missing, and a ``None`` version when
+        the value isn't a valid version string.
+    """
+    import httpx
+
+    from omnigent.util.http_retry import wait_out_rate_limits
+
+    try:
+        resp = await wait_out_rate_limits(lambda: client.get("/v1/info"))
+        resp.raise_for_status()
+        payload = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return None, None
+    reported = payload.get("server_version") if isinstance(payload, dict) else None
+    return reported, _parsed_server_version(reported)
+
+
 async def _require_project_aware_session_create(client: httpx.AsyncClient) -> None:
     """
     Refuse ``--project`` before any write when the server can't file new sessions.
@@ -9718,16 +9778,17 @@ async def _require_project_aware_session_create(client: httpx.AsyncClient) -> No
         :data:`_PROJECT_AWARE_CREATE_MIN_SERVER` or reports no usable version.
     :raises httpx.HTTPError: When the version can't be fetched.
     """
-    from packaging.version import InvalidVersion, Version
+    from packaging.version import Version
 
-    resp = await client.get("/api/version")
-    resp.raise_for_status()
-    payload = resp.json()
-    reported = payload.get("version") if isinstance(payload, dict) else None
-    try:
-        server_version = Version(reported) if isinstance(reported, str) else None
-    except InvalidVersion:
-        server_version = None
+    # Managed servers answer ``/api/version`` with ``"source"`` but report the
+    # real version in ``/v1/info``; ``/api/version`` covers servers without it.
+    reported, server_version = await _server_info_version(client)
+    if server_version is None:
+        resp = await client.get("/api/version")
+        resp.raise_for_status()
+        payload = resp.json()
+        reported = payload.get("version") if isinstance(payload, dict) else None
+        server_version = _parsed_server_version(reported)
     if server_version is None:
         raise click.ClickException(
             "--project needs an Omnigent server that reports its version; "
