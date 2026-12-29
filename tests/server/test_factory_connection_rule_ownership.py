@@ -135,7 +135,7 @@ def _owned(
         # The watcher runs as the rule's account; its creator may be someone else.
         account = ConnectionAccountRef("example", task.user_id or RESERVED_USER_LOCAL)
         rule = replace(_rule(project, task, provider, watcher), account_ref=account)
-        assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
+        assert ConnectionRuleStore(beta).put(rule)
         connection_id = rule.id
         target = {"projectId": project, "ruleId": rule.id}
     config = {"source": provider, "factoryTarget": target}
@@ -168,7 +168,7 @@ def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     task = _task(tasks)
     store = ConnectionRuleStore(beta)
     rule = _rule(project, task, "jira", "current")
-    assert store.put(rule, expected_revision=None)
+    assert store.put(rule)
     document = beta.get_doc_after_gate(project, "connection_rule", rule.id)
     assert document is not None
     failure = {"reason": "Example start failure"}
@@ -191,24 +191,31 @@ def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     assert saved is not None
     unsupported = {**saved.payload, "v": 2, "future": {"setting": "example"}}
     assert beta.put_doc(project, "connection_rule", rule.id, unsupported)
+    settings = {"allow_lead_reply": False, "ask_ticket_link": True}
     with pytest.raises(BetaRevisionConflictError):
-        store.put(replace(rule, revision=2), expected_revision=1)
+        store.put_reply_settings(rule, settings)
     untouched = beta.get_doc_after_gate(project, "connection_rule", rule.id)
     assert untouched is not None and untouched.payload == unsupported
     assert beta.put_doc(project, "connection_rule", rule.id, saved.payload)
     with pytest.raises(BetaRevisionConflictError):
-        store.put(rule, expected_revision=None)
-    changed = replace(rule, revision=2, desired_state="paused")
-    assert store.put(changed, expected_revision=1)
+        store.put(rule)
+    # The settings save read the rule active; a Pause and a start then wrote without a revision.
+    lifecycle = {"desired_state": "paused", "manager_creation_pending": True}
+    assert beta.update_claim_metadata(
+        project, "connection_rule", rule.id, lifecycle, claim_kind=None
+    )
+    changed = store.put_reply_settings(rule, settings)
+    assert changed is not None and changed.revision == 2
     document = beta.get_doc_after_gate(project, "connection_rule", rule.id)
     assert document is not None
     assert document.payload["manager_start_failure"] == failure
-    assert document.payload["desired_state"] == "paused"
+    kept = {**lifecycle, **settings}
+    assert {name: document.payload[name] for name in kept} == kept
     assert document.payload["account_ref"]["scope"] == "example"
     assert "extra" not in document.payload["account_ref"]
     assert "extra" not in document.payload
     with pytest.raises(BetaRevisionConflictError):
-        store.put(replace(rule, revision=2), expected_revision=1)
+        store.put_reply_settings(rule, settings)
     assert store.get(project, rule.id) == changed
     assert store.list_by_project(project).items == [changed]
     assert store.get(uuid.uuid4().hex, rule.id) is None
@@ -225,23 +232,6 @@ def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     assert store.list_by_project(project).items == [changed]
     warnings = [record for record in caplog.records if record.name.endswith("connection_rules")]
     assert len(warnings) == 1 and "3 unreadable" in warnings[0].message
-    # A settings save read the rule active; a Pause and a start then wrote without a revision.
-    read = replace(changed, desired_state="active")
-    lifecycle = {"desired_state": "paused", "manager_creation_pending": True}
-    assert beta.update_claim_metadata(
-        project, "connection_rule", rule.id, lifecycle, claim_kind=None
-    )
-    settings = {"allow_lead_reply": False, "ask_ticket_link": True}
-    stored = store.put_reply_settings(read, settings)
-    assert stored == store.get(project, rule.id)
-    assert stored is not None and stored.revision == 3
-    current = beta.get_doc_after_gate(project, "connection_rule", rule.id)
-    assert current is not None
-    assert {name: current.payload[name] for name in {**lifecycle, **settings}} == {
-        **lifecycle,
-        **settings,
-    }
-    assert tasks.get(task.id) == task
 
 
 @pytest.mark.parametrize(
@@ -371,18 +361,17 @@ def test_watcher_run_requires_active_current_ownership(
             if run_state == "stale"
             else {"linked_by": "other@example.test"}
             if provider == "slack"
-            else {"account_ref": ConnectionAccountRef("example", "other@example.test")}
+            else {
+                "account_ref": {
+                    "connection_ref": "example",
+                    "principal_user_id": "other@example.test",
+                }
+            }
         )
-        if provider == "slack" or run_state in ("repair", "stale"):
-            # A watcher's own steps write its fields without a revision, for either kind.
-            assert beta.update_claim_metadata(
-                project, kind, connection_id, changes, claim_kind=held_claim(kind)
-            )
-        else:
-            store = ConnectionRuleStore(beta)
-            rule = store.get(project, connection_id)
-            assert rule is not None
-            assert store.put(replace(rule, revision=2, **changes), expected_revision=1)
+        # Written without a revision, as the watcher's steps write their fields.
+        assert beta.update_claim_metadata(
+            project, kind, connection_id, changes, claim_kind=held_claim(kind)
+        )
     if run_state == "opted-out":
         request.app.state.factory.settings.update(
             project, actor_user_id=None, changes={"enabled": False}

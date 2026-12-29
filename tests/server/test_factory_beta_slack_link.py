@@ -999,7 +999,7 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
         id=rule_id,
         account_ref=ConnectionAccountRef("example", ALICE),
     )
-    assert ConnectionRuleStore(app.state.factory.beta).put(rule, expected_revision=None)
+    assert ConnectionRuleStore(app.state.factory.beta).put(rule)
     watcher_path = f"/v1/scheduled-tasks/{watcher.id}"
     shared_list = {"project_id": project}
     owner_detail = (await client.get(watcher_path)).json()["managed_by"]
@@ -1069,7 +1069,7 @@ async def test_connection_summary_counts_each_providers_readable_rules(
     def seed(provider: str, *, paused: bool = False, copies: int = 0) -> None:
         state = "paused" if paused else "active"
         rule = replace(_rule(project, None, provider, "none"), desired_state=state)
-        assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
+        assert ConnectionRuleStore(beta).put(rule)
         # Writes are rate limited and capped, so more copies go in directly.
         payload = beta.get_doc(project, "connection_rule", rule.id).payload
         keys = [uuid.uuid4().hex for _ in range(copies)]
@@ -1659,7 +1659,7 @@ async def test_a_rule_watchers_fire_is_judged_against_its_rule(
         created_at=1,
         request_key=uuid.uuid4().hex,
     )
-    assert ConnectionRuleStore(factory.beta).put(rule, expected_revision=None)
+    assert ConnectionRuleStore(factory.beta).put(rule)
     header = {"source": provider, "factoryTarget": {"projectId": project, "ruleId": rule.id}}
     prompt = f"<!-- omnigent-trigger v1 {json.dumps(header, separators=(',', ':'))} -->\nWatch"
     delivered, run = await _fire(app, tasks.update(task.id, prompt=prompt))
@@ -1687,7 +1687,7 @@ def _saved_rule(
         created_at=1,
         request_key=uuid.uuid4().hex,
     )
-    assert ConnectionRuleStore(factory.beta).put(rule, expected_revision=None)
+    assert ConnectionRuleStore(factory.beta).put(rule)
     return WatcherTarget(project, rule.id, "connection_rule", provider)
 
 
@@ -1856,7 +1856,7 @@ async def test_repair_refuses_a_watcher_another_owner_holds(make: Any, connectio
             created_at=1,
             request_key=uuid.uuid4().hex,
         )
-        assert ConnectionRuleStore(factory.beta).put(rule, expected_revision=None)
+        assert ConnectionRuleStore(factory.beta).put(rule)
         key = (project, "connection_rule", rule.id)
         path = f"/v1/projects/{project}/connections/rules/{rule.id}/repair"
     before = factory.beta.get_doc(*key)

@@ -283,7 +283,7 @@ async def test_a_jira_rule_is_refused_by_repair_and_by_a_second_save(make: Any) 
     rules = ConnectionRuleStore(factory.beta)
     # A rule a Jira-capable server stored is refused by Repair before any task exists.
     rule = _jira_rule(project)
-    assert rules.put(rule, expected_revision=None)
+    assert rules.put(rule)
     repaired = await client.post(_rules(project, rule.id) + "/repair")
     assert (repaired.status_code, repaired.json()["error"]["message"]) == (409, UNSUPPORTED)
     assert tasks.list() == []

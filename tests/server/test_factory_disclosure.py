@@ -76,7 +76,7 @@ def make_world(request: pytest.FixtureRequest, db_uri: str) -> World:
         projects.create(project_id, project_id, principal)
         settings.update(project_id, actor_user_id=principal, changes={"enabled": True})
     rule = replace(original, project_id=project)
-    assert rules.put(rule, expected_revision=None)
+    assert rules.put(rule)
     page = PageResult((occurrence(RESTRICTED),))
     assert beta.accept_page(rule, rule.manager_task_id, page).accepted == 1
     record = PendingDelivery.from_payload(receipts(beta, rule)[0].payload)
@@ -120,15 +120,21 @@ def make_change(
         with world.projects._engine.begin() as connection:
             connection.execute(owner.values(user_id=OTHER))
     edits: dict[str, Any] = {
-        "principal": {"account_ref": replace(rule.account_ref, principal_user_id=OTHER)},
+        "principal": {
+            "account_ref": {
+                "connection_ref": rule.account_ref.connection_ref,
+                "principal_user_id": OTHER,
+            }
+        },
         "paused": {"desired_state": "paused"},
     }
     if change == "repair":
         # A watcher repair through the rule store gives it a new manager task.
         edits[change] = {"manager_task_id": _task(world.tasks).id}
     if change in edits:
-        updated = replace(rule, revision=rule.revision + 1, **edits[change])
-        assert world.rules.put(updated, expected_revision=rule.revision)
+        assert world.beta.update_claim_metadata(
+            rule.project_id, "connection_rule", rule.id, edits[change], claim_kind=None
+        )
     current = None if change == "missing" else world.rules.get(rule.project_id, rule.id)
     if change == "other_connection":
         # A record bound to rule A, checked against rule B with the same authority.
@@ -249,7 +255,7 @@ async def test_an_ownerless_projects_rules_are_the_local_users_on_a_single_user_
         account_ref=replace(world.rule.account_ref, principal_user_id=RESERVED_USER_LOCAL),
         manager_task_id=_task(world.tasks).id,
     )
-    assert world.rules.put(local, expected_revision=None)
+    assert world.rules.put(local)
     item = occurrence("local")
     page = PageResult((item,))
     assert world.beta.accept_page(local, local.manager_task_id, page).accepted == 1
@@ -419,9 +425,10 @@ async def test_pause_then_resume_discloses(request: pytest.FixtureRequest, db_ur
     backlog = world.backlog()
     source = Source(ITEM)
     states: tuple[Literal["paused", "active"], ...] = ("paused", "active")
-    for revision, state in enumerate(states, start=rule.revision + 1):
-        assert world.rules.put(
-            replace(rule, desired_state=state, revision=revision), expected_revision=revision - 1
+    for state in states:
+        changes = {"desired_state": state}
+        assert world.beta.update_claim_metadata(
+            rule.project_id, "connection_rule", rule.id, changes, claim_kind=None
         )
         current = world.rules.get(rule.project_id, rule.id)
         with recorded_statements(engines=[world.beta._engine]) as statements:

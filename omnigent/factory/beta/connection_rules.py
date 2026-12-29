@@ -217,8 +217,8 @@ class ConnectionRuleStore:
             ) from error
         return read_connection_rule(doc.payload) if doc is not None else None
 
-    def put(self, rule: ConnectionRule, *, expected_revision: int | None) -> bool:
-        """Insert with no expected revision, or replace exactly the revision read.
+    def put(self, rule: ConnectionRule) -> bool:
+        """Insert *rule* as its first revision; :meth:`put_reply_settings` writes later ones.
 
         Returns False only when the project's gate is closed; any other refusal raises.
         """
@@ -227,25 +227,14 @@ class ConnectionRuleStore:
         payload["account_ref"] = payload_with_extensions(payload["account_ref"])
         stored = payload_with_extensions(payload, version=1)
         require_decoded_limit("connection_rule", stored, label="A connection rule")
-        if stored.get("revision") != (1 if expected_revision is None else expected_revision + 1):
-            raise BetaRevisionConflictError("The next rule revision must advance by one")
-        if expected_revision is None:
-            return self._store.put_doc(
-                rule.project_id,
-                "connection_rule",
-                rule.id,
-                stored,
-                insert_only=True,
-                conflict_message=RULE_CHANGED,
-            )
-        return self._store.update_doc(
+        if stored.get("revision") != 1:
+            raise BetaRevisionConflictError("A new rule starts at revision 1")
+        return self._store.put_doc(
             rule.project_id,
             "connection_rule",
             rule.id,
-            lambda _current: stored,
-            matches=lambda current: (
-                current.get("v") == 1 and current.get("revision") == expected_revision
-            ),
+            stored,
+            insert_only=True,
             conflict_message=RULE_CHANGED,
         )
 

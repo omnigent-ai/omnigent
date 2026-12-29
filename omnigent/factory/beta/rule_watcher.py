@@ -54,7 +54,7 @@ def save_rule(
     """
     rules = ConnectionRuleStore(factory.beta)
     try:
-        if not rules.put(rule, expected_revision=None):
+        if not rules.put(rule):
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     except BetaRevisionConflictError:
         stored = rules.get(rule.project_id, rule.id)

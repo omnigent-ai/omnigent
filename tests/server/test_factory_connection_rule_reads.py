@@ -206,7 +206,7 @@ def _seed(server: Any, provider: str = "github", *, state: str = "missing") -> C
         if state == "shared":
             permissions.grant(VIEWER, conv.id, LEVEL_READ)
     app.state.rule_read_clock.now += 1
-    assert ConnectionRuleStore(app.state.factory.beta).put(rule, expected_revision=None)
+    assert ConnectionRuleStore(app.state.factory.beta).put(rule)
     return rule
 
 
@@ -470,17 +470,17 @@ def test_rule_codec_keeps_unknown_keys(connections: Any) -> None:
     }
     rule = replace(_rule(project, _task(tasks), "github", "current"), extra=unknown)
     store = ConnectionRuleStore(beta)
-    assert store.put(rule, expected_revision=None)
+    assert store.put(rule)
     stored = beta.get_doc_after_gate(project, "connection_rule", rule.id).payload
     assert {key: stored[key] for key in unknown} == unknown
     read = store.get(project, rule.id)
     assert read is not None and read == rule and read.extra == unknown
-    # A valid next revision, so only the size limit refuses it.
-    oversized = replace(rule, revision=2, filters={"padding": "x" * CONNECTION_RULE_MAX_BYTES})
+    # A new rule, so only the size limit refuses it.
+    oversized = replace(rule, id=uuid4().hex, filters={"padding": "x" * CONNECTION_RULE_MAX_BYTES})
     with pytest.raises(BetaStoreError, match="at most"):
-        store.put(oversized, expected_revision=1)
+        store.put(oversized)
     with pytest.raises(ValueError, match="unexpected type"):
-        store.put(replace(rule, revision=2, filters=_nested(300)), expected_revision=1)
+        store.put(replace(rule, id=uuid4().hex, filters=_nested(300)))
     assert store.get(project, rule.id) == rule
 
 
@@ -489,7 +489,7 @@ def test_rule_put_drops_a_field_named_extra(connections: Any) -> None:
     rule = _rule(project, _task(tasks), "github", "current")
     unknown = {"future": 1, "extra": "dropped"}
     rule = replace(rule, extra=unknown, account_ref=replace(rule.account_ref, extra=unknown))
-    assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
+    assert ConnectionRuleStore(beta).put(rule)
     stored = beta.get_doc_after_gate(project, "connection_rule", rule.id).payload
     assert stored["future"] == stored["account_ref"]["future"] == 1
     assert "extra" not in stored and "extra" not in stored["account_ref"]
