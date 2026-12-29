@@ -58,6 +58,7 @@ from omnigent.factory.beta.store import (
 from omnigent.factory.beta.watcher_health import manager_operation_expired
 from omnigent.factory.managed_tasks import (
     SLACK,
+    ConnectionProvider,
     WatcherTarget,
     connection_label,
     target_provider,
@@ -476,6 +477,215 @@ def _audit_json(event: Event) -> dict[str, Any]:
     }
 
 
+async def sync_manager(request: Request, task_id: str, *, removed: bool = False) -> None:
+    """Keep legacy timers in sync; durable dispatch reads the saved row itself."""
+    state = request.app.state
+    scheduler = getattr(state, "scheduled_task_scheduler", None)
+    if scheduler is None or getattr(state, "scheduled_task_dispatch_enabled", False):
+        return
+    if removed:
+        scheduler.remove(task_id)
+    else:
+        task = await asyncio.to_thread(state.scheduled_task_store.get, task_id)
+        if task is not None:
+            scheduler.update(task)
+
+
+async def check_manager_host(
+    request: Request, caller: BetaCaller, binding: dict[str, Any] | None
+) -> ManagerPlacement | None:
+    factory = request.app.state.factory
+    check = factory.slack_manager_check_host
+    if check is None:
+        raise OmnigentError("Watcher preparation is unavailable", code=ErrorCode.CONFLICT)
+    task_id = binding.get("manager_task_id") if binding else None
+    tasks = factory.slack_manager_tasks()
+    task = await asyncio.to_thread(tasks.get, task_id) if task_id and tasks else None
+    if task is not None and not owns_scheduled_task(
+        task, scheduled_task_owner_id(caller.project.user_id), include_deleted=True
+    ):
+        raise OmnigentError("The watcher changed; retry", code=ErrorCode.CONFLICT)
+    host_id = task.host_id if task is not None else None
+    placement = await check(
+        scheduled_task_owner_id(caller.user_id),
+        host_id,
+        caller.project.id,
+        task.execution_target if task is not None else "connected_host",
+    )
+
+    def unchanged(current: Any) -> None:
+        from omnigent.factory.beta.slack_manager import _require_repair_snapshot
+
+        if current is None or task is None:
+            if current is not task:
+                raise OmnigentError("The watcher changed; retry", code=ErrorCode.CONFLICT)
+            return
+        if current.id != task.id:
+            raise OmnigentError("The watcher changed; retry", code=ErrorCode.CONFLICT)
+        _require_repair_snapshot(current, task)
+
+    return replace(placement, guard=unchanged) if placement is not None else None
+
+
+def project_agent_id(caller: BetaCaller) -> str | None:
+    configured = caller.project.config.get("agent_id")
+    return parse_id(configured) if isinstance(configured, str) else None
+
+
+async def fallback_agent(
+    request: Request, caller: BetaCaller, placement: ManagerPlacement | None
+) -> Agent | None:
+    from omnigent.factory.agent_selection import resolve_fallback_agent
+
+    state = request.app.state
+    curation = state.picker_curation
+
+    def usable(candidate: Agent) -> bool:
+        return (
+            candidate.session_id is None
+            and candidate.project_id is None
+            and (candidate.kind == "server" or candidate.created_by == caller.user_id)
+        )
+
+    selected, _ = await asyncio.to_thread(
+        resolve_fallback_agent,
+        default_agent_name=curation.default_agent_name,
+        lookup=state.agent_store.get_by_name,
+        usable=usable,
+        configured_harnesses=placement.configured_harnesses if placement else None,
+        agent_cache=state.factory.agent_cache,
+        require_ready=placement is not None,
+        suppressed_agent_names=getattr(state, "suppressed_agent_names", ()),
+        restrict_to_agent_names=curation.restrict_to_agent_names,
+    )
+    return selected
+
+
+async def manager_agent(
+    request: Request,
+    caller: BetaCaller,
+    placement: ManagerPlacement,
+    provider: ConnectionProvider,
+    previous: ScheduledTask | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    """The watcher's agent and the MCP services it may load: its provider's, then any the
+    previous watcher kept."""
+    from omnigent.harness_availability import harness_launch_availability
+    from omnigent.server.bundles import agent_for_user
+    from omnigent.server.launch_resolver import resolve_launch_harness
+    from omnigent.server.proactive_agent import reject_proactive_agent_id
+    from omnigent.server.routes._session_create_validation import validate_session_agent
+    from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES
+    from omnigent.server.session_mcp_selection import mcp_selection_for, task_sandbox
+
+    state = request.app.state
+    if state.factory.slack_manager_tasks() is None:
+        raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
+    agents = state.agent_store
+
+    async def validate(agent_id: str) -> Agent:
+        reject_proactive_agent_id(agent_id)
+        return await validate_session_agent(
+            user_id=caller.user_id,
+            agent_id=agent_id,
+            agent_store=agents,
+            permission_store=state.permission_store,
+            conversation_store=state.factory.conversation_store,
+        )
+
+    async def choose_agent() -> Agent:
+        configured = project_agent_id(caller)
+        if configured:
+            try:
+                candidate = await validate(configured)
+            except OmnigentError as error:
+                if error.code not in (
+                    ErrorCode.NOT_FOUND,
+                    ErrorCode.FORBIDDEN,
+                    ErrorCode.INVALID_INPUT,
+                ):
+                    raise
+            else:
+                if candidate.name in getattr(state, "suppressed_agent_names", ()):
+                    raise _WatcherSelectionError(
+                        "The project agent is disabled. Choose an enabled project agent, "
+                        "then use Repair."
+                    )
+                return candidate
+
+        selected = await fallback_agent(request, caller, placement)
+        if selected is None:
+            raise _WatcherSelectionError(
+                "No eligible watcher agent has a ready harness on the host. "
+                "Configure a compatible harness or choose another host, then use Repair."
+            )
+        return await validate(selected.id)
+
+    agent = await choose_agent()
+    bound = await asyncio.to_thread(
+        agent_for_user, agents, state.factory.artifact_store, agent, caller.user_id
+    )
+    sandbox = task_sandbox(state.sandbox_config, placement.execution_target)
+    selection = mcp_selection_for(sandbox)
+    stored = previous.mcp_services if previous is not None else ()
+    try:
+        spec = await asyncio.to_thread(
+            state.factory.agent_cache.load_spec,
+            bound.id,
+            bound.bundle_location,
+            expand_env=bound.operator_authored,
+        )
+    except (KeyError, AttributeError, ValueError, ImportError, OSError) as error:
+        raise _WatcherSelectionError(
+            "The watcher cannot load the selected agent. Restore its bundle or choose "
+            "a compatible project agent, then use Repair."
+        ) from error
+    harness = resolve_launch_harness(bound, None, spec)
+    ready, _ = harness_launch_availability(harness, placement.configured_harnesses)
+    if ready is not True:
+        from omnigent.harness_plugins import valid_harnesses
+
+        requirement = (
+            f"the {harness} harness"
+            if harness in valid_harnesses()
+            else "the selected agent's harness"
+        )
+        raise _WatcherSelectionError(
+            f"The watcher host has not reported {requirement} ready. "
+            "Configure the harness or choose a compatible project agent, "
+            "then use Repair."
+        )
+
+    def available_services() -> tuple[str, ...]:
+        allowed: list[str] = []
+        unavailable = (ErrorCode.FORBIDDEN, ErrorCode.CONFLICT, ErrorCode.INVALID_INPUT)
+        check = partial(selection.validate, request, spec=spec, user_id=caller.project.user_id)
+        for service in dict.fromkeys((*provider.mcp_services, *stored)):
+            if len(allowed) == MAX_MCP_REGISTRY_SERVICES:
+                break
+            try:
+                allowed.extend(check([service]))
+            except OmnigentError as error:
+                if error.code not in unavailable:
+                    raise
+        return tuple(allowed)
+
+    return bound.id, await asyncio.to_thread(available_services)
+
+
+def manager_agent_resolver(
+    request: Request, caller: BetaCaller, placement: ManagerPlacement, provider: ConnectionProvider
+) -> Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]]:
+    loop = asyncio.get_running_loop()
+
+    def resolve(previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
+        return asyncio.run_coroutine_threadsafe(
+            manager_agent(request, caller, placement, provider, previous), loop
+        ).result()
+
+    return resolve
+
+
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
     """Slack link routes; writes under this path remain owner-only."""
     reader = Depends(gate.project())
@@ -484,210 +694,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     def beta(request: Request) -> SqlAlchemyBetaFactoryStore:
         return request.app.state.factory.beta
-
-    async def sync_manager(request: Request, task_id: str, *, removed: bool = False) -> None:
-        """Keep legacy timers in sync; durable dispatch reads the saved row itself."""
-        state = request.app.state
-        scheduler = getattr(state, "scheduled_task_scheduler", None)
-        if scheduler is None or getattr(state, "scheduled_task_dispatch_enabled", False):
-            return
-        if removed:
-            scheduler.remove(task_id)
-        else:
-            task = await asyncio.to_thread(state.scheduled_task_store.get, task_id)
-            if task is not None:
-                scheduler.update(task)
-
-    async def check_manager_host(
-        request: Request, caller: BetaCaller, binding: dict[str, Any] | None
-    ) -> ManagerPlacement | None:
-        factory = request.app.state.factory
-        check = factory.slack_manager_check_host
-        if check is None:
-            raise OmnigentError(
-                "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
-            )
-        task_id = binding.get("manager_task_id") if binding else None
-        tasks = factory.slack_manager_tasks()
-        task = await asyncio.to_thread(tasks.get, task_id) if task_id and tasks else None
-        if task is not None and not owns_scheduled_task(
-            task, scheduled_task_owner_id(caller.project.user_id), include_deleted=True
-        ):
-            raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
-        host_id = task.host_id if task is not None else None
-        placement = await check(
-            scheduled_task_owner_id(caller.user_id),
-            host_id,
-            caller.project.id,
-            task.execution_target if task is not None else "connected_host",
-        )
-
-        def unchanged(current: Any) -> None:
-            from omnigent.factory.beta.slack_manager import _require_repair_snapshot
-
-            if current is None or task is None:
-                if current is not task:
-                    raise OmnigentError(
-                        "The Slack manager changed; retry", code=ErrorCode.CONFLICT
-                    )
-                return
-            if current.id != task.id:
-                raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
-            _require_repair_snapshot(current, task)
-
-        return replace(placement, guard=unchanged) if placement is not None else None
-
-    def project_agent_id(caller: BetaCaller) -> str | None:
-        configured = caller.project.config.get("agent_id")
-        return parse_id(configured) if isinstance(configured, str) else None
-
-    async def fallback_agent(
-        request: Request, caller: BetaCaller, placement: ManagerPlacement | None
-    ) -> Agent | None:
-        from omnigent.factory.agent_selection import resolve_fallback_agent
-
-        state = request.app.state
-        curation = state.picker_curation
-
-        def usable(candidate: Agent) -> bool:
-            return (
-                candidate.session_id is None
-                and candidate.project_id is None
-                and (candidate.kind == "server" or candidate.created_by == caller.user_id)
-            )
-
-        selected, _ = await asyncio.to_thread(
-            resolve_fallback_agent,
-            default_agent_name=curation.default_agent_name,
-            lookup=state.agent_store.get_by_name,
-            usable=usable,
-            configured_harnesses=placement.configured_harnesses if placement else None,
-            agent_cache=state.factory.agent_cache,
-            require_ready=placement is not None,
-            suppressed_agent_names=getattr(state, "suppressed_agent_names", ()),
-            restrict_to_agent_names=curation.restrict_to_agent_names,
-        )
-        return selected
-
-    async def manager_agent(
-        request: Request,
-        caller: BetaCaller,
-        placement: ManagerPlacement,
-        previous: ScheduledTask | None = None,
-    ) -> tuple[str, tuple[str, ...]]:
-        from omnigent.harness_availability import harness_launch_availability
-        from omnigent.server.bundles import agent_for_user
-        from omnigent.server.launch_resolver import resolve_launch_harness
-        from omnigent.server.proactive_agent import reject_proactive_agent_id
-        from omnigent.server.routes._session_create_validation import validate_session_agent
-        from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES
-        from omnigent.server.session_mcp_selection import mcp_selection_for, task_sandbox
-
-        state = request.app.state
-        if state.factory.slack_manager_tasks() is None:
-            raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-        agents = state.agent_store
-
-        async def validate(agent_id: str) -> Agent:
-            reject_proactive_agent_id(agent_id)
-            return await validate_session_agent(
-                user_id=caller.user_id,
-                agent_id=agent_id,
-                agent_store=agents,
-                permission_store=state.permission_store,
-                conversation_store=state.factory.conversation_store,
-            )
-
-        async def choose_agent() -> Agent:
-            configured = project_agent_id(caller)
-            if configured:
-                try:
-                    candidate = await validate(configured)
-                except OmnigentError as error:
-                    if error.code not in (
-                        ErrorCode.NOT_FOUND,
-                        ErrorCode.FORBIDDEN,
-                        ErrorCode.INVALID_INPUT,
-                    ):
-                        raise
-                else:
-                    if candidate.name in getattr(state, "suppressed_agent_names", ()):
-                        raise _WatcherSelectionError(
-                            "The project agent is disabled. Choose an enabled project agent, "
-                            "then use Repair."
-                        )
-                    return candidate
-
-            selected = await fallback_agent(request, caller, placement)
-            if selected is None:
-                raise _WatcherSelectionError(
-                    "No eligible watcher agent has a ready harness on the host. "
-                    "Configure a compatible harness or choose another host, then use Repair."
-                )
-            return await validate(selected.id)
-
-        agent = await choose_agent()
-        bound = await asyncio.to_thread(
-            agent_for_user, agents, state.factory.artifact_store, agent, caller.user_id
-        )
-        sandbox = task_sandbox(state.sandbox_config, placement.execution_target)
-        selection = mcp_selection_for(sandbox)
-        stored = previous.mcp_services if previous is not None else ()
-        try:
-            spec = await asyncio.to_thread(
-                state.factory.agent_cache.load_spec,
-                bound.id,
-                bound.bundle_location,
-                expand_env=bound.operator_authored,
-            )
-        except (KeyError, AttributeError, ValueError, ImportError, OSError) as error:
-            raise _WatcherSelectionError(
-                "The watcher cannot load the selected agent. Restore its bundle or choose "
-                "a compatible project agent, then use Repair."
-            ) from error
-        harness = resolve_launch_harness(bound, None, spec)
-        ready, _ = harness_launch_availability(harness, placement.configured_harnesses)
-        if ready is not True:
-            from omnigent.harness_plugins import valid_harnesses
-
-            requirement = (
-                f"the {harness} harness"
-                if harness in valid_harnesses()
-                else "the selected agent's harness"
-            )
-            raise _WatcherSelectionError(
-                f"The watcher host has not reported {requirement} ready. "
-                "Configure the harness or choose a compatible project agent, "
-                "then use Repair."
-            )
-
-        def available_services() -> tuple[str, ...]:
-            allowed: list[str] = []
-            unavailable = (ErrorCode.FORBIDDEN, ErrorCode.CONFLICT, ErrorCode.INVALID_INPUT)
-            check = partial(selection.validate, request, spec=spec, user_id=caller.project.user_id)
-            for service in dict.fromkeys(("slack", *stored)):
-                if len(allowed) == MAX_MCP_REGISTRY_SERVICES:
-                    break
-                try:
-                    allowed.extend(check([service]))
-                except OmnigentError as error:
-                    if error.code not in unavailable:
-                        raise
-            return tuple(allowed)
-
-        return bound.id, await asyncio.to_thread(available_services)
-
-    def manager_agent_resolver(
-        request: Request, caller: BetaCaller, placement: ManagerPlacement
-    ) -> Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]]:
-        loop = asyncio.get_running_loop()
-
-        def resolve(previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
-            return asyncio.run_coroutine_threadsafe(
-                manager_agent(request, caller, placement, previous), loop
-            ).result()
-
-        return resolve
 
     async def add_manager_states(
         request: Request,
@@ -840,7 +846,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     request.app.state.factory,
                     caller.project,
                     WatcherTarget(caller.project.id, found["id"], BINDING_KIND),
-                    manager_agent_resolver(request, caller, placement),
+                    manager_agent_resolver(request, caller, placement, SLACK),
                     placement=placement,
                 )
                 found = _link_json(found["id"], started, request.app.state.factory)
@@ -922,8 +928,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     retired = retire_watcher(
                         request.app.state.factory,
                         tasks,
-                        BINDING_KIND,
-                        (caller.project.id, key),
+                        target,
                         payload,
                         owner=caller.user_id,
                         actor=caller.user_id,
@@ -1026,7 +1031,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             request.app.state.factory,
             caller.project,
             WatcherTarget(caller.project.id, key, BINDING_KIND),
-            manager_agent_resolver(request, caller, placement),
+            manager_agent_resolver(request, caller, placement, SLACK),
             placement=placement,
         )
         residual = started.get("manager_residual")

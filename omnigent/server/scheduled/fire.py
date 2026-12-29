@@ -88,10 +88,10 @@ from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.managed_tasks import START_RETRY_ADVICE, watcher_target
+from omnigent.factory.managed_tasks import start_failed_reason, target_provider, watcher_target
 from omnigent.factory.slack_manager_fire import (
-    MAX_FIRST_START_ATTEMPTS,
     clear_manager_checkpoint_after_send,
+    exhausted_first_start,
     initializing_first_start_retry,
     manager_factory,
     manager_fire_preflight,
@@ -1605,10 +1605,11 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
         and await initializing_first_start_retry(deps.app_state, task, preflight=True)
         and (conv.host_id is None or await asyncio.to_thread(_first_prompt_failed, deps, conv.id))
     )
-    if retry and await _give_up_first_start(deps, task, marked=True):
+    target = watcher_target(task.prompt) if retry else None
+    if target is not None and (reason := await _give_up_first_start(deps, task, marked=True)):
         # Attempts that ended in recovery or after binding count too; none launches past the cap.
         raise _CannotLaunchScheduledFire(
-            f"The Slack manager's sandbox did not start. {START_RETRY_ADVICE}",
+            start_failed_reason(target_provider(target), reason),
             error_code="first_start_attempts_exhausted",
         )
     if conv is not None and not retry and not await _sandbox_never_started(deps, task, conv):
@@ -4450,25 +4451,20 @@ async def _end_failed_first_start(
 
 async def _give_up_first_start(
     deps: FireDeps, task: ScheduledTask, *, marked: bool | None = None
-) -> bool:
+) -> str | None:
     """Once a marked first start is out of attempts, pause it and keep why.
 
-    *marked* is the caller's own marker read, if it made one. Returns whether it gave up.
+    *marked* is the caller's own marker read, if it made one. Returns why it gave up, if it did.
     """
     if not (marked or await initializing_first_start_retry(deps.app_state, task)):
-        return False
-    failed = await asyncio.to_thread(
-        deps.scheduled_task_store.list_failed_runs,
-        task.id,
-        limit=MAX_FIRST_START_ATTEMPTS + 1,
-    )
-    if len(failed) < MAX_FIRST_START_ATTEMPTS:
-        return False
-    reason = failed[0].error or "the sandbox did not start"
+        return None
+    reason = await asyncio.to_thread(exhausted_first_start, deps.scheduled_task_store, task)
+    if reason is None:
+        return None
     # The last attempt has failed: the watcher waits for Repair instead of retrying.
     await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
     await record_first_start_failure(deps.app_state, task, reason)
-    return True
+    return reason
 
 
 def cleanup_deleted_watcher(deps: FireDeps, task: ScheduledTask) -> None:
