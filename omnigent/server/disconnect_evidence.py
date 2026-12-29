@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
@@ -13,6 +15,8 @@ from omnigent.runner.transports.ws_tunnel.registry import RunnerSession
 CloseCategory = Literal["idle_shutdown", "server_closed", "abnormal", "runner_closed", "none"]
 # The code a socket reports when it dropped without any close frame.
 _ABNORMAL_CLOSE_CODE = 1006
+# Runners whose last drop stays recallable; the oldest is evicted first.
+_RECENT_DROP_LIMIT = 4096
 
 
 @dataclass(frozen=True)
@@ -83,3 +87,35 @@ def drop_attributes(
     if evidence is None:
         return {}
     return evidence.log_attributes(hold_s=hold_s, hold_outcome=hold_outcome)
+
+
+_recent_drops: OrderedDict[str, DisconnectEvidence] = OrderedDict()
+_recent_drops_lock = threading.Lock()
+
+
+def remember_runner_drop(runner_id: str, evidence: DisconnectEvidence | None) -> None:
+    """Keep *runner_id*'s latest tunnel drop for failures decided after the tunnel is gone."""
+    if evidence is None:
+        return
+    with _recent_drops_lock:
+        _recent_drops[runner_id] = evidence
+        _recent_drops.move_to_end(runner_id)
+        while len(_recent_drops) > _RECENT_DROP_LIMIT:
+            _recent_drops.popitem(last=False)
+
+
+def recent_runner_drop(runner_id: str | None, *, since: float) -> DisconnectEvidence | None:
+    """Return *runner_id*'s latest drop at or after *since* (Unix epoch seconds), else ``None``."""
+    if runner_id is None:
+        return None
+    with _recent_drops_lock:
+        evidence = _recent_drops.get(runner_id)
+    if evidence is None or evidence.disconnected_at < since:
+        return None
+    return evidence
+
+
+def reset_for_tests() -> None:
+    """Forget every remembered drop (test isolation)."""
+    with _recent_drops_lock:
+        _recent_drops.clear()

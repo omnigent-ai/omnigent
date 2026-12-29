@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -26,9 +27,10 @@ from omnigent.runner import create_runner_app
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, encode_frame
 from omnigent.runtime import get_artifact_store
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import session_live_state
+from omnigent.server import disconnect_evidence, session_live_state
 from omnigent.server.app import create_app
 from omnigent.server.bundles import bundle_location
+from omnigent.server.disconnect_evidence import DisconnectEvidence
 from omnigent.server.feature_flags import Feature
 from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import common, orchestration
@@ -396,6 +398,34 @@ async def test_fresh_runner_under_the_same_id_settles_only_a_turn_it_does_not_ru
     assert [(item.id, item.status) for item in store.list_pending_inputs(root.id)] == [
         (submitted.id, "incomplete")
     ]
+
+
+async def test_a_turn_lost_on_reconnect_names_the_drop_before_it(
+    budget_app: FastAPI, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The runner's last tunnel dropped with 1006 just before a fresh runner took its id.
+    root = _running_root(budget_app)
+    sessions._session_status_cache[root.id] = "running"
+    disconnect_evidence.remember_runner_drop(
+        _RUNNER,
+        DisconnectEvidence(
+            disconnected_at=time.time(),
+            close_code=1006,
+            close_reason_category="abnormal",
+            connection_age_s=7.25,
+        ),
+    )
+    async with _reconnect(budget_app, caplog, fake_init=True, turn_running=False):
+        pass
+    [failure] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "session_turn_failed"
+        and getattr(record, "session_id", None) == root.id
+    ]
+    assert failure.attributes["origin"] == "runner_disconnected_mid_turn"
+    assert failure.attributes["drop_close_code"] == "1006"
+    assert failure.attributes["drop_connection_age_s"] == "7.25"
 
 
 async def test_a_turn_started_after_the_reconnect_is_not_failed(

@@ -142,7 +142,12 @@ from omnigent.server.background_session_titles import (
     install_coordinator as install_background_title_coordinator,
 )
 from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
-from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
+from omnigent.server.disconnect_evidence import (
+    DisconnectEvidence,
+    drop_attributes,
+    recent_runner_drop,
+    remember_runner_drop,
+)
 from omnigent.server.feature_flags import (
     DeploymentGate,
     Feature,
@@ -7030,6 +7035,9 @@ def create_app(
         from omnigent.server.routes.sessions import _note_runner_idle_shutdown
 
         idle_shutdown = connection.peer_close_reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+        evidence = DisconnectEvidence.from_session(connection)
+        # A relay or reconnect that fails the turn later reads this drop back.
+        remember_runner_drop(runner_id, evidence)
         _logger.info(
             "Runner disconnected",
             extra=debug_event(
@@ -7067,7 +7075,7 @@ def create_app(
                 runner_id,
                 reference_stamp,
                 idle_shutdown=idle_shutdown,
-                evidence=DisconnectEvidence.from_session(connection),
+                evidence=evidence,
             ),
             name=f"runner-disconnect-grace-{runner_id}",
         )
@@ -7169,6 +7177,7 @@ def create_app(
         )
         from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
         from omnigent.server.routes._sessions.orchestration import (
+            RUNNER_DISCONNECT_GRACE_S,
             _host_recovery_owns_turn,
             _publish_turn_lost_with_runner,
             _record_turn_lost_with_runner,
@@ -7184,6 +7193,14 @@ def create_app(
             return
         # Status edges applied after this point come from work on this connection.
         connect_intake = _next_status_intake()
+        # A turn this reconnect finds lost was ended by a drop inside the grace.
+        lost_turn_drop = drop_attributes(
+            recent_runner_drop(
+                runner_id, since=connection.connected_at - RUNNER_DISCONNECT_GRACE_S
+            ),
+            hold_s=None,
+            hold_outcome=None,
+        )
         _logger.info(
             "Runner connected",
             extra=debug_event("runner_connected", runner_id=runner_id),
@@ -7478,7 +7495,11 @@ def create_app(
                                 )
                         # No await from here to the publish.
                         failure = (
-                            _publish_turn_lost_with_runner(conv.id, status_intake=connect_intake)
+                            _publish_turn_lost_with_runner(
+                                conv.id,
+                                status_intake=connect_intake,
+                                disconnect_evidence=lost_turn_drop,
+                            )
                             if owner is not None
                             and owner.runner_id == runner_id
                             and owner.host_id == conv.host_id

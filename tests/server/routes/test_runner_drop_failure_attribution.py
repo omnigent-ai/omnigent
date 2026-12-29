@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import cast
 
+import httpx
 import pytest
 
 from omnigent.runner.transports.ws_tunnel.frames import RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
@@ -135,3 +139,107 @@ async def test_offline_sweep_forwards_drop_evidence_to_failure_row(
     [record] = [r for r in caplog.records if "session turn failed" in r.getMessage()]
     assert record.attributes["drop_close_code"] == "1006"
     assert record.attributes["origin"] == "runner_offline_sweep"
+
+
+def _evidence(at: float, code: int = 1006) -> DisconnectEvidence:
+    return DisconnectEvidence(
+        disconnected_at=at,
+        close_code=code,
+        close_reason_category="abnormal",
+        connection_age_s=42.5,
+    )
+
+
+def test_a_runner_drop_is_recalled_only_from_its_window() -> None:
+    disconnect_evidence.remember_runner_drop("runner-window", _evidence(at=2_000.0))
+    disconnect_evidence.remember_runner_drop("runner-window", None)
+
+    recalled = disconnect_evidence.recent_runner_drop("runner-window", since=2_000.0)
+    assert recalled is not None and recalled.close_code == 1006
+    assert disconnect_evidence.recent_runner_drop("runner-window", since=2_000.5) is None
+    assert disconnect_evidence.recent_runner_drop("runner-other", since=0.0) is None
+    assert disconnect_evidence.recent_runner_drop(None, since=0.0) is None
+
+
+def test_remembered_drops_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(disconnect_evidence, "_RECENT_DROP_LIMIT", 2)
+    for index in range(3):
+        disconnect_evidence.remember_runner_drop(f"runner-{index}", _evidence(at=float(index)))
+
+    assert disconnect_evidence.recent_runner_drop("runner-0", since=0.0) is None
+    assert disconnect_evidence.recent_runner_drop("runner-2", since=0.0) is not None
+
+
+class _EndsWithoutDone(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b'data: {"type":"session.status","status":"running"}\n\n'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_age", ["during_stream", "before_stream"])
+async def test_relay_give_up_names_the_drop_that_cut_its_stream(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    drop_age: str,
+) -> None:
+    """The mid-turn failure row carries the close code of the drop that ended its stream."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", 0.4)
+    monkeypatch.setattr(orchestration, "_RELAY_RETRY_INTERVAL_S", 0.1)
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    orchestration._session_status_cache[session_id] = "running"
+    if drop_age == "before_stream":
+        # A drop older than the stream cannot be the one that cut it.
+        disconnect_evidence.remember_runner_drop("runner-relay", _evidence(at=time.time() - 60))
+    attempts = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        del request
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1 and drop_age == "during_stream":
+            disconnect_evidence.remember_runner_drop("runner-relay", _evidence(at=time.time()))
+        return httpx.Response(200, stream=_EndsWithoutDone())
+
+    try:
+        with caplog.at_level(logging.INFO):
+            async with httpx.AsyncClient(
+                base_url="http://runner", transport=httpx.MockTransport(respond)
+            ) as client:
+                await asyncio.wait_for(
+                    orchestration._relay_runner_stream(
+                        session_id, client, store, runner_id="runner-relay"
+                    ),
+                    timeout=10,
+                )
+    finally:
+        orchestration._session_status_cache.pop(session_id, None)
+        orchestration._session_active_response_cache.pop(session_id, None)
+        session_stream.close(session_id)
+
+    def rows(event: str) -> list[logging.LogRecord]:
+        return [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == event
+            and getattr(record, "session_id", None) == session_id
+        ]
+
+    [failure] = rows("session_turn_failed")
+    [outcome] = rows("runner_stream_disconnected")
+    assert failure.attributes["origin"] == "runner_disconnected_mid_turn"
+    assert outcome.attributes["decision"] == "failed_mid_turn"
+    for record in (failure, outcome):
+        if drop_age == "during_stream":
+            assert record.attributes["drop_close_code"] == "1006"
+            assert record.attributes["drop_close_reason_category"] == "abnormal"
+            assert record.attributes["drop_connection_age_s"] == "42.5"
+        else:
+            assert not any(key.startswith("drop_") for key in record.attributes)
+    # The user-visible failure text is unchanged.
+    assert failure.getMessage().endswith(": Runner disconnected unexpectedly.")
