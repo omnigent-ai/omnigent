@@ -29,6 +29,23 @@ describe("isKeyOwningOverlayOpen", () => {
 });
 
 describe("isEscapeOwnerOpen", () => {
+  it("exempts enclosing owners while nested and sibling owners still keep their keys", () => {
+    document.body.innerHTML =
+      '<aside data-escape-owner><button id="inside"></button>' +
+      '<div id="popover" data-slot="popover-content" data-state="closed"></div></aside>' +
+      '<aside id="files" data-escape-owner inert></aside>';
+    const inside = document.getElementById("inside");
+    expect(isEscapeOwnerOpen()).toBe(true);
+    expect(isEscapeOwnerOpen(null)).toBe(true);
+    expect(isEscapeOwnerOpen(inside)).toBe(false);
+    document.getElementById("popover")!.setAttribute("data-state", "open");
+    expect(isEscapeOwnerOpen(inside)).toBe(true);
+    document.getElementById("popover")!.setAttribute("data-state", "closed");
+    document.getElementById("files")!.removeAttribute("inert");
+    expect(isEscapeOwnerOpen(inside)).toBe(true);
+    document.body.innerHTML = "";
+  });
+
   it("counts marked panels and open popovers, not closed ones", () => {
     document.body.innerHTML = '<div data-slot="popover-content" data-state="closed"></div>';
     expect(isEscapeOwnerOpen()).toBe(false);

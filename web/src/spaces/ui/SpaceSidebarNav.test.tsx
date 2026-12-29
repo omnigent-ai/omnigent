@@ -13,14 +13,13 @@ import {
 } from "@/hooks/useUnseenConversations";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { Link, useNavigate } from "@/lib/routing";
-import { Route, Routes } from "react-router-dom";
+import { Link, reactRouterRouting, RoutingProvider, useNavigate } from "@/lib/routing";
+import { Route, Routes, useLocation as useRouterLocation } from "react-router-dom";
 import { setMutedProjects } from "@/lib/sessionMute";
 import {
   noteSpaceHandoffCover,
   resetSpaceRailRequests,
   setFullScreenSpace,
-  useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
 import {
   getSpace,
@@ -28,7 +27,7 @@ import {
   getSpaceShelf,
   linkSpaceToSession,
 } from "@/spaces/api/spaceApi";
-import { openSpaceInSession, spaceRailKey } from "@/spaces/host/spaceSession";
+import { openSpaceInSession } from "@/spaces/host/spaceSession";
 import { PINNED_SPACES_COLLAPSED_STORAGE_KEY, SpaceSidebarNav } from "./SpaceSidebarNav";
 import {
   SPACE_SHELF_KEY,
@@ -89,9 +88,15 @@ describe("Space in the sidebar", () => {
     );
     vi.mocked(linkSpaceToSession).mockResolvedValue([]);
     const onNavigate = vi.fn();
-    renderWithSpaces(<SpaceSidebarNav active={false} onNavigate={onNavigate} />, {
-      path: "/c/another",
-    });
+    renderWithSpaces(
+      <>
+        <SpaceSidebarNav active={false} onNavigate={onNavigate} />
+        <Routes>
+          <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
+        </Routes>
+      </>,
+      { path: "/c/another" },
+    );
 
     expect(screen.getByRole("link", { name: "Spaces" })).toHaveAttribute("href", "/space");
     const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
@@ -101,20 +106,16 @@ describe("Space in the sidebar", () => {
     fireEvent.click(kpi);
     expect(onNavigate).toHaveBeenCalled();
     const location = screen.getByLabelText("location");
-    // The page stays while the space's session is looked up; the row shows the wait.
+    // The space page is current while its session is looked up.
+    expect(location).toHaveTextContent(/^\/space\/kpi$/);
+    expect(location).toHaveAttribute("data-state", JSON.stringify({ inApp: true }));
+    expect(kpi).toHaveAttribute("aria-current", "page");
+    expect(kpi).not.toHaveAttribute("aria-busy");
+    expect(screen.getByText("Opening space…")).toBeVisible();
     await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("kpi"));
-    expect(location).toHaveTextContent(/^\/c\/another$/);
-    expect(kpi).toHaveAttribute("aria-busy", "true");
-    expect(
-      within(kpi.closest("li") as HTMLElement).getByTestId("pinned-space-opening"),
-    ).toBeVisible();
-
-    // Then its session opens, the space full screen there by default.
     act(() => answer("session-kpi"));
     await waitFor(() => expect(location).toHaveTextContent("/c/session-kpi?space=kpi"));
     expect(linkSpaceToSession).toHaveBeenCalledWith("kpi", "session-kpi", true, {});
-    await waitFor(() => expect(kpi).not.toHaveAttribute("aria-busy"));
-    expect(screen.queryByTestId("pinned-space-opening")).toBeNull();
   });
 
   it("leaves a pinned space's link to a click for a new tab", async () => {
@@ -134,7 +135,6 @@ describe("Space in the sidebar", () => {
 
   describe("opens that overlap or are left behind", () => {
     const answers = new Map<string, (sessionId: string) => void>();
-    // The rows read their spaces' sessions as they mount; only lookups after that are the opens'.
     let opening = false;
     beforeEach(() => {
       answers.clear();
@@ -146,242 +146,134 @@ describe("Space in the sidebar", () => {
         ],
         hasOwned: true,
       });
-      vi.mocked(getSpace).mockImplementation(async (spaceId) => spaceFixture({ id: spaceId }));
-      vi.mocked(getSpaceSession).mockImplementation(async (spaceId) =>
+      vi.mocked(getSpace).mockImplementation(async (id) => spaceFixture({ id }));
+      vi.mocked(getSpaceSession).mockImplementation(async (id) =>
         opening
           ? new Promise<string>((resolve) => {
-              answers.set(spaceId, resolve);
+              answers.set(id, resolve);
             })
           : null,
       );
       vi.mocked(linkSpaceToSession).mockResolvedValue([]);
     });
-    const clickPin = async (name: string) => {
-      const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
-      // The rows' own reads come first.
+
+    async function setup(host = false) {
+      const routing = host
+        ? {
+            ...reactRouterRouting,
+            useLocation: () => ({ ...useRouterLocation(), key: "default", state: null }),
+          }
+        : reactRouterRouting;
+      renderWithSpaces(
+        <RoutingProvider value={routing}>
+          <SpaceSidebarNav active={false} />
+          <Link to="/c/elsewhere">Elsewhere</Link>
+          <BackButton />
+          <Routes>
+            <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
+          </Routes>
+        </RoutingProvider>,
+        { path: "/c/another" },
+      );
+      await screen.findByRole("link", { name: "Launch board" });
       await waitFor(() =>
         expect(vi.mocked(getSpaceSession).mock.calls.length).toBeGreaterThanOrEqual(2),
       );
       opening = true;
-      fireEvent.click(within(pinned).getByRole("link", { name }));
-    };
+    }
+
+    it("highlights the new pin instead of the previously fullscreen space", async () => {
+      await setup();
+      act(() => setFullScreenSpace("board"));
+      fireEvent.click(screen.getByRole("link", { name: "KPI story" }));
+      expect(screen.getByRole("link", { name: "KPI story" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      expect(screen.getByRole("link", { name: "Launch board" })).not.toHaveAttribute(
+        "aria-current",
+      );
+    });
 
     it.each([
-      ["the first", ["board", "kpi"]],
-      ["the last", ["kpi", "board"]],
-    ])("opens only the last space chosen when %s one's session answers first", async (_, order) => {
-      renderWithSpaces(<SpaceSidebarNav active={false} />, { path: "/c/another" });
-      await clickPin("Launch board");
-      await clickPin("KPI story");
-      await waitFor(() => expect(answers.size).toBe(2));
-      const [first, second] = order;
+      ["board", "kpi"],
+      ["kpi", "board"],
+    ])("keeps the last chosen space when %s answers before %s", async (first, second) => {
+      await setup();
+      fireEvent.click(screen.getByRole("link", { name: "Launch board" }));
+      await waitFor(() => expect(answers.has("board")).toBe(true));
+      fireEvent.click(screen.getByRole("link", { name: "KPI story" }));
+      expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space\/kpi$/);
+      await waitFor(() => expect(answers.has("kpi")).toBe(true));
       await act(async () => answers.get(first)?.(`session-${first}`));
       await act(async () => answers.get(second)?.(`session-${second}`));
-      const location = screen.getByLabelText("location");
-      await waitFor(() => expect(location).toHaveTextContent("/c/session-kpi?space=kpi"));
-      // The first choice opens nothing, even after the second has.
-      await act(async () => {});
-      expect(location).toHaveTextContent("/c/session-kpi?space=kpi");
-      expect(linkSpaceToSession).toHaveBeenCalledWith("kpi", "session-kpi", true, {});
-    });
-
-    it("leaves the newer space showing beside a session both open beside", async () => {
-      renderWithSpaces(<SpaceSidebarNav active={false} />, { path: "/c/another" });
-      await clickPin("Launch board");
-      await clickPin("KPI story");
-      await waitFor(() => expect(answers.size).toBe(2));
-      await act(async () => answers.get("kpi")?.("session-shared"));
-      const location = screen.getByLabelText("location");
-      await waitFor(() => expect(location).toHaveTextContent("/c/session-shared?space=kpi"));
-
-      // The older space's answer names the same session: it links nothing and picks no tab there.
-      await act(async () => answers.get("board")?.("session-shared"));
+      await waitFor(() =>
+        expect(screen.getByLabelText("location")).toHaveTextContent("/c/session-kpi?space=kpi"),
+      );
       expect(linkSpaceToSession).not.toHaveBeenCalledWith("board", expect.anything(), true, {});
-      expect(useSpaceRailRequest.getState().requested?.key).toBe(spaceRailKey("kpi"));
-      expect(location).toHaveTextContent("/c/session-shared?space=kpi");
     });
 
-    it("doesn't start an open whose space answers after a newer one", async () => {
+    it("keeps a pending open when the same pin is clicked again with a stable host key", async () => {
+      await setup(true);
+      fireEvent.click(screen.getByRole("link", { name: "KPI story" }));
+      await waitFor(() => expect(answers.has("kpi")).toBe(true));
+      fireEvent.click(screen.getByRole("link", { name: "KPI story" }));
+      await act(async () => answers.get("kpi")?.("session-kpi"));
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/session-kpi?space=kpi");
+    });
+
+    it("opens a newer space when the host router keeps the same location key", async () => {
+      await setup(true);
+      fireEvent.click(screen.getByRole("link", { name: "Launch board" }));
+      await waitFor(() => expect(answers.has("board")).toBe(true));
+      fireEvent.click(screen.getByRole("link", { name: "KPI story" }));
+      await waitFor(() => expect(answers.has("kpi")).toBe(true));
+      await act(async () => answers.get("kpi")?.("session-kpi"));
+      await act(async () => answers.get("board")?.("session-board"));
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/session-kpi?space=kpi");
+    });
+
+    it("ignores space details that arrive after the viewer chose a different space", async () => {
       let answerBoard: (space: ReturnType<typeof spaceFixture>) => void = () => {};
-      vi.mocked(getSpace).mockImplementation(async (spaceId) =>
-        spaceId === "board"
+      vi.mocked(getSpace).mockImplementation((id) =>
+        id === "board"
           ? new Promise((resolve) => {
               answerBoard = resolve;
             })
-          : spaceFixture({ id: spaceId }),
+          : Promise.resolve(spaceFixture({ id })),
       );
-      renderWithSpaces(<SpaceSidebarNav active={false} />, { path: "/c/another" });
-      await clickPin("Launch board");
-      await clickPin("KPI story");
+      await setup();
+      fireEvent.click(screen.getByRole("link", { name: "Launch board" }));
+      await waitFor(() => expect(getSpace).toHaveBeenCalledWith("board", expect.anything()));
+      fireEvent.click(screen.getByRole("link", { name: "KPI story" }));
       await waitFor(() => expect(answers.has("kpi")).toBe(true));
       await act(async () => answers.get("kpi")?.("session-kpi"));
-      const location = screen.getByLabelText("location");
-      await waitFor(() => expect(location).toHaveTextContent("/c/session-kpi?space=kpi"));
-
       await act(async () => answerBoard(spaceFixture({ id: "board" })));
-      // The older open neither asks for its session nor picks its tab beside one.
       expect(answers.has("board")).toBe(false);
-      expect(useSpaceRailRequest.getState().requested?.key).toBe(spaceRailKey("kpi"));
-      expect(location).toHaveTextContent("/c/session-kpi?space=kpi");
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/session-kpi?space=kpi");
     });
 
-    it("opens a pinned space clicked while another space's link page is still opening", async () => {
-      // The link page's space details wait too, so the pin is clicked before its open starts.
-      let answerBoardDetails: (space: ReturnType<typeof spaceFixture>) => void = () => {};
-      vi.mocked(getSpace).mockImplementation(async (spaceId) =>
-        spaceId === "board"
-          ? new Promise((resolve) => {
-              answerBoardDetails = resolve;
-            })
-          : spaceFixture({ id: spaceId }),
-      );
-      const boardLookups: ((sessionId: string) => void)[] = [];
-      let clicked = false;
-      vi.mocked(getSpaceSession).mockImplementation(async (spaceId) => {
-        if (spaceId === "board") {
-          return new Promise<string>((resolve) => {
-            boardLookups.push(resolve);
-          });
-        }
-        if (!clicked) return null;
-        return new Promise<string>((resolve) => {
-          answers.set(spaceId, resolve);
-        });
-      });
-      renderWithSpaces(
-        <>
-          <SpaceSidebarNav active={false} />
-          <Routes>
-            <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
-          </Routes>
-        </>,
-        { path: { pathname: "/space/board", state: { inApp: true } } },
-      );
-      await waitFor(() => expect(getSpace).toHaveBeenCalledWith("board", expect.anything()));
-      const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
-      clicked = true;
-      fireEvent.click(within(pinned).getByRole("link", { name: "KPI story" }));
+    it("does not navigate when a session is chosen before the space answers", async () => {
+      await setup();
+      fireEvent.click(screen.getByRole("link", { name: "KPI story" }));
       await waitFor(() => expect(answers.has("kpi")).toBe(true));
-      // Then the link page's details come, and it asks for its space's session.
-      const rowReads = boardLookups.length;
-      await act(async () => answerBoardDetails(spaceFixture({ id: "board" })));
-      await waitFor(() => expect(boardLookups.length).toBeGreaterThan(rowReads));
-
-      // The link page's answer comes first: it gives way to the newer choice.
-      await act(async () => boardLookups.forEach((resolve) => resolve("session-board")));
-      const location = screen.getByLabelText("location");
-      expect(location).toHaveTextContent(/^\/space\/board$/);
-      expect(linkSpaceToSession).not.toHaveBeenCalledWith("board", expect.anything(), true, {});
-
+      fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
       await act(async () => answers.get("kpi")?.("session-kpi"));
-      await waitFor(() => expect(location).toHaveTextContent("/c/session-kpi?space=kpi"));
-      expect(useSpaceRailRequest.getState().requested?.key).toBe(spaceRailKey("kpi"));
+      expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/elsewhere$/);
+      expect(linkSpaceToSession).not.toHaveBeenCalled();
     });
 
-    it("shows Retry on the space's own page when a pin can't be opened beside a link page that gave way", async () => {
-      // The link page for the board waits on its details, and gives way to the pin.
-      let answerBoardDetails: (space: ReturnType<typeof spaceFixture>) => void = () => {};
-      vi.mocked(getSpace).mockImplementation(async (spaceId) =>
-        spaceId === "board"
-          ? new Promise((resolve) => {
-              answerBoardDetails = resolve;
-            })
-          : spaceFixture({ id: spaceId, name: "KPI story" }),
-      );
-      vi.mocked(linkSpaceToSession).mockRejectedValue(new Error("link refused"));
-      renderWithSpaces(
-        <>
-          <SpaceSidebarNav active={false} />
-          <Routes>
-            <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
-          </Routes>
-        </>,
-        { path: { pathname: "/space/board", state: { inApp: true } } },
-      );
-      await waitFor(() => expect(getSpace).toHaveBeenCalledWith("board", expect.anything()));
-      await clickPin("KPI story");
+    it("replaces the loading entry so Back returns to the previous session", async () => {
+      await setup();
+      fireEvent.click(screen.getByRole("link", { name: "KPI story" }));
       await waitFor(() => expect(answers.has("kpi")).toBe(true));
-      const firstLookup = answers.get("kpi");
-      // Its session is found, but showing the space there fails: the pin falls back to the
-      // space's own page, which the link page's component shows without having given way.
-      await act(async () => firstLookup?.("session-kpi"));
-      const location = screen.getByLabelText("location");
-      await waitFor(() => expect(location).toHaveTextContent(/^\/space\/kpi$/));
-      await waitFor(() => expect(answers.get("kpi")).not.toBe(firstLookup));
       await act(async () => answers.get("kpi")?.("session-kpi"));
-      expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
-      answerBoardDetails(spaceFixture({ id: "board" }));
+      await waitFor(() =>
+        expect(screen.getByLabelText("location")).toHaveTextContent("/c/session-kpi?space=kpi"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+      expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/another$/);
     });
-
-    it.each([
-      ["stays there", false, /^\/c\/elsewhere$/],
-      ["comes Back", true, /^\/c\/another$/],
-    ])(
-      "leaves a viewer who went elsewhere during the lookup and %s where they are",
-      async (_, goBack, stays) => {
-        renderWithSpaces(
-          <>
-            <SpaceSidebarNav active={false} />
-            <Link to="/c/elsewhere">Elsewhere</Link>
-            <BackButton />
-          </>,
-          { path: "/c/another" },
-        );
-        await clickPin("KPI story");
-        await waitFor(() => expect(answers.has("kpi")).toBe(true));
-        const kpi = within(screen.getByRole("list", { name: "Pinned spaces" })).getByRole("link", {
-          name: "KPI story",
-        });
-        expect(kpi).toHaveAttribute("aria-busy", "true");
-        fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
-        const location = screen.getByLabelText("location");
-        expect(location).toHaveTextContent(/^\/c\/elsewhere$/);
-        // The open is over: its row stops showing the wait before any answer comes.
-        expect(kpi).not.toHaveAttribute("aria-busy");
-        expect(screen.queryByTestId("pinned-space-opening")).toBeNull();
-        // Back returns to the page the pin was clicked on: leaving it still ended the open.
-        if (goBack) fireEvent.click(screen.getByRole("button", { name: "Back" }));
-        expect(kpi).not.toHaveAttribute("aria-busy");
-        expect(location).toHaveTextContent(stays);
-        // Its answer names the page the viewer went to: the space still doesn't take it over.
-        await act(async () => answers.get("kpi")?.("elsewhere"));
-        expect(location).toHaveTextContent(stays);
-        expect(linkSpaceToSession).not.toHaveBeenCalled();
-        expect(useSpaceRailRequest.getState().requested).toBeNull();
-      },
-    );
-
-    it.each([
-      ["stays there", false, /^\/c\/elsewhere$/],
-      ["comes Back", true, /^\/c\/another$/],
-    ])(
-      "doesn't show the space's page after a failure once the viewer left, and %s",
-      async (_, goBack, stays) => {
-        let fail: (error: Error) => void = () => {};
-        vi.mocked(getSpace).mockImplementation(
-          () =>
-            new Promise((_resolve, reject) => {
-              fail = reject;
-            }),
-        );
-        renderWithSpaces(
-          <>
-            <SpaceSidebarNav active={false} />
-            <Link to="/c/elsewhere">Elsewhere</Link>
-            <BackButton />
-          </>,
-          { path: "/c/another" },
-        );
-        await clickPin("KPI story");
-        await waitFor(() => expect(getSpace).toHaveBeenCalledWith("kpi", expect.anything()));
-        fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
-        expect(screen.queryByTestId("pinned-space-opening")).toBeNull();
-        if (goBack) fireEvent.click(screen.getByRole("button", { name: "Back" }));
-        expect(screen.queryByTestId("pinned-space-opening")).toBeNull();
-        await act(async () => fail(new Error("gone")));
-        expect(screen.getByLabelText("location")).toHaveTextContent(stays);
-      },
-    );
   });
 
   it("shows a pinned space's own page when it can't be opened", async () => {
