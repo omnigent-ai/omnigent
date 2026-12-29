@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
 from omnigent.entities import MessageData
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.beta.connection_rules import RULE_CAP
+from omnigent.factory.beta.connection_rules import RULE_CAP, source_scope_key
 from omnigent.factory.beta.slack_link import (
     BINDING_KIND,
     manager_operation,
@@ -146,6 +146,8 @@ def watcher_configuration(
             or provider.first_line is None
             or not isinstance(source, str)
             or not re.fullmatch(provider.first_line.source_pattern, source)
+            or not isinstance(scope, dict)
+            or source_scope_key(provider.source, scope) is None
             or not isinstance(events, list)
             or not events
             or not all(
@@ -154,7 +156,7 @@ def watcher_configuration(
         ):
             return None
         configuration = rule_watcher_configuration(
-            provider, target.project_id, target.connection_id, source, events
+            provider, target.project_id, target.connection_id, source, events, scope
         )
         return f"{provider.name} watcher: {source}", configuration
     channel_id = payload.get("channel_id")

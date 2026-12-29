@@ -378,23 +378,24 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             # The agent check Slack's watcher makes, before the rule or its task is stored.
             agent = await manager_agent(request, caller, placement, provider)
 
+        handler = asyncio.current_task()
+
         async def save_and_register() -> dict[str, Any]:
-            await factory.slack_manager_executor.run(
-                save_rule, factory, caller.project, rule, agent, placement
-            )
-            return await rule_view_after(request, caller, rule.id)
+            try:
+                await factory.slack_manager_executor.run(
+                    save_rule, factory, caller.project, rule, agent, placement
+                )
+                return await rule_view_after(request, caller, rule.id)
+            except Exception:
+                # The join waits for a cancelled request's save but drops its error.
+                if handler is not None and handler.cancelling():
+                    _logger.warning(
+                        "A rule save failed after its request was cancelled", exc_info=True
+                    )
+                raise
 
         # A request cancelled during the save waits for it, so its watcher is still registered.
-        work = asyncio.ensure_future(save_and_register())
-        try:
-            return await asyncio.shield(work)
-        except asyncio.CancelledError:
-            await asyncio.wait([work])
-            if not work.cancelled() and (error := work.exception()) is not None:
-                _logger.warning(
-                    "A rule save failed after its request was cancelled", exc_info=error
-                )
-            raise
+        return await await_joined(save_and_register())
 
     @router.post(base + "/{rule_id}/repair")
     async def repair_connection_rule(

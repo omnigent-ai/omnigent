@@ -194,6 +194,13 @@ async def test_the_owner_saves_one_rule_per_source_whose_watcher_runs_beside_the
         save_rule(factory, factory.project(project), other, ("unused", ()), ManagerPlacement())
     assert [item.id for item in rules.list_by_project(project).items] == [rule.id]
     assert [watcher.id for watcher in watchers(app)] == [task.id]
+    # The same name under another id is another repository, which its watcher reads by its id.
+    named = {"repository_id": REPOSITORY_ID + 1, "repository": "example/widgets"}
+    third = await save(client, project, _body("save-4", source_scope=named))
+    assert (third.status_code, third.json().get("id") == rule.id) == (200, False), third.text
+    [other] = [watcher for watcher in watchers(app) if watcher.id != task.id]
+    assert f"repositories/{REPOSITORY_ID}/issues" in task.prompt
+    assert f"repositories/{REPOSITORY_ID + 1}/issues" in other.prompt
 
 
 @pytest.mark.asyncio
@@ -419,10 +426,10 @@ async def test_a_watcher_with_no_place_to_run_saves_nothing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("step", "cancelled"), [("save", False), ("save", True), ("repair", True)]
+    ("step", "cancels"), [("save", 0), ("save", 1), ("save", 2), ("repair", 1)]
 )
 async def test_a_save_or_repair_registers_its_watcher_with_a_legacy_scheduler(
-    make: Any, monkeypatch: pytest.MonkeyPatch, step: str, cancelled: bool
+    make: Any, monkeypatch: pytest.MonkeyPatch, step: str, cancels: int
 ) -> None:
     app, client, project = await rule_project(make)
     # With durable dispatch off, this scheduler loads tasks only when it starts.
@@ -437,8 +444,11 @@ async def test_a_save_or_repair_registers_its_watcher_with_a_legacy_scheduler(
     async def cancelled_after_the_write(func: Any, *args: Any, **kwargs: Any) -> Any:
         def write(*inner: Any, **named: Any) -> Any:
             written = func(*inner, **named)
-            # The client goes away once the watcher is stored.
+            # The client goes away once the watcher is stored, and is cancelled again while
+            # its request waits for the save.
             loop.call_soon_threadsafe(request[0].cancel)
+            if cancels > 1:
+                loop.call_soon_threadsafe(loop.call_soon, request[0].cancel)
             return written
 
         return await run(write, *args, **kwargs)
@@ -447,7 +457,7 @@ async def test_a_save_or_repair_registers_its_watcher_with_a_legacy_scheduler(
     try:
         first = (await save(client, project, _body())).json()["id"] if step == "repair" else None
         replaced = [task.id for task in watchers(app)]
-        if cancelled:
+        if cancels:
             monkeypatch.setattr(executor, "run", cancelled_after_the_write)
         sent = (
             client.post(_rules(project, first) + "/repair")
@@ -455,7 +465,7 @@ async def test_a_save_or_repair_registers_its_watcher_with_a_legacy_scheduler(
             else save(client, project, _body())
         )
         request.append(asyncio.create_task(sent))
-        if cancelled:
+        if cancels:
             with pytest.raises(asyncio.CancelledError):
                 await request[0]
         else:
@@ -509,7 +519,10 @@ async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
     app, _, _, _, task = await saved_rule(make, provider)
     _, scope, event = SOURCES[provider]
     source = scope[PROVIDERS[provider].source_name]
-    assert PROVIDERS[provider].poll_instructions[event].format(source=source) in task.prompt
+    poll = PROVIDERS[provider].poll_instructions[event].format(**scope, source=source)
+    # The first run looks the source up the way its poll reads it, never by its name.
+    lookup = f"first look up the {PROVIDERS[provider].source_name} read-only"
+    assert poll in task.prompt and lookup in task.prompt
     prompts: list[str] = []
     delivered, run = await _fire(app, task, prompts=prompts)
     assert delivered == [(task.session_id, task.prompt)]

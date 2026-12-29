@@ -163,8 +163,11 @@ PROVIDERS = {
             account_instructions=GITHUB_ACCOUNT_INSTRUCTIONS,
             poll_instructions={
                 "issue_opened": (
-                    "List the issues opened in {source} since your check time, oldest first, "
-                    "reading every result page. Pull requests are not issues: leave them out."
+                    "Read the repository only by its id, {repository_id}: its name {source} is "
+                    "only a label. Look it up with gh api repositories/{repository_id}, and list "
+                    "the issues opened since your check time with gh api "
+                    "repositories/{repository_id}/issues, oldest first, reading every result "
+                    "page. Pull requests are not issues: leave them out."
                 )
             },
             live=True,

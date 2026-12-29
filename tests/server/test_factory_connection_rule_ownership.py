@@ -23,6 +23,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta.connection_rules import (
     RULE_CAP,
+    SOURCE_ID_FIELDS,
     ConnectionAccountRef,
     ConnectionRule,
     ConnectionRuleStore,
@@ -98,7 +99,7 @@ def _rule(project: str, task: Any, provider: str, watcher: str) -> ConnectionRul
         project_id=project,
         provider=cast(Literal["jira", "linear", "github", "pagerduty"], provider),
         provider_instance="example",
-        source_scope={definition.source_name: source},
+        source_scope={SOURCE_ID_FIELDS[provider]: 10001, definition.source_name: source},
         scope_key="example",
         account_ref=ConnectionAccountRef("example", "owner@example.test"),
         events=list(definition.poll_instructions)[:1] or ["updated"],

@@ -26,6 +26,7 @@ from fastapi import FastAPI
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta import slack_link
 from omnigent.factory.beta.connection_rules import (
+    SOURCE_ID_FIELDS,
     ConnectionAccountRef,
     ConnectionRule,
     ConnectionRuleStore,
@@ -1646,7 +1647,8 @@ async def test_a_rule_watchers_fire_is_judged_against_its_rule(
         provider_instance="example",
         # Each a source its provider's first line names.
         source_scope={
-            definition.source_name: "example/widgets" if provider == "github" else "EXAMPLE"
+            SOURCE_ID_FIELDS[provider]: 10001,
+            definition.source_name: "example/widgets" if provider == "github" else "EXAMPLE",
         },
         scope_key="example",
         account_ref=ConnectionAccountRef("example", owner),
@@ -1676,7 +1678,7 @@ def _saved_rule(
         project_id=project,
         provider=provider,
         provider_instance="example",
-        source_scope={PROVIDERS[provider].source_name: source},
+        source_scope={SOURCE_ID_FIELDS[provider]: 10001, PROVIDERS[provider].source_name: source},
         scope_key="example",
         account_ref=ConnectionAccountRef("example", owner),
         events=list(PROVIDERS[provider].poll_instructions),
