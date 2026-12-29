@@ -112,7 +112,7 @@ from omnigent.server.scheduled.schedule import (
     trigger_kind,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import _bulk_insert_max_rows
-from omnigent.stores.host_store import delete_unused_host_in_session
+from omnigent.stores.host_store import delete_unused_host_in_session, require_room_for_pinned_task
 from omnigent.stores.scheduled_task_store import (
     MAX_TRIGGER_CONFIG_CHARS,
     AdoptOutcome,
@@ -1416,6 +1416,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         def write(session: Session) -> ScheduledTask:
             generation = require_active_account(session, user_id)
+            if host_id is not None:
+                require_room_for_pinned_task(session, host_id)
             row = SqlScheduledTask(
                 account_generation=generation,
                 id=scheduled_task_id,
@@ -1820,6 +1822,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 row.base_branch = base_branch
                 changed = True
             if host_id is not _UNSET and row.host_id != host_id:
+                if host_id is not None:
+                    # The task isn't pinned there yet, so the count leaves it out.
+                    require_room_for_pinned_task(session, host_id)
                 row.host_id = host_id
                 changed = True
             if project_id is not _UNSET and row.project_id != project_id:
