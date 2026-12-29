@@ -50,6 +50,8 @@ async def deliver_receipt(
     project_id: str,
     receipt: PendingDelivery,
     text: str,
+    *,
+    level_cap: int | None,
 ) -> ReceiptDelivery:
     """Send *text* for *receipt* to its project's live router as one turn by the receipt's
     principal, in that principal's account scope, then record the session's answer.
@@ -66,6 +68,7 @@ async def deliver_receipt(
     or left the project counts as such a refusal and gets nothing.
 
     :param owner_scope: The server's Factory owner scope, at the account's current generation.
+    :param level_cap: The most the turn may do, kept until the Lead finishes it.
     """
     principal = receipt.principal_user_id
     project = await asyncio.to_thread(factory.project, project_id)
@@ -112,7 +115,7 @@ async def deliver_receipt(
         return await deliver(
             to,
             text,
-            actor=TurnActor(principal),
+            actor=TurnActor(principal, level_cap),
             stable_id=receipt.dedup_key[:32],
             automatic=CONNECTION_DELIVERY_AUTOMATIC,
             connection_delivery=delivery.saved(),

@@ -14,7 +14,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
@@ -155,6 +155,33 @@ def _refusal(
     return JSONResponse(status_code=status, content=body, headers=headers or None)
 
 
+#: What a beta store call raises for :func:`raise_store_failure` to answer.
+STORE_FAILURES = (BetaStoreError, EnvelopeCipherUnavailableError, StatementError)
+
+
+def raise_store_failure(exc: Exception) -> NoReturn:
+    """Answer a beta store failure as a beta route does.
+
+    While the cipher is unavailable, the application builds its existing storage-outage
+    response. A cap is a conflict that names its limit, and any other
+    :class:`BetaStoreError` is refused without naming what's stored.
+    """
+    if cipher_unavailable(exc):
+        # Let the application build its existing storage-outage response.
+        underlying = exc.orig if isinstance(exc, StatementError) else exc
+        if isinstance(underlying, BetaUnreadableCounterError):
+            underlying = underlying.__cause__
+        assert isinstance(underlying, EnvelopeCipherUnavailableError)
+        raise underlying from None
+    if not isinstance(exc, BetaStoreError):
+        raise exc
+    if isinstance(exc, BetaCapError):
+        raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+    raise OmnigentError(
+        "The beta request could not be completed", code=ErrorCode.INVALID_INPUT
+    ) from exc
+
+
 class BetaRoute(APIRoute):
     """A beta route: each store refusal maps to one status, and none is retried."""
 
@@ -172,12 +199,6 @@ class BetaRoute(APIRoute):
                 return _refusal(409, "refresh_busy", str(exc))
             except BetaRevisionConflictError as exc:
                 return _refusal(409, ErrorCode.CONFLICT, str(exc))
-            except BetaCapError as exc:
-                what = (
-                    "documents of all kinds" if exc.limit == "total" else f"{exc.limit} documents"
-                )
-                message = f"at most {exc.cap:,} {what} in one project or scope"
-                return _refusal(409, ErrorCode.CONFLICT, message)
             except BetaRateLimitError as exc:
                 retry_after = str(exc.retry_after_seconds)
                 return _refusal(
@@ -186,19 +207,8 @@ class BetaRoute(APIRoute):
                     f"Try again in {retry_after}s",
                     **{"Retry-After": retry_after},
                 )
-            except (BetaStoreError, EnvelopeCipherUnavailableError, StatementError) as exc:
-                if cipher_unavailable(exc):
-                    # Let the application build its existing storage-outage response.
-                    underlying = exc.orig if isinstance(exc, StatementError) else exc
-                    if isinstance(underlying, BetaUnreadableCounterError):
-                        underlying = underlying.__cause__
-                    assert isinstance(underlying, EnvelopeCipherUnavailableError)
-                    raise underlying from None
-                if not isinstance(exc, BetaStoreError):
-                    raise
-                raise OmnigentError(
-                    "The beta request could not be completed", code=ErrorCode.INVALID_INPUT
-                ) from exc
+            except STORE_FAILURES as exc:
+                raise_store_failure(exc)
 
         return handle
 

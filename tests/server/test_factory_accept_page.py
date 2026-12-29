@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import event, func, insert, select, update
+from sqlalchemy import Engine, event, func, insert, select, update
 from sqlalchemy.exc import OperationalError, StatementError
 
 from omnigent.db.account_authority import account_generation, current_account_user
@@ -38,31 +38,33 @@ from omnigent.factory.beta.acceptance import (
     delivery_key,
     rule_authority_digest,
 )
-from omnigent.factory.beta.connection_rules import ConnectionRule, ConnectionRuleStore
+from omnigent.factory.beta.connection_rules import (
+    ConnectionRule,
+    ConnectionRuleStore,
+    parse_first_line,
+)
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DOC_KINDS
 from omnigent.factory.beta.receipt_delivery import ReceiptDelivery, deliver_receipt
+from omnigent.factory.beta.slack_forwarding import RuleForward, forward_occurrence
 from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore, day_of
-from omnigent.factory.connection_deliveries import CAP_CONNECTION_DELIVERY_NOTICE
+from omnigent.factory.connectors.jira import browse_url
 from omnigent.factory.connectors.types import (
     CheckpointState,
     PageResult,
     SourceOccurrence,
     interrupted_page,
 )
-from omnigent.inner.native_attachments import framework_notices
-from omnigent.planes.api import PLANE_API_HEADER, PLANE_API_VERSION
+from omnigent.factory.managed_tasks import PROVIDERS, first_line_text
+from omnigent.planes.api import PLANE_API_HEADER, PLANE_API_VERSION, delivery_keeps_level_cap
 from omnigent.planes.http_client import HttpTurnDelivery
+from omnigent.server.auth import LEVEL_EDIT
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
-from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import _damage, _docs
+from tests.factory.test_connection_first_line import SITE
 from tests.factory.test_mysql_index_hints import _query_hints
-from tests.server.helpers import register_test_runner
-from tests.server.test_factory_beta_slack_forwarding import _fake_runner
-from tests.server.test_factory_beta_slack_forwarding import manager as manager
-from tests.server.test_factory_beta_slack_link import make as make
 from tests.server.test_factory_connection_rule_ownership import _rule, _task
 from tests.server.test_factory_connection_rule_ownership import connections as connections
 from tests.server.test_server_plane import ALICE, _project_with_lead_session
@@ -110,6 +112,11 @@ def receipts(beta: Any, rule: Any) -> list[Any]:
         cursor = page.next_cursor
         if cursor is None:
             return result
+
+
+def work_statements(statements: list[str]) -> list[str]:
+    """The statements every dialect runs: only SQLite adds PRAGMAs and BEGIN."""
+    return [sql for sql in statements if not sql.lstrip().upper().startswith(("PRAGMA", "BEGIN"))]
 
 
 def project_rows(beta: Any, project: str) -> list[Any]:
@@ -306,7 +313,8 @@ class Routed:
     lead: str
     answers: list[httpx.Response]
     turns: list[tuple[httpx.Request, str | None, str | None]]
-    send: Callable[[PendingDelivery], Awaitable[ReceiptDelivery]]
+    send: Callable[..., Awaitable[ReceiptDelivery]]
+    app: Any
 
 
 @pytest.fixture
@@ -338,7 +346,7 @@ async def routed(plane_app: Any, db_uri: str) -> Any:
     plane = HttpTurnDelivery(token="plane", transport=httpx.MockTransport(session_plane))
     app.state.turn_delivery = plane
 
-    async def send(receipt: PendingDelivery) -> ReceiptDelivery:
+    async def send(receipt: PendingDelivery, level_cap: int | None = None) -> ReceiptDelivery:
         return await deliver_receipt(
             factory,
             app.state.deliver_factory_turn,
@@ -346,10 +354,11 @@ async def routed(plane_app: Any, db_uri: str) -> Any:
             project_id,
             receipt,
             "New issue",
+            level_cap=level_cap,
         )
 
     try:
-        yield Routed(factory.beta, rules, rule, lead, answers, turns, send)
+        yield Routed(factory.beta, rules, rule, lead, answers, turns, send, app)
     finally:
         await plane.aclose()
 
@@ -359,6 +368,15 @@ GONE = httpx.Response(
     headers={PLANE_API_HEADER: PLANE_API_VERSION},
     json={"code": "gone", "message": "Session not found"},
 )
+
+
+async def test_a_capped_receipt_is_refused_where_its_cap_cant_be_kept(routed: Routed) -> None:
+    item = occurrence("forwarded")
+    receipt = routed.beta.accept_forwarded(routed.rule, routed.rule.manager_task_id, item).receipt
+    assert receipt is not None
+    delivered = await routed.send(receipt, level_cap=LEVEL_EDIT)
+    # The private API doesn't say its session plane keeps a turn's cap, so nothing goes there.
+    assert delivered.state == "invalidated" and routed.turns == []
 
 
 @pytest.mark.parametrize(
@@ -411,6 +429,41 @@ async def test_a_receipt_is_one_router_turn_and_its_answer_is_recorded(
     assert PendingDelivery.from_payload(receipts(beta, rule)[0].payload).state == "delivered"
 
 
+async def test_a_rule_forward_and_its_delivery_run_a_fixed_number_of_statements(
+    routed: Routed,
+) -> None:
+    site = SITE
+    scope = {**routed.rule.source_scope, "site_url": site}
+    _write_rule(routed.beta, routed.rule, source_scope=scope)
+    rule = replace(routed.rule, source_scope=scope)
+    event = rule.events[0]
+    line = first_line_text(PROVIDERS["jira"], "EXAMPLE", "1", event, browse_url(site, "EXAMPLE-1"))
+    routed.answers.append(httpx.Response(200, json={"result": "delivering"}))
+    state = routed.app.state
+    with recorded_statements(engines=[Engine], own_work_only=True) as statements:
+        forwarded = await forward_occurrence(
+            state.factory,
+            state.deliver_factory_turn,
+            state.factory_owner_scope,
+            source_id="watcher",
+            forward=RuleForward(rule, rule.manager_task_id, routed.lead),
+            message=f"{line}\nNew issue",
+            level_cap=None,
+            cap_kept=delivery_keeps_level_cap(state.turn_delivery),
+        )
+    assert forwarded == {"queued": True} and len(routed.turns) == 1
+    # The accept (17), the project (1), the router's identity (2) and session (3), the rule
+    # (1), the owner account (1) and the delivered transition (10). The turn goes over HTTP.
+    assert len(work_statements(statements)) == 35, statements
+    replay = parse_first_line(rule, line)
+    with recorded_statements(engines=[Engine], own_work_only=True) as replayed:
+        result = routed.beta.accept_forwarded(rule, rule.manager_task_id, replay)
+    assert result == AcceptForwardedResult(duplicate=True)
+    # The rule (1), the kind lock (1), the backlog (1), the stored receipt read once with its
+    # key (1), its kept expiry (1) and the backlog's write (2).
+    assert len(work_statements(replayed)) == 7, replayed
+
+
 async def test_a_receipt_waits_without_a_live_router(routed: Routed, db_uri: str) -> None:
     beta, rule = routed.beta, routed.rule
     receipt = beta.accept_forwarded(rule, rule.manager_task_id, occurrence()).receipt
@@ -418,47 +471,6 @@ async def test_a_receipt_waits_without_a_live_router(routed: Routed, db_uri: str
     assert (await routed.send(receipt)).state == "pending"
     assert routed.turns == []
     assert PendingDelivery.from_payload(receipts(beta, rule)[0].payload).state == "pending"
-
-
-async def test_a_delivered_receipt_reaches_the_lead_with_its_connection_notice(
-    manager: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    env, sent = manager, []
-    # A current runner confirms the Lead's terminal is up once it's set up.
-    ready = httpx.Response(201, json={"session_init_protocol_version": 2, "terminal_ready": True})
-    runner = _fake_runner(monkeypatch, sent, {"/v1/sessions": ready})
-    env.conversations.update_conversation(env.router, harness_override="claude-native")
-    env.conversations.set_runner_id(env.router, "lead-runner")
-    register_test_runner(env.app, "lead-runner", capabilities=[CAP_CONNECTION_DELIVERY_NOTICE])
-    rule = _rule(env.project, _task(env.tasks), "jira", "current")
-    owner = env.factory.project(env.project).user_id
-    rule = replace(
-        rule,
-        provider_instance=RESTRICTED,
-        account_ref=replace(rule.account_ref, principal_user_id=owner),
-    )
-    assert ConnectionRuleStore(env.beta).put(rule)
-    receipt = env.beta.accept_forwarded(rule, rule.manager_task_id, occurrence()).receipt
-    try:
-        delivered = await deliver_receipt(
-            env.factory,
-            env.app.state.deliver_factory_turn,
-            env.app.state.factory_owner_scope,
-            env.project,
-            receipt,
-            "New issue",
-        )
-        assert delivered.state == "delivered"
-        await poll_until_async(
-            lambda: any("New issue" in json.dumps(body) for body in sent), timeout_s=5
-        )
-        [body] = [body for body in sent if "New issue" in json.dumps(body)]
-        notices = "\n".join(framework_notices(body["content"]))
-        assert f'Connection: "{rule.id}"' in notices, notices
-        assert f'Delivery record: "{receipt.dedup_key}"' in notices
-        assert 'Provider: "jira"' in notices
-    finally:
-        await runner.aclose()
 
 
 @pytest.mark.parametrize(

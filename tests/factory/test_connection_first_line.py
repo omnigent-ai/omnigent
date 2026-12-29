@@ -22,6 +22,7 @@ from omnigent.factory.managed_tasks import (
     RULE_PROVIDERS,
     first_line_text,
 )
+from omnigent.factory.session_messaging import rule_context
 
 TEMPLATES = Path(__file__).parents[2] / "web/src/components/scheduled/triggerTemplates.ts"
 SITE = "https://jira.example.test"
@@ -40,19 +41,22 @@ WATCHED = {
         f"{SITE}/browse/EX-12",
     ),
 }
-# The same item named another way: a host, a source or an event the rule doesn't watch.
+# The same item named another way: a host, a source or an event the rule doesn't watch,
+# or a line that names no item.
 REFUSED = {
     "github": {
         "other_host": "GitHub example/widgets#12 issue_opened https://example.test/example/widgets/issues/12",
         "other_source_url": "GitHub example/widgets#12 issue_opened https://github.com/example/tools/issues/12",
         "other_source": "GitHub example/tools#12 issue_opened https://github.com/example/widgets/issues/12",
         "other_event": "GitHub example/widgets#12 pr_opened https://github.com/example/widgets/issues/12",
+        "prose": "A new issue was opened",
     },
     "jira": {
         "other_host": "Jira EX-12 issue_created https://other.example.test/browse/EX-12",
         "other_source_url": f"Jira EX-12 issue_created {SITE}/browse/OT-12",
         "other_source": f"Jira OT-12 issue_created {SITE}/browse/EX-12",
         "other_event": f"Jira EX-12 assignee_changed {SITE}/browse/EX-12",
+        "prose": "A new issue was opened",
     },
 }
 
@@ -90,7 +94,11 @@ def test_a_first_line_names_the_occurrence_whose_url_the_rule_builds(provider: s
     expected = SourceOccurrence(
         cast(RuleProvider, provider), "example", source_id, item_id, item_id, event, None, "", url
     )
-    assert parse_first_line(_rule(provider), line) == expected
+    rule = _rule(provider)
+    assert parse_first_line(rule, line) == expected
+    # The Lead reads the item's link from the server's own lines, built from the rule.
+    context = rule_context(definition, rule.project_id, rule.id, url=expected.url)
+    assert f"connection {rule.id}.\nItem: {url}\n" in context
 
 
 @pytest.mark.parametrize(
