@@ -16,6 +16,7 @@ from fastapi import FastAPI
 
 from omnigent.db.db_models import SqlScheduledTask
 from omnigent.db.utils import get_or_create_engine
+from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import connection_rule_reads
 from omnigent.factory.beta.connection_rules import (
@@ -272,10 +273,23 @@ async def test_pause_resume_repair_and_delete_change_the_watcher_through_its_rul
     # An edited watcher reads as needing Repair, which restores its rule's configuration.
     tasks.update(task.id, rrule="FREQ=MINUTELY;INTERVAL=5")
     assert (await client.get(url)).json()["health"]["state"] == "needs_repair"
+    # Its last reply names a checkpoint, which only a Slack watcher's Repair carries over.
+    reply = MessageData(
+        role="assistant",
+        agent="manager",
+        content=[
+            {"type": "output_text", "text": "Done.\n\nCHECKED_THROUGH: 2026-01-01T00:00:00Z"}
+        ],
+    )
+    app.state.factory.conversation_store.append(
+        task.session_id, [NewConversationItem(type="message", response_id="t", data=reply)]
+    )
     repaired = await client.post(url + "/repair")
     assert repaired.json()["health"]["state"] == "healthy", repaired.text
     [current] = watchers(app)
     assert current.rrule == task.rrule
+    doc = app.state.factory.beta.get_doc(project, "connection_rule", rule.id)
+    assert not {"slack_checked_through", "slack_checkpoint_task_id"} & doc.payload.keys()
     deleted = await client.delete(url)
     assert deleted.json() == {"object": "connection_rule", "id": rule.id, "deleted": True}
     assert (watchers(app), tasks.get(current.id)) == ([], None)

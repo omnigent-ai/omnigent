@@ -948,9 +948,10 @@ def ensure_manager(
             else None
         )
         # Read before the replaced watcher and its session are retired.
+        # Only Slack's watcher carries a checkpoint into its replacement.
         checkpoint = (
             carried_checkpoint(factory, previous, payload.get(CHECKPOINT_FIELD), datetime.now(UTC))
-            if pending is not None
+            if pending is not None and target.kind == "slack_binding"
             else None
         )
         carried = (
