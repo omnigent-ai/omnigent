@@ -13,6 +13,8 @@ from omnigent.factory.managed_tasks import watcher_header
 
 #: Minutes between a watcher's polls; its first run searches this far back.
 WATCHER_INTERVAL_MINUTES = 60
+#: Most items a rule's watcher forwards per run.
+RULE_FORWARDS_PER_RUN = 20
 
 PRIVATE_CONTINUATION = (
     "Every run continues this private manager. Never create a Lead, router, task session or "

@@ -63,12 +63,9 @@ def batch_session_permissions(
 
 def source_label(rule: ConnectionRule) -> str:
     """A display name for the rule's source that never shows account data."""
-    label = rule.scope_key
-    for key in ("label", "name", "project", "repository", "team", "service"):
-        value = rule.source_scope.get(key)
-        if isinstance(value, str) and value:
-            label = value
-            break
+    name_field = PROVIDERS[rule.provider].source_name
+    value = rule.source_scope.get(name_field) if name_field is not None else None
+    label = value if isinstance(value, str) and value else rule.scope_key
     if (
         "@" in label
         or "://" in label
