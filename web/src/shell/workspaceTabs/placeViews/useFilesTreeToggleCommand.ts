@@ -7,12 +7,12 @@ import { useEffect, useRef } from "react";
 
 import { hotkeyAvailability, useHotkeyCommand } from "@/hooks/useHotkeyCommand";
 import { isMacPlatform } from "@/lib/hotkeys";
-import { matchesShortcut } from "@/shell/workspaceTabs/workspaceSidebarShortcuts";
+import { matchesShortcut } from "@/lib/shortcuts/registry";
 
 import type { WorkspaceSidebarState } from "../WorkspaceSidebarLayout";
 
-export const SHOW_FILES_TREE_LABEL = "Show Files Tree";
-export const HIDE_FILES_TREE_LABEL = "Hide Files Tree";
+export const SHOW_FILES_TREE_LABEL = "Show Files tree";
+export const HIDE_FILES_TREE_LABEL = "Hide Files tree";
 
 /** The toggle's wording for a tree that is or isn't on screen. */
 export function filesTreeToggleLabel(shown: boolean): string {

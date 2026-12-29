@@ -17,6 +17,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
+import { useNowSelector } from "@/hooks/useNow";
 import { invalidateSessionGrants } from "@/hooks/usePermissions";
 import { LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache";
 import {
@@ -24,7 +25,10 @@ import {
   createScheduledTask,
   deleteScheduledTask,
   getScheduledTask,
+  getScheduledTaskRunStats,
+  isRunStatsUnsupported,
   listScheduledTaskRunPullRequests,
+  ScheduledTaskApiError,
   listScheduledTaskRuns,
   listScheduledTaskRunSteps,
   listScheduledTasks,
@@ -37,9 +41,11 @@ import {
   type ScheduledTaskRun,
   type ScheduledTaskRunPullRequests,
   type ScheduledTaskRunPullRequestsPage,
+  type ScheduledTaskRunStats,
   type ScheduledTaskRunSteps,
   type UpdateScheduledTaskInput,
 } from "@/lib/scheduledTasksApi";
+import { dateInTimezone, localTimezone } from "@/lib/timezones";
 
 /** Query key for the caller's scheduled-tasks list. */
 export const SCHEDULED_TASKS_KEY = ["scheduled-tasks"] as const;
@@ -62,11 +68,15 @@ export function scheduledTaskRunsKey(id: string): readonly unknown[] {
  * a 30 s stale window keeps quick remounts cheap and a 60 s background poll
  * catches out-of-band changes (a task created from the agent tool, or a run
  * that just fired) without hammering the server.
+ *
+ * Inactive views can set `loadIfMissing` for the guide, which waits for the
+ * first successful read but doesn't need subsequent refreshes.
  */
-export function useScheduledTasks() {
+export function useScheduledTasks({ active = true, loadIfMissing = false } = {}) {
   return useQuery<ScheduledTask[]>({
     queryKey: SCHEDULED_TASKS_KEY,
     queryFn: listScheduledTasks,
+    enabled: (query) => active || (loadIfMissing && query.state.data === undefined),
     staleTime: 30_000,
     // POLLING CONTRACT — read before reusing this hook.
     // The 60s interval only runs while a component that mounts this hook is
@@ -83,16 +93,20 @@ export function useScheduledTasks() {
 
 /**
  * The automations shared with the caller, a page at a time. Polls like
- * {@link useScheduledTasks}, under the same page-scoped contract: mount it only
- * on the Automations page. `enabled` is false where the server can't share them.
+ * {@link useScheduledTasks} while the Shared tab or a project's Automations panel is open.
  */
-export function useSharedScheduledTasks(enabled: boolean) {
+export function useSharedScheduledTasks(enabled: boolean, projectId?: string) {
   return useInfiniteQuery({
-    queryKey: SHARED_SCHEDULED_TASKS_KEY,
-    queryFn: ({ pageParam }) => listSharedScheduledTasks(pageParam),
+    queryKey: projectId ? [...SHARED_SCHEDULED_TASKS_KEY, projectId] : SHARED_SCHEDULED_TASKS_KEY,
+    queryFn: ({ pageParam, signal }) =>
+      projectId
+        ? listSharedScheduledTasks(pageParam, signal, projectId)
+        : listSharedScheduledTasks(pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor,
     enabled,
+    // A disabled observer would keep a refresh paging after the last reader leaves.
+    subscribed: enabled,
     staleTime: 30_000,
     refetchInterval: 60_000,
   });
@@ -213,6 +227,83 @@ export function useScheduledTaskRuns(id: string, enabled = true, awaitingRun = f
   });
 }
 
+/** Whether to ask for run counts again: only a server error or a lost connection may end differently. */
+export function retryRunStats(failureCount: number, error: unknown): boolean {
+  const answered =
+    error instanceof ScheduledTaskApiError && (error.status < 500 || error.status === 501);
+  return failureCount < 3 && !answered;
+}
+
+/**
+ * One task's runs per day and outcome over the last `days` days, in the viewer's
+ * timezone. The counts are asked for again when the page is opened or a range is
+ * picked, when a listed run changes, and on a tick of the shared clock while they
+ * end before the viewer's current day. A request on its way is never restarted: a
+ * run change is asked for once that request has answered, and a tick is left to
+ * the next one. The last counts that loaded stay while another range loads.
+ *
+ * @param runs - The task's runs from `useScheduledTaskRuns`; `undefined` until they load.
+ * @param enabled - Whether to fetch: the server enables the run history chart.
+ */
+export function useScheduledTaskRunStats(
+  id: string,
+  days: number,
+  runs: readonly ScheduledTaskRun[] | undefined,
+  enabled: boolean,
+) {
+  const timezone = localTimezone();
+  const queryClient = useQueryClient();
+  const stats = useQuery<ScheduledTaskRunStats>({
+    queryKey: ["scheduled-task-run-stats", id, days, timezone],
+    queryFn: () => getScheduledTaskRunStats(id, { days, timezone }),
+    enabled,
+    // Never fresh: counts in the cache may predate a run that changed while they were
+    // off screen, so opening the page, picking a range or turning the chart on reads them.
+    staleTime: 0,
+    // A server that doesn't count runs is asked when the page opens, not when the network returns.
+    refetchOnReconnect: (query) => !isRunStatsUnsupported(query.state.error),
+    placeholderData: keepPreviousData,
+    retry: retryRunStats,
+  });
+  const activity = runs?.map((run) => `${run.id}:${run.status}`).join(",");
+  // The server ends the range on its own current day. While that is before the viewer's
+  // day, this is the shared clock's time, which changes on each of its ticks.
+  const today = useNowSelector((now) => dateInTimezone(now, timezone), { enabled });
+  const lastDay = stats.isPlaceholderData ? undefined : stats.data?.days.at(-1)?.date;
+  const behind = lastDay !== undefined && lastDay < today;
+  const behindAt = useNowSelector((now) => (behind ? now.getTime() : 0), {
+    enabled: enabled && behind,
+  });
+  const answeredAt = Math.max(stats.dataUpdatedAt, stats.errorUpdatedAt);
+  const fetching = stats.isFetching;
+  const seen = useRef({ id, activity, outdated: false });
+  useEffect(() => {
+    const before = seen.current;
+    const sameTask = before.id === id;
+    // The first load of the run list is no change; the counts were just fetched too.
+    const runsChanged =
+      enabled && sameTask && before.activity !== undefined && before.activity !== activity;
+    const outdated = (sameTask && before.outdated) || runsChanged;
+    // Not tracked while disabled, so the run that turns the chart on isn't taken for a change.
+    seen.current = { id, activity: enabled ? activity : undefined, outdated };
+    // The clock has ticked since the last answer, and the counts are still behind.
+    const tickedBehind = behindAt > answeredAt;
+    // A request on its way is left to answer. It may predate a change, which is then
+    // asked for once it has answered, or be that the server has no counts.
+    if (!enabled || fetching || !(outdated || tickedBehind)) return;
+    seen.current.outdated = false;
+    void queryClient.invalidateQueries(
+      {
+        queryKey: ["scheduled-task-run-stats", id],
+        // A server that doesn't count runs is asked when the page opens, not on every change.
+        predicate: (query) => !isRunStatsUnsupported(query.state.error),
+      },
+      { cancelRefetch: false },
+    );
+  }, [activity, behindAt, answeredAt, fetching, enabled, id, queryClient]);
+  return stats;
+}
+
 /** How many runs one request for their plans covers. */
 const RUN_STEPS_PAGE = 20;
 
@@ -236,7 +327,10 @@ export function useScheduledTaskRunSteps(
     pages.push((runs ?? []).slice(start, start + RUN_STEPS_PAGE));
   }
   const newestUnsettled = hasUnsettledRun(pages[0]);
-  return useQueries({
+  const previous = useRef<{ id: string; plans: ReadonlyMap<string, ScheduledTaskRunSteps> } | null>(
+    null,
+  );
+  const visiblePlans = useQueries({
     queries: pages.map((page, index) => {
       // Each page starts after the previous page's last run, as the run list pages.
       const after = index === 0 ? undefined : pages[index - 1]!.at(-1)!.id;
@@ -258,9 +352,27 @@ export function useScheduledTaskRunSteps(
         refetchInterval: index === 0 && newestUnsettled ? RUNS_REFETCH_INTERVAL_MS : false,
       };
     }),
-    combine: (results) =>
-      new Map(results.flatMap((result) => result.data ?? []).map((steps) => [steps.runId, steps])),
+    combine: (results) => {
+      const plans = new Map<string, ScheduledTaskRunSteps>();
+      if (!enabled) return plans;
+      for (const [index, result] of results.entries()) {
+        if (result.isPending && previous.current?.id === id) {
+          // A new activity key is loading. Keep only plans for runs still on this page.
+          for (const run of pages[index]!) {
+            const plan = previous.current.plans.get(run.id);
+            if (plan) plans.set(run.id, plan);
+          }
+        } else {
+          for (const plan of result.data ?? []) plans.set(plan.runId, plan);
+        }
+      }
+      return plans;
+    },
   });
+  useEffect(() => {
+    previous.current = { id, plans: visiblePlans };
+  }, [id, visiblePlans]);
+  return visiblePlans;
 }
 
 /** How often a page whose PRs may still change, or whose last request failed, asks again. */

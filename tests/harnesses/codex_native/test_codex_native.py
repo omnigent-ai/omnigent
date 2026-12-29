@@ -857,6 +857,18 @@ _PROVIDER_MISMATCH = {
 }
 
 
+_PROVIDER_POLICY_CONFLICT = {
+    "code": -32600,
+    "message": "This chat uses model provider 'omnigent_databricks', but your organization "
+    "requires 'Databricks'.",
+    "data": {
+        "type": "modelProviderPolicyConflict",
+        "modelProvider": "omnigent_databricks",
+        "requiredModelProvider": "Databricks",
+    },
+}
+
+
 @pytest.mark.parametrize(
     ("error", "has_rollout"),
     [
@@ -864,8 +876,24 @@ _PROVIDER_MISMATCH = {
         ({**_PROVIDER_MISMATCH, "data": {"type": "modelProviderMismatch"}}, True),
         ({**_PROVIDER_MISMATCH, "code": -32603}, True),
         ({"code": -32600, "message": "no rollout found for thread id thread_test"}, True),
+        (
+            {
+                **_PROVIDER_POLICY_CONFLICT,
+                "data": {
+                    "type": "modelProviderPolicyConflict",
+                    "modelProvider": "omnigent_databricks",
+                },
+            },
+            True,
+        ),
     ],
-    ids=["no_rollout_path", "no_current_provider", "internal_error", "missing_rollout"],
+    ids=[
+        "no_rollout_path",
+        "no_current_provider",
+        "internal_error",
+        "missing_rollout",
+        "no_required_provider",
+    ],
 )
 def test_preload_codex_thread_surfaces_refusals_it_cannot_restamp(
     monkeypatch: pytest.MonkeyPatch,
@@ -961,23 +989,29 @@ class _ScriptedResumeClient(_FakeCodexAppServerClient):
 
 
 @pytest.mark.parametrize(
+    "refusal",
+    [_PROVIDER_MISMATCH, _PROVIDER_POLICY_CONFLICT],
+    ids=["mismatch", "policy_conflict"],
+)
+@pytest.mark.parametrize(
     ("retain_client", "retry_refused"),
     [(False, False), (True, False), (True, True)],
     ids=["closes_client", "retains_client", "second_refusal_surfaces"],
 )
-def test_preload_codex_thread_retries_provider_mismatch_once(
+def test_preload_codex_thread_retries_provider_refusal_once(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     retain_client: bool,
     retry_refused: bool,
+    refusal: dict[str, Any],
 ) -> None:
-    """A restamped resume retries once under Codex's provider and keeps client ownership."""
+    """A restamped resume retries once under Codex's required provider and keeps the client."""
     rollout = tmp_path / "rollout-thread_test.jsonl"
     rollout.write_bytes(
         b'{"type":"session_meta","payload":{"model_provider":"omnigent_databricks"}}\n'
     )
     refusals = [
-        codex_native_app_server.CodexAppServerResponseError(_PROVIDER_MISMATCH)
+        codex_native_app_server.CodexAppServerResponseError(refusal)
         for _ in range(2 if retry_refused else 1)
     ]
     fake_client = _ScriptedResumeClient(list(refusals))
@@ -2980,7 +3014,6 @@ def test_subscribe_until_ready_replays_completed_turn_status(
             False,
         ),
         ({"method": "thread/started", "params": {"thread": {"id": "t1"}}}, False),
-        ({"method": "remoteControl/status/changed", "params": {"status": "disabled"}}, False),
         ({"result": {}, "id": 1}, False),
     ],
 )
@@ -4307,81 +4340,6 @@ def test_forwarder_recovers_user_before_recovered_agent_message_delta(tmp_path: 
     assert posted[2]["data"] == _expected_delta_data("Hello", "turn_early", "item_agent")
     assert [method for method, _ in fake_client.requests] == ["thread/resume"]
     assert forwarder_state.has_posted_user_message("turn_early")
-
-
-def test_forwarder_drops_stale_and_malformed_codex_agent_message_deltas(
-    tmp_path: Path,
-) -> None:
-    """
-    Codex assistant deltas only stream for the active turn.
-
-    This prevents a delayed delta from an older rapid-send turn from
-    appearing in the current web bubble. Non-string deltas are dropped
-    before they can reach AP's strict ``data.delta`` validation.
-    """
-    write_bridge_state(
-        tmp_path,
-        CodexNativeBridgeState(
-            session_id="conv_123",
-            socket_path=str(tmp_path / "app-server.sock"),
-            thread_id="thread_123",
-            codex_home=str(tmp_path / "codex-home"),
-            active_turn_id="turn_new",
-        ),
-    )
-    posted: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        """
-        Capture Omnigent event posts from the forwarder.
-
-        :param request: HTTP request sent by the forwarder.
-        :returns: Accepted response.
-        """
-        posted.append(json.loads(request.content))
-        return httpx.Response(202, json={"queued": False})
-
-    async def run() -> None:
-        """
-        Replay stale, malformed, and valid delta notifications.
-
-        :returns: None.
-        """
-        async with httpx.AsyncClient(
-            base_url="http://127.0.0.1:8000",
-            transport=httpx.MockTransport(handler),
-        ) as client:
-            coalescer = codex_native_forwarder._OutputTextDeltaCoalescer(
-                client,
-                "conv_123",
-                flush_interval_seconds=60.0,
-                flush_char_threshold=1000,
-            )
-            for event in [
-                _agent_message_delta_event("turn_old", "item_old", "stale"),
-                _agent_message_delta_event("turn_new", "item_new", {"text": "bad"}),
-                _agent_message_delta_event("turn_new", "item_new", "fresh"),
-            ]:
-                await codex_native_forwarder._handle_event(
-                    client,
-                    session_id="conv_123",
-                    bridge_dir=tmp_path,
-                    usage_coalescer=_usage_coalescer(client),
-                    elicitation_tracker=_elicitation_tracker(),
-                    event=event,
-                    delta_coalescer=coalescer,
-                )
-            await coalescer.flush()
-            await coalescer.close()
-
-    asyncio.run(run())
-
-    assert posted == [
-        {
-            "type": "external_output_text_delta",
-            "data": _expected_delta_data("fresh", "turn_new", "item_new"),
-        }
-    ]
 
 
 def test_forwarder_coalesces_codex_agent_message_deltas(tmp_path: Path) -> None:
@@ -8295,6 +8253,8 @@ def test_forwarder_retries_transient_external_item_rejection(
     """
     posted: list[dict[str, Any]] = []
     sleep_delays: list[float] = []
+    # The top of the retry jitter is the unjittered first delay.
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
 
     async def fake_sleep(seconds: float) -> None:
         """
@@ -8555,7 +8515,9 @@ def test_local_run_prints_resume_hint_after_attach(
         """
         del kwargs
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 23456)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (23456, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -8672,7 +8634,9 @@ def test_local_run_resume_hint_follows_native_new_rotation(
             ),
         )
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 23456)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (23456, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -8766,7 +8730,9 @@ def test_local_resume_does_not_print_redundant_resume_hint(
         """
         del kwargs
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 23457)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (23457, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -8825,6 +8791,7 @@ def test_run_codex_native_does_not_require_local_codex_binary(
         model: str | None,
         prompt: str | None,
         auto_open_conversation: bool,
+        project_id: str | None,
     ) -> None:
         """
         Record that the remote daemon path was selected.
@@ -8841,6 +8808,7 @@ def test_run_codex_native_does_not_require_local_codex_binary(
             model,
             prompt,
             auto_open_conversation,
+            project_id,
         )
         remote_called = True
 
@@ -9161,7 +9129,9 @@ def test_run_with_local_server_records_fresh_session_before_attach(
         """
         order.append("attach")
 
-    monkeypatch.setattr(chat_mod, "_find_free_port", lambda: 9876)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (9876, None)
+    )
     monkeypatch.setattr(chat_mod, "_start_local_server", lambda *_args, **_kwargs: _FakeServer())
     monkeypatch.setattr(chat_mod, "_wait_for_server", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(chat_mod, "_stop_local_server", lambda _server: None)
@@ -9414,7 +9384,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_fres
         captured.update(kwargs)
         raise _Sentinel
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12401)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12401, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -9482,7 +9454,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_resu
         captured.update(kwargs)
         raise _Sentinel
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12402)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12402, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -9704,9 +9678,10 @@ async def test_prepare_codex_terminal_via_daemon_overlaps_create_and_host_wait(
         *,
         bridge_id: str | None,
         terminal_launch_args: list[str] | None = None,
+        project_id: str | None = None,
     ) -> str:
         """Record the create window, yielding so a concurrent wait can start."""
-        del client, bundle, bridge_id, terminal_launch_args
+        del client, bundle, bridge_id, terminal_launch_args, project_id
         order.append("create:start")
         await asyncio.sleep(0)
         order.append("create:end")
@@ -12538,6 +12513,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         "response_item",
         "response_item",
         "response_item",
+        "event_msg",
         "event_msg",
     ]
     assert records[0]["payload"]["id"] == thread_id

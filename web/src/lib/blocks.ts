@@ -1,4 +1,5 @@
-import type { AssistantMessagePhase } from "./conversationItems";
+import type { ApprovalSendFailure } from "./approvalSendFailure";
+import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Mirrors sdks/python-client/omnigent_client/_blocks.py.
 //
@@ -254,6 +255,8 @@ export interface UserMessageBlock {
    * Absent on blocks hydrated from history (`items`), which mount fresh.
    */
   stableKey?: string;
+  /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
+  origin?: string;
 }
 
 // ── Tool calls ───────────────────────────────────────────
@@ -274,6 +277,7 @@ export interface ToolResultBlock {
   callId: string;
   agentName: string;
   output: string;
+  cancelled?: boolean;
 }
 
 /** A provider-native tool output (web_search, mcp, etc.). */
@@ -364,6 +368,7 @@ export interface RoutingDecisionBlock {
 
 export interface TerminalCommandBlock {
   type: "terminal_command";
+  submission?: TerminalCommandSubmission;
   ctx: BlockContext;
   /** `"input"` for the command line; `"output"` for stdout/stderr. */
   kind: "input" | "output";
@@ -417,6 +422,11 @@ export interface TextDone {
 export interface ReasoningStartBlock {
   type: "reasoning_start";
   ctx: BlockContext;
+  /**
+   * The persisted item a delta-streamed section turned out to be. Kept out of
+   * `ctx.itemId` so reconnect and dedupe still treat the streamed section as in flight.
+   */
+  streamedItemId?: string;
 }
 
 /**
@@ -553,6 +563,14 @@ const SPECIFIC_ERROR_CODES = new Set([
   "wrong_replica",
   "native_policy_not_enforced",
   "model_change_not_applied",
+  "claude_prompt_pending",
+  "claude_terminal_dialog_open",
+  "claude_input_box_occupied",
+  "claude_composer_not_cleared",
+  "claude_message_not_accepted",
+  "claude_terminal_not_ready",
+  "claude_terminal_exited",
+  "claude_terminal_not_advertised",
 ]);
 
 /** The server is retrying. */
@@ -564,6 +582,11 @@ export interface RetryBlock {
   attempt: number;
   maxAttempts: number;
   delaySeconds: number;
+  /** Tool being retried when `source` is "tool". */
+  toolName?: string;
+  /** Classified failure being retried, e.g. "safety_check_unavailable". */
+  errorCode?: string;
+  errorMessage?: string;
 }
 
 /**
@@ -688,6 +711,8 @@ export interface ElicitationBlock {
     content?: Record<string, unknown>;
     _meta?: Record<string, unknown>;
   } | null;
+  /** The last verdict the server didn't take, kept for Retry; null once a send starts. */
+  sendFailure?: ApprovalSendFailure | null;
   /**
    * Structured AskUserQuestion payload — present when the gated
    * tool is Claude's built-in AskUserQuestion. ApprovalCard reads
@@ -712,6 +737,8 @@ export interface ElicitationBlock {
    * codex-native command approvals so the card can show command,
    * working directory, and reason without exposing transport ids.
    */
+  /** Working directory the gated tool runs in, when the producer sent one (Claude prompts). */
+  cwd?: string | null;
   codexCommand?: {
     command: string;
     cwd: string | null;
@@ -778,6 +805,22 @@ export type AnyBlock =
   | ElicitationBlock
   | PolicyDeniedBlock
   | ResponseEndBlock;
+
+/** The transcript items a block shows: its own, or the one its streamed reasoning became. */
+export function itemIdsShownBy(block: AnyBlock): string[] {
+  const ids = block.ctx.itemId === null ? [] : [block.ctx.itemId];
+  if (block.type === "reasoning_start" && block.streamedItemId) ids.push(block.streamedItemId);
+  return ids;
+}
+
+// Snapshot item ids include entries the renderer drops; live blocks extend that order.
+export function orderedTranscriptItemIds(loadedItemIds: string[], blocks: AnyBlock[]): string[] {
+  const ids = new Set(loadedItemIds);
+  for (const block of blocks) {
+    for (const id of itemIdsShownBy(block)) ids.add(id);
+  }
+  return [...ids];
+}
 
 /** Whether a block is a pending card that parks the agent's turn until it is answered. */
 export function isPendingBlockingElicitation(block: AnyBlock): boolean {

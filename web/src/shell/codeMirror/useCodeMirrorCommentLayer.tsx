@@ -3,7 +3,7 @@
 
 import type { Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "../codeViewerHelpers";
 import { commentSelectionAt } from "../commentHighlights";
@@ -30,6 +30,12 @@ export interface CodeMirrorCommentOptions {
   onSetActiveSelection: (selection: ActiveSelection | null) => void;
   /** Whether a new comment may be started; saved comments stay highlighted either way. */
   canComment: boolean;
+  /**
+   * Whether the viewer may feed the agent (edit access). Gates "Attach to
+   * agent" so comment-only collaborators can comment without messaging it.
+   * Off unless given.
+   */
+  canMessageAgent?: boolean;
   /** An in-progress comment body; clicking away doesn't clear a draft. */
   pendingBodyRef?: RefObject<string>;
   /** Workspace-relative path, for attaching a selection to the session's coding agent. */
@@ -43,6 +49,15 @@ interface CodeMirrorCommentLayer {
   extension: Extension;
   /** The floating selection buttons, or null while hidden. */
   actions: React.ReactNode;
+  /** The same selection actions, for the editor's right-click menu. */
+  selectionActions: CodeMirrorSelectionActions;
+}
+
+export interface CodeMirrorSelectionActions {
+  canComment: boolean;
+  canAttachToAgent: boolean;
+  onAddComment: () => void;
+  onAttachToAgent: () => void;
 }
 
 /**
@@ -73,8 +88,15 @@ export function useCodeMirrorCommentLayer(
   view: EditorView | null,
   options: CodeMirrorCommentOptions,
 ): CodeMirrorCommentLayer {
-  const { comments, activeSelection, canComment, path, onScreen = true } = options;
-  const canAttachToAgent = useCanAttachToAgent(path);
+  const {
+    comments,
+    activeSelection,
+    canComment,
+    canMessageAgent = false,
+    path,
+    onScreen = true,
+  } = options;
+  const canAttachToAgent = useCanAttachToAgent(path, canMessageAgent);
   const [buttonPosition, setButtonPosition] = useState<SelectionActionsPosition | null>(null);
   // Whether the selection has text to comment on, focused or not, for ⌘K.
   const [hasSelectionText, setHasSelectionText] = useState(false);
@@ -160,8 +182,19 @@ export function useCodeMirrorCommentLayer(
     onAttachToAgent: attachToAgent,
   });
 
+  const selectionActions = useMemo(
+    () => ({
+      canComment,
+      canAttachToAgent,
+      onAddComment: addComment,
+      onAttachToAgent: attachToAgent,
+    }),
+    [canComment, canAttachToAgent, addComment, attachToAgent],
+  );
+
   return {
     extension,
+    selectionActions,
     actions: buttonPosition && (
       <CommentSelectionActions
         position={buttonPosition}

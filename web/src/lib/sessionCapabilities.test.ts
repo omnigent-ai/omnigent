@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import {
@@ -5,7 +6,23 @@ import {
   SANDBOX_SWITCH_HOST_UNSUPPORTED,
   sessionActionRestrictions,
   supportsEffortControl,
+  isFactoryRoleSession,
 } from "./sessionCapabilities";
+
+it.each([
+  [{ labels: { "omnigent.project_identity_id": "orchestrator" } }, true],
+  [{ labels: { "omnigent.project_identity_id": "reviewer-role" } }, true],
+  [{ labels: { "omnigent.project_identity_id": " " } }, false],
+  [
+    {
+      labels: { "omnigent.wrapper": "codex-native-ui", "omnigent.created_by_session_id": "parent" },
+    },
+    false,
+  ],
+  [null, false],
+])("identifies a fixed Factory role project from canonical metadata: %j", (session, expected) => {
+  expect(isFactoryRoleSession(session)).toBe(expected);
+});
 
 describe("session action restrictions", () => {
   it("keeps host switching restricted for the managed snapshot without access to its host record", () => {

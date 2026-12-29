@@ -1,4 +1,4 @@
-// The confirmation a split's Close Pane asks before it ends a pane's shell, as closing a shell's
+// The confirmation a split's Close pane asks before it ends a pane's shell, as closing a shell's
 // tab asks; a split's hosts render one each, and the one close it asks about is shared.
 
 import { terminalDisplayLabel } from "@/hooks/useTerminals";
@@ -16,6 +16,7 @@ export function PaneCloseDialog({
     <CloseShellDialog
       open={pendingClose !== null}
       shellLabel={pendingClose && terminalDisplayLabel(pendingClose.terminal)}
+      busy={pendingClose?.busy}
       onConfirm={actions.confirmClose}
       onCancel={actions.cancelClose}
     />

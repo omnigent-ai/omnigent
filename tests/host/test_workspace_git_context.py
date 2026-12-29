@@ -7,6 +7,7 @@ refs are written directly. Global configuration lives in a temporary ``HOME``.
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import time
 from pathlib import Path
@@ -170,6 +171,9 @@ async def test_branch_tracking_its_upstream_reports_the_push_target(tmp_path: Pa
     assert [
         (remote.name, remote.host, remote.owner, remote.repo) for remote in response.remotes
     ] == [("origin", "github.com", "acme", "app")]
+    # The repository's root is the workspace: present, and empty.
+    assert response.HasField("workspace_prefix")
+    assert response.workspace_prefix == ""
 
 
 async def test_triangular_workflow_pushes_to_the_fork(tmp_path: Path) -> None:
@@ -429,6 +433,7 @@ async def test_directory_outside_any_repository_is_not_a_repository(tmp_path: Pa
     response = await _resolve(plain)
 
     assert response.problem == REPOSITORY_CONTEXT_PROBLEM_NOT_A_REPOSITORY
+    assert not response.HasField("workspace_prefix")
 
 
 async def test_linked_worktree_reads_the_shared_remotes(tmp_path: Path) -> None:
@@ -462,6 +467,7 @@ async def test_subdirectory_of_a_repository_reads_the_repository_wide_context(
 
     assert response.problem == REPOSITORY_CONTEXT_PROBLEM_UNSPECIFIED
     assert response.branch == "feature"
+    assert response.workspace_prefix == "packages/inner/"
     assert _push_of(response) == ("origin", "feature", "github.com/acme/app", _head(root))
 
 
@@ -594,7 +600,8 @@ async def test_remote_urls_and_their_secrets_never_reach_the_response(tmp_path: 
 
     assert _push_of(response) is not None
     assert response.unsupported_remote_count == 1
-    serialized = _serialized(response)
+    # Commit SHAs are random hex, so drop them before looking for the port's digits.
+    serialized = re.sub(r"[0-9a-f]{40}", "", _serialized(response))
     for leaked in (*_FORBIDDEN_IN_RESPONSES, "8443"):
         assert leaked not in serialized
 

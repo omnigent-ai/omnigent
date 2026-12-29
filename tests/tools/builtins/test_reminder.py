@@ -17,6 +17,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
     reminder_name,
     reminder_prompt,
     reminder_rrule,
+    reminder_title,
     resolve_reminder_time,
 )
 
@@ -106,6 +107,7 @@ def test_invalid_times_are_rejected(args: dict[str, object], error: str) -> None
     assert error in result
 
 
+@pytest.mark.usefixtures("frozen_recurrence_clock")
 @pytest.mark.parametrize(
     "created,delay",
     [
@@ -122,7 +124,7 @@ def test_rule_fires_once_at_the_requested_minute(created: datetime, delay: timed
     when = resolve_reminder_time({"delay_seconds": delay.total_seconds()}, created)
     assert isinstance(when, datetime)
     rule = reminder_rrule(when)
-    validate_rrule(rule, session_mode="continue", allow_single_fire=True)
+    validate_rrule(rule, allow_single_fire=True)
     # The task is created a moment after the time is resolved.
     anchor = created + timedelta(seconds=2)
     assert get_next_fire_time(rule, anchor, UTC, anchor=anchor) == when
@@ -149,10 +151,41 @@ def test_prompt_and_name() -> None:
     assert long_name.endswith("...")
 
 
+def test_titled_prompt_and_name() -> None:
+    when = datetime(2026, 11, 12, 23, 0, tzinfo=UTC)
+    assert reminder_prompt("Check whether CI passed and report back.", when, "Check CI") == (
+        "[Reminder: Check CI — set for 2026-11-12 23:00 UTC]\n"
+        "Check whether CI passed and report back."
+    )
+    # The title names the automation instead of the message.
+    assert reminder_name("a long message the name would otherwise quote", "Check CI") == (
+        "Reminder: Check CI"
+    )
+    # Without a title nothing changes.
+    assert reminder_name("Check CI", None) == "Reminder: Check CI"
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (None, None),
+        ("", None),
+        (5, None),
+        # Whitespace collapses, so the title stays on one line.
+        ("  Check   CI\non\tPR #12 ", "Check CI on PR #12"),
+        # A closing bracket would end the header line early, so it is dropped.
+        ("Check [CI] now", "Check [CI now"),
+        ("x" * 200, "x" * 57 + "..."),
+    ],
+)
+def test_reminder_title_is_sanitized(raw: object, expected: str | None) -> None:
+    assert reminder_title(raw) == expected
+
+
 def test_schema_requires_only_the_message() -> None:
     schema = SysReminderSetTool().get_schema()["function"]
     assert schema["name"] == "sys_reminder_set"
     params = schema["parameters"]
     assert params["required"] == ["message"]
-    assert set(params["properties"]) == {"message", "at", "delay_seconds"}
+    assert set(params["properties"]) == {"message", "at", "delay_seconds", "title"}
     assert params["additionalProperties"] is False

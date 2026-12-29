@@ -125,6 +125,8 @@ async def test_router_overrides_llm_supplied_child_model(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
+                factory=None,
             )
 
     refreshed = conv_store.get_conversation(child.id)
@@ -174,6 +176,8 @@ async def test_another_spelling_of_the_routed_model_is_no_override(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
+                factory=None,
             )
 
     decisions = _routing_decisions(conv_store, child.id)
@@ -223,6 +227,8 @@ async def test_routed_model_publishes_session_model_event(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
+                factory=None,
             )
 
     model_events = [
@@ -273,6 +279,8 @@ async def test_the_router_source_reaches_the_transcript_item_and_the_sse(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
+                factory=None,
             )
 
     decisions = _routing_decisions(conv_store, child.id)
@@ -341,6 +349,54 @@ async def test_the_subagent_relay_falls_back_to_the_judge_off_the_gateway(
     assert external.calls == []
     decisions = _routing_decisions(conv_store, parent["id"])
     assert decisions[-1].data.router_source == "oss-llm"
+
+
+@pytest.mark.parametrize("harness", ["claude-sdk", "pi"])
+async def test_route_subagent_hook_splits_router_source_from_the_static_table_off_gateway(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    harness: str,
+) -> None:
+    """Off the gateway, the route-subagent hook keeps a subscription-only SDK/Pi
+    spawn's router source but withholds the unreachable ``databricks-*`` static
+    table: ``gateway_backed`` stays ``True`` while ``allow_static_fallback`` is
+    ``False``. The host's report names only the native families; ``claude-sdk``
+    and ``pi`` are absent, so neither is proven off the gateway, yet the host is."""
+    from omnigent.runner.subagent_routing import SubagentRouteDecision
+
+    parent, _child, _conv_store = await _parent_and_child(
+        client, db_uri, agent_name=f"routing-subagent-off-gateway-{harness}"
+    )
+    off_gateway = _host_reporting_gateway(
+        {
+            "claude-native": False,
+            "native-claude": False,
+            "codex": False,
+            "codex-native": False,
+            "native-codex": False,
+        }
+    )
+    captured: dict[str, Any] = {}
+
+    async def _spy(session_id: str, req: Any, **kwargs: Any) -> SubagentRouteDecision:
+        captured["gateway_backed"] = kwargs.get("gateway_backed")
+        captured["allow_static_fallback"] = kwargs.get("allow_static_fallback")
+        return SubagentRouteDecision(action="allow", rationale="spy")
+
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps()),
+        patch.object(
+            orchestration_module, "_session_routing_host", AsyncMock(return_value=off_gateway)
+        ),
+        patch.object(subagent_routing, "resolve_subagent_route", _spy),
+    ):
+        resp = await client.post(
+            f"/v1/sessions/{parent['id']}/hooks/route-subagent",
+            json={"harness": harness, "task_name": "code-reviewer", "prompt": "review the auth"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert captured == {"gateway_backed": True, "allow_static_fallback": False}, captured
 
 
 async def test_native_subagent_relay_persists_decision_and_joins_child_row(
@@ -819,6 +875,8 @@ async def test_child_of_a_pinned_parent_is_routed_in_the_parents_family(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
+                factory=None,
             )
 
     assert set(routing_client.offered[0]) == expected_harnesses
@@ -910,6 +968,8 @@ async def test_child_of_an_auto_parent_keeps_cross_harness_candidates(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
+                factory=None,
             )
 
     assert set(routing_client.offered[0]) == {"claude-sdk", "codex", "pi"}
@@ -990,6 +1050,8 @@ async def test_named_worker_child_of_an_auto_parent_stays_on_its_own_harness(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
+                factory=None,
             )
 
     # Only the child's own harness was on offer.
@@ -1115,6 +1177,8 @@ async def test_child_spawn_gate_follows_the_parents_subagent_switch(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
+                factory=None,
             )
 
     refreshed = conv_store.get_conversation(child.id)
@@ -1197,49 +1261,72 @@ async def _create_child(
     *,
     agent_name: str,
     harness: str,
+    worker_harness: str | None = None,
 ) -> httpx.Response:
-    """POST a child create bound to an agent running *harness*.
+    """Create a child from the bundle root or a named worker.
 
     :param client: Test HTTP client.
     :param parent_id: The parent session id.
     :param agent_name: Agent name to register for the child.
-    :param harness: The child agent's harness, e.g. ``"claude-sdk"``.
+    :param harness: The bundle root harness.
+    :param worker_harness: If set, create the named worker instead of the root.
     :returns: The raw create response.
     """
+    sub_agents = None
+    if worker_harness:
+        sub_agents = [{"name": "worker", "executor": {"config": {"harness": worker_harness}}}]
     child_agent = await create_test_agent(
         client,
         name=agent_name,
         executor={"type": "omnigent", "config": {"harness": harness}},
+        sub_agents=sub_agents,
     )
-    return await client.post(
-        "/v1/sessions",
-        json={"agent_id": child_agent["id"], "parent_session_id": parent_id},
-    )
+    body = {"agent_id": child_agent["id"], "parent_session_id": parent_id}
+    if worker_harness:
+        body["sub_agent_name"] = "worker"
+    return await client.post("/v1/sessions", json=body)
 
 
+@pytest.mark.parametrize("worker_harness", [None, "codex-native"])
 async def test_pinned_parent_cannot_create_a_child_in_another_family(
     client: httpx.AsyncClient,
+    worker_harness: str | None,
 ) -> None:
     parent_id = await _pinned_parent(
         client, agent_name="family-gate-pinned-parent", harness="codex"
     )
     child = await _create_child(
-        client, parent_id, agent_name="family-gate-claude-child", harness="claude-sdk"
+        client,
+        parent_id,
+        agent_name="family-gate-claude-child",
+        harness="claude-sdk",
+        worker_harness=worker_harness,
     )
     assert child.status_code == 400, child.text
     assert "model family" in child.text
 
 
+@pytest.mark.parametrize(
+    ("harness", "worker_harness"), [("codex", None), ("claude-sdk", "codex-native")]
+)
 async def test_pinned_parent_still_creates_children_in_its_own_family(
     client: httpx.AsyncClient,
+    harness: str,
+    worker_harness: str | None,
 ) -> None:
     parent_id = await _pinned_parent(
-        client, agent_name="family-gate-same-family-parent", harness="codex"
+        client, agent_name="family-gate-same-family-parent", harness=harness
     )
     child = await _create_child(
-        client, parent_id, agent_name="family-gate-codex-child", harness="codex"
+        client,
+        parent_id,
+        agent_name="family-gate-same-family-child",
+        harness=harness,
+        worker_harness=worker_harness,
     )
     assert child.status_code == 201, child.text
+    if worker_harness:
+        assert child.json()["harness"] == worker_harness
 
 
 async def test_auto_parent_may_create_a_child_in_another_family(
@@ -1328,6 +1415,8 @@ async def _route_one_turn(conv: Any, conv_store: SqlAlchemyConversationStore) ->
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
+                factory=None,
             )
     decisions = _routing_decisions(conv_store, conv.id)
     assert len(decisions) == 1
@@ -1497,6 +1586,7 @@ async def _dispatch_native_turn(
                 agent_name="reviewer",
                 file_store=None,
                 artifact_store=None,
+                factory=None,
             )
     return _routing_decisions(conv_store, conv.id)[-1].data, forwarded
 
@@ -1765,6 +1855,8 @@ async def test_turn_candidates_come_from_the_panes_own_vocabulary(
                     body,
                     conv_store,
                     runner_client,
+                    user_authored=True,
+                    factory=None,
                 )
     finally:
         orchestration_module._model_options_cache.pop(conv.id, None)
@@ -1772,6 +1864,61 @@ async def test_turn_candidates_come_from_the_panes_own_vocabulary(
     assert [sorted(offer.values()) for offer in routing_client.offered] == [
         [["databricks-claude-opus-5", ROUTED_MODEL]]
     ]
+
+
+@pytest.mark.parametrize(("harness", "routed"), [("codex", True), ("genie", False)])
+async def test_a_genie_session_is_never_routed(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    harness: str,
+    routed: bool,
+) -> None:
+    """Genie runs only its bundled catalog's models, so its turns skip the judge.
+
+    A routed gateway pick would either fail on genie or silently run genie's
+    default while the chip named the routed model.
+    """
+    agent = await create_test_agent(client, name=f"routing-top-level-{harness}")
+    resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "cost_control_mode_override": "on"},
+    )
+    assert resp.status_code == 201, resp.text
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv = conv_store.update_conversation(resp.json()["id"], harness_override=harness)
+    assert conv is not None
+    routing_client = FakeRoutingClient(
+        RoutingResult(model=GPT_MODEL, rationale="cheap arm", harness="codex")
+    )
+    body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "refactor auth"}]},
+    )
+    from omnigent.server import smart_routing as smart_routing_module
+
+    async def _fake_fetch(*_args: Any, **_kwargs: Any) -> dict[str, list[str]]:
+        # The runner's catalog for the session, so routing has candidates.
+        return {"self": [GPT_MODEL, GLM_MODEL]}
+
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=routing_client)),
+        patch.object(smart_routing_module, "fetch_runner_models", _fake_fetch),
+    ):
+        async with echo_runner_client() as runner_client:
+            await orchestration_module._forward_event_to_runner(
+                conv.id,
+                conv,
+                body,
+                conv_store,
+                runner_client,
+                user_authored=True,
+                factory=None,
+            )
+
+    assert len(routing_client.calls) == (1 if routed else 0)
+    refreshed = conv_store.get_conversation(conv.id)
+    assert refreshed is not None
+    assert refreshed.model_override == (GPT_MODEL if routed else conv.model_override)
 
 
 # ── 10. A routed child's harness is chosen once, not per message ─────
@@ -1817,6 +1964,8 @@ async def _send_child_message(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
+                factory=None,
             )
 
 
@@ -1956,6 +2105,8 @@ async def test_a_routing_outage_still_delivers_the_turn(
                 body,
                 conv_store,
                 runner_client,
+                user_authored=True,
+                factory=None,
             )
     # The turn happened.
     assert item_id
@@ -2024,6 +2175,7 @@ async def test_a_routing_outage_still_delivers_a_native_pane_turn(
                 agent_name="reviewer",
                 file_store=None,
                 artifact_store=None,
+                factory=None,
             )
 
     # The message reached the pane, carrying no routed model.
@@ -2232,3 +2384,138 @@ async def test_an_auto_harness_outage_leaves_the_route_once_label_unclaimed(
     assert routed is not None
     assert routed.model_override == GPT_MODEL
     assert routed.labels.get(ROUTING_DECISION_LABEL_KEY)
+
+
+# ── Off-gateway host: the static table is never a turn candidate ────
+
+
+@pytest.mark.parametrize("harness", ["claude-sdk", "pi"])
+async def test_an_off_gateway_host_never_offers_the_static_table_to_a_turn(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    harness: str,
+) -> None:
+    """An off-gateway host must decline a turn, not pin an unservable ``databricks-*`` id.
+    Its report names only Claude/Codex (all ``False``); ``claude-sdk``/``pi`` are absent."""
+    from omnigent.server import smart_routing as smart_routing_module
+
+    agent = await create_test_agent(
+        client,
+        name=f"routing-off-gateway-{harness}",
+        executor={"type": "omnigent", "config": {"harness": harness}},
+        include_llm=False,
+    )
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "cost_control_mode_override": "on"},
+    )
+    assert created.status_code == 201, created.text
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv = conv_store.get_conversation(created.json()["id"])
+    assert conv is not None
+
+    off_gateway = _host_reporting_gateway(
+        {
+            "claude-native": False,
+            "native-claude": False,
+            "codex": False,
+            "codex-native": False,
+            "native-codex": False,
+        }
+    )
+    judge = FakeRoutingClient(
+        RoutingResult(model="databricks-claude-haiku-4-5", rationale="cheap", harness=harness)
+    )
+
+    async def _empty_catalog(*_args: Any, **_kwargs: Any) -> dict[str, list[str]]:
+        return {"self": []}
+
+    body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    )
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=judge)),
+        patch.object(
+            orchestration_module, "_session_routing_host", AsyncMock(return_value=off_gateway)
+        ),
+        patch.object(smart_routing_module, "fetch_runner_models", _empty_catalog),
+    ):
+        async with echo_runner_client() as runner_client:
+            item_id = await orchestration_module._forward_event_to_runner(
+                conv.id, conv, body, conv_store, runner_client, user_authored=True, factory=None
+            )
+
+    # The decline is not a block: the prompt is still persisted and forwarded,
+    # it just carries no ``databricks-*`` pin.
+    assert item_id, item_id
+    assert judge.offered == [], judge.offered
+    decisions = _routing_decisions(conv_store, conv.id)
+    assert decisions == [], [d.data for d in decisions]
+    refreshed = conv_store.get_conversation(conv.id)
+    assert refreshed is not None
+    assert refreshed.model_override is None, refreshed.model_override
+
+
+@pytest.mark.parametrize("harness", ["claude-sdk", "pi"])
+async def test_the_route_turn_hook_declines_the_static_table_off_gateway(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    harness: str,
+) -> None:
+    """The first-prompt hook is the composer path's HTTP sibling: off the gateway
+    a subscription-only SDK/Pi prompt is allowed through unrouted, never pinned to
+    an unreachable ``databricks-*`` id. The host reports only Claude/Codex (all
+    ``False``); ``claude-sdk``/``pi`` are absent, so the static table is withheld
+    even though the built-in judge would gladly offer one. No runner is bound, so
+    the live catalog is empty — the static table is the only other source."""
+    agent = await create_test_agent(
+        client,
+        name=f"routing-turn-off-gateway-{harness}",
+        executor={"type": "omnigent", "config": {"harness": harness}},
+        include_llm=False,
+    )
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "cost_control_mode_override": "on"},
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+
+    off_gateway = _host_reporting_gateway(
+        {
+            "claude-native": False,
+            "native-claude": False,
+            "codex": False,
+            "codex-native": False,
+            "native-codex": False,
+        }
+    )
+    judge = FakeRoutingClient(
+        RoutingResult(model="databricks-claude-haiku-4-5", rationale="cheap", harness=harness)
+    )
+
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=judge)),
+        patch.object(
+            orchestration_module, "_session_routing_host", AsyncMock(return_value=off_gateway)
+        ),
+    ):
+        route = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-turn",
+            json={"harness": harness, "prompt": "hi"},
+        )
+
+    assert route.status_code == 200, route.text
+    payload = route.json()
+    assert payload["action"] == "allow", payload
+    assert not payload.get("model"), payload
+    assert judge.offered == [], judge.offered
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    # A decline chip may be recorded (routing was on but no candidate was
+    # reachable), but nothing is routed: no model is pinned and the route-once
+    # label stays unclaimed, so the next prompt is free to ask again.
+    refreshed = conv_store.get_conversation(session_id)
+    assert refreshed is not None
+    assert refreshed.model_override is None, refreshed.model_override
+    assert not refreshed.labels.get(ROUTING_DECISION_LABEL_KEY)

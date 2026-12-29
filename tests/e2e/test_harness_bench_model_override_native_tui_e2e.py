@@ -23,7 +23,7 @@ import httpx
 import pytest
 import yaml
 
-from tests._helpers.live_server import find_free_port
+from tests._helpers.mock_llm import mock_llm_answers, mock_llm_url
 from tests.e2e._harness_probes import cli_unavailable_reason
 from tests.harness_bench.manifest import OFFICIAL_PROFILES
 
@@ -61,23 +61,19 @@ pytestmark = [
 @pytest.fixture
 def mock_model_endpoint(tmp_path: Path) -> Iterator[str]:
     """A mock model endpoint answering every turn with the bench marker."""
-    port = find_free_port()
-    log = (tmp_path / "mock_llm.log").open("w")
+    log_path = tmp_path / "mock_llm.log"
+    log = log_path.open("w")
     proc = subprocess.Popen(
-        [sys.executable, str(_MOCK_SERVER), str(port)],
+        [sys.executable, str(_MOCK_SERVER), "0"],
         env={**os.environ, "PYTHONPATH": str(_REPO_ROOT)},
         stdout=log,
         stderr=subprocess.STDOUT,
     )
-    base_url = f"http://127.0.0.1:{port}"
     try:
         deadline = time.monotonic() + _MOCK_READY_TIMEOUT_S
         while True:
-            try:
-                if httpx.get(f"{base_url}/stats", timeout=1.0).status_code == 200:
-                    break
-            except httpx.HTTPError:
-                pass
+            if (base_url := mock_llm_url(log_path)) and mock_llm_answers(base_url):
+                break
             if time.monotonic() > deadline:
                 raise RuntimeError(f"mock model endpoint did not start; log at {log.name}")
             time.sleep(0.1)

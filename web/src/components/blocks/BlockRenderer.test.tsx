@@ -9,24 +9,18 @@ import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { RenderItem, ToolState } from "@/lib/renderItems";
+import * as toolValue from "@/lib/toolValue";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
-import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+import { TraceExpansionContext } from "@/components/ai-elements/TraceDisclosureTrigger";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { BlockRenderer, mayDefineReferenceLink, rendersOnlyWorkedFold } from "./BlockRenderer";
-import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+import { FilePathAwareMessageResponse, linkDestinationParser } from "./ChatMarkdown";
 
 afterEach(cleanup);
-
-// Stick-to-bottom lock fixture for the fold's expand snap. Module scope so
-// the provider value is a constant (jsx-no-constructed-context-values);
-// reset inside the test that uses it.
-const lockState = { isAtBottom: true, escapedFromLock: false };
-const lockStopScroll = vi.fn();
-const lockValue = { stopScroll: lockStopScroll, state: lockState };
 
 const FILE_VIEWER_NOOP = {
   openFile: () => {},
@@ -48,6 +42,27 @@ const renderMarkdownText = (text: string) =>
   );
 
 describe("BlockRenderer dispatch", () => {
+  it("draws an assistant text's vega-lite fence as a chart when charts are on", async () => {
+    const spec =
+      '{"data":{"values":[{"a":1}]},"mark":"point","encoding":{"x":{"field":"a","type":"quantitative"}}}';
+    render(
+      <CapabilitiesProvider
+        info={{ ...SERVER_INFO_OFFLINE_FALLBACK, features: { vega_lite_charts: true } }}
+      >
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer
+            items={[
+              { kind: "text", itemId: "t1", text: `\`\`\`vega-lite\n${spec}\n\`\`\``, final: true },
+            ]}
+            sessionStatus="idle"
+          />
+        </FileViewerContext.Provider>
+      </CapabilitiesProvider>,
+    );
+
+    expect(await screen.findByTestId("vega-lite-chart")).toBeInTheDocument();
+  });
+
   it("renders a slash_command RenderItem via SlashCommandCard", () => {
     const items: RenderItem[] = [
       {
@@ -349,13 +364,32 @@ describe("BlockRenderer dispatch", () => {
     expect(screen.queryByText("Thinking...")).toBeNull();
   });
 
-  it("does NOT treat reasoning as streaming once a text item follows it", () => {
-    const items: RenderItem[] = [
-      { kind: "reasoning", itemId: null, text: "thinking", duration: undefined },
-      { kind: "text", itemId: "t1", text: "hello", final: false },
-    ];
-    render(<BlockRenderer items={items} sessionStatus="running" />);
+  it("settles reasoning once and reuses its preview while the answer streams", () => {
+    const firstLine = vi.spyOn(toolValue, "firstLine");
+    onTestFinished(() => firstLine.mockRestore());
+    const reply = (thought: string, answer?: string) => {
+      const items: RenderItem[] = [
+        { kind: "reasoning", itemId: null, text: thought, duration: undefined },
+      ];
+      if (answer) items.push({ kind: "text", itemId: "t1", text: answer, final: false });
+      return <BlockRenderer items={items} sessionStatus="running" />;
+    };
+    const { rerender } = render(reply("Checking inputs"));
+    expect(screen.getByText("Thinking...")).toBeInTheDocument();
+    rerender(reply("Checking inputs", "Hello"));
     expect(screen.queryByText("Thinking...")).toBeNull();
+    expect(firstLine).toHaveBeenCalledWith("Checking inputs");
+    const trigger = screen.getByRole("button", { name: "Thinking: Checking inputs" });
+    fireEvent.click(trigger);
+
+    firstLine.mockClear();
+    rerender(reply("Checking inputs", "Hello world"));
+    expect(screen.getByText("Hello world")).toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(firstLine).not.toHaveBeenCalledWith("Checking inputs");
+
+    rerender(reply("Checking outputs", "Hello world"));
+    expect(trigger).toHaveTextContent("Thinking: Checking outputs");
   });
 
   it("hides a live turn's reasoning duration after assistant text arrives", () => {
@@ -364,9 +398,13 @@ describe("BlockRenderer dispatch", () => {
       { kind: "text", itemId: "live-text", text: "Partial answer", final: false },
     ];
 
-    render(<BlockRenderer items={items} sessionStatus="running" isLastAssistant showsWorking />);
+    const { rerender } = render(
+      <BlockRenderer items={items} sessionStatus="running" isLastAssistant showsWorking />,
+    );
 
     expect(screen.queryByText(/Thought for \d/)).toBeNull();
+    rerender(<BlockRenderer items={items} sessionStatus="idle" isLastAssistant />);
+    expect(screen.getByText("Thought for 5.0 seconds")).toBeInTheDocument();
   });
 
   it("keeps an earlier turn settled while the next turn reasons", () => {
@@ -396,20 +434,42 @@ describe("BlockRenderer dispatch", () => {
     expect(container.querySelector("em")).toBeNull();
   });
 
-  it("keeps a settled streamed reply's markdown as it rendered while streaming", () => {
-    // Streaming mode closes unclosed syntax; a streamed reply keeps that once it settles.
-    const { container } = render(
-      <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-        <BlockRenderer
-          items={[
-            { kind: "text", itemId: "t1", text: "*settled", final: true, streamKey: "text#0" },
-          ]}
-          sessionStatus="idle"
-        />
-      </FileViewerContext.Provider>,
-    );
+  it("keeps terminal-style • bullet lines on separate lines (remark-breaks)", () => {
+    // Harnesses like Claude Code emit bullets as • characters single-newline
+    // separated, which aren't markdown list markers. Without `breaks`,
+    // CommonMark merges the lines into one paragraph; the terminal view shows
+    // them line-separated, so the chat view must too.
+    const { container } = renderMarkdownText("• first\n• second");
 
+    expect(container.querySelectorAll("br").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/• first/)).toBeDefined();
+    expect(screen.getByText(/• second/)).toBeDefined();
+  });
+
+  it("renders a streamed reply's markdown as written once it settles", () => {
+    // Unclosed syntax is closed only while text streams, so a settled reply matches its reload.
+    const view = (item: RenderItem, sessionStatus: "running" | "idle") => (
+      <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+        <BlockRenderer items={[item]} sessionStatus={sessionStatus} />
+      </FileViewerContext.Provider>
+    );
+    const { container, rerender } = render(
+      view(
+        { kind: "text", itemId: "live:t1", text: "*settled", final: false, streamKey: "text#0" },
+        "running",
+      ),
+    );
     expect(container.querySelector("em")).toHaveTextContent("settled");
+
+    // The turn ends after its last delta already showed, so the text is unchanged.
+    rerender(
+      view(
+        { kind: "text", itemId: "t1", text: "*settled", final: true, streamKey: "text#0" },
+        "idle",
+      ),
+    );
+    expect(container.querySelector("em")).toBeNull();
+    expect(container).toHaveTextContent("*settled");
   });
 
   it.each([
@@ -621,17 +681,13 @@ describe("BlockRenderer dispatch", () => {
   });
 
   it.each([false, true])(
-    "labels the fold with only the hidden count while the tail streams (notice after = %s)",
+    "rolls one live call below a shimmering history heading (notice after = %s)",
     (noticeAfter) => {
-      // The most-recent tools render as a visible tail OUTSIDE the fold, so
-      // the fold line describes only what's hidden ("Called 2 tools") — a
-      // whole-run count would double-count the tool cards visible below.
-      // A sub-agent notice landing after the run doesn't end that live edge.
-      const tool = (n: number): RenderItem => ({
+      const tool = (n: number, name = `tool_${n}`): Extract<RenderItem, { kind: "tool" }> => ({
         kind: "tool",
         itemId: `fc_${n}`,
         execution: {
-          name: `tool_${n}`,
+          name,
           arguments: {},
           argsSummary: "",
           callId: `c_${n}`,
@@ -644,30 +700,87 @@ describe("BlockRenderer dispatch", () => {
         startedAt: null,
         duration: undefined,
       });
-      const items: RenderItem[] = [
-        { kind: "text", itemId: "m0", text: "Dispatching.", final: true },
-        tool(1),
-        tool(2),
-        tool(3),
-        tool(4),
-        tool(5),
-        ...(noticeAfter
-          ? [{ kind: "subagent_activity", itemId: "n1", data: {} } satisfies RenderItem]
-          : []),
-      ];
-      render(
+      const view = (calls: RenderItem[]) => (
         <MemoryRouter>
-          <BlockRenderer items={items} sessionStatus="running" />
-        </MemoryRouter>,
+          <BlockRenderer
+            items={[
+              { kind: "text", itemId: "m0", text: "Dispatching.", final: true },
+              ...calls,
+              ...(noticeAfter
+                ? [{ kind: "subagent_activity", itemId: "n1", data: {} } satisfies RenderItem]
+                : []),
+            ]}
+            sessionStatus="running"
+          />
+        </MemoryRouter>
       );
-      expect(screen.getByText("Called 2 tools")).toBeDefined();
-      expect(screen.queryByText("Called 5 tools")).toBeNull();
-      // The recent tools must be visible as a tail OUTSIDE the collapsed
-      // group — the most-recent tool renders (the collapsed group's content
-      // is unmounted), while an older one stays folded. Guards against a
-      // regression that folds everything.
-      expect(screen.getByText("Tool 5")).toBeDefined();
-      expect(screen.queryByText("Tool 1")).toBeNull();
+      const first = tool(1);
+      const pending = { ...first, state: "input-available", output: null } as const;
+      const { rerender } = render(view([pending]));
+      expect(screen.getByText("Using tools")).toHaveClass("motion-safe:shimmer");
+      const button = (n: number) => screen.getByRole("button", { name: `Tool ${n}` });
+      const firstButton = button(1);
+      rerender(view([first]));
+      expect(button(1)).toBe(firstButton);
+      expect(firstButton.querySelector(".animate-spin")).toBeInTheDocument();
+
+      rerender(view([pending, tool(2)]));
+      expect(screen.getByText("1 tool running")).toHaveClass("motion-safe:shimmer");
+      const calls = [first, tool(2), tool(3), tool(4), tool(5)];
+      rerender(view(calls));
+      const heading = screen.getByRole("button", { name: "Called 4 tools" });
+      expect(screen.getByText("Called 4 tools")).toHaveClass("motion-safe:shimmer");
+      const entering = button(5).closest(".tool-row-entering")!;
+      expect(entering.previousElementSibling).toHaveAttribute("inert");
+      // React uses the WebKit event name in jsdom, which lacks AnimationEvent.
+      fireEvent(entering, new Event("webkitAnimationEnd", { bubbles: true }));
+      expect(entering.previousElementSibling).toBeNull();
+      expect(button(5)).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Tool 4" })).toBeNull();
+      fireEvent.click(heading);
+      expect(button(1)).toBeVisible();
+      expect(button(4)).toBeVisible();
+
+      // The latest result stays readable while open, even as newer calls arrive.
+      fireEvent.click(button(5));
+      rerender(view([...calls, tool(6)]));
+      expect(button(5)).toHaveAttribute("aria-expanded", "true");
+      fireEvent.click(button(5));
+      expect(button(6).querySelector(".animate-spin")).toBeInTheDocument();
+      rerender(
+        view([...calls, tool(6), { kind: "text", itemId: "done", text: "Done.", final: true }]),
+      );
+      const settled = screen.getByText("Called 6 tools");
+      expect(settled).not.toHaveClass("motion-safe:shimmer");
+      fireEvent.click(settled);
+      expect(button(6).querySelector(".animate-spin")).toBeNull();
+
+      const second = tool(2);
+      const running = { ...second, state: "input-available", output: null } as const;
+      const third = tool(3);
+      const dispatch = tool(4, "sys_session_send");
+      rerender(view([first, running, third]));
+      const inspected = button(3);
+      fireEvent.click(inspected);
+      const tail = [third, dispatch, tool(5), tool(6)];
+      rerender(view([first, running, ...tail]));
+      expect(button(2)).toBeVisible();
+      expect(button(3)).toBe(inspected);
+      expect(inspected).toHaveAttribute("aria-expanded", "true");
+
+      const latest = button(6);
+      fireEvent.click(latest);
+      rerender(view([first, second, ...tail]));
+      expect(button(3)).toBe(inspected);
+      expect(inspected).toHaveAttribute("aria-expanded", "true");
+      expect(button(6)).toBe(latest);
+      expect(latest).toHaveAttribute("aria-expanded", "true");
+      expect(document.getElementById(inspected.getAttribute("aria-controls")!)).toHaveTextContent(
+        "ok",
+      );
+      fireEvent.click(inspected);
+      expect(screen.queryByRole("button", { name: "Tool 3" })).toBeNull();
+      expect(button(6)).toBe(latest);
     },
   );
 
@@ -721,8 +834,7 @@ describe("BlockRenderer dispatch", () => {
       expect(runTrigger).not.toHaveClass("text-sm");
       fireEvent.click(runTrigger!);
       const individualToolTrigger = screen.getByText("Tool 3").closest("button");
-      expect(individualToolTrigger).toHaveClass("text-ui");
-      expect(individualToolTrigger).not.toHaveClass("text-sm");
+      expect(individualToolTrigger).toHaveClass("text-sm");
       // The answer remains visible after expansion too.
       expect(screen.getByText("All done here.")).toBeDefined();
     });
@@ -841,7 +953,7 @@ describe("BlockRenderer dispatch", () => {
       const trigger = screen.getByRole("button", { name: "Worked" });
       expect(trigger).toHaveAttribute("type", "button");
       expect(trigger).toHaveAttribute("aria-expanded", "false");
-      expect(trigger).toHaveClass("gap-2", "py-1");
+      expect(trigger).toHaveClass("gap-1", "py-1");
       expect(trigger).toHaveClass("text-ui");
       expect(trigger).not.toHaveClass("text-sm");
       expect(trigger).not.toHaveClass("w-full");
@@ -1196,67 +1308,35 @@ describe("BlockRenderer dispatch", () => {
       });
     });
 
-    describe("expand scroll-into-view", () => {
-      // jsdom has no scrollIntoView — install a spy so the scroll path is
-      // observable (and its absence provable).
-      const scrollSpy = vi.fn();
-      beforeEach(() => {
-        (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView = scrollSpy;
-      });
-      afterEach(() => {
-        scrollSpy.mockReset();
-        delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
-      });
-
+    describe("expanding traces in place", () => {
       const settledItems = (): RenderItem[] => [
         tool(1),
         { kind: "text", itemId: "m1", text: "Done.", final: true },
       ];
 
-      it("snaps the row into view on a user expand", () => {
-        // Growing the trace never keeps the row put on its own: the
-        // stick-to-bottom scroller re-pins the bottom on the last turn,
-        // and native scroll anchoring pins the answer elsewhere. Every
-        // user expand snaps the row to the top so the trace reads from
-        // its beginning.
+      it("pauses follow on manual expansion at every level and keeps the clicked heading in place", () => {
+        const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+        onTestFinished(() => scroll.mockRestore());
+        const pauseFollow = vi.fn();
         render(
-          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-            <BlockRenderer items={settledItems()} sessionStatus="idle" />
-          </FileViewerContext.Provider>,
-        );
-        fireEvent.click(screen.getByText("Worked"));
-        expect(screen.getByText("Called 1 tool")).toBeDefined();
-        expect(scrollSpy).toHaveBeenCalledTimes(1);
-        expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
-      });
-
-      it("releases the stick-to-bottom lock before snapping", () => {
-        // Viewing the last turn the view is pinned; without the release
-        // the library's resize-driven scrollToBottom overrides the snap
-        // (isAtBottom is still true from the pre-click view) and the
-        // click appears to do nothing.
-        lockState.isAtBottom = true;
-        lockState.escapedFromLock = false;
-        lockStopScroll.mockReset();
-        render(
-          <ConversationScrollLockContext.Provider value={lockValue}>
+          <TraceExpansionContext.Provider value={pauseFollow}>
             <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
               <BlockRenderer items={settledItems()} sessionStatus="idle" />
             </FileViewerContext.Provider>
-          </ConversationScrollLockContext.Provider>,
+          </TraceExpansionContext.Provider>,
         );
-        fireEvent.click(screen.getByText("Worked"));
-        expect(lockStopScroll).toHaveBeenCalledTimes(1);
-        expect(lockState.isAtBottom).toBe(false);
-        expect(lockState.escapedFromLock).toBe(true);
-        expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
+        for (const [i, name] of ["Worked", "Called 1 tool", "Tool 1"].entries()) {
+          const trigger = screen.getByRole("button", { name, expanded: false });
+          fireEvent.click(trigger);
+          expect(trigger).toHaveAttribute("aria-expanded", "true");
+          expect(pauseFollow).toHaveBeenCalledTimes(i + 1);
+        }
+        fireEvent.click(screen.getByRole("button", { name: "Tool 1", expanded: true }));
+        expect(pauseFollow).toHaveBeenCalledTimes(3);
+        expect(scroll).not.toHaveBeenCalled();
       });
 
-      it("parks the scroller's scroll anchoring for the expand animation", () => {
-        // Even a fits-on-screen expand grows the trace over the 200ms
-        // height animation; with anchoring live, the browser pins the
-        // answer below and glides the row off the top. The scroller
-        // must run with overflow-anchor: none for the hold window.
+      it("holds native scroll anchoring through overlapping expansions", () => {
         vi.useFakeTimers();
         try {
           render(
@@ -1268,20 +1348,21 @@ describe("BlockRenderer dispatch", () => {
           );
           const scroller = screen.getByTestId("scroller");
           fireEvent.click(screen.getByText("Worked"));
-          expect(scroller.style.overflowAnchor).toBe("none");
-          act(() => {
-            vi.advanceTimersByTime(400);
-          });
-          expect(scroller.style.overflowAnchor).toBe("");
+          expect(scroller).toHaveAttribute("data-expanding-trace");
+          act(() => vi.advanceTimersByTime(250));
+          fireEvent.click(screen.getByRole("button", { name: "Called 1 tool" }));
+          act(() => vi.advanceTimersByTime(200));
+          expect(scroller).toHaveAttribute("data-expanding-trace");
+          act(() => vi.advanceTimersByTime(200));
+          expect(scroller).not.toHaveAttribute("data-expanding-trace");
         } finally {
           vi.useRealTimers();
         }
       });
 
       it("never scrolls on the animateCollapse mount-close cycle", async () => {
-        // The fold appearing over a watched settle mounts OPEN and closes
-        // a frame later — programmatic, not a user expand; scrolling
-        // there would yank the reader away from the answer.
+        const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+        onTestFinished(() => scroll.mockRestore());
         const { rerender } = render(
           <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
             <BlockRenderer items={settledItems()} sessionStatus="idle" turnLifecycle="streaming" />
@@ -1294,7 +1375,7 @@ describe("BlockRenderer dispatch", () => {
         );
         await waitFor(() => expect(screen.getByTestId("turn-worked-fold")).toBeDefined());
         await waitFor(() => expect(screen.queryByText("Called 1 tool")).toBeNull());
-        expect(scrollSpy).not.toHaveBeenCalled();
+        expect(scroll).not.toHaveBeenCalled();
       });
     });
 
@@ -2931,6 +3012,84 @@ describe("BlockRenderer dispatch", () => {
       expect(el!.textContent!.length).toBeLessThan(250_000);
     });
 
+    // ~9K chars, percent-encoded, so the URL alone is one unbroken run past the limit.
+    // `rawQueryUrl` is the same shape with the query's brackets and parens left unencoded.
+    const longAlertUrl = `https://tool.example.com/alerts/backtest?alert_name=SomeAlert&expr=${"sum%28rate%28x%5B5m%5D%29%29%20%3E%200%20".repeat(220)}&for=2m&run=true`;
+    const rawQueryUrl = `https://tool.example.com/graph?g0.expr=${"sum(rate(x[5m]))%20%3E%200%20or%20".repeat(260)}&g0.tab=0`;
+
+    it.each([
+      ["in a list item", longAlertUrl, `Alerts:\n\n1. [SomeAlert (for 2m)](${longAlertUrl})\n`],
+      [
+        "in a table cell",
+        longAlertUrl,
+        `| Alert | State |\n| --- | --- |\n| [SomeAlert (for 2m)](${longAlertUrl}) | firing |`,
+      ],
+      [
+        "with unencoded brackets in the URL",
+        // Markdown percent-encodes `[` and `]` in hrefs; the parens stay as written.
+        rawQueryUrl.replaceAll("[", "%5B").replaceAll("]", "%5D"),
+        `1. [SomeAlert (for 2m)](${rawQueryUrl})`,
+      ],
+    ])("renders a link whose long URL only fills the href, %s", async (_label, url, text) => {
+      const { container } = render(
+        <TestProviders queryClient={new QueryClient()} fileViewerContext={FILE_VIEWER_NOOP}>
+          <BlockRenderer
+            items={[{ kind: "text", itemId: "t1", text, final: true }]}
+            sessionStatus="idle"
+          />
+        </TestProviders>,
+      );
+
+      expect(container.querySelector(".break-all")).toBeNull();
+      const link = await screen.findByRole("link", { name: "SomeAlert (for 2m)" });
+      expect(link).toHaveAttribute("href", url);
+    });
+
+    it("parses a streaming message's unfinished long link at most once per throttle window", async () => {
+      vi.useFakeTimers();
+      const parse = vi.spyOn(linkDestinationParser, "parse");
+      try {
+        const queryClient = new QueryClient();
+        const finished = `Alerts:\n\n1. [SomeAlert (for 2m)](${longAlertUrl})`;
+        const view = (text: string, final: boolean) => (
+          <TestProviders queryClient={queryClient} fileViewerContext={FILE_VIEWER_NOOP}>
+            <BlockRenderer
+              items={[{ kind: "text", itemId: "t1", text, final }]}
+              sessionStatus={final ? "idle" : "running"}
+            />
+          </TestProviders>
+        );
+        // Each commit adds ~100 chars of a URL that is already past the run limit.
+        const { rerender, container } = render(view(finished.slice(0, 7_000), false));
+        for (let end = 7_100; end < 9_000; end += 100) {
+          rerender(view(finished.slice(0, end), false));
+        }
+        expect(parse).toHaveBeenCalled();
+        expect(parse.mock.calls.length).toBeLessThanOrEqual(2);
+
+        rerender(view(finished, true));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+        vi.useRealTimers();
+        const link = await screen.findByRole("link", { name: "SomeAlert (for 2m)" });
+        expect(link).toHaveAttribute("href", longAlertUrl);
+        expect(container.querySelector(".break-all")).toBeNull();
+      } finally {
+        parse.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      ["a link inside link text", `[[a](https://example.com)](${longAlertUrl})`],
+      ["a link inside $$ math", `$$[a](${longAlertUrl})$$`],
+    ])("still falls back for %s", (_label, text) => {
+      const { container } = renderText(text);
+
+      expect(container.querySelector(".break-all")).not.toBeNull();
+    });
+
     it("leaves normal prose on the markdown path (no fallback)", async () => {
       // A short, whitespace-broken string is NOT pathological — it must still
       // flow through markdown. The `**bold**` proves it: Streamdown renders the
@@ -3265,6 +3424,11 @@ describe("BlockRenderer pull request references", () => {
       available: true,
       repo: { name_with_owner: "acme/app", host: "github.com" },
       workspace_repo: { name_with_owner: "acme/app", host: "github.com" },
+      // The session links both numbers, so only the surface decides whether one links.
+      prs: [
+        { url: "https://github.com/acme/app/pull/4242", host: "github.com", number: 4242 },
+        { url: "https://github.com/acme/app/pull/5551234", host: "github.com", number: 5551234 },
+      ],
     });
     // A description field renders as Markdown prose, the same renderer as assistant text.
     const output = JSON.stringify({

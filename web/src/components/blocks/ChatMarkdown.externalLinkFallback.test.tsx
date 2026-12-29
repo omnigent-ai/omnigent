@@ -6,9 +6,12 @@
 // shells, whose window-open policy routes links itself) to the platform.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setOmnigentHostConfig } from "@/lib/host";
 import type * as NativeBridge from "@/lib/nativeBridge";
+import { RoutingProvider, basenamedRouting } from "@/lib/routing";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
@@ -37,6 +40,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   nativeShell.native = false;
+  setOmnigentHostConfig({});
 });
 
 const FILE_VIEWER = {
@@ -48,18 +52,23 @@ const FILE_VIEWER = {
   workspaceHome: "/home/u",
 };
 
-function renderExternalLink(href = LINK_URL, routedFrom?: string): HTMLElement {
+function renderExternalLink(href = LINK_URL, routedFrom?: string, basename?: string): HTMLElement {
+  renderMarkdown(`[docs](${href})`, routedFrom, basename);
+  return screen.getByText(/^docs(?: \[blocked\])?$/);
+}
+
+function renderMarkdown(text: string, routedFrom?: string, basename?: string): void {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
   const markdown = (
     <QueryClientProvider client={client}>
       <FileViewerContext.Provider value={FILE_VIEWER}>
-        <FilePathAwareMessageResponse>{`[docs](${href})`}</FilePathAwareMessageResponse>
+        <FilePathAwareMessageResponse>{text}</FilePathAwareMessageResponse>
       </FileViewerContext.Provider>
     </QueryClientProvider>
   );
-  render(
+  const routed =
     routedFrom === undefined ? (
       markdown
     ) : (
@@ -67,13 +76,23 @@ function renderExternalLink(href = LINK_URL, routedFrom?: string): HTMLElement {
         {markdown}
         <LocationProbe />
       </MemoryRouter>
+    );
+  render(
+    basename === undefined ? (
+      routed
+    ) : (
+      <RoutingProvider value={basenamedRouting(basename)}>{routed}</RoutingProvider>
     ),
   );
-  return screen.getByText(/^docs(?: \[blocked\])?$/);
 }
 
 function LocationProbe() {
-  return <span data-testid="location">{useLocation().pathname}</span>;
+  const location = useLocation();
+  return (
+    <span data-testid="location" data-state={JSON.stringify(location.state)}>
+      {location.pathname}
+    </span>
+  );
 }
 
 function click(link: HTMLElement, init: MouseEventInit = {}): MouseEvent {
@@ -197,6 +216,66 @@ describe("external chat link clicks", () => {
     expect(openSpy).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["a browser", false],
+    ["the desktop shell", true],
+  ])("opens a space link to this server in the app in %s", async (_label, native) => {
+    nativeShell.native = native;
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const link = renderExternalLink(`${window.location.origin}/space/space_1`, "/c/coordinator");
+    const event = click(link);
+
+    expect(event.defaultPrevented).toBe(true);
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/space/space_1"));
+    expect(screen.getByTestId("location")).toHaveAttribute("data-state", '{"inApp":true}');
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it("opens an embedded workspace's copied space link in the desktop shell's app", async () => {
+    nativeShell.native = true;
+    setOmnigentHostConfig({
+      transformShareLink: (path) => `${window.location.origin}${path}?o=1001`,
+    });
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const href = `${window.location.origin}/omnigent/space/space_1?o=1001`;
+    const link = renderExternalLink(href, "/omnigent/c/coordinator", "/omnigent");
+    expect(link).toHaveAttribute("href", href);
+    const event = click(link);
+
+    expect(event.defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent("/omnigent/space/space_1"),
+    );
+    expect(screen.getByTestId("location")).toHaveAttribute("data-state", '{"inApp":true}');
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it("leaves a modifier click on a space link to this server to the link", () => {
+    setOmnigentHostConfig({
+      transformShareLink: (path) => `${window.location.origin}${path}?o=1001`,
+    });
+    const href = `${window.location.origin}/omnigent/space/space_1?o=1001`;
+    const link = renderExternalLink(href, "/omnigent/c/coordinator", "/omnigent");
+    const event = click(link, { ctrlKey: true });
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(screen.getByTestId("location")).toHaveTextContent("/omnigent/c/coordinator");
+  });
+
+  it("leaves a space link to another workspace on this host to the desktop shell", () => {
+    nativeShell.native = true;
+    setOmnigentHostConfig({
+      transformShareLink: (path) => `${window.location.origin}${path}?o=1001`,
+    });
+    const href = `${window.location.origin}/omnigent/space/space_1?o=2002`;
+    const link = renderExternalLink(href, "/omnigent/c/coordinator", "/omnigent");
+    expect(link).toHaveAttribute("target", "_blank");
+    const event = click(link);
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(screen.getByTestId("location")).toHaveTextContent("/omnigent/c/coordinator");
+  });
+
   it("links a session link to this server under the base path outside the router", () => {
     window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
     try {
@@ -211,6 +290,17 @@ describe("external chat link clicks", () => {
     } finally {
       delete window.__OMNIGENT_BASE_PATH__;
     }
+  });
+
+  it("keeps an embedded workspace's copied space link outside the router", () => {
+    setOmnigentHostConfig({
+      transformShareLink: (path) => `${window.location.origin}${path}?o=1001`,
+    });
+    const href = `${window.location.origin}/omnigent/space/space_1?o=1001`;
+    const link = renderExternalLink(href, undefined, "/omnigent");
+
+    expect(link).toHaveAttribute("href", href);
+    expect(link).toHaveAttribute("target", "_blank");
   });
 
   it("leaves mail links to the browser without opening an empty tab", () => {
@@ -239,5 +329,65 @@ describe("external chat link clicks", () => {
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
     expect(openSpy).not.toHaveBeenCalled();
     expect(followedLinks).toEqual([]);
+  });
+});
+
+describe("web addresses in inline code", () => {
+  const REPORT_URL = "http://localhost:3000/report#knowledge";
+
+  function renderAddressLink(text = `Open \`${REPORT_URL}\`:`): HTMLElement {
+    renderMarkdown(text);
+    return screen.getByRole("link");
+  }
+
+  it.each([
+    [`Open \`${REPORT_URL}\`:`, REPORT_URL, REPORT_URL],
+    ["Open `localhost:3000/report`", "http://localhost:3000/report", "localhost:3000/report"],
+  ])("links %j to its own address in a new tab", (text, href, written) => {
+    const link = renderAddressLink(text);
+
+    expect(link).toHaveAttribute("href", href);
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    // The visible text stays the code span as written, without trailing punctuation.
+    expect(within(link).getByText(written).tagName).toBe("CODE");
+    expect(link.textContent).toBe(written);
+    expect(link).not.toHaveAttribute("title");
+  });
+
+  it("opens a plain click through the popup fallback", () => {
+    const popupDocument = document.implementation.createHTMLDocument();
+    const popup = { opener: window, document: popupDocument } as Window;
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(popup);
+
+    const event = click(within(renderAddressLink()).getByText(REPORT_URL));
+
+    expect(event.defaultPrevented).toBe(true);
+    expect(openSpy).toHaveBeenCalledWith("about:blank", "_blank");
+    expect(popup.opener).toBeNull();
+    expect(followedLinks).toHaveLength(1);
+    expect(followedLinks[0].ownerDocument).toBe(popupDocument);
+    expect(followedLinks[0].href).toBe(REPORT_URL);
+  });
+
+  it("opens on Enter once the link has focus", async () => {
+    const user = userEvent.setup();
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const link = renderAddressLink();
+
+    await user.tab();
+    expect(link).toHaveFocus();
+    await user.keyboard("{Enter}");
+
+    expect(openSpy).toHaveBeenCalledWith("about:blank", "_blank");
+    expect(followedLinks).toHaveLength(1);
+    expect(followedLinks[0].href).toBe(REPORT_URL);
+  });
+
+  it("keeps a script URL as code", () => {
+    renderMarkdown("Avoid `javascript:alert(1)`");
+
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.getByText("javascript:alert(1)").tagName).toBe("CODE");
   });
 });

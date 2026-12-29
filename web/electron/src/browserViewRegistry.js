@@ -24,6 +24,7 @@ const {
   isAgentNavigationAllowed,
   isDirectOnly,
   isLocalhostSubdomain,
+  isLoopbackName,
   isProxyAddress,
   lookupHostAddresses,
 } = require("./browserUrlPolicy");
@@ -31,9 +32,28 @@ const { isDesktopOpenRequest } = require("./desktopOpenServer");
 const { createAgentNavigation } = require("./agentNavigation");
 const { hasHostLocalAccess } = require("./hostIdentity");
 const { agentInputInFlight } = require("./browserInput");
+const {
+  forwardedKeydown,
+  matchesForwardedChord,
+  normalizeForwardedChords,
+} = require("./browserForwardedChords");
 
 // Each view is a separate renderer process; the cap bounds memory per window.
 const DEFAULT_CAP = 20;
+
+// Sent on agent requests to loopback names, the only internal hosts an agent view can reach,
+// so a single-user Omnigent server refuses them even behind another local port such as a dev
+// proxy. Public sites never see it.
+const AGENT_BROWSER_MARKER_HEADER = "X-Omnigent-Agent-Browser";
+
+/** Whether `url` names a loopback host; an unparsable URL counts as one, so it gets the marker. */
+function isLoopbackRequestUrl(url) {
+  try {
+    return isLoopbackName(new URL(url).hostname);
+  } catch {
+    return true;
+  }
+}
 
 // Map WebSocket handshakes onto the HTTP URL rules.
 function httpUrlForWebSocket(url) {
@@ -78,16 +98,22 @@ function agentPartition(scope, viewId) {
 // default partition scope. In-memory partitions never outlive the process, so
 // no cross-run uniqueness is needed.
 let registrySeq = 0;
+const NO_PORTS = new Map();
+const NO_ADDRESSES = new Set();
 
 function createBrowserViewRegistry({
   WebContentsViewCtor, // (opts) => new WebContentsView(opts) — injectable for tests
   createBoundsController, // bounds-controller factory (createBrowserViewBoundsController)
   attachToHost, // (view) => mainWindow.contentView.addChildView(view)
-  detachFromHost, // (view) => mainWindow.contentView.removeChildView(view)
+  detachFromHost: removeFromHost, // (view) => mainWindow.contentView.removeChildView(view)
   sendToRenderer, // (channel, payload) => mainWindow.webContents.send(...)
   getHostZoomFactor = () => 1,
   getHostDisplayScaleFactor = () => null,
   isHostFocused = () => true,
+  // Give the shell window keyboard focus, for a chord forwarded from a page.
+  focusHost = () => {},
+  // Which keys write text depends on the OS (AltGr arrives as Ctrl+Alt off the Mac).
+  platform = process.platform,
   // Desktop affordances for the pane's context menu; injected so the registry
   // stays Electron-free. No-op defaults keep tests and non-menu hosts simple.
   openUrlExternal = () => {}, // (url) => shell.openExternal(url)
@@ -95,6 +121,12 @@ function createBrowserViewRegistry({
   showContextMenu = () => {}, // (items) => Menu.buildFromTemplate(items).popup(...)
   onSuppressionChange = () => {}, // dismiss shell-owned UI when an overlay hides the pane
   allowsLocalhost: contextAllowsLocalhost = () => false,
+  // () => Map of the desktop's own Omnigent server ports to where each was found. Those ports
+  // are refused under each loopback name.
+  omnigentPorts = () => NO_PORTS,
+  onRefusedOmnigentPort = () => {}, // (port, source) => log the refusal
+  // () => { has(address) } of this machine's own interface addresses, refused like internal ones.
+  ownAddresses = () => NO_ADDRESSES,
   // (hostname, partition) => Promise<string[]> for the agent DNS check, and
   // (url, partition) => Promise<string> ("DIRECT" or a PAC-style proxy list).
   resolveHost = lookupHostAddresses,
@@ -105,6 +137,15 @@ function createBrowserViewRegistry({
   // Injectable so tests can pin it; defaults to a per-instance unique value.
   partitionScope = `w${++registrySeq}`,
 } = {}) {
+  function detachFromHost(view) {
+    // A native surface can outlive removal from the host tree.
+    try {
+      view.setVisible(false);
+    } finally {
+      removeFromHost(view);
+    }
+  }
+
   const entries = new Map(); // conversationId -> BrowserViewEntry
   const pendingNavigations = new Map();
 
@@ -120,6 +161,24 @@ function createBrowserViewRegistry({
     });
   }
   const allowsLocalhost = (context) => !context?.revoked && contextAllowsLocalhost(context);
+  // Read only when the policy checks a loopback URL that may open, so other requests skip it.
+  const refusedLoopbackPortsLookup = {
+    has(port) {
+      const ports = omnigentPorts();
+      if (!ports.has(port)) return false;
+      onRefusedOmnigentPort(port, ports.get(port) ?? "unknown");
+      return true;
+    },
+  };
+  const ownAddressesView = { has: (address) => ownAddresses().has(address) };
+  const localhostPolicy = (context) => {
+    const allowLocalhost = allowsLocalhost(context);
+    return {
+      allowLocalhost,
+      refusedLoopbackPorts: allowLocalhost ? refusedLoopbackPortsLookup : undefined,
+      ownAddresses: ownAddressesView,
+    };
+  };
 
   function needsAgentViewRevocation(entry, nextContext) {
     const context = entry?.agentContext;
@@ -155,6 +214,10 @@ function createBrowserViewRegistry({
   // across attaches: a view that becomes active while suppressed stays hidden.
   let overlaySuppressed = false;
   let recentSessionSwitchSupported = false;
+  // The app chords the renderer handles itself; none until a renderer that handles them asks.
+  let forwardedChords = [];
+  // The list a started host navigation set aside, until a new document commits or the old one stays.
+  let heldForwardedChords = null;
   // Set by an SPA that opens `browser-open-tab` requests as new tabs; an older
   // SPA would drop them, so modifier-clicks navigate in place until declared.
   let openTabSupported = false;
@@ -258,9 +321,7 @@ function createBrowserViewRegistry({
         return { action: "deny" };
       }
       if (entry.navigationPolicyEnforced) {
-        const verdict = isAgentNavigationAllowed(url, {
-          allowLocalhost: allowsLocalhost(entry.agentContext),
-        });
+        const verdict = isAgentNavigationAllowed(url, localhostPolicy(entry.agentContext));
         if (!verdict.ok) {
           sendToRenderer("browser-nav-blocked", {
             conversationId: entry.conversationId,
@@ -285,10 +346,11 @@ function createBrowserViewRegistry({
   }
 
   // Right-click menu for the child view — the shell window's own menu covers
-  // only the shell webContents, so without one a pane link can be neither
-  // opened externally nor copied. "Open Link in Browser" is user-chosen, so
-  // shell.openExternal is safe here (unlike the page-initiated path above).
-  // Items are plain data; the host (main.js) builds the actual Electron Menu.
+  // only the shell webContents, so without one a pane link or image can be
+  // neither opened externally nor copied. "Open Link in Browser" is
+  // user-chosen, so shell.openExternal is safe here (unlike the page-initiated
+  // path above). Items are plain data; the host (main.js) builds the actual
+  // Electron Menu.
   function attachViewContextMenu(entry) {
     const wc = entry.view && entry.view.webContents;
     if (!wc || typeof wc.on !== "function") return;
@@ -308,6 +370,10 @@ function createBrowserViewRegistry({
           click: () => copyTextToClipboard(params.linkURL),
         });
       }
+      if (params.mediaType === "image" && params.hasImageContents) {
+        if (items.length > 0) items.push({ type: "separator" });
+        items.push({ label: "Copy Image", click: () => wc.copyImageAt(params.x, params.y) });
+      }
       if (typeof params.selectionText === "string" && params.selectionText.trim() !== "") {
         if (items.length > 0) items.push({ type: "separator" });
         items.push({ label: "Copy", click: () => wc.copy() });
@@ -323,9 +389,7 @@ function createBrowserViewRegistry({
     if (!wc || typeof wc.on !== "function") return;
     const guard = (event, targetUrl) => {
       if (!entry.navigationPolicyEnforced) return;
-      const verdict = isAgentNavigationAllowed(targetUrl, {
-        allowLocalhost: allowsLocalhost(entry.agentContext),
-      });
+      const verdict = isAgentNavigationAllowed(targetUrl, localhostPolicy(entry.agentContext));
       if (!verdict.ok) {
         try {
           event.preventDefault();
@@ -394,6 +458,38 @@ function createBrowserViewRegistry({
     return { ok: true };
   }
 
+  // During a host navigation an update waits with the held list: the old renderer that sent it
+  // may stay, and a replacement document asks for its own keys.
+  function setForwardedChords(chords) {
+    const chordList = normalizeForwardedChords(chords);
+    if (heldForwardedChords !== null) heldForwardedChords = chordList;
+    else forwardedChords = chordList;
+    return { ok: true, count: chordList.length };
+  }
+
+  // A navigation may replace the renderer with a bundle that never asks, so pages keep their
+  // keys until it ends; a navigation that supersedes another keeps the list already held.
+  function holdForwardedChords() {
+    if (heldForwardedChords === null) heldForwardedChords = forwardedChords;
+    forwardedChords = [];
+  }
+
+  // The navigation ended: `restore` when the old renderer stayed, so its keys work again.
+  function releaseForwardedChords(restore) {
+    if (heldForwardedChords === null) return;
+    if (restore) forwardedChords = heldForwardedChords;
+    heldForwardedChords = null;
+  }
+
+  // Hand the renderer's app chords to it, focused, so ⌘K acts as if the page weren't there.
+  function forwardAppChord(event, input) {
+    if (!matchesForwardedChord(forwardedChords, input, platform)) return false;
+    event.preventDefault();
+    focusHost();
+    sendToRenderer("browser-forwarded-input", forwardedKeydown(input));
+    return true;
+  }
+
   function attachRecentSessionInput(entry) {
     // Another view taking keys for the page (the design tools' overlay) forwards them too.
     entry.forwardRecentSessionInput = (wc) => forwardRecentSessionInputFrom(entry, wc);
@@ -403,9 +499,10 @@ function createBrowserViewRegistry({
   function forwardRecentSessionInputFrom(entry, wc) {
     if (!wc || typeof wc.on !== "function") return;
     wc.on("before-input-event", (event, input) => {
-      if (!recentSessionSwitchSupported) return;
       // An agent's key presses are for the page, never the shell.
       if (agentInputInFlight(wc)) return;
+      if (forwardAppChord(event, input)) return;
+      if (!recentSessionSwitchSupported) return;
       const type =
         input && input.type === "keyDown"
           ? "keydown"
@@ -441,9 +538,14 @@ function createBrowserViewRegistry({
     });
   }
 
-  function checkAgentNavigationWithPolicy(url, { allowLocalhost, partition }) {
+  function checkAgentNavigationWithPolicy(
+    url,
+    { allowLocalhost, refusedLoopbackPorts, ownAddresses: own, partition },
+  ) {
     return checkAgentNavigation(url, {
       allowLocalhost,
+      refusedLoopbackPorts,
+      ownAddresses: own,
       resolveHost: (hostname) => resolveHost(hostname, partition),
     });
   }
@@ -451,7 +553,7 @@ function createBrowserViewRegistry({
   // The IPC first hop uses the same partition resolver as network preflight.
   function checkAgentNavigationFor(conversationId, url, agentContext) {
     return checkAgentNavigationWithPolicy(url, {
-      allowLocalhost: allowsLocalhost(agentContext),
+      ...localhostPolicy(agentContext),
       partition: agentPartition(partitionScope, conversationId),
     });
   }
@@ -481,7 +583,7 @@ function createBrowserViewRegistry({
     if (entry) {
       return entry.navigationPolicyEnforced
         ? {
-            allowLocalhost: allowsLocalhost(entry.agentContext),
+            ...localhostPolicy(entry.agentContext),
             conversationId: entry.conversationId,
             partition: partition ?? agentPartition(partitionScope, entry.conversationId),
           }
@@ -493,12 +595,15 @@ function createBrowserViewRegistry({
     const owners = [...entries.values()].filter(
       (owner) => agentPartition(partitionScope, owner.conversationId) === partition,
     );
+    const allowLocalhost =
+      owners.length > 0 &&
+      owners.every(
+        (owner) => owner.navigationPolicyEnforced && allowsLocalhost(owner.agentContext),
+      );
     return {
-      allowLocalhost:
-        owners.length > 0 &&
-        owners.every(
-          (owner) => owner.navigationPolicyEnforced && allowsLocalhost(owner.agentContext),
-        ),
+      allowLocalhost,
+      refusedLoopbackPorts: allowLocalhost ? refusedLoopbackPortsLookup : undefined,
+      ownAddresses: ownAddressesView,
       partition,
     };
   }
@@ -534,11 +639,13 @@ function createBrowserViewRegistry({
 
   // Cache hits can omit the connected IP, so guarded HTTP requests bypass
   // cache reads with no-cache while preserving the page's existing directives.
-  function agentRequestHeaders({ webContentsId, requestHeaders }, partition) {
+  // Requests to loopback names also carry the agent-browser marker.
+  function agentRequestHeaders({ webContentsId, requestHeaders, url }, partition) {
     if (!requestPolicyFor(webContentsId, partition)) return {};
     const headers = {};
     const directives = new Map(); // lowercased → as sent, keeping e.g. no-store
     for (const [name, value] of Object.entries(requestHeaders ?? {})) {
+      if (name.toLowerCase() === AGENT_BROWSER_MARKER_HEADER.toLowerCase()) continue;
       if (name.toLowerCase() !== "cache-control") {
         headers[name] = value;
         continue;
@@ -551,7 +658,9 @@ function createBrowserViewRegistry({
       }
     }
     if (!directives.has("no-cache")) directives.set("no-cache", "no-cache");
-    return { requestHeaders: { ...headers, "Cache-Control": [...directives.values()].join(", ") } };
+    headers["Cache-Control"] = [...directives.values()].join(", ");
+    if (isLoopbackRequestUrl(url)) headers[AGENT_BROWSER_MARKER_HEADER] = "1";
+    return { requestHeaders: headers };
   }
 
   // Chromium pins `*.localhost` to loopback, so only a proxy could send it
@@ -621,9 +730,7 @@ function createBrowserViewRegistry({
     }
     // Validate before creating a view.
     if (opts && opts.agent && url) {
-      const verdict = isAgentNavigationAllowed(url, {
-        allowLocalhost: allowsLocalhost(opts.agentContext),
-      });
+      const verdict = isAgentNavigationAllowed(url, localhostPolicy(opts.agentContext));
       if (!verdict.ok) {
         return { ok: false, error: verdict.error };
       }
@@ -640,13 +747,12 @@ function createBrowserViewRegistry({
     // Only attach immediately when this is the active conversation; otherwise
     // create-detached and let `setActive(conversationId)` attach on user switch.
     if (created && activeConversationId === conversationId) {
+      applyActiveVisibility();
       try {
         attachToHost(entry.view);
       } catch {
         /* host gone */
       }
-      // Honor a live overlay suppression on a just-created active view.
-      applyActiveVisibility();
     }
     // Signal the renderer a view now exists. On a fresh conversation the view is
     // created detached (no host-active-changed fires), so without this the pane
@@ -725,13 +831,13 @@ function createBrowserViewRegistry({
       }
     }
     activeConversationId = conversationId;
+    // Restore a retained view, or keep it hidden under a live overlay.
+    applyActiveVisibility();
     try {
       attachToHost(next.view);
     } catch {
       /* host gone */
     }
-    // A view attaching while an overlay is open must stay hidden (sticky flag).
-    applyActiveVisibility();
     next.boundsController.resync();
     sendToRenderer("browser-host-active-changed", { conversationId });
     return { ok: true };
@@ -806,6 +912,9 @@ function createBrowserViewRegistry({
     setSuppressed,
     cancelRecentSessionSwitch,
     setRecentSessionSwitchSupported,
+    setForwardedChords,
+    holdForwardedChords,
+    releaseForwardedChords,
     setOpenTabSupported,
     close,
     closeAll,

@@ -39,9 +39,13 @@ export function visitsEqual(left: Visit, right: Visit): boolean {
   return (
     left.tabId === right.tabId &&
     samePlace(left.place, right.place) &&
+    // A link names the list either way; only the visit says whether it was asked for.
+    chosenList(left.place) === chosenList(right.place) &&
     entriesEqual(left.entry, right.entry)
   );
 }
+
+const chosenList = (place: WorkspacePlace) => place.kind === "pulls" && place.chosen === true;
 
 /**
  * Append `visit` after the cursor, dropping Forward. Recording the visit the

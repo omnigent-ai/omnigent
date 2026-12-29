@@ -79,9 +79,15 @@ and a changed file is flagged.
 - `canvas`: Open a conversation beside Canvas, click its composer PR link, then
   open Changes.
 
-The Changes tab is the same on every entry. Its toolbar holds the find button,
-the thread navigation buttons, the filter button when the file list is hidden,
-and the progress row. The toolbar appears once the list has files or an unresolved
+The Changes tab is the same on every entry. Its toolbar holds the find button
+(with `pull_requests_v2` on there's none, and Ctrl/Cmd+F opens find, as in a
+session's diff review), the thread navigation buttons, the filter button when the file list is hidden,
+and the progress row. With `pull_requests_v2` on and the review under 440 px wide,
+the filter button and the view toggles move into **Diff options** (the sliders
+button), which lists the filters first and lights up while one of its filters,
+toggles or line wrapping is on; ⌘K's **Filter changed files** opens it. Its filters include
+**Show viewed files**, which ⌘K offers as the **Viewed files** setting (see
+`changes-viewed-filter` in [the pull request page](./pull-request-page.md)). The toolbar appears once the list has files or an unresolved
 conversation exists. The viewed controls need a pinned list and a fetched diff that
 reports the same head as that list (see the gotchas). While the two heads differ
 during a refresh, the Viewed checkboxes, the progress row, Hide viewed and the changed-files

@@ -35,6 +35,8 @@ when the credentials file is absent — see ``ambient._claude_login_detected``.)
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import json
 import logging
@@ -43,11 +45,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
+from urllib.parse import urlparse
 
 from packaging.version import InvalidVersion, Version
 
@@ -63,6 +68,10 @@ from omnigent.harnesses.opencode_native.client import (
 )
 from omnigent.inner import _proc
 from omnigent.inner._proc import run_isolated
+from omnigent.onboarding.codex_auth_readiness import (
+    effective_codex_model_provider,
+    effective_custom_provider_table,
+)
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
 
 _logger = logging.getLogger(__name__)
@@ -189,6 +198,76 @@ _HERMES_INSTALL_HINT = "curl -fsSL https://hermes-agent.nousresearch.com/install
 DEVIN_KEY = "devin"
 
 _DEVIN_INSTALL_HINT = "curl -fsSL https://cli.devin.ai/install.sh | bash"
+
+# Genie Code CLI (``genie``) signs in by running the binary itself: its
+# onboarding picks a Databricks CLI profile and writes the provider to
+# ``~/.genie/config.toml``. Ships via a shell installer; no npm package.
+GENIE_KEY = "genie"
+
+_GENIE_INSTALL_HINT = (
+    "curl -fsSL https://github.com/databricks/genie-code-cli/releases/latest/download/install.sh"
+    " | bash"
+)
+
+
+def _genie_config() -> dict[str, Any]:
+    """Read ``$GENIE_HOME/config.toml`` (default ``~/.genie``); ``{}`` when unreadable."""
+    import tomllib
+
+    home = Path(os.environ.get("GENIE_HOME") or Path.home() / ".genie")
+    try:
+        return tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def genie_onboarded() -> bool:
+    """Whether Genie Code CLI's onboarding wrote a provider to its config.
+
+    Genie has no sign-in status command; onboarding records the chosen
+    workspace as ``model_provider`` in ``$GENIE_HOME/config.toml`` (default
+    ``~/.genie``), and a headless genie has no workspace to call without it.
+    Never raises.
+
+    :returns: ``True`` when the config names a model provider, directly or
+        through its active profile.
+    """
+    return effective_codex_model_provider(_genie_config()) is not None
+
+
+def genie_workspace() -> tuple[str | None, str | None]:
+    """Return the workspace host and Databricks CLI profile genie's onboarding chose.
+
+    Reads the provider the active profile selects, as genie does, and never
+    returns credentials embedded in the URL.
+
+    :returns: ``(host, profile)``, e.g. ``("https://workspace.example.com",
+        "DEFAULT")``; either is ``None`` when the config doesn't name it or
+        its URL is malformed.
+    """
+    effective = effective_custom_provider_table(_genie_config())
+    if effective is None:
+        return None, None
+    _, provider = effective
+    base_url = provider.get("base_url")
+    host = None
+    if isinstance(base_url, str):
+        try:
+            parsed = urlparse(base_url)
+        except ValueError:
+            parsed = None
+        # Drop any "user:password@" so it can't be printed.
+        netloc = parsed.netloc.rpartition("@")[2] if parsed else ""
+        host = f"{parsed.scheme}://{netloc}" if parsed and netloc else None
+    auth = provider.get("auth")
+    args = auth.get("args") if isinstance(auth, dict) else None
+    profile = None
+    if isinstance(args, list) and "--profile" in args:
+        index = args.index("--profile") + 1
+        if index < len(args) and isinstance(args[index], str):
+            profile = args[index]
+    return host, profile
+
 
 # Anthropic recommends its native installer over ``npm install -g``: it writes
 # to a user-writable ``~/.local/bin`` and self-updates, so it sidesteps the
@@ -356,6 +435,15 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         install_command=("bash", "-c", _DEVIN_INSTALL_HINT),
         auth_hint="run `devin auth login` (Omnigent stores no Devin credential)",
     ),
+    GENIE_KEY: HarnessInstallSpec(
+        "Genie",
+        "genie",
+        package=None,
+        login_args=(),
+        install_hint=_GENIE_INSTALL_HINT,
+        install_command=("bash", "-c", _GENIE_INSTALL_HINT),
+        auth_hint="run `genie` and finish its sign-in (Omnigent stores no Genie credential)",
+    ),
 }
 
 
@@ -427,6 +515,7 @@ _HARNESS_NAME_TO_KEY: dict[str, str] = {
     # gates on the same binary through the catalog.
     "devin-native": DEVIN_KEY,
     "native-devin": DEVIN_KEY,
+    GENIE_KEY: GENIE_KEY,
 }
 
 
@@ -743,6 +832,71 @@ def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessIn
     return spec
 
 
+# The version-range probes of one launch, keyed by binary signature: the version,
+# or None when ``--version`` failed to start, exited nonzero or printed no version.
+# A timeout removes the entry. Set only inside :func:`launch_probe_scope`.
+_LAUNCH_VERSION_PROBES: contextvars.ContextVar[dict[tuple[str, int, int], str | None] | None] = (
+    contextvars.ContextVar("launch_version_probes", default=None)
+)
+
+
+@contextlib.contextmanager
+def launch_probe_scope() -> Iterator[None]:
+    """Record a launch's CLI version probes for :func:`harness_cli_unusable_reason`.
+
+    ``asyncio.to_thread`` copies the context, so a probe in a worker thread the
+    launch starts is recorded here. Probes run elsewhere, such as the host's
+    background readiness checks, aren't, so a refusal never names their outcome.
+    """
+    token = _LAUNCH_VERSION_PROBES.set({})
+    try:
+        yield
+    finally:
+        _LAUNCH_VERSION_PROBES.reset(token)
+
+
+def harness_cli_unusable_reason(harness: str) -> str | None:
+    """Why the CLI *harness* needs can't be used, for a launch refusal.
+
+    Names the two causes :func:`missing_harness_cli` rejects a CLI for: the binary
+    isn't found, or its version is outside the supported range. It reads the
+    outcome of this launch's readiness probe of the same binary, recorded by
+    :func:`launch_probe_scope`, and never runs ``--version`` itself, so the
+    refusal isn't held past the launch deadline. A CLI whose probe timed out, or
+    that this launch didn't probe, gets no reason: its version is unknown rather
+    than wrong.
+
+    :param harness: An executor harness identifier or alias, e.g.
+        ``"claude-native"`` or ``"devin"``.
+    :returns: E.g. ``"claude was not found"`` or ``"claude 1.0.3 is outside the
+        supported range >=2.1.0"``; ``None`` when the harness needs no CLI, the
+        CLI is usable, or its version is unknown, so the refusal has another cause.
+    """
+    from omnigent.harness_aliases import canonicalize_harness
+
+    # An alias (``devin`` → ``devin-native``) needs the same CLI as its canonical id.
+    harness = canonicalize_harness(harness) or harness
+    spec = required_cli_for_harness(harness)
+    key = _all_harness_name_to_key().get(harness)
+    if spec is None or key is None:
+        return None
+    binary = harness_cli_binary(key)
+    if binary is None:
+        return f"{spec.binary} was not found"
+    if spec.min_version is None and spec.max_version_exclusive is None:
+        return None
+    sig = _binary_signature(binary)
+    probes = _LAUNCH_VERSION_PROBES.get()
+    if sig is None or probes is None or sig not in probes:
+        return None
+    version = probes[sig]
+    if version is None:
+        return f"{spec.binary} --version failed or printed no usable version"
+    if _version_in_range(spec, version):
+        return None
+    return f"{spec.binary} {version} is outside the supported range {_version_range_str(spec)}"
+
+
 def harness_setup_hint(harness: str | None) -> str:
     """Return actionable remediation when *harness* can't launch on a machine.
 
@@ -846,7 +1000,7 @@ READINESS_CLI_PROBE_TIMEOUT_S = 10.0
 # Cache successful probes to limit subprocess churn during readiness checks.
 # Launchers can delegate to an updated executable without changing themselves.
 _VERSION_PROBE_CACHE: dict[tuple[str, int, int], tuple[str, float]] = {}
-_LOGIN_PROBE_CACHE: dict[tuple[str, str], float] = {}
+_LOGIN_PROBE_CACHE: dict[tuple[str, str] | tuple[str, str, str], float] = {}
 _PROBE_CACHE_LOCK = threading.Lock()
 # ponytail: a 60s TTL bounds staleness without tracking launcher dependencies.
 _VERSION_PROBE_CACHE_TTL_S = 60.0
@@ -920,7 +1074,26 @@ def _harness_cli_version_satisfies(
     """
     if spec.min_version is None and spec.max_version_exclusive is None:
         return True
-    version = _harness_cli_version_string(spec, binary, timeout, raise_on_timeout=raise_on_timeout)
+    probes = _LAUNCH_VERSION_PROBES.get()
+    sig = _binary_signature(binary) if probes is not None else None
+    try:
+        version = _harness_cli_version_string(spec, binary, timeout, raise_on_timeout=True)
+    except subprocess.TimeoutExpired:
+        if probes is not None and sig is not None:
+            probes.pop(sig, None)
+        if raise_on_timeout:
+            raise
+        return False
+    if probes is not None and sig is not None:
+        probes[sig] = version
+    return _version_in_range(spec, version)
+
+
+def _version_in_range(spec: HarnessInstallSpec, version: str | None) -> bool:
+    """Whether *version*, from ``--version``, is inside *spec*'s declared range.
+
+    :param version: The parsed version, e.g. ``"2.1.0"``; ``None`` is never in range.
+    """
     if version is None:
         return False
     if spec == _HARNESS_INSTALL[OPENCODE_KEY] and opencode_version_check_skipped():
@@ -977,15 +1150,15 @@ def harness_install_spec(key: str) -> HarnessInstallSpec | None:
 
 
 def harness_cli_binary(key: str) -> str | None:
-    """Resolve the CLI selected for an install key, including Pi's path override."""
+    """Resolve the CLI selected for an install key, including Pi's and Genie's path overrides."""
     spec = harness_install_spec(key)
     if spec is None:
         return None
     command = spec.binary
-    if key == PI_KEY:
+    if key in (PI_KEY, GENIE_KEY):
         from omnigent.harness_startup_config import resolve_harness_path
 
-        command = resolve_harness_path("pi") or command
+        command = resolve_harness_path("pi" if key == PI_KEY else "genie") or command
     return resolve_cli_binary(command)
 
 
@@ -1405,7 +1578,9 @@ def install_harness_cli(key: str) -> bool:
     return try_install_harness_cli(key).installed
 
 
-def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S) -> bool:
+def harness_cli_logged_in(
+    key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S, *, isolated_agy: bool = False
+) -> bool:
     """Return whether the harness CLI itself reports a usable login.
 
     Asks the CLI's own status command (``claude auth status`` /
@@ -1424,7 +1599,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     (``0`` only when logged in) and stdout is never parsed.
 
     Positive verdicts are cached for :data:`_LOGIN_PROBE_CACHE_TTL_S`
-    seconds per ``(key, binary)`` so readiness refreshes don't exec the
+    seconds per family, binary and login scope so readiness refreshes don't exec the
     vendor CLI on every pass; negative verdicts are never cached, and
     :func:`harness_logout` invalidates the key's entries.
 
@@ -1432,6 +1607,8 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
         ``"openai"`` (Codex), or ``"gemini"`` (Antigravity, via ``agy models``).
     :param timeout: Seconds to wait for the status subprocess, e.g. ``10.0`` on
         the readiness path where a hung CLI must not stall the refresh.
+    :param isolated_agy: Check the native session's isolated Gemini login separately
+        from the user's default CLI login.
     :returns: ``True`` when the CLI reports a usable login; ``False`` when the
         key has no status command, the CLI binary is missing, the status
         process failed to spawn, or the CLI reports no login.
@@ -1452,20 +1629,33 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     # are sticky, and the readiness loop re-probing a logged-in CLI every
     # refresh is the ambient storm. Negatives always re-probe so a login
     # made a moment ago is seen immediately.
-    cache_key = (key, binary)
+    isolated_agy = isolated_agy and key == GEMINI_FAMILY
+    cache_key = (key, binary, "isolated") if isolated_agy else (key, binary)
     with _PROBE_CACHE_LOCK:
         if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
             return True
     try:
-        result = run_isolated(
-            [binary, *spec.status_args],
-            timeout=timeout,
-            # Concurrent probes must not change or restore a shared terminal's input mode.
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            cwd=probe_cwd,
-        )
+        with contextlib.ExitStack() as stack:
+            argv = [binary, *spec.status_args]
+            if isolated_agy:
+                from omnigent.harnesses.antigravity_native.bridge import seed_agy_login
+
+                gemini_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                try:
+                    home = Path.home()
+                except RuntimeError:
+                    return False
+                seed_agy_login(home, gemini_dir)
+                argv.insert(1, f"--gemini_dir={gemini_dir}")
+            result = run_isolated(
+                argv,
+                timeout=timeout,
+                # Concurrent probes must not change or restore a shared terminal's input mode.
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                cwd=probe_cwd,
+            )
     except (OSError, subprocess.TimeoutExpired):
         return False
     # Dispatch is explicit per spec: a harness that publishes a JSON status
@@ -1513,11 +1703,21 @@ def harness_login(key: str) -> bool:
     spec = harness_install_spec(key)
     if spec is None or spec.login_args is None:
         return False
-    binary = resolve_cli_binary(spec.binary) if key == GEMINI_FAMILY else shutil.which(spec.binary)
+    if key == GENIE_KEY:
+        binary = harness_cli_binary(key)
+    else:
+        binary = (
+            resolve_cli_binary(spec.binary) if key == GEMINI_FAMILY else shutil.which(spec.binary)
+        )
     if binary is None:
         return False
-    argv_binary = binary if key == GEMINI_FAMILY else spec.binary
-    if harness_cli_logged_in(key):
+    argv_binary = binary if key in (GEMINI_FAMILY, GENIE_KEY) else spec.binary
+
+    def _logged_in() -> bool:
+        # Genie has no status command; its onboarding writes the provider instead.
+        return genie_onboarded() if key == GENIE_KEY else harness_cli_logged_in(key)
+
+    if _logged_in():
         return True
     try:
         # Open /dev/tty explicitly so the child process sees a real TTY even
@@ -1533,19 +1733,31 @@ def harness_login(key: str) -> bool:
             except OSError:
                 tty_fd = None
         argv = [argv_binary, *spec.login_args]
+        # Genie's onboarding opens a session in its cwd and asks to trust that
+        # folder; an empty folder keeps sign-in from trusting wherever setup ran.
+        cwd_dir = tempfile.TemporaryDirectory() if key == GENIE_KEY else None
         try:
+            cwd = cwd_dir.name if cwd_dir is not None else None
             if tty_fd is not None:
                 subprocess.run(
-                    argv, check=False, timeout=600, stdin=tty_fd, stdout=tty_fd, stderr=tty_fd
+                    argv,
+                    check=False,
+                    timeout=600,
+                    stdin=tty_fd,
+                    stdout=tty_fd,
+                    stderr=tty_fd,
+                    cwd=cwd,
                 )
             else:
-                subprocess.run(argv, check=False, timeout=600)
+                subprocess.run(argv, check=False, timeout=600, cwd=cwd)
         finally:
             if tty_fd is not None:
                 os.close(tty_fd)
+            if cwd_dir is not None:
+                cwd_dir.cleanup()
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return harness_cli_logged_in(key)
+    return _logged_in()
 
 
 def harness_logout(key: str) -> bool:

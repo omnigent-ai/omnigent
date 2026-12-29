@@ -23,10 +23,17 @@ turn) via the tab strip's "+" → Shell menu, mirroring
 
 from __future__ import annotations
 
+import io
+import json
 import re
+import time
+from collections.abc import Callable
 
-from playwright.sync_api import Page, expect
+import pytest
+from PIL import Image
+from playwright.sync_api import Locator, Page, WebSocket, expect
 
+from tests.e2e_ui._quick_pick_palette import enable_quick_pick_palette, run_palette_command
 from tests.e2e_ui.conftest import open_right_rail
 
 TERMINAL_THEME_KEY = "omnigent:terminal-theme"
@@ -157,3 +164,208 @@ def test_terminal_theme_control_defaults_and_persists(page: Page, live_server: s
     expect(page.get_by_role("radiogroup", name="Terminal theme")).to_be_visible(timeout=30_000)
     expect(page.get_by_test_id("terminal-theme-light")).to_have_attribute("aria-checked", "true")
     assert _stored_terminal_theme(page) == "light", "the terminal theme did not survive a reload"
+
+
+# A warm custom theme, with a tint for each appearance, as Settings → Appearance saves it.
+_CUSTOM_THEME = {
+    "basePalette": "omni",
+    "accent": "#c2410c",
+    "darkAccent": "#fb923c",
+    "tint": "#e9dcc3",
+    "darkTint": "#1c1914",
+    "contrast": 50,
+    "translucentSidebar": False,
+}
+
+
+def _theme_background(page: Page) -> tuple[int, int, int]:
+    """The theme's background color in the app's appearance, as the browser resolves it."""
+    rgb = page.evaluate(
+        """() => {
+          const probe = document.createElement("div");
+          probe.style.backgroundColor = getComputedStyle(document.documentElement)
+            .getPropertyValue("--background").trim();
+          document.body.append(probe);
+          const color = getComputedStyle(probe).backgroundColor;
+          probe.remove();
+          return color.match(/\\d+/g).slice(0, 3).map(Number);
+        }"""
+    )
+    return (rgb[0], rgb[1], rgb[2])
+
+
+def _painted(page: Page, x: float, y: float) -> tuple[int, int, int]:
+    """The color most of a small square of the screen at (x, y) shows."""
+    png = page.screenshot(clip={"x": x, "y": y, "width": 12, "height": 12})
+    with Image.open(io.BytesIO(png)) as image:
+        rgb = image.convert("RGB")
+        colors = rgb.getcolors(rgb.width * rgb.height) or []
+    _count, (red, green, blue) = max(colors)
+    return (red, green, blue)
+
+
+def _expect_terminal_background(
+    terminal: Locator, expected: Callable[[], tuple[int, int, int]], what: str
+) -> None:
+    """Both the terminal's padding and xterm's screen show the ``expected()`` background.
+
+    xterm paints on a canvas, so the check reads the screen: an empty corner of xterm's
+    screen, and the padding around it.
+    """
+    page = terminal.page
+    screen = terminal.locator(".xterm-screen")
+    last: dict[str, object] = {}
+    for _ in range(50):
+        want = expected()
+        screen_box = screen.bounding_box()
+        terminal_box = terminal.bounding_box()
+        if screen_box is None or terminal_box is None:
+            # xterm lays its screen out a moment after the attach connects.
+            last = {"want": want, "laid_out": False}
+            page.wait_for_timeout(100)
+            continue
+        last = {
+            "want": want,
+            "xterm": _painted(
+                page,
+                screen_box["x"] + screen_box["width"] - 30,
+                screen_box["y"] + screen_box["height"] - 30,
+            ),
+            "padding": _painted(
+                page,
+                terminal_box["x"] + terminal_box["width"] - 12,
+                terminal_box["y"] + terminal_box["height"] - 12,
+            ),
+        }
+        if last["xterm"] == want and last["padding"] == want:
+            return
+        page.wait_for_timeout(100)
+    raise AssertionError(f"the terminal doesn't show {what}: {last}")
+
+
+def _expect_terminal_on_the_theme_background(terminal: Locator) -> None:
+    _expect_terminal_background(
+        terminal, lambda: _theme_background(terminal.page), "the theme's background"
+    )
+
+
+def _pick_theme(page: Page, name: str) -> None:
+    """Choose a theme from ⌘K's Select theme…, from the chat: a focused shell takes Control+K."""
+    page.get_by_placeholder("Send a message…").focus()
+    run_palette_command(page, "select theme", "Select theme…")
+    theme_input = page.get_by_role("combobox", name="Select theme")
+    expect(theme_input).to_be_focused(timeout=10_000)
+    theme_input.fill(name)
+    page.keyboard.press("Enter")
+    expect(theme_input).to_have_count(0)
+
+
+# The fixed terminal backgrounds each appearance keeps with ``terminal_theme_colors`` off.
+_FIXED_BACKGROUNDS = {"light": (255, 255, 255), "dark": (10, 10, 10)}
+
+
+def _open_terminal_on_a_custom_theme(
+    page: Page, base_url: str, session_id: str, appearance: str, *features: str
+) -> tuple[Locator, list[WebSocket]]:
+    """Open a tabs-sidebar terminal under the custom theme, with ``features`` also reported on.
+
+    Returns the connected terminal and each terminal attach the page opens, the agent's own
+    included, to tell a re-theme from a reconnect: xterm draws on a canvas, so the shell's text
+    can't be read back from the page.
+    """
+    enable_quick_pick_palette(page, "workspace_sidebar_v2", *features)
+    stored = {
+        "omnigent:pinned-workspace-tabs": "[]",
+        APP_THEME_KEY: appearance,
+        "omnigent:ui-theme-palette": json.dumps("custom"),
+        "omnigent:custom-theme": json.dumps(_CUSTOM_THEME),
+    }
+    page.add_init_script(
+        f"for (const [key, value] of Object.entries({json.dumps(stored)})) "
+        "window.localStorage.setItem(key, value);"
+    )
+    attaches: list[WebSocket] = []
+    page.on("websocket", lambda socket: "/attach" in socket.url and attaches.append(socket))
+    page.goto(f"{base_url}/c/{session_id}")
+    expect(page.locator("html")).to_have_attribute("data-theme", "custom", timeout=30_000)
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    expect(sidebar.get_by_role("combobox", name="Open an app in this tab")).to_be_focused(
+        timeout=10_000
+    )
+    sidebar.get_by_role("option", name=re.compile(r"^Terminal", re.IGNORECASE)).click()
+    terminal = sidebar.get_by_test_id("terminal-view").last
+    expect(terminal).to_have_attribute("data-state", "connected", timeout=60_000)
+    expect(terminal).to_have_attribute("data-terminal-theme", appearance)
+    return terminal, attaches
+
+
+@pytest.mark.parametrize("appearance", ["light", "dark"])
+def test_terminal_keeps_its_fixed_colors_with_terminal_theme_colors_off(
+    page: Page, terminal_session: tuple[str, str], appearance: str
+) -> None:
+    """With ``terminal_theme_colors`` off, a terminal keeps the fixed colors under any theme."""
+    base_url, session_id = terminal_session
+    terminal, _attaches = _open_terminal_on_a_custom_theme(page, base_url, session_id, appearance)
+    fixed = _FIXED_BACKGROUNDS[appearance]
+    # The custom theme's own background differs, so the fixed one isn't the theme's by chance.
+    assert _theme_background(page) != fixed
+    _expect_terminal_background(terminal, lambda: fixed, f"the fixed {appearance} background")
+
+    _pick_theme(page, "nord")
+    expect(page.locator("html")).to_have_attribute("data-theme", "nord")
+    assert _theme_background(page) != fixed
+    _expect_terminal_background(terminal, lambda: fixed, f"the fixed {appearance} background")
+
+
+@pytest.mark.parametrize("appearance", ["light", "dark"])
+def test_terminal_follows_a_custom_theme_and_changes_with_it(
+    page: Page, terminal_session: tuple[str, str], appearance: str
+) -> None:
+    """With ``terminal_theme_colors`` on, a terminal takes a custom theme's colors and follows
+    a theme change live.
+
+    The terminal keeps Match app, so it takes the theme's colors in the app's appearance. Picking
+    another theme from ⌘K re-themes the open terminal without reopening it, and so does picking
+    the custom theme again.
+    """
+    base_url, session_id = terminal_session
+    terminal, attaches = _open_terminal_on_a_custom_theme(
+        page, base_url, session_id, appearance, "terminal_theme_colors"
+    )
+
+    _expect_terminal_on_the_theme_background(terminal)
+    shell_attach = f"/terminals/{terminal.get_attribute('data-terminal-id')}/attach"
+
+    def shell_attaches() -> list[WebSocket]:
+        return [socket for socket in attaches if shell_attach in socket.url]
+
+    # A shell that connected through the relay may move to the direct route a moment later, a
+    # re-dial of its own; the switches start once its attaches have held still for 2 s.
+    connected: list[WebSocket] = []
+    held_since = time.monotonic()
+    deadline = held_since + 30
+    while time.monotonic() < deadline:
+        current = shell_attaches()
+        if current != connected:
+            connected, held_since = current, time.monotonic()
+        elif connected and not connected[-1].is_closed() and time.monotonic() - held_since >= 2:
+            break
+        page.wait_for_timeout(200)
+    else:
+        raise AssertionError(f"the shell's attach never settled: {[s.url for s in connected]}")
+
+    # The open terminal follows a theme change, and the custom theme coming back, on the attach
+    # it already had.
+    _pick_theme(page, "nord")
+    expect(page.locator("html")).to_have_attribute("data-theme", "nord")
+    _expect_terminal_on_the_theme_background(terminal)
+    _pick_theme(page, "custom")
+    expect(page.locator("html")).to_have_attribute("data-theme", "custom")
+    _expect_terminal_on_the_theme_background(terminal)
+    expect(terminal).to_have_attribute("data-state", "connected")
+    # The shell opened no new attach, and the one it uses is still open.
+    assert shell_attaches() == connected, [socket.url for socket in shell_attaches()]
+    assert not connected[-1].is_closed(), "the shell's attach closed during the theme changes"

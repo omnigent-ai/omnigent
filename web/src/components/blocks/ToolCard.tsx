@@ -2,9 +2,15 @@
 // (errors included) with the raw payload one toggle away. Kept light so the
 // assistant's prose reads first; per-tool views plug in through `toolViews.ts`.
 
-import { ChevronRightIcon, CircleSlashIcon, Loader2Icon, XCircleIcon } from "lucide-react";
+import {
+  ChevronRightIcon,
+  CircleSlashIcon,
+  ClockIcon,
+  Loader2Icon,
+  XCircleIcon,
+} from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   CodeBlockActions,
   type CodeColorScheme,
@@ -13,22 +19,26 @@ import {
   CodeBlockContent,
 } from "@/components/ai-elements/code-block";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
-import { useTerminalIsDark } from "@/components/theme/useTerminalIsDark";
+import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { TraceDisclosureTrigger } from "@/components/ai-elements/TraceDisclosureTrigger";
+import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
+import { useInertRef } from "@/hooks/useInertRef";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import type { RenderItem, ToolState } from "@/lib/renderItems";
 import { dropTrailingPartialEscape, showControlCharacters, stripAnsi } from "@/lib/ansi";
 import { type ShellOutputFormat, parseShellToolOutput } from "@/lib/shellToolOutput";
-import { terminalSurfaceStyle } from "@/lib/terminalPalette";
+import { terminalSurfaceProps } from "@/lib/terminalPalette";
 import { toggleCodeBlockWordWrap, useCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
 import { iconForTool } from "@/lib/toolIcon";
 import { mcpServerDisplayName } from "@/lib/mcpServerName";
 import type { LineCounts, ToolCall } from "@/lib/toolResultSummary";
 import {
   type ToolRunCall,
+  toolCallCategory,
   type ToolTitle,
   formatToolRunLabel,
   formatToolTitle,
@@ -40,11 +50,21 @@ import {
   type ParsedToolOutput,
   contentBlockText,
   isRecord,
+  isToolPermissionDenial,
   parseToolOutput,
   toolErrorMessage,
 } from "@/lib/toolValue";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
-import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+import { absoluteWorkspacePath } from "@/lib/composerContext";
+import {
+  useChatLinkWorkspacePaths,
+  useFileViewer,
+  useWorkspacePaths,
+} from "@/shell/FileViewerContext";
+import {
+  FilePathContextMenu,
+  useOutputFilePathMenu,
+} from "@/shell/fileCommands/FilePathContextMenu";
 import {
   DIFF_TONE_CLASS,
   CodePanel,
@@ -104,6 +124,23 @@ export function formatToolDuration(seconds: number): string {
   return `${hours}h ${remainingMinutes}m`;
 }
 
+// Skip Radix's hidden content and style reads until first open; keep it mounted
+// afterward. Radix suppresses the enter animation of a body that mounts open, so
+// the owner's layout effect (after Radix's) clears that suppression before paint.
+function useMountOnFirstOpen() {
+  const [bodyMounted, setBodyMounted] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!bodyMounted) return;
+    const node = bodyRef.current;
+    if (node) {
+      node.style.animationName = "";
+      node.style.transitionDuration = "";
+    }
+  }, [bodyMounted]);
+  return [bodyMounted, (next: boolean) => next && setBodyMounted(true), bodyRef] as const;
+}
+
 interface ToolCardProps {
   /** Display name for the tool. For native tools, this is the friendly label. */
   name: string;
@@ -117,6 +154,9 @@ interface ToolCardProps {
   /** Tool output, or null if not yet available / never produced. */
   output: string | null;
   state: ToolState;
+  explicitlyCancelled?: boolean;
+  livePreview?: boolean;
+  onExpandedChange?: (open: boolean) => void;
   /** Seconds from the page's performance clock when the tool call rendered. */
   startedAt?: number | null;
   /** Completed runtime in seconds. Undefined when historical data lacks timing. */
@@ -129,6 +169,9 @@ export function ToolCard({
   arguments: args,
   output,
   state,
+  explicitlyCancelled = false,
+  livePreview = false,
+  onExpandedChange,
   startedAt,
   duration,
 }: ToolCardProps) {
@@ -142,6 +185,12 @@ export function ToolCard({
     [view, name, args],
   );
   const lineCounts = useMemo(() => view?.lineCounts?.(call) ?? null, [view, call]);
+  const agentRequestStatus = useMemo(() => {
+    if (name !== "Agent" && name !== "Task") return null;
+    if (output === null) return state === "input-available" ? "pending" : null;
+    const error = toolErrorMessage(parseToolOutput(output));
+    return error !== null && isToolPermissionDenial(error) ? "blocked" : null;
+  }, [name, output, state]);
   const elapsedDuration = useElapsedDuration(state === "input-available" ? startedAt : null);
   const displayDuration = duration ?? elapsedDuration;
 
@@ -154,22 +203,41 @@ export function ToolCard({
       : (resolveChatFilePath(title.filePath, root, home)?.path ?? null);
   const onBodyClick = openFile && linkPath ? () => openFile(linkPath) : undefined;
 
+  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
+  const outputPathMenu = useOutputFilePathMenu();
   return (
-    <Collapsible defaultOpen={false} className="group not-prose w-full">
+    <Collapsible
+      defaultOpen={false}
+      onOpenChange={(open) => {
+        handleOpenChange(open);
+        onExpandedChange?.(open);
+      }}
+      className="group not-prose w-full"
+      onContextMenu={outputPathMenu.onContextMenu}
+    >
       <ToolTriggerRow
         title={title}
         displayPath={linkPath}
         name={name}
         nativeToolType={nativeToolType}
         state={state}
+        explicitlyCancelled={explicitlyCancelled}
+        livePreview={livePreview}
         duration={displayDuration}
         lineCounts={lineCounts}
+        agentRequestStatus={agentRequestStatus}
         onBodyClick={onBodyClick}
       />
       {/* The whole body, code panels included, sits on the Interface font's caption step. */}
-      <CollapsibleContent className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
-        <DefaultToolBody call={call} duration={displayDuration} view={view} />
-      </CollapsibleContent>
+      {bodyMounted && (
+        <CollapsibleContent
+          ref={bodyRef}
+          className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
+        >
+          <DefaultToolBody call={call} duration={displayDuration} view={view} />
+        </CollapsibleContent>
+      )}
+      {outputPathMenu.menu}
     </Collapsible>
   );
 }
@@ -184,7 +252,8 @@ function DefaultToolBody({ call, duration, view }: ToolCardBodyProps) {
   if (shellCall === null || view?.Body !== undefined) {
     return <GenericToolBody call={call} duration={duration} view={view} />;
   }
-  const { cwd } = call.args;
+  const cwd =
+    typeof call.args.cwd === "string" && call.args.cwd.length > 0 ? call.args.cwd : call.args.Cwd;
   return (
     <ShellTerminalPanel
       command={shellCall.command}
@@ -207,15 +276,26 @@ type ToolBodyView = "fields" | "raw";
  */
 function GenericToolBody({ call, duration, view: toolView }: ToolCardBodyProps) {
   const { args, output, state } = call;
+  const agentRequest = call.name === "Agent" || call.name === "Task";
   const ViewBody = toolView?.Body;
   const [view, setView] = useState<ToolBodyView>("fields");
   const inputJson = useMemo(() => JSON.stringify(args, null, 2), [args]);
   const hasInput = Object.keys(args).length > 0;
   // A completed call with no output (provider-native tools) has no result to show.
   const hasResult = output !== null || state !== "output-available";
-  const result = <ToolResultView output={output} state={state} duration={duration} />;
+  const result = (
+    <ToolResultView output={output} state={state} duration={duration} agentRequest={agentRequest} />
+  );
   if (ViewBody === undefined && !hasInput && output === null) return result;
-  const gridResult = <ToolResultView output={output} state={state} duration={duration} subgrid />;
+  const gridResult = (
+    <ToolResultView
+      output={output}
+      state={state}
+      duration={duration}
+      agentRequest={agentRequest}
+      subgrid
+    />
+  );
   return (
     <Tabs
       value={view}
@@ -338,11 +418,13 @@ function ToolResultView({
   state,
   duration,
   subgrid = false,
+  agentRequest = false,
 }: {
   output: string | null;
   state: ToolState;
   duration: number | undefined;
   subgrid?: boolean;
+  agentRequest?: boolean;
 }) {
   const presentation = useMemo(
     () => (output === null ? null : presentToolResult(output)),
@@ -352,7 +434,8 @@ function ToolResultView({
   const spanned = (node: ReactNode) =>
     subgrid ? <div className="col-span-2 min-w-0">{node}</div> : node;
   if (presentation === null) {
-    if (state === "input-available") return spanned(<ToolPendingOutput duration={duration} />);
+    if (state === "input-available")
+      return spanned(<ToolPendingOutput duration={duration} agentRequest={agentRequest} />);
     if (state === "output-error" || state === "cancelled" || state === "no-output") {
       return spanned(<EmptyOutputState state={state} />);
     }
@@ -399,56 +482,219 @@ function RawToggleButton({ pressed, onToggle }: { pressed: boolean; onToggle: ()
   );
 }
 
-/**
- * Render the folded (older) part of a contiguous tool run as one muted
- * summary line ("Read 2 files"). Clicking expands to show each tool as
- * its own (also-collapsible) trigger. `BlockRenderer` decides which
- * tools fold here: older tools once the visible tail of the most
- * recent ones has been peeled off.
- */
-export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
-  const label = formatToolRunLabel(tools.map(toolRunCall));
+export function runItemKey(item: RenderItem, index: number): string {
+  return item.kind === "tool" ? `tool:${item.execution.callId}` : `native:${item.itemId ?? index}`;
+}
+
+function RunToolRow({
+  item,
+  livePreview,
+  onExpandedChange,
+}: { item: RenderItem } & Pick<ToolCardProps, "livePreview" | "onExpandedChange">) {
+  if (item.kind === "tool") {
+    return (
+      <ToolCard
+        name={item.execution.name}
+        arguments={item.execution.arguments}
+        output={item.output}
+        state={item.state}
+        explicitlyCancelled={item.explicitlyCancelled}
+        startedAt={item.startedAt}
+        duration={item.duration}
+        livePreview={livePreview}
+        onExpandedChange={onExpandedChange}
+      />
+    );
+  }
+  if (item.kind === "native_tool") {
+    return (
+      <ToolCard
+        name={item.label}
+        nativeToolType={item.toolType}
+        arguments={item.data}
+        output={null}
+        state="output-available"
+        livePreview={livePreview}
+        onExpandedChange={onExpandedChange}
+      />
+    );
+  }
+  return null;
+}
+
+const LIVE_TOOL_HEADINGS = {
+  shell: "Running commands",
+  list: "Listing directories",
+  read: "Reading files",
+  edit: "Editing files",
+  search: "Searching",
+  other: "Using tools",
+};
+
+/** An ordinary tool stretch keeps its inspected row even when a dispatch follows it. */
+export function ToolRun({ tools, live }: { tools: RenderItem[]; live: boolean }) {
+  const [pinnedKey, setPinnedKey] = useState<string | null>(null);
+  const pinnedIndex =
+    pinnedKey === null ? -1 : tools.findIndex((tool, i) => runItemKey(tool, i) === pinnedKey);
+  if (!live && pinnedIndex < 0) return settledToolRows(tools);
+
+  const index = pinnedIndex < 0 ? tools.length - 1 : pinnedIndex;
+  const item = tools[index]!;
+  const history = tools.filter((_, i) => i !== index);
   return (
-    // Named `group/tool-summary` so this collapsible only rotates its
-    // OWN chevron (line 296 in `ToolTriggerRow` uses an unnamed
-    // `group-data-[state=open]:rotate-90` that would otherwise match
-    // any ancestor `.group[data-state=open]` and incorrectly rotate
-    // chevrons of inner tool cards when this outer group is open).
-    <Collapsible defaultOpen={false} className="group/tool-summary not-prose w-full">
-      <CollapsibleTrigger className="flex cursor-pointer items-center gap-1.5 py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-touch-target">
-        <span>{label}</span>
-        <ChevronRightIcon className="size-3.5 shrink-0 transition-transform group-data-[state=open]/tool-summary:rotate-90" />
-      </CollapsibleTrigger>
-      <CollapsibleContent className="mt-1 ml-2 space-y-1 border-l pl-3 pt-1 pb-0 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
-        {tools.map((item) => {
-          if (item.kind === "tool") {
-            return (
-              <ToolCard
-                key={`tool:${item.execution.callId}`}
-                name={item.execution.name}
-                arguments={item.execution.arguments}
-                output={item.output}
-                state={item.state}
-                startedAt={item.startedAt}
-                duration={item.duration}
-              />
-            );
-          }
-          if (item.kind === "native_tool") {
-            return (
-              <ToolCard
-                key={`native:${item.itemId ?? item.label}`}
-                name={item.label}
-                nativeToolType={item.toolType}
-                arguments={item.data}
-                output={null}
-                state="output-available"
-              />
-            );
-          }
-          return null;
-        })}
-      </CollapsibleContent>
+    <div>
+      {live ? (
+        history.length ? (
+          <ToolGroupSummary tools={history} live />
+        ) : (
+          <div className="py-1 text-ui text-muted-foreground">
+            <span className="motion-safe:shimmer">
+              {LIVE_TOOL_HEADINGS[toolCallCategory(toolRunCall(item))]}
+            </span>
+          </div>
+        )
+      ) : (
+        settledToolRows(history)
+      )}
+      <RollingToolRow
+        tools={tools}
+        index={index}
+        livePreview={live && index === tools.length - 1}
+        setPinnedKey={setPinnedKey}
+      />
+    </div>
+  );
+}
+
+/** Completed calls fold together. A running call remains visible until it finishes. */
+function settledToolRows(tools: RenderItem[]): ReactNode[] {
+  const rows: ReactNode[] = [];
+  for (let i = 0; i < tools.length; i += 1) {
+    const item = tools[i]!;
+    const key = runItemKey(item, i);
+    if (item.kind === "tool" && item.state === "input-available") {
+      rows.push(<RunToolRow key={key} item={item} />);
+      continue;
+    }
+    const start = i;
+    while (i + 1 < tools.length) {
+      const next = tools[i + 1]!;
+      if (next.kind === "tool" && next.state === "input-available") break;
+      i += 1;
+    }
+    rows.push(<ToolGroupSummary key={key} tools={tools.slice(start, i + 1)} />);
+  }
+  return rows;
+}
+
+function RollingToolRow({
+  tools,
+  index,
+  livePreview,
+  setPinnedKey,
+}: {
+  tools: RenderItem[];
+  index: number;
+  livePreview: boolean;
+  setPinnedKey: (key: string | null) => void;
+}) {
+  const item = tools[index]!;
+  const currentKey = runItemKey(item, index);
+  const reduceMotion = usePrefersReducedMotion();
+  const inertRef = useInertRef<HTMLDivElement>(true);
+  const [slide, setSlide] = useState<{ current: string; leaving: string | null }>({
+    current: currentKey,
+    leaving: null,
+  });
+  if (slide.current !== currentKey || (reduceMotion && slide.leaving !== null)) {
+    setSlide({ current: currentKey, leaving: reduceMotion ? null : slide.current });
+  }
+  const leaving =
+    slide.leaving !== null && !reduceMotion
+      ? tools.find((tool, i) => runItemKey(tool, i) === slide.leaving)
+      : undefined;
+
+  return (
+    <div className="min-w-0 py-1">
+      <div className={cn("relative", leaving && "overflow-clip")}>
+        {leaving && (
+          <div
+            key={`leaving:${slide.leaving}`}
+            ref={inertRef}
+            aria-hidden="true"
+            className="tool-row-leaving pointer-events-none absolute inset-x-0 top-0"
+          >
+            <RunToolRow item={leaving} livePreview />
+          </div>
+        )}
+        <div
+          key={currentKey}
+          className={leaving ? "tool-row-entering" : undefined}
+          onAnimationEnd={(event) => {
+            if (leaving && event.target === event.currentTarget)
+              setSlide({ current: currentKey, leaving: null });
+          }}
+        >
+          <RunToolRow
+            item={item}
+            livePreview={livePreview}
+            onExpandedChange={(open) => {
+              setPinnedKey(open ? currentKey : null);
+              if (open && leaving) setSlide({ current: currentKey, leaving: null });
+            }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** The header counts the calls available in its disclosure. Parallel calls can still be running. */
+export function ToolGroupSummary({ tools, live = false }: { tools: RenderItem[]; live?: boolean }) {
+  const pending = tools.filter(
+    (item) => item.kind === "tool" && item.state === "input-available",
+  ).length;
+  const cancelled = tools.filter((item) => item.kind === "tool" && item.explicitlyCancelled).length;
+  const completed = tools.filter(
+    (item) =>
+      item.kind !== "tool" || (item.state !== "input-available" && !item.explicitlyCancelled),
+  );
+  const phrases = [
+    completed.length ? formatToolRunLabel(completed.map(toolRunCall)) : "",
+    cancelled ? `cancelled ${cancelled} tool${cancelled === 1 ? "" : "s"}` : "",
+    pending ? `${pending} tool${pending === 1 ? "" : "s"} running` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+  const label = phrases.charAt(0).toUpperCase() + phrases.slice(1);
+  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
+  return (
+    // The named group rotates only the summary chevron when the history opens.
+    <Collapsible
+      defaultOpen={false}
+      onOpenChange={handleOpenChange}
+      className="group/tool-summary not-prose w-full"
+    >
+      <TraceDisclosureTrigger className="mobile-touch-target flex w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-md py-1 text-left text-muted-foreground text-ui outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors">
+        <span className={cn("min-w-0", live && "motion-safe:shimmer")}>{label}</span>
+        <ChevronRightIcon
+          aria-hidden="true"
+          className="size-2.5 shrink-0 group-data-[state=open]/tool-summary:rotate-90 motion-safe:transition-transform"
+        />
+      </TraceDisclosureTrigger>
+      {bodyMounted && (
+        <CollapsibleContent
+          ref={bodyRef}
+          className={cn(
+            "mt-1 min-w-0 space-y-2 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=open]:animate-in",
+            live ? "pb-1" : "mb-1",
+          )}
+        >
+          {tools.map((item, i) => (
+            <RunToolRow key={runItemKey(item, i)} item={item} />
+          ))}
+        </CollapsibleContent>
+      )}
     </Collapsible>
   );
 }
@@ -473,8 +719,11 @@ function ToolTriggerRow({
   name,
   nativeToolType,
   state,
+  explicitlyCancelled,
+  livePreview,
   duration,
   lineCounts,
+  agentRequestStatus,
   onBodyClick,
 }: {
   title: ToolTitle;
@@ -483,8 +732,11 @@ function ToolTriggerRow({
   name: string;
   nativeToolType: string | undefined;
   state: ToolState;
+  explicitlyCancelled: boolean;
+  livePreview: boolean;
   duration: number | undefined;
   lineCounts: LineCounts | null;
+  agentRequestStatus: "pending" | "blocked" | null;
   /** When set, the body text (e.g. file path) is rendered as a clickable link. */
   onBodyClick?: () => void;
 }) {
@@ -492,14 +744,23 @@ function ToolTriggerRow({
     title.verb && title.body ? `${title.verb} ${title.body}` : (title.verb ?? title.body);
   const tooltip = title.toolName === undefined ? label : `${label} (${title.toolName})`;
   return (
-    <CollapsibleTrigger
+    <TraceDisclosureTrigger
       title={tooltip}
-      className="block w-full cursor-pointer py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-app:flex mobile-touch-target mobile-app:flex-col mobile-app:justify-center"
+      className="mobile-touch-target flex min-h-6 w-full min-w-0 cursor-pointer items-center rounded-md py-0.5 text-left text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors"
     >
-      <span className="flex w-full items-center gap-1.5">
-        <StatusIcon name={name} nativeToolType={nativeToolType} state={state} />
+      <span className="flex w-fit max-w-full min-w-0 items-center gap-1.5">
+        {agentRequestStatus === "pending" ? (
+          <ClockIcon className="size-3.5 shrink-0" />
+        ) : (
+          <StatusIcon
+            name={name}
+            nativeToolType={nativeToolType}
+            livePreview={livePreview}
+            state={agentRequestStatus === "blocked" ? "output-error" : state}
+          />
+        )}
         {/* Only the title truncates, so the counts beside it stay visible. */}
-        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span className="flex min-w-0 items-center gap-1.5">
           <span
             className={cn(
               "min-w-0 truncate",
@@ -507,7 +768,7 @@ function ToolTriggerRow({
             )}
           >
             {title.verb !== null && (
-              <span className="font-medium text-foreground mobile-app:shrink-0">{title.verb}</span>
+              <span className="font-medium mobile-app:shrink-0">{title.verb}</span>
             )}
             {title.verb !== null && title.body.length > 0 && " "}
             <ToolTitleBody title={title} displayPath={displayPath} onBodyClick={onBodyClick} />
@@ -522,12 +783,35 @@ function ToolTriggerRow({
             {mcpServerDisplayName(title.server)}
           </Badge>
         )}
-        {duration !== undefined && (
-          <span className="shrink-0 tabular-nums opacity-70">{formatToolDuration(duration)}</span>
+        {agentRequestStatus !== null && (
+          <span
+            className={cn(
+              "shrink-0 text-sm",
+              agentRequestStatus === "blocked" && "text-destructive",
+            )}
+          >
+            {agentRequestStatus === "pending" ? "Request pending" : "Launch blocked"}
+          </span>
         )}
-        <ChevronRightIcon className="size-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
+        {explicitlyCancelled && <span className="shrink-0 text-sm">cancelled</span>}
+        {duration !== undefined && (
+          <span
+            className="shrink-0 text-sm text-muted-foreground tabular-nums"
+            title={
+              agentRequestStatus !== null
+                ? "Time spent on the request, including approval"
+                : undefined
+            }
+          >
+            {formatToolDuration(duration)}
+          </span>
+        )}
+        <ChevronRightIcon
+          aria-hidden="true"
+          className="size-3.5 shrink-0 group-data-[state=open]:rotate-90 motion-safe:transition-transform"
+        />
       </span>
-    </CollapsibleTrigger>
+    </TraceDisclosureTrigger>
   );
 }
 
@@ -556,9 +840,10 @@ function ToolTitleBody({
   displayPath: string | null;
   onBodyClick?: () => void;
 }) {
+  // Copies against the pending root too, like a chat link, while the environment loads.
+  const { root } = useChatLinkWorkspacePaths();
   if (title.isShellCommand === true) return <ShellCommandLine command={title.body} />;
-  if (!onBodyClick) return displayPath ?? title.body;
-  return (
+  const body = onBodyClick ? (
     // Use <span role="link"> instead of <button> to avoid nesting
     // interactive elements — CollapsibleTrigger already renders as
     // a <button>, and nested buttons are invalid HTML.
@@ -580,6 +865,20 @@ function ToolTitleBody({
     >
       <span className="mobile-app:truncate">{displayPath ?? title.body}</span>
     </span>
+  ) : (
+    <span>{displayPath ?? title.body}</span>
+  );
+  if (title.filePath === undefined) return body;
+  return (
+    <FilePathContextMenu
+      copyPath={
+        displayPath === null
+          ? title.filePath
+          : (absoluteWorkspacePath(displayPath, root) ?? displayPath)
+      }
+    >
+      {body}
+    </FilePathContextMenu>
   );
 }
 
@@ -630,7 +929,7 @@ function ShellTerminalPanel({
   const wrap = useCodeBlockWordWrap();
   const [showRaw, setShowRaw] = useState(false);
   const inputJson = useMemo(() => JSON.stringify(args, null, 2), [args]);
-  const terminalIsDark = useTerminalIsDark();
+  const { isDark: terminalIsDark, colors: terminalColors } = useTerminalSurfaceColors();
   const appIsDark = useResolvedThemeMode() === "dark";
   // The terminal theme setting can pin the scheme the app is not in; repaint
   // just this block then, and otherwise keep the app's own palette.
@@ -668,7 +967,9 @@ function ShellTerminalPanel({
         data-testid="shell-tool-terminal"
         data-terminal-theme={terminalIsDark ? "dark" : "light"}
         className="@container/shell"
-        style={pinnedScheme === undefined ? undefined : terminalSurfaceStyle(terminalIsDark)}
+        {...(pinnedScheme === undefined
+          ? {}
+          : terminalSurfaceProps(terminalColors, terminalIsDark))}
       >
         {cwd !== null && (
           // On a narrow card the folder takes its own line and the actions wrap below
@@ -778,7 +1079,7 @@ function ShellStatus({
   if (state === "input-available") {
     status = (
       <span className="flex items-center gap-1.5 text-muted-foreground">
-        <Loader2Icon className="size-3 animate-spin text-info" />
+        <Loader2Icon className="size-3 animate-spin" />
         running
       </span>
     );
@@ -802,23 +1103,22 @@ function ShellStatus({
 
 /**
  * Icon shown at the start of a tool-call row. The transient states
- * (running / errored / cancelled) take priority so the user sees an
- * unambiguous progress signal; once the tool has completed cleanly we
- * fall back to a category icon picked from the tool name.
+ * take priority. In a live preview the spinner also marks the group
+ * as active between calls, including calls that finish in one frame.
  */
 function StatusIcon({
   name,
   nativeToolType,
   state,
+  livePreview,
 }: {
   name: string;
   nativeToolType: string | undefined;
   state: ToolState;
+  livePreview: boolean;
 }): ReactNode {
-  if (state === "input-available") {
-    // Slightly larger and tinted so the running indicator is the one
-    // thing in the row that actively draws the eye.
-    return <Loader2Icon className="size-3.5 shrink-0 animate-spin text-info" />;
+  if (state === "input-available" || (livePreview && state === "output-available")) {
+    return <Loader2Icon className="size-3.5 shrink-0 animate-spin" />;
   }
   if (state === "output-error") {
     return <XCircleIcon className="size-3.5 shrink-0 text-destructive" />;
@@ -831,11 +1131,28 @@ function StatusIcon({
   return <Icon className="size-3.5 shrink-0" />;
 }
 
-function ToolPendingOutput({ duration }: { duration: number | undefined }) {
+function ToolPendingOutput({
+  duration,
+  agentRequest = false,
+}: {
+  duration: number | undefined;
+  agentRequest?: boolean;
+}) {
+  if (agentRequest) {
+    return (
+      <div className="rounded-md border border-dashed bg-muted/30 p-3 text-muted-foreground text-ui">
+        <p>Waiting for the agent request to finish.</p>
+        <p className="mt-1">
+          This can include approval or sub-agent work. Check the Agents sidebar for agents that have
+          started.
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="rounded-md border border-dashed bg-muted/30 p-3">
       <div className="flex items-center gap-2 text-muted-foreground text-ui">
-        <Loader2Icon className="size-4 animate-spin text-info" />
+        <Loader2Icon className="size-4 animate-spin" />
         <span>
           Waiting for output
           {duration !== undefined ? ` for ${formatToolDuration(duration)}` : ""}

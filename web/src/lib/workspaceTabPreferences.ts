@@ -9,6 +9,30 @@ import {
 const STORAGE_KEY = "omnigent:default-workspace-tab";
 export const PINNED_WORKSPACE_TABS_STORAGE_KEY = "omnigent:pinned-workspace-tabs";
 
+const preferenceListeners = new Set<() => void>();
+
+/** Called after either preference changes, here or in another window. */
+export function subscribeWorkspaceTabPreferences(listener: () => void): () => void {
+  preferenceListeners.add(listener);
+  return () => {
+    preferenceListeners.delete(listener);
+  };
+}
+
+/** Tell subscribers about a same-window write, such as a settings import. */
+export function notifyWorkspaceTabPreferencesChanged(): void {
+  for (const listener of [...preferenceListeners]) listener();
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    const key = event.key;
+    if (key === null || key === STORAGE_KEY || key === PINNED_WORKSPACE_TABS_STORAGE_KEY) {
+      notifyWorkspaceTabPreferencesChanged();
+    }
+  });
+}
+
 export const defaultWorkspaceTabs = ["files", "changes", "github", "subagents", "tasks"] as const;
 export type DefaultWorkspaceTab = (typeof defaultWorkspaceTabs)[number];
 
@@ -50,14 +74,27 @@ export function writeDefaultWorkspaceTab(value: DefaultWorkspaceTab): void {
     } else {
       window.localStorage.setItem(STORAGE_KEY, normalized);
     }
-    if (normalized !== previous) resetSessionWorkspaceTabSelections();
+    if (normalized !== previous) {
+      resetSessionWorkspaceTabSelections();
+      notifyWorkspaceTabPreferencesChanged();
+    }
   } catch {
     // localStorage quota or access errors shouldn't break settings.
   }
 }
 
-/** Built-in pages stay pinned unless the user chooses otherwise on this device. */
-export function readPinnedWorkspaceTabs(): DefaultWorkspaceTab[] {
+/** The classic panel and the tabs sidebar share the pins but not their default. */
+export type WorkspaceTabsLayout = "classic" | "tabs";
+
+/** Pins before the user chooses: every page in the classic panel, none in the tabs sidebar. */
+function unsetPinnedWorkspaceTabs(layout: WorkspaceTabsLayout): DefaultWorkspaceTab[] {
+  return layout === "tabs" ? [] : [...defaultWorkspaceTabs];
+}
+
+/** The pages pinned on this device, or `layout`'s default until the user chooses. */
+export function readPinnedWorkspaceTabs(
+  layout: WorkspaceTabsLayout = "classic",
+): DefaultWorkspaceTab[] {
   try {
     const raw = window.localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
     if (raw !== null) {
@@ -69,27 +106,46 @@ export function readPinnedWorkspaceTabs(): DefaultWorkspaceTab[] {
   } catch {
     // Missing or inaccessible storage keeps the product defaults.
   }
-  return [...defaultWorkspaceTabs];
+  return unsetPinnedWorkspaceTabs(layout);
 }
 
-export function writePinnedWorkspaceTabs(tabs: readonly DefaultWorkspaceTab[]): void {
+/**
+ * Store the choice even when it matches a default, so it never reads as unset. Sessions
+ * lose only the pages that were pinned in `layout`, the layout the user changed it from.
+ */
+export function writePinnedWorkspaceTabs(
+  tabs: readonly DefaultWorkspaceTab[],
+  layout: WorkspaceTabsLayout = "classic",
+): void {
   try {
     const next = defaultWorkspaceTabs.filter((tab) => tabs.includes(tab));
-    const previous = readPinnedWorkspaceTabs();
-    if (next.length === defaultWorkspaceTabs.length) {
-      window.localStorage.removeItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(PINNED_WORKSPACE_TABS_STORAGE_KEY, JSON.stringify(next));
-    }
+    const previous = readPinnedWorkspaceTabs(layout);
+    window.localStorage.setItem(PINNED_WORKSPACE_TABS_STORAGE_KEY, JSON.stringify(next));
     unpinSessionWorkspaceTabs(previous.filter((tab) => !next.includes(tab)));
+    notifyWorkspaceTabPreferencesChanged();
+  } catch {
+    // Storage failures must not break settings.
+  }
+}
+
+/** Forget the choice, so each layout shows its default pins again, as seen in `layout`. */
+export function resetPinnedWorkspaceTabs(layout: WorkspaceTabsLayout = "classic"): void {
+  try {
+    const previous = readPinnedWorkspaceTabs(layout);
+    window.localStorage.removeItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
+    const next = readPinnedWorkspaceTabs(layout);
+    unpinSessionWorkspaceTabs(previous.filter((tab) => !next.includes(tab)));
+    notifyWorkspaceTabPreferencesChanged();
   } catch {
     // Storage failures must not break settings.
   }
 }
 
 /** Unpinned pages only open after an explicit selection or deep link. */
-export function readInitialWorkspaceTab(): DefaultWorkspaceTab | null {
-  const pinned = readPinnedWorkspaceTabs();
+export function readInitialWorkspaceTab(
+  layout: WorkspaceTabsLayout = "classic",
+): DefaultWorkspaceTab | null {
+  const pinned = readPinnedWorkspaceTabs(layout);
   const preferred = readDefaultWorkspaceTab();
   return pinned.includes(preferred) ? preferred : (pinned[0] ?? null);
 }

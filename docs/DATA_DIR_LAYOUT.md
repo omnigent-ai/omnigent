@@ -55,11 +55,12 @@ directly instead of going through `data_dir()`.
 | `logs/` | Process logs split by role: `cli/`, `host/`, `runner/`, `server/`. | `logs_root()` / `process_log_dir()` in `omnigent/process_logging.py` |
 | `artifacts/` | Stored artifacts, one directory per artifact ID; paired with `chat.db`. | `omnigent/chat.py`, `omnigent/host/local_server.py` |
 | `attachments/` | Native harness attachment copies, grouped by an opaque session cache key. The original uploads remain in the server's configured artifact store. | `attachment_cache_dir()` in `omnigent/inner/native_attachments.py` |
+| `omnigent-terminal-files/` | Files sent to an unsandboxed terminal from another computer, when the `terminal_file_upload` flag is on: `<terminal instance>/<random drop id>/<filename>`, owner-only (dirs `0700`, files `0600`). A sandboxed terminal's files go under its own private directory instead. Removed when the terminal closes or exits, and by an hourly sweep once a terminal is gone or 24 hours after its last file. | `omnigent/terminals/file_staging.py` |
 | `runners/` | Runner identity: `runner_id` (stable per-machine id), created by `identity.py`. Also holds per-runner workspace subdirs — `runner_<id>/` and, for token-bound remote `run --server` runners, `runner_token_<hash>/` — each with a `pending-tokens/` dir; those are created by the host/runner launch path, not `identity.py`. | `omnigent/runner/identity.py` (`runner_id`) |
 | `daemons/` | Daemon lifecycle registry, one JSON record per target. | `daemon_registry_dir()` in `omnigent/host/daemon_lifecycle.py` |
 | `session-env/` | Transient owner-only files carrying the variables a launching CLI forwarded with `OMNIGENT_SESSION_ENV_PASSTHROUGH`. Each is keyed by the session and a per-launch handoff ID; only the launch request carrying that ID consumes it. A file older than five minutes is never consumed and is deleted by the next launch that sweeps the directory, not on a timer. Not used on Windows. | `omnigent/host/session_env.py` |
 | `crashes/` | Crash reports, `crash-<timestamp>.md`. | `omnigent/crash_handler.py` |
-| `cache/` | Derived caches: `model-catalogs/` (per-harness model lists) and `codex-model-probe/` **†**. | `omnigent/models/model_catalog_store.py`, `omnigent/harnesses/codex_native/app_server.py` |
+| `cache/` | Derived caches: `model-catalogs/` (per-harness model lists) and `codex-model-probe/`. | `omnigent/models/model_catalog_store.py`, `omnigent/harnesses/codex_native/app_server.py` |
 | `models/` **†** | Downloaded models, e.g. `dictation/asr` and `dictation/punct`. | `omnigent/server/dictation.py` |
 | `agents/` **†** | User-level agent directory (`_GLOBAL_AGENTS_DIR`). | `omnigent/cli.py` |
 | `profiles/` | cProfile output when CLI profiling is enabled. | `omnigent/cli.py` |
@@ -133,10 +134,9 @@ for filename-based limits and their scope.
 
 Native TUI harnesses keep resumable session state in these roots:
 `claude-native/` and `opencode-native/` via `data_dir()`, `codex-native/`
-**†** via `bridge_root()` (pinned to `~/.omnigent`), and `pi-native/` **†**
-and `antigravity-native/` **†** (also pinned to `~/.omnigent`).
-The Codex bridge root is producer-owned and is not relocated by
-`OMNIGENT_DATA_DIR` or `OMNIGENT_CONFIG_HOME`.
+via `bridge_root()`, `pi-native/` and `antigravity-native/`. The OpenCode,
+Codex, Pi and Antigravity roots read `OMNIGENT_DATA_DIR` once, when their
+bridge module is imported.
 
 Each Codex-native session directory also contains a private `codex-home/` with
 its `sessions/` and `archived_sessions/` rollout JSONL. Local session import
@@ -154,6 +154,11 @@ prefixed digest is used when one is already present), holding e.g.
 `codex-native/` additionally holds `process-registry.json` (+ `.lock`) and
 `process-owners/`, tracking spawned CLI processes
 (`omnigent/harnesses/codex_native/process_registry.py`).
+`opencode-native-processes/` holds the same files for runner-owned
+`opencode serve` processes, so host maintenance can stop servers left by a
+killed runner (`omnigent/harnesses/opencode_native/process_registry.py`). It
+sits outside `opencode-native/` because bridge-directory pruning must never
+remove a live owner lock.
 
 Not every native harness lives here: `qwen-native`, `hermes-native`, and
 `cursor-native` root their per-session bridge dirs in the system temp

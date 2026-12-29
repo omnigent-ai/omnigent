@@ -148,6 +148,46 @@ describe("resolveIdentity", () => {
   });
 });
 
+describe("getIdentityStatus", () => {
+  it("is unknown until a probe settles", async () => {
+    const { getIdentityStatus } = await import("./identity");
+    expect(getIdentityStatus()).toEqual({ kind: "unknown" });
+  });
+
+  it.each<[string, () => void, unknown]>([
+    [
+      "a signed-in answer",
+      () => fetchMock.mockResolvedValueOnce(mockJsonResponse({ user_id: "alice" })),
+      { kind: "signedIn", userId: "alice" },
+    ],
+    [
+      "a 401",
+      () => fetchMock.mockResolvedValueOnce(mockJsonResponse({}, { ok: false, status: 401 })),
+      { kind: "signedOut" },
+    ],
+    [
+      "another refusal, such as a server without the route",
+      () => fetchMock.mockResolvedValueOnce(mockJsonResponse({}, { ok: false, status: 404 })),
+      { kind: "signedOut" },
+    ],
+    [
+      "a gateway 503",
+      () => fetchMock.mockResolvedValueOnce(mockJsonResponse({}, { ok: false, status: 503 })),
+      { kind: "unreachable" },
+    ],
+    [
+      "a network error",
+      () => fetchMock.mockRejectedValueOnce(new Error("network")),
+      { kind: "unreachable" },
+    ],
+  ])("records %s", async (_label, answer, expected) => {
+    answer();
+    const { getIdentityStatus, resolveIdentity } = await import("./identity");
+    await resolveIdentity();
+    expect(getIdentityStatus()).toEqual(expected);
+  });
+});
+
 describe("resolveIdentity transient failures", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -452,6 +492,18 @@ describe("authenticatedFetch", () => {
     expect(headers.get("X-Forwarded-Email")).toBe("alice");
   });
 
+  it("advertises the comment permission level on every request", async () => {
+    // Servers report level 5 as read unless the client asks for it.
+    const { authenticatedFetch } = await import("./identity");
+
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({}));
+    await authenticatedFetch("/v1/sessions", { headers: { Accept: "application/json" } });
+
+    const headers = new Headers((fetchMock.mock.calls[0][1] as RequestInit).headers);
+    expect(headers.get("X-Omnigent-Permission-Levels")).toBe("comment");
+    expect(headers.get("Accept")).toBe("application/json");
+  });
+
   it("does NOT inject the header when identity is unresolved", async () => {
     // Before `resolveIdentity()` runs, the cache is null. We must not
     // send `X-Forwarded-Email: null` (which the server would reject in
@@ -598,6 +650,111 @@ describe("authenticatedFetch", () => {
       const [, init, options] = fetchMock.mock.calls[0] as [string, RequestInit, unknown];
       expect(new Headers(init.headers).get("X-Databricks-Omnigent-Slice-Key")).toBe(key);
       expect(options).toEqual({ unkeyed: keyless });
+    });
+
+    // A host demoted to keyless whose keyless request still comes back
+    // wrong_replica (e.g. it re-registered keyed after an upgrade): the request
+    // is valid, just misrouted, so it is re-sent once WITH the key.
+    function wrongReplica(): Response {
+      return {
+        ok: false,
+        status: 400,
+        statusText: "Bad Request",
+        json: async () => ({ error: { code: "wrong_replica", message: "Wrong replica." } }),
+        clone: function () {
+          return this;
+        },
+      } as unknown as Response;
+    }
+
+    async function importWithDemotedHost() {
+      const clearHostKeyless = vi.fn();
+      const markHostKeyless = vi.fn();
+      vi.doMock("./sessionHost", () => ({
+        getSessionHost: vi.fn(() => null),
+        setSessionHost: vi.fn(),
+        isHostKeyless: vi.fn((hostId: string) => hostId === "host_target"),
+        markHostKeyless,
+        clearHostKeyless,
+        modalHostId: vi.fn(() => "host_modal"),
+        resolveModalHost: vi.fn(),
+        isModalHostResolved: vi.fn(() => true),
+      }));
+      vi.doMock("./host", () => ({
+        getOmnigentHostConfig: vi.fn(() => ({ fetcher: () => fetch })),
+        hostFetch: fetchMock,
+        isDatabricksWorkspace: vi.fn(() => true),
+        isHostRoutingEnabled: vi.fn(() => true),
+      }));
+      const { authenticatedFetch } = await import("./identity");
+      const response = await authenticatedFetch("/v1/imports/local/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host_id: "host_target", source: "all", limit: 5 }),
+      });
+      const keys = fetchMock.mock.calls.map((call) =>
+        new Headers((call[1] as RequestInit).headers).get("X-Databricks-Omnigent-Slice-Key"),
+      );
+      return { response, keys, clearHostKeyless, markHostKeyless };
+    }
+
+    it("re-sends a keyless wrong_replica once with the routing key", async () => {
+      fetchMock.mockResolvedValueOnce(wrongReplica());
+      fetchMock.mockResolvedValueOnce(mockJsonResponse({}));
+
+      const { response, keys, clearHostKeyless, markHostKeyless } = await importWithDemotedHost();
+
+      // Keyless first (the host was demoted), then exactly one keyed re-send.
+      expect(keys).toEqual([null, "host_target"]);
+      expect(response.status).toBe(200);
+      // The demotion is cleared so later requests key from the start.
+      expect(clearHostKeyless).toHaveBeenCalledExactlyOnceWith("host_target");
+      expect(markHostKeyless).not.toHaveBeenCalled();
+    });
+
+    it("returns the keyed re-send's wrong_replica as-is (no third attempt)", async () => {
+      fetchMock.mockResolvedValueOnce(wrongReplica());
+      fetchMock.mockResolvedValueOnce(wrongReplica());
+
+      const { response, keys } = await importWithDemotedHost();
+
+      expect(keys).toEqual([null, "host_target"]);
+      expect(response.status).toBe(400);
+    });
+
+    it("does not re-send keyed after a keyed→keyless re-address also misses", async () => {
+      // The keyed attempt already failed, so a keyless miss must not loop back.
+      vi.doMock("./sessionHost", () => ({
+        getSessionHost: vi.fn(() => null),
+        setSessionHost: vi.fn(),
+        isHostKeyless: vi.fn(() => false),
+        markHostKeyless: vi.fn(),
+        clearHostKeyless: vi.fn(),
+        modalHostId: vi.fn(() => "host_modal"),
+        resolveModalHost: vi.fn(),
+        isModalHostResolved: vi.fn(() => true),
+      }));
+      vi.doMock("./host", () => ({
+        getOmnigentHostConfig: vi.fn(() => ({ fetcher: () => fetch })),
+        hostFetch: fetchMock,
+        isDatabricksWorkspace: vi.fn(() => true),
+        isHostRoutingEnabled: vi.fn(() => true),
+      }));
+      fetchMock.mockResolvedValueOnce(wrongReplica());
+      fetchMock.mockResolvedValueOnce(wrongReplica());
+      const { authenticatedFetch } = await import("./identity");
+
+      const response = await authenticatedFetch("/v1/imports/local/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host_id: "host_target", source: "all", limit: 5 }),
+      });
+
+      const keys = fetchMock.mock.calls.map((call) =>
+        new Headers((call[1] as RequestInit).headers).get("X-Databricks-Omnigent-Slice-Key"),
+      );
+      expect(keys).toEqual(["host_target", null]);
+      expect(response.status).toBe(400);
     });
 
     it("stamps the slice-key header in standalone dev against a workspace", async () => {
@@ -763,6 +920,8 @@ describe("authenticatedFetch", () => {
 
     it.each([
       "/v1/sessions?limit=50",
+      "/v1/sessions?project_id=proj_1",
+      "/v1/projects/proj_1",
       "/health?session_ids=a",
       "/v1/sessions/projects",
       "/v1/sessions/orchestrated",
@@ -793,6 +952,15 @@ describe("authenticatedFetch", () => {
       expect(resolve).not.toHaveBeenCalled();
     });
 
+    it("keys Factory settings by project in a workspace", async () => {
+      vi.stubEnv("VITE_DATABRICKS_WORKSPACE", "true");
+      const { getFactorySettings } = await import("./factoryApi");
+      fetchMock.mockResolvedValueOnce(mockJsonResponse({}));
+      await getFactorySettings("proj_1");
+      const headers = new Headers(fetchMock.mock.calls[0][1].headers);
+      expect(headers.get("X-Databricks-Omnigent-Slice-Key")).toBe("proj_1");
+    });
+
     it("keys project reads and discovery-publishing writes by the modal host", async () => {
       vi.doUnmock("./sessionHost");
       const { resolveModalHost, setSessionHost } = await import("./sessionHost");
@@ -810,7 +978,10 @@ describe("authenticatedFetch", () => {
       // These writes publish projects_changed / session_added on their replica,
       // which only the updates stream keyed by the same modal host receives.
       await authenticatedFetch("/v1/sessions/projects");
-      await authenticatedFetch("/v1/projects/proj_1", { method: "PATCH", body: "{}" });
+      await authenticatedFetch("/v1/projects/proj_1", {
+        method: "PATCH",
+        body: JSON.stringify({ config: { host_id: "host_project", icon: "folder" } }),
+      });
       await authenticatedFetch("/v1/scheduled-tasks/task_1/run", { method: "POST" });
       await authenticatedFetch("/v1/scheduled-tasks", { method: "POST", body: "{}" });
       // A task edit or create naming a connected host is validated on that host's replica.
@@ -823,6 +994,23 @@ describe("authenticatedFetch", () => {
         new Headers((init as RequestInit).headers).get("X-Databricks-Omnigent-Slice-Key"),
       );
       expect(keys).toEqual(["host_modal", "host_modal", "host_modal", "host_modal", "host_task"]);
+
+      const project = "/v1/projects/proj_1";
+      const requests = [
+        ["GET", "/factory", "proj_1"],
+        ["POST", "/tickets/ticket_1/comments", "proj_1"],
+        ["PATCH", "/factory/session-defaults", "host_modal"],
+        ["PUT", "/factory/identities/role_1/placement", "host_modal"],
+        ["POST", "/identities/role_1/session", "host_modal"],
+      ];
+      await Promise.all(
+        requests.map(([method, path]) => authenticatedFetch(project + path, { method })),
+      );
+      for (const [, path, expected] of requests) {
+        const init = fetchMock.mock.calls.find(([url]) => url === project + path)?.[1];
+        const headers = new Headers(init?.headers);
+        expect(headers.get("X-Databricks-Omnigent-Slice-Key"), path).toBe(expected);
+      }
     });
 
     it("keys a session sub-path with an unknown host by the client key", async () => {

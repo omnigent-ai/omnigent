@@ -2,7 +2,7 @@
 // review's) registers here, and the shortcut goes to the one the user is working in.
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
-import { matchesShortcut } from "@/shell/workspaceTabs/workspaceSidebarShortcuts";
+import { matchesShortcut } from "@/lib/shortcuts/registry";
 import { isFocusInDialogOrMenu, isMacPlatform } from "./hotkeys";
 import { isFocusInFindBar } from "./findBarFocus";
 
@@ -82,6 +82,14 @@ export function routeFind(request: FindRequest = {}): FindRoute {
   }
   const fallback = fallbackSurface();
   return { target: fallback, handled: fallback !== null || component !== null };
+}
+
+/**
+ * Whether a registered component's find is where the user is working. A find that keeps its own
+ * ⌘F listener (the file viewer's) leaves the key to it, whichever listener runs first.
+ */
+export function isComponentFindActive(): boolean {
+  return surfaces.some((surface) => !surface.fallback && surface.isActive());
 }
 
 /** The surface a find request goes to: the newest active one, else the fallback. */

@@ -610,6 +610,19 @@ class SandboxLifecycle(ABC):
         """
         raise self._capability_error("attach to an existing sandbox")
 
+    def prepare_connect(self, sandbox_id: str) -> None:
+        """
+        Make an existing sandbox ready for ``connect``'s remote commands.
+
+        ``connect`` calls this before it edits the host name or starts
+        ``omnigent host``. Providers whose sandboxes stop on their own start
+        them here; the default does nothing.
+
+        :param sandbox_id: The sandbox ``connect`` targets.
+        :raises click.ClickException: If the sandbox cannot be made ready.
+        """
+        del sandbox_id
+
     def keep_alive(self, sandbox_id: str) -> bool | None:
         """
         Keep the sandbox from being reclaimed while it is still in use,
@@ -764,12 +777,21 @@ class SandboxLifecycle(ABC):
         """
         raise self._capability_error("resume a stopped sandbox")
 
+    def reports_status(self, sandbox_id: str) -> bool:
+        """Whether this sandbox has a status hook; override for mixed handle types."""
+        return type(self).is_running is not SandboxLifecycle.is_running
+
     def is_running(self, sandbox_id: str) -> bool | None:
         """
         Return whether the provider reports this sandbox as running.
 
-        Optional capability: ``None`` means the launcher cannot cheaply answer
-        and callers should preserve their existing liveness behavior.
+        When :meth:`reports_status` is false for this sandbox, automatic host
+        wakes retain their existing resume behavior.
+        For resumes that restart the host process, coordination defers automatic
+        recovery when a supported lookup returns ``None`` or raises. ``True``
+        leaves the sandbox running, and ``False`` permits a restart. Automatic
+        wakes therefore do not repair a dead host process inside a running sandbox. Explicit repair
+        and host-preserving resumes retain their existing behavior.
 
         :param sandbox_id: The sandbox to inspect, e.g. ``"sb-a1b2c3"``.
         :returns: ``True`` when running, ``False`` when not running, or ``None``
@@ -1149,6 +1171,11 @@ class SandboxHostLauncher(SandboxLifecycle):
         """
 
 
+_PREPARE_WORKSPACE_COMMAND: str = (
+    '[ -z "$HOME" ] || mkdir -p "$HOME/workspace" && printf %s "$HOME"'
+)
+
+
 class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
     """
     Default exec-model host launcher for providers that exec into a running
@@ -1204,8 +1231,8 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         """
         Start ``omnigent host`` in the sandbox and return the workspace path.
 
-        The default is the EXEC model: probe ``$HOME``, create
-        ``<HOME>/workspace``, clone each requested repo into it (via
+        The default is the EXEC model: resolve ``$HOME`` and create
+        ``<HOME>/workspace`` (one command), clone each requested repo into it (via
         :meth:`materialize_workspace`), merge any *host_config* into
         ``~/.omnigent/config.yaml``, and start the host detached
         (``setsid``-backgrounded, identity + token in the process
@@ -1263,14 +1290,15 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
                     f"sandbox provider '{self.provider}' does not support "
                     "sandbox.git_clone options"
                 )
-        home = self.run(sandbox_id, 'printf %s "$HOME"').stdout.strip()
+        # One round trip resolves $HOME and creates the workspace; an empty
+        # $HOME creates nothing and is reported below.
+        home = self.run(sandbox_id, _PREPARE_WORKSPACE_COMMAND).stdout.strip()
         if not home:
             raise click.ClickException(
                 f"could not resolve $HOME inside sandbox '{sandbox_id}' — "
                 "the configured image must provide a usable shell environment"
             )
         workspace = f"{home}/workspace"
-        self.run(sandbox_id, f"mkdir -p {shlex.quote(workspace)}")
         if repos:
             if on_stage is not None:
                 on_stage("cloning")

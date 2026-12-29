@@ -21,6 +21,7 @@ import type {
 import { BlockStream } from "./blockStream";
 import type { StreamEvent } from "./events";
 import { parseEvent } from "./sse";
+import { itemsToBlocks } from "./itemsToBlocks";
 import type { Response } from "./types";
 
 function makeResponse(opts?: {
@@ -44,6 +45,28 @@ function reduce(events: StreamEvent[], opts?: { textFlushThreshold?: number }): 
 function blockTypes(blocks: AnyBlock[]): string[] {
   return blocks.map((b) => b.type);
 }
+
+describe("cancelled tool result", () => {
+  it("preserves cancellation through live events and history", () => {
+    const item = {
+      id: "output_1",
+      type: "function_call_output" as const,
+      status: "completed",
+      response_id: "resp_1",
+      call_id: "call_1",
+      output: "Interrupted",
+      cancelled: true,
+    };
+    const event = parseEvent("response.output_item.done", { item });
+    expect(event?.type).toBe("tool_result");
+    const live = reduce([event!]);
+    const history = itemsToBlocks([item]);
+    expect(live.find((block) => block.type === "tool_result")).toMatchObject({ cancelled: true });
+    expect(history.find((block) => block.type === "tool_result")).toMatchObject({
+      cancelled: true,
+    });
+  });
+});
 
 describe("BlockStream — response_start", () => {
   it("populates conversationId from response.created", () => {
@@ -532,6 +555,12 @@ describe("BlockStream — reasoning", () => {
     const types = blockTypes(blocks);
     expect(types).toContain("reasoning_chunk");
     expect(types).not.toContain("reasoning_block");
+    // The store tags this section's opener with the persisted item, matching on its
+    // response, so the opener must name that response and carry no item id yet.
+    expect(blocks.find((b) => b.type === "reasoning_start")?.ctx).toMatchObject({
+      responseId: "resp_1",
+      itemId: null,
+    });
   });
 
   it("reasoning_done while a streamed section is open closes it without re-rendering", () => {
@@ -558,6 +587,12 @@ describe("BlockStream — reasoning", () => {
     expect(types).not.toContain("reasoning_block");
     const chunks = blocks.filter((b): b is ReasoningChunk => b.type === "reasoning_chunk");
     expect(chunks.map((c) => c.text).join("")).toContain("thinking hard");
+    // The store tags this section's opener with the persisted item, matching on its
+    // response, so the opener must name that response and carry no item id yet.
+    expect(blocks.find((b) => b.type === "reasoning_start")?.ctx).toMatchObject({
+      responseId: "resp_1",
+      itemId: null,
+    });
   });
 
   it("interleaved text→reasoning→text closes each text section (no orphan, no concatenation)", () => {
@@ -1498,6 +1533,28 @@ describe("BlockStream — terminal lifecycles", () => {
     });
   });
 
+  it("a refused Claude message keeps its specific headline, not the generic agent one", () => {
+    const failure = parseEvent("response.failed", {
+      source: "harness",
+      response: {
+        status: "failed",
+        model: "claude-native-ui",
+        error: {
+          code: "claude_prompt_pending",
+          message: "Answer the pending Claude question or permission request before sending.",
+        },
+      },
+    });
+    expect(failure).not.toBeNull();
+    const blocks = reduce([
+      { type: "response_created", response: makeResponse({ model: "claude-native-ui" }) },
+      failure!,
+    ]);
+    const error = blocks.find((block) => block.type === "error");
+    expect(error).toMatchObject({ code: "claude_prompt_pending", source: "harness" });
+    expect(error?.title).toBeUndefined();
+  });
+
   it("failure without error does not emit ErrorBlock", () => {
     const blocks = reduce([
       { type: "response_created", response: makeResponse() },
@@ -1593,7 +1650,7 @@ describe("BlockStream — status events", () => {
     }
   });
 
-  it("retry event → RetryBlock with attempt/max/delay fields", () => {
+  it("retry event → RetryBlock with attempt/max/delay, tool and error fields", () => {
     const blocks = reduce([
       { type: "response_created", response: makeResponse() },
       {
@@ -1615,7 +1672,32 @@ describe("BlockStream — status events", () => {
       expect(retry.attempt).toBe(2);
       expect(retry.maxAttempts).toBe(5);
       expect(retry.delaySeconds).toBe(1.5);
+      expect(retry.toolName).toBe("web_search");
+      expect(retry.errorCode).toBe("transient");
+      expect(retry.errorMessage).toBe("rate limited");
     }
+  });
+
+  it("retry event without a tool or error leaves those RetryBlock fields absent", () => {
+    const blocks = reduce([
+      { type: "response_created", response: makeResponse() },
+      {
+        type: "retry",
+        source: "llm",
+        toolName: null,
+        attempt: 2,
+        maxAttempts: 3,
+        delaySeconds: 1,
+        error: { code: "", message: "" },
+      },
+      { type: "response_completed", response: makeResponse() },
+    ]);
+
+    const retry = blocks.find((b) => b.type === "retry");
+    expect(retry).toBeDefined();
+    expect(retry).not.toHaveProperty("toolName");
+    expect(retry).not.toHaveProperty("errorCode");
+    expect(retry).not.toHaveProperty("errorMessage");
   });
 
   it("compaction_in_progress event → CompactionInProgressBlock (spinner)", () => {
@@ -1939,6 +2021,21 @@ describe("BlockStream — interrupt (Stop) finalizes in-flight content", () => {
     expect(dones[0]!.ctx.responseId).toBe("resp_1");
   });
 
+  it("leaves the newer turn's live text open for a stop that names an older turn", () => {
+    const blocks = reduce([
+      {
+        type: "response_in_progress",
+        response: makeResponse({ responseId: "resp_2", status: "in_progress" }),
+      },
+      { type: "text_delta", delta: "answer B" },
+      { type: "session_interrupted", requestedAt: 0, responseId: "resp_1" },
+      { type: "text_delta", delta: " continues" },
+      { type: "response_completed", response: makeResponse({ responseId: "resp_2" }) },
+    ]);
+    const dones = blocks.filter((b): b is TextDone => b.type === "text_done");
+    expect(dones.map((d) => d.fullText)).toEqual(["answer B continues"]);
+  });
+
   it("seals the interrupted turn BEFORE the next turn's content begins", () => {
     const blocks = reduce([
       {
@@ -2095,5 +2192,32 @@ describe("BlockStream — Claude sub-agent handback", () => {
     const answer = blocks.find((b): b is TextDone => b.type === "text_done");
     expect(answer?.fullText).toBe("**Audit** done.");
     expect(answer?.ctx.itemId).toBe("fc_1");
+  });
+});
+
+describe("terminal command submission identity", () => {
+  it.each([
+    {
+      wire: { pending_id: "pending_shell", stable_id: "submit_shell" },
+      expected: { pendingId: "pending_shell", stableId: "submit_shell" },
+    },
+    { wire: {}, expected: {} },
+    { wire: undefined, expected: undefined },
+  ])("preserves $wire through live and saved items", ({ wire, expected }) => {
+    const item = {
+      id: "shell",
+      response_id: "resp_shell",
+      status: "completed",
+      type: "terminal_command" as const,
+      kind: "input" as const,
+      input: "ls",
+      submission: wire,
+    };
+    const event = parseEvent("response.output_item.done", { item, response_id: item.response_id });
+    expect(event?.type).toBe("terminal_command");
+    const live = reduce([event!]).find((block) => block.type === "terminal_command");
+    const saved = itemsToBlocks([item])[0];
+    expect(live).toMatchObject({ type: "terminal_command", submission: expected });
+    expect(saved).toMatchObject({ type: "terminal_command", submission: expected });
   });
 });

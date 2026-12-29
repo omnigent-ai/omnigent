@@ -57,13 +57,15 @@ vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => false
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => ({}) }));
 vi.mock("@/lib/capabilities", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
-  isFeatureEnabled: () => true,
+  // Every release feature but spaces, whose tabs this suite doesn't cover.
+  isFeatureEnabled: (_info: unknown, key: string) => key !== "spaces",
 }));
 // Each pane's terminal, reporting what the sidebar asks of it.
 vi.mock("./TerminalPaneSurface", () => ({
   TerminalPaneSurface: ({
     terminal,
     active,
+    shown,
     focusOnConnect,
     focusRequest,
   }: TerminalPaneSurfaceProps) => {
@@ -78,6 +80,7 @@ vi.mock("./TerminalPaneSurface", () => ({
       <div
         data-testid={`terminal-${terminal.id}`}
         data-active={String(active)}
+        data-shown={String(shown ?? active)}
         data-focus-request={focusRequest ?? ""}
       >
         <div {...{ [TERMINAL_SURFACE_ATTRIBUTE]: "" }}>
@@ -151,6 +154,15 @@ afterEach(() => {
 });
 
 describe("SidebarTerminalPanes", () => {
+  it("leaves a tab dragged over the panes to the main view's split", async () => {
+    const id = nextSession();
+    updateTerminalGroups(id, () => [PAIR]);
+    const { container } = render(<Sidebar conversationId={id} shownKey="terminal:a" />);
+    await screen.findByTestId("terminal-a");
+    // A dropped tab opens in the main view's split, so only that split measures and previews it.
+    expect(container.querySelector(`[data-split-panes="${id}"]`)).toBeNull();
+  });
+
   it("keeps a member whose shell didn't start in its group, saying why, though the list never has it", async () => {
     const id = nextSession();
     recordPaneStartFailure(id, "terminal:x", { terminal: "zsh", reason: "runner offline" });
@@ -204,6 +216,8 @@ describe("SidebarTerminalPanes", () => {
     );
     expect((await screen.findByTestId("terminal-a")).dataset.active).toBe("true");
     expect(screen.getByTestId("terminal-b").dataset.active).toBe("false");
+    // Mounted but not selected: off screen, so it takes no drop.
+    expect(screen.getByTestId("terminal-b").dataset.shown).toBe("false");
 
     rerender(<Sidebar conversationId={id} shownKey="terminal:b" mountedKeys={["terminal:a"]} />);
     expect(screen.getByTestId("terminal-a").dataset.active).toBe("false");
@@ -217,6 +231,8 @@ describe("SidebarTerminalPanes", () => {
     render(<Sidebar conversationId={id} shownKey="terminal:a" />);
     expect((await screen.findByTestId("terminal-a")).dataset.active).toBe("true");
     expect(screen.getByTestId("terminal-b").dataset.active).toBe("false");
+    // The split's other pane is on screen without the keyboard, so a drop on it is for it.
+    expect(screen.getByTestId("terminal-b").dataset.shown).toBe("true");
     expect(readTerminalGroups(id)[0].split.focusedKey).toBe("terminal:a");
   });
 
@@ -496,7 +512,7 @@ describe("SidebarTerminalPanes", () => {
       expect(paneOf("b").style.width).toBe("100%");
       expect(paneOf("a").dataset.paneHidden).toBe("");
       expect(paneOf("a").style.width).toBe("50%");
-      expect(screen.getByRole("button", { name: "Restore Panes" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Restore panes" })).toBeInTheDocument();
       expect(lifecycle.unmounted).toEqual([]);
     });
 
@@ -506,11 +522,11 @@ describe("SidebarTerminalPanes", () => {
       render(<Sidebar conversationId={id} shownKey="terminal:b" />);
       await screen.findByTestId("terminal-a");
       zoomFrom("b");
-      const restore = screen.getByRole("button", { name: "Restore Panes" });
+      const restore = screen.getByRole("button", { name: "Restore panes" });
       act(() => restore.focus());
       fireEvent.click(restore);
 
-      expect(screen.queryByRole("button", { name: "Restore Panes" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Restore panes" })).toBeNull();
       expect(paneOf("a").dataset.paneHidden).toBeUndefined();
       expect(screen.getByTestId("terminal-b").dataset.focusRequest).not.toBe("");
       act(() => settleTerminalFocus(id, "rail"));

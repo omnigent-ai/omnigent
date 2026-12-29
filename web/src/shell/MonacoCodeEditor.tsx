@@ -12,7 +12,7 @@
 //
 // The comment layer (inline highlights, the floating "Add comment" button,
 // click-to-navigate, reveal-on-select) lives in useMonacoCommentLayer, shared
-// with the diff view. Adding a comment is gated on `canEdit && !isDirty`
+// with the diff view. Adding a comment is gated on `canComment && !isDirty`
 // (offsets must match the saved server content).
 
 import type { FilePosition } from "./FileViewerContext";
@@ -27,7 +27,7 @@ import {
   subscribeCodeFont,
 } from "@/lib/codeFontPreferences";
 import type { Comment } from "@/hooks/useComments";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment, useCanEdit } from "@/hooks/usePermissions";
 import { detectLang, type ActiveSelection, type SaveStatus } from "./codeViewerHelpers";
 import { TruncatedBanner } from "./TruncatedBanner";
 import { useMonacoFilePosition } from "./useMonacoFilePosition";
@@ -145,6 +145,8 @@ export function MonacoCodeEditor({
 }: MonacoCodeEditorProps) {
   // A truncated buffer must never be editable, regardless of permission.
   const canEdit = useCanEdit(conversationId) && !truncated;
+  // Comment offsets must match the full file, so a truncated buffer can't be commented on either.
+  const canComment = useCanComment(conversationId) && !truncated;
 
   // Lets the sync hook push external content into the live editor without a
   // full remount, preserving scroll/cursor.
@@ -159,16 +161,24 @@ export function MonacoCodeEditor({
     dismissExternalUpdate,
     markSaved,
     beginServerCheck,
-  } = useMarkdownEditorSync({ content, path, isSettled, onDirtyChange, setContentRef });
+  } = useMarkdownEditorSync({
+    content,
+    path,
+    conversationId,
+    isSettled,
+    onDirtyChange,
+    setContentRef,
+  });
 
   return (
     <MonacoCodeEditorInner
-      key={editorKey}
+      key={`${conversationId}:${editorKey}`}
       position={position}
       content={content}
       conversationId={conversationId}
       path={path}
       canEdit={canEdit}
+      canComment={canComment}
       truncated={truncated}
       largeMarkdown={largeMarkdown}
       wrapLines={wrapLines}
@@ -199,6 +209,7 @@ interface InnerProps extends CommentProps {
   conversationId: string;
   path: string;
   canEdit: boolean;
+  canComment: boolean;
   truncated: boolean;
   largeMarkdown: boolean;
   wrapLines: boolean;
@@ -230,6 +241,7 @@ function MonacoCodeEditorInner({
   conversationId,
   path,
   canEdit,
+  canComment,
   truncated,
   largeMarkdown,
   wrapLines,
@@ -473,7 +485,7 @@ function MonacoCodeEditorInner({
     [],
   );
 
-  // Comments may be added only when editable and clean (offsets must match the
+  // Comments may be added only when permitted and clean (offsets must match the
   // saved server content). Existing comments stay highlighted/navigable always.
   const commentButton = useMonacoCommentLayer({
     editorRef: editorInstanceRef,
@@ -481,7 +493,8 @@ function MonacoCodeEditorInner({
     comments,
     activeSelection,
     onSetActiveSelection,
-    canComment: canEdit && !isDirty,
+    canComment: canComment && !isDirty,
+    canMessageAgent: canEdit,
     pendingBodyRef,
     path,
     attachToAgent,
@@ -503,12 +516,16 @@ function MonacoCodeEditorInner({
       fontWeight: String(font.weight),
       automaticLayout: true,
       renderLineHighlight: canEdit ? "line" : "none",
+      // No language service here, so occurrences are plain text matches: noise, not references.
+      occurrencesHighlight: "off",
       // Read-only buffers still allow selection + copy; just hide the caret.
       cursorStyle: canEdit ? "line" : "underline-thin",
       // Toggling only updates options on the live editor, so edits and cursor survive.
       wordWrap: wrapLines ? "on" : "off",
+      // In Markdown prose, word suggestions can take an Enter meant to start a new line.
+      ...(lang === "markdown" ? { wordBasedSuggestions: "off" as const } : {}),
     };
-  }, [canEdit, wrapLines]);
+  }, [canEdit, wrapLines, lang]);
 
   // Apply live code-font changes to the mounted editor. Monaco is a fixed-pixel
   // widget with no CSS-variable path like the chrome font, so the new

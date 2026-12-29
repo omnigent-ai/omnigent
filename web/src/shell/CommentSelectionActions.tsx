@@ -22,12 +22,12 @@ export interface SelectionActionHandlers {
   onAttachToAgent: () => void;
 }
 
-const ADD_COMMENT = {
+export const ADD_COMMENT = {
   label: "Add comment",
   icon: MessageSquarePlusIcon,
   keywords: ["comment", "selection", "note", "review", "annotate"],
 };
-const ATTACH_TO_AGENT = {
+export const ATTACH_TO_AGENT = {
   label: "Attach to agent",
   icon: AtSignIcon,
   keywords: ["attach", "selection", "lines", "agent", "composer", "mention"],
@@ -40,10 +40,14 @@ export function isInSelectionActions(element: Element | null): boolean {
   return !!element?.closest(`[${SELECTION_ACTIONS_ATTRIBUTE}]`);
 }
 
-/** Whether a selection in `path` can be attached to the session's coding agent. */
-export function useCanAttachToAgent(path: string | undefined): boolean {
+/**
+ * Whether a selection in `path` can be attached to the session's coding agent.
+ * Attaching feeds the agent, so it needs `canMessageAgent` (edit access): a
+ * comment-only collaborator can comment on the selection but not attach it.
+ */
+export function useCanAttachToAgent(path: string | undefined, canMessageAgent: boolean): boolean {
   const sessionHarness = useChatStore((state) => state.sessionHarness);
-  return !!path && nativeCodingAgentForHarness(sessionHarness) !== undefined;
+  return canMessageAgent && !!path && nativeCodingAgentForHarness(sessionHarness) !== undefined;
 }
 
 /** Tags a line span of `path` into the chat composer. */

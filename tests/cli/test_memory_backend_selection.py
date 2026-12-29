@@ -6,6 +6,8 @@ import click
 import pytest
 
 from omnigent.cli import _create_memory_store
+from omnigent.errors import OmnigentError
+from omnigent.stores.memory_store import create_memory_store
 from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
 from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 
@@ -62,3 +64,24 @@ def test_an_unset_key_variable_is_a_startup_error_not_a_silent_fallback(
 def test_unknown_backend_is_rejected(db_uri: str) -> None:
     with pytest.raises(click.ClickException, match="Unknown memory backend"):
         _create_memory_store("redis", db_uri, None)
+
+
+def test_shared_factory_raises_domain_errors_without_click(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HINDSIGHT_API_KEY", raising=False)
+
+    with pytest.raises(ValueError, match="Unknown memory backend"):
+        create_memory_store("redis", db_uri, None)
+    with pytest.raises(ValueError, match=r"memory\.hindsight\.api_key"):
+        create_memory_store(None, db_uri, {"backend": "hindsight"})
+    with pytest.raises(ValueError, match="Invalid 'memory' section"):
+        create_memory_store(None, db_uri, "hindsight")
+    with pytest.raises(ValueError, match=r"Invalid 'memory\.hindsight' section"):
+        create_memory_store(None, db_uri, {"backend": "hindsight", "hindsight": "bad"})
+    with pytest.raises(OmnigentError, match="HINDSIGHT_API_KEY"):
+        create_memory_store(
+            None,
+            db_uri,
+            {"backend": "hindsight", "hindsight": {"api_key": "env:HINDSIGHT_API_KEY"}},
+        )
