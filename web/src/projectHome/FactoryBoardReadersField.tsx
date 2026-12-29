@@ -36,10 +36,13 @@ export function FactoryBoardReadersField({
   const client = useQueryClient();
   const { data: ownedProjects = [] } = useProjects({ enabled: false });
   const [draft, setDraft] = useState<{ original: string[]; ids: string[] } | null>(null);
+  const hasUnresolvedReaders = readers.some(
+    (id) => !ownedProjects.some((project) => project.id === id),
+  );
   const shared = useQuery({
     queryKey: ["factory-board-reader-projects", "shared"],
     queryFn: listAllSharedFactoryProjects,
-    enabled: draft !== null,
+    enabled: draft !== null || hasUnresolvedReaders,
     staleTime: 30_000,
   });
   const projects = [

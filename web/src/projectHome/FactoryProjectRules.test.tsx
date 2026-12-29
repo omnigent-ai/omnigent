@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { Toaster, toast } from "sonner";
 import { afterEach, expect, it, vi } from "vitest";
+import type { ProjectSummary } from "@/hooks/useConversations";
 import { factoryKeys, type FactorySettings } from "@/lib/factoryApi";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { editBoardReaders } from "./FactoryBoardReadersField";
@@ -78,8 +79,10 @@ function renderRules(
   permissionLevel = LEVEL_READ,
   extra: Partial<FactorySettings> = {},
   owner = false,
+  ownedProjects?: ProjectSummary[],
 ) {
   const client = new QueryClient();
+  if (ownedProjects) client.setQueryData(["projects"], ownedProjects);
   client.setQueryData(factoryKeys.identities(projectId), {
     data: identities,
     next_cursor: null,
@@ -286,6 +289,31 @@ it("offers owned and every shared reader page, excludes this board and saves a s
   await waitFor(() => expect(writes).toEqual([{ board_readers: ["beta"] }]));
   expect(reads).toEqual(["?limit=200", "?after=empty&limit=200", "?after=last&limit=200"]);
 });
+
+it.each(["owned", "shared"] as const)(
+  "names a saved %s reader on a fresh mount and fetches only missing names",
+  async (ownership) => {
+    const reader = {
+      id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      name: ownership === "shared" ? "Beta Team" : "Gamma Board",
+      factory_enabled: true,
+    };
+    const sharedReads: string[] = [];
+    serveSettings(false, undefined, (url) => {
+      if (url.pathname !== "/v1/factory/shared-projects") return;
+      sharedReads.push(url.search);
+      return { data: [reader], next_cursor: null };
+    });
+    renderRules("rules_section=people", LEVEL_MANAGE, { board_readers: [reader.id] }, true, [
+      { id: projectId, name: "Alpha Board", factory_enabled: true },
+      ...(ownership === "owned" ? [reader] : []),
+    ]);
+    const list = await screen.findByRole("list", { name: "Board readers" });
+    expect(await within(list).findByText(reader.name)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Save board readers" })).toBeNull();
+    expect(sharedReads).toEqual(ownership === "shared" ? ["?limit=200"] : []);
+  },
+);
 
 it("drops the board reader draft when switching projects and saves only the new list", async () => {
   const paths: string[] = [];
