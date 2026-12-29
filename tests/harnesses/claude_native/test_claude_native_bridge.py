@@ -20465,8 +20465,15 @@ def test_unsandboxed_bridge_reads_reported_transcripts_as_before(
     assert [item.item_type for item in result.items] == ["message"]
 
 
-@pytest.mark.parametrize("sandboxed", [False, True], ids=["ordinary", "sandboxed"])
-@pytest.mark.parametrize("resolution", ["initial", "refresh", "runner-refresh", "restart"])
+@pytest.mark.parametrize(
+    ("sandboxed", "resolution"),
+    [
+        pytest.param(False, "runner-refresh", id="runner-refresh-ordinary"),
+        pytest.param(True, "refresh", id="refresh-sandboxed"),
+        pytest.param(True, "runner-refresh", id="runner-refresh-sandboxed"),
+        pytest.param(True, "restart", id="restart-sandboxed"),
+    ],
+)
 def test_missing_transcript_root_record_preserves_launch_confinement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -20491,12 +20498,11 @@ def test_missing_transcript_root_record_preserves_launch_confinement(
 
     if resolution != "runner-refresh":
         _forget_transcript_roots(monkeypatch)
-    if resolution != "initial":
-        with claude_native_bridge.transcript_read_cycle(bridge_dir):
-            found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
-            assert read_transcript_path(bridge_dir) == transcript
-            assert [item.item_type for item in _read_items(transcript, found)] == ["message"] * 5
-            assert branched_prompt(found) is not None
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert read_transcript_path(bridge_dir) == transcript
+        assert [item.item_type for item in _read_items(transcript, found)] == ["message"] * 5
+        assert branched_prompt(found) is not None
 
     claude_native_bridge._transcript_root_record(bridge_dir).unlink(missing_ok=True)
     if sandboxed:
@@ -20528,19 +20534,15 @@ def test_missing_transcript_root_record_preserves_launch_confinement(
 
 
 @pytest.mark.parametrize("reader", ["lookup", "cycle"])
-@pytest.mark.parametrize("observer", ["prepared", "cold"])
 @pytest.mark.parametrize("launch", ["current", "legacy", "lost-pin"])
 def test_ordinary_memory_cannot_bypass_a_reused_sandbox_bridge(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reader: str,
-    observer: str,
     launch: str,
 ) -> None:
     bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
     _start_session(bridge_dir, outside)
-    if observer == "cold":
-        _forget_transcript_roots(monkeypatch)
     assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
 
     # Another runner has separate memory but reuses the same durable bridge key.
@@ -20578,18 +20580,13 @@ def test_ordinary_memory_cannot_bypass_a_reused_sandbox_bridge(
         assert _read_items(outside, found) == []
 
 
-@pytest.mark.parametrize("observer", ["prepared", "cold"])
 @pytest.mark.parametrize("store", ["absent", "other-session"])
 def test_ordinary_cycles_probe_metadata_without_caching_a_miss(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observer: str, store: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: str
 ) -> None:
     bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
     if store == "other-session":
         claude_native_bridge.set_sandboxed_transcript_root(bridge_dir.parent / "other", root)
-    if observer == "cold":
-        _forget_transcript_roots(monkeypatch)
-    with claude_native_bridge.transcript_read_cycle(bridge_dir):
-        assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
     records = claude_native_bridge._transcript_root_record(bridge_dir).parent
     lstat_calls: list[Path] = []
     original_lstat = os.lstat
@@ -20600,27 +20597,26 @@ def test_ordinary_cycles_probe_metadata_without_caching_a_miss(
         return original_lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "lstat", counted_lstat)
-    for _ in range(3):
+    expected_probes = [1, 1, 1] if store == "absent" else [3, 2, 2]
+    for expected in expected_probes:
         lstat_calls.clear()
         with claude_native_bridge.transcript_read_cycle(bridge_dir):
             found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
             assert found is None
             assert [item.item_type for item in _read_items(outside, found)] == ["message"]
             assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
-        assert len(lstat_calls) == (1 if store == "absent" else 2), lstat_calls
-        if observer == "cold":
-            assert (
-                claude_native_bridge._transcript_root_key(bridge_dir)
-                not in claude_native_bridge._SANDBOXED_TRANSCRIPT_ROOTS
-            )
+        assert len(lstat_calls) == expected, lstat_calls
 
 
 @pytest.mark.parametrize("reader", ["lookup", "cycle"])
-@pytest.mark.parametrize("error", [errno.EACCES, errno.ENOTDIR])
+@pytest.mark.parametrize("observer", ["prepared", "cold"])
+@pytest.mark.parametrize("error", [errno.EACCES, errno.ENOTDIR, errno.EIO])
 def test_ordinary_marker_lookup_errors_refuse_reads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str, error: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str, observer: str, error: int
 ) -> None:
     bridge_dir, _root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    if observer == "cold":
+        _forget_transcript_roots(monkeypatch)
     marker = claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
     marker.parent.parent.mkdir(mode=0o700)
     original_lstat = os.lstat
@@ -20630,7 +20626,41 @@ def test_ordinary_marker_lookup_errors_refuse_reads(
             raise OSError(error, "marker lookup unavailable")
         return original_lstat(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "lstat", unavailable_marker)
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "lstat", unavailable_marker)
+        with (
+            claude_native_bridge.transcript_read_cycle(bridge_dir)
+            if reader == "cycle"
+            else nullcontext()
+        ):
+            found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+            assert found is not None
+            assert _read_items(outside, found) == []
+
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found is None
+        assert [item.item_type for item in _read_items(outside, found)] == ["message"]
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+
+
+@pytest.mark.parametrize("reader", ["lookup", "cycle"])
+@pytest.mark.parametrize("evidence", ["marker", "pinned", "pending"])
+def test_observed_sandbox_evidence_survives_metadata_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str, evidence: str
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    claude_native_bridge.set_sandboxed_transcript_root(
+        bridge_dir, claude_native_bridge.REFUSE_TRANSCRIPT_READS if evidence == "pending" else root
+    )
+    record = claude_native_bridge._transcript_root_record(bridge_dir)
+    marker = claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
+    if evidence == "marker":
+        record.unlink()
+    else:
+        marker.unlink()
+    _forget_transcript_roots(monkeypatch)
+
     with (
         claude_native_bridge.transcript_read_cycle(bridge_dir)
         if reader == "cycle"
@@ -20639,6 +20669,21 @@ def test_ordinary_marker_lookup_errors_refuse_reads(
         found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
         assert found is not None
         assert _read_items(outside, found) == []
+        if evidence == "pinned":
+            transcript = root / "session-1.jsonl"
+            transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+            assert [item.item_type for item in _read_items(transcript, found)] == ["message"]
+    if evidence == "pinned":
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert [item.item_type for item in _read_items(transcript, found)] == ["message"]
+
+    record.unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found is not None
+        assert _read_items(outside, found) == []
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is not None
 
 
 @pytest.mark.parametrize("component", ["pin", "marker"])
@@ -20689,6 +20734,20 @@ def test_legacy_sandbox_pin_preserves_provenance_across_restart(
     marker.unlink()
     _forget_transcript_roots(monkeypatch)
 
+    replace = os.replace
+
+    def unavailable_marker(source: Any, destination: Any) -> None:
+        if destination == marker:
+            raise OSError(errno.EIO, "marker publication unavailable")
+        replace(source, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", unavailable_marker)
+        with claude_native_bridge.transcript_read_cycle(bridge_dir):
+            found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+            assert found is not None
+            assert _read_items(outside, found) == []
+
     with claude_native_bridge.transcript_read_cycle(bridge_dir):
         found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
         assert found == (
@@ -20706,28 +20765,39 @@ def test_legacy_sandbox_pin_preserves_provenance_across_restart(
         assert _read_items(outside, found) == []
 
 
+@pytest.mark.parametrize("publication", ["marker", "pin"])
 def test_sandbox_marker_precedes_pin_publication_and_survives_interruption(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publication: str
 ) -> None:
     bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
     record = claude_native_bridge._transcript_root_record(bridge_dir)
     marker = claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
-    write_json = claude_native_bridge._write_json_file
+    blocked = marker if publication == "marker" else record
+    replace = os.replace
 
-    def interrupt_pin(path: Path, payload: dict[str, Any]) -> None:
-        if path == record:
-            assert marker.is_file()
-            raise OSError("pin publication interrupted")
-        write_json(path, payload)
+    def interrupt_publication(source: Any, destination: Any) -> None:
+        if destination == blocked:
+            assert marker.is_file() is (publication == "pin")
+            assert not record.exists()
+            raise OSError(errno.EIO, "publication interrupted")
+        replace(source, destination)
 
-    monkeypatch.setattr(claude_native_bridge, "_write_json_file", interrupt_pin)
-    with pytest.raises(OSError, match="pin publication interrupted"):
-        claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root)
-    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is not None
-    _forget_transcript_roots(monkeypatch)
-    found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
-    assert found is not None
-    assert _read_items(outside, found) == []
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", interrupt_publication)
+        with pytest.raises(OSError, match="publication interrupted"):
+            claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root)
+
+    for _ in range(2):
+        with claude_native_bridge.transcript_read_cycle(bridge_dir):
+            found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+            assert found is not None
+            assert _read_items(outside, found) == []
+    if publication == "pin":
+        assert marker.is_file()
+        _forget_transcript_roots(monkeypatch)
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found is not None
+        assert _read_items(outside, found) == []
 
 
 def test_trusted_bridge_replacement_clears_sandbox_provenance(

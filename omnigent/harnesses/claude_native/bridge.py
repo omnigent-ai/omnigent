@@ -5577,6 +5577,8 @@ _SANDBOXED_TRANSCRIPT_MARKER_DIR_NAME = "sandboxed"
 _REFUSED_TRANSCRIPT_ROOT = Path(os.sep, "\x00refused-transcript-root")
 # Records a sandboxed session whose own transcript folder is not known yet.
 REFUSE_TRANSCRIPT_READS = _REFUSED_TRANSCRIPT_ROOT
+# An observed sandbox record whose durable marker still needs confirmation.
+_UNPRESERVED_TRANSCRIPT_ROOT = Path(os.sep, "\x00unpreserved-transcript-root")
 
 
 class PinnedTranscriptRoot(Path):
@@ -5625,20 +5627,29 @@ def _sandboxed_transcript_marker(bridge_dir: Path) -> Path:
     )
 
 
-def _has_sandboxed_transcript_marker(bridge_dir: Path) -> bool:
-    """An unreadable launch marker also requires confinement."""
+def _has_sandboxed_transcript_marker(bridge_dir: Path) -> bool | None:
+    """Return marker presence, or ``None`` when its metadata cannot be read."""
     try:
         os.lstat(_sandboxed_transcript_marker(bridge_dir))
     except FileNotFoundError:
         return False
     except OSError:
-        pass
+        return None
+    # Successful observation is provenance; a lookup error is only uncertainty.
+    key = _transcript_root_key(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        if _SANDBOXED_TRANSCRIPT_ROOTS.get(key) in (None, _UNPRESERVED_TRANSCRIPT_ROOT):
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
     return True
 
 
 def _mark_sandboxed_transcripts(bridge_dir: Path) -> None:
     """Persist provenance before a pin; independent readers can outlive bridge cleanup."""
     _write_json_file(_sandboxed_transcript_marker(bridge_dir), {})
+    key = _transcript_root_key(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        if _SANDBOXED_TRANSCRIPT_ROOTS.get(key) in (None, _UNPRESERVED_TRANSCRIPT_ROOT):
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
 
 
 def _open_directory_chain(path: Path) -> int:
@@ -5849,7 +5860,9 @@ def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
             had_pin = key in _TRANSCRIPT_ROOT_RECORDS
         if known_root is not None or had_pin:
             return _REFUSED_TRANSCRIPT_ROOT
-        if (known_folder or folder is not None) and _has_sandboxed_transcript_marker(bridge_dir):
+        if (known_folder or folder is not None) and _has_sandboxed_transcript_marker(
+            bridge_dir
+        ) is not False:
             return _REFUSED_TRANSCRIPT_ROOT
         return None
     except OSError:
@@ -5864,17 +5877,28 @@ def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
         return _REFUSED_TRANSCRIPT_ROOT
     # Preserve evidence from older launchers before serving their first read.
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
-        known = _SANDBOXED_TRANSCRIPT_ROOTS.get(key) is not None or key in _TRANSCRIPT_ROOT_RECORDS
-    if not known and not _has_sandboxed_transcript_marker(bridge_dir):
-        try:
-            _mark_sandboxed_transcripts(bridge_dir)
-        except (OSError, RuntimeError):
+        known_root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
+        known = (
+            known_root is not None and known_root != _UNPRESERVED_TRANSCRIPT_ROOT
+        ) or key in _TRANSCRIPT_ROOT_RECORDS
+        # A trusted record remains sandbox evidence even if its contents refuse reads.
+        if known_root is None:
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = _UNPRESERVED_TRANSCRIPT_ROOT
+    if not known:
+        marker = _has_sandboxed_transcript_marker(bridge_dir)
+        if marker is None:
             return _REFUSED_TRANSCRIPT_ROOT
+        if not marker:
+            try:
+                _mark_sandboxed_transcripts(bridge_dir)
+            except (OSError, RuntimeError):
+                return _REFUSED_TRANSCRIPT_ROOT
     identity = (status.st_ino, status.st_mtime_ns, status.st_size)
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
         cached = _TRANSCRIPT_ROOT_RECORDS.get(key)
-    if cached is not None and cached[0] == identity:
-        return cached[1]
+        if cached is not None and cached[0] == identity:
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = cached[1]
+            return cached[1]
     try:
         data = _read_json_file(record)
     except (OSError, ValueError):
@@ -5895,6 +5919,7 @@ def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
     pinned = PinnedTranscriptRoot(raw, resolved=resolved, device=device, inode=inode)
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
         _TRANSCRIPT_ROOT_RECORDS[key] = (identity, pinned)
+        _SANDBOXED_TRANSCRIPT_ROOTS[key] = pinned
     return pinned
 
 
@@ -5904,7 +5929,11 @@ def transcript_read_cycle(bridge_dir: Path) -> Iterator[None]:
     key = _transcript_root_key(bridge_dir)
     root = _read_transcript_root_record(bridge_dir)
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
-        if key in _SANDBOXED_TRANSCRIPT_ROOTS:
+        # Refresh known provenance without turning transient errors into provenance.
+        if root is not None and _SANDBOXED_TRANSCRIPT_ROOTS.get(key) not in (
+            None,
+            _UNPRESERVED_TRANSCRIPT_ROOT,
+        ):
             _SANDBOXED_TRANSCRIPT_ROOTS[key] = root
     token = _TRANSCRIPT_READ_CYCLE_ROOTS.set(
         {**(_TRANSCRIPT_READ_CYCLE_ROOTS.get() or {}), key: root}
