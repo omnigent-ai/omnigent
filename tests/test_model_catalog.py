@@ -1826,6 +1826,13 @@ def test_codex_login_catalog_follows_the_child_launch_env(
             id="codex-native-command",
         ),
         pytest.param(
+            "codex",
+            {"codex-native": {"app_server": {"command": "OTHER/wrap", "args": ["codex"]}}},
+            {},
+            False,
+            id="codex-native-wrapper",
+        ),
+        pytest.param(
             "codex", {}, {"HARNESS_CODEX_PATH": "OTHER/codex"}, False, id="codex-legacy-path"
         ),
     ],
@@ -1837,8 +1844,15 @@ def test_sdk_workers_read_only_the_catalog_of_the_cli_they_launch(
     listed: bool,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    _no_configured_codex_app_server_command: Callable[[], tuple[str, ...]],
 ) -> None:
     """The host probes one CLI; a child that launches another must not list its catalog."""
+    from omnigent.harnesses.codex_native import app_server
+
+    # The wrapper comes from the user config, as on a real host.
+    monkeypatch.setattr(
+        app_server, "_configured_app_server_command", _no_configured_codex_app_server_command
+    )
     other = _fake_cli_dir(tmp_path / "other-bin", "unprobed")
     config = json.dumps(harness_config).replace("OTHER", str(other))
     _isolate_config(monkeypatch, tmp_path, f"{_CLI_SUBSCRIPTION_CONFIG}harness: {config}\n")
