@@ -631,8 +631,8 @@ def _windows_listener_ownership(port: int) -> bool | None:
 def windows_loopback_listener_is_ours(port: int) -> bool:
     """Whether the listener that answers on ``127.0.0.1:port`` runs as this Windows user.
 
-    A port picked and released before the child binds it can be taken by another local
-    user in between, so a just-started server is trusted only once its listener is ours.
+    The port is picked and released before the child binds it, so a just-started server
+    is used only once its listener is confirmed as ours.
 
     :param port: Loopback TCP port, e.g. ``6767``.
     :returns: ``True`` when every listener on the port is ours, or the owner check is off
