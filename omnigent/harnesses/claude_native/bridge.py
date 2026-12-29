@@ -468,8 +468,11 @@ _COMPOSER_CLEAR_MAX_ROUNDS = 3
 # Footer rows Claude Code draws under the input box (mode hints, status line).
 _SCROLLED_DRAFT_MAX_FOOTER_ROWS = 4
 # Label Claude Code 2.1.332 puts on the opening rule of a height-capped input box
-# whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───".
-_SCROLLED_BOX_LABEL_RE = re.compile(r"↑ \d+ more")
+# whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───", with a titled
+# session's title kept on the same rule: "─── ↑ 6 more ──── my session ─".
+_SCROLLED_BOX_LABEL_RE = re.compile(
+    rf"↑ \d+ more(?: [{_TITLED_RULE_EDGE_GLYPHS}]+ [^{_BOX_RULE_GLYPHS}]*[^\s{_BOX_RULE_GLYPHS}])?"
+)
 # How long to wait for the pasted draft to visibly land in Claude's
 # input box before sending the submit Enter. Claude Code coalesces
 # rapid stdin bursts into a paste, so an Enter sent while the TUI is
@@ -11180,9 +11183,13 @@ def _box_rule_start(line: str) -> int | None:
         if start != 1 or trail > _OVERFLOWED_LABEL_MAX_TRAIL:
             return None
         label, start = f" {label}", 0
+    # A scrolled box's count and the session title share one rule, split by a run of glyphs.
+    padded = label.startswith(" ") and label.endswith(" ")
+    if lead >= 1 and padded and _SCROLLED_BOX_LABEL_RE.fullmatch(label.strip()):
+        return start
     if any(ch in _BOX_RULE_CHARS for ch in label):
         return None
-    if label.startswith(" ") and label.endswith(" ") and label.strip():
+    if padded and label.strip():
         return start
     return None
 
