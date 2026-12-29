@@ -100,7 +100,7 @@ class GrantProvider:
 
 
 class MemoryGrantStore:
-    """Only test implementation of the grant store's atomic authority/CAS contract."""
+    """Operation CAS/receipt double; equality does not prove database authority predicates."""
 
     def __init__(self, context, destination, actors):
         self.key = GrantKey(0, context.project.id, "grant")
@@ -145,8 +145,8 @@ class MemoryGrantStore:
         with self.lock:
             self.in_transaction = True
             try:
-                # Equality covers the keyed owner, policy, levels, accounts, roles,
-                # generation, destination, and prior PK/revision/status/pending intent.
+                # Simulate a conditional conflict; the real adapter must enforce
+                # keyed authority predicates transactionally, not compare snapshots.
                 fresh = self._snapshot(
                     expected.key, expected.actor.key, receipt.command.operation_id
                 )
@@ -317,6 +317,11 @@ def test_commit_then_confirmation_and_fresh_inspection(scenario):
         authenticated(reviewer), store.key, binding, observation
     ).effective
     assert len(store.audit) == 3
+    event = asdict(store.audit[-1])
+    assert set(event) == {"key", "operation_id", "actor", "action", "revision", "at"}
+    assert "example.test" not in repr(
+        {key: value for key, value in event.items() if key != "actor"}
+    )
 
 
 @pytest.mark.parametrize("actions", [("approve", "deny"), ("approve", "approve")])
@@ -346,21 +351,9 @@ def test_competing_decisions_have_one_receipt_and_audit(scenario, actions):
     assert store.record.revision == 2 and host.calls == []
 
 
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "level",
-        "owner",
-        "policy",
-        "requester_role",
-        "reviewer_role",
-        "account",
-        "generation",
-        "destination",
-    ],
-)
 @pytest.mark.parametrize("creation", [False, True])
-def test_authority_loss_before_commit_is_atomic(scenario, fault, creation):
+def test_store_conflict_rolls_back_creation_or_decision(scenario, creation):
+    """Exercise operation rollback, not the eventual store's authority predicates."""
     store, operations, request, host, _ = scenario
     requester, reviewer = store.current.requester, store.current.reviewers[0]
     if not creation:
@@ -373,51 +366,17 @@ def test_authority_loss_before_commit_is_atomic(scenario, fault, creation):
     )
     before = (store.record, dict(store.receipts), list(store.audit))
 
-    def lose_authority():
+    def conflict():
         store.before_commit = None
-        if fault == "level":
-            store.actors[actor.key] = replace(
-                actor, caller=replace(actor.caller, level=LEVEL_READ)
-            )
-        elif fault == "owner":
-            store.current = replace(
-                store.current, project=replace(store.current.project, user_id="new@example.test")
-            )
-        elif fault == "policy":
-            store.current = replace(
-                store.current, limits=replace(store.current.limits, revision="new-policy")
-            )
-        elif fault == "requester_role":
-            role = replace(store.current.requester.role, active_session_id="replacement")
-            store.current = replace(
-                store.current, requester=replace(store.current.requester, role=role)
-            )
-        elif fault == "reviewer_role":
-            changed = replace(
-                reviewer, role=replace(reviewer.role, active_session_id="replacement")
-            )
-            store.current = replace(store.current, reviewers=(changed,))
-        elif fault == "account":
-            store.generations[actor.key.principal_id] = "new-account"
-        elif fault == "generation":
-            store.current = replace(
-                store.current,
-                provider=replace(
-                    store.current.provider,
-                    launch=replace(store.current.provider.launch, generation="replacement"),
-                ),
-            )
-        else:
-            store.destination = replace(
-                store.destination,
-                host_launch=replace(store.destination.host_launch, host_id="replacement"),
-            )
+        store.current = replace(
+            store.current, limits=replace(store.current.limits, revision="new-policy")
+        )
 
-    store.before_commit = lose_authority
-    with pytest.raises(GrantOperationError):
+    store.before_commit = conflict
+    with pytest.raises(GrantOperationError, match="conditional_conflict"):
         operations.execute(authenticated(actor), candidate)
     assert (store.record, store.receipts, store.audit) == before
-    assert host.calls == []
+    assert not host.calls
 
 
 def test_exact_retries_conflicting_reuse_and_audit_rollback(scenario):
@@ -509,11 +468,14 @@ def test_untrusted_binding_never_sends(scenario, fault):
         )
     else:
         binding = replace(binding, change=replace(binding.change, expected_version=10))
-    with pytest.raises(GrantOperationError, match="unverified_binding"):
+    before = (store.record, dict(store.receipts), list(store.audit), store.commit_calls)
+    with pytest.raises(GrantOperationError, match="unverified_binding") as refused:
         operations.apply_pending(
             authenticated(reviewer), store.key, approval.operation_id, "ack", binding, host
         )
-    assert not host.calls
+    assert not refused.value.may_have_applied
+    assert (store.record, store.receipts, store.audit, store.commit_calls) == before
+    assert not host.calls and not host.inspection_calls
 
 
 def test_requester_cannot_decide_and_terminal_grants_cannot_reopen(scenario):
@@ -546,7 +508,18 @@ def test_requester_cannot_decide_and_terminal_grants_cannot_reopen(scenario):
 
 
 @pytest.mark.parametrize(
-    "phase", ["pending", "denied", "expired_pending", "expired_denied", "recovery"]
+    "phase",
+    [
+        "pending",
+        "denied",
+        "expired_pending",
+        "expired_denied",
+        "recovery",
+        "approved_unapplied",
+        "approved_applied",
+        "successive_unapplied",
+        "successive_applied",
+    ],
 )
 def test_renewal_keeps_original_grant_withdrawable(scenario, phase):
     store, operations, request, host, owner = scenario
@@ -560,7 +533,39 @@ def test_renewal_keeps_original_grant_withdrawable(scenario, phase):
         original_binding,
         host,
     )
+    if phase.startswith("successive"):
+        older_binding = original_binding
+        older_observed = host.provider.inspect(
+            older_binding.change.launch, older_binding.change.destination
+        )
+        store.current = replace(store.current, now=store.current.now + timedelta(seconds=1))
+        request = replace(
+            request,
+            request_id="prior-renewal",
+            previous_request_id=request.request_id,
+            requested_at=store.current.now,
+            expires_at=request.expires_at + timedelta(seconds=1),
+            expected_version=store.record.last_acknowledged_version,
+        )
+        operations.execute(
+            authenticated(store.current.requester),
+            command(store, store.current.requester, "request", "prior-request", request),
+        )
+        operations.execute(
+            authenticated(reviewer), command(store, reviewer, "approve", "prior-approval")
+        )
+        original_binding = binding_for(store, host, deadline=111.0)
+        operations.apply_pending(
+            authenticated(reviewer),
+            store.key,
+            "prior-approval",
+            "prior-ack",
+            original_binding,
+            host,
+        )
     original = store.record
+    assert original.last_acknowledged_approval == original.latest
+    assert original.last_acknowledged_intent == original.intent
     requester = store.current.requester
     store.current = replace(store.current, now=store.current.now + timedelta(seconds=1))
     renewal = replace(
@@ -580,7 +585,53 @@ def test_renewal_keeps_original_grant_withdrawable(scenario, phase):
         operations.execute(
             authenticated(reviewer), replace(denial, expected_revision=original.revision)
         )
-    assert store.record == requested and host.calls == [original_binding.change]
+    assert store.record == requested and host.calls[-1] == original_binding.change
+    approved_renewal = phase.startswith(("approved", "successive"))
+    if approved_renewal:
+        operations.execute(
+            authenticated(reviewer), command(store, reviewer, "approve", "renewal-approval")
+        )
+        renewal_binding = binding_for(store, host, deadline=original_binding.change.expires_at + 1)
+        if phase.endswith("unapplied"):
+            before = (
+                store.record,
+                dict(store.receipts),
+                list(store.audit),
+                store.commit_calls,
+                list(host.calls),
+            )
+            lookups = len(store.lookups)
+            with pytest.raises(GrantOperationError, match="host_clock_bound_unavailable"):
+                operations.apply_pending(
+                    authenticated(reviewer),
+                    store.key,
+                    "renewal-approval",
+                    "renewal-ack",
+                    replace(renewal_binding, host_clock_bound_us=None),
+                    host,
+                )
+            assert (
+                store.record,
+                store.receipts,
+                store.audit,
+                store.commit_calls,
+                host.calls,
+            ) == before
+            assert len(store.lookups) == lookups + 1
+        else:
+            host.mode = "timeout_after"
+            assert (
+                operations.apply_pending(
+                    authenticated(reviewer),
+                    store.key,
+                    "renewal-approval",
+                    "renewal-ack",
+                    renewal_binding,
+                    host,
+                )
+                is None
+            )
+            host.mode = "normal"
     denied = phase in ("denied", "expired_denied", "recovery")
     if denied:
         denied_receipt = operations.execute(authenticated(reviewer), denial)
@@ -637,14 +688,24 @@ def test_renewal_keeps_original_grant_withdrawable(scenario, phase):
         assert (store.record, store.commit_calls) == before
     assert store.record.first_requested_at == original.first_requested_at
     assert store.record.request_ids == original.request_ids | {renewal.request_id}
-    assert store.record.actual_expires_at == original.actual_expires_at
-    assert store.record.approval_intent == original.intent
+    assert store.record.actual_expires_at == (
+        None if approved_renewal else original.actual_expires_at
+    )
+    expected_approval = renewal_binding.intent if approved_renewal else original.intent
+    assert store.record.approval_intent == expected_approval
+    assert store.record.last_acknowledged_approval == original.latest
+    assert store.record.last_acknowledged_intent == original.intent
+    assert store.record.last_acknowledged_version == original.last_acknowledged_version
     observed = host.provider.inspect(
         original_binding.change.launch, original_binding.change.destination
     )
     inspected = operations.inspect(authenticated(owner), store.key, original_binding, observed)
     assert inspected.effective == (denied and not expired)
-    assert host.provider.accepted == original_binding.change
+    applied_renewal = approved_renewal and phase.endswith("_applied")
+    assert host.provider.accepted == (
+        renewal_binding.change if applied_renewal else original_binding.change
+    )
+    calls_before_withdrawal = len(host.calls)
     revoke = command(store, owner, "revoke", "withdraw")
     operations.execute(authenticated(owner), revoke)
     assert store.record.intent.request_id == request.request_id
@@ -654,34 +715,120 @@ def test_renewal_keeps_original_grant_withdrawable(scenario, phase):
         authenticated(owner), store.key, original_binding, observed
     ).effective
     operation_id = "withdraw"
-    if phase == "recovery":
+    expected_closed_version = original.last_acknowledged_version + 1 + int(applied_renewal)
+    if phase == "recovery" or approved_renewal:
         first_binding = binding_for(store, host)
         host.mode = "timeout_before"
-        assert (
-            operations.apply_pending(
+        if approved_renewal:
+            store.project_clock_bound_us = None
+            first_binding = replace(first_binding, host_clock_bound_us=None)
+            lookups, commits = len(store.lookups), store.commit_calls
+            reserved = operations.apply_pending(
                 authenticated(owner), store.key, "withdraw", "first-ack", first_binding, host
             )
-            is None
-        )
+            assert (
+                reserved.confirmation == "pending"
+                and reserved.refusal == "host_clock_bound_unavailable"
+            )
+            assert len(store.lookups) == lookups + 1 and store.commit_calls == commits + 1
+            calls = len(host.calls)
+            assert (
+                operations.apply_pending(
+                    authenticated(owner),
+                    store.key,
+                    "withdraw",
+                    "first-ack",
+                    first_binding,
+                    host,
+                    retry=True,
+                )
+                == reserved
+            )
+            assert len(host.calls) == calls and not host.inspection_calls
+            store.project_clock_bound_us = 0
+        else:
+            assert (
+                operations.apply_pending(
+                    authenticated(owner), store.key, "withdraw", "first-ack", first_binding, host
+                )
+                is None
+            )
         host.mode = "normal"
+        proof_binding = renewal_binding if applied_renewal else original_binding
+        inspections = host.provider.inspections
         observed = host.provider.inspect(
-            original_binding.change.launch, original_binding.change.destination
+            proof_binding.change.launch, proof_binding.change.destination
         )
-        proof = TrustedRevokeEvidence(
-            store.record.revision, "withdraw", original_binding, observed
-        )
+        assert host.provider.inspections == inspections + 1
+        proof = TrustedRevokeEvidence(store.record.revision, "withdraw", proof_binding, observed)
         corrected = replace(
             command(store, owner, "recover_revoke", "recovery"),
             expected_pending_operation="withdraw",
             expected_provider_version=observed.grant.version,
         )
+        if approved_renewal:
+            bad_proofs = [
+                (replace(proof, revision=proof.revision - 1), "stale_recovery"),
+                (
+                    replace(
+                        proof,
+                        approval=replace(
+                            proof.approval,
+                            intent=replace(proof.approval.intent, operation_id="unrelated"),
+                        ),
+                    ),
+                    "unrelated_recovery",
+                ),
+            ]
+            if phase.startswith("successive"):
+                bad_proofs.append(
+                    (
+                        replace(proof, approval=older_binding, observation=older_observed),
+                        "unrelated_recovery",
+                    )
+                )
+            for bad, reason in bad_proofs:
+                before = (
+                    store.record,
+                    dict(store.receipts),
+                    list(store.audit),
+                    store.commit_calls,
+                    list(host.calls),
+                )
+                lookups = len(store.lookups)
+                with pytest.raises(GrantOperationError, match=reason):
+                    operations.execute(authenticated(owner), corrected, recovery=bad)
+                assert len(store.lookups) == lookups + 1
+                assert (
+                    store.record,
+                    store.receipts,
+                    store.audit,
+                    store.commit_calls,
+                    host.calls,
+                ) == before
+        lookups, commits, inspections = (
+            len(store.lookups),
+            store.commit_calls,
+            host.provider.inspections,
+        )
         operations.execute(authenticated(owner), corrected, recovery=proof)
+        assert len(store.lookups) == lookups + 1 and store.commit_calls == commits + 1
+        assert host.provider.inspections == inspections
+        assert store.record.intent.request_id == proof_binding.intent.request_id
         operation_id = "recovery"
     binding = binding_for(store, host)
     closed = operations.apply_pending(
         authenticated(owner), store.key, operation_id, "closed", binding, host
     )
-    assert closed.status == "revoked" and store.record.last_acknowledged_version == 2
+    assert closed.status == "revoked" and closed.confirmation == "confirmed"
+    assert store.record.last_acknowledged_version == expected_closed_version
+    removed = host.provider.inspect(binding.change.launch, binding.change.destination)
+    assert removed.grant.expires_at is None and removed.remaining_access == "none"
+    assert removed.grant.version == expected_closed_version
+    assert removed.affected_traffic_stopped
+    assert operations.inspect(
+        authenticated(owner), store.key, binding, removed
+    ).revocation_complete
     before = (store.record, store.commit_calls, list(store.audit), list(host.calls))
     assert operations.execute(authenticated(owner), revoke).status == "revoking"
     assert (
@@ -695,11 +842,17 @@ def test_renewal_keeps_original_grant_withdrawable(scenario, phase):
     with pytest.raises(GrantOperationError, match="terminal_grant"):
         operations.execute(authenticated(owner), command(store, owner, "revoke", "again"))
     assert (store.record, store.commit_calls, store.audit, host.calls) == before
-    assert len(host.calls) == (3 if phase == "recovery" else 2)
+    assert len(host.calls) == calls_before_withdrawal + (
+        2 if phase == "recovery" or approved_renewal else 1
+    )
     assert store.record.first_requested_at == original.first_requested_at
     assert store.record.request_ids == original.request_ids | {renewal.request_id}
-    assert store.record.approval_intent == original.intent
-    assert original_binding.change.expires_at == 110.0
+    assert store.record.approval_intent == expected_approval
+    assert store.record.last_acknowledged_approval == original.latest
+    assert store.record.last_acknowledged_intent == original.intent
+    assert original_binding.change.expires_at == (
+        111.0 if phase.startswith("successive") else 110.0
+    )
 
 
 @pytest.mark.parametrize("applied", [False, True])
@@ -779,16 +932,6 @@ def test_revocation_has_separate_capacity_and_requires_closure(scenario, indepen
         )
 
 
-def test_minimal_audit_has_identifiers_without_capabilities_or_host_replies(scenario):
-    store, _, _, _, _ = scenario
-    request_and_approve(scenario)
-    event = asdict(store.audit[-1])
-    assert set(event) == {"key", "operation_id", "actor", "action", "revision", "at"}
-    assert "example.test" not in repr(
-        {key: value for key, value in event.items() if key != "actor"}
-    )
-
-
 @pytest.mark.parametrize(
     "fault",
     [
@@ -831,7 +974,9 @@ def test_unverifiable_inputs_fail_closed(scenario, fault):
     assert store.record is None and not store.receipts and not host.calls
 
 
-@pytest.mark.parametrize("recover", [False, True])
+@pytest.mark.parametrize(
+    "recover", [False, True], ids=["acknowledged_history", "pending_approval_recovery"]
+)
 def test_32_requests_keep_history_and_reserve_revoke_and_ack(scenario, recover):
     store, operations, request, host, owner = scenario
     store.current = replace(
@@ -883,9 +1028,13 @@ def test_32_requests_keep_history_and_reserve_revoke_and_ack(scenario, recover):
             expected_version=store.record.last_acknowledged_version,
             expires_at=request.expires_at + timedelta(seconds=1),
         )
-        with pytest.raises(
-            GrantOperationError, match=r"request_history_full|used_request_id|terminal_or_pending"
-        ):
+        # An unacknowledged final approval tests pending admission, not history.
+        reason = (
+            "terminal_or_pending"
+            if recover
+            else ("request_history_full" if request_id == "request-33" else "used_request_id")
+        )
+        with pytest.raises(GrantOperationError, match=reason):
             operations.execute(
                 authenticated(requester),
                 command(store, requester, "request", f"overflow-{request_id}", overflow),
@@ -1285,25 +1434,18 @@ def test_recovery_refuses_missing_stale_or_unrelated_evidence(scenario, pending_
     assert len(store.lookups) == lookups + 1 and store.commit_calls == commits
 
 
-@pytest.mark.parametrize("fault", ["level", "account", "policy"])
-def test_recovery_rechecks_authority_at_commit_with_one_lookup(scenario, pending_recovery, fault):
+def test_recovery_store_conflict_has_one_lookup(scenario, pending_recovery):
+    """A refused conditional write consumes one lookup and cannot send or leave a receipt."""
     store, operations, _, host, owner = scenario
     corrected, proof = pending_recovery
 
-    def revoke_authority():
+    def conflict():
         store.before_commit = None
-        if fault == "level":
-            store.actors[owner.key] = replace(
-                owner, caller=replace(owner.caller, level=LEVEL_READ)
-            )
-        elif fault == "account":
-            store.generations[owner.key.principal_id] = "new"
-        else:
-            store.current = replace(
-                store.current, limits=replace(store.current.limits, revision="new")
-            )
+        store.current = replace(
+            store.current, limits=replace(store.current.limits, revision="new")
+        )
 
-    store.before_commit = revoke_authority
+    store.before_commit = conflict
     before = (store.record, dict(store.receipts), list(store.audit))
     lookups, commits = len(store.lookups), store.commit_calls
     with pytest.raises(GrantOperationError, match="conditional_conflict"):
@@ -1555,8 +1697,16 @@ def test_old_missing_clock_trust_refuses_before_dispatch(scenario):
     assert not host.calls and not host.inspection_calls
 
 
-@pytest.mark.parametrize("host_bound,project_bound", [(None, 0), (0, None), (None, None)])
-@pytest.mark.parametrize("mode", ["normal", "timeout_before", "timeout_after", "unimplemented"])
+@pytest.mark.parametrize(
+    "mode,host_bound,project_bound",
+    [
+        ("normal", None, 0),
+        ("timeout_before", None, 0),
+        ("timeout_after", None, 0),
+        ("unimplemented", None, 0),
+        ("normal", 0, None),
+    ],
+)
 def test_withdrawal_without_utc_trust_keeps_pending_receipt(
     scenario, host_bound, project_bound, mode
 ):

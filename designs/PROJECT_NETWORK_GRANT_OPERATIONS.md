@@ -19,8 +19,12 @@ Inspection also requires current uncapped Editor authority in this internal API.
 Denying a renewal declines only the extension. The lineage keeps the original
 approval, request and intent, with their original deadline and actual conservative
 expiry. It retains the current revision and denial receipt, first request time and
-all consumed request IDs, including the denied ID. The denial action's receipt
-reports the retained lineage status, `approved`; it grants no new permission.
+all consumed request IDs, including the denied ID. The receipt's action is
+`deny`, its status is `approved` for the old grant, and its confirmation is
+`pending`: it denies the extension and supplies no new host proof. A future store
+must atomically persist the rewritten `latest.request_ids`, including the denied
+ID, with the grant, receipt and audit. A late denial can be refused and leave an
+expired renewal `requested` and ineffective until explicitly revoked.
 Pending renewals remain withdrawable against the last approved request. Denial
 cannot confirm access, extend expiry or reopen an originally denied/revoked grant.
 
@@ -30,6 +34,10 @@ The decision lookup supplies the current owner, owner policy, principal permissi
 account generations and role/session bindings, including bounded eligible
 reviewers and the latest grant. A saved caller supplies no deferred authority.
 Providers unable to prove these predicates transactionally must refuse writes.
+The memory double checks operation conflict handling and dispatch ordering;
+whole-snapshot equality does not establish transactional database enforcement.
+The eventual storage adapter needs the full keyed authority-predicate matrix for
+creation, updates and recovery under its real isolation and locking behavior.
 
 The future service call runs after intent commit, as the project service identity,
 through the session service and routed by host ID to the runner tunnel owner.
@@ -52,8 +60,18 @@ creates a new withdrawal intent at an exact trusted provider version. It cannot
 renew access, reopen the lineage or retarget the prior intent. A capped approval
 can supply removal evidence but cannot confirm the original longer approval.
 
+`last_acknowledged_approval` and `last_acknowledged_intent` retain the last grant
+confirmed through the conditional receipt path. Requesting or approving a renewal
+does not overwrite them. Only accepted grant confirmation advances this pair;
+withdrawal confirmation advances the version without inventing a grant approval.
+Recovery considers exactly this retained pair and the latest project approval's
+intent. Fresh evidence can therefore identify the original still-applied grant,
+or a renewal that applied but whose reply was lost. Once a later grant is
+acknowledged, the older retained pair is replaced and cannot authorize recovery.
+No request-history scan or additional store/provider read is introduced.
+
 The caller supplies transient `TrustedRevokeEvidence` captured outside the
-transaction, bound to the pending revision/operation, original approval, exact
+transaction, bound to the pending revision/operation, selected approval, exact
 launch, generation and destination. The observation must confirm that original
 provider command; its version must not regress the pending withdrawal's fence
 or be older than the project's stored last acknowledged version. Unknown,
@@ -161,7 +179,14 @@ Propose two project-owned tables in a separate additive schema change:
   approved/actual conservative deadlines and bounded request history. Add
   `last_acknowledged_version` to this table's proposal only, initialized to zero
   for a new lineage and advanced only by conditional confirmation. Preserve the
-  original intent, pending uncertainty and receipt history. No migration is
+  last acknowledged approval and its exact project intent separately from the
+  latest pending approval, using the two retained fields above. Persist promotion
+  of that pair atomically with the accepted confirmation, version and receipt;
+  carry it unchanged through renewal requests and decisions. It adds two bounded
+  project-state values to this proposal, not another history or lookup. Never
+  reconstruct missing retained state from a live provider version, host-local
+  object identity or monotonic clock. Preserve pending uncertainty and receipts.
+  No schema, migration, wire or adapter implementation is
   included. Approve the canonical trusted lineage
   identity and its uniqueness constraint before permitting another grant ID to
   represent the same lineage or bypass the history bound.

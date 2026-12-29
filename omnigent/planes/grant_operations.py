@@ -240,6 +240,8 @@ class GrantRecord:
     last_acknowledged_version: int = 0
     actual_expires_at: datetime | None = None
     requires_withdrawal: bool = False
+    last_acknowledged_approval: GrantApproval | None = None
+    last_acknowledged_intent: NetworkIntent | None = None
 
 
 @dataclass(frozen=True)
@@ -302,6 +304,7 @@ class GrantStore(Protocol):
     def lookup(self, key: GrantKey, actor: ActorKey, operation_id: str) -> GrantLookup:
         """One fixed-key lookup; at most six eligible reviewers, no member listing.
 
+        SQL uses LIMIT MAX_REVIEWERS + 1; refuse overflow, never truncate authority.
         Resolve owner/policy, role bindings, principal shares/account generations,
         destination, latest request and keyed receipt. Missing proof fails closed.
         Project clock bounds are explicit trusted inputs, with no fallback source.
@@ -633,6 +636,8 @@ class GrantOperations:
                 approval_intent=prior.approval_intent if prior else None,
                 last_acknowledged_version=prior.last_acknowledged_version if prior else 0,
                 actual_expires_at=prior.actual_expires_at if prior else None,
+                last_acknowledged_approval=prior.last_acknowledged_approval if prior else None,
+                last_acknowledged_intent=prior.last_acknowledged_intent if prior else None,
             )
         _require(prior is not None, "missing_grant")
         assert prior is not None
@@ -691,11 +696,16 @@ class GrantOperations:
         intent = None
         if status in ("approved", "revoking"):
             assert found.destination is not None
+            withdrawal = (
+                recovery.approval.intent
+                if command.action == "recover_revoke" and recovery
+                else prior.last_acknowledged_intent or prior.approval_intent
+            )
             intent = NetworkIntent(
                 command.key,
                 command.operation_id,
-                latest.request.request_id
-                if status == "revoking" and latest is not None
+                withdrawal.request_id
+                if status == "revoking" and withdrawal is not None
                 else prior.request.request_id,
                 found.destination,
                 (
@@ -732,9 +742,8 @@ class GrantOperations:
             "no_pending_withdrawal",
         )
         assert record is not None and record.intent is not None
-        approval = record.approval_intent
-        _require(proof is not None and approval is not None, "unverified_recovery")
-        assert proof is not None and approval is not None
+        _require(proof is not None, "unverified_recovery")
+        assert proof is not None
         _require(
             proof.revision == record.revision
             and proof.pending_operation
@@ -743,12 +752,17 @@ class GrantOperations:
             == record.intent.operation_id,
             "stale_recovery",
         )
+        approval, approval_intent = record.latest, record.approval_intent
+        if proof.approval.intent == record.last_acknowledged_intent:
+            approval = record.last_acknowledged_approval
+            approval_intent = record.last_acknowledged_intent
+        _require(approval is not None and approval_intent is not None, "unverified_recovery")
+        assert approval is not None and approval_intent is not None
         _require(
-            approval.key == command.key
-            and approval.destination == found.destination
-            and record.latest is not None
-            and approval.request_id == record.latest.request.request_id
-            and _binding_matches(proof.approval, approval),
+            approval_intent.key == command.key
+            and approval_intent.destination == found.destination
+            and approval_intent.request_id == approval.request.request_id
+            and _binding_matches(proof.approval, approval_intent),
             "unrelated_recovery",
         )
         # Withdrawal needs a fresh conditional state proof, not a UTC clock mapping.
@@ -909,6 +923,12 @@ class GrantOperations:
             else record.last_acknowledged_version,
             actual_expires_at=actual,
             requires_withdrawal=not accepted,
+            last_acknowledged_approval=record.latest
+            if accepted and expected_state == "enforced"
+            else record.last_acknowledged_approval,
+            last_acknowledged_intent=reply.intent
+            if accepted and expected_state == "enforced"
+            else record.last_acknowledged_intent,
         )
         return self._commit(
             actor,
