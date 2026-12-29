@@ -187,6 +187,17 @@ jobs:
         if: steps.cloudflare.outputs.ubi == 'true'
         run: docker run --rm omnigent-ubi:dependency omnigent --help
 
+      # The `omnigent` script has an absolute shebang, so only the default
+      # command shows which `python` the image finds on PATH.
+      - name: UBI server smoke
+        if: steps.cloudflare.outputs.ubi == 'true'
+        run: |
+          docker run -d --name ubi-smoke -e DATABASE_URL=sqlite:////data/smoke.db omnigent-ubi:dependency
+          if ! timeout 90 bash -c 'until docker exec ubi-smoke curl -fs http://127.0.0.1:8000/health 2>/dev/null; do sleep 2; done'; then
+            docker logs ubi-smoke
+            exit 1
+          fi
+
   result:
     name: Docker result
     if: always()
