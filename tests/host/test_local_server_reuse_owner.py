@@ -477,7 +477,7 @@ def test_spawn_check_is_windows_only(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_ensure_stops_a_windows_server_whose_port_listeners_are_unknown(
     fake_windows, pidfile, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The parent would send its admin token to whatever listens once /health answers.
+    # An unreadable table stops the child and leaves no record.
     fake_windows(None, {})
     monkeypatch.setattr(local_server, "server_config_signature", lambda **_: "sig")
     monkeypatch.setattr(local_server, "_resolve_effective_base_path", lambda: "/")
