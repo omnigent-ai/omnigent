@@ -1883,9 +1883,6 @@ async def test_native_sending_cannot_restore_an_old_opening(
 
     async with contextlib.AsyncExitStack() as stack:
         if delivery == "runner":
-            await stack.enter_async_context(
-                _tunnel(board.client, child, request_gate=("/resolve", post_started, resume_post))
-            )
             waiter = asyncio.create_task(
                 pending_approvals.wait_for_user_verdict(
                     elicitation_id=eid,
@@ -1898,6 +1895,11 @@ async def test_native_sending_cannot_restore_an_old_opening(
                 sid,
                 {"type": "response.elicitation_request", "elicitation_id": eid, "params": params},
             )
+            # The runner replays open prompts when its stream connects, so connect and wait first.
+            await stack.enter_async_context(
+                _tunnel(board.client, child, request_gate=("/resolve", post_started, resume_post))
+            )
+            await poll_until_async(lambda: pending_elicitations.snapshot_for(board.target))
         else:
             waiter = asyncio.create_task(
                 _publish_and_wait_for_harness_elicitation(
