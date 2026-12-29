@@ -4299,6 +4299,11 @@ async def test_a_preflight_session_read_for_another_session_is_not_reused() -> N
     assert store.released == [(task.id, "conv_prev")]
     assert continued.session_id is None
     assert PREFLIGHT_SESSION.get() is None
+    # A fire that raises drops its session too.
+    with pytest.raises(RuntimeError), preflight_session_scope():
+        PREFLIGHT_SESSION.set(_continued_session(id="conv_other"))
+        raise RuntimeError("Synthetic fire failure")
+    assert PREFLIGHT_SESSION.get() is None
 
 
 @pytest.mark.asyncio

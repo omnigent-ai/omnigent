@@ -98,7 +98,16 @@ async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "closed",
-    ["factory_off", "owner_off", "another_owner", "rule_paused", "edited", "retargeted", "shared"],
+    [
+        "factory_off",
+        "owner_off",
+        "beta_unready",
+        "another_owner",
+        "rule_paused",
+        "edited",
+        "retargeted",
+        "shared",
+    ],
 )
 async def test_a_closed_gate_or_paused_rule_runs_no_turn_and_writes_no_session(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, closed: str
@@ -110,6 +119,9 @@ async def test_a_closed_gate_or_paused_rule_runs_no_turn_and_writes_no_session(
     elif closed == "owner_off":
         enabled = factory._enabled_for
         monkeypatch.setattr(factory, "_enabled_for", lambda user: user != ALICE and enabled(user))
+    elif closed == "beta_unready":
+        # The deployment reports beta storage as not ready yet.
+        monkeypatch.setattr(factory, "_beta_ready", lambda: False)
     elif closed == "another_owner":
         app.state.permission_store.ensure_user(BOB)
         with get_or_create_engine(db_uri).begin() as connection:
