@@ -2252,9 +2252,9 @@ async def _send_to_in_flight_child(
             f"Held the message for sub-agent {agent!r} title {title!r}: its terminal is "
             "waiting on a prompt or dialog (e.g. a permission approval), so the message "
             "has not been delivered yet. It is delivered once that prompt is resolved; "
-            "resending queues another copy. sys_session_get_info lists it under "
-            "pending_input_ids and names the prompt in blocked_on; the turn's result "
-            "still arrives via sys_read_inbox."
+            "resending queues another copy. sys_session_get_info names the prompt in "
+            "blocked_on and lists the message under pending_input_ids while the server "
+            "retains its receipt; the turn's result still arrives via sys_read_inbox."
         )
     else:
         status = "running"
