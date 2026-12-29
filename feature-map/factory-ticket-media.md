@@ -81,8 +81,15 @@ newest first within each level. Clear Kind, Owner and Needs filters and grouping
 use Priority; the menu explains when it is unavailable. Default restores the existing order.
 Sort appears once a loaded ticket has shown priority support. When filters match no tickets, Sort stays available if an earlier load for this project and viewer showed support.
 An initially empty board cannot discover support. Once seen, support stays available
-for the same server, project and viewer even if a later response omits priority. Search keeps its existing ordering. Changing sorts
-shows the usual lane loading state and starts a fresh first page.
+for the same server, project and viewer. If a Priority response omits a valid level
+on any ticket, or a Priority continuation returns a malformed-cursor 400, the board
+returns to Default. It cancels and removes the Priority pages, then reads a fresh
+first page and ordinary unread markers for each open lane. Other errors keep the
+existing retry policy. Default stays selected through later refreshes, including
+after a rollback; choose Priority again to retry. An empty page without a cursor
+does not reveal server support and does not trigger a reset. Search keeps its
+existing ordering. Changing sorts shows the usual lane loading state and starts a
+fresh first page.
 
 ### Completed-ticket final update
 
@@ -171,6 +178,10 @@ on the plain board. Verify that Kind, Owner and Needs filters and Owner or Kind 
 disable Priority with a reason, and that clearing them restores it. Readers cannot edit; old
 servers show no ticket priority chip. An older server's first load offers no
 Priority sorting; observed support stays latched until the server, project or viewer changes or the board remounts.
+The sorting journeys also exercise older replicas that ignore the order parameter
+and return newest-first cursors. Verify that a downgrade selects Default once,
+including when it happens on a continuation, and that later refreshes stay on
+Default until Priority is explicitly selected again.
 
 For `completed-result`, use a disposable ticket in a project with an active stage
 and at least two end stages so one can be reclassified without removing the last:

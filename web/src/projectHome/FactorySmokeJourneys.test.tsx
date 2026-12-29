@@ -2281,19 +2281,50 @@ describe("Board priority sorting", () => {
         .findAll()
         .filter((query) => query.queryKey.at(-2) === "priority"),
     ).toEqual([]);
+    for (const stage of STAGES)
+      fireEvent.click(
+        within(screen.getByRole("region", { name: stage.name })).getByRole("button", {
+          name: "Show more tickets",
+        }),
+      );
+    await waitForBoardReads(view.client);
+    function expectDefaultRefetch(ticketStart: number, readStart: number) {
+      expect(screen.getByRole("button", { name: "Sort tickets" })).toBeVisible();
+      expect(server.ticketQueries.slice(ticketStart)).toHaveLength(STAGES.length * 2);
+      expect(server.readQueries.slice(readStart)).toHaveLength(STAGES.length * 2);
+      for (const stage of STAGES) {
+        const low = replica.rows.find((ticket) => ticket.title === `${stage.name} low`)!;
+        const cursors = [null, `${low.created_at}:${low.id}`];
+        expect(
+          server.ticketQueries
+            .slice(ticketStart)
+            .filter((query) => query.get("stage_id") === stage.id)
+            .map((query) => [query.get("order"), query.get("after")]),
+        ).toEqual(cursors.map((cursor) => [null, cursor]));
+        expect(
+          server.readQueries
+            .slice(readStart)
+            .filter((query) => query.get("stage_id") === stage.id)
+            .map((query) => query.get("after")),
+        ).toEqual(cursors);
+        expect(
+          within(screen.getByRole("region", { name: stage.name }))
+            .getAllByTestId("factory-ticket-card")
+            .map((card) => card.getAttribute("aria-label")),
+        ).toEqual(["none", "low", "medium", "high"].map((level) => `${stage.name} ${level}`));
+      }
+    }
     const laterTickets = server.ticketQueries.length;
     const laterReads = server.readQueries.length;
     await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
     await waitForBoardReads(view.client);
-    expectDefaultReset(server, laterTickets, laterReads);
-    expect(server.ticketQueries.slice(laterTickets)).toHaveLength(STAGES.length);
+    expectDefaultRefetch(laterTickets, laterReads);
     replica.legacy = false;
     const restoredTickets = server.ticketQueries.length;
     const restoredReads = server.readQueries.length;
     await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
     await waitForBoardReads(view.client);
-    expectDefaultReset(server, restoredTickets, restoredReads);
-    expect(server.ticketQueries.slice(restoredTickets)).toHaveLength(STAGES.length);
+    expectDefaultRefetch(restoredTickets, restoredReads);
     await chooseTicketSort("Priority");
     await screen.findByRole("button", { name: "Sort: Priority" });
     await waitForBoardReads(view.client);
