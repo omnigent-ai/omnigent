@@ -247,8 +247,8 @@ describe("ToolCard rendering", () => {
     // WHY: a successful call's details wait behind the expand, so the row reads as its title.
     expect(trigger.textContent).not.toContain("Task plan updated");
     expect(screen.getByText("3.3s")).toBeInTheDocument();
-    // WHY: row text follows the Interface font size.
-    expect(trigger).toHaveClass("text-ui");
+    // Tool rows use the caption size of the selected interface font.
+    expect(trigger).toHaveClass("text-sm");
     expect(screen.getByText("Manage todo list")).toHaveClass("font-medium");
   });
 

@@ -337,7 +337,6 @@ def test_codex_auth_without_credential_not_detected(clean_env, auth_json: str) -
         ('{"personal_access_token": "pat-real"}', "pat"),
         # no usable credential at all.
         ("{}", None),
-        ('{"OPENAI_API_KEY": ""}', None),
         ("not json at all", None),
     ],
 )

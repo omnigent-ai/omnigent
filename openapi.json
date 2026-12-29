@@ -745,7 +745,7 @@
         "type": "object"
       },
       "AutomationFailure": {
-        "description": "Latest sessionless failure, without prompts or raw error details.",
+        "description": "Latest failure without a session, or one its agent reported, without raw details.",
         "properties": {
           "error_code": {
             "anyOf": [
@@ -769,6 +769,17 @@
               }
             ],
             "title": "Finished At"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
           },
           "run_id": {
             "title": "Run Id",
@@ -5106,7 +5117,7 @@
       },
       "InboxItemAction": {
         "additionalProperties": false,
-        "description": "An agent-defined action: a button that opens a session prefilled with `prompt`.",
+        "description": "An agent-defined action: a button carrying `prompt`.\n\n`target` says where the prompt goes. `\"new_session\"` (the default when\nomitted) opens a new session prefilled with it; `\"source_session\"` sends\nit as the user's message to the session that posted the item.",
         "properties": {
           "label": {
             "maxLength": 60,
@@ -5119,6 +5130,21 @@
             "minLength": 1,
             "title": "Prompt",
             "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "enum": [
+                  "source_session",
+                  "new_session"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
           }
         },
         "required": [
@@ -9588,6 +9614,10 @@
             "title": "Session Journal",
             "type": "boolean"
           },
+          "session_leave_enabled": {
+            "title": "Session Leave Enabled",
+            "type": "boolean"
+          },
           "session_list_scoped_archives": {
             "default": true,
             "title": "Session List Scoped Archives",
@@ -9755,6 +9785,10 @@
             "title": "Ticket Activity Push",
             "type": "boolean"
           },
+          "user_directory_available": {
+            "title": "User Directory Available",
+            "type": "boolean"
+          },
           "workflow_sharing": {
             "default": false,
             "title": "Workflow Sharing",
@@ -9773,12 +9807,14 @@
           "needs_setup",
           "databricks_features",
           "managed_sandboxes_enabled",
+          "user_directory_available",
           "sandbox_provider",
           "sandbox_providers",
           "enabled_connections",
           "sharing_mode",
           "public_sharing_enabled",
           "comment_sharing_enabled",
+          "session_leave_enabled",
           "server_version",
           "smart_routing_enabled",
           "smart_routing_sources",
@@ -13605,6 +13641,12 @@
             "description": "Project display name.",
             "title": "Name",
             "type": "string"
+          },
+          "sessions_follow_project_acl": {
+            "default": false,
+            "description": "Whether the project's Share alone gives its sessions' access now, so they refuse their own shares. Sent only when true.",
+            "title": "Sessions Follow Project Acl",
+            "type": "boolean"
           }
         },
         "required": [
@@ -27779,7 +27821,7 @@
     },
     "/v1/sessions/{session_id}/permissions/{target_user_id}": {
       "delete": {
-        "description": "Revoke a permission on a session \u2014 someone else's, or your own.\n\nTwo shapes, one endpoint:\n\n* *Revoke* \u2014 removing **another** user's grant is a management\n  action and needs manage access.\n* *Leave* \u2014 removing **your own** grant (\"unshare myself\", so a\n  shared session stops cluttering your sidebar) needs only read\n  access, since giving up access requires no privilege.\n\nEither way the owner grant is protected: it is what keeps the\nsession reachable, so revoking it would orphan the session. That\nguard covers the self case too \u2014 an owner cannot leave, and\narchives or deletes instead. A manage-level *grantee* is still a\nguest and may leave. Leaving records no lasting refusal, so the\nowner re-granting brings the session back.\n\nIdempotent: 204 whether or not a grant existed.\n\n**Returns:** 204 No Content.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session or no access, 403 when the target holds the owner grant, 400 when leaving a sub-agent session, 401 if unauthenticated.",
+        "description": "Revoke a permission on a session \u2014 someone else's, or your own.\n\nTwo shapes, one endpoint:\n\n* *Revoke* \u2014 removing **another** user's grant is a management\n  action and needs manage access.\n* *Leave* \u2014 removing **your own** grant (\"unshare myself\", so a\n  shared session stops cluttering your sidebar) needs only read\n  access, since giving up access requires no privilege.\n\nEither way the owner grant is protected: it is what keeps the\nsession reachable, so revoking it would orphan the session. That\nguard covers the self case too \u2014 an owner cannot leave, and\narchives or deletes instead. A manage-level *grantee* is still a\nguest and may leave. Leaving records no lasting refusal, so the\nowner re-granting brings the session back.\n\nIdempotent: 204 whether or not a grant existed.\n\n**Returns:** 204 No Content.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session or no access, 403 when the target holds the owner grant or the server has leaving turned off, 400 when leaving a sub-agent session, 401 if unauthenticated.",
         "operationId": "revoke_permission_v1_sessions__session_id__permissions__target_user_id__delete",
         "parameters": [
           {

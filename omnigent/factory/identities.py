@@ -952,6 +952,7 @@ def create_identity(
         project_id=caller.project.id,
         user_id=None if caller.source_session_id else caller.user_id,
         session_id=caller.source_session_id,
+        author=caller.author_kind,
         subject_id=identity.id,
     )
     return _view(factory, caller, identity, agents=agents)
@@ -1061,6 +1062,7 @@ def update_identity(
                 project_id=caller.project.id,
                 user_id=None if caller.source_session_id else caller.user_id,
                 session_id=caller.source_session_id,
+                author=caller.author_kind,
                 subject_id=after.id,
                 props={"fields": fields},
             )
@@ -1101,6 +1103,7 @@ def delete_identity(
         project_id=caller.project.id,
         user_id=None if caller.source_session_id else caller.user_id,
         session_id=caller.source_session_id,
+        author=caller.author_kind,
         subject_id=key,
     )
     return {"object": "project.identity.deleted", "id": api_identity_id(key), "deleted": True}

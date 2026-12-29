@@ -113,7 +113,6 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
     error: id && id === failedSession.id ? new Error("Snapshot unavailable") : null,
   }),
 }));
-vi.mock("@/hooks/useWorkingLabelTick", () => ({ useWorkingLabelTick: () => 0 }));
 // A project Home's Reply composer checks edit access through the sidebar's sessions.
 vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
   ...(await importOriginal<typeof PermissionsModule>()),
@@ -2983,7 +2982,7 @@ describe("side-chat scroll position", () => {
     expect(scrollIntoView).toHaveBeenCalledWith({ block: "end" });
   });
 
-  it("follows the list's size while the reader is at the end", () => {
+  it("follows list growth until the reader opens a trace", () => {
     // A reply's last markdown update can land after the render that changed the turn.
     const observers: { callback: () => void; targets: Element[]; disconnect: () => void }[] = [];
     vi.stubGlobal(
@@ -3011,7 +3010,26 @@ describe("side-chat scroll position", () => {
       expect(
         screen.getByText("Ask a question here without affecting the main conversation."),
       ).toBeInTheDocument();
-      act(() => conversation.setState({ blocks: earlierAnswer }));
+      const tools = itemsToBlocks([
+        {
+          id: "cmd",
+          response_id: "turn_earlier",
+          type: "function_call",
+          name: "Bash",
+          arguments: "{}",
+          call_id: "cmd",
+          status: "completed",
+        },
+        {
+          id: "out",
+          response_id: "turn_earlier",
+          type: "function_call_output",
+          call_id: "cmd",
+          output: "ok",
+          status: "completed",
+        },
+      ]);
+      act(() => conversation.setState({ blocks: [...tools, ...earlierAnswer] }));
       const answer = screen.getByText("Earlier side-chat answer");
       const list = observers.find((observer) => observer.targets.some((t) => t.contains(answer)))!;
 
@@ -3019,8 +3037,8 @@ describe("side-chat scroll position", () => {
       act(() => list.callback());
       expect(scrollIntoView).toHaveBeenCalledWith({ block: "end" });
 
-      scrollReaderUp();
       scrollIntoView.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: /^Worked\b/, expanded: false }));
       act(() => list.callback());
       expect(scrollIntoView).not.toHaveBeenCalled();
 
@@ -3095,6 +3113,27 @@ describe("side-chat slash commands", () => {
     fireEvent.change(input, { target: { value } });
     return input as HTMLTextAreaElement;
   }
+
+  it("keeps the first line of a long draft in view when Tab completes a skill", async () => {
+    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
+    skillsFixture.current = { skills: [review], skillsStatus: "ready" };
+    renderPane(<SideChatPane childId={childId} />);
+    const rest = "\nmore context".repeat(20);
+    const input = typeSlash(`/rev${rest}`);
+    await userEvent.click(input);
+    fireEvent.select(input, { target: { selectionStart: 4, selectionEnd: 4 } });
+    // jsdom has no layout. Give the draft a scrollable ten-row viewport.
+    input.style.lineHeight = "20px";
+    input.style.padding = "0px";
+    Object.defineProperties(input, {
+      scrollHeight: { value: 420 },
+      clientHeight: { value: 200 },
+    });
+    fireEvent.keyDown(input, { key: "Tab" });
+    expect(input).toHaveValue(`/review${rest}`);
+    expect(input.selectionStart).toBe(7);
+    expect(input.scrollTop).toBe(0);
+  });
 
   it("offers the child's skills when typing / in a live side chat", () => {
     conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
