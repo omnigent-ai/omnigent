@@ -3807,13 +3807,21 @@ async def _owner_hosts_are_offline(deps: FireDeps, task: ScheduledTask) -> bool:
     One read on ``uq_hosts_workspace_user_id_name`` (at most 21 rows) per refused
     unpinned run. More rows, or a failed read, isn't offline: the run fails as before.
     """
+    from omnigent.server.routes._host_launch import host_liveness_ttl_s
+
     if deps.host_store is None:
         return False
     owner = task.user_id or RESERVED_USER_LOCAL
-    try:
-        return not await asyncio.to_thread(
-            deps.host_store.owner_may_have_online_host, owner, user_hosts_only=True
+    host_store = deps.host_store
+
+    def _may_be_online() -> bool:
+        # The same liveness window as a single host's check.
+        return host_store.owner_may_have_online_host(
+            owner, user_hosts_only=True, ttl_s=host_liveness_ttl_s()
         )
+
+    try:
+        return not await asyncio.to_thread(_may_be_online)
     except Exception:
         _logger.warning(
             "scheduled fire: could not check whether task %s's hosts are offline",

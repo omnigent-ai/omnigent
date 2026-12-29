@@ -4618,6 +4618,38 @@ async def test_an_unpinned_run_whose_chosen_host_disconnects_fails_while_another
     assert (run.status, run.error_code) == ("failed", "host_offline")
 
 
+@pytest.mark.parametrize(
+    ("seen_ago_s", "outcome"), [(120, "failed"), (200, "skipped")], ids=["live", "stale"]
+)
+async def test_an_unpinned_run_judges_its_owners_hosts_by_the_configured_window(
+    store, db_uri, monkeypatch, seen_ago_s, outcome
+) -> None:
+    """With a 180 s liveness window, a host row seen 120 s ago is live, so the run fails."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlHost
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.routes import _host_launch
+    from omnigent.stores.host_store import HostStore
+
+    monkeypatch.setattr(_host_launch, "host_liveness_ttl_s", lambda: 180)
+    claimed = _claim(store, host_id=None, workspace=None)
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id == _HOST_ID)
+            .values(updated_at=int(time.time()) - seen_ago_s)
+        )
+    deps = _deps(store, host_store=hosts, host_registry=FakeHostRegistry())
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == (outcome, "no_online_host")
+
+
 def _raise_database_error(*args: Any, **kwargs: Any) -> Any:
     raise RuntimeError("database unavailable")
 

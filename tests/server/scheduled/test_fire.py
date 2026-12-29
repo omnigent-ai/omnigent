@@ -624,12 +624,14 @@ class FakeHostStore:
         self.reads += 1
         return self.hosts.get(host_id)
 
-    def owner_may_have_online_host(self, owner_id: str, *, user_hosts_only: bool = False) -> bool:
+    def owner_may_have_online_host(
+        self, owner_id: str, *, user_hosts_only: bool = False, ttl_s: int | None = None
+    ) -> bool:
         self.reads += 1
         return any(
             (host.user_id or RESERVED_USER_LOCAL) == owner_id
             and not (user_hosts_only and host.sandbox_provider is not None)
-            and host_is_live(host)
+            and host_is_live(host, ttl_s=ttl_s)
             for host in self.hosts.values()
             if host is not None
         )
