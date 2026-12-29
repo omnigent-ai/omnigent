@@ -9732,13 +9732,14 @@ def _parsed_server_version(reported: object) -> Version | None:
     :param reported: The reported value, e.g. ``"0.22.0"``, ``"source"`` or ``None``.
     :returns: The parsed version, or ``None`` when it isn't a valid version string.
     """
-    from packaging.version import InvalidVersion, Version
+    from packaging.version import Version
 
     if not isinstance(reported, str):
         return None
     try:
         return Version(reported)
-    except InvalidVersion:
+    # ``InvalidVersion`` is a ``ValueError``; an oversized number raises a plain one.
+    except ValueError:
         return None
 
 

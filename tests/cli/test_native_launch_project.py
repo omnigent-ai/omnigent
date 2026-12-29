@@ -358,25 +358,29 @@ async def test_an_older_info_version_is_refused_without_the_fallback() -> None:
     [
         httpx.Response(200, json={"smart_routing_enabled": False}),
         httpx.Response(200, json={"server_version": "source"}),
+        # Too many digits for int(): the parser raises a plain ValueError.
+        httpx.Response(200, json={"server_version": "1." + "9" * 4301}),
         httpx.Response(500, text="unavailable"),
         httpx.Response(200, text="not json"),
     ],
 )
-@pytest.mark.parametrize(
-    ("legacy_version", "refusal"),
-    [("0.22.0", None), ("source", "this server reported 'source'")],
-)
 async def test_the_version_route_decides_when_info_has_no_usable_version(
-    info_response: httpx.Response, legacy_version: str, refusal: str | None
+    info_response: httpx.Response,
 ) -> None:
     respx.get(f"{_BASE}/v1/info").mock(return_value=info_response)
-    legacy = _mock_server_version(legacy_version)
+    legacy = _mock_server_version("0.22.0")
 
     async with httpx.AsyncClient(base_url=_BASE) as client:
-        if refusal is None:
-            await _require_project_aware_session_create(client)
-        else:
-            with pytest.raises(click.ClickException, match=re.escape(refusal)):
-                await _require_project_aware_session_create(client)
+        await _require_project_aware_session_create(client)
 
     assert legacy.called
+
+
+@respx.mock
+async def test_a_source_version_route_is_refused_when_info_has_no_version() -> None:
+    _mock_server_info()
+    _mock_server_version("source")
+
+    async with httpx.AsyncClient(base_url=_BASE) as client:
+        with pytest.raises(click.ClickException, match=re.escape("this server reported 'source'")):
+            await _require_project_aware_session_create(client)
