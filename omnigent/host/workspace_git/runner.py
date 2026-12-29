@@ -21,11 +21,14 @@ import logging
 import os
 import re
 import select
+import shutil
 import signal
+import stat
 import subprocess
+import tempfile
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
@@ -282,7 +285,10 @@ def trusted_search_path() -> str:
 
 
 def _environment(
-    *, literal_pathspecs: bool = True, store: Mapping[str, str] | None = None
+    *,
+    literal_pathspecs: bool = True,
+    store: Mapping[str, str] | None = None,
+    common_directory: Path | None = None,
 ) -> dict[str, str]:
     """The child's environment: a fixed allowlist, plus a snapshot store's own variables.
 
@@ -296,6 +302,8 @@ def _environment(
         if unexpected:
             raise ValueError(f"Not a store variable: {sorted(unexpected)}")
         environment.update(store)
+    if common_directory is not None:
+        environment["GIT_COMMON_DIR"] = str(common_directory)
     environment.update(test_environment)
     if not literal_pathspecs:
         environment.pop("GIT_LITERAL_PATHSPECS", None)
@@ -668,6 +676,7 @@ async def _run(
     literal_pathspecs: bool = True,
     store_environment: Mapping[str, str] | None = None,
     configuration: Sequence[str] = (),
+    common_directory: Path | None = None,
 ) -> GitOutput:
     """Start one Git child once ``slots`` allow it, and clean up its process group.
 
@@ -691,7 +700,11 @@ async def _run(
             process = await start_owned_process(
                 argv,
                 cwd=working_directory,
-                env=_environment(literal_pathspecs=literal_pathspecs, store=store_environment),
+                env=_environment(
+                    literal_pathspecs=literal_pathspecs,
+                    store=store_environment,
+                    common_directory=common_directory,
+                ),
                 stdin=stdin,
             )
         except OSError:
@@ -776,11 +789,12 @@ def parse_behavior_configuration(records: bytes) -> _BehaviorConfiguration:
         section, dot, rest = key.partition(".")
         if not dot:
             continue
-        subsection, _, variable = rest.rpartition(".")
+        subsection, has_subsection, variable = rest.rpartition(".")
         section, variable = section.lower(), variable.lower()
         if (
             section == "filter"
-            and subsection
+            # `[filter ""]` is a driver too: an empty `filter=` attribute selects it.
+            and has_subsection
             and variable in ("clean", "process", "smudge", "required")
         ):
             # `-c filter.<name>.clean=` splits at the first `=`.
@@ -806,6 +820,178 @@ def _filter_overrides(drivers: frozenset[str]) -> list[str]:
     return overrides
 
 
+# Subcommands that run clean filters on working-tree content. They run against a private
+# common directory, so no driver is selected whatever its name or when it was written.
+_CONVERTING_SUBCOMMANDS = frozenset({"diff", "status", "update-index"})
+# Common-directory entries those subcommands read or write; the private directory links them.
+_SHARED_COMMON_ENTRIES = (
+    "objects",
+    "refs",
+    "packed-refs",
+    "reftable",
+    "shallow",
+    "info/exclude",
+    "info/grafts",
+)
+_COMMON_METADATA_CHUNK_BYTES = 64 * 1024
+_PRIVATE_COMMON_FAILURE = "Git's private common directory couldn't be set up or removed"
+# Private common directories whose removal failed, oldest retry first. Later calls retry them,
+# so a storage fault that clears doesn't leave them on the host.
+_abandoned_private_commons: dict[Path, None] = {}
+# Each call retries at most this many, so the work per call stays fixed while a fault persists.
+_ABANDONED_PRIVATE_COMMON_RETRIES = 4
+# With this many retained, calls refuse to create another until cleanup catches up.
+_ABANDONED_PRIVATE_COMMON_LIMIT = 16
+
+
+def _remove_private_common(private: Path) -> bool:
+    """Remove *private*, or keep it for a later call to retry; ``True`` once it's gone."""
+    _abandoned_private_commons.pop(private, None)
+    try:
+        shutil.rmtree(private)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        # Re-added at the end, so the next call's bounded retry reaches the others first.
+        _abandoned_private_commons[private] = None
+        return False
+    return True
+
+
+def _copy_common_metadata(path: Path, destination: IO[bytes]) -> bytes:
+    """Copy a regular file in the common directory into ``destination``, a chunk at a time.
+
+    :returns: Its last byte, or ``b""`` when it is absent or empty.
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return b""
+    last = b""
+    with os.fdopen(descriptor, "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise GitError(GitProblem.UNSAFE_CONFIGURATION)
+        while chunk := source.read(_COMMON_METADATA_CHUNK_BYTES):
+            destination.write(chunk)
+            last = chunk[-1:]
+    return last
+
+
+_REPOSITORY_FORMAT_KEYS = r"^(core\.repositoryformatversion|extensions\..*)$"
+
+
+def _config_quote(value: bytes) -> bytes:
+    return b'"' + value.replace(b"\\", b"\\\\").replace(b'"', b'\\"') + b'"'
+
+
+def render_repository_format(records: bytes) -> bytes:
+    """A config fragment that restates the repository format from ``config --null`` records.
+
+    Git reads the format only from the common directory's own ``config``, never through an
+    include, so the private directory's ``config`` carries these keys itself. Nothing else is
+    copied: the rest arrives through the include, so no relative include resolves from the
+    private directory. A key or value a config file can't carry refuses the repository.
+    """
+    lines: list[bytes] = []
+    for record in records.split(b"\0"):
+        if not record:
+            continue
+        key, has_value, value = record.partition(b"\n")
+        section, _, rest = key.partition(b".")
+        subsection, has_subsection, variable = rest.rpartition(b".")
+        if not variable.replace(b"-", b"").isalnum() or b"\n" in value or b"\0" in value:
+            raise GitError(GitProblem.UNSAFE_CONFIGURATION)
+        header = b"[" + section
+        if has_subsection:
+            header += b" " + _config_quote(subsection)
+        lines.append(header + b"]\n")
+        # A bare key is true, and stays bare so Git reads it the same way.
+        assignment = b" = " + _config_quote(value) if has_value else b""
+        lines.append(b"\t" + variable + assignment + b"\n")
+    return b"".join(lines)
+
+
+def _populate_filter_free_common_directory(
+    common: Path, private: Path, configuration: bytes
+) -> None:
+    for entry in _SHARED_COMMON_ENTRIES:
+        source = common / entry
+        if os.path.lexists(source):
+            (private / entry).parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(source, private / entry)
+    (private / "info").mkdir(exist_ok=True)
+    with open(private / "info" / "attributes", "wb") as attributes:
+        try:
+            last = _copy_common_metadata(common / "info" / "attributes", attributes)
+        except PermissionError:
+            # Git reads no attributes from a file it can't open; `* -filter` still follows.
+            last = b""
+        attributes.write((b"" if last in (b"", b"\n") else b"\n") + b"* -filter\n")
+    (private / "config").write_bytes(configuration)
+
+
+# The rollout kill switch the uncontained Git reads of the filesystem registry already use:
+# "0" restores the name-listed filter overrides alone, without the private common directory.
+_GIT_READ_HARDENING_ENV = "OMNIGENT_UNCONTAINED_GIT_READ_HARDENING"
+
+
+def _private_common_enabled() -> bool:
+    """Whether converting reads run through a private, filter-free common directory."""
+    return os.environ.get(_GIT_READ_HARDENING_ENV, "1").strip() != "0"
+
+
+def _from_process_directory(path: Path) -> Path:
+    """*path* made absolute from this process's directory, keeping its components.
+
+    Git runs in the working tree, so a path relative to this process names another file
+    there. Joining instead of normalizing keeps symlink and ``..`` components as discovery
+    saw them. A working directory that no longer exists is a :class:`GitError`.
+    """
+    if path.is_absolute():
+        return path
+    try:
+        return Path(os.getcwd()) / path
+    except OSError:
+        raise GitError(GitProblem.FAILED, "The host process's directory is gone") from None
+
+
+@contextlib.contextmanager
+def _filter_free_common_directory(common: Path, repository_format: bytes) -> Iterator[Path]:
+    """A private common directory whose attributes select no filter driver.
+
+    Its ``info/attributes`` outranks every ``.gitattributes`` and ends with ``* -filter``,
+    so no path is filtered whatever driver the repository configures or later adds. Its
+    ``config`` restates ``repository_format`` (from :func:`render_repository_format`) and
+    includes the repository's own, so every other setting still applies, read where Git
+    would read it. A fault in its own storage is a :class:`GitError`, like Git's own failures.
+    """
+    # Links and the include resolve from the private directory, so a relative path would miss.
+    common = Path(os.path.abspath(common))
+    include = os.fsencode(common / "config")
+    if b"\n" in include or b"\0" in include:
+        raise GitError(GitProblem.UNSAFE_CONFIGURATION)
+    configuration = repository_format + b"[include]\n\tpath = " + _config_quote(include) + b"\n"
+    for leftover in list(_abandoned_private_commons)[:_ABANDONED_PRIVATE_COMMON_RETRIES]:
+        _remove_private_common(leftover)
+    if len(_abandoned_private_commons) >= _ABANDONED_PRIVATE_COMMON_LIMIT:
+        raise GitError(GitProblem.FAILED, _PRIVATE_COMMON_FAILURE)
+    try:
+        private = Path(tempfile.mkdtemp(prefix="omnigent-git-common-"))
+    except OSError:
+        raise GitError(GitProblem.FAILED, _PRIVATE_COMMON_FAILURE) from None
+    try:
+        try:
+            _populate_filter_free_common_directory(common, private, configuration)
+        except OSError:
+            raise GitError(GitProblem.FAILED, _PRIVATE_COMMON_FAILURE) from None
+        yield private
+    except BaseException:
+        _remove_private_common(private)
+        raise
+    if not _remove_private_common(private):
+        raise GitError(GitProblem.FAILED, _PRIVATE_COMMON_FAILURE)
+
+
 @dataclass
 class GitRepository:
     """A repository located from a workspace directory.
@@ -827,6 +1013,8 @@ class GitRepository:
     prefix: str
     filter_drivers: frozenset[str] = frozenset()
     partial_clone: bool = False
+    repository_format: bytes = b""
+    private_common: bool = True
     store_environment: Mapping[str, str] = field(default_factory=dict)
     _slots: asyncio.Semaphore | None = field(default=None, repr=False)
 
@@ -892,7 +1080,8 @@ class GitRepository:
         """Read the effective configuration later calls neutralize, and keep it.
 
         Effective means this Git directory's own config plus the global and system ones,
-        so a driver set anywhere Git would read it is blanked.
+        so a driver set anywhere Git would read it is blanked. Also keeps the repository
+        format, which converting calls restate in their private common directory.
         """
         configuration = await self.run_unchecked(
             [
@@ -910,6 +1099,25 @@ class GitRepository:
         behavior = parse_behavior_configuration(configuration.stdout)
         self.filter_drivers = behavior.filter_drivers
         self.partial_clone = behavior.partial_clone
+        # Read once here, so the format and the private directory agree for this repository.
+        self.private_common = _private_common_enabled()
+        if not self.private_common:
+            return behavior
+        # Without includes, as Git reads the format; exit 1 means none set or no file.
+        repository_format = await self.run_unchecked(
+            [
+                "config",
+                "--file",
+                str(_from_process_directory(self.common_directory) / "config"),
+                "--null",
+                "--get-regexp",
+                _REPOSITORY_FORMAT_KEYS,
+            ],
+            deadline=deadline,
+        )
+        if not repository_format.success and repository_format.returncode != 1:
+            raise failure(repository_format, "config")
+        self.repository_format = render_repository_format(repository_format.stdout)
         return behavior
 
     @classmethod
@@ -1000,19 +1208,26 @@ class GitRepository:
         ]
         # The repository's slot first, then the host's, always in that order.
         slots = [_background_semaphore()] if background else [self._slots, _host_semaphore()]
-        return await _run(
-            self.working_directory,
-            [*repository, *command],
-            deadline=deadline,
-            slots=slots,
-            stdin=stdin,
-            stdout_bytes=stdout_bytes,
-            allow_partial=allow_partial,
-            stdout_sink=stdout_sink,
-            literal_pathspecs=subcommand not in _MAGIC_PATHSPEC_SUBCOMMANDS,
-            store_environment=self.store_environment or None,
-            configuration=configuration,
-        )
+        with contextlib.ExitStack() as stack:
+            common_directory = None
+            if subcommand in _CONVERTING_SUBCOMMANDS and self.private_common:
+                common_directory = stack.enter_context(
+                    _filter_free_common_directory(self.common_directory, self.repository_format)
+                )
+            return await _run(
+                self.working_directory,
+                [*repository, *command],
+                deadline=deadline,
+                slots=slots,
+                stdin=stdin,
+                stdout_bytes=stdout_bytes,
+                allow_partial=allow_partial,
+                stdout_sink=stdout_sink,
+                literal_pathspecs=subcommand not in _MAGIC_PATHSPEC_SUBCOMMANDS,
+                store_environment=self.store_environment or None,
+                configuration=configuration,
+                common_directory=common_directory,
+            )
 
 
 @dataclass(frozen=True)
