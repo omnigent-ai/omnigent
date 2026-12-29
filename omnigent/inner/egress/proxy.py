@@ -147,7 +147,7 @@ def _parse_http_headers(headers_raw: bytes) -> Message:
     obsolete line folding, and repeated headers, none of which a
     hand-rolled ``split(b"\\r\\n")`` loop handles. The parse uses
     :data:`_HTTP_HEADER_POLICY`, but the stdlib's output alone is not
-    byte-faithful (SEC-38822: a value can fold into a line break), so
+    byte-faithful (a decoded value can introduce a physical line break), so
     :func:`_serialize_http_headers` is what keeps a re-serialized block intact.
 
     :param headers_raw: Raw request header block (CRLF-separated,
