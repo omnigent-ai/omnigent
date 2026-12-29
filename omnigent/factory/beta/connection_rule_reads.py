@@ -31,7 +31,7 @@ from omnigent.factory.beta.reply_settings import (
 )
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
 from omnigent.factory.beta.rule_watcher import ISSUE_OPENED, start_rule_watcher
-from omnigent.factory.beta.slack_link import sync_manager
+from omnigent.factory.beta.slack_link import manager_operation_expired, sync_manager
 from omnigent.factory.beta.slack_manager import manager_lead_started
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.beta.watcher_health import (
@@ -220,9 +220,11 @@ def _views(
             expected_agent=project_agent,
             can_manage=can_manage,
         )
-        if rule.manager_operation is not None and health.state == "needs_repair":
-            # A start in progress, or one its same-key retry finishes, isn't broken.
-            health = WatcherHealth("starting")
+        operation = rule.manager_operation
+        if operation is not None and health.state == "needs_repair":
+            # A recent start is still in progress, or its same-key retry may finish it.
+            if not manager_operation_expired(operation, factory.beta.now()):
+                health = WatcherHealth("starting")
         result.append(rule_view(rule, health, can_manage=can_manage, factory=factory))
     return result
 

@@ -18,6 +18,7 @@ from omnigent.factory.beta import connection_rule_reads, rule_watcher
 from omnigent.factory.beta.connection_rule_reads import _RULE_ID_NAMESPACE
 from omnigent.factory.beta.connection_rules import ConnectionRuleStore
 from omnigent.factory.beta.kinds import DOC_KINDS
+from omnigent.factory.beta.slack_link import MANAGER_OPERATION_TIMEOUT_SECONDS
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.slack_trigger import ManagerPlacement, factory_target, is_rule_watcher
@@ -249,6 +250,13 @@ async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
     path = f"/v1/projects/{project}/connections/rules/{partial.id}"
     view = await client.get(path, headers=owner)
     assert view.json()["health"]["state"] == "starting", view.text
+    # Past Slack's start timeout, a start nobody has retried reads as needing repair.
+    now = factory.beta.now
+    monkeypatch.setattr(factory.beta, "now", lambda: now() + MANAGER_OPERATION_TIMEOUT_SECONDS)
+    view = await client.get(path, headers=owner)
+    expired = {"state": "needs_repair", "action": None, "reason": None}
+    assert view.json()["health"] == expired, view.text
+    monkeypatch.setattr(factory.beta, "now", now)
     tasks.update(reserved, rrule="FREQ=MINUTELY;INTERVAL=5")
     moved = move_lead(app, project)
     # A retry restores and finishes the reserved watcher beside the moved Lead.
