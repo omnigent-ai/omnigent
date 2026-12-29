@@ -41,16 +41,27 @@ def _changed() -> OmnigentError:
     return OmnigentError(RULE_CHANGED, code=ErrorCode.CONFLICT)
 
 
+def saved_watcher(factory: FactoryRuntime, rule: ConnectionRule) -> bool:
+    """Whether *rule* is stored and its watcher's task still exists, which is what Slack's link
+    save asks of a retry before it checks the host."""
+    stored = ConnectionRuleStore(factory.beta).get(rule.project_id, rule.id)
+    tasks = factory.slack_manager_tasks()
+    if stored is None or not stored.manager_task_id or tasks is None:
+        return False
+    return tasks.get(stored.manager_task_id) is not None
+
+
 def save_rule(
     factory: FactoryRuntime,
     project: Project,
     rule: ConnectionRule,
-    agent: tuple[str, tuple[str, ...]],
-    placement: ManagerPlacement,
+    agent: tuple[str, tuple[str, ...]] | None,
+    placement: ManagerPlacement | None,
 ) -> None:
-    """Insert *rule* once per source and start its watcher; a retry returns the stored rule.
+    """Insert *rule* once per source and start its watcher, as Slack's link save does.
 
-    As for a Slack link, a start that failed partway reads as needing Repair, which recovers it.
+    With no *placement*, :func:`saved_watcher` found the stored rule's task, so a retry returns
+    the stored rule. A retry whose earlier start left no task starts the watcher again.
     """
     rules = ConnectionRuleStore(factory.beta)
     try:
@@ -65,8 +76,11 @@ def save_rule(
             raise OmnigentError(
                 "This project already has a rule for that source", code=ErrorCode.CONFLICT
             ) from None
-        if stored.manager_task_id is not None and stored.manager_operation is None:
+        if placement is None:
             return
+    if agent is None or placement is None:
+        # The stored rule was deleted after its watcher's task was found.
+        raise _changed()
     agent_id, mcp_services = agent
     ensure_manager(
         factory,

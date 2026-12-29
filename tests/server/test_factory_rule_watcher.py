@@ -109,13 +109,16 @@ def make_live(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
     monkeypatch.setattr(connection_rule_reads, "LIVE_RULE_PROVIDERS", live)
 
 
+def _source_body(provider: str) -> dict[str, Any]:
+    instance, scope, event = SOURCES[provider]
+    return _body(provider=provider, provider_instance=instance, source_scope=scope, events=[event])
+
+
 async def saved_rule(
     make: Any, provider: str = "github"
 ) -> tuple[FastAPI, httpx.AsyncClient, str, ConnectionRule, Any]:
     app, client, project = await rule_project(make)
-    instance, scope, event = SOURCES[provider]
-    body = _body(provider=provider, provider_instance=instance, source_scope=scope, events=[event])
-    response = await save(client, project, body)
+    response = await save(client, project, _source_body(provider))
     assert response.status_code == 200, response.text
     rule = ConnectionRuleStore(app.state.factory.beta).get(project, response.json()["id"])
     [task] = watchers(app)
@@ -179,7 +182,7 @@ async def test_the_owner_saves_one_rule_per_source_whose_watcher_runs_beside_the
     assert refused.value.code == ErrorCode.FORBIDDEN
 
     retried = await save(client, project, _body())
-    assert (retried.status_code, retried.json()["id"]) == (200, rule.id), retried.text
+    assert (retried.status_code, retried.json().get("id")) == (200, rule.id), retried.text
     # The repository's stable id names the source, so a renamed one is the same source.
     renamed = {"repository_id": REPOSITORY_ID, "repository": "example/renamed"}
     second = await save(client, project, _body("save-2", source_scope=renamed))
@@ -233,9 +236,11 @@ async def test_a_save_without_its_sources_stable_id_stores_nothing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "jira"])
 async def test_a_retried_save_reports_a_failed_start_for_repair_to_recover(
-    make: Any, monkeypatch: pytest.MonkeyPatch
+    make: Any, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
+    make_live(monkeypatch, provider)
     app, client, project = await rule_project(make)
     factory = app.state.factory
     create = factory.slack_manager_create_session
@@ -248,16 +253,55 @@ async def test_a_retried_save_reports_a_failed_start_for_repair_to_recover(
 
     # The start stores its task's id, then fails to prepare the watcher's session.
     monkeypatch.setattr(factory, "slack_manager_create_session", fails_once)
-    failed = await save(client, project, _body())
+    failed = await save(client, project, _source_body(provider))
     assert failed.status_code == 409, failed.text
-    # As for a Slack link, the retry returns the stored rule and says it needs Repair.
-    retried = await save(client, project, _body())
-    assert (retried.status_code, retried.json()["health"]["state"]) == (200, "needs_repair")
+    # As for a Slack link, a retry whose task exists returns the stored rule, which needs Repair.
+    retried = await save(client, project, _source_body(provider))
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["health"]["state"] == "needs_repair"
     assert len(watchers(app)) == 1
     repaired = await client.post(_rules(project, retried.json()["id"]) + "/repair")
     assert repaired.json()["health"]["state"] == "healthy", repaired.text
     [task] = watchers(app)
     assert (task.state, task.session_id is not None) == ("active", True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "jira"])
+async def test_a_retried_save_starts_again_when_its_watchers_task_was_never_created(
+    make: Any, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    make_live(monkeypatch, provider)
+    app, client, project = await rule_project(make)
+    tasks = app.state.scheduled_task_store
+    create = tasks.create
+    failures = [OmnigentError("Example task store failure", code=ErrorCode.CONFLICT)]
+
+    def fails_once(*args: Any, **kwargs: Any) -> Any:
+        if failures:
+            raise failures.pop()
+        return create(*args, **kwargs)
+
+    # The start stores its task's id, then fails to create the task.
+    monkeypatch.setattr(tasks, "create", fails_once)
+    body = _source_body(provider)
+    failed = await save(client, project, body)
+    assert failed.status_code == 409, failed.text
+    # As for a Slack link, a retry whose task is missing starts the watcher again.
+    retried = await save(client, project, body)
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["health"]["state"] == "healthy"
+    [task] = watchers(app)
+    assert (task.state, task.session_id is not None) == ("active", True)
+
+    async def no_host(*_: Any) -> None:
+        return None
+
+    # A retry whose task exists checks no host, so it answers while the Lead is away.
+    monkeypatch.setattr(app.state.factory, "slack_manager_check_host", no_host)
+    again = await save(client, project, body)
+    assert (again.status_code, again.json().get("id")) == (200, retried.json()["id"]), again.text
+    assert [watcher.id for watcher in watchers(app)] == [task.id]
 
 
 @pytest.mark.asyncio

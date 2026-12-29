@@ -36,6 +36,7 @@ from omnigent.factory.beta.rule_watcher import (
     rule_payload,
     rule_target,
     save_rule,
+    saved_watcher,
 )
 from omnigent.factory.beta.slack_link import (
     check_manager_host,
@@ -369,9 +370,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         provider = PROVIDERS[rule.provider]
         if watcher_configuration(rule_target(rule), rule_payload(rule)) is None:
             raise OmnigentError(unsupported_watcher(provider), code=ErrorCode.CONFLICT)
-        placement = await _placement(request, caller, None, provider)
-        # The agent check Slack's watcher makes, before the rule or its task is stored.
-        agent = await manager_agent(request, caller, placement, provider)
+        placement: ManagerPlacement | None = None
+        agent: tuple[str, tuple[str, ...]] | None = None
+        # As Slack's link save does, a retry whose watcher's task still exists checks no host.
+        if not await asyncio.to_thread(saved_watcher, factory, rule):
+            placement = await _placement(request, caller, None, provider)
+            # The agent check Slack's watcher makes, before the rule or its task is stored.
+            agent = await manager_agent(request, caller, placement, provider)
 
         async def save_and_register() -> dict[str, Any]:
             await factory.slack_manager_executor.run(
