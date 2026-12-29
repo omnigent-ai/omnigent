@@ -263,7 +263,10 @@ class BoardScan:
         github_transport: httpx.AsyncBaseTransport | None = None,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
         scan_interval: Callable[[], float] | None = None,
-        prompt_notice: Callable[[Project, Conversation, str, str], Awaitable[None]] | None = None,
+        prompt_notice: Callable[
+            [Project, Conversation, str, str], Awaitable[Literal["attempted", "retry"]]
+        ]
+        | None = None,
     ) -> None:
         self._runtime = runtime
         self._owner_scope = owner_scope
@@ -457,7 +460,9 @@ class BoardScan:
             budget.remaining -= 1
             self._prompt_attempted[(workspace, project.id, source.id, period.since)] = True
             try:
-                await self._prompt_notice(project, router, text, stable_id)
+                outcome = await self._prompt_notice(project, router, text, stable_id)
+                if outcome == "retry":
+                    self._prompt_attempted.pop((workspace, project.id, source.id, period.since))
             except Exception as error:  # noqa: BLE001 - Other reminders must still run.
                 _logger.warning(
                     "Prompt wait notice failed for session %s (%s)",

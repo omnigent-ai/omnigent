@@ -236,6 +236,38 @@ async def test_prompt_period_notice_uses_durable_input_identity(
 
 
 @pytest.mark.asyncio
+async def test_prompt_period_notice_retries_after_runner_reconnects(scan_board, monkeypatch):
+    """An offline router must receive its deferred period once after its runner reconnects."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    board, clock = scan_board
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    project = board.project()
+    lead, inputs, deliver = _lead_delivery(board, project)
+    board.worker = _worker(board, clock, deliver=deliver)
+    source = board.session(project)
+    board.conversations.set_pending_elicitation_count(source, 1)
+    stable_id = uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"factory-prompt-wait-v1:{current_workspace_id()}:{project.id}:{source}:{int(clock())}",
+    ).hex
+    board.conversations.clear_runner_liveness("board-scan-runner")
+    clock.now += 1800
+    try:
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert inputs.conversations.list_pending_inputs(lead) == []
+        board.conversations.touch_runner_liveness(["board-scan-runner"], int(time.time()))
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert [item.id for item in inputs.conversations.list_pending_inputs(lead)] == [stable_id]
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert [item.id for item in inputs.conversations.list_pending_inputs(lead)] == [stable_id]
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_prompt_period_revalidates_a_reopened_prompt(scan_board, monkeypatch):
     """A prompt answered and reopened during the router read must age again before delivery."""
     from omnigent.db.db_models import SqlConversationMetadata

@@ -914,12 +914,12 @@ class FactoryNotifications:
 
     async def _send_prompt_notice(
         self, project: Project, router: Conversation, text: str, stable_id: str
-    ) -> None:
+    ) -> Literal["attempted", "retry"]:
         actor = TurnActor(project.user_id)
         if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
-            return
+            return "attempted"
         if self._board_scan_delivery is not None:
-            await self._board_scan_delivery.deliver(
+            outcome = await self._board_scan_delivery.deliver(
                 project,
                 (router.id,),
                 TurnDeliveryRequest(
@@ -931,10 +931,17 @@ class FactoryNotifications:
                     automatic="ticket_update",
                 ),
             )
-            return
-        await self._deliver_bounded(
+            return "retry" if outcome == "retry" else "attempted"
+        accepted = await self._deliver_bounded(
             None, router, text, actor=actor, stable_id=stable_id, automatic="ticket_update"
         )
+        if accepted is not None:
+            return "attempted"
+        # A held turn can return None after admission; its input already owns delivery.
+        saved = await asyncio.to_thread(
+            self._runtime.notification_input_saved, project, router, stable_id
+        )
+        return "attempted" if saved else "retry"
 
     async def _deliver_bounded(
         self, event: TicketEvent | None, session: Conversation, text: str, **options: Any
