@@ -11580,7 +11580,9 @@ def test_pending_count_zero_write_failure_does_not_cache_column_absence(
     finally:
         event.remove(engine, "before_cursor_execute", refuse_update)
     assert store._pending_elicitation_since_exists is expected_cache
-    saved = store.get_conversation(session_id, factory_pending_period=True)
+    reader = SqlAlchemyConversationStore(db_uri)
+    reader.factory_pending_periods_enabled = lambda: True
+    saved = reader.get_conversation(session_id, factory_pending_period=True)
     assert saved is not None
     assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (
         1 if failure == "both" else 0,
@@ -11591,7 +11593,7 @@ def test_pending_count_zero_write_failure_does_not_cache_column_absence(
         store.set_pending_elicitation_count(session_id, 0)
     updates = [sql for sql in statements if sql.lstrip().upper().startswith("UPDATE ")]
     assert len(updates) == 1 and "pending_elicitation_since" in updates[0], statements
-    saved = store.get_conversation(session_id, factory_pending_period=True)
+    saved = reader.get_conversation(session_id, factory_pending_period=True)
     assert saved is not None
     assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (0, None)
 

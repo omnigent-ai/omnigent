@@ -27,8 +27,13 @@ in the server's `OMNIGENT_FEATURES`. Enable Factory on the project, start its
 router and leave a role named QA without a session. The notices flag defaults
 off even with Factory enabled.
 
-For prompt notices, the database needs `pending_elicitation_since` (migration `9c27d4e8b6a1`).
-Include `factory` in `OMNIGENT_FEATURES` (`factory_digest_writes` follows it by default).
+For prompt notices, the database needs `pending_elicitation_since`.
+Include `factory,factory_prompt_periods` in `OMNIGENT_FEATURES`
+(`factory_digest_writes` follows Factory by default). Turn on `factory_prompt_periods`
+only after every server runs this build, with migration `9c27d4e8b6a1` applied.
+Older builds cannot end a period, so a new prompt could inherit its old start time
+during a mixed deploy. The setting defaults off. While off, cards never show
+"waiting on a prompt" and no prompt notices are sent.
 Enable Factory on the project and keep its router session running.
 
 `factory_undelivered_notices` isn't needed for prompt notices.

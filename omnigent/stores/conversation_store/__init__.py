@@ -1188,7 +1188,7 @@ class ConversationStore(ABC):
         self.runner_binding_project: (
             Callable[[Conversation, Callable[[str], Project | None]], str | None] | None
         ) = None
-        # Factory opts into observing periods after its schema has been deployed.
+        # The app enables period reads and writes after the schema and every server are ready.
         self.factory_pending_periods_enabled: Callable[[], bool] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
@@ -1361,7 +1361,8 @@ class ConversationStore(ABC):
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
-        :param factory_pending_period: Factory-only opt-in to its deployed period column.
+        :param factory_pending_period: Opt into the period column only while
+            ``factory_pending_periods_enabled`` is on; otherwise the period stays ``None``.
         :param label_keys: Exact label keys to load; ``None`` loads all labels.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
@@ -1507,7 +1508,8 @@ class ConversationStore(ABC):
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
             tolerated. Empty input returns an empty map without
             touching the database.
-        :param factory_pending_period: Factory-only opt-in to its deployed period column.
+        :param factory_pending_period: Opt into the period column only while
+            ``factory_pending_periods_enabled`` is on; otherwise the period stays ``None``.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: Mapping ``{conversation_id: Conversation}``. Ids that
             don't resolve to a row are omitted (the caller decides
@@ -1647,7 +1649,10 @@ class ConversationStore(ABC):
     def list_project_pending_periods_page(
         self, project_id: str, *, after: str | None = None
     ) -> list[SessionPendingPeriod]:
-        """Read at most 128 members in ID order, without filtering out younger periods."""
+        """Read at most 128 members in ID order, without filtering out younger periods.
+
+        Return no rows without querying while ``factory_pending_periods_enabled`` is off.
+        """
         raise NotImplementedError
 
     @abstractmethod

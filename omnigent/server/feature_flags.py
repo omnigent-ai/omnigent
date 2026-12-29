@@ -109,6 +109,7 @@ class Feature(StrEnum):
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_AGENT_ROLE_MENTIONS = "factory_agent_role_mentions"
     FACTORY_UNDELIVERED_NOTICES = "factory_undelivered_notices"
+    FACTORY_PROMPT_PERIODS = "factory_prompt_periods"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_TICKET_ACTIVITY_FORWARD = "factory_ticket_activity_forward"
@@ -821,6 +822,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.30.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_PROMPT_PERIODS,
+        description=(
+            "Track how long sessions wait on a prompt for Factory cards and prompt notices; "
+            "turn on only after every server runs this build"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_OUTBOX_ELECTION,

@@ -149,6 +149,7 @@ from omnigent.server.feature_flags import (
     FeatureFlags,
     deployment_gate_enabled,
     factory_enabled,
+    factory_may_be_enabled,
     factory_ticket_activity_forward_enabled,
     harness_install_enabled,
     resolve_feature_flags,
@@ -3091,7 +3092,11 @@ def create_app(
         "saved_message_delivery",
     )
     conversation_store.factory_pending_periods_enabled = lambda: (
-        app.state.feature_flags.may_be_enabled(Feature.FACTORY)
+        factory_may_be_enabled(app.state.feature_flags)
+        and deployment_gate_enabled(
+            lambda: app.state.feature_flags.enabled(Feature.FACTORY_PROMPT_PERIODS),
+            "factory_prompt_periods",
+        )
     )
     conversation_store.runner_binding_project = lambda conversation, read_project: (
         runner_binding_project(

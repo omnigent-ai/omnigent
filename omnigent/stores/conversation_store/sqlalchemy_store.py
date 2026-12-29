@@ -2228,6 +2228,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         ensure_fts_table(self._conv_engine, **schema_options(schema_policy))
 
+    def _pending_periods_on(self) -> bool:
+        return bool(
+            self.factory_pending_periods_enabled and self.factory_pending_periods_enabled()
+        )
+
     def _get_meta(
         self, conversation_id: str, *, factory_pending_period: bool = False
     ) -> SqlConversationMetadata | None:
@@ -2702,12 +2707,14 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
-        :param factory_pending_period: Factory-only opt-in to its deployed period column.
+        :param factory_pending_period: Opt into the period column only while
+            ``factory_pending_periods_enabled`` is on; otherwise the period stays ``None``.
         :param label_keys: Exact label keys to load; ``None`` loads all labels.
             An empty tuple skips the label query.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
+        factory_pending_period = factory_pending_period and self._pending_periods_on()
         with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
             row = session.execute(
                 _SELECT_CONVERSATION_ROW,
@@ -3060,13 +3067,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_ids: Conversation ids to fetch,
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
             tolerated; empty input returns ``{}`` without a query.
-        :param factory_pending_period: Factory-only opt-in to its deployed period column.
+        :param factory_pending_period: Opt into the period column only while
+            ``factory_pending_periods_enabled`` is on; otherwise the period stays ``None``.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: Mapping ``{conversation_id: Conversation}`` for the
             ids that resolved to a row.
         """
         if not conversation_ids:
             return {}
+        factory_pending_period = factory_pending_period and self._pending_periods_on()
         workspace_id = current_workspace_id()
         with self._conv_session("get_conversations") as session:
             rows = session.execute(
@@ -3493,6 +3502,8 @@ class SqlAlchemyConversationStore(ConversationStore):
     def list_project_pending_periods_page(
         self, project_id: str, *, after: str | None = None
     ) -> list[SessionPendingPeriod]:
+        if not self._pending_periods_on():
+            return []
         meta = SqlConversationMetadata
         statement = select(
             meta.id, meta.pending_elicitation_count, meta.pending_elicitation_since
@@ -9255,9 +9266,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversationMetadata.workspace_id == current_workspace_id(),
             SqlConversationMetadata.id == conversation_id,
         )
-        pending_periods_enabled = bool(
-            self.factory_pending_periods_enabled and self.factory_pending_periods_enabled()
-        )
+        pending_periods_enabled = self._pending_periods_on()
         clears_pending_period = (
             not pending_periods_enabled
             and count <= 0

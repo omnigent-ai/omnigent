@@ -1754,6 +1754,7 @@ def test_card_pending_period_boundary(
     monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
     factory, caller = service
     sessions = factory.conversation_store
+    sessions.factory_pending_periods_enabled = lambda: True
     session_id = sessions.create_conversation(project_id=caller.project.id).id
     sessions.set_pending_elicitation_count(session_id, count)
     with get_or_create_engine(db_uri).begin() as connection:
