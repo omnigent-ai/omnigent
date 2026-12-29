@@ -244,8 +244,8 @@ class ElicitationRequestCtx:
         only) — name of the deciding ASKing policy, e.g.
         ``"approve_web_search"``. Empty string when not
         applicable.
-    :param content_preview: Producer-supplied extra (policy ASK
-        only) — truncated (1024 chars) snapshot of the gated
+    :param content_preview: Producer-supplied extra —
+        truncated snapshot of the gated
         content. Safe to display verbatim. Empty string when
         not applicable.
     :param response_id: The in-progress response id — for

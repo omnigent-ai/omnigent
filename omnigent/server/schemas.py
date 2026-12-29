@@ -5862,8 +5862,7 @@ class ElicitationRequestParams(BaseModel):
     :param policy_name: Omnigent policy that triggered the
         elicitation, e.g. ``"approve_shell_commands"``.
     :param content_preview: Truncated preview of the underlying
-        request payload (≤1024 chars in current AP), for the
-        consumer's renderer.
+        request payload, for the consumer's renderer.
     :param target_session_id: AP session whose resolve endpoint owns
         this elicitation, e.g. ``"conv_child123"``. Present when a
         child/sub-agent prompt is mirrored into an ancestor stream;

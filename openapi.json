@@ -3430,7 +3430,7 @@
               }
             ],
             "default": null,
-            "description": "Truncated preview of the underlying request payload (\u22641024 chars in current AP), for the consumer's renderer.",
+            "description": "Truncated preview of the underlying request payload, for the consumer's renderer.",
             "title": "Content Preview"
           },
           "message": {

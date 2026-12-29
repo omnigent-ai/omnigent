@@ -1,7 +1,7 @@
 // Formatting for elicitation `content_preview` strings.
 //
 // `content_preview` is a producer-supplied snapshot of the gated
-// value, hard-capped server-side (300 chars for the claude-sdk hook,
+// value, hard-capped server-side (5,000 chars for SDK tool permissions,
 // 1024 everywhere else), so JSON previews are routinely cut off
 // mid-token. Producers emit three shapes:
 //
