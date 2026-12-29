@@ -848,7 +848,6 @@ _FOOTER_STATUS_RE = re.compile(r"\s·\s\d{1,3}(?:\.\d+)?%(?:\s|$)")
 _FOOTER_LOCATION_RE = re.compile(r"^\s*[~/][^\s·]*(?:\s·\s[^\s·]+){0,2}\s*$")
 # Re-reads of a blank capture, which a single tmux error or timeout produces.
 _BLANK_CAPTURE_RETRIES = 2
-_DRAFT_TAIL_NEEDLE_CHARS = 16
 # A key hint ending a row, e.g. ``(y)``, ``(tab)``, ``(shift+tab)`` or ``(esc or n)``. A live
 # prompt's option rows, including those below its decline option, end with one, so such a
 # row is no evidence of a draft even when it contains the draft's text.
@@ -856,7 +855,7 @@ _OPTION_KEY_HINT_RE = re.compile(
     r"\(\s*(?:shift\+tab|tab|enter|esc|y|n|p)(?:\s*(?:/|or)\s*[^)\n]*)?\s*\)[\s│|]*$",
     re.IGNORECASE,
 )
-# A needle shorter than this is matched only as the whole composer row: as a substring it
+# A composer row shorter than this must be a whole draft line: as a piece of a line it
 # would match unrelated rows.
 _MIN_DRAFT_SUBSTRING_CHARS = 4
 # What Cursor draws around the composer's text.
@@ -867,23 +866,47 @@ _WITHHELD_DRAFTS: dict[str, tuple[str, ...]] = {}
 
 
 def _draft_needles(content: str) -> tuple[str, ...]:
-    """Substrings of *content* that show it is sitting in the composer: its start and end."""
-    needles = [_submit_needle(content)]
-    lines = [line.strip() for line in content.splitlines() if line.strip()]
-    if lines:
-        needles.append(lines[-1][-_DRAFT_TAIL_NEEDLE_CHARS:])
-    return tuple(dict.fromkeys(needle for needle in needles if needle))
+    """The non-blank lines of *content*, which the composer shows while it holds the draft."""
+    lines = (line.strip() for line in content.splitlines())
+    return tuple(dict.fromkeys(line for line in lines if line))
 
 
 def _draft_row(line: str, draft_needles: tuple[str, ...]) -> bool:
-    """Return whether *line* is the composer showing a draft that matches *draft_needles*."""
+    """Return whether *line* is the composer showing part of a draft with *draft_needles*.
+
+    The row's whole text must be a piece of one of the draft's lines (a composer row
+    shows only the draft), so a Cursor row that merely contains message text is not
+    taken for the composer.
+    """
     if _OPTION_KEY_HINT_RE.search(line):
         return False
     text = line.strip(_COMPOSER_CHROME)
+    if not text:
+        return False
     return any(
-        needle in line if len(needle) >= _MIN_DRAFT_SUBSTRING_CHARS else text == needle
+        text in needle if len(text) >= _MIN_DRAFT_SUBSTRING_CHARS else text == needle
         for needle in draft_needles
     )
+
+
+def _prompt_row(line: str) -> bool:
+    """Return whether *line* is one of an approval prompt's option rows."""
+    return bool(_OPTION_KEY_HINT_RE.search(line) or _DECLINE_KEY_HINT_RE.search(line))
+
+
+def _composer_row_at(lines: list[str], index: int, draft_needles: tuple[str, ...]) -> bool:
+    """Return whether ``lines[index]`` is the composer's placeholder or draft.
+
+    An option row is never the composer, even when it contains placeholder or message
+    text. A row right under a prompt's option rows could be a row of the prompt itself,
+    so it is not taken for the composer either: only the footer can show that.
+    """
+    line = lines[index]
+    if _OPTION_KEY_HINT_RE.search(line):
+        return False
+    if index > 0 and _prompt_row(lines[index - 1]):
+        return False
+    return any(marker in line for marker in _IDLE_MARKERS) or _draft_row(line, draft_needles)
 
 
 def _tail_rows(pane: str) -> list[str]:
@@ -911,8 +934,8 @@ def _approval_prompt_pending(pane: str, *, draft_needles: tuple[str, ...] = ()) 
     its footer, so either below it (the footer, the idle placeholder, or a draft matching
     *draft_needles*) means the prompt was answered and is scrollback. The footer is below
     any draft, so a draft that itself shows both key hints is not taken for a prompt. A
-    row ending in a key hint is an option row, so a draft matching it is not taken for
-    the composer.
+    row ending in a key hint is an option row, and a row right under the prompt's option
+    rows may belong to the prompt, so neither is taken for the composer.
     """
     lines = _tail_rows(pane)
     for index in range(len(lines) - 1, -1, -1):
@@ -924,9 +947,7 @@ def _approval_prompt_pending(pane: str, *, draft_needles: tuple[str, ...] = ()) 
             for row in lines[max(0, index - _APPROVAL_OPTION_ROWS + 1) : index + 1]
         ):
             return True
-        if any(marker in line for marker in _IDLE_MARKERS):
-            return False
-        if _draft_row(line, draft_needles):
+        if _composer_row_at(lines, index, draft_needles):
             return False
     return False
 

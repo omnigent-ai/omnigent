@@ -1,4 +1,4 @@
-"""cursor-native injection must not submit into a pending tool-approval prompt (SEC-42103)."""
+"""cursor-native injection must not submit into a pending tool-approval prompt."""
 
 from __future__ import annotations
 
@@ -203,8 +203,13 @@ def test_a_filled_composer_under_an_answered_gate_is_not_a_prompt() -> None:
     composer = RUN_GATE + "\n  → and now run the tests\n\n"
 
     assert _approval_prompt_pending(composer + FOOTER) is False
-    assert _approval_prompt_pending(composer, draft_needles=("and now run the tests",)) is False
-    # Without the footer or a known draft, the answered gate is indistinguishable from a live one.
+    after_output = RUN_GATE + "  ⬢ Ran rm -rf build\n\n  → and now run the tests\n"
+    assert (
+        _approval_prompt_pending(after_output, draft_needles=("and now run the tests",)) is False
+    )
+    # Without the footer, a row right under the prompt's options may be the prompt's own, so
+    # even a known draft there is not taken for the composer.
+    assert _approval_prompt_pending(composer, draft_needles=("and now run the tests",)) is True
     assert _approval_prompt_pending(composer) is True
 
 
@@ -420,8 +425,48 @@ def test_a_short_draft_under_an_answered_gate_without_a_footer_is_not_a_prompt(
     assert _approval_prompt_pending(pane, draft_needles=_draft_needles(content)) is False
 
 
+WRITE_GATE_HELP = WRITE_GATE + "  Use the arrow keys to choose, then press enter\n"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "arrow keys",
+        "Use the arrow keys to choose",
+        "ok, then press enter",
+        "Use the arrow keys to choose, then press enter",
+    ],
+    ids=["middle", "prefix", "suffix", "whole-row"],
+)
+def test_enter_is_withheld_for_a_message_that_matches_part_of_a_prompt_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
+    # A prompt row containing the message's text is still the prompt, not the composer.
+    cursor = _FakeCursor(monkeypatch)
+    cursor.on_paste = lambda: setattr(cursor, "gate", WRITE_GATE_HELP)
+
+    with pytest.raises(CursorApprovalPendingError):
+        _inject(tmp_path, content)
+    assert "Enter" not in cursor.sent_keys()
+    assert cursor.submitted == []
+
+
+def test_placeholder_text_in_a_prompt_option_does_not_read_as_the_composer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cursor = _FakeCursor(monkeypatch, transcript="  ⬢ Cleaning up.\n")
+    cursor.gate = WRITE_GATE.replace(
+        "Add Write(src/app.py) to allowlist? (tab)",
+        "Add Write(Add a follow-up) to allowlist? (tab)",
+    )
+
+    with pytest.raises(CursorApprovalPendingError):
+        _inject(tmp_path)
+    assert cursor.sent == []
+
+
 @pytest.mark.parametrize("content", ["ok", "y", "n"])
 def test_a_short_draft_does_not_match_rows_of_a_live_prompt(content: str) -> None:
-    pane = "  ⬢ Cleaning up.\n" + WRITE_GATE + "  Use the arrow keys to choose, then press enter\n"
+    pane = "  ⬢ Cleaning up.\n" + WRITE_GATE_HELP
 
     assert _approval_prompt_pending(pane, draft_needles=_draft_needles(content)) is True
