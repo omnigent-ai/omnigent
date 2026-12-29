@@ -67,12 +67,15 @@ opens the same viewer. Modified and middle clicks keep the browser default; link
 ### Ticket priority
 
 On a server that returns ticket priority, open a card or a direct ticket link.
-Editors can click the priority chip. P works only within the ticket panel or
-when focus is on the page body, outside text fields and other menus.
-Filter “Change priority to…” by name, then choose No priority, Urgent, High, Medium
-or Low. The number keys 0–4 choose those levels even while the filter has focus;
-0 clears priority. Readers see the chip without an editor. Tickets without the
-priority field show no chip or picker.
+Editors can open the Priority dropdown beside Stage and Assignee. P opens it
+from the selected card, the ticket panel (also narrow and expanded), or the page
+body, outside text fields and other menus. Choose No priority, Urgent, High,
+Medium or Low; the current level has a check mark. While the dropdown is open,
+0–4 choose those levels; 0 clears priority and 5 does nothing. Arrow keys and
+name typeahead also navigate the options. Escape closes it without saving and
+returns focus to Priority. Pending writes disable the dropdown; errors appear
+below it. Readers see an outline badge with the icon and name. Tickets with an
+omitted or unknown priority show no badge or picker.
 
 Cards show a priority icon except for No priority.
 
