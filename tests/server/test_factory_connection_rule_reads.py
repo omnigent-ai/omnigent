@@ -23,18 +23,16 @@ from omnigent.factory.beta.connection_rule_reads import batch_session_permission
 from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
-from omnigent.factory.beta.slack_manager import _usable_manager_session
 from omnigent.factory.beta.store import (
     BetaRevisionConflictError,
     BetaStoreError,
     SqlAlchemyBetaFactoryStore,
 )
 from omnigent.factory.beta.watcher_health import (
-    STARTUP_LABEL_KEYS,
     WatcherHealth,
+    watcher_session_label_keys,
     watcher_session_usable,
 )
-from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -47,7 +45,6 @@ from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_wi
 from omnigent.server.scheduled.fire import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     check_continued_session,
-    continued_session_label_keys,
 )
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from omnigent.stores.host_store import HostStore
@@ -684,7 +681,7 @@ async def test_sql_store_statement_budget(rule_server: Any, db_uri: str, user: s
             assert shared["health"]["state"] == "needs_repair"
     assert batch_session_permissions(rule_server[4])
     # Past 18 and 36 sessions the label read takes another chunk (the 500-key IN limit).
-    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL, *STARTUP_LABEL_KEYS)
+    label_keys = watcher_session_label_keys()
     assert 500 // len(label_keys) == 18
     assert counts["list", 50] == counts["list", 1] + 2 * LABEL_CHUNK_STATEMENTS
     assert counts["item", 1] == counts["item", 50]
@@ -805,7 +802,14 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
             hosts_by_id=host_store.get_hosts({conv.host_id}) if host_store else {},
         )
     )
-    expected = _usable_manager_session(factory, task, source=source)
+    # Slack's inputs: per-session reads through the factory's own store and check.
+    expected = source is not None and watcher_session_usable(
+        task,
+        source,
+        target="",
+        grants=lambda: store.list_direct_for_session(conv.id, limit=2) if store else None,
+        problem=lambda: factory.slack_manager_session_problem(task, source),
+    )
     actual = watcher_session_usable(
         task, source, target="", grants=lambda: grants, problem=lambda: problem
     )

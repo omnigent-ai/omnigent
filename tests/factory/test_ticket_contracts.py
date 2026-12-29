@@ -34,7 +34,6 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
-from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
 from tests.server.conftest import mock_llm as mock_llm
 from tests.server.conftest import runtime_init as runtime_init
 from tests.server.routes.test_factory_routes import AS_ALICE
@@ -1851,3 +1850,26 @@ def test_ask_options_are_accepted_and_advertised(service: Any) -> None:
         "Pass one-line choices without @ in ask_options; keep them readable in the question too."
         in tool["description"]
     )
+
+
+def test_priority_edit_records_only_changed_scalars(service: Any) -> None:
+    """Guard atomic before/after audit, no-op edits and unrelated writes preserving priority."""
+    factory, caller = service
+    created = tickets.create_ticket(factory, caller, title="Queue", priority=3)
+    ticket_id = created["id"]
+    unchanged = tickets.update_ticket(factory, caller, ticket_id, priority=3)
+    assert unchanged["last_position"] == created["last_position"]
+    changed = tickets.update_ticket(factory, caller, ticket_id, priority=1, title="Urgent work")
+    assert changed["priority"] == 1
+    kept = tickets.update_ticket(factory, caller, ticket_id, description="Details")
+    assert kept["priority"] == 1
+    cleared = tickets.update_ticket(factory, caller, ticket_id, priority=0)
+    assert cleared["priority"] == 0
+    events = factory.tickets.list_events(caller.project.id, ticket_id).items
+    assert events[0].payload["priority"] == 3
+    assert events[1].payload["changes"] == {
+        "title": "Urgent work",
+        "priority": {"before": 3, "after": 1},
+    }
+    assert events[2].payload["changes"] == {"description": "Details"}
+    assert events[3].payload["changes"] == {"priority": {"before": 1, "after": 0}}

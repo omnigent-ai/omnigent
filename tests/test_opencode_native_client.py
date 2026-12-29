@@ -351,31 +351,61 @@ async def test_list_models_unwraps_location_envelope() -> None:
     await client.aclose()
 
 
-async def test_list_providers() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/api/provider"
-        return httpx.Response(
-            200, json={"location": {"directory": "/repo"}, "data": [{"id": "opencode"}]}
-        )
+class _RecordingHandler:
+    """MockTransport handler that records each request and returns one response."""
 
+    def __init__(self, response: httpx.Response) -> None:
+        self.response = response
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self.response
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "item"),
+    [
+        ("list_providers", "/api/provider", {"id": "opencode"}),
+        (
+            "list_integrations",
+            "/api/integration",
+            {"id": "openai", "connections": [{"type": "credential", "id": "cred_1"}]},
+        ),
+    ],
+    ids=["providers", "integrations"],
+)
+async def test_list_providers(method: str, path: str, item: dict[str, object]) -> None:
+    """Both list routes unwrap the response and skip non-object entries."""
+    handler = _RecordingHandler(
+        httpx.Response(200, json={"location": {"directory": "/repo"}, "data": [item, "junk"]})
+    )
     client = _client(handler)
-    assert await client.list_providers() == [{"id": "opencode"}]
+    assert await getattr(client, method)() == [item]
+    assert [(r.method, r.url.path) for r in handler.requests] == [("GET", path)]
     await client.aclose()
 
 
 async def test_connect_provider_key() -> None:
-    seen: dict[str, object] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["path"] = request.url.path
-        seen["body"] = json.loads(request.content)
-        return httpx.Response(204)
-
+    """Send only the key by default and include supplied key form fields."""
+    handler = _RecordingHandler(httpx.Response(204))
     client = _client(handler)
     assert await client.connect_provider_key("anthropic", "sk-test") is True
-    assert seen == {
-        "path": "/api/integration/anthropic/connect/key",
-        "body": {"key": "sk-test"},
+    assert (
+        await client.connect_provider_key(
+            "azure", "sk-test", label="API key", answer={"resourceName": "res"}
+        )
+        is True
+    )
+    anthropic, azure = handler.requests
+    assert anthropic.method == azure.method == "POST"
+    assert anthropic.url.path == "/api/integration/anthropic/connect/key"
+    assert json.loads(anthropic.content) == {"key": "sk-test"}
+    assert azure.url.path == "/api/integration/azure/connect/key"
+    assert json.loads(azure.content) == {
+        "key": "sk-test",
+        "label": "API key",
+        "answer": {"resourceName": "res"},
     }
     await client.aclose()
 

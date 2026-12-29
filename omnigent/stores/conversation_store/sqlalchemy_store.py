@@ -3760,9 +3760,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         if limit <= 0:
             raise ValueError("limit must be positive")
         meta = SqlConversationMetadata
-        stmt = select(meta.id).where(
-            meta.workspace_id == current_workspace_id(),
-            meta.side_chat_parent_id == parent_id,
+        stmt = (
+            select(meta.id)
+            .with_hint(
+                meta,
+                "FORCE INDEX (ix_conversation_metadata_side_chat_parent_id)",
+                dialect_name="mysql",
+            )
+            .where(
+                meta.workspace_id == current_workspace_id(),
+                meta.side_chat_parent_id == parent_id,
+            )
         )
         if after is not None:
             stmt = stmt.where(meta.id > after)

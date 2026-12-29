@@ -1,5 +1,11 @@
 // Ticket board journeys guard permissions, mandate notices, setup, live updates and panel navigation.
-import { useState, type ReactNode } from "react";
+import {
+  Profiler,
+  useState,
+  type ComponentProps,
+  type ProfilerOnRenderCallback,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 import {
   act,
@@ -25,6 +31,7 @@ import {
   type RoutingApi,
 } from "@/lib/routing";
 import type * as IdentityModule from "@/lib/identity";
+import type * as DndCoreModule from "@dnd-kit/core";
 import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
 import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
@@ -109,6 +116,24 @@ const identity = vi.hoisted(() => ({
   owner: null as string | null,
   listeners: new Set<() => void>(),
 }));
+const boardProfiler = vi.hoisted(() => ({
+  onRender: undefined as ProfilerOnRenderCallback | undefined,
+}));
+// The real lane subtree excludes the toolbar's raw search input subscription.
+vi.mock("@dnd-kit/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof DndCoreModule>();
+  return {
+    ...actual,
+    DndContext: (props: ComponentProps<typeof actual.DndContext>) =>
+      boardProfiler.onRender ? (
+        <Profiler id="board" onRender={boardProfiler.onRender}>
+          <actual.DndContext {...props} />
+        </Profiler>
+      ) : (
+        <actual.DndContext {...props} />
+      ),
+  };
+});
 vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => {
   const actual = await importOriginal<typeof MobileViewportModule>();
   return {
@@ -707,6 +732,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
+  boardProfiler.onRender = undefined;
   viewport.phone = false;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -2393,10 +2419,6 @@ describe("Factory project navigation", () => {
     };
   }
 
-  function memoryRow(path: string) {
-    return within(screen.getByRole("heading", { name: path }).closest("[data-memory-row]")!);
-  }
-
   it("opens Memory for a reader and retries a failed entry as literal text", async () => {
     const reader = serveReaderMemory({ delayEntry: true });
     const { recorded, listReads } = reader;
@@ -2408,9 +2430,10 @@ describe("Factory project navigation", () => {
     expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
     expect(memory).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("heading", { name: "Memory" })).toHaveFocus();
-    await screen.findByRole("heading", { name: "/project/notes" });
-    expect(screen.getByRole("heading", { name: "/identities/reviewer/checkpoint" })).toBeVisible();
-    fireEvent.click(memoryRow("/project/notes").getByRole("button", { name: "View memory" }));
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    expect(screen.getByRole("button", { name: "identities" })).toBeVisible();
+    const notes = screen.getByRole("button", { name: "notes" });
+    fireEvent.click(notes);
     expect(screen.getByRole("heading", { name: "/project/notes" })).toHaveFocus();
     await screen.findByText("Loading memory...");
     await waitFor(() => expect(reader.finishEntry).toBeTypeOf("function"));
@@ -2422,10 +2445,12 @@ describe("Factory project navigation", () => {
     expect(recorded.find(({ path }) => path.startsWith(`${readerMemoryBase}/entry?`))?.path).toBe(
       `${readerMemoryBase}/entry?path=%2Fproject%2Fnotes`,
     );
-    expect(listReads()).toHaveLength(1);
-    const hide = memoryRow("/project/notes").getByRole("button", { name: "View memory" });
-    fireEvent.click(hide);
-    expect(hide).toHaveAttribute("aria-expanded", "false");
+    expect(listReads().map(({ path }) => path)).toEqual([
+      `${readerMemoryBase}/entries?path_prefix=%2F&page_size=50`,
+      `${readerMemoryBase}/entries?path_prefix=%2Fproject&page_size=50`,
+    ]);
+    fireEvent.click(notes);
+    expect(notes).toHaveAttribute("aria-pressed", "false");
     expect(screen.queryByText(literalText)).toBeNull();
     expect(screen.queryByRole("button", { name: "Delete selected memories" })).toBeNull();
     expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
@@ -2437,16 +2462,18 @@ describe("Factory project navigation", () => {
   it("pages a reader's Memory list through failures and retry", async () => {
     const { recorded, listReads } = serveReaderMemory();
     fireEvent.click(await screen.findByRole("tab", { name: "Memory" }));
-    await screen.findByRole("heading", { name: "/project/notes" });
+    await screen.findByRole("button", { name: "identities" });
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     const retry = await screen.findByRole("button", { name: "Retry loading memories" });
     expect(screen.getByRole("alert")).toHaveTextContent("Could not load memories.");
     fireEvent.click(retry);
-    expect(await screen.findByRole("heading", { name: "/project/later" })).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    expect(screen.queryByRole("button", { name: "identities" })).toBeNull();
+    expect(screen.getByRole("button", { name: "later" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
-    expect(await screen.findByRole("heading", { name: "/project/notes" })).toBeVisible();
-    expect(screen.getByRole("heading", { name: "/identities/reviewer/checkpoint" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "identities" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "later" })).toBeNull();
     expect(
       listReads()
         .slice(0, 3)
@@ -2461,41 +2488,36 @@ describe("Factory project navigation", () => {
     ).toEqual([]);
   });
 
-  it("restores a reader's Memory entry across keyboard navigation, reopen and ticket search", async () => {
+  it("returns focus to the rail on Close and Escape, and reopens a reader's Memory entry", async () => {
     const { recorded } = serveReaderMemory();
     const views = within(await screen.findByRole("navigation", { name: "Project views" }));
     const memory = screen.getByRole("tab", { name: "Memory" });
     fireEvent.click(memory);
-    await screen.findByRole("heading", { name: "/project/notes" });
-    const view = memoryRow("/project/notes").getByRole("button", { name: "View memory" });
-    act(() => view.focus());
+    expect(screen.getByRole("dialog", { name: "Memory" })).toBeVisible();
+    expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    act(() => screen.getByRole("button", { name: "notes" }).focus());
     await userEvent.setup().keyboard("{Enter}");
     expect(await screen.findByText(literalText)).toBeVisible();
     expect(screen.getByRole("heading", { name: "/project/notes" })).toHaveFocus();
-    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
-    fireEvent.click(screen.getByRole("button", { name: "Close memory" }));
-    expect(memory).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(memory).toHaveFocus());
     expect(memory).toHaveAttribute("aria-selected", "false");
-    expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Memory" })).toBeNull();
     expect(screen.getByTestId("location").textContent).not.toContain("tool=");
+    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
     fireEvent.click(memory);
     expect(memory).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByText(literalText)).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("heading", { name: "/project/notes" }), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Memory" })).toBeNull();
+    await waitFor(() => expect(memory).toHaveFocus());
     expect(
       recorded.filter(({ method, path }) => path.startsWith(readerMemoryBase) && method !== "GET"),
     ).toEqual([]);
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
-      target: { value: "login redirect" },
-    });
-    advanceTicketSearch();
-    expect(await screen.findByRole("region", { name: "Ticket search results" })).toBeVisible();
-    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
-    expect(screen.getByRole("tabpanel", { name: "Memory" })).toBeVisible();
   });
 
-  it("cancels a stale Memory refresh when another tool opens and restores the selected entry", async () => {
+  it("cancels a stale Memory refresh when Memory closes and restores the selected entry", async () => {
     const memoryBase = `/v1/projects/${PROJECT_ID}/memory`;
     let refreshing = false;
     let finishRefresh: ((reply: Reply) => void) | undefined;
@@ -2519,10 +2541,14 @@ describe("Factory project navigation", () => {
       },
     });
     const client = renderHome(true, "/projects/Payments?tool=memory");
-    await screen.findByRole("heading", { name: "/project/notes" });
-    fireEvent.click(memoryRow("/project/notes").getByRole("button", { name: "View memory" }));
+    const closeMemory = async () => {
+      fireEvent.keyDown(screen.getByRole("heading", { name: "/project/notes" }), { key: "Escape" });
+      await waitFor(() => expect(screen.getByRole("tab", { name: "Memory" })).toHaveFocus());
+    };
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    fireEvent.click(screen.getByRole("button", { name: "notes" }));
     expect(await screen.findByText("Cached memory")).toBeVisible();
-    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    await closeMemory();
     await act(() =>
       client.invalidateQueries({ queryKey: factoryKeys.memory(PROJECT_ID), refetchType: "none" }),
     );
@@ -2533,19 +2559,19 @@ describe("Factory project navigation", () => {
       .mocked(fetch)
       .mock.calls.filter(([input]) => String(input).startsWith(`${memoryBase}/entries?`))
       .at(-1)?.[1]?.signal;
-    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
-    expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
+    await closeMemory();
     await waitFor(() => expect(refreshSignal?.aborted).toBe(true));
     await act(async () => finishRefresh!([200, { entries: [], next_page_token: null }]));
     refreshing = false;
     fireEvent.click(screen.getByRole("tab", { name: "Memory" }));
     expect(await screen.findByText("Cached memory")).toBeVisible();
+    // The root list on each open, the folder once, and the refresh that was cancelled.
     expect(recorded.filter(({ path }) => path.startsWith(`${memoryBase}/entries?`))).toHaveLength(
-      3,
+      4,
     );
   });
 
-  it("opens Memory full-screen from a phone's project menu and closes with Escape", async () => {
+  it("opens Memory as a dialog from a phone's project menu and closes with Escape", async () => {
     viewport.phone = true;
     mockProjectFolderMenu();
     serve({
@@ -2561,16 +2587,17 @@ describe("Factory project navigation", () => {
     await screen.findByTestId("factory-ticket-board");
     openProjectMenu();
     fireEvent.click(await screen.findByRole("menuitem", { name: "Memory" }));
-    const panel = await screen.findByRole("tabpanel", { name: "Memory" });
-    expect(panel).toHaveClass("fixed", "inset-0");
-    expect(within(panel).getByRole("heading", { name: "Memory" })).toHaveFocus();
-    expect(await within(panel).findByText("No memories on this page.")).toBeVisible();
-    expect(screen.getByTestId("factory-ticket-board")).not.toBeVisible();
-    expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
-    fireEvent.keyDown(within(panel).getByRole("heading"), { key: "Escape" });
-    expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus();
+    const dialog = await screen.findByRole("dialog", { name: "Memory" });
+    const heading = within(dialog).getByRole("heading", { name: "Memory" });
+    await waitFor(() => expect(heading).toHaveFocus());
+    expect(await within(dialog).findByText("No memories on this page.")).toBeVisible();
     expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
+    fireEvent.keyDown(heading, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Memory" })).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus(),
+    );
   });
 
   it.each(["tool=memory"])("keeps Memory unavailable without beta support: %s", async (search) => {
@@ -3379,6 +3406,7 @@ describe("Factory ticket board levels", () => {
     },
   );
 
+  // Settled prefetches must count as mount reads before live activity refreshes the listing.
   it("shows a pull request an agent links while the ticket is open", async () => {
     let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
     vi.mocked(watchTicketActivity).mockImplementation((_ticket, listener) => {
@@ -3402,11 +3430,22 @@ describe("Factory ticket board levels", () => {
     let linked = false;
     let listingReads = 0;
     let attachmentReads = 0;
+    let client: QueryClient;
     const page = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
     serve({
       owned: true,
       level: LEVEL_EDIT,
-      override: (_method, path) => {
+      override: async (method, path) => {
+        if (method === "GET" && path === ticketPath) {
+          await waitFor(() => {
+            expect(
+              client.getQueryState(factoryKeys.ticketPullRequests(PROJECT_ID, TICKET_ID))?.status,
+            ).toBe("success");
+            expect(
+              client.getQueryState(factoryKeys.ticketAttachments(PROJECT_ID, TICKET_ID))?.status,
+            ).toBe("error");
+          });
+        }
         if (path === `${ticketPath}/events`)
           return [200, page(linked ? [...events, output] : events)];
         if (path === `${ticketPath}/pull-requests`) {
@@ -3420,7 +3459,7 @@ describe("Factory ticket board levels", () => {
         return undefined;
       },
     });
-    const client = renderHome(true, "/projects/Payments", { push: true });
+    client = renderHome(true, "/projects/Payments", { push: true });
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
     // Editors can attach a PR even before any links arrive.
@@ -6687,6 +6726,253 @@ describe("Factory team session panel", () => {
         expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
       },
     );
+
+    describe("remembered view", () => {
+      const viewStorageKey = `omnigent.factoryBoard.view.viewer@example.test.${PROJECT_ID}`;
+      const withViews = { serverInfo: { features: { factory: true, spaces: true } } };
+      const serveViews = (override = serveRoster()) =>
+        serve({
+          owned: true,
+          level: LEVEL_EDIT,
+          betaAvailable: true,
+          override,
+          extraSettings: () => ({ home_space_id: "unavailable-space" }),
+        });
+      const location = () => screen.getByTestId("location").textContent;
+      const currentView = () =>
+        within(screen.getByRole("navigation", { name: "Project views" }))
+          .getAllByRole("link")
+          .find((link) => link.getAttribute("aria-current") === "page")?.textContent;
+
+      it.each([
+        { view: "Home", tab: "home", state: "none" },
+        { view: "Home", tab: "home", state: "open" },
+        { view: "Config", tab: "rules", state: "open" },
+        { view: "Home", tab: "home", state: "closed" },
+      ])("comes back to $view with the ticket $state there", async ({ view, tab, state }) => {
+        serveViews();
+        renderHome(
+          true,
+          state === "none" ? "/projects/Payments" : `/projects/Payments?ticket=${TICKET_ID}`,
+          { ...withViews, reactStrictMode: true },
+        );
+        const content = view === "Config" ? "factory-rules-content" : "factory-home-space";
+        const views = within(await screen.findByRole("navigation", { name: "Project views" }));
+        fireEvent.click(views.getByRole("link", { name: view }));
+        await screen.findByTestId(content);
+        if (state !== "none") {
+          const panel = await screen.findByTestId("factory-ticket-panel");
+          await within(panel).findByText("It loops after sign-in.");
+          if (state === "closed") {
+            fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+            await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+          }
+        }
+        await waitFor(() => expect(localStorage.getItem(viewStorageKey)).toBe(tab));
+        fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+        await screen.findByText("Elsewhere");
+        // Each view drawn as current on the way back, switched to or inserted; never the Board.
+        const shownViews = new Set<string | null>();
+        const current = 'nav[aria-label="Project views"] a[aria-current="page"]';
+        const noteShownViews = (records: MutationRecord[]) => {
+          for (const { target, addedNodes, oldValue } of records) {
+            if (oldValue === "page") shownViews.add(target.textContent);
+            for (const node of [target, ...addedNodes])
+              if (node instanceof Element)
+                for (const link of [node, ...node.querySelectorAll(current)])
+                  if (link.matches(current)) shownViews.add(link.textContent);
+          }
+        };
+        const viewChanges = new MutationObserver(noteShownViews);
+        viewChanges.observe(document.body, {
+          subtree: true,
+          childList: true,
+          attributeFilter: ["aria-current"],
+          attributeOldValue: true,
+        });
+        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+
+        expect(await screen.findByTestId(content)).toBeVisible();
+        expect(currentView()).toBe(view);
+        noteShownViews(viewChanges.takeRecords());
+        viewChanges.disconnect();
+        expect([...shownViews]).toEqual([view]);
+        const ticketSearch = state === "open" ? `&ticket=${TICKET_ID}` : "";
+        await waitFor(() =>
+          expect(location()).toBe(`/projects/Payments?tab=${tab}${ticketSearch}`),
+        );
+        if (state === "open") {
+          const panel = screen.getByTestId("factory-ticket-panel");
+          expect(await within(panel).findByText("It loops after sign-in.")).toBeVisible();
+        } else {
+          expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+        }
+        fireEvent.click(
+          within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
+        );
+        expect(await screen.findByText("Elsewhere")).toBeVisible();
+      });
+
+      it.each([
+        { link: "ticket", search: `ticket=${NEW_TICKET_ID}`, view: null, url: "" },
+        { link: "tab", search: "tab=rules", view: "rules", url: "" },
+        { link: "filter", search: "needs=you", view: null, url: `&ticket=${TICKET_ID}` },
+      ])("lets an explicit $link link beat the remembered Home", async ({ search, view, url }) => {
+        localStorage.setItem(viewStorageKey, "home");
+        localStorage.setItem(ticketStorageKey, `ticket=${TICKET_ID}`);
+        serveViews();
+        renderHome(true, `/projects/Payments?${search}`, withViews);
+
+        if (view === "rules") {
+          await screen.findByTestId("factory-rules-content");
+          expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+        } else {
+          const panel = await screen.findByTestId("factory-ticket-panel");
+          await within(panel).findByText("It loops after sign-in.");
+        }
+        await waitFor(() => expect(localStorage.getItem(viewStorageKey)).toBe(view));
+        expect(currentView()).toBe(view === "rules" ? "Config" : "Board");
+        expect(location()).toBe(`/projects/Payments?${search}${url}`);
+      });
+
+      it("comes back to the remembered view without a ticket it can't read", async () => {
+        localStorage.setItem(viewStorageKey, "home");
+        localStorage.setItem(ticketStorageKey, `ticket=${TICKET_ID}`);
+        const roster = serveRoster();
+        serveViews((method, path) =>
+          path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`
+            ? [403, { error: { code: "not_found", message: "Unavailable" } }]
+            : roster(method, path),
+        );
+        renderHome(true, undefined, withViews);
+
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        await waitFor(() => {
+          expect(localStorage.getItem(ticketStorageKey)).toBeNull();
+          expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+          expect(location()).toBe("/projects/Payments?tab=home");
+        });
+        expect(localStorage.getItem(viewStorageKey)).toBe("home");
+      });
+
+      it.each(["Board tab", "Back"])("stays on the Board after a %s to it", async (action) => {
+        localStorage.setItem(viewStorageKey, "home");
+        serveViews();
+        renderHome(true, undefined, {
+          ...withViews,
+          ...(action === "Back" && { entries: ["/projects/Payments", "/elsewhere"] }),
+        });
+        if (action === "Back") {
+          fireEvent.click(
+            within(screen.getByTestId("history-controls")).getByRole("button", {
+              name: "Back once",
+            }),
+          );
+        } else {
+          await screen.findByTestId("factory-home-space");
+          expect(location()).toBe("/projects/Payments?tab=home");
+          const views = within(screen.getByRole("navigation", { name: "Project views" }));
+          fireEvent.click(views.getByRole("link", { name: "Board" }));
+        }
+        await screen.findByRole("link", { name: /Fix the login redirect/ });
+        await waitFor(() => expect(localStorage.getItem(viewStorageKey)).toBeNull());
+        expect(currentView()).toBe("Board");
+        expect(location()).toMatch(/^\/projects\/Payments\??$/);
+
+        fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+        await screen.findByText("Elsewhere");
+        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+        await screen.findByRole("link", { name: /Fix the login redirect/ });
+        // Flush the board arrival effects before checking that no view was restored.
+        await act(async () => {});
+        expect(currentView()).toBe("Board");
+        expect(location()).toBe("/projects/Payments");
+      });
+
+      it("brings Home back without the remembered session, which returns on the Board", async () => {
+        localStorage.setItem(viewStorageKey, "home");
+        localStorage.setItem(storageKey, "lead-1");
+        serveViews();
+        renderHome(true, undefined, withViews);
+
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?tab=home"));
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        expect(localStorage.getItem(storageKey)).toBe("lead-1");
+
+        const views = within(screen.getByRole("navigation", { name: "Project views" }));
+        fireEvent.click(views.getByRole("link", { name: "Board" }));
+        expect(await screen.findByTestId("project-session-panel")).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?session=lead-1"));
+        expect(localStorage.getItem(viewStorageKey)).toBeNull();
+      });
+
+      it.each(
+        ["page load", "in-app link"].flatMap((arrival) => [
+          { arrival, view: "home", unavailable: "no linked Home space", betaAvailable: true },
+          { arrival, view: "rules", unavailable: "no Config beta", betaAvailable: false },
+        ]),
+      )("reopens the session on $arrival when $view has $unavailable", async (scenario) => {
+        localStorage.setItem(viewStorageKey, scenario.view);
+        localStorage.setItem(storageKey, "lead-1");
+        serve({
+          owned: true,
+          level: LEVEL_EDIT,
+          betaAvailable: scenario.betaAvailable,
+          override: serveRoster(),
+        });
+        const fromLink = scenario.arrival === "in-app link";
+        renderHome(true, undefined, { ...withViews, ...(fromLink && { entries: ["/elsewhere"] }) });
+        if (fromLink) fireEvent.click(await screen.findByRole("link", { name: "Back to project" }));
+
+        expect(await screen.findByTestId("project-session-panel")).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?session=lead-1"));
+        const content = scenario.view === "home" ? "factory-home-space" : "factory-rules-content";
+        expect(screen.queryByTestId(content)).toBeNull();
+        expect(localStorage.getItem(viewStorageKey)).toBeNull();
+      });
+
+      it("restores the remembered Home once a viewer unknown on arrival is known", async () => {
+        identity.owner = null;
+        localStorage.setItem(viewStorageKey, "home");
+        localStorage.setItem(ticketStorageKey, `ticket=${TICKET_ID}`);
+        serveViews();
+        renderHome(true, undefined, withViews);
+        await screen.findByRole("link", { name: /Fix the login redirect/ });
+
+        act(() => {
+          identity.owner = "viewer@example.test";
+          for (const listener of identity.listeners) listener();
+        });
+
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        await waitFor(() =>
+          expect(location()).toBe(`/projects/Payments?tab=home&ticket=${TICKET_ID}`),
+        );
+        expect(localStorage.getItem(viewStorageKey)).toBe("home");
+      });
+
+      it("comes back to the remembered Home through a project without Factory", async () => {
+        localStorage.setItem(viewStorageKey, "home");
+        const roster = serveRoster();
+        const ledger = { id: "ledger-project", name: "Ledger", factory_enabled: false };
+        serveViews((method, path) =>
+          path === "/v1/sessions/projects"
+            ? [200, [{ id: PROJECT_ID, name: "Payments" }, ledger]]
+            : roster(method, path),
+        );
+        renderHome(true, undefined, withViews);
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+
+        fireEvent.click(screen.getByRole("link", { name: "Open Ledger" }));
+        await waitFor(() => expect(screen.queryByTestId("factory-ticket-board")).toBeNull());
+        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?tab=home"));
+        expect(localStorage.getItem(viewStorageKey)).toBe("home");
+      });
+    });
 
     it("isolates a different viewer's and project's remembered session", async () => {
       localStorage.setItem(storageKey.replace("viewer@", "other@"), "lead-1");
@@ -16015,3 +16301,162 @@ describe("Config contents", () => {
   it("hides a manager's refused Config without rereading on navigation", () =>
     checkRules({ level: LEVEL_MANAGE, owner: false }, "refusal"));
 });
+
+it("keeps eight raw search characters outside board rendering until the existing debounce", async () => {
+  const commits = vi.fn();
+  boardProfiler.onRender = commits;
+  const recorded = serve({ owned: true, level: LEVEL_MANAGE });
+  const client = renderHome(true);
+  await screen.findByRole("link", { name: "Fix the login redirect" });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  vi.useFakeTimers();
+  const before = commits.mock.calls.length;
+  const search = screen.getByTestId("project-board-search");
+  const requestsBefore = recorded.length;
+  for (const character of "workflow") {
+    fireEvent.change(search, { target: { value: (search as HTMLInputElement).value + character } });
+    // eslint-disable-next-line no-await-in-loop -- Each keystroke starts its own debounce window.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(25);
+    });
+  }
+  expect(commits.mock.calls.length).toBe(before);
+  expect(recorded).toHaveLength(requestsBefore);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(224);
+  });
+  expect(recorded).toHaveLength(requestsBefore);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(recorded.filter(({ path }) => path.includes("/tickets/search?"))).toEqual([
+    expect.objectContaining({ path: `/v1/projects/${PROJECT_ID}/tickets/search?q=workflow` }),
+  ]);
+  client.clear();
+});
+
+it.each([false, true])(
+  "guards request timing for search, lanes and hidden refreshes (Kind: %s)",
+  async (kind) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
+    const started = Date.now();
+    identity.owner = "owner@example.com";
+    const log: { at: number; endpoint: string }[] = [];
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      extraSettings: () => ({
+        ticket_filters: true,
+        ticket_filter_groups: kind ? ["owner", "kind"] : ["owner"],
+        ticket_action_filters: { needs: ["input", "you"], unknown_counts: true },
+        ...(kind
+          ? { work_rules: { format: 3, approvals: [], kinds: [{ id: "bug", name: "Defect" }] } }
+          : {}),
+      }),
+      override: (method, path, _body, url) => {
+        if (method === "GET" && (path.includes("/tickets") || path.endsWith("/read-state")))
+          log.push({ at: Date.now() - started, endpoint: path.split(PROJECT_ID)[1] + url.search });
+        if (kind && path.endsWith("/tickets/counts"))
+          return [
+            200,
+            {
+              group: "kind",
+              lanes: [
+                {
+                  value: "bug",
+                  stages: [
+                    { id: "open", count: 1, more: false },
+                    { id: "done", count: 0, more: false },
+                  ],
+                },
+              ],
+            },
+          ];
+        if (kind && path.endsWith("/tickets") && url.searchParams.has("kind"))
+          return [
+            200,
+            {
+              group: "kind",
+              value: "bug",
+              data:
+                url.searchParams.get("stage_id") === "open"
+                  ? [ticket({ labels: [{ key: "kind", value: "bug" }] })]
+                  : [],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    const client = renderHome(true, kind ? "/projects/Payments?kind=bug" : "/projects/Payments");
+    // Let query notifications commit between steps on both supported React versions.
+    for (let elapsed = 0; elapsed < 1000; elapsed += 100) {
+      // eslint-disable-next-line no-await-in-loop -- Each step lets React commit the next query.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+    }
+    expect(screen.getByRole("link", { name: "Fix the login redirect" })).toBeInTheDocument();
+    const refreshAt = log.find(({ endpoint }) => endpoint.startsWith("/tickets?"))!.at + 30_000;
+    log.length = 0;
+    const search = screen.getByTestId("project-board-search") as HTMLInputElement;
+    for (const character of "workflow") {
+      fireEvent.change(search, { target: { value: search.value + character } });
+      // eslint-disable-next-line no-await-in-loop -- Each keystroke starts its own debounce window.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(25);
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(224);
+    });
+    expect(log).toEqual([]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(
+      log
+        .map(({ at, endpoint }) => ({ at, endpoint }))
+        .sort((a, b) => a.endpoint.localeCompare(b.endpoint)),
+    ).toEqual([
+      { at: 1425, endpoint: "/tickets/search?q=workflow" },
+      { at: 1425, endpoint: "/tickets/summary?q=workflow" },
+    ]);
+    fireEvent.change(search, { target: { value: "" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    log.length = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(refreshAt - 1426);
+    });
+    expect(log).toEqual([]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    const tick = [
+      ...(kind ? [] : ["/read-state?stage_id=done&limit=50", "/read-state?stage_id=open&limit=50"]),
+      `/tickets?stage_id=done&limit=50${kind ? "&kind=bug" : ""}`,
+      `/tickets?stage_id=open&limit=50${kind ? "&kind=bug" : ""}`,
+      kind ? "/tickets/counts?group=kind&value=bug" : "/tickets/summary",
+    ].sort();
+    expect(log.map(({ endpoint }) => endpoint).sort()).toEqual(tick);
+    expect(log.every(({ at }) => at === refreshAt)).toBe(true);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    fireEvent(document, new Event("visibilitychange"));
+    log.length = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(31_000);
+    });
+    expect(log).toEqual([]);
+    visibility.mockReturnValue("visible");
+    await act(async () => {
+      fireEvent(document, new Event("visibilitychange"));
+    });
+    expect(log.map(({ endpoint }) => endpoint).sort()).toEqual(tick);
+    expect(log.every(({ at }) => at === refreshAt + 31_000)).toBe(true);
+    client.clear();
+  },
+);

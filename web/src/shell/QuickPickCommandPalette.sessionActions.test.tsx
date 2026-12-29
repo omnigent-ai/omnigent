@@ -35,7 +35,11 @@ vi.mock("@/lib/routing", () => ({
   useLocation: () => ({ pathname: "/", search: "", hash: "", state: null, key: "default" }),
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ session_search_scope: true, session_mute: true }),
+  useServerInfo: () => ({
+    session_search_scope: true,
+    session_mute: true,
+    session_leave_enabled: true,
+  }),
 }));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "viewer" }));
 // Fork asks the session's host; nothing here is restricted.
