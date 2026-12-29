@@ -207,9 +207,7 @@ def _include_active_sessions(
         if row["active_session_id"] and row["active_session_id"] not in loaded_sessions
     ]
     sessions = (
-        conversations.get_conversations(
-            active_ids, label_keys=_ROSTER_SESSION_LABEL_KEYS, factory_pending_period=True
-        )
+        conversations.get_conversations(active_ids, label_keys=_ROSTER_SESSION_LABEL_KEYS)
         if conversations is not None and active_ids
         else {}
     )
@@ -313,7 +311,6 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                     conversations.get_conversation,
                     item["active_session_id"],
                     label_keys=label_keys,
-                    factory_pending_period=include_sessions,
                 )
                 loaded_sessions[item["active_session_id"]] = session
                 if (

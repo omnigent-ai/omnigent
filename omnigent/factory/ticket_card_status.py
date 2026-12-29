@@ -204,13 +204,18 @@ class _NamedSessions:
 
 
 def _named_sessions(
-    factory: FactoryRuntime, caller: FactoryCaller, access: FactoryAccess, session_ids: list[str]
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    access: FactoryAccess,
+    session_ids: list[str],
+    *,
+    factory_pending_period: bool = False,
 ) -> _NamedSessions:
     """Read the sessions, which of them the caller can read, and those ones' names."""
     sessions = access.conversation_store.get_conversations(
         session_ids,
         label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY),
-        factory_pending_period=True,
+        factory_pending_period=factory_pending_period,
     )
     eligible = [
         session
@@ -266,7 +271,6 @@ def name_linked_sessions(
         if rows
         else _NamedSessions()
     )
-    now = now_epoch()
     for row in rows:
         session_id = row["session_id"]
         readable = session_id in named.readable
@@ -275,8 +279,6 @@ def name_linked_sessions(
         )
         row["identity_id"] = named.roles.get(session_id) if readable else None
         row["redacted"] = not readable
-        session = named.sessions[session_id] if readable else None
-        row["state"] = _agent_state(session, now) if session else "unknown"
     return page
 
 
@@ -405,7 +407,9 @@ def enrich_ticket_page(
     try:
         totals = factory.tickets.card_session_totals(caller.project.id, ticket_ids)
         links = factory.tickets.card_session_ids(caller.project.id, ticket_ids)
-        named = _named_sessions(factory, caller, access, _candidates(links))
+        named = _named_sessions(
+            factory, caller, access, _candidates(links), factory_pending_period=True
+        )
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card agent status (%s)", type(exc).__name__)
     try:

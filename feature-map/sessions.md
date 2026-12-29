@@ -1090,14 +1090,9 @@ browser.
   sessions from ticket detail. In narrow layouts, role and linked-session rows show
   the status on the name's line, with the description below. Wide layouts use name,
   description, and right-aligned status columns. **Needs response** means a real
-  question or approval is waiting. The server decides when a session prompt has
-  waited 30 minutes and shows **Waiting on a prompt**. The page refreshes this status
-  every minute while a prompt is open and does not yet show that label, so the
-  label can lag by up to a minute. Refreshes pause when the tab is hidden. After
-  loading more than two pages of linked sessions, the label updates with the next
-  normal refresh instead. A new prompt after the previous prompts are answered
-  starts a new wait. **May need input** means a wait inferred only from the terminal.
-  The session that raised the ticket's open question shows **Asked you a question** when the question waits on the viewer,
+  question or approval is waiting; **May need input** means a wait
+  inferred only from the terminal. The session that raised the ticket's open
+  question shows **Asked you a question** when the question waits on the viewer,
   and **Asked a question** otherwise, unhighlighted. Its own wait or other status
   (such as Error, Disconnected or Loading) replaces that label. The question is
   answered on the ticket. Clicking the whole row opens the full session

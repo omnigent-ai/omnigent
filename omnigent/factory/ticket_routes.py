@@ -765,8 +765,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         names: bool = False,
     ) -> dict[str, Any]:
         """The sessions linked to a ticket. *names* adds each one's card name and role id,
-        both null and ``redacted`` true for a session the caller can't read.
-        It also adds ``state``, including whether a readable prompt has waited 30 minutes."""
+        both null and ``redacted`` true for a session the caller can't read."""
         page = await run(
             request, caller, tickets.list_sessions, ticket_id, after=after, limit=limit
         )

@@ -4771,7 +4771,7 @@ describe("Factory board cursor and draft handling", () => {
     );
     expect(within(panel).getByRole("link", { name: /First session/ })).toBeInTheDocument();
     expect(recorded.map((request) => request.path)).toContain(
-      `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/sessions?after=sessions-next&limit=50&names=true`,
+      `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/sessions?after=sessions-next&limit=50`,
     );
   });
 

@@ -1,7 +1,7 @@
 // Guards card polling policies, authoritative readability, and late-frame isolation.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
@@ -67,7 +67,6 @@ afterEach(() => {
   clearSessionMuteState();
   CardSocket.instances = [];
   vi.useRealTimers();
-  focusManager.setFocused(undefined);
   vi.unstubAllGlobals();
 });
 
@@ -80,31 +79,7 @@ async function renderRoleRows(
     | "terminal-question"
     | "approval-question",
   harness: string | null = null,
-  options: {
-    serverState?: string;
-    leadState?: string;
-    unlinked?: boolean;
-    pages?: number;
-  } = {},
 ) {
-  let pendingCount =
-    responseReason === "approval" || responseReason === "approval-question" ? 1 : 0;
-  let serverState = options.serverState ?? "waiting for approval";
-  const linkedRequests: string[] = [];
-  const identityRequests: string[] = [];
-  let nextRosterRead: { started: () => void; wait: Promise<void> } | undefined;
-  function holdNextRosterRead() {
-    let started!: () => void;
-    let release!: () => void;
-    const ready = new Promise<void>((resolve) => {
-      started = resolve;
-    });
-    const wait = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    nextRosterRead = { started, wait };
-    return { started: ready, release };
-  }
   const terminalWait = responseReason === "terminal" || responseReason === "terminal-question";
   const title = "Helper session with a very long title describing its implementation work";
   const description =
@@ -117,25 +92,12 @@ async function renderRoleRows(
     instructions: "Coordinate work",
     session_overrides: {},
     active_session_id: "lead-session",
-    active_session: options.leadState
-      ? {
-          id: "lead-session",
-          title: "Lead",
-          state: options.leadState,
-          pending_elicitations_count: 1,
-          blocked_on: null,
-          updated_at: 1,
-        }
-      : null,
     created_by_session_id: null,
     router: true,
     retired: null,
   };
   vi.stubGlobal("fetch", async (input: string | Request) => {
     const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
-    if (url.pathname.endsWith("/sessions")) linkedRequests.push(url.href);
-    if (url.pathname.endsWith("/identities")) identityRequests.push(url.href);
-    const page = Number(url.searchParams.get("after") ?? 1);
     const body = url.pathname.endsWith("/identities")
       ? {
           data: [
@@ -151,7 +113,7 @@ async function renderRoleRows(
           next_cursor: null,
         }
       : url.pathname === "/v1/sessions/lead-session"
-        ? { ...conversation("lead-session"), pending_elicitations: options.leadState ? [{}] : [] }
+        ? conversation("lead-session")
         : url.pathname === "/v1/sessions/helper-session"
           ? {
               ...conversation("helper-session", {
@@ -160,41 +122,19 @@ async function renderRoleRows(
                 status: terminalWait ? "running" : "idle",
                 blocked_on: terminalWait ? TERMINAL_PROMPT_BLOCKED_ON : null,
               }),
-              pending_elicitations: pendingCount ? [{}] : [],
+              pending_elicitations:
+                responseReason === "approval" || responseReason === "approval-question" ? [{}] : [],
             }
           : url.pathname.endsWith("/sessions")
             ? {
-                data: url.searchParams.has("after")
-                  ? [{ session_id: `later-session-${page}`, involvement: "Joined later" }]
-                  : [
-                      ...(!options.leadState
-                        ? [{ session_id: "lead-session", involvement: description }]
-                        : []),
-                      ...(!options.unlinked
-                        ? [
-                            {
-                              session_id: "helper-session",
-                              involvement: "Implements the fix",
-                              state: serverState,
-                            },
-                          ]
-                        : []),
-                    ],
-                next_cursor: page < (options.pages ?? 1) ? String(page + 1) : null,
+                data: [
+                  { session_id: "lead-session", involvement: description },
+                  { session_id: "helper-session", involvement: "Implements the fix" },
+                ],
+                next_cursor: null,
               }
-            : url.pathname.startsWith("/v1/sessions/later-session-")
-              ? conversation(url.pathname.split("/").at(-1)!, {
-                  title: `Later session ${url.pathname.at(-1)}`,
-                })
-              : {};
-    const response = new Response(JSON.stringify(body));
-    if (url.pathname.endsWith("/sessions") && nextRosterRead) {
-      const held = nextRosterRead;
-      nextRosterRead = undefined;
-      held.started();
-      await held.wait;
-    }
-    return response;
+            : {};
+    return new Response(JSON.stringify(body));
   });
   await pollingPolicy(false);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -228,41 +168,11 @@ async function renderRoleRows(
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  if (vi.isFakeTimers()) await act(() => vi.advanceTimersByTimeAsync(300));
-  const helper = vi.isFakeTimers()
-    ? screen.getByRole("link", { name: new RegExp(title) })
-    : await screen.findByRole("link", { name: new RegExp(title) });
-  const leadIsIdle = () =>
-    expect(screen.getAllByTestId("factory-role-status")[0]).toBeEmptyDOMElement();
-  if (!options.leadState) {
-    if (vi.isFakeTimers()) leadIsIdle();
-    else await waitFor(leadIsIdle);
-  }
-  function setPendingCount(count: number) {
-    pendingCount = count;
-    client.setQueryData<ReturnType<typeof conversation>>(
-      ["conversation-backfill", "helper-session"],
-      (previous) => previous && { ...previous, pending_elicitations_count: count },
-    );
-  }
-  return {
-    ...view,
-    client,
-    title,
-    description,
-    reviewerName,
-    helper,
-    setPendingCount,
-    holdNextRosterRead,
-    setServerState: (state: string) => {
-      serverState = state;
-    },
-    setLeadName: (name: string) => {
-      lead.name = name;
-    },
-    linkedRequests,
-    identityRequests,
-  };
+  const helper = await screen.findByRole("link", { name: new RegExp(title) });
+  await waitFor(() =>
+    expect(screen.getAllByTestId("factory-role-status")[0]).toBeEmptyDOMElement(),
+  );
+  return { ...view, client, title, description, reviewerName, helper };
 }
 
 async function cardSocketJourney(
@@ -1055,12 +965,7 @@ it.each([
 ] as const)(
   "shows a session's own pending prompt, or that it asked the ticket's question, for a pending %s",
   async (reason, expectedStatus, highlighted) => {
-    const { client, unmount, helper } = await renderRoleRows(reason, null, {
-      serverState:
-        reason === "question" || reason === "others-question"
-          ? "waiting on a prompt"
-          : "waiting for approval",
-    });
+    const { client, unmount, helper } = await renderRoleRows(reason);
     const status = within(helper).getByTestId("factory-role-status");
     await waitFor(() => expect(status).toHaveTextContent(new RegExp(`^${expectedStatus}$`)));
     expect(helper.classList.contains("bg-brand-accent/10")).toBe(highlighted);
@@ -1073,372 +978,3 @@ it.each([
     client.clear();
   },
 );
-
-/** A live prompt uses the server's age decision rather than elapsed client time. */
-it.each([
-  ["waiting on a prompt", "Waiting on a prompt"],
-  ["waiting for approval", "Needs response"],
-])("shows %s from the server while a prompt is open", async (serverState, expected) => {
-  const { client, unmount, helper } = await renderRoleRows("approval", null, { serverState });
-  await waitFor(() =>
-    expect(within(helper).getByTestId("factory-role-status")).toHaveTextContent(
-      new RegExp(`^${expected}$`),
-    ),
-  );
-  unmount();
-  client.clear();
-});
-
-/** An answered prompt invalidates its old server age until a newer row arrives. */
-it.each([
-  ["approval", ""],
-  ["approval-question", "Asked you a question"],
-] as const)(
-  "ignores the answered period after reopening an aged %s",
-  async (reason, clearedStatus) => {
-    vi.useFakeTimers();
-    const { client, unmount, helper, setPendingCount } = await renderRoleRows(reason, null, {
-      serverState: "waiting on a prompt",
-    });
-    const status = within(helper).getByTestId("factory-role-status");
-    expect(status).toHaveTextContent(/^Waiting on a prompt$/);
-    await act(async () => {
-      setPendingCount(0);
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    if (clearedStatus) expect(status).toHaveTextContent(new RegExp(`^${clearedStatus}$`));
-    else expect(status).toBeEmptyDOMElement();
-    await act(async () => {
-      setPendingCount(1);
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(status).toHaveTextContent(/^Needs response$/);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1);
-      await client.refetchQueries({
-        queryKey: ["factory", "demo", "ticket", "ticket", "sessions"],
-      });
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(status).toHaveTextContent(/^Waiting on a prompt$/);
-    unmount();
-    client.clear();
-  },
-);
-
-/** A later page must not refresh the receive time of an answered prompt on page one. */
-it("keeps page one's answered age stale when loading more linked sessions", async () => {
-  vi.useFakeTimers();
-  const { client, unmount, helper, setPendingCount } = await renderRoleRows("approval", null, {
-    serverState: "waiting on a prompt",
-    pages: 2,
-  });
-  const status = within(helper).getByTestId("factory-role-status");
-  expect(status).toHaveTextContent(/^Waiting on a prompt$/);
-  await act(async () => {
-    setPendingCount(0);
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  expect(status).toBeEmptyDOMElement();
-  await act(async () => {
-    setPendingCount(1);
-    await vi.advanceTimersByTimeAsync(1_000);
-  });
-  expect(status).toHaveTextContent(/^Needs response$/);
-  await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: "Load more linked sessions" }));
-    await vi.advanceTimersByTimeAsync(100);
-  });
-  expect(screen.getByRole("link", { name: /Later session/ })).toBeVisible();
-  expect(status).toHaveTextContent(/^Needs response$/);
-  unmount();
-  client.clear();
-});
-
-/** A role outside the ticket roster still gets its server age from its active session. */
-it("shows an aged Lead prompt from the identities response", async () => {
-  const { client, unmount } = await renderRoleRows(undefined, null, {
-    leadState: "waiting on a prompt",
-  });
-  const lead = await screen.findByRole("link", { name: /^Lead/ });
-  await waitFor(() =>
-    expect(within(lead).getByTestId("factory-role-status")).toHaveTextContent(
-      /^Waiting on a prompt$/,
-    ),
-  );
-  unmount();
-  client.clear();
-});
-
-/** Without a server row an unlinked asker cannot acquire the aged prompt label. */
-it("keeps an unlinked asker's prompt at the normal awaiting text", async () => {
-  vi.useFakeTimers();
-  const { client, unmount, helper } = await renderRoleRows("approval-question", null, {
-    unlinked: true,
-    serverState: "waiting on a prompt",
-  });
-  const status = within(helper).getByTestId("factory-role-status");
-  expect(status).toHaveTextContent(/^Needs response$/);
-  await act(() => vi.advanceTimersByTimeAsync(1_800_000));
-  expect(status).toHaveTextContent(/^Needs response$/);
-  unmount();
-  client.clear();
-});
-
-/** Both server rows refresh once a minute until every open prompt has its aged label. */
-it.each([1, 2])(
-  "stops refreshing %i roster pages after the server marks the open prompt as aged",
-  async (pages) => {
-    vi.useFakeTimers();
-    const {
-      client,
-      unmount,
-      helper,
-      setServerState,
-      setLeadName,
-      linkedRequests,
-      identityRequests,
-    } = await renderRoleRows("approval", null, { pages });
-    if (pages === 2) {
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: "Load more linked sessions" }));
-        await vi.advanceTimersByTimeAsync(100);
-      });
-      expect(screen.getByRole("link", { name: /Later session 2/ })).toBeVisible();
-    }
-    const status = within(helper).getByTestId("factory-role-status");
-    expect(status).toHaveTextContent(/^Needs response$/);
-    expect(linkedRequests).toHaveLength(pages);
-    expect(identityRequests).toHaveLength(1);
-    await act(() => vi.advanceTimersByTimeAsync(60_000));
-    expect(linkedRequests).toHaveLength(pages * 2);
-    expect(identityRequests).toHaveLength(2);
-    expect(status).toHaveTextContent(/^Needs response$/);
-    setServerState("waiting on a prompt");
-    setLeadName("Refreshed Lead");
-    await act(() => vi.advanceTimersByTimeAsync(60_000));
-    expect(status).toHaveTextContent(/^Waiting on a prompt$/);
-    expect(screen.getByRole("link", { name: /^Refreshed Lead/ })).toBeVisible();
-    expect(linkedRequests).toHaveLength(pages * 3);
-    expect(identityRequests).toHaveLength(3);
-    await act(() => vi.advanceTimersByTimeAsync(60_000));
-    expect(linkedRequests).toHaveLength(pages * 3);
-    expect(identityRequests).toHaveLength(3);
-    unmount();
-    await act(() => vi.advanceTimersByTimeAsync(60_000));
-    expect(linkedRequests).toHaveLength(pages * 3);
-    expect(identityRequests).toHaveLength(3);
-    client.clear();
-  },
-);
-
-/** A third loaded roster page caps automatic rereads even while a prompt is open. */
-it("does not refresh a roster with three loaded pages", async () => {
-  vi.useFakeTimers();
-  const { client, unmount, helper, linkedRequests, identityRequests } = await renderRoleRows(
-    "approval",
-    null,
-    { pages: 3 },
-  );
-  async function loadPage(page: number) {
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Load more linked sessions" }));
-      await vi.advanceTimersByTimeAsync(100);
-    });
-    expect(screen.getByRole("link", { name: new RegExp(`Later session ${page}`) })).toBeVisible();
-  }
-  await loadPage(2);
-  await loadPage(3);
-  expect(within(helper).getByTestId("factory-role-status")).toHaveTextContent(/^Needs response$/);
-  expect(linkedRequests).toHaveLength(3);
-  expect(identityRequests).toHaveLength(1);
-  await act(() => vi.advanceTimersByTimeAsync(60_000));
-  expect(linkedRequests).toHaveLength(3);
-  expect(identityRequests).toHaveLength(1);
-  unmount();
-  client.clear();
-});
-
-/** Answering the last prompt stops roster and identity refreshes until another one opens. */
-it("stops refreshing when no shown card has a live prompt", async () => {
-  vi.useFakeTimers();
-  const { client, unmount, helper, setPendingCount, linkedRequests, identityRequests } =
-    await renderRoleRows("approval");
-  await act(async () => {
-    setPendingCount(0);
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  expect(within(helper).getByTestId("factory-role-status")).toBeEmptyDOMElement();
-  await act(() => vi.advanceTimersByTimeAsync(60_000));
-  expect(linkedRequests).toHaveLength(1);
-  expect(identityRequests).toHaveLength(1);
-  await act(async () => {
-    setPendingCount(1);
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  await act(() => vi.advanceTimersByTimeAsync(60_000));
-  expect(linkedRequests).toHaveLength(2);
-  expect(identityRequests).toHaveLength(2);
-  unmount();
-  await act(() => vi.advanceTimersByTimeAsync(60_000));
-  expect(linkedRequests).toHaveLength(2);
-  expect(identityRequests).toHaveLength(2);
-  client.clear();
-});
-
-/** Background tabs leave both prompt-state observers idle. */
-it("pauses prompt-state refreshes while the tab is hidden", async () => {
-  vi.useFakeTimers();
-  const { client, unmount, helper, linkedRequests, identityRequests } =
-    await renderRoleRows("approval");
-  expect(within(helper).getByTestId("factory-role-status")).toHaveTextContent(/^Needs response$/);
-  act(() => focusManager.setFocused(false));
-  await act(() => vi.advanceTimersByTimeAsync(60_000));
-  expect(linkedRequests).toHaveLength(1);
-  expect(identityRequests).toHaveLength(1);
-  unmount();
-  client.clear();
-});
-
-/** A response started before an answer must not lend its age to the next prompt. */
-it("drops an in-flight aged roster response when the prompt is answered", async () => {
-  vi.useFakeTimers();
-  const {
-    client,
-    unmount,
-    helper,
-    setPendingCount,
-    setServerState,
-    holdNextRosterRead,
-    linkedRequests,
-    identityRequests,
-  } = await renderRoleRows("approval", null, { serverState: "waiting on a prompt" });
-  const status = within(helper).getByTestId("factory-role-status");
-  const queryKey = ["factory", "demo", "ticket", "ticket", "sessions"];
-  expect(status).toHaveTextContent(/^Waiting on a prompt$/);
-  const staleRead = holdNextRosterRead();
-  await act(async () => {
-    void client.refetchQueries({ queryKey });
-    await staleRead.started;
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  setServerState("waiting for approval");
-  const freshRead = holdNextRosterRead();
-  await act(async () => {
-    setPendingCount(0);
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  expect(status).toBeEmptyDOMElement();
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(10);
-    staleRead.release();
-    setPendingCount(1);
-    await vi.advanceTimersByTimeAsync(10);
-  });
-  expect(status).toHaveTextContent(/^Needs response$/);
-  expect(linkedRequests).toHaveLength(3);
-  expect(identityRequests).toHaveLength(1);
-  await act(async () => {
-    freshRead.release();
-    await vi.advanceTimersByTimeAsync(10);
-  });
-  expect(status).toHaveTextContent(/^Needs response$/);
-  setServerState("waiting on a prompt");
-  await act(async () => {
-    await client.refetchQueries({ queryKey });
-    await vi.advanceTimersByTimeAsync(10);
-  });
-  expect(status).toHaveTextContent(/^Waiting on a prompt$/);
-  unmount();
-  client.clear();
-});
-
-/** An unlinked asker has no server state for periodic reads to refresh. */
-it("does not poll for an unlinked asker with a live prompt", async () => {
-  vi.useFakeTimers();
-  const { client, unmount, helper, linkedRequests, identityRequests } = await renderRoleRows(
-    "approval-question",
-    null,
-    { unlinked: true },
-  );
-  expect(within(helper).getByTestId("factory-role-status")).toHaveTextContent(/^Needs response$/);
-  await act(() => vi.advanceTimersByTimeAsync(60_000));
-  expect(linkedRequests).toHaveLength(1);
-  expect(identityRequests).toHaveLength(1);
-  unmount();
-  client.clear();
-});
-
-/** A read that discovers an aged prompt must be discarded even when the cached row is fresh. */
-it("drops an aged response started while the card reports waiting for approval", async () => {
-  vi.useFakeTimers();
-  const {
-    client,
-    unmount,
-    helper,
-    setPendingCount,
-    setServerState,
-    holdNextRosterRead,
-    linkedRequests,
-    identityRequests,
-  } = await renderRoleRows("approval");
-  const status = within(helper).getByTestId("factory-role-status");
-  const queryKey = ["factory", "demo", "ticket", "ticket", "sessions"];
-  expect(status).toHaveTextContent(/^Needs response$/);
-  setServerState("waiting on a prompt");
-  const staleRead = holdNextRosterRead();
-  await act(async () => {
-    void client.refetchQueries({ queryKey });
-    await staleRead.started;
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  setServerState("waiting for approval");
-  const freshRead = holdNextRosterRead();
-  await act(async () => {
-    setPendingCount(0);
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  expect(status).toBeEmptyDOMElement();
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(10);
-    staleRead.release();
-    setPendingCount(1);
-    await vi.advanceTimersByTimeAsync(10);
-  });
-  expect(status).toHaveTextContent(/^Needs response$/);
-  expect(linkedRequests).toHaveLength(3);
-  expect(identityRequests).toHaveLength(1);
-  await act(async () => {
-    freshRead.release();
-    await vi.advanceTimersByTimeAsync(10);
-  });
-  expect(status).toHaveTextContent(/^Needs response$/);
-  setServerState("waiting on a prompt");
-  await act(async () => {
-    await client.refetchQueries({ queryKey });
-    await vi.advanceTimersByTimeAsync(10);
-  });
-  expect(status).toHaveTextContent(/^Waiting on a prompt$/);
-  unmount();
-  client.clear();
-});
-
-/** Answered prompts need no replacement read when both server queries are already idle. */
-it("does not refetch idle queries when a prompt is answered", async () => {
-  vi.useFakeTimers();
-  const { client, unmount, helper, setPendingCount, linkedRequests, identityRequests } =
-    await renderRoleRows("approval", null, { serverState: "waiting on a prompt" });
-  const status = within(helper).getByTestId("factory-role-status");
-  expect(status).toHaveTextContent(/^Waiting on a prompt$/);
-  expect(linkedRequests).toHaveLength(1);
-  expect(identityRequests).toHaveLength(1);
-  await act(async () => {
-    setPendingCount(0);
-    await vi.advanceTimersByTimeAsync(10);
-  });
-  expect(status).toBeEmptyDOMElement();
-  expect(linkedRequests).toHaveLength(1);
-  expect(identityRequests).toHaveLength(1);
-  unmount();
-  client.clear();
-});

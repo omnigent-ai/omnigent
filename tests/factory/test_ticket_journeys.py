@@ -2469,7 +2469,7 @@ async def test_list_card_session_facts_follow_live_read_access(
         assert listed["card_status"]["agents"][0]["state"] == expected
     from omnigent.db.db_models import SqlConversationMetadata
 
-    # The API paths must share the already-hydrated, aged session facts.
+    # An aged prompt stays actionable on the board.
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
             sa.update(SqlConversationMetadata)
@@ -2479,8 +2479,7 @@ async def test_list_card_session_facts_follow_live_read_access(
             .values(pending_elicitation_count=1, pending_elicitation_since=now - 1800)
         )
     aged = (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][0]
-    named = await board.request("GET", f"/{ticket['id']}/sessions?names=true", user=AS_BOB)
-    assert aged["state"] == named["data"][0]["state"] == "waiting on a prompt"
+    assert aged["state"] == "waiting on a prompt"
     assert aged["can_respond"] is True
     sessions.set_pending_elicitation_count(session.id, 0)
     sessions.set_session_live_status(session.id, "running")
