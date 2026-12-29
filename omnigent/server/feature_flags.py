@@ -135,6 +135,7 @@ class Feature(StrEnum):
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
     ROTATION_MOVES_SCHEDULED_TASKS = "rotation_moves_scheduled_tasks"
+    WORKER_TASK_CHAIN_REVIEW = "worker_task_chain_review"
 
 
 class FeatureIntent(StrEnum):
@@ -1037,6 +1038,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
         default_enabled=False,
     ),
+    FeatureDefinition(
+        feature=Feature.WORKER_TASK_CHAIN_REVIEW,
+        description=(
+            "Give a scheduled-task create or update from a worker another agent started "
+            "the strictest review in its session chain, instead of always asking"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
 )
 
 
@@ -1283,6 +1295,15 @@ def rotation_moves_scheduled_tasks_enabled() -> bool:
     Read at each rotation and pin write before any scheduled-task query, so off adds none.
     """
     return _serving_feature_enabled(Feature.ROTATION_MOVES_SCHEDULED_TASKS)
+
+
+def worker_task_chain_review_enabled() -> bool:
+    """
+    Whether a worker's scheduled-task change is reviewed against its session chain.
+
+    Read at each such change before any chain query, so off asks as before and adds none.
+    """
+    return _serving_feature_enabled(Feature.WORKER_TASK_CHAIN_REVIEW)
 
 
 def factory_ticket_activity_forward_enabled() -> bool:
