@@ -62,6 +62,22 @@ def test_content_routing_prefers_latest_equal_length_marker() -> None:
     assert state.resolve_queue_for_request(request) is second
 
 
+def test_codex_approval_review_does_not_take_a_reply_scripted_for_the_session() -> None:
+    state = MockState()
+    session = state.get_queue("gpt-4o")
+    session.match = "delegate the research"
+    request = {
+        "model": "gpt-4o",
+        "prompt_cache_key": "guardian:01a2",
+        "input": [{"role": "user", "content": "transcript: delegate the research"}],
+    }
+
+    assert state.resolve_queue_for_request(request) is session
+    review = state.get_queue("codex-auto-review")
+    assert state.resolve_queue_for_request(request) is review
+    assert state.resolve_queue_for_request({**request, "prompt_cache_key": "01a2"}) is session
+
+
 def _count_events(body: str) -> int:
     return len([seg for seg in body.split("\n\n") if seg])
 

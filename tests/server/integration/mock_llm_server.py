@@ -135,6 +135,7 @@ async def _record_evidence_async(kind: str, body=None, accepted_at_ns=None) -> N
 
 # Default queue key when none is specified or no model matches.
 _DEFAULT_KEY = "default"
+_CODEX_REVIEW_KEY = "codex-auto-review"
 
 
 # ── SSE event builders (following Codex pattern) ─────────
@@ -1072,9 +1073,18 @@ class MockState:
         wins. Equal-length matches use the rightmost token, which selects
         the newest turn when a native client resends its full conversation.
 
+        Codex's approval reviews quote the conversation and may use the
+        session's own model, so they go to the ``codex-auto-review`` queue
+        whenever a test scripts one.
+
         :param parsed: The parsed request body.
         :returns: The selected response queue.
         """
+        cache_key = parsed.get("prompt_cache_key") if isinstance(parsed, dict) else None
+        if isinstance(cache_key, str) and cache_key.startswith("guardian:"):
+            review_queue = self.queues.get(_CODEX_REVIEW_KEY)
+            if review_queue is not None:
+                return review_queue
         user_text = self._user_input_text(parsed)
         tool_names = self.tool_names(parsed)
         if user_text:
