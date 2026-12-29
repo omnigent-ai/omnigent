@@ -2182,6 +2182,7 @@ describe("Board priority sorting", () => {
       return (
         <>
           <button
+            type="button"
             onClick={() =>
               setViewer((current) =>
                 current === "first@example.com" ? "second@example.com" : "first@example.com",
