@@ -809,10 +809,14 @@ class MainActivity : AppCompatActivity() {
      * The web asked for the picker payload — proof the page hosts the
      * in-sidebar server picker, so selection lives there for this document.
      */
-    private fun onServerPickerRequested() {
+    private fun onServerPickerRequested(rendersShellActions: Boolean) {
         switchButton.removeCallbacks(revealSwitcherFallback)
-        // Sign-out and the debug faults are in the sidebar picker's payload.
-        switchButton.visibility = View.GONE
+        // An older page's picker lacks Reload and the debug faults, so the pill keeps
+        // them reachable where it did before.
+        val nativeMenu =
+            workspaceSession != null ||
+                (OidcAuthDebugMenu.IS_AVAILABLE && oidcSession?.canSignOut == true)
+        switchButton.visibility = if (nativeMenu && !rendersShellActions) View.VISIBLE else View.GONE
         emitServerPicker()
     }
 

@@ -509,7 +509,7 @@ class MainActivityTest {
         val webView = activity.webView()
 
         webView.webViewClient.onPageStarted(webView, "https://example.com/app", null)
-        activity.invoke("onServerPickerRequested")
+        activity.requestServerPicker(rendersShellActions = false)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
         assertEquals(View.GONE, activity.switchButton().visibility)
 
@@ -517,7 +517,7 @@ class MainActivityTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
         assertEquals(View.VISIBLE, activity.switchButton().visibility)
 
-        activity.invoke("onServerPickerRequested")
+        activity.requestServerPicker()
 
         assertEquals(View.GONE, activity.switchButton().visibility)
         val script = shadowOf(webView).lastEvaluatedJavascript.orEmpty()
@@ -530,13 +530,20 @@ class MainActivityTest {
     }
 
     @Test
-    fun `a shell-owned OIDC sign-in keeps the pill hidden and puts its faults in the picker`() {
+    fun `a shell-owned OIDC sign-in puts its faults in a picker that renders them`() {
         val activity = launch()
         val webView = activity.webView()
         activity.connectOidc("https://example.com")
 
         webView.webViewClient.onPageStarted(webView, "https://example.com/app", null)
-        activity.invoke("onServerPickerRequested")
+        // An older page's picker lacks the debug faults, so debug builds keep the pill.
+        activity.requestServerPicker(rendersShellActions = false)
+        assertEquals(
+            if (OidcAuthDebugMenu.IS_AVAILABLE) View.VISIBLE else View.GONE,
+            activity.switchButton().visibility,
+        )
+
+        activity.requestServerPicker()
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
 
         assertEquals(View.GONE, activity.switchButton().visibility)
@@ -548,7 +555,7 @@ class MainActivityTest {
     }
 
     @Test
-    fun `a Databricks workspace session keeps the pill hidden once its page has the picker`() {
+    fun `a Databricks workspace session hides the pill once its picker renders Reload`() {
         val activity = launch()
         val webView = activity.webView()
         val origin = "https://databricks.com"
@@ -563,7 +570,11 @@ class MainActivityTest {
         ServerStore(ApplicationProvider.getApplicationContext()).connect(page.toString())
 
         webView.webViewClient.onPageStarted(webView, page.toString(), null)
-        activity.invoke("onServerPickerRequested")
+        // An older page's picker has no Reload, so the pill keeps it reachable.
+        activity.requestServerPicker(rendersShellActions = false)
+        assertEquals(View.VISIBLE, activity.switchButton().visibility)
+
+        activity.requestServerPicker()
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
 
         assertEquals(View.GONE, activity.switchButton().visibility)
@@ -989,6 +1000,9 @@ class MainActivityTest {
             .getDeclaredField("switchButton")
             .apply { isAccessible = true }
             .get(this) as View
+
+    private fun MainActivity.requestServerPicker(rendersShellActions: Boolean = true) =
+        invoke("onServerPickerRequested", arrayOf(Boolean::class.java), rendersShellActions)
 
     private fun MainActivity.invoke(
         name: String,

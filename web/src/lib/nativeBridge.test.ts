@@ -852,6 +852,7 @@ describe("getServerPicker / switchServer over the iOS bridge", () => {
     iosGetServerPicker.mockResolvedValue(info);
 
     await expect(getServerPicker()).resolves.toEqual(info);
+    expect(iosGetServerPicker).toHaveBeenCalledWith({ rendersShellActions: true });
   });
 
   it("resolves null on an iOS shell without the picker bridge", async () => {

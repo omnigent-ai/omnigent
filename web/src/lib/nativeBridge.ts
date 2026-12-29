@@ -174,7 +174,7 @@ interface NativeShellApi {
    * then falls back to that shell's own selection chrome (the floating pill on
    * older iOS shells).
    */
-  getServerPicker?: () => Promise<ServerPickerInfo | null>;
+  getServerPicker?: (request?: ServerPickerRequest) => Promise<ServerPickerInfo | null>;
   /** Re-point this window/shell to a server URL returned by the picker. */
   switchServer?: (url: string) => Promise<void>;
   /** Sign the window's server out. Absent on shells that predate it. */
@@ -856,6 +856,12 @@ export interface ServerPickerInfo {
    * pre-manifest baseline so callers never handle `undefined`.
    */
   serverManifest?: ServerManifest;
+}
+
+/** What this page's picker renders, so a shell knows which of its own controls to keep. */
+export interface ServerPickerRequest {
+  /** The picker shows `offersReload` and `debugActions`. Older pages omit it. */
+  rendersShellActions?: boolean;
 }
 
 /** A debug authentication fault the shell can inject, e.g. "Clear Session Cookie". */
@@ -1713,7 +1719,7 @@ export async function getServerPicker(): Promise<ServerPickerInfo | null> {
   const native = nativeApi();
   if (!native?.getServerPicker) return null;
   try {
-    return await native.getServerPicker();
+    return await native.getServerPicker({ rendersShellActions: true });
   } catch (err) {
     console.warn("[nativeBridge] native getServerPicker failed:", err);
     return null;

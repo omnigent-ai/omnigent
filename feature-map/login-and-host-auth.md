@@ -152,12 +152,14 @@ prompt; and sign-out from the app's settings, **Sign Out** in the native server
 menu, and **Sign out of <server>** in the sidebar server picker.
 
 **Android:** Connect on the connect screen to an OIDC server; a server picked in
-the sidebar server picker (or the native server menu, shown only on a page
-without the picker); relaunching the app and notification taps on a signed-in
-server; **Sign In** on the "Sign in to <host>" prompt; and sign-out from the
-app's settings and **Sign out of <server>** in the sidebar server picker. The
-sidebar server picker also offers **Reload**, and debug builds list the
-authentication faults there.
+the sidebar server picker or, when it's shown, the native server menu;
+relaunching the app and notification taps on a signed-in server; **Sign In** on
+the "Sign in to <host>" prompt; and sign-out from the app's settings, **Sign out
+of <server>** in the sidebar server picker, and **Sign Out** in the native server
+menu. The sidebar server picker also offers **Reload**, and debug builds list the
+authentication faults there. The native menu is shown on a page without the
+sidebar picker, or on a workspace or debug-build OIDC page whose older picker
+lacks them.
 
 **Embedded API:** construct `create_app(auth_provider=...)` with the embedding
 application's provider and stores, then use its authenticated REST client to

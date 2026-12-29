@@ -23,8 +23,8 @@ import org.json.JSONObject
 class OmnigentBridgeListener(
     private val notifications: NativeNotificationManager,
     private val blobSaver: BlobSaver,
-    /** Web asked for the server-picker payload (sidebar picker data). */
-    private val onServerPickerRequested: () -> Unit = {},
+    /** Web asked for the server-picker payload; true when its picker renders Reload and faults. */
+    private val onServerPickerRequested: (rendersShellActions: Boolean) -> Unit = {},
     /** Web asked to re-point the shell at a picker-offered server URL. */
     private val onSwitchServer: (String) -> Unit = {},
     /** Web asked to open the shell's "connect to server" setup page. */
@@ -109,7 +109,7 @@ class OmnigentBridgeListener(
 
             // Server-selection protocol, mirroring the iOS picker bridge.
             "requestServerPicker" -> {
-                onServerPickerRequested()
+                onServerPickerRequested(json.opt("rendersShellActions") == true)
             }
 
             "switchServer" -> {

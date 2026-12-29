@@ -136,29 +136,42 @@ class OmnigentBridgeListenerTest {
     }
 
     private fun serverSelectionListener(
-        pickerRequests: MutableList<Unit> = mutableListOf(),
+        pickerRequests: MutableList<Boolean> = mutableListOf(),
         switchCalls: MutableList<String> = mutableListOf(),
         setupCalls: MutableList<Unit> = mutableListOf(),
     ) = OmnigentBridgeListener(
         notifications = NativeNotificationManager(context),
         blobSaver = BlobSaver(context),
-        onServerPickerRequested = { pickerRequests.add(Unit) },
+        onServerPickerRequested = { pickerRequests.add(it) },
         onSwitchServer = { switchCalls.add(it) },
         onOpenServerSetup = { setupCalls.add(Unit) },
     )
 
     @Test
     fun `requestServerPicker and openServerSetup dispatch to their callbacks`() {
-        val pickerRequests = mutableListOf<Unit>()
+        val pickerRequests = mutableListOf<Boolean>()
         val setupCalls = mutableListOf<Unit>()
         val wired =
             serverSelectionListener(pickerRequests = pickerRequests, setupCalls = setupCalls)
 
+        // Older pages send no capability; only a literal true says the picker renders actions.
         wired.handle("""{"method":"requestServerPicker"}""")
+        wired.handle("""{"method":"requestServerPicker","rendersShellActions":true}""")
+        wired.handle("""{"method":"requestServerPicker","rendersShellActions":"true"}""")
         wired.handle("""{"method":"openServerSetup"}""")
 
-        assertEquals(1, pickerRequests.size)
+        assertEquals(listOf(false, true, false), pickerRequests)
         assertEquals(1, setupCalls.size)
+        assertTrue(
+            NativeBridgeScript.source.contains(
+                "post({ method: \"requestServerPicker\", rendersShellActions });",
+            ),
+        )
+        assertTrue(
+            NativeBridgeScript.source.contains(
+                "currentServer: typeof payload.currentServer === \"string\" ? payload.currentServer : null",
+            ),
+        )
     }
 
     @Test

@@ -246,4 +246,4 @@ Faults are scoped to the selected workspace profile and credential record. The
 labels and fault implementation live only in the Debug source set; Release
 builds compile a no-op surface and contain none of those strings. The native
 server menu lists the same faults when it appears on a page without the
-sidebar picker.
+sidebar picker, or one whose picker predates them.

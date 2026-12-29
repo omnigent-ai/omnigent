@@ -162,11 +162,12 @@ stored so it survives Android stopping the app while the browser is open. Both
 are encrypted with an Android Keystore key and never leave the device. Debug
 builds add a **Debug authentication** section to the sidebar server picker on
 these connections, with **Clear Session Cookie** and **Clear Refresh Token**.
-The section, and the picker's **Reload**, need a server whose web app renders
-them; an older server's picker shows neither.
+The page's web app says when its picker renders that section and **Reload**.
+An older one's picker shows neither, so debug builds keep the floating server
+pill on these connections; its native menu still has both.
 
-The floating server pill at the top of the screen appears only when a page
-doesn't load the sidebar picker (an older web build, a login redirect, or a
+Otherwise the floating server pill at the top of the screen appears only when a
+page doesn't load the sidebar picker (an older web build, a login redirect, or a
 broken page), as a way back to server selection. The pill is deprecated:
 removal is targeted for Android 0.3.0, once broken pages have a native
 recovery screen.

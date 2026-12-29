@@ -25,7 +25,7 @@ internal object DatabricksAuthDebugMenu {
         ACTIONS.forEachIndexed { order, action -> debug.add(3, action.id, order, action.label) }
     }
 
-    fun handles(itemId: Int): Boolean = itemId in CLEAR_SESSION_COOKIE..CLEAR_REFRESH_GRANT
+    fun handles(itemId: Int): Boolean = ACTIONS.any { it.id == itemId }
 
     fun run(
         itemId: Int,
