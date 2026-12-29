@@ -5918,6 +5918,9 @@ async def _heal_subagent_runner_binding_via_parent(
     runner_router: RunnerRouter | None,
     tunnel_registry: TunnelRegistry | None,
     conversation_store: ConversationStore,
+    *,
+    root_label_keys: tuple[str, ...] = (),
+    ancestors: dict[str, Conversation | None] | None = None,
 ) -> httpx.AsyncClient | None:
     """
     Repair a sub-agent's stale ``runner_id`` and return its parent's live client.
@@ -5950,6 +5953,9 @@ async def _heal_subagent_runner_binding_via_parent(
         runner's (re)connect, or ``None`` in setups without runner tunnels.
     :param conversation_store: Store used to look up ancestors and persist the
         healed ``runner_id``.
+    :param root_label_keys: Labels to load on the root's row; other ancestors load none.
+    :param ancestors: Filled with each ancestor row read, keyed by id, so a caller
+        can reuse them instead of reading them again.
     :returns: The live ``httpx.AsyncClient`` for the nearest live ancestor runner
         after healing, or ``None`` when no live ancestor could be found.
     """
@@ -5973,8 +5979,12 @@ async def _heal_subagent_runner_binding_via_parent(
     live_client: httpx.AsyncClient | None = None
     for ancestor_id in candidate_ids:
         ancestor = await asyncio.to_thread(
-            conversation_store.get_conversation, ancestor_id, label_keys=()
+            conversation_store.get_conversation,
+            ancestor_id,
+            label_keys=root_label_keys if ancestor_id == child_conv.root_conversation_id else (),
         )
+        if ancestors is not None:
+            ancestors[ancestor_id] = ancestor
         if ancestor is None or ancestor.runner_id is None:
             continue
         ancestor_runner_id = ancestor.runner_id

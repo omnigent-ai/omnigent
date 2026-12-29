@@ -12,7 +12,7 @@ import secrets
 import time
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Never, cast, get_args
 
 import httpx
@@ -1049,8 +1049,14 @@ async def _reattach_subagent_runner(
     from omnigent.server.child_session_recovery import _restorable
 
     tunnel_registry = getattr(app_state, "tunnel_registry", None)
+    ancestors: dict[str, Conversation | None] = {}
     client = await _heal_subagent_runner_binding_via_parent(
-        conv, runner_router, tunnel_registry, conversation_store
+        conv,
+        runner_router,
+        tunnel_registry,
+        conversation_store,
+        root_label_keys=_ROOT_RELAUNCH_LABEL_KEYS,
+        ancestors=ancestors,
     )
     root_id = conv.root_conversation_id
     if (
@@ -1061,9 +1067,13 @@ async def _reattach_subagent_runner(
         or _side_chat_source_id(conv) is not None
     ):
         return client
-    root = await asyncio.to_thread(
-        conversation_store.get_conversation, root_id, label_keys=_ROOT_RELAUNCH_LABEL_KEYS
-    )
+    # Reuse the heal's root row; it is read only when the heal stopped before the root.
+    if root_id in ancestors:
+        root = ancestors[root_id]
+    else:
+        root = await asyncio.to_thread(
+            conversation_store.get_conversation, root_id, label_keys=_ROOT_RELAUNCH_LABEL_KEYS
+        )
     if (
         root is None
         or not _restorable(root)
@@ -1139,12 +1149,14 @@ async def _recover_retry_session(
                 request=request,
             )
             if runner_client is not None:
+                # The heal rebinds only the runner: re-read the row's columns and
+                # keep the labels already loaded.
                 refreshed = await asyncio.to_thread(
-                    conversation_store.get_conversation, session_id
+                    conversation_store.get_conversation, session_id, label_keys=()
                 )
                 if refreshed is None:
                     raise _session_not_found()
-                conv = refreshed
+                conv = replace(refreshed, labels=conv.labels)
         if runner_client is None:
             runner_client, conv = await _recover_side_chat_runner_via_source(
                 conv,

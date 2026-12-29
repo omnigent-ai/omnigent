@@ -104,11 +104,21 @@ async def test_root_relaunch_reads_only_the_labels_it_uses(
     permissions.grant(_OWNER, root.id, LEVEL_OWNER)
     runner_client = httpx.AsyncClient(base_url="http://runner")
     relaunched: list[Conversation] = []
+    reads: list[str] = []
+    reads_before_relaunch: list[str] = []
+    read_conversation = store.get_conversation
+
+    def _get_conversation(conversation_id: str, **kwargs: object):
+        reads.append(conversation_id)
+        return read_conversation(conversation_id, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "get_conversation", _get_conversation)
 
     # Same runner id after the relaunch: nothing to rebind, so only the recovery's own
     # reads are recorded, not the row a rebind's store write returns.
     async def _relaunch(*, conv: Conversation, **_kwargs: object):
         relaunched.append(conv)
+        reads_before_relaunch.extend(reads)
         return runner_client, conv
 
     async def _live_runner(*_args: object, **_kwargs: object):
@@ -136,6 +146,8 @@ async def test_root_relaunch_reads_only_the_labels_it_uses(
     assert [conv.id for conv in relaunched] == [root.id]
     # The wake still gets the labels it routes by.
     assert relaunched[0].labels == {REQUESTED_HOST_ID_LABEL_KEY: _HOST_ID}
+    # The root is read once before its relaunch; the heal's row is reused.
+    assert reads_before_relaunch.count(root.id) == 1
     label_reads = [
         " ".join(sql.lower().split()).replace('"', "").replace("`", "")
         for sql in statements
