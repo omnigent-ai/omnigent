@@ -63,9 +63,9 @@ function parseRecordMap(raw: string | null): Record<string, unknown> {
   }
 }
 
-function readRecordMap(storage: Storage, key: string): Record<string, unknown> {
+function readRecordMap(storage: () => Storage, key: string): Record<string, unknown> {
   try {
-    return parseRecordMap(storage.getItem(key));
+    return parseRecordMap(storage().getItem(key));
   } catch {
     return {};
   }
@@ -76,10 +76,10 @@ function read<T>(key: string, parse: (entry: unknown) => T | null): Record<strin
   // Earlier builds kept the app's records in sessionStorage, which a WebView reload keeps.
   const entries = inPhoneApp()
     ? {
-        ...readRecordMap(window.sessionStorage, key),
-        ...readRecordMap(window.localStorage, key),
+        ...readRecordMap(() => window.sessionStorage, key),
+        ...readRecordMap(() => window.localStorage, key),
       }
-    : readRecordMap(window.sessionStorage, key);
+    : readRecordMap(() => window.sessionStorage, key);
   const records: Record<string, T> = {};
   for (const [conversationId, entry] of Object.entries(entries)) {
     const record = parse(entry);

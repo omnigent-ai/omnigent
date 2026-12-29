@@ -97,6 +97,21 @@ describe("unsent-send records in the phone apps", () => {
     expect(window.sessionStorage.getItem("omnigent.queuedSends")).toBeNull();
   });
 
+  it("reads the other store when one is denied", () => {
+    (window as unknown as { omnigentNative?: unknown }).omnigentNative = { kind: "ios" };
+    rememberQueuedSends("conv_1", [{ stableId: "s1", text: "held", authorId: "user_a" }]);
+    const denied = vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+    try {
+      expect(peekQueuedSends("conv_1").map((r) => r.text)).toEqual(["held"]);
+      delete (window as unknown as { omnigentNative?: unknown }).omnigentNative;
+      expect(peekQueuedSends("conv_1")).toEqual([]);
+    } finally {
+      denied.mockRestore();
+    }
+  });
+
   it("keeps a browser tab's records out of localStorage", () => {
     rememberQueuedSends("conv_1", [{ stableId: "s1", text: "held", authorId: "user_a" }]);
 
