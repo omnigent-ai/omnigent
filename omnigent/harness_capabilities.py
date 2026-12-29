@@ -142,6 +142,8 @@ class HarnessCapabilities:
         reach the vendor agent. Defaults to ``UNKNOWN`` for undeclared/
         third-party harnesses.
     :param factory_backlog_notes: Receives transient Factory backlog recovery context.
+    :param connection_delivery_notices: Gets a connection delivery's notice, as each
+        message it's sent is its own prompt.
     :param automatic_task_changes: Supports routine scheduled changes without
         another approval in a trusted automatic mode. Independent policies still apply.
     :param parent_answerable_questions: Informational questions can receive a parent
@@ -182,6 +184,7 @@ class HarnessCapabilities:
     workspace_trust_preanswered: bool | None = None
     factory_role_mode: str | None = None
     factory_backlog_notes: bool = False
+    connection_delivery_notices: bool = False
     parent_answerable_questions: bool = False
 
     def as_dict(self) -> dict[str, str | bool | None]:
@@ -210,4 +213,5 @@ class HarnessCapabilities:
             **({"workspace_trust_preanswered": True} if self.workspace_trust_preanswered else {}),
             "factory_role_mode": self.factory_role_mode,
             **({"factory_backlog_notes": True} if self.factory_backlog_notes else {}),
+            **({"connection_delivery_notices": True} if self.connection_delivery_notices else {}),
         }

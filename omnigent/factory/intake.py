@@ -12,13 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import board_reads, redaction, tickets
-from omnigent.factory.access import not_found, project_access
+from omnigent.factory.access import author_kind, not_found, project_access
 from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_store import EventActor, parse_id
 from omnigent.server.auth import LEVEL_EDIT
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 AUDIT_STREAM = "ticket_intakes"
 
@@ -252,6 +253,13 @@ def file_ticket(
         )
     # Use the normal created-event path, with its saved author and delivery rules.
     factory.ticket_events_written(ticket, recorded)
+    factory.queue_usage(
+        "ticket.filed",
+        project_id=target.id,
+        session_id=source.id,
+        author=author_kind(source.id, source.labels.get(PROJECT_IDENTITY_LABEL_KEY)),
+        subject_id=ticket.id,
+    )
     redaction.log_stored_redactions(target.id, found)
     return {"object": "project.intake_ticket", "project_id": target.id, "id": ticket.id}
 

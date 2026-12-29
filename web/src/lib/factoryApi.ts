@@ -121,6 +121,10 @@ export interface FactorySettings {
   board_readers?: string[];
   /** Returned only to the project owner; null or omitted when no Home space is linked. */
   home_space_id?: string | null;
+  /** The Space the Lead built for Home, offered to the owner; owner only, and older servers omit it. */
+  home_space_suggestion_id?: string | null;
+  /** Whether the owner hid the Home space suggestion for good; owner only, and older servers omit it. */
+  home_space_suggestion_dismissed?: boolean;
   /** Whether this server offers indexed ticket filters; older servers omit it. */
   ticket_filters?: boolean;
   ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
@@ -334,6 +338,8 @@ export interface TicketCardStatus {
 }
 
 export interface Ticket {
+  /** Older servers omit it: 0 none, 1 Urgent, 2 High, 3 Medium, 4 Low. */
+  priority?: number;
   id: string;
   /** Optional display number; older servers omit it. */
   number?: number | null;
@@ -414,6 +420,9 @@ export type TicketPullRequestRead =
 /** Read markers retained independently of disposable ticket pages, indexed by source cursor. */
 export type TicketReadPages = Record<string, TicketReadState[]>;
 
+/** The latest seen position the server acknowledged for each ticket the viewer read. */
+export type TicketSeenAcknowledgements = Record<string, number>;
+
 export interface TicketReadState {
   ticket_id: string;
   last_position: number;
@@ -434,6 +443,8 @@ export interface StageCount extends TicketCount {
 export interface TicketActions {
   needs?: "you" | "input";
   owner?: string | readonly string[];
+  /** Stage lists only; kind counts use group=kind and value instead. */
+  kind?: string;
   onUnsupportedOwnerFilter?: () => void;
 }
 
@@ -506,6 +517,7 @@ export interface TicketPullRequestOutput {
 }
 
 export interface TicketEdit {
+  priority?: 0 | 1 | 2 | 3 | 4;
   outputs?: TicketPullRequestOutput[];
   title?: string;
   description?: string;
@@ -517,6 +529,8 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
+  connectionRules: (projectId: string, provider: ConnectionRuleProvider) =>
+    ["factory", projectId, "connection-rules", provider] as const,
   memory: (projectId: string) => ["factory", projectId, "memory"] as const,
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
@@ -546,6 +560,7 @@ export const factoryKeys = {
       viewer,
       actions.needs ?? null,
       actions.owner ?? null,
+      ...(actions.kind === undefined ? [] : ["kind", actions.kind]),
     ] as const,
   boardReadState: (projectId: string, viewer: string | null) =>
     [
@@ -553,6 +568,16 @@ export const factoryKeys = {
       projectId,
       "board",
       "read-state",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+    ] as const,
+  boardSeenAcknowledgements: (projectId: string, viewer: string | null) =>
+    [
+      "factory",
+      projectId,
+      "board",
+      "seen-acknowledgements",
       getOmnigentServerIdentity(),
       getApiBasePath(),
       viewer,
@@ -591,8 +616,21 @@ export interface SlackManagerRecovery {
   failed: string[];
 }
 
+/** A connection's Lead reply settings, as the server reads and saves them. */
+export interface ReplySettings {
+  allow_lead_reply: boolean;
+  ask_ticket_link: boolean;
+  /** Slack only. */
+  post_as_bot?: boolean;
+}
+
+/** Every Slack link and rule view carries its reply settings, for every reader. */
+export interface ReplySettingsView extends ReplySettings {
+  post_as_bot_available: boolean;
+}
+
 /** One Slack channel link; private watcher fields are present only for the project owner. */
-export interface SlackLink {
+export interface SlackLink extends ReplySettingsView {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
   created_manager_task_id?: string | null;
@@ -621,13 +659,64 @@ export interface ProjectConnections {
   configured_count_more: boolean;
   source_scan_complete: boolean;
   sources: {
-    provider: "jira" | "linear" | "github" | "pagerduty";
+    provider: ConnectionRuleProvider;
     automation_count: number;
     states: string[];
   }[];
   slack_count: number;
   slack_count_more: boolean;
 }
+
+const WATCHER_STATE_LABELS: ReadonlyMap<string, string> = new Map([
+  ["active", "Active"],
+  ["completed", "Completed"],
+  ["healthy", "Healthy"],
+  ["paused", "Paused"],
+  ["starting", "Starting"],
+  ["needs_repair", "Needs repair"],
+  ["lead_not_started", "Lead not started"],
+]);
+
+export function watcherStateLabel(state: string): string {
+  return WATCHER_STATE_LABELS.get(state) ?? "Unavailable";
+}
+
+export type WatcherAction = "repair_watcher" | "reconnect_account" | "delivery_recovery";
+
+export function watcherActionLabel(action: WatcherAction | null | undefined): string | undefined {
+  switch (action) {
+    case "repair_watcher":
+      return "Connect a host, then repair the watcher. Repair keeps it paused or active.";
+    case "reconnect_account":
+      return "Reconnect the account that set up this connection.";
+    case "delivery_recovery":
+      return "Start the project's Lead so events can be delivered.";
+    default:
+      return undefined;
+  }
+}
+
+export const CONNECTION_RULE_PROVIDERS = ["jira", "linear", "github", "pagerduty"] as const;
+export type ConnectionRuleProvider = (typeof CONNECTION_RULE_PROVIDERS)[number];
+
+interface ConnectionRuleRead extends ReplySettingsView {
+  object: "project.connection_rule";
+  id: string;
+  project_id: string;
+  provider: ConnectionRuleProvider;
+  source_label: string;
+  desired_state: string;
+  health: { state: string; action?: WatcherAction | null };
+  events: string[];
+  can_manage: false;
+}
+
+interface ConnectionRuleManager extends Omit<ConnectionRuleRead, "can_manage" | "health"> {
+  can_manage: true;
+  health: { state: string; action: WatcherAction | null };
+}
+
+export type ConnectionRule = ConnectionRuleRead | ConnectionRuleManager;
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
 export function writeErrorMessage(error: unknown): string {
@@ -949,6 +1038,80 @@ export function listSlackLinks(
   return request(projectPath(projectId, `/slack/links${query({ after, limit: PAGE })}`));
 }
 
+function validateConnectionRule(rule: ConnectionRule): ConnectionRule {
+  if (
+    !rule ||
+    rule.object !== "project.connection_rule" ||
+    typeof rule.id !== "string" ||
+    typeof rule.project_id !== "string" ||
+    !CONNECTION_RULE_PROVIDERS.includes(rule.provider) ||
+    typeof rule.source_label !== "string" ||
+    typeof rule.desired_state !== "string" ||
+    typeof rule.health?.state !== "string" ||
+    (rule.health.action != null && typeof rule.health.action !== "string") ||
+    (rule.can_manage && rule.health.action === undefined) ||
+    !Array.isArray(rule.events) ||
+    !rule.events.every((event) => typeof event === "string") ||
+    typeof rule.can_manage !== "boolean"
+  )
+    throw new Error("Invalid connection rule response");
+  return rule;
+}
+
+/** One manually requested page, in rule-id order, with at most 50 rows. */
+export async function listConnectionRules(
+  projectId: string,
+  provider: ConnectionRuleProvider,
+  after: string | null,
+  signal?: AbortSignal,
+): Promise<Page<ConnectionRule>> {
+  const page = await request<Page<ConnectionRule>>(
+    projectPath(projectId, `/connections/rules${query({ provider, after, limit: PAGE })}`),
+    { signal, retryRouting: false },
+  );
+  if (
+    !page ||
+    !Array.isArray(page.data) ||
+    page.data.length > PAGE ||
+    (page.next_cursor !== null && typeof page.next_cursor !== "string")
+  )
+    throw new Error("Invalid connection rules page");
+  for (const row of page.data) {
+    const rule = validateConnectionRule(row);
+    if (rule.project_id !== projectId || rule.provider !== provider)
+      throw new Error("Unexpected connection rule");
+  }
+  return page;
+}
+
+/** Replace a rule's reply settings (owner only); rules have no Post as @omni. */
+export async function saveConnectionRuleReplySettings(
+  projectId: string,
+  ruleId: string,
+  { allow_lead_reply, ask_ticket_link }: ReplySettings,
+): Promise<ConnectionRule> {
+  return validateConnectionRule(
+    await send(
+      projectPath(projectId, `/connections/rules/${encodeURIComponent(ruleId)}/reply-settings`),
+      "PUT",
+      { allow_lead_reply, ask_ticket_link },
+    ),
+  );
+}
+
+/** Replace a Slack link's reply settings (owner only). */
+export function saveSlackReplySettings(
+  projectId: string,
+  linkId: string,
+  { allow_lead_reply, ask_ticket_link, post_as_bot }: ReplySettings,
+): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/reply-settings`),
+    "PUT",
+    { allow_lead_reply, ask_ticket_link, post_as_bot },
+  );
+}
+
 /** Link a Slack channel to a Factory project (owner only). */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
   return send(projectPath(projectId, "/slack/links"), "POST", link, true);
@@ -1034,6 +1197,15 @@ async function ticketPage(
   };
 }
 
+function kindFiltered<T>(page: T, kind: string | undefined): T {
+  if (kind !== undefined) {
+    const applied = page as { group?: unknown; value?: unknown };
+    if (applied.group !== "kind" || applied.value !== kind)
+      throw new ApiError("This server can't filter tickets by Kind.", 409, null);
+  }
+  return page;
+}
+
 /** One page of a stage's tickets, newest first. */
 export function listTickets(
   projectId: string,
@@ -1045,11 +1217,11 @@ export function listTickets(
   return ticketPage(
     projectPath(
       projectId,
-      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions) })}`,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind })}`,
     ),
     signal,
     actions,
-  );
+  ).then((page) => kindFiltered(page, actions.kind));
 }
 
 /** One page of the project's tickets, newest first, in one stage or, without `stageId`, all of them. */
@@ -1097,12 +1269,7 @@ export async function listCellTickets(
     ...actions,
     owner: params.owner,
   });
-  if (filter.group === "kind") {
-    const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
-    if (applied.group !== "kind" || applied.value !== filter.value)
-      throw new ApiError("This server does not support grouping by Kind.", 409, null);
-  }
-  return page;
+  return kindFiltered(page, filter.group === "kind" ? filter.value : undefined);
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */
@@ -1338,8 +1505,27 @@ export function markTicketSeen(
 /** One page of projects shared with the caller while Factory is enabled. */
 export function listSharedFactoryProjects(
   after: string | null,
+  signal?: AbortSignal,
 ): Promise<Page<{ id: string; name: string; owner_id?: string | null }>> {
-  return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
+  return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`, { signal });
+}
+
+/** A bounded shared-project window, including pages with no visible projects. */
+export async function listBoardReaderSharedProjects(signal?: AbortSignal) {
+  const projects: Awaited<ReturnType<typeof listSharedFactoryProjects>>["data"] = [];
+  const cursors = new Set<string>();
+  let after: string | null = null;
+  for (let pageIndex = 0; pageIndex < 5; pageIndex++) {
+    // Each request needs the preceding page's cursor.
+    // eslint-disable-next-line no-await-in-loop
+    const page = await listSharedFactoryProjects(after, signal);
+    projects.push(...page.data);
+    if (page.next_cursor === null) return { projects, truncated: false };
+    if (cursors.has(page.next_cursor)) throw new Error("Shared project paging did not advance");
+    cursors.add(page.next_cursor);
+    after = page.next_cursor;
+  }
+  return { projects, truncated: true };
 }
 
 /** The levels a Factory project is shared at, lowest first, as its share routes name them. */
@@ -1805,6 +1991,13 @@ export function setReviewStage(projectId: string, stageId: string): Promise<Fact
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
 }
 
+/** Hide the project's Home space suggestion for good (the owner, in person). */
+export function dismissHomeSpaceSuggestion(projectId: string): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
+    home_space_suggestion_dismissed: true,
+  });
+}
+
 /** Link or unlink the Space shown in the project's Home tab (the owner, in person). */
 export async function setHomeSpace(
   projectId: string,
@@ -1831,6 +2024,20 @@ export async function setHomeSpace(
   }
   if (!res.ok) throw await apiErrorFromResponse(res);
   return normalizeFactoryResponse((await res.json()) as FactorySettings);
+}
+
+/**
+ * Link *spaceId* as Home only while none is linked (the owner, in person). A server that can't
+ * check that refuses the request, and it isn't retried, so an existing Home is never replaced.
+ */
+export function linkHomeSpaceIfEmpty(projectId: string, spaceId: string): Promise<FactorySettings> {
+  return send(
+    projectPath(projectId, "/factory/settings"),
+    "PATCH",
+    { home_space_id: spaceId, require_no_home_space: true },
+    false,
+    { retryRateLimited: true, replaces: `factory-project:${projectId}:home_space` },
+  );
 }
 
 /** Older servers reject the conditional unlink field before applying any changes. */
@@ -2039,4 +2246,51 @@ export async function readProjectFileContent(url: string, signal?: AbortSignal):
   const response = await authenticatedFetch(url, { signal });
   if (!response.ok) throw await apiErrorFromResponse(response);
   return response.blob();
+}
+
+/** A Lead edit keeps current kind ids and leaves new ones for the server to assign. */
+export interface RoleWorkRules {
+  format: 3;
+  kinds: { id?: string | null; name: string; start?: { instructions?: string } }[];
+  approvals: ApprovalRule[];
+}
+
+export type WorkRulesProposalStatus =
+  | {
+      id: string;
+      state: "pending";
+      rules: RoleWorkRules;
+      reasons: string[];
+      changes?: string[];
+      base_revision: string;
+      stale: boolean;
+    }
+  | { id: string; state: "accepted" }
+  | { id: string; state: "dismissed" }
+  | { id: string; state: "replaced" };
+
+function workRulesProposalPath(projectId: string, proposalId: string): string {
+  return projectPath(projectId, `/factory/work-rules-proposals/${encodeURIComponent(proposalId)}`);
+}
+
+export function getWorkRulesProposalState(
+  projectId: string,
+  proposalId: string,
+): Promise<WorkRulesProposalStatus> {
+  return request(workRulesProposalPath(projectId, proposalId));
+}
+
+/** Only the project owner, in person, can accept an approval change. */
+export function acceptWorkRulesProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ accepted: boolean }> {
+  return request(`${workRulesProposalPath(projectId, proposalId)}/accept`, { method: "POST" });
+}
+
+export function dismissWorkRulesProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ dismissed: boolean }> {
+  return request(`${workRulesProposalPath(projectId, proposalId)}/dismiss`, { method: "POST" });
 }
