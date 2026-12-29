@@ -2706,10 +2706,10 @@ def create_scheduled_tasks_router(
             if paged or cursor is None:
                 break
         task_ids = [t.id for t in tasks]
-        running = await asyncio.to_thread(store.list_running_runs_for_tasks, task_ids)
+        stale = await asyncio.to_thread(store.list_stale_running_runs_for_tasks, task_ids)
         # Force-fail stale orphans FIRST so the completion badge below reports a
         # dead run as ``failed`` rather than a stuck ``running``.
-        await asyncio.to_thread(force_fail_stale_runs, store, running)
+        await asyncio.to_thread(force_fail_stale_runs, store, stale)
         latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, task_ids)
         hide_trigger_rrule = _hides_trigger_rrule(request)
         ownership = await asyncio.to_thread(request_managed_tasks, request, tasks)
@@ -2891,8 +2891,8 @@ def create_scheduled_tasks_router(
         owner's ``owner_display_name``.
         """
         task, role = await _require_readable(request, scheduled_task_id)
-        running = await asyncio.to_thread(store.list_running_runs_for_tasks, [task.id])
-        await asyncio.to_thread(force_fail_stale_runs, store, running)
+        stale = await asyncio.to_thread(store.list_stale_running_runs_for_tasks, [task.id])
+        await asyncio.to_thread(force_fail_stale_runs, store, stale)
         latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, [task.id])
         owner_name = None
         if role == "viewer":

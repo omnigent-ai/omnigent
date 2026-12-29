@@ -516,7 +516,7 @@ async def test_a_full_host_refuses_another_pin_while_rotation_moves_tasks(
             "",
             {
                 "list_owner_page",
-                "list_running_runs_for_tasks",
+                "list_stale_running_runs_for_tasks",
                 "update_run",
                 "list_latest_runs_for_tasks",
             },
@@ -526,7 +526,7 @@ async def test_a_full_host_refuses_another_pin_while_rotation_moves_tasks(
             "/{id}",
             {
                 "get",
-                "list_running_runs_for_tasks",
+                "list_stale_running_runs_for_tasks",
                 "update_run",
                 "list_latest_runs_for_tasks",
             },
@@ -582,7 +582,7 @@ async def test_route_store_calls_leave_the_event_loop(
         "delete",
         "list_runs",
         "update_run",
-        "list_running_runs_for_tasks",
+        "list_stale_running_runs_for_tasks",
         "list_latest_runs_for_tasks",
         "list_inbox_failures",
         "list_run_statuses",
@@ -12128,7 +12128,7 @@ async def test_the_shared_list_pages_automations_shared_with_the_caller(
 
     # Finding running runs reads each automation's whole history.
     monkeypatch.setattr(
-        SqlAlchemyScheduledTaskStore, "list_running_runs_for_tasks", _scans_run_history
+        SqlAlchemyScheduledTaskStore, "list_stale_running_runs_for_tasks", _scans_run_history
     )
     listed: list[dict[str, Any]] = []
     cursor = None

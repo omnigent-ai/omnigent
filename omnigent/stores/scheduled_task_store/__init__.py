@@ -884,22 +884,15 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
-    def list_running_runs_for_tasks(
+    def list_stale_running_runs_for_tasks(
         self,
         scheduled_task_ids: builtins.list[str],
     ) -> builtins.list[ScheduledTaskRun]:
-        """
-        List ``running`` runs for the given tasks in the current workspace.
+        """Return a page of these tasks' running runs past the stale-run age.
 
-        Powers the lazy-on-read stale backstop on the scheduled-task LIST
-        endpoint: the route resolves the owner's tasks, then this returns their
-        still-``running`` runs so the route can force-fail the ones past the max
-        age. Workspace-scoped (filters on ``current_workspace_id()``) like every
-        other read; an empty id list returns an empty list.
-
-        :param scheduled_task_ids: Task ids (already owner-scoped by the caller).
-        :returns: ``running`` :class:`ScheduledTaskRun` instances for those
-            tasks, ordered ``scheduled_at DESC, id DESC``.
+        Read at most ``_RUNNING_RUN_PAGE_SIZE`` (100), workspace-scoped and ordered
+        ``scheduled_at DESC, id DESC`` within the page. Failing them removes them
+        from the next read, so later reads reach the rest. Empty ids return an empty list.
         """
         ...
 
