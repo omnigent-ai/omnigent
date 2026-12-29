@@ -114,11 +114,6 @@ object NativeBridgeScript {
               if (typeof payload.currentOrigin !== "string" || !payload.currentOrigin) return;
               const cleanList = (value) =>
                 Array.isArray(value) ? value.filter((entry) => typeof entry === "string") : [];
-              const debugActions = Array.isArray(payload.debugActions)
-                ? payload.debugActions
-                    .filter((entry) => entry && Number.isInteger(entry.id) && typeof entry.label === "string")
-                    .map((entry) => ({ id: entry.id, label: entry.label }))
-                : [];
               const info = {
                 currentOrigin: payload.currentOrigin,
                 currentServer: typeof payload.currentServer === "string" ? payload.currentServer : null,
@@ -126,7 +121,6 @@ object NativeBridgeScript {
                 recentServers: cleanList(payload.recentServers),
                 canSignOut: payload.canSignOut === true,
                 offersReload: payload.offersReload === true,
-                debugActions,
               };
               for (const resolve of serverPickerWaiters) { try { resolve(info); } catch (_) {} }
               serverPickerWaiters.clear();
@@ -295,8 +289,8 @@ object NativeBridgeScript {
               // open so a runtime MDM change appears without a reload); native
               // answers each request with an emit, resolving every waiter.
               const pending = new Promise((resolve) => { serverPickerWaiters.add(resolve); });
-              const rendersShellActions = !!request && request.rendersShellActions === true;
-              post({ method: "requestServerPicker", rendersShellActions });
+              const rendersReload = !!request && request.rendersReload === true;
+              post({ method: "requestServerPicker", rendersReload });
               return pending;
             },
             switchServer(url) {
@@ -310,9 +304,6 @@ object NativeBridgeScript {
             },
             openServerSetup() {
               post({ method: "openServerSetup" });
-            },
-            runAuthDebugAction(id) {
-              if (Number.isInteger(id)) post({ method: "runAuthDebugAction", id });
             },
           });
         })();

@@ -25,7 +25,6 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -36,7 +35,6 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowPopupMenu
 import org.robolectric.shadows.ShadowRestrictionsManager
-import org.robolectric.shadows.ShadowToast
 import java.net.URI
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
@@ -509,7 +507,7 @@ class MainActivityTest {
         val webView = activity.webView()
 
         webView.webViewClient.onPageStarted(webView, "https://example.com/app", null)
-        activity.requestServerPicker(rendersShellActions = false)
+        activity.requestServerPicker(rendersReload = false)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
         assertEquals(View.GONE, activity.switchButton().visibility)
 
@@ -526,36 +524,50 @@ class MainActivityTest {
         // Only a server whose sign-in the shell owns offers "Sign out of <server>".
         assertTrue(script.contains("\"canSignOut\":false"))
         assertTrue(script.contains("\"offersReload\":true"))
-        assertTrue(script.contains("\"debugActions\":[]"))
     }
 
     @Test
-    fun `a shell-owned OIDC sign-in puts its faults in a picker that renders them`() {
+    fun `a shell-owned OIDC sign-in keeps the pill only where its native menu has faults`() {
         val activity = launch()
         val webView = activity.webView()
         activity.connectOidc("https://example.com")
-
         webView.webViewClient.onPageStarted(webView, "https://example.com/app", null)
-        // An older page's picker lacks the debug faults, so debug builds keep the pill.
-        activity.requestServerPicker(rendersShellActions = false)
-        assertEquals(
-            if (OidcAuthDebugMenu.ACTIONS.isNotEmpty()) View.VISIBLE else View.GONE,
-            activity.switchButton().visibility,
-        )
+        val expected = if (OidcAuthDebugMenu.IS_AVAILABLE) View.VISIBLE else View.GONE
 
-        activity.requestServerPicker()
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
-
-        assertEquals(View.GONE, activity.switchButton().visibility)
+        for (rendersReload in listOf(false, true)) {
+            activity.requestServerPicker(rendersReload)
+            assertEquals(expected, activity.switchButton().visibility)
+        }
         val script = shadowOf(webView).lastEvaluatedJavascript.orEmpty()
         assertTrue(script.contains("\"canSignOut\":true"))
-        for (action in OidcAuthDebugMenu.ACTIONS) {
-            assertTrue(script.contains("{\"id\":${action.id},\"label\":\"${action.label}\"}"))
+    }
+
+    @Test
+    fun `the pill hides for a workspace only when its picker renders Reload in a release build`() {
+        fun keeps(workspace: Boolean, oidc: Boolean, reload: Boolean, debug: Boolean) =
+            keepsServerPill(
+                workspace = workspace,
+                shellOwnsOidcSignIn = oidc,
+                pickerRendersReload = reload,
+                debugBuild = debug,
+            )
+        // Release builds: a workspace's picker with Reload replaces the pill.
+        assertTrue(keeps(workspace = true, oidc = false, reload = false, debug = false))
+        assertFalse(keeps(workspace = true, oidc = false, reload = true, debug = false))
+        // Debug builds keep it for the native menu's sign-in faults.
+        assertTrue(keeps(workspace = true, oidc = false, reload = true, debug = true))
+        // Without a workspace, nothing changes: only the OIDC debug faults keep it.
+        for (debug in listOf(false, true)) {
+            assertFalse(keeps(workspace = false, oidc = false, reload = false, debug = debug))
+            assertEquals(
+                OidcAuthDebugMenu.IS_AVAILABLE,
+                keeps(workspace = false, oidc = true, reload = true, debug = debug),
+            )
         }
     }
 
     @Test
-    fun `a Databricks workspace session hides the pill once its picker renders Reload`() {
+    fun `a Databricks workspace session keeps the pill until its picker renders Reload`() {
         val activity = launch()
         val webView = activity.webView()
         val origin = "https://databricks.com"
@@ -571,13 +583,17 @@ class MainActivityTest {
 
         webView.webViewClient.onPageStarted(webView, page.toString(), null)
         // An older page's picker has no Reload, so the pill keeps it reachable.
-        activity.requestServerPicker(rendersShellActions = false)
+        activity.requestServerPicker(rendersReload = false)
         assertEquals(View.VISIBLE, activity.switchButton().visibility)
 
         activity.requestServerPicker()
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
 
-        assertEquals(View.GONE, activity.switchButton().visibility)
+        // Debug builds keep it for the native menu's sign-in faults.
+        assertEquals(
+            if (BuildConfig.DEBUG) View.VISIBLE else View.GONE,
+            activity.switchButton().visibility,
+        )
         val script = shadowOf(webView).lastEvaluatedJavascript.orEmpty()
 
         fun pickedServer() =
@@ -591,45 +607,11 @@ class MainActivityTest {
         // The workspace selector tells this server apart from others on its host.
         assertEquals(page.toString(), pickedServer())
         assertTrue(script.contains("\"canSignOut\":true"))
-        for (action in DatabricksAuthDebugMenu.ACTIONS) {
-            assertTrue(script.contains("{\"id\":${action.id},\"label\":\"${action.label}\"}"))
-        }
 
         // Sign-in that landed on another host still names the server the user picked.
         activity.setDeclared("pinnedOrigin", "https://landing.example.test")
         activity.requestServerPicker()
         assertEquals(page.toString(), pickedServer())
-    }
-
-    @Test
-    fun `picker debug faults this connection didn't offer are ignored`() {
-        assumeTrue(OidcAuthDebugMenu.ACTIONS.isNotEmpty()) // Debug builds only.
-        val activity = launch()
-        // A controller with no connection would still run the fault and toast.
-        activity.invoke("oidcController")
-        val fault = OidcAuthDebugMenu.ACTIONS.single { it.label == "Clear Refresh Token" }.id
-
-        activity.invoke("onAuthDebugActionRequested", arrayOf(Int::class.java), fault)
-
-        assertNull(ShadowToast.getLatestToast())
-    }
-
-    @Test
-    fun `picker debug faults run for a connection that offers them`() {
-        assumeTrue(OidcAuthDebugMenu.ACTIONS.isNotEmpty()) // Debug builds only.
-        val activity = launch()
-        activity.connectOidc("https://example.com")
-
-        activity.invoke(
-            "onAuthDebugActionRequested",
-            arrayOf(Int::class.java),
-            OidcAuthDebugMenu.ACTIONS.single { it.label == "Clear Refresh Token" }.id,
-        )
-
-        assertEquals(
-            "No saved refresh token for this server. Sign in first.",
-            ShadowToast.getTextOfLatestToast(),
-        )
     }
 
     @Test
@@ -1013,8 +995,8 @@ class MainActivityTest {
             .apply { isAccessible = true }
             .get(this) as View
 
-    private fun MainActivity.requestServerPicker(rendersShellActions: Boolean = true) =
-        invoke("onServerPickerRequested", arrayOf(Boolean::class.java), rendersShellActions)
+    private fun MainActivity.requestServerPicker(rendersReload: Boolean = true) =
+        invoke("onServerPickerRequested", arrayOf(Boolean::class.java), rendersReload)
 
     private fun MainActivity.invoke(
         name: String,

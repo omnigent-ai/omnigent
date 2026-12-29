@@ -42,16 +42,6 @@ class DatabricksAuthDebugMenuTest {
         assertNotNull(popup.menu.findItem(DatabricksAuthDebugMenu.EXPIRE_ACCESS_TOKEN))
         assertNotNull(popup.menu.findItem(DatabricksAuthDebugMenu.REJECT_ACCESS_TOKEN))
         assertNotNull(popup.menu.findItem(DatabricksAuthDebugMenu.CLEAR_REFRESH_GRANT))
-        // The sidebar server picker offers the same faults as the native menu.
-        assertEquals(
-            listOf(
-                DatabricksAuthDebugMenu.CLEAR_SESSION_COOKIE,
-                DatabricksAuthDebugMenu.EXPIRE_ACCESS_TOKEN,
-                DatabricksAuthDebugMenu.REJECT_ACCESS_TOKEN,
-                DatabricksAuthDebugMenu.CLEAR_REFRESH_GRANT,
-            ),
-            DatabricksAuthDebugMenu.ACTIONS.map { it.id },
-        )
     }
 
     @Test

@@ -154,24 +154,14 @@ class OmnigentBridgeListenerTest {
         val wired =
             serverSelectionListener(pickerRequests = pickerRequests, setupCalls = setupCalls)
 
-        // Older pages send no capability; only a literal true says the picker renders actions.
+        // Older pages send no flag; only a literal true says the picker renders Reload.
         wired.handle("""{"method":"requestServerPicker"}""")
-        wired.handle("""{"method":"requestServerPicker","rendersShellActions":true}""")
-        wired.handle("""{"method":"requestServerPicker","rendersShellActions":"true"}""")
+        wired.handle("""{"method":"requestServerPicker","rendersReload":true}""")
+        wired.handle("""{"method":"requestServerPicker","rendersReload":"true"}""")
         wired.handle("""{"method":"openServerSetup"}""")
 
         assertEquals(listOf(false, true, false), pickerRequests)
         assertEquals(1, setupCalls.size)
-        assertTrue(
-            NativeBridgeScript.source.contains(
-                "post({ method: \"requestServerPicker\", rendersShellActions });",
-            ),
-        )
-        assertTrue(
-            NativeBridgeScript.source.contains(
-                "currentServer: typeof payload.currentServer === \"string\" ? payload.currentServer : null",
-            ),
-        )
     }
 
     @Test
@@ -220,27 +210,5 @@ class OmnigentBridgeListenerTest {
         wired.handle("""{"method":"switchServer"}""")
 
         assertEquals(listOf("https://other.example.test"), switchCalls)
-    }
-
-    @Test
-    fun `runAuthDebugAction forwards integer ids and drops anything else`() {
-        val requested = mutableListOf<Int>()
-        val wired =
-            OmnigentBridgeListener(
-                notifications = NativeNotificationManager(context),
-                blobSaver = BlobSaver(context),
-                onAuthDebugAction = { requested.add(it) },
-            )
-
-        wired.handle("""{"method":"runAuthDebugAction","id":20101}""")
-        wired.handle("""{"method":"runAuthDebugAction","id":"20101"}""")
-        wired.handle("""{"method":"runAuthDebugAction","id":2.5}""")
-        wired.handle("""{"method":"runAuthDebugAction"}""")
-
-        assertEquals(listOf(20_101), requested)
-        assertTrue(NativeBridgeScript.source.contains("runAuthDebugAction(id)"))
-        assertTrue(
-            NativeBridgeScript.source.contains("offersReload: payload.offersReload === true"),
-        )
     }
 }

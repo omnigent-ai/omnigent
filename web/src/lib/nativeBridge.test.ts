@@ -46,7 +46,6 @@ import {
   supportsBrowser,
   supportsWidenWindowForRightSidebar,
   trustedRemoteHostsBridge,
-  runAuthDebugAction,
   switchServer,
   takeOnboardingRunner,
 } from "./nativeBridge";
@@ -853,7 +852,7 @@ describe("getServerPicker / switchServer over the iOS bridge", () => {
     iosGetServerPicker.mockResolvedValue(info);
 
     await expect(getServerPicker()).resolves.toEqual(info);
-    expect(iosGetServerPicker).toHaveBeenCalledWith({ rendersShellActions: true });
+    expect(iosGetServerPicker).toHaveBeenCalledWith({ rendersReload: true });
   });
 
   it("resolves null on an iOS shell without the picker bridge", async () => {
@@ -872,35 +871,6 @@ describe("getServerPicker / switchServer over the iOS bridge", () => {
     setIOS(true, true, true);
     iosGetServerPicker.mockRejectedValueOnce(new Error("bridge down"));
     await expect(getServerPicker()).resolves.toBeNull();
-  });
-});
-
-describe("runAuthDebugAction", () => {
-  const nativeApi = () =>
-    (window as unknown as { omnigentNative: Record<string, unknown> }).omnigentNative;
-
-  it("does nothing on a shell without the method", () => {
-    setAndroid(true);
-    expect(() => runAuthDebugAction(20101)).not.toThrow();
-  });
-
-  it("passes the fault id to the shell", () => {
-    setAndroid(true);
-    const run = vi.fn();
-    nativeApi().runAuthDebugAction = run;
-    runAuthDebugAction(20101);
-    expect(run).toHaveBeenCalledWith(20101);
-  });
-
-  it("swallows a throwing shell", () => {
-    setAndroid(true);
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    nativeApi().runAuthDebugAction = () => {
-      throw new Error("bridge down");
-    };
-    expect(() => runAuthDebugAction(20101)).not.toThrow();
-    expect(warn).toHaveBeenCalled();
-    warn.mockRestore();
   });
 });
 

@@ -68,6 +68,20 @@ internal fun isServerChange(
     }
 
 /**
+ * Whether the floating server pill stays up once the page's sidebar picker loads: for a
+ * workspace whose picker lacks Reload, and in debug builds for the native menu's sign-in
+ * faults (workspace, or an OIDC sign-in the shell owns).
+ */
+internal fun keepsServerPill(
+    workspace: Boolean,
+    shellOwnsOidcSignIn: Boolean,
+    pickerRendersReload: Boolean,
+    debugBuild: Boolean = BuildConfig.DEBUG,
+): Boolean =
+    (workspace && (debugBuild || !pickerRendersReload)) ||
+        (OidcAuthDebugMenu.IS_AVAILABLE && shellOwnsOidcSignIn)
+
+/**
  * The single WebView host. Mirrors the iOS `WebShellView` + `OmnigentWebView`:
  * loads the server-served SPA, installs the `window.omnigentNative` bridge, and
  * wires the native capabilities the web layer expects.
@@ -130,8 +144,8 @@ class MainActivity : AppCompatActivity() {
     private var rendererCrashes = 0
     private var lastRendererCrashAt = 0L
 
-    // Hidden while the page provides the sidebar picker; a watchdog restores it for
-    // old or broken web builds. Deprecated: removal targeted for Android 0.3.0.
+    // Hidden while the current page provides the sidebar picker. A watchdog
+    // restores the native recovery path for old or broken web builds.
     private lateinit var switchButton: TextView
     private val revealSwitcherFallback = Runnable { switchButton.visibility = View.VISIBLE }
 
@@ -809,15 +823,15 @@ class MainActivity : AppCompatActivity() {
      * The web asked for the picker payload — proof the page hosts the
      * in-sidebar server picker, so selection lives there for this document.
      */
-    private fun onServerPickerRequested(rendersShellActions: Boolean) {
+    private fun onServerPickerRequested(rendersReload: Boolean) {
         switchButton.removeCallbacks(revealSwitcherFallback)
-        // A picker that doesn't render Reload and the debug faults leaves the pill up
-        // for sessions whose native menu offers them.
-        val nativeMenu =
-            workspaceSession != null ||
-                (OidcAuthDebugMenu.ACTIONS.isNotEmpty() && oidcSession?.canSignOut == true)
-        switchButton.visibility =
-            if (nativeMenu && !rendersShellActions) View.VISIBLE else View.GONE
+        val keepsPill =
+            keepsServerPill(
+                workspace = workspaceSession != null,
+                shellOwnsOidcSignIn = oidcSession?.canSignOut == true,
+                pickerRendersReload = rendersReload,
+            )
+        switchButton.visibility = if (keepsPill) View.VISIBLE else View.GONE
         emitServerPicker()
     }
 
@@ -842,7 +856,6 @@ class MainActivity : AppCompatActivity() {
                 ).put("canSignOut", canSignOut())
                 // No browser chrome to reload from, so the picker offers it.
                 .put("offersReload", true)
-                .put("debugActions", JSONArray(authDebugActions().map(AuthDebugAction::toJson)))
         webView.evaluateJavascript(
             "window.__omnigentNativeEmitServerPicker && " +
                 "window.__omnigentNativeEmitServerPicker($payload);",
@@ -882,36 +895,6 @@ class MainActivity : AppCompatActivity() {
 
     /** Whether this connection's sign-in belongs to the shell, so the shell can sign it out. */
     private fun canSignOut(): Boolean = workspaceSession != null || oidcSession?.canSignOut == true
-
-    /** Authentication faults this connection offers; empty in release builds. */
-    private fun authDebugActions(): List<AuthDebugAction> =
-        when {
-            workspaceSession != null -> DatabricksAuthDebugMenu.ACTIONS
-            oidcSession?.canSignOut == true -> OidcAuthDebugMenu.ACTIONS
-            else -> emptyList()
-        }
-
-    /** A debug fault picked in the sidebar picker; ids it didn't offer are ignored. */
-    private fun onAuthDebugActionRequested(id: Int) {
-        if (authDebugActions().none { it.id == id }) return
-        runAuthDebugAction(id)
-    }
-
-    /** Run a debug fault from either menu; false when [itemId] is not one. */
-    private fun runAuthDebugAction(itemId: Int): Boolean {
-        val session = oidcSession
-        return if (DatabricksAuthDebugMenu.handles(itemId)) {
-            runAuthenticationDebugFault(itemId)
-            true
-        } else if (OidcAuthDebugMenu.handles(itemId) && session != null) {
-            OidcAuthDebugMenu.run(itemId, session) { message ->
-                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-            }
-            true
-        } else {
-            false
-        }
-    }
 
     /**
      * The sidebar picker's "Sign out of <server>": the same sign-out as the native menu. The
@@ -1214,7 +1197,6 @@ class MainActivity : AppCompatActivity() {
                     onOpenServerSetup = ::onOpenServerSetupRequested,
                     onSignOut = if (workspaceSession != null) ::requestWorkspaceSignOut else null,
                     onSignOutOfServer = ::onSignOutOfServerRequested,
-                    onAuthDebugAction = ::onAuthDebugActionRequested,
                 ),
             )
         } catch (_: IllegalArgumentException) {
@@ -1574,7 +1556,18 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 else -> {
-                    runAuthDebugAction(item.itemId)
+                    val session = oidcSession
+                    if (DatabricksAuthDebugMenu.handles(item.itemId)) {
+                        runAuthenticationDebugFault(item.itemId)
+                        true
+                    } else if (OidcAuthDebugMenu.handles(item.itemId) && session != null) {
+                        OidcAuthDebugMenu.run(item.itemId, session) { message ->
+                            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
         }

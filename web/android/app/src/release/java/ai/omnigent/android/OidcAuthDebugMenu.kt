@@ -4,7 +4,7 @@ import android.view.Menu
 
 /** Shipping builds expose no authentication fault-injection surface. */
 internal object OidcAuthDebugMenu {
-    val ACTIONS = emptyList<AuthDebugAction>()
+    const val IS_AVAILABLE = false
 
     fun addItems(menu: Menu) = Unit
 
