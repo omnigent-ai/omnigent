@@ -182,17 +182,32 @@ export function compareScheduledTaskSettings(
   }
   compare("Time zone", settings.get("timezone"), settingText(task.timezone));
   compare("Agent", settings.get("agent_id"), settingText(task.agentId));
+  const current = placementOf(task.executionTarget, task.hostId);
   const placement = requestedPlacement(settings, task);
-  if (placement !== null) {
-    const current = placementOf(task.executionTarget, task.hostId);
-    const same =
-      placement === undefined ||
-      (placement.executionTarget === current.executionTarget &&
-        placement.hostId === current.hostId);
-    if (same) unchanged.push("Machine");
-    else machine = { from: current, to: placement };
+  const next = placement === undefined ? current : placement;
+  // The server pins an unpinned task that continues a session to that session's host.
+  const sessionHost =
+    next?.executionTarget === "connected_host" &&
+    next.hostId === null &&
+    mayContinueSession(settings, task);
+  if (next !== null && !sessionHost) {
+    if (next.executionTarget === current.executionTarget && next.hostId === current.hostId) {
+      unchanged.push("Machine");
+    } else {
+      machine = { from: current, to: next };
+    }
   }
   return { changed, unchanged, machine };
+}
+
+/** Whether *task* may continue a session once *settings* apply, so it could take that host. */
+function mayContinueSession(settings: Map<string, string | null>, task: ScheduledTask): boolean {
+  const sessionId = settings.get("session_id");
+  // Any session the update names, or one the text can't show, may be continued.
+  if (sessionId === null || (sessionId !== undefined && sessionId !== "None")) return true;
+  const mode = settings.get("session_mode");
+  const continuesMode = mode === undefined ? task.sessionMode === "continue" : mode !== "new";
+  return sessionId === undefined && task.sessionId !== null && continuesMode;
 }
 
 /**

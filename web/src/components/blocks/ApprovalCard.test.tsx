@@ -3706,8 +3706,25 @@ describe("ApprovalCard — automation change review", () => {
       settings: "agent_id=ag_1, agent_id=ag_2",
       rows: ["Unchanged: Permission mode"],
     },
-  ])("leaves out settings that $case makes ambiguous", async ({ settings, rows }) => {
-    fetchMock.mockResolvedValue(storedTaskResponse());
+    // The server pins an unpinned task to the host of the session it continues.
+    {
+      case: "a continued session",
+      settings: "session_mode=continue, session_id=conv_2",
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
+    {
+      case: "a continued session on an unpinned host",
+      settings: "execution_target=connected_host, session_mode=continue, session_id=conv_2",
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
+    {
+      case: "the session the task continues",
+      settings: "agent_id=ag_1",
+      stored: { session_mode: "continue", session_id: "conv_1" },
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
+  ])("leaves out settings that $case makes ambiguous", async ({ settings, stored, rows }) => {
+    fetchMock.mockResolvedValue(storedTaskResponse(200, { ...STORED_TASK, ...stored }));
     renderReview(
       reviewMessage(
         "update scheduled task st_review",
