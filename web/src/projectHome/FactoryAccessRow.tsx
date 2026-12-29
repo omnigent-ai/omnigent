@@ -16,12 +16,10 @@ export function FactoryAccessRow({
   return (
     <div className="flex min-w-0 items-center gap-2 text-sm">
       <FactoryAvatar name={name || id} colorKey={id} />
-      <span className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate" title={id}>
-          {name || id}
-        </span>
-        {description && <span className="text-xs text-muted-foreground">{description}</span>}
-      </span>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate">{name || id}</span>
+        {description && <div className="text-xs text-muted-foreground">{description}</div>}
+      </div>
       {trailing}
     </div>
   );
