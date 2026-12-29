@@ -60,7 +60,11 @@ the header menu), and each place is a separate entry point.
   independent chats fit in two rows and two columns. Grids live at `/grid/<id>`
   and are saved only in this browser, scoped to server and user.
 - `pin`: standalone sessions and family representatives move to Pinned and back;
-  pinning a representative moves its whole family.
+  pinning a representative moves its whole family. When an embedding client keeps
+  pins to the viewer's own sessions (`pinsIncludeShared` or `sharedAvailable` set to
+  false), a row the viewer doesn't own offers no Pin, as its hover button or in its row
+  and right-click menus. A shared session pinned earlier keeps its pin but stays out of
+  Pinned and offers no Unpin on its row.
 - `pin-undo`: unpinning shows an Undo toast that re-pins the session into its
   old Pinned slot. Dragging a pinned row into a folder unpins it without one.
 - `pin-reorder`: drag a pinned row onto another pinned row to change the Pinned
