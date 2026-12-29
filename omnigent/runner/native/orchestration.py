@@ -2128,8 +2128,10 @@ async def _verify_fork_provenance(
     if payload.get("external_session_id") != fork_source_external_id:
         return _refuse(f"source {fork_source_id} external_session_id mismatch")
     labels = payload.get("labels")
-    # Only a source bound by its own native launch is accepted; an import's id is
-    # recorded in IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY.
+    # An import through /v1/imports binds the client's own id (recorded in
+    # IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY), and the binding is write-once, so
+    # it never changes. An import without that label was bound later by its
+    # first native launch, as any other session is.
     if isinstance(labels, dict) and IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY in labels:
         return _refuse(f"source {fork_source_id} is bound to a client-written import id")
     raw_ws = payload.get("workspace")

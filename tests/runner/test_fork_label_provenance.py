@@ -1,7 +1,4 @@
-"""Regression tests for SEC-42537.
-
-Covers omnigent.fork.* label reservation and runner fork provenance verification.
-"""
+"""Guard server-owned fork labels and native clone provenance."""
 
 from __future__ import annotations
 
