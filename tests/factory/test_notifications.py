@@ -9884,7 +9884,7 @@ async def test_system_notice_does_not_generate_notices(board: _Board) -> None:
 @pytest.mark.parametrize("flag", [False, True])
 @pytest.mark.parametrize("posted", [False, True])
 async def test_digest_settlement_does_not_republish_saved_notices(
-    board: _Board, path: str, reads: int, flag: bool, posted: bool
+    board: _Board, path: str, reads: int, flag: bool, posted: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Digest terminal paths must retain their SQL budgets and never replay across hours."""
     project = board.project()
@@ -9893,6 +9893,9 @@ async def test_digest_settlement_does_not_republish_saved_notices(
     store = board.factory.tickets
     ticket = board.ticket(project)
     events = []
+    # One stamp keeps the four events in one digest window, so they settle as one group.
+    stamp = ticket_store.now_epoch()
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: stamp)
     for _ in range(4):
         event = store.append_event(
             project.id,

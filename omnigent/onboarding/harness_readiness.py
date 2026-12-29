@@ -107,11 +107,12 @@ _SDK_HARNESSES: frozenset[str] = frozenset(
 # than a CLI login-status command. For these, ``harness_is_configured`` checks
 # BOTH the binary (via ``harness_cli_installed``) AND the credential (via the
 # callable here). ``agy`` accepts ``GEMINI_API_KEY`` or writes an OAuth token on
-# its first interactive run; ``kimi login`` writes
-# ``~/.kimi-code/credentials/kimi-code.json``, and pay-per-use users instead set
-# an API key in ``~/.kimi-code/config.toml`` (kimi has no login-status probe) —
-# ``kimi_auth_configured`` accepts either. The ``anthropic`` / ``openai``
-# families authenticate via subscription provider config and do not appear here.
+# its first interactive run. Older Kimi Code writes ``kimi-code.json`` under
+# ``~/.kimi-code/credentials``. Kimi Code 2.x writes a scoped
+# ``kimi-code-env-<hash>.json`` there. Pay-per-use users set an API key in
+# ``~/.kimi-code/config.toml``. ``kimi_auth_configured`` accepts either form.
+# The ``anthropic`` / ``openai`` families authenticate via subscription provider
+# config and do not appear here.
 # Resolve Kimi through its module so patches do not leave a cached function here.
 _FAMILY_CREDENTIAL_CHECK: dict[str, Callable[[], bool]] = {
     GEMINI_FAMILY: antigravity_credentials_ready,
