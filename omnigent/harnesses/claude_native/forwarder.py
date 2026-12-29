@@ -2851,7 +2851,17 @@ async def _forward_one_subagent(
         and contained_transcript_path(jsonl_path, transcript_root) is None
     ):
         return
-    if not jsonl_path.exists():
+    try:
+        size = jsonl_path.stat().st_size
+    except OSError:
+        return
+    if (
+        size == entry.byte_offset
+        and entry.last_status == ("failed" if entry.delivery_error else "idle")
+        and entry.observed_model == entry.posted_model
+    ):
+        # Everything is forwarded and reported. Entries outlive their child, so
+        # reading each one on every poll adds up over a long session.
         return
     result = await asyncio.to_thread(
         read_transcript_items_from_offset,
