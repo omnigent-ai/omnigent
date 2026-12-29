@@ -6732,10 +6732,25 @@ describe("Factory team session panel", () => {
         await waitFor(() => expect(localStorage.getItem(viewStorageKey)).toBe(tab));
         fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
         await screen.findByText("Elsewhere");
+        // Each view that stops being current on the way back; the Board must never pass by.
+        const leftViews: (string | null)[] = [];
+        const noteLeftViews = (records: MutationRecord[]) => {
+          for (const record of records)
+            if (record.oldValue === "page") leftViews.push(record.target.textContent);
+        };
+        const viewChanges = new MutationObserver(noteLeftViews);
+        viewChanges.observe(document.body, {
+          subtree: true,
+          attributeFilter: ["aria-current"],
+          attributeOldValue: true,
+        });
         fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
 
         expect(await screen.findByTestId(content)).toBeVisible();
         expect(currentView()).toBe(view);
+        noteLeftViews(viewChanges.takeRecords());
+        viewChanges.disconnect();
+        expect(leftViews).toEqual([]);
         const ticketSearch = state === "open" ? `&ticket=${TICKET_ID}` : "";
         await waitFor(() =>
           expect(location()).toBe(`/projects/Payments?tab=${tab}${ticketSearch}`),
@@ -6827,53 +6842,6 @@ describe("Factory team session panel", () => {
         expect(location()).toBe("/projects/Payments");
       });
 
-      it.each([
-        {
-          from: "Board",
-          tab: null,
-          remembered: "home",
-          view: "Home",
-          content: "factory-home-space",
-        },
-        {
-          from: "Home",
-          tab: "home",
-          remembered: "rules",
-          view: "Config",
-          content: "factory-rules-content",
-        },
-      ])(
-        "reopens the next viewer's remembered view when the viewer switches on $from",
-        async ({ tab, remembered, view, content }) => {
-          const otherViewKey = viewStorageKey.replace("viewer@", "other@");
-          localStorage.setItem(otherViewKey, remembered);
-          localStorage.setItem(
-            ticketStorageKey.replace("viewer@", "other@"),
-            `ticket=${TICKET_ID}`,
-          );
-          serveViews();
-          renderHome(true, `/projects/Payments${tab ? `?tab=${tab}` : ""}`, withViews);
-          if (tab) await screen.findByTestId("factory-home-space");
-          else await screen.findByRole("link", { name: /Fix the login redirect/ });
-          await act(async () => {});
-          expect(currentView()).toBe(tab ? "Home" : "Board");
-          expect(localStorage.getItem(viewStorageKey)).toBe(tab);
-
-          act(() => {
-            identity.owner = "other@example.test";
-            for (const listener of identity.listeners) listener();
-          });
-
-          expect(await screen.findByTestId(content)).toBeVisible();
-          await waitFor(() =>
-            expect(location()).toBe(`/projects/Payments?tab=${remembered}&ticket=${TICKET_ID}`),
-          );
-          expect(currentView()).toBe(view);
-          expect(localStorage.getItem(otherViewKey)).toBe(remembered);
-          expect(localStorage.getItem(viewStorageKey)).toBe(tab);
-        },
-      );
-
       it("brings Home back without the remembered session, which returns on the Board", async () => {
         localStorage.setItem(viewStorageKey, "home");
         localStorage.setItem(storageKey, "lead-1");
@@ -6892,37 +6860,36 @@ describe("Factory team session panel", () => {
         expect(localStorage.getItem(viewStorageKey)).toBeNull();
       });
 
-      it.each([
-        { before: "nothing", picked: null, search: `tab=home&ticket=${TICKET_ID}` },
-        { before: "Config", picked: "Config", search: "tab=rules" },
-      ])(
-        "settles on $search when identity resolves after picking $before",
-        async ({ picked, search }) => {
-          identity.owner = null;
-          localStorage.setItem(viewStorageKey, "home");
-          localStorage.setItem(ticketStorageKey, `ticket=${TICKET_ID}`);
-          serveViews();
-          renderHome(true, undefined, withViews);
-          await screen.findByRole("link", { name: /Fix the login redirect/ });
-          if (picked) {
-            const views = within(screen.getByRole("navigation", { name: "Project views" }));
-            fireEvent.click(views.getByRole("link", { name: picked }));
-            await screen.findByTestId("factory-rules-content");
-          }
-          await act(async () => {});
+      it("waits for the viewer before opening the remembered Home", async () => {
+        identity.known = false;
+        identity.owner = null;
+        localStorage.setItem(viewStorageKey, "home");
+        localStorage.setItem(ticketStorageKey, `ticket=${TICKET_ID}`);
+        const recorded = serveViews();
+        renderHome(true, undefined, withViews);
+        const settingsPath = `/v1/projects/${PROJECT_ID}/factory`;
+        await waitFor(() => expect(recorded.some(({ path }) => path === settingsPath)).toBe(true));
+        await act(
+          () =>
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, 50);
+            }),
+        );
+        expect(screen.getByLabelText("Loading project")).toBeVisible();
+        expect(screen.queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
 
-          act(() => {
-            identity.owner = "viewer@example.test";
-            for (const listener of identity.listeners) listener();
-          });
+        act(() => {
+          identity.known = true;
+          identity.owner = "viewer@example.test";
+          for (const listener of identity.listeners) listener();
+        });
 
-          await waitFor(() => expect(location()).toBe(`/projects/Payments?${search}`));
-          expect(currentView()).toBe(picked ?? "Home");
-          await waitFor(() =>
-            expect(localStorage.getItem(viewStorageKey)).toBe(picked ? "rules" : "home"),
-          );
-        },
-      );
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        expect(currentView()).toBe("Home");
+        await waitFor(() =>
+          expect(location()).toBe(`/projects/Payments?tab=home&ticket=${TICKET_ID}`),
+        );
+      });
 
       it.each([
         { view: "home", unavailable: "no linked Home space", betaAvailable: true },
@@ -6941,7 +6908,7 @@ describe("Factory team session panel", () => {
         await act(async () => {});
         const content = scenario.view === "home" ? "factory-home-space" : "factory-rules-content";
         expect(screen.queryByTestId(content)).toBeNull();
-        expect(location()).toBe("/projects/Payments");
+        expect(location()).toBe(`/projects/Payments?tab=${scenario.view}`);
       });
     });
 

@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -95,6 +96,7 @@ import {
   rateLimitRemainingMs,
 } from "@/lib/throttleWindow";
 import { createStoredPreference } from "@/lib/storedChoicePreference";
+import { getCurrentUserId, getIdentityStatus, subscribeIdentity } from "@/lib/identity";
 import { ApiError } from "@/lib/sessionsApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
@@ -179,7 +181,9 @@ import {
   liveRoleForSession,
   projectBoardSessionPanelSearch,
   projectToolSearch,
+  restoredTicket,
   withLegacyFilesTool,
+  withRestoredTicket,
 } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
@@ -199,6 +203,75 @@ const pendingPanelClears = new Map<string, { ticket?: boolean; session?: boolean
 /** The view a project URL's tab names; the Board has no tab. */
 function projectViewTab(tab: string | null): "home" | "rules" | "" {
   return tab === "home" || tab === "rules" ? tab : "";
+}
+
+const identityKindSnapshot = () => getIdentityStatus().kind;
+
+const FACTORY_BOARD_MEMORY = "omnigent.factoryBoard";
+
+/** The view and panels *viewerId* last left *projectId* on, kept in this browser. */
+function factoryBoardMemory(viewerId: string, projectId: string) {
+  const key = (name: string) => `${FACTORY_BOARD_MEMORY}.${name}.${viewerId}.${projectId}`;
+  return {
+    sessionPreference: createStoredPreference(key("sessionPanel"), (stored) => stored, ""),
+    ticketPreference: createStoredPreference(key("ticketPanel"), (stored) => stored, ""),
+    viewPreference: createStoredPreference(key("view"), projectViewTab, ""),
+  };
+}
+
+/** Whether any viewer of this browser left *projectId* on Home or Config. */
+function someViewRemembered(projectId: string): boolean {
+  try {
+    for (let index = 0; index < window.localStorage.length; index++) {
+      const key = window.localStorage.key(index);
+      if (
+        key?.startsWith(`${FACTORY_BOARD_MEMORY}.view.`) &&
+        key.endsWith(`.${projectId}`) &&
+        projectViewTab(window.localStorage.getItem(key))
+      )
+        return true;
+    }
+  } catch {
+    // Unreadable storage remembers nothing.
+  }
+  return false;
+}
+
+/** Parameters with which a project link names its own panel, so no remembered one returns. */
+const PROJECT_PANEL_PARAMS = [
+  PROJECT_PANEL_SESSION_PARAM,
+  PROJECT_PANEL_TICKET_PARAM,
+  PROJECT_OPEN_LEAD_PARAM,
+  PROJECT_TOOL_PARAM,
+  "view",
+];
+
+/** Adds the ticket and chat saved in *stored* to *search*, returning the ticket, if any. */
+function addRememberedTicket(search: URLSearchParams, stored: string): string | null {
+  const remembered = new URLSearchParams(stored);
+  const ticketId = remembered.get(PROJECT_PANEL_TICKET_PARAM);
+  if (!ticketId || ticketId === FACTORY_NEW_TICKET) return null;
+  search.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
+  const chat = remembered.get(PROJECT_PANEL_CHAT_PARAM);
+  if (chat !== null) search.set(PROJECT_PANEL_CHAT_PARAM, chat);
+  return ticketId;
+}
+
+/** *search* on the Home or Config view the viewer left the project on, with its ticket. */
+function rememberedViewSearch(
+  search: URLSearchParams,
+  viewerId: string,
+  projectId: string,
+): { search: URLSearchParams; ticketId: string | null } | null {
+  const { ticketPreference, viewPreference } = factoryBoardMemory(viewerId, projectId);
+  const view = viewPreference.read();
+  if (!view) return null;
+  const next = new URLSearchParams(search);
+  next.set("tab", view);
+  const ticketId = pendingPanelClears.get(projectId)?.ticket
+    ? null
+    : addRememberedTicket(next, ticketPreference.read());
+  return { search: next, ticketId };
 }
 
 /** One loaded page of a lane: its tickets and which of them the caller hasn't read. */
@@ -241,13 +314,52 @@ export function FactoryProjectGate({
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
   useFactoryUpdatesProject(projectId);
-  // Until the project's settings load, name the view the link asks for.
   const [searchParams] = useSearchParams();
-  const placeholderView = projectViewTab(searchParams.get("tab")) || "board";
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const initialNavigation = useIsInitialNavigation();
+  const replaceSearchParams = useReplaceSearchParams();
+  // Boot resolves identity; the store names the viewer the moment it settles.
+  const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId);
+  const identityKind = useSyncExternalStore(subscribeIdentity, identityKindSnapshot);
+  // An arrival on the bare project URL takes in the Home or Config view the viewer left, and
+  // its ticket, before the board mounts, so the Board never shows first. Back keeps its URL.
+  const [arrivedProject, setArrivedProject] = useState<string | null>(null);
+  const arriving =
+    projectId !== null &&
+    arrivedProject !== projectId &&
+    (navigationType === "PUSH" || initialNavigation) &&
+    !composer &&
+    !searchParams.has("tab") &&
+    !PROJECT_PANEL_PARAMS.some((name) => searchParams.has(name));
+  const awaitingViewer =
+    projectId !== null &&
+    arriving &&
+    viewerId === null &&
+    identityKind === "unknown" &&
+    someViewRemembered(projectId);
+  const returnTo =
+    projectId !== null && arriving && viewerId !== null
+      ? rememberedViewSearch(searchParams, viewerId, projectId)
+      : null;
+  if (projectId !== null && arrivedProject !== projectId && !awaitingViewer && returnTo === null)
+    setArrivedProject(projectId);
+  const returnSearch = returnTo?.search.toString() ?? null;
+  const returnTicket = returnTo?.ticketId ?? null;
+  useLayoutEffect(() => {
+    if (returnSearch === null) return;
+    replaceSearchParams(
+      returnSearch,
+      returnTicket === null ? location.state : withRestoredTicket(location.state, returnTicket),
+    );
+  }, [returnSearch, returnTicket, replaceSearchParams, location.state]);
+  // Until the project's settings load, name the view the link asks for.
+  const placeholderView =
+    projectViewTab(returnTo?.search.get("tab") ?? searchParams.get("tab")) || "board";
   const placeholderTitle = (
     <DocumentTitle title={joinTitle(projectName, PROJECT_VIEW_LABELS[placeholderView])} />
   );
-  if (pending) {
+  if (pending || awaitingViewer || returnTo !== null) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
         {placeholderTitle}
@@ -384,27 +496,13 @@ function FactoryProjectHome({
   const splitRef = useRef<HTMLDivElement>(null);
   const boardAndTicketRef = useRef<HTMLDivElement>(null);
   const composerOpen = Boolean(composer);
-  const homeSpaceId =
-    owner && spacesEnabled && settings.data?.beta_available === true
-      ? (settings.data.home_space_id ?? null)
-      : null;
-  const rulesAvailable = settings.data?.beta_available === true;
-  const { sessionPreference, ticketPreference, viewPreference } = useMemo(() => {
-    if (viewerId === null)
-      return { sessionPreference: null, ticketPreference: null, viewPreference: null };
-    const key = (name: string) => `omnigent.factoryBoard.${name}.${viewerId}.${projectId}`;
-    return {
-      sessionPreference: createStoredPreference(key("sessionPanel"), (stored) => stored, ""),
-      ticketPreference: createStoredPreference(key("ticketPanel"), (stored) => stored, ""),
-      viewPreference: createStoredPreference(key("view"), projectViewTab, ""),
-    };
-  }, [viewerId, projectId]);
-  // Only each viewer's first settled arrival may reopen the view left last; a view change settles it.
-  const viewRestore = useRef({
-    preference: viewPreference,
-    pending: true,
-    inherited: null as typeof location | null,
-  });
+  const { sessionPreference, ticketPreference, viewPreference } = useMemo(
+    () =>
+      viewerId === null
+        ? { sessionPreference: null, ticketPreference: null, viewPreference: null }
+        : factoryBoardMemory(viewerId, projectId),
+    [viewerId, projectId],
+  );
   const ticketPanelSearch = new URLSearchParams();
   if (ticketId !== null && ticketId !== FACTORY_NEW_TICKET) {
     ticketPanelSearch.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
@@ -438,7 +536,6 @@ function FactoryProjectHome({
       requestedSessionId,
       canRestore: newArrival ? navigationType === "PUSH" : previous.canRestore,
     };
-    if (previous.tab !== tab) viewRestore.current.pending = false;
     if (!sameScope) return;
     if (newArrival) panelRestore.current.handled = false;
     // Switching views hides panels without forgetting them.
@@ -476,18 +573,6 @@ function FactoryProjectHome({
         unavailableTicket: null,
       };
     }
-    // Another viewer starts unsettled, and the URL they inherit isn't their choice until they
-    // navigate. Resolving the first viewer keeps the arrival's state.
-    if (viewRestore.current.preference !== viewPreference) {
-      viewRestore.current =
-        viewRestore.current.preference === null
-          ? { ...viewRestore.current, preference: viewPreference }
-          : {
-              preference: viewPreference,
-              pending: true,
-              inherited: panelLocation.current.location,
-            };
-    }
     if (sessionPreference === null || ticketPreference === null || viewPreference === null) return;
     // A close before identity resolved still forgets the viewer's saved panel.
     const pendingClear = pendingPanelClears.get(projectId);
@@ -497,51 +582,8 @@ function FactoryProjectHome({
       pendingPanelClears.delete(projectId);
       panelRestore.current.handled = true;
     }
-    const namesPanel =
-      searchParams.has(PROJECT_PANEL_SESSION_PARAM) ||
-      searchParams.has(PROJECT_PANEL_TICKET_PARAM) ||
-      searchParams.has(PROJECT_OPEN_LEAD_PARAM) ||
-      searchParams.has(PROJECT_TOOL_PARAM) ||
-      searchParams.has("view") ||
-      composerOpen;
-    // Adds the remembered ticket and its chat to `next`; false when none is remembered.
-    const reopenTicket = (next: URLSearchParams) => {
-      const remembered = new URLSearchParams(ticketPreference.read());
-      const rememberedId = remembered.get(PROJECT_PANEL_TICKET_PARAM);
-      if (!rememberedId || rememberedId === FACTORY_NEW_TICKET) return false;
-      next.set(PROJECT_PANEL_TICKET_PARAM, rememberedId);
-      const chat = remembered.get(PROJECT_PANEL_CHAT_PARAM);
-      if (chat !== null) next.set(PROJECT_PANEL_CHAT_PARAM, chat);
-      panelRestore.current.restoredTicket = rememberedId;
-      return true;
-    };
     const view = projectViewTab(searchParams.get("tab"));
-    const inherited = viewRestore.current.inherited === panelLocation.current.location;
-    if (viewRestore.current.pending) {
-      viewRestore.current.pending = false;
-      const rememberedView = viewPreference.read();
-      if (
-        // A tab inherited from the previous viewer gives way to this viewer's own view.
-        (inherited || !searchParams.has("tab")) &&
-        rememberedView !== view &&
-        (rememberedView === "home"
-          ? homeSpaceId !== null
-          : rememberedView !== "rules" || rulesAvailable) &&
-        !namesPanel &&
-        !panelRestore.current.handled &&
-        panelLocation.current.canRestore
-      ) {
-        // The view and its ticket return in one replace, so Back skips the bare board.
-        panelRestore.current.handled = true;
-        const next = new URLSearchParams(searchParams);
-        if (rememberedView) next.set("tab", rememberedView);
-        else next.delete("tab");
-        reopenTicket(next);
-        replaceSearchParams(next);
-        return;
-      }
-    }
-    if (!inherited && viewPreference.read() !== view) viewPreference.write(view);
+    if (viewPreference.read() !== view) viewPreference.write(view);
     if (sessionPanelId !== null) {
       panelRestore.current.handled = true;
       panelRestore.current.restoredTicket = null;
@@ -566,7 +608,7 @@ function FactoryProjectHome({
       panelRestore.current.handled = false;
       return;
     }
-    if (namesPanel) {
+    if (PROJECT_PANEL_PARAMS.some((name) => searchParams.has(name)) || composerOpen) {
       panelRestore.current.handled = true;
       return;
     }
@@ -576,8 +618,10 @@ function FactoryProjectHome({
       return;
     }
     const next = new URLSearchParams(searchParams);
-    if (reopenTicket(next)) {
+    const rememberedTicketId = addRememberedTicket(next, ticketPreference.read());
+    if (rememberedTicketId !== null) {
       panelRestore.current.handled = true;
+      panelRestore.current.restoredTicket = rememberedTicketId;
       replaceSearchParams(next);
       return;
     }
@@ -602,8 +646,6 @@ function FactoryProjectHome({
     searchParams,
     sessionPanelId,
     composerOpen,
-    homeSpaceId,
-    rulesAvailable,
     identities.isSuccess,
     identities.isFetching,
     identities.data,
@@ -679,6 +721,10 @@ function FactoryProjectHome({
     },
   );
   const queryClient = useQueryClient();
+  const homeSpaceId =
+    owner && spacesEnabled && settings.data?.beta_available === true
+      ? (settings.data.home_space_id ?? null)
+      : null;
   const homeOpen =
     sessionPanelId === null &&
     homeSpaceId !== null &&
@@ -923,10 +969,14 @@ function FactoryProjectHome({
           ticketPreference.write(ticketPanelChoice);
       } else {
         ticketPreference.write("");
-        if (panelRestore.current.restoredTicket === ticketId) closePanel();
+        if (
+          panelRestore.current.restoredTicket === ticketId ||
+          restoredTicket(location.state) === ticketId
+        )
+          closePanel();
       }
     },
-    [ticketPreference, ticketPanelChoice, ticketId, closePanel],
+    [ticketPreference, ticketPanelChoice, ticketId, closePanel, location.state],
   );
   const closeSessionPanel = useCallback(() => {
     if (sessionPanelId === null || sessionPanelIdentity === null) return;

@@ -80,6 +80,19 @@ export function withPreviousPanelSession(state: unknown, sessionId: string) {
   return { ...stateRecord(state), [PREVIOUS_PANEL_SESSION_STATE]: sessionId };
 }
 
+const RESTORED_TICKET_STATE = "restoredTicket";
+
+/** The ticket this history entry reopened from memory rather than a link, if any. */
+export function restoredTicket(state: unknown): string | null {
+  const ticketId = stateRecord(state)[RESTORED_TICKET_STATE];
+  return typeof ticketId === "string" ? ticketId : null;
+}
+
+/** *state* noting that this entry reopened *ticketId* from memory. */
+export function withRestoredTicket(state: unknown, ticketId: string) {
+  return { ...stateRecord(state), [RESTORED_TICKET_STATE]: ticketId };
+}
+
 const TEAM_EDITOR_RETURN_STATE = "teamEditorReturn";
 
 /** The chat whose team card opened the team editor, kept on the editor's history entry. */
