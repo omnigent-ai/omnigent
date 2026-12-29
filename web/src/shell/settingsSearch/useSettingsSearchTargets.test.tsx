@@ -20,6 +20,8 @@ vi.mock("@/hooks/useCuratedOutHarnesses", async (importOriginal) => ({
   ...(await importOriginal<typeof CuratedOutHarnessesModule>()),
   useCuratedOutHarnesses: () => curation.curatedOut,
 }));
+const viewer = vi.hoisted(() => ({ isAdmin: false }));
+vi.mock("@/hooks/useIsAdmin", () => ({ useIsAdmin: () => viewer.isAdmin }));
 
 const HARNESSES = NATIVE_CODING_AGENTS.map((spec) => spec.harness);
 
@@ -52,6 +54,7 @@ function offeredHarnesses() {
 
 beforeEach(() => {
   curation.curatedOut = new Set();
+  viewer.isAdmin = false;
 });
 
 it.each([
@@ -65,6 +68,31 @@ it.each([
   expect(results.some(({ target }) => target.entry.section === "managed-memory")).toBe(enabled);
   expect(targets.some(({ entry }) => entry.section === "import")).toBe(true);
 });
+
+it.each([
+  [false, true, ["members", "policies", "sharing"]],
+  [false, false, ["policies", "sharing"]],
+  [false, undefined, ["members", "policies", "sharing"]],
+  [true, true, ["policies"]],
+] as const)(
+  "with single_user %j and user_directory_available %j, offers an admin search for %j",
+  (singleUser, available, sections) => {
+    viewer.isAdmin = true;
+    // A server with a login page; settingsNav's tests cover header auth.
+    const { targets } = searchTargets({
+      ...FALLBACK_SERVER_INFO,
+      login_url: "/login",
+      single_user: singleUser,
+      user_directory_available: available,
+    });
+    const admin = new Set(
+      targets
+        .map(({ entry }) => entry.section)
+        .filter((section) => ["members", "policies", "sharing"].includes(section)),
+    );
+    expect([...admin].sort()).toEqual(sections);
+  },
+);
 
 describe("useSettingsSearchTargets and harness curation", () => {
   it("offers every harness's rows when the deployment curates none out", () => {

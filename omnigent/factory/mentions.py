@@ -9,7 +9,20 @@ _NAME_SPLIT = re.compile(r"[._\-+]+")
 _LEGACY_CODE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _BACKTICK_RUN = re.compile(r"(?<!`)`+(?!`)")
+_URL = re.compile(r"https?://[^\s`,;)]+", re.IGNORECASE)
+_EMAIL_MENTION = re.compile(r"@[\w.+-]+@[\w.-]+|(?<=[.+-])@[\w-]+\.[\w.-]+")
 _PYTHON_IGNORECASE_I = str.maketrans({"ı": "i", "İ": "i"})
+
+
+def _after_url(match: re.Match[str]) -> str:
+    # Only a handle ending the path counts, so ? and # hide everything that follows.
+    url = match.group().partition("?")[0].partition("#")[0]
+    path = url.partition("://")[2].partition("/")[2].rstrip(".!:")
+    for index in range(1, len(path)):
+        if path[index] == "@" and path[index - 1] not in "/=&@":
+            handle = path[index:]
+            return " " + handle if re.fullmatch(r"@[\w-]+", handle) else " "
+    return " "
 
 
 def outside_code(text: str) -> str:
@@ -122,16 +135,21 @@ def mentioned_people(text: str, people: Iterable[str], *, roles: Iterable[str] =
     return _first_mentions(text, _aliases(people, {role.casefold() for role in roles}))
 
 
-def mentioned_roles(text: str, roles: Mapping[str, str]) -> list[str]:
+def mentioned_roles(text: str, roles: Mapping[str, str], *, strict: bool = False) -> list[str]:
     """The roles ``@``-mentioned by name in *text*, outside code, in order of first mention.
 
     *roles* maps each role's id to its name; names match as people's forms do.
+    Strict mode skips code, email and URLs except handles appended to a path, like ``/1@QA``.
     """
     if "@" not in text:
         return []
-    return _first_mentions(
-        outside_code(text), {name.casefold(): role_id for role_id, name in roles.items()}
+    # Blanking a URL first could turn a line inside a code block into a closing fence.
+    visible = (
+        _EMAIL_MENTION.sub(" ", _URL.sub(_after_url, outside_markdown_code(text)))
+        if strict
+        else outside_code(text)
     )
+    return _first_mentions(visible, {name.casefold(): role_id for role_id, name in roles.items()})
 
 
 def resolved_person_mentions(

@@ -5,6 +5,7 @@ stalls ends the stream with its machine's name and the batch's progress.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 import unittest
 from typing import Any
@@ -129,13 +130,17 @@ class HostLivenessTest(ImportPatchTestCase):
                     _host_launch.configure_host_liveness_ttl(None)
 
     async def _offline_scenario(self, age_s: int, expected: str) -> None:
+        store = self.new_store()
+        before_stamp = int(time.time())
+        host_store = self.stores.host_store(name="studio-mac", age_s=age_s)
         app = imports_app(
-            self.new_store(),
+            store,
             host_registry=HostRegistry(),
-            host_store=self.stores.host_store(name="studio-mac", age_s=age_s),
+            host_store=host_store,
         )
         async with client(app) as http:
             response = await http.post("/v1/imports/local/stream", json=_stream_body())
+            after_response = int(time.time())
         assert response.status_code == 409
         error = response.json()["error"]
         # Old clients key on the global code; new ones on import_code.
@@ -143,7 +148,7 @@ class HostLivenessTest(ImportPatchTestCase):
         assert error["import_code"] == ImportErrorCode.HOST_OFFLINE
         assert error["retryable"] is True
         assert error["host_name"] == "studio-mac"
-        assert abs(error["last_seen_seconds"] - age_s) <= 2
+        assert age_s <= error["last_seen_seconds"] <= age_s + (after_response - before_stamp)
         assert "studio-mac" in error["message"] and expected in error["message"]
 
     # ── Disconnects end the stream immediately ───────────────────────────────────
@@ -187,15 +192,27 @@ class HostLivenessTest(ImportPatchTestCase):
             )
             imported_one = asyncio.Event()
             disconnected_at: list[float] = []
+            loads: list[str] = []
+            host_dropped = threading.Event()
+
+            def hold_after_first_load(session_id: str) -> None:
+                # Later reads wait for the drop, so the host can't send every session
+                # and its done frame before a slow first import reaches the disconnect.
+                loads.append(session_id)
+                if len(loads) > 1:
+                    host_dropped.wait(timeout=10)
 
             def on_append(_conversation_id: str, _items: list[Any]) -> None:
                 if not imported_one.is_set():
                     imported_one.set()
                     disconnected_at.append(time.monotonic())
                     pair.registry.deregister(HOST_ID, workspace_id=0, conn=pair.conn)
+                    host_dropped.set()
 
             store.on_append = on_append
-            with patch_local_sessions(sessions, load_delay_s=0.05):
+            with patch_local_sessions(
+                sessions, load_delay_s=0.05, before_load=hold_after_first_load
+            ):
                 async with pair:
                     events = await _stream(app)
             # Ends right away, not after the 60 s per-frame timeout.
@@ -245,15 +262,27 @@ class HostLivenessTest(ImportPatchTestCase):
                     pair = TunnelPair()
                     app = imports_app(store, host_registry=pair.registry, host=host_record())
                     cut: list[bool] = []
+                    loads: list[str] = []
+                    host_cut = threading.Event()
+
+                    def hold_after_first_load(session_id: str) -> None:
+                        # Later reads wait for the cut-off, so the host can't send every
+                        # session and its done frame before a slow first import cuts it.
+                        loads.append(session_id)
+                        if len(loads) > 1:
+                            host_cut.wait(timeout=10)
 
                     def on_append(_conversation_id: str, _items: list[Any]) -> None:
                         if not cut:
                             cut.append(True)
                             cut_off(pair)
+                            host_cut.set()
 
                     store.on_append = on_append
                     with patch_local_sessions(
-                        {sid: local_session(sid) for sid in ids}, load_delay_s=0.05
+                        {sid: local_session(sid) for sid in ids},
+                        load_delay_s=0.05,
+                        before_load=hold_after_first_load,
                     ):
                         async with pair:
                             async with client(app) as http:
