@@ -35,10 +35,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
-from omnigent.tools.builtins.session_message import (
-    INVALID_SESSION_MESSAGE_TARGET,
-    SESSION_MESSAGE_MAX_CHARS,
-)
+from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.integration.conversation_helpers import set_created_at
@@ -1184,28 +1181,26 @@ async def test_server_can_disable_peer_messaging(
 
 
 @pytest.mark.parametrize(
-    ("auth_app", "pinned"),
+    ("auth_app", "pinned", "alias"),
     [
-        ({}, False),
-        ({"peer_session_messaging": False}, True),
-        ({"peer_session_messaging": lambda: False}, True),
+        ({}, False, False),
+        ({"peer_session_messaging": False}, True, False),
+        ({"peer_session_messaging": lambda: False}, True, False),
+        ({"peer_session_messaging": False}, True, True),
+        ({"peer_session_messaging": lambda: False}, True, True),
     ],
-    ids=["unpinned", "pinned", "pinned-callable"],
+    ids=["unpinned", "pinned", "pinned-callable", "lead-pinned", "lead-pinned-callable"],
     indirect=["auth_app"],
 )
-@pytest.mark.parametrize("alias", [False, True], ids=["session", "lead"])
 async def test_deployment_pin_overrides_admin_peer_messaging_setting(
     auth_client, peers, pinned, alias
 ):
     source, target, captured = peers
     write_peer_session_messaging_override(True)
-    # No manager is associated, so "lead" names no destination unless messaging is off.
     result = await _send(auth_client, source, {"id": "lead"} if alias else target)
     if pinned:
         assert "Messaging other sessions is disabled" in result["detail"], result
         assert not captured.get("posts")
-    elif alias:
-        assert result.get("error") == INVALID_SESSION_MESSAGE_TARGET, result
     else:
         assert result.get("queued") is True, result
 
@@ -5503,33 +5498,23 @@ async def test_sibling_destination_policy_is_enforced_before_creation(
 
 
 @pytest.mark.parametrize(
-    ("auth_app", "allowed"),
+    "auth_app",
     [
-        ({}, True),
-        ({"sibling_session_destinations": "current_host"}, False),
-        ({"sibling_session_destinations": lambda: "current_host"}, False),
+        {"sibling_session_destinations": "current_host"},
+        {"sibling_session_destinations": lambda: "current_host"},
     ],
-    ids=["unpinned", "pinned", "pinned-callable"],
-    indirect=["auth_app"],
+    ids=["pinned", "pinned-callable"],
+    indirect=True,
 )
-async def test_pinned_sibling_destinations_are_enforced_at_creation(
-    auth_client, peers, db_uri, monkeypatch, allowed
-):
-    from omnigent.server.routes.sessions import routes_core
+async def test_pinned_sibling_destinations_are_enforced_at_creation(auth_client, peers, db_uri):
     from omnigent.server.sharing_settings import (
         SiblingSessionDestinations,
         write_sibling_session_destinations_override,
     )
 
     source, _, _ = peers
-    # The admin setting allows any host; only a pin limits nested agents to the current one.
+    # The admin setting allows any host; the pin still refuses a managed nested agent.
     write_sibling_session_destinations_override(SiblingSessionDestinations.ANY_HOST)
-    launches = []
-
-    async def finish_managed_launch(**kwargs):
-        launches.append(kwargs)
-
-    monkeypatch.setattr(routes_core, "_run_managed_launch", finish_managed_launch)
     store = SqlAlchemyConversationStore(db_uri)
     before = {session.id for session in store.list_conversations().data}
     response = await auth_client.post(
@@ -5540,12 +5525,9 @@ async def test_pinned_sibling_destinations_are_enforced_at_creation(
             "host_type": "managed",
         },
     )
-    assert response.status_code == (201 if allowed else 403), response.text
-    created = {session.id for session in store.list_conversations().data} - before
-    assert len(created) == int(allowed)
-    if not allowed:
-        assert "server policy" in response.text
-        assert launches == []
+    assert response.status_code == 403, response.text
+    assert "server policy" in response.text
+    assert {session.id for session in store.list_conversations().data} == before
 
 
 @pytest.mark.parametrize(

@@ -515,12 +515,16 @@ describe("SharingPage", () => {
       },
     );
 
-    it.each(["deployment", "pending"])(
-      "disables messaging changes when %s blocks them",
-      async (blocker) => {
+    it.each([
+      ["deployment", false],
+      ["deployment", true],
+      ["pending", false],
+    ] as const)(
+      "disables messaging changes when %s blocks them (enabled=%s)",
+      async (blocker, enabled) => {
         setSharingState(
           state({
-            peer_session_messaging_enabled: false,
+            peer_session_messaging_enabled: enabled,
             peer_session_messaging_editable: blocker !== "deployment",
           }),
         );
@@ -533,7 +537,7 @@ describe("SharingPage", () => {
         renderPage();
         const toggle = await screen.findByRole("switch", { name: TOGGLE });
         expect(toggle).toBeDisabled();
-        expect(toggle).not.toBeChecked();
+        expect(toggle).toHaveAttribute("aria-checked", String(enabled));
         if (blocker === "deployment") {
           expect(toggle).toHaveAccessibleDescription(/Managed by this deployment/);
         }
@@ -541,19 +545,6 @@ describe("SharingPage", () => {
         expect(setModeMutate).not.toHaveBeenCalled();
       },
     );
-
-    it("shows messaging the deployment keeps on as locked", async () => {
-      setSharingState(
-        state({ peer_session_messaging_enabled: true, peer_session_messaging_editable: false }),
-      );
-      renderPage();
-      const toggle = await screen.findByRole("switch", { name: TOGGLE });
-      expect(toggle).toBeDisabled();
-      expect(toggle).toBeChecked();
-      expect(toggle).toHaveAccessibleDescription(/Managed by this deployment/);
-      fireEvent.click(toggle);
-      expect(setModeMutate).not.toHaveBeenCalled();
-    });
 
     it("hides the control when the server does not support it", async () => {
       setSharingState(

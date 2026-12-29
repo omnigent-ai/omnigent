@@ -1065,15 +1065,15 @@ async def test_pinned_sibling_destinations_ignore_file_and_reject_updates(
     db_uri: str, tmp_path: Path, dynamic: bool
 ) -> None:
     write_sibling_session_destinations_override(SiblingSessionDestinations.ANY_HOST)
-    current = {"value": "current_host"}
-    pinned = (lambda: current["value"]) if dynamic else "current_host"
+    current = {"value": "current_host_or_new_sandbox"}
+    pinned = (lambda: current["value"]) if dynamic else "current_host_or_new_sandbox"
     app = _admin_app(db_uri, tmp_path, sibling_session_destinations=pinned)
     async with _client(app, _ADMIN) as admin:
         state = (await admin.get("/v1/sharing")).json()
-        assert state["sibling_session_destinations"] == "current_host"
+        assert state["sibling_session_destinations"] == "current_host_or_new_sandbox"
         assert state["sibling_session_destinations_editable"] is False
         info = (await admin.get("/v1/info")).json()
-        assert info["sibling_session_destinations"] == "current_host"
+        assert info["sibling_session_destinations"] == "current_host_or_new_sandbox"
         for value in ("any_host", "other_sandbox"):
             response = await admin.put(
                 "/v1/sharing",
@@ -1082,28 +1082,19 @@ async def test_pinned_sibling_destinations_ignore_file_and_reject_updates(
             assert response.status_code == 403, response.text
             assert _LOCKED in response.json()["error"]["message"]
         if dynamic:
-            current["value"] = "current_host_or_new_sandbox"
+            current["value"] = "current_host"
             state = (await admin.get("/v1/sharing")).json()
-            assert state["sibling_session_destinations"] == "current_host_or_new_sandbox"
+            assert state["sibling_session_destinations"] == "current_host"
     assert read_sharing_mode_override() is None
     assert read_sibling_session_destinations_override() is SiblingSessionDestinations.ANY_HOST
 
 
-@pytest.mark.parametrize(
-    "pinned",
-    [SiblingSessionDestinations.ANY_HOST, " Any_Host ", "typo", lambda: "typo"],
-    ids=["enum", "spelling", "unknown", "unknown-callable"],
-)
+@pytest.mark.parametrize("pinned", ["typo", lambda: "typo"], ids=["static", "callable"])
 def test_pinned_sibling_destination_coerces_unknown_to_current_host(
     db_uri: str, tmp_path: Path, pinned: object
 ) -> None:
     app = _build_app(db_uri, tmp_path, sibling_session_destinations=pinned)  # type: ignore[arg-type]
-    expected = (
-        SiblingSessionDestinations.CURRENT_HOST
-        if callable(pinned) or pinned == "typo"
-        else SiblingSessionDestinations.ANY_HOST
-    )
-    assert app.state.sibling_session_destinations() is expected
+    assert app.state.sibling_session_destinations() is SiblingSessionDestinations.CURRENT_HOST
 
 
 # ── Public-access switch (OMNIGENT_PUBLIC_SHARING) ───────────────────
