@@ -57,6 +57,7 @@ import { useUserMessageNav } from "@/hooks/useUserMessageNav";
 import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickPaletteCommands";
 import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
 import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToolbarHost";
+import { useTranscriptBanners } from "@/shell/extensionSlots";
 import {
   RunnerStartingIndicator,
   McpStartupIndicator,
@@ -509,7 +510,13 @@ function TranscriptImpl({
 
   const showWorkingIndicator =
     !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
-  const hasPinnedBanner = display.hasTasks;
+  // A downstream build's banners (see shell/extensionSlots.tsx). The defaults add none.
+  const extensionBanners = useTranscriptBanners({
+    conversationId,
+    hasTaskBanner: display.hasTasks,
+  });
+  const hasExtensionPinnedBanner = extensionBanners.pinned !== null;
+  const hasPinnedBanner = display.hasTasks || hasExtensionPinnedBanner;
   const empty = display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive;
   const emptyState =
     empty && !sandboxLaunching && !sandboxFailed ? (
@@ -542,6 +549,7 @@ function TranscriptImpl({
             className="mt-14 md:mt-12"
           />
         ))}
+      {extensionBanners.pinned}
       {/* Wrapper div gives us a ref to scope the SelectionPopup to the
       conversation area without requiring Conversation to forward refs. */}
       <div
@@ -562,6 +570,8 @@ function TranscriptImpl({
               hasPinnedBanner ? "pt-4" : "pt-20",
               // In a chat pane, the panes view and the pane's strip already clear the header.
               "in-data-chat-pane-body-host:pt-4",
+              // A hook for a downstream build's styles under its pinned banner.
+              hasExtensionPinnedBanner && "chat-content-under-pinned-banner",
               CHAT_COLUMN_WIDTH,
             )}
           >
@@ -680,6 +690,7 @@ function TranscriptImpl({
         <FloatingBannerStack>
           <StreamBudgetBanner />
           <SandboxActionBanner />
+          {extensionBanners.floating}
         </FloatingBannerStack>
         {/* Left-edge minimap: one tick per turn. Desktop-only. */}
         {!isMobileViewport && (
