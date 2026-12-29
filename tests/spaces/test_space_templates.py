@@ -12,10 +12,10 @@ from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
+    CorruptData,
     InvalidInput,
     NotFound,
 )
-from omnigent.stores.space_store.local import LocalSpaceFiles
 from tests._helpers.file_access import posix_path
 from tests.spaces.conftest import ON_PRODUCTION_HANDLES, READ, Fixture, person
 
@@ -180,7 +180,7 @@ def test_creating_from_a_template_copies_defaults_never_live_records(spaces: Fix
         "publisher": person(1),
     }
     # Read back by name, for a space page and for an agent; an ordinary space has none, and
-    # the publisher is the one the store recorded, whatever the guide claims.
+    # the publisher is the one the store recorded.
     shown = named(spaces, 2).get(made["id"])["origin"]
     assert shown == {**source.value, "publisher_name": "Ada Lovelace"}
     assert named(spaces, 2).describe(made["id"])["origin"] == shown
@@ -1074,26 +1074,41 @@ def test_a_space_made_before_origins_named_their_template_still_opens(spaces: Fi
     assert spaces.service(2).copy(made["id"], {})["name"].startswith("Copy of")
 
 
-def test_an_unreadable_origin_never_stops_a_space_opening_or_being_copied(
-    spaces: Fixture,
+@pytest.mark.parametrize("damaged", [b"{not json", None])
+def test_a_space_with_a_damaged_origin_opens_but_is_not_copied(
+    spaces: Fixture, damaged: bytes | None
 ) -> None:
+    """Damage can't be used to copy a space without saying where it came from."""
     app = publish_template(spaces)
     user = spaces.service(2)
     made = user.use_template(app["template_id"], {})
-    # Damage the stored file itself, below the service.
-    sources = [
-        name
-        for name in spaces.snapshot()
-        if made["id"] in name and "template" in name and "source" in name
-    ]
-    assert sources, "the stored origin was not found"
-    for name in sources:
-        spaces.write_bytes(name, b"{not json")
+    if damaged is None:
+        from omnigent.spaces.documents import ImmutableDocumentStore
+
+        # A readable record that names no template.
+        state = ImmutableDocumentStore(spaces.store.space_files(made["id"]), "code/state")
+        current = state.get("template", "source")
+        assert current is not None
+        state.replace(
+            "template", "source", {"template_id": 7}, current.version, "damage", person(2)
+        )
+    else:
+        # Damage the stored file itself, below the service.
+        sources = [
+            name
+            for name in spaces.snapshot()
+            if made["id"] in name and "template" in name and "source" in name
+        ]
+        assert sources, "the stored origin was not found"
+        for name in sources:
+            spaces.write_bytes(name, damaged)
+    before = [item["id"] for item in user.list_owned()["items"]]
 
     assert user.get(made["id"])["origin"] is None
     assert user.describe(made["id"])["origin"] is None
-    copy = user.copy(made["id"], {})
-    assert user.get(copy["id"])["origin"] is None
+    with pytest.raises(CorruptData):
+        user.copy(made["id"], {})
+    assert [item["id"] for item in user.list_owned()["items"]] == before
 
 
 def test_a_copy_waits_for_an_origin_that_cannot_be_read_right_now(
@@ -1105,15 +1120,15 @@ def test_a_copy_waits_for_an_origin_that_cannot_be_read_right_now(
     user = spaces.service(2)
     made = user.use_template(app["template_id"], {})
     before = [item["id"] for item in user.list_owned()["items"]]
-    real = LocalSpaceFiles.read_json_raw
+    real = Path.open
 
-    def failing(self: LocalSpaceFiles, path: str) -> tuple[dict, bytes]:
-        if "template/source" in path:
+    def failing(self: Path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if "template/source" in self.as_posix():
             raise OSError("storage is briefly unavailable")
-        return real(self, path)
+        return real(self, *args, **kwargs)
 
     with monkeypatch.context() as broken:
-        broken.setattr(LocalSpaceFiles, "read_json_raw", failing)
+        broken.setattr(Path, "open", failing)
         assert user.get(made["id"])["origin"] is None
         with pytest.raises(OSError, match="briefly unavailable"):
             user.copy(made["id"], {})

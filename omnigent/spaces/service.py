@@ -1835,25 +1835,29 @@ class SpaceService:
         Spaces made before the name and publisher were recorded have only the template and
         revision IDs; those fields read as ``None``.
 
-        :param copying: Raise when the origin can't be read right now, since a copy made
-            without it would never get it back. A damaged one is ``None`` either way.
+        :param copying: Raise when an origin was recorded but can't be read or is damaged,
+            since a copy made without it would hide where the space came from.
         """
         try:
             document = self._state(space).get("template", "source")
         except NotFound:
             return None
-        except (StoreError, OSError) as exc:
-            if copying and not isinstance(exc, CorruptData):
+        except (StoreError, OSError):
+            if copying:
                 raise
-            # The origin is extra: a space opens without it, and copies without a damaged one.
+            # The origin is extra: a space opens without it.
             _log.warning("could not read a space's template origin", exc_info=True)
             return None
-        value = document.value if document is not None else None
+        if document is None:
+            return None
+        value = document.value
         if (
             not isinstance(value, dict)
             or not isinstance(value.get("template_id"), str)
             or not isinstance(value.get("revision_id"), str)
         ):
+            if copying:
+                raise CorruptData("The space's template origin is damaged")
             return None
         return {
             key: value.get(key) if isinstance(value.get(key), str) else None

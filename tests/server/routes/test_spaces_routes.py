@@ -713,6 +713,7 @@ async def test_an_agent_pages_through_every_record_with_its_authors(
         f"{base}/permissions", json={"user_id": BOB, "level": 2}, headers=_as(ALICE)
     )
     assert granted.status_code == 200, granted.text
+    versions: list[str] = []
     for index in range(200):
         made = await client.post(
             f"{base}/rpc",
@@ -726,6 +727,21 @@ async def test_an_agent_pages_through_every_record_with_its_authors(
             headers=_as(BOB),
         )
         assert made.status_code == 200, made.text
+        versions.append(made.json()["result"]["version"])
+    # Positions a page counts but returns nothing for.
+    for index in range(10):
+        gone = await client.post(
+            f"{base}/rpc",
+            json=_rpc(
+                space,
+                "delete",
+                id=f"record-{index:03d}",
+                if_version=versions[index],
+                operation_id=f"d{index}",
+            ),
+            headers=_as(ALICE),
+        )
+        assert gone.status_code == 200, gone.text
 
     session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
     stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
@@ -763,7 +779,7 @@ async def test_an_agent_pages_through_every_record_with_its_authors(
         cursor = page.json()["result"]["next_cursor"]
         if cursor is None:
             break
-    assert [item["id"] for item in read] == [f"record-{index:03d}" for index in range(200)]
+    assert [item["id"] for item in read] == [f"record-{index:03d}" for index in range(10, 200)]
     assert all(item["authors"]["created_by"] == {"you": False, "name": BOB} for item in read)
 
 
