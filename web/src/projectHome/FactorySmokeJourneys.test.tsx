@@ -2114,16 +2114,18 @@ describe("Board priority sorting", () => {
     ).toBe(true);
   });
 
-  it.each(["empty", "legacy", "mixed"] as const)(
+  it.each(["empty", "legacy", "mixed", -1, 5, 2.5] as const)(
     "derives sort availability from %s loaded pages",
     async (mode) => {
       const server = serve();
       server.ticketRows =
-        mode === "empty"
-          ? []
-          : mode === "legacy"
-            ? [newTicket()]
-            : [newTicket(), { ...newTicket(), id: "supported", priority: 0 }];
+        typeof mode === "number"
+          ? [{ ...newTicket(), priority: mode }]
+          : mode === "empty"
+            ? []
+            : mode === "legacy"
+              ? [newTicket()]
+              : [newTicket(), { ...newTicket(), id: "supported", priority: 0 }];
       const view = mount(<PriorityBoard />);
       await waitFor(() => expect(view.client.isFetching()).toBe(0));
       if (mode === "mixed")

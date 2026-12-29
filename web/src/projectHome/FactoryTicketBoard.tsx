@@ -156,6 +156,7 @@ import {
   useReviewerSetupNeeded,
 } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { isTicketPriority } from "./FactoryTicketPriority";
 import { useRefreshSettingsOnRefusal, useReportRefusal } from "./useFactoryRefusal";
 import { TicketSortMenu } from "./FactoryTicketSortMenu";
 import {
@@ -1881,7 +1882,7 @@ export function FactoryTicketBoard({
   const sortScope = JSON.stringify(factoryKeys.boardView(projectId, viewerId, {}));
   const [prioritySupport, setPrioritySupport] = useState({ scope: sortScope, value: false });
   const loadedPrioritySupport = loadedPages.tickets.length
-    ? loadedPages.tickets.some((ticket) => ticket.priority !== undefined)
+    ? loadedPages.tickets.some((ticket) => isTicketPriority(ticket.priority))
     : undefined;
   // Replicas can disagree during rollout, so observed support stays latched for this scope.
   const prioritySupported =
@@ -1921,9 +1922,9 @@ export function FactoryTicketBoard({
         : "Clear the Kind filter to sort by priority"
       : actions.needs || actions.owner !== undefined
         ? "Clear the Owner and Needs filters to sort by priority"
-      : group !== null
-        ? "Clear grouping to sort by priority"
-        : undefined;
+        : group !== null
+          ? "Clear grouping to sort by priority"
+          : undefined;
   const sort =
     prioritySupported && !priorityDisabledReason && chosenSort.scope === sortScope
       ? chosenSort.value
