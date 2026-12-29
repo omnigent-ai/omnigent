@@ -316,8 +316,8 @@ def test_an_unsandboxed_launch_allows_an_ancestor_of_the_workspace(
 def test_a_named_sandbox_refuses_an_ancestor_of_the_workspace(
     tmp_path: Path, cwd_from_workspace: str
 ) -> None:
-    # A sandboxed launch refuses an override that escapes the root (SEC-38877), so the root's
-    # .git never sits below a sandbox cwd on this path.
+    # A sandboxed launch refuses an override that escapes the root, so the root's .git never
+    # sits below a sandbox cwd on this path.
     workspace = tmp_path / "outer" / "ws"
     workspace.mkdir(parents=True)
     launches: list[dict[str, Any]] = []
