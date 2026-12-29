@@ -176,12 +176,15 @@ def manager_state(
         else None
     )
     payload: dict[str, Any] = binding
+    owned = task is not None and watcher_owned(SLACK, binding, task)
     # The binding in hand names the owner, so another account's task costs no document read.
-    if task is not None and watcher_owned(SLACK, binding, task):
+    # The view leaves out a pending operation's marker, which health reads from the document.
+    if owned or binding.get("manager_operation_pending"):
         saved = factory.beta.get_doc_after_gate(project.id, BINDING_KIND, binding["id"])
         if saved is None:
             return "needs_repair"
         payload = saved.payload
+    if task is not None and owned:
         binding["desired_state"] = payload.get(
             "desired_state", "paused" if task.state == "paused" else "active"
         )
