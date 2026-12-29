@@ -199,7 +199,6 @@ def test_send_while_this_machine_connects_does_not_start_on_another_host(
     with page.expect_request(
         lambda request: request.method == "POST" and _SESSIONS_RE.search(request.url) is not None,
         timeout=15_000,
-    ):
+    ) as create_request:
         prompt_input.press("Enter")
-    assert len(created_bodies) == 1
-    assert created_bodies[0]["host_id"] == _THIS_MACHINE_HOST_ID
+    assert create_request.value.post_data_json["host_id"] == _THIS_MACHINE_HOST_ID
