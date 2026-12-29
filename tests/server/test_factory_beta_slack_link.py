@@ -471,6 +471,14 @@ async def test_failed_watcher_repair_reason_is_private_and_clears_on_recovery(
     assert owner["manager_state"] == "active"
     assert owner["manager_task_id"] != original.id
     assert "manager_reason" not in owner
+    # Guards that a mismatched session is rejected before any permission read; outcome-only
+    # asserts can't see the order.
+    watcher = app.state.scheduled_task_store.get(owner["manager_task_id"])
+    app.state.factory.conversation_store.update_conversation(watcher.session_id, archived=True)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        archived = (await client.get(links)).json()["data"][0]
+    assert archived["manager_state"] == "needs_repair"
+    assert not any("session_permissions" in sql for sql in statements), statements
 
 
 @pytest.mark.asyncio
@@ -1591,6 +1599,31 @@ async def test_unknown_binding_never_authorizes_task_retirement(
     assert tasks.get(task.id) == task
     delivered, run = await _fire(app, task)
     assert delivered == [] and run.status == "skipped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "jira"])
+async def test_only_a_github_rule_watcher_is_skipped_without_a_pause(
+    make: Any, provider: str
+) -> None:
+    """A newer server's GitHub rule watcher, also shaped as a Slack manager's, is skipped, not
+    paused, after the same link read. Another provider's header still reads as a Slack manager
+    whose link is missing."""
+    app, _client, project, _binding, task = await _manager(make)
+    tasks = app.state.scheduled_task_store
+    rule = uuid.uuid4().hex
+    target = {"projectId": project, "bindingId": rule, "ruleId": rule}
+    header = {"source": "slack", "provider": provider, "factoryTarget": target}
+    prompt = f"<!-- omnigent-trigger v1 {json.dumps(header, separators=(',', ':'))} -->\nWatch"
+    task = tasks.update(task.id, prompt=prompt)
+    # Factory is on, and no Slack link has the rule's id.
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        delivered, run = await _fire(app, task)
+    assert delivered == [] and run.status == "skipped"
+    github = provider == "github"
+    assert tasks.get(task.id).state == ("active" if github else "paused")
+    # Both read the link the header names before the skip or the pause.
+    assert any(table.startswith("beta_factory_") for table in _factory_tables(statements))
 
 
 @pytest.mark.asyncio

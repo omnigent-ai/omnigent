@@ -10,9 +10,9 @@ import {
   resolveChatFilePath,
   useSessionTurnEndedAt,
   useWorkspaceServeable,
+  existenceParentDir,
   workspaceDirListingQuery,
   workspaceListingVerdict,
-  workspaceParentDirectory,
   type DirListingPage,
 } from "@/hooks/useWorkspaceChangedFiles";
 import {
@@ -128,7 +128,7 @@ export function useFileReference(
     queries: resolvedPaths.map((path, index) =>
       workspaceDirListingQuery(
         conversationId,
-        path === null ? null : workspaceParentDirectory(path),
+        path === null ? null : existenceParentDir(path),
         checking && (firstChanged < 0 || index < firstChanged),
         queryClient,
         runnerOnline,

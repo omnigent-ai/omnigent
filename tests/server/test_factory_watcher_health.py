@@ -10,8 +10,12 @@ import pytest
 
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.factory.beta.connection_rules import ConnectionRule
-from omnigent.factory.beta.slack_manager import manager_session_matches
-from omnigent.factory.beta.watcher_health import GrantObservation, WatcherHealth, watcher_health
+from omnigent.factory.beta.watcher_health import (
+    GrantObservation,
+    WatcherHealth,
+    manager_session_matches,
+    watcher_health,
+)
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.server.auth import RESERVED_USER_LOCAL

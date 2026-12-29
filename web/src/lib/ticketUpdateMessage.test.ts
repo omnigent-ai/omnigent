@@ -509,6 +509,20 @@ describe("router digests", () => {
     expect(parseTicketUpdateMessage(digest(lines))?.ticketIds).toEqual([ticketId, other]);
   });
   const digestCases = [
+    ...[
+      [0, 1],
+      [1, 2],
+      [2, 3],
+      [3, 4],
+      [4, 0],
+    ].map(([before, after]) => {
+      const names = ["none", "Urgent", "High", "Medium", "Low"];
+      return {
+        line: `- priority: ${names[before!]} → ${names[after!]}`,
+        kind: "updated",
+        payload: { changes: { priority: { before, after } } },
+      };
+    }),
     {
       line: "- stage: Building → Agent review",
       kind: "updated",
@@ -576,6 +590,7 @@ describe("router digests", () => {
     return {
       title: changes.title ?? payload.title,
       labels: changes.labels,
+      priority: changes.priority,
       stage: payload.stage,
       previousStage: payload.previous_stage,
     };

@@ -1205,6 +1205,80 @@ async function fetchDirEntriesTolerant(
   return { files, truncated: true };
 }
 
+// Existence rarely changes and is checked per cited path, so a parent listing is reused for 30s.
+const EXISTENCE_LISTING_STALE_MS = 30_000;
+
+/**
+ * The directory listed to check ``path``: "" (the workspace root) for a root-level file,
+ * and for an absolute path its parent with the leading slash kept ("/etc/hosts" → "/etc",
+ * "/foo" → "/") so the fetch routes via base=host.
+ */
+export function existenceParentDir(path: string): string {
+  if (path.startsWith("/")) return path.slice(0, path.lastIndexOf("/")) || "/";
+  return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+}
+
+/** The tolerant parent listing behind every existence check, cached per directory. */
+function existenceListingQuery(
+  queryClient: QueryClient,
+  conversationId: string,
+  parentDir: string,
+) {
+  // Distinct prefix from `useWorkspaceDirectory` ("workspace-dir") because this
+  // query tolerates 404 and that one throws — they must not share a cache
+  // entry with conflicting queryFns.
+  const queryKey = ["workspace-dir-listing", conversationId, parentDir];
+  return {
+    queryKey,
+    queryFn: async (): Promise<DirListingPage | null> => {
+      const listing = await fetchDirEntriesTolerant(conversationId, parentDir);
+      if (listing) return listing;
+      // An unavailable runner keeps the last listing's hits, so a verified file stays a
+      // link; marked truncated, its misses no longer prove absence.
+      const cached = queryClient.getQueryData<DirListingPage | null>(queryKey);
+      return cached ? { ...cached, truncated: true, fromCache: true } : null;
+    },
+  };
+}
+
+/** What the session's health reports, read where {@link useWorkspaceFileExists} would. */
+export interface WorkspaceAvailability {
+  /** {@link useWorkspaceServeable}: false only when nothing can serve the workspace. */
+  serveable: boolean | undefined;
+  /** {@link useSessionRunnerOnline}: undefined until health is known. */
+  runnerOnline: boolean | undefined;
+}
+
+/**
+ * Whether a parent listing shows ``path`` (workspace-relative or host-absolute) names an
+ * existing file, for checks made outside React. Shares {@link useWorkspaceFileExists}'s
+ * cache, so a path chat already verified costs no request; a failed listing is false.
+ * Nothing is requested while the workspace can't be served.
+ */
+export async function fetchWorkspaceFileExists(
+  queryClient: QueryClient,
+  conversationId: string,
+  path: string,
+  { serveable, runnerOnline }: WorkspaceAvailability,
+): Promise<boolean> {
+  if (serveable === false) return false;
+  let listing: DirListingPage | null;
+  try {
+    listing = await queryClient.fetchQuery({
+      ...existenceListingQuery(queryClient, conversationId, existenceParentDir(path)),
+      // A listing the runner couldn't give (none yet, or one kept from before) is
+      // checked again once the runner is back, and reused for the interval until then.
+      staleTime: (query) =>
+        (!query.state.data || query.state.data.fromCache) && runnerOnline === true
+          ? 0
+          : EXISTENCE_LISTING_STALE_MS,
+    });
+  } catch {
+    return false;
+  }
+  return listing?.files.some((entry) => entry.path === path && entry.type === "file") ?? false;
+}
+
 /** Result of {@link useWorkspaceFileExists}. */
 export interface WorkspaceFileExistence {
   /** True when the parent listing confirms `path` names an existing file. */
@@ -1256,7 +1330,7 @@ export function useWorkspaceFileExists(
   const runnerOnline = useSessionRunnerOnline(conversationId);
   const candidate = path && (trusted || looksLikeWorkspaceFilePath(path)) ? path : null;
   const queryClient = useQueryClient();
-  const parentDir = candidate ? workspaceParentDirectory(candidate) : null;
+  const parentDir = candidate ? existenceParentDir(candidate) : null;
   const query = useQuery(
     workspaceDirListingQuery(
       conversationId,
@@ -1273,20 +1347,7 @@ export function useWorkspaceFileExists(
   return { ...verdict, settled: query.isSuccess && verdict.settled };
 }
 
-/**
- * Parent directory of a workspace-relative or host-absolute path: "" (the
- * workspace root) for a root-level file, and a leading slash kept for an
- * absolute one ("/etc/hosts" → "/etc", "/foo" → "/") so it lists via base=host.
- */
-export function workspaceParentDirectory(path: string): string {
-  if (path.startsWith("/")) return path.slice(0, path.lastIndexOf("/")) || "/";
-  return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-}
-
-/**
- * Query for the bounded listing of `parentDir`, shared by every existence
- * check of a file in that directory through the React Query cache.
- */
+/** {@link existenceListingQuery} for a hook: enabled only with a session and directory. */
 export function workspaceDirListingQuery(
   conversationId: string | undefined,
   parentDir: string | null,
@@ -1294,25 +1355,13 @@ export function workspaceDirListingQuery(
   queryClient: QueryClient,
   runnerOnline: boolean | null | undefined,
 ) {
-  const queryKey = ["workspace-dir-listing", conversationId, parentDir] as const;
   return {
-    // Distinct prefix from `useWorkspaceDirectory` ("workspace-dir") because
-    // this query tolerates 404 and that one throws — they must not share a
-    // cache entry with conflicting queryFns.
-    queryKey,
-    queryFn: async (): Promise<DirListingPage | null> => {
-      const listing = await fetchDirEntriesTolerant(conversationId!, parentDir!);
-      if (listing) return listing;
-      // An unavailable runner keeps the last listing's hits, so a verified file stays a
-      // link; marked truncated, its misses no longer prove absence.
-      const cached = queryClient.getQueryData<DirListingPage | null>(queryKey);
-      return cached ? { ...cached, truncated: true, fromCache: true } : null;
-    },
+    ...existenceListingQuery(queryClient, conversationId ?? "", parentDir ?? ""),
     enabled: enabled && !!conversationId && parentDir !== null,
-    // 30s, as existence rarely changes and this fires per path span. A kept listing goes
-    // stale once the runner reports online and re-lists at the next natural trigger.
+    // A kept listing goes stale once the runner reports online and re-lists at the next
+    // natural trigger.
     staleTime: (query: Query<DirListingPage | null>) =>
-      query.state.data?.fromCache && runnerOnline === true ? 0 : 30_000,
+      query.state.data?.fromCache && runnerOnline === true ? 0 : EXISTENCE_LISTING_STALE_MS,
   };
 }
 

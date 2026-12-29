@@ -48,6 +48,7 @@ import {
   type TicketSignOffs,
 } from "@/lib/factoryApi";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { writeAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
@@ -90,6 +91,13 @@ const TICKET = `${PROJECT}/tickets/${TICKET_ID}`;
 const LINKS = `${PROJECT}/slack/links`;
 const CONNECTIONS = `${PROJECT}/factory/connections`;
 const OWNER = "owner@example.com";
+/** Reply settings a connection reads with before anyone saves them. */
+const REPLIES = {
+  allow_lead_reply: true,
+  ask_ticket_link: false,
+  post_as_bot: false,
+  post_as_bot_available: false,
+};
 const PERSON = "reader@example.com";
 const PR = "https://github.com/example/repo/pull/7";
 const INFO = {
@@ -208,6 +216,7 @@ function serve({
     shareConflict: null as string | null,
     runConflict: "This watcher is being repaired; retry when repair finishes.",
     refuseLinks: false,
+    refuseReplySettings: false,
     ruleRows: [] as ConnectionRule[],
     ruleQueries: [] as URLSearchParams[],
     ruleGate: null as Promise<void> | null,
@@ -222,6 +231,7 @@ function serve({
     claimedChannel: false,
     repairFails,
     ticket: newTicket(),
+    ticketReadGate: null as Promise<void> | null,
     signOffs: null as TicketSignOffs | null,
     stages: structuredClone(STAGES),
     roles: structuredClone(ROLES),
@@ -398,6 +408,21 @@ function serve({
         page(data, rows.length > data.length ? `cursor:${data[data.length - 1].id}` : null),
       );
     }
+    if (path.endsWith("/reply-settings") && method === "PUT") {
+      if (state.refuseReplySettings)
+        return json({ error: { code: "conflict", message: "Reply settings changed" } }, 409);
+      const row = [...state.links, ...state.ruleRows].find(
+        (current) => current.id === path.split("/").at(-2),
+      );
+      // The server stores Ask and Post as @omni off while Allow is off.
+      const allow = body.allow_lead_reply;
+      Object.assign(row!, {
+        allow_lead_reply: allow,
+        ask_ticket_link: allow && body.ask_ticket_link,
+        post_as_bot: allow && body.post_as_bot === true,
+      });
+      return json(row);
+    }
     if (path === `${PROJECT}/factory/stages` && method === "PUT") {
       state.stages = body.stages;
       return json({ stages: state.stages });
@@ -464,6 +489,12 @@ function serve({
         const { outputs, ...edit } = body as TicketEdit;
         Object.assign(state.ticket, edit);
         if (outputs) state.outputs.push(...outputs.map(({ url }) => ({ url })));
+      } else if (state.ticketReadGate) {
+        const gate = state.ticketReadGate;
+        state.ticketReadGate = null;
+        const snapshot = structuredClone(state.ticket);
+        await gate;
+        return json(snapshot);
       }
       return json(state.ticket);
     }
@@ -598,6 +629,7 @@ function serve({
           created_manager_task_id: "watcher-task",
           desired_state: "active",
           manager_state: "active",
+          ...REPLIES,
         };
         state.links.push(link);
         return json(link, 201);
@@ -673,13 +705,20 @@ function mount(
   };
 }
 
-function TicketView() {
+function TicketView({
+  canEdit = true,
+  activityPaused = false,
+}: {
+  canEdit?: boolean;
+  activityPaused?: boolean;
+}) {
   return (
     <FactoryTicketPanel
       projectId={PROJECT_ID}
       ticketId={TICKET_ID}
       stages={STAGES}
-      canEdit
+      canEdit={canEdit}
+      activityPaused={activityPaused}
       boardHref="/projects/Payments"
       expanded={false}
       onExpandedChange={() => undefined}
@@ -1350,6 +1389,14 @@ it.each([
       fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
     }
     expect(await within(dialog).findByText("#project-updates")).toBeVisible();
+    fireEvent.click(within(dialog).getByText("Connection details", { exact: true }));
+    expect(within(dialog).getByRole("checkbox", { name: "Allow Lead to reply" })).toBeChecked();
+    for (const checkbox of within(dialog).getAllByRole("checkbox"))
+      expect(checkbox).toHaveProperty("disabled", !owner);
+    // The reply group reads nothing beyond what the page already loads.
+    expect(new Set(server.requests.filter((request) => request.startsWith("GET ")))).toEqual(
+      new Set([`GET ${CONNECTIONS}`, `GET ${PROJECT}/factory`, `GET ${LINKS}`]),
+    );
     if (!owner) {
       expect(
         within(dialog).getAllByText("Connection settings are read-only for your project role."),
@@ -1723,6 +1770,421 @@ it.each([
     }
   },
 );
+
+describe("Ticket priority", () => {
+  it.each([
+    "selected card",
+    "panel content",
+    "page body",
+    "expanded panel",
+    "narrow layout",
+  ] as const)("opens priority from %s inside the real board", async (origin) => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const user = userEvent.setup();
+    if (origin === "narrow layout") {
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        matches: query.startsWith("(max-width:"),
+        addEventListener() {},
+        removeEventListener() {},
+      }));
+    }
+    mountBoard();
+    const card = await screen.findByRole("link", { name: server.ticket.title });
+    if (origin === "narrow layout") {
+      for (let tabs = 0; tabs < 100 && document.activeElement !== card; tabs++) {
+        // eslint-disable-next-line no-await-in-loop -- Each Tab waits for the preceding focus change.
+        await user.tab();
+      }
+      expect(card).toHaveFocus();
+      await user.keyboard("{Enter}");
+    } else {
+      await user.click(card);
+    }
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    await within(panel).findByRole("combobox", { name: "Priority" });
+    expect(panel.closest("[data-escape-owner]")).not.toBeNull();
+    expect(card).toHaveAttribute("aria-current", "true");
+    if (origin === "narrow layout") {
+      const aside = screen.getByRole("complementary", { name: "Ticket" });
+      expect(aside).toContainElement(panel);
+      expect(aside).toHaveAttribute("tabindex", "-1");
+      expect(aside).toHaveFocus();
+    } else {
+      expect(card).toHaveFocus();
+    }
+
+    if (origin === "panel content") {
+      await user.click(within(panel).getByText("Updated", { exact: true }));
+      expect(panel).toHaveFocus();
+    } else if (origin === "page body") {
+      card.blur();
+      expect(document.body).toHaveFocus();
+    } else if (origin === "expanded panel") {
+      await user.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+      expect(within(panel).getByRole("button", { name: "Restore ticket panel" })).toHaveFocus();
+    }
+
+    if (origin === "selected card") {
+      card.setAttribute("data-ticket-id", "another-ticket");
+      await user.keyboard("p");
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([]);
+      card.setAttribute("data-ticket-id", TICKET_ID);
+    }
+    await user.keyboard("p");
+    const listbox = await screen.findByRole("listbox");
+    expect(document.activeElement?.closest('[role="listbox"]')).toBe(listbox);
+    if (origin === "selected card") {
+      expect(card).not.toHaveAccessibleDescription(/Priority:/);
+      await user.click(screen.getByRole("option", { name: "High" }));
+      await waitFor(() =>
+        expect(within(panel).getByRole("combobox", { name: "Priority" })).toHaveTextContent("High"),
+      );
+      await waitFor(() => expect(card).toHaveAccessibleDescription(/Priority: High/));
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([expect.objectContaining({ body: { priority: 2 } })]);
+    }
+  });
+
+  it.each(["ticket popover", "board menu"] as const)(
+    "leaves P to an open %s even when focus returns to the page body",
+    async (surface) => {
+      const server = serve({ headerControls: true });
+      server.ticket.priority = 0;
+      const user = userEvent.setup();
+      mountBoard();
+      await user.click(await screen.findByRole("link", { name: server.ticket.title }));
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByRole("combobox", { name: "Priority" });
+      await user.click(
+        screen.getByRole("button", {
+          name: surface === "ticket popover" ? "Add or remove labels" : "Group tickets into lanes",
+        }),
+      );
+      const content =
+        surface === "ticket popover"
+          ? await screen.findByRole("textbox", { name: "Key" })
+          : await screen.findByRole("menu");
+      (document.activeElement as HTMLElement).blur();
+      expect(document.body).toHaveFocus();
+      await user.keyboard("p");
+      expect(content).toBeVisible();
+      expect(screen.queryByRole("listbox")).toBeNull();
+    },
+  );
+
+  it.each(["Stage", "Assignee"] as const)(
+    "leaves P to the open %s Select, including from the page body",
+    async (name) => {
+      const server = serve();
+      server.ticket.priority = 0;
+      mount(<TicketView />);
+      const priority = await screen.findByRole("combobox", { name: "Priority" });
+      await userEvent.click(screen.getByRole("combobox", { name }));
+      const listbox = await screen.findByRole("listbox");
+      expect(document.activeElement?.closest('[role="listbox"]')).toBe(listbox);
+      await userEvent.keyboard("p");
+      expect(listbox).toBeVisible();
+      (document.activeElement as HTMLElement).blur();
+      expect(document.body).toHaveFocus();
+      await userEvent.keyboard("p");
+      expect(listbox).toBeVisible();
+      expect(priority).toHaveAttribute("aria-expanded", "false");
+      expect(screen.getAllByRole("listbox")).toEqual([listbox]);
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([]);
+    },
+  );
+
+  it("leaves P to a generic sibling Escape owner beside the ticket", async () => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const user = userEvent.setup();
+    mountBoard();
+    const card = await screen.findByRole("link", { name: server.ticket.title });
+    await user.click(card);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    await within(panel).findByRole("combobox", { name: "Priority" });
+    const ticketAside = panel.closest("[data-escape-owner]")!;
+    // A synthetic sibling pins the defensive Escape-owner boundary.
+    const siblingAside = document.createElement("aside");
+    siblingAside.setAttribute("aria-label", "Sibling surface");
+    siblingAside.setAttribute("data-escape-owner", "");
+    ticketAside.parentElement!.appendChild(siblingAside);
+    expect(ticketAside).not.toContainElement(siblingAside);
+    expect(card).toHaveFocus();
+    await user.keyboard("p");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+    siblingAside.remove();
+  });
+
+  it.each(["input", "textarea"] as const)(
+    "types P in a focused panel %s without opening priority",
+    async (kind) => {
+      const server = serve();
+      server.ticket.priority = 0;
+      const user = userEvent.setup();
+      mountBoard();
+      await user.click(await screen.findByRole("link", { name: server.ticket.title }));
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByRole("combobox", { name: "Priority" });
+      if (kind === "input")
+        await user.click(within(panel).getByRole("button", { name: "Edit title" }));
+      const field = within(panel).getByRole<HTMLInputElement | HTMLTextAreaElement>("textbox", {
+        name: kind === "input" ? "Title" : "Comment",
+      });
+      expect(field.tagName.toLowerCase()).toBe(kind);
+      const before = field.value;
+      await user.click(field);
+      await user.keyboard("{End}p");
+      expect(field).toHaveFocus();
+      expect(field).toHaveValue(`${before}p`);
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([]);
+    },
+  );
+
+  it("returns focus to the trigger after Escape closes the picker without writing", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    mount(<TicketView />);
+    const trigger = await screen.findByRole("combobox", { name: "Priority" });
+    await userEvent.click(trigger);
+    const listbox = await screen.findByRole("listbox");
+    const focusedOption = document.activeElement;
+    expect(focusedOption?.closest('[role="listbox"]')).toBe(listbox);
+    await userEvent.keyboard("5");
+    expect(listbox).toBeVisible();
+    expect(focusedOption).toHaveFocus();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAccessibleName("Priority");
+    expect(trigger).toHaveTextContent("High");
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it.each([
+    [0, "No priority"],
+    [1, "Urgent"],
+    [2, "High"],
+    [3, "Medium"],
+    [4, "Low"],
+  ] as const)("saves numeric priority %s from the focused option once", async (priority, name) => {
+    const server = serve();
+    server.ticket.priority = priority === 0 ? 2 : 0;
+    const view = mount(<TicketView />);
+    const currentName = priority === 0 ? "High" : "No priority";
+    fireEvent.click(await screen.findByRole("combobox", { name: "Priority" }));
+    const listbox = await screen.findByRole("listbox");
+    expect(document.activeElement?.closest('[role="listbox"]')).toBe(listbox);
+    const rows = within(listbox).getAllByRole("option");
+    const names = ["No priority", "Urgent", "High", "Medium", "Low"];
+    expect(rows).toHaveLength(names.length);
+    for (const [index, label] of names.entries()) {
+      expect(rows[index]).toHaveAccessibleName(label);
+      expect(rows[index]).toHaveAttribute("aria-selected", String(label === currentName));
+      expect(rows[index]).toHaveAttribute("aria-keyshortcuts", String(index));
+    }
+    await userEvent.keyboard(String(priority));
+    const trigger = screen.getByRole("combobox", { name: "Priority" });
+    await waitFor(() => expect(trigger).toHaveTextContent(name));
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(server.ticket.priority).toBe(priority);
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual([
+      expect.objectContaining({ body: { priority } }),
+    ]);
+    expect(
+      view.client.getQueryData<Ticket>(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.priority,
+    ).toBe(priority);
+  });
+
+  it("keeps Select typeahead and arrow navigation without writing when the current level is re-picked", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    mount(<TicketView />);
+    const trigger = await screen.findByRole("combobox", { name: "Priority" });
+    await userEvent.click(trigger);
+    const high = await screen.findByRole("option", { name: "High" });
+    expect(high).toHaveFocus();
+    await userEvent.keyboard("l");
+    await waitFor(() => expect(screen.getByRole("option", { name: "Low" })).toHaveFocus());
+    await userEvent.keyboard("{ArrowUp}");
+    await waitFor(() => expect(screen.getByRole("option", { name: "Medium" })).toHaveFocus());
+    await userEvent.keyboard("2");
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveTextContent("High");
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+    await userEvent.click(trigger);
+    await userEvent.click(await screen.findByRole("option", { name: "High" }));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it("disables pending writes and keeps the saved value through refusals and refreshes", async () => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const view = mount(<TicketView />);
+    await screen.findByRole("combobox", { name: "Priority" });
+    fireEvent.keyDown(document.body, { key: "p" });
+    const urgent = await screen.findByRole("option", { name: "Urgent" });
+    server.refuseEdit = true;
+    fireEvent.click(urgent);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Edit refused");
+    expect(screen.getByRole("combobox", { name: "Priority" })).toBeVisible();
+    server.refuseEdit = false;
+    let release!: () => void;
+    server.editGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const trigger = screen.getByRole("combobox", { name: "Priority" });
+    fireEvent.click(trigger);
+    await screen.findByRole("listbox");
+    await userEvent.keyboard("1");
+    await waitFor(() => expect(trigger).toBeDisabled());
+    fireEvent.keyDown(document.body, { key: "p" });
+    await userEvent.keyboard("{Enter}");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.ticket.priority).toBe(0);
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual([
+      expect.objectContaining({ body: { priority: 1 } }),
+      expect.objectContaining({ body: { priority: 1 } }),
+    ]);
+    let releaseRefresh!: () => void;
+    server.ticketReadGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    release();
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    await waitFor(() => expect(trigger).not.toBeDisabled());
+    expect(server.ticket.priority).toBe(1);
+    expect(trigger).toHaveAccessibleName("Priority");
+    expect(trigger).toHaveTextContent("No priority");
+    await userEvent.click(trigger);
+    await screen.findByRole("listbox");
+    await userEvent.keyboard("2");
+    await waitFor(() => expect(server.ticket.priority).toBe(2));
+    releaseRefresh();
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(screen.getByRole("combobox", { name: "Priority" })).toHaveTextContent("High");
+    expect(
+      view.client.getQueryData<Ticket>(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.priority,
+    ).toBe(2);
+  });
+
+  it("hides an unknown priority in the panel and ignores its shortcut", async () => {
+    const priority = 5;
+    const server = serve();
+    server.ticket.priority = priority;
+    mount(<TicketView />);
+    const panel = await screen.findByRole("region", { name: server.ticket.title });
+    expect(within(panel).queryByText("Priority")).toBeNull();
+    expect(within(panel).queryByRole("combobox", { name: "Priority" })).toBeNull();
+    fireEvent.keyDown(document.body, { key: "p" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.ticket.priority).toBe(priority);
+  });
+
+  it("announces priority once for readers", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    server.permissionLevel = LEVEL_READ;
+    const user = userEvent.setup();
+    mountBoard();
+    const card = await screen.findByRole("link", { name: server.ticket.title });
+    await user.click(card);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    const chip = await within(panel).findByText("High");
+    expect(chip).toBeVisible();
+    expect(chip.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    expect(within(chip).queryByRole("img")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Priority" })).toBeNull();
+    expect(card).toHaveAttribute("aria-current", "true");
+    expect(card).toHaveFocus();
+    await user.keyboard("p");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it("hides the priority chip and shortcut for older servers", async () => {
+    const server = serve();
+    delete server.ticket.priority;
+    mount(<TicketView />);
+    const panel = await screen.findByRole("region", { name: server.ticket.title });
+    expect(within(panel).queryByText("Priority")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Priority" })).toBeNull();
+    fireEvent.keyDown(document.body, { key: "p" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("keeps the picker closed when ticket activity resumes", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    let setPaused!: (paused: boolean) => void;
+    function PausableTicket() {
+      const [paused, updatePaused] = useState(false);
+      setPaused = updatePaused;
+      return <TicketView activityPaused={paused} />;
+    }
+    mount(<PausableTicket />);
+    fireEvent.click(await screen.findByRole("combobox", { name: "Priority" }));
+    await screen.findByRole("listbox");
+    act(() => setPaused(true));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.getByRole("combobox", { name: "Priority" })).toBeDisabled();
+    act(() => setPaused(false));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.click(screen.getByRole("combobox", { name: "Priority" }));
+    expect(await screen.findByRole("listbox")).toBeVisible();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it("ignores modifiers, repeats and composition and removes the shortcut on unmount", async () => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const view = mount(<TicketView />);
+    await screen.findByRole("combobox", { name: "Priority" });
+    const panel = screen.getByTestId("factory-ticket-panel");
+    for (const props of [
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+      { shiftKey: true },
+      { repeat: true },
+      { isComposing: true },
+      { keyCode: 229 },
+    ]) {
+      fireEvent.keyDown(panel, { key: "p", ...props });
+      expect(screen.queryByRole("listbox")).toBeNull();
+    }
+    view.unmount();
+    expect(fireEvent.keyDown(document.body, { key: "p" })).toBe(true);
+  });
+});
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
   const server = serve();
@@ -3438,6 +3900,54 @@ it.each<{ levels?: FactoryShareLevel[]; owner: boolean; checkLayout?: boolean }>
   },
 );
 
+// The board link is rebased, and an embedding host's transform builds the URL.
+it.each([
+  {
+    host: "standalone",
+    transform: undefined,
+    expected: `${window.location.origin}/workspace/omni/projects/Payments?projectId=${PROJECT_ID}`,
+  },
+  {
+    host: "an embedding host",
+    transform: (path: string) => `https://host.example.com/embed#${path}`,
+    expected: `https://host.example.com/embed#/workspace/omni/projects/Payments?projectId=${PROJECT_ID}`,
+  },
+])("copies the board link from the share dialog ($host)", async ({ transform, expected }) => {
+  serve();
+  setOmnigentHostConfig({ transformShareLink: transform });
+  await resolveIdentity();
+  mount(
+    <RoutingProvider value={basenamedRouting("/workspace/omni")}>
+      <ShareOpener />
+    </RoutingProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Share" }));
+  const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
+  const copy = within(dialog).getByRole("button", { name: "Copy link" });
+  expect(copy.closest('[data-slot="dialog-footer"]')).toHaveClass("sm:justify-start");
+
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const setClipboard = (value: unknown) =>
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  try {
+    setClipboard(undefined);
+    Object.defineProperty(document, "execCommand", { configurable: true, value: () => false });
+    fireEvent.click(copy);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Couldn’t copy the link.");
+
+    setClipboard({ writeText });
+    fireEvent.click(copy);
+    expect(await within(dialog).findByRole("button", { name: "Copied" })).toBeInTheDocument();
+  } finally {
+    delete (document as { execCommand?: unknown }).execCommand;
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+  }
+  expect(writeText).toHaveBeenCalledWith(expected);
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+});
+
 // A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
 it("keeps pending sharing open until its error is visible", async () => {
   const server = serve();
@@ -3795,8 +4305,88 @@ function slackLink(id: string, channelId: string, name: string | null): SlackLin
     channel_name: name,
     linked_by: "owner@example.com",
     linked_at: 1,
+    ...REPLIES,
   };
 }
+
+// The owner's save sends the boxes as set; the page then shows the server's reply, or its last
+// values when the save is refused.
+it("saves Slack reply settings and shows what the server stored", async () => {
+  const server = serve({
+    links: [
+      {
+        ...slackLink("channel-link", "C0123ABCD", "project-updates"),
+        manager_state: "active",
+        ask_ticket_link: true,
+        post_as_bot: true,
+        post_as_bot_available: true,
+      },
+    ],
+  });
+  mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+  const settings = await openSlackConnections();
+  fireEvent.click(await within(settings).findByText("Connection details", { exact: true }));
+  const box = (name: string) => within(settings).getByRole("checkbox", { name });
+  const save = () =>
+    fireEvent.click(
+      within(settings).getByRole("button", { name: "Save reply settings for #project-updates" }),
+    );
+  server.refuseReplySettings = true;
+  fireEvent.click(box("Allow Lead to reply"));
+  save();
+  expect(await within(settings).findByRole("alert")).toHaveTextContent(
+    "Not saved: Reply settings changed",
+  );
+  expect(box("Allow Lead to reply")).toBeChecked();
+  server.refuseReplySettings = false;
+  fireEvent.click(box("Allow Lead to reply"));
+  for (const name of ["Ask Lead to post link to Factory ticket", "Post as @omni"]) {
+    expect(box(name)).toBeDisabled();
+    expect(box(name)).toBeChecked();
+  }
+  save();
+  await waitFor(() => expect(box("Post as @omni")).not.toBeChecked());
+  expect(box("Ask Lead to post link to Factory ticket")).not.toBeChecked();
+  expect(box("Allow Lead to reply")).not.toBeChecked();
+  expect(within(settings).queryByRole("alert")).toBeNull();
+  const sent = { allow_lead_reply: false, ask_ticket_link: true, post_as_bot: true };
+  expect(server.calls.filter((call) => call.method === "PUT")).toEqual([
+    expect.objectContaining({ path: `${LINKS}/channel-link/reply-settings`, body: sent }),
+    expect.objectContaining({ path: `${LINKS}/channel-link/reply-settings`, body: sent }),
+  ]);
+  expect(server.linkQueries).toHaveLength(1);
+});
+
+it("hides reply settings when an older server omits them", async () => {
+  const link = slackLink("channel-link", "C0123ABCD", "project-updates");
+  const rule = connectionRule("jira");
+  for (const row of [link, rule]) {
+    for (const key of ["allow_lead_reply", "ask_ticket_link", "post_as_bot"]) {
+      Reflect.deleteProperty(row, key);
+    }
+  }
+  const server = serve({ links: [link] });
+  server.ruleRows = [rule];
+  mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+  const slack = await openSlackConnections();
+  fireEvent.click(await within(slack).findByText("Connection details", { exact: true }));
+  expect(within(slack).queryByRole("group", { name: "Lead replies" })).toBeNull();
+  expect(within(slack).queryByRole("button", { name: /Save reply settings/ })).toBeNull();
+  fireEvent.keyDown(screen.getByRole("dialog", { name: "Connections · Slack" }), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  fireEvent.click(
+    await within(await screen.findByRole("region", { name: "Jira" })).findByRole("button", {
+      name: "Open",
+    }),
+  );
+  const jira = await screen.findByRole("dialog", { name: "Connections · Jira" });
+  await within(jira).findByText(rule.source_label);
+  fireEvent.click(within(jira).getByText("Connection details", { exact: true }));
+  expect(within(jira).queryByRole("group", { name: "Lead replies" })).toBeNull();
+  expect(within(jira).queryByRole("button", { name: /Save reply settings/ })).toBeNull();
+  expect(server.calls.filter((call) => call.method === "PUT")).toEqual([]);
+});
 
 // A failed provision must remain repairable without losing an accepted Pause.
 it("repairs failed provisioning without losing Pause", async () => {
@@ -4276,6 +4866,7 @@ function connectionRule(
     health: { state: action === "delivery_recovery" ? "lead_not_started" : "needs_repair" },
     events: ["pr_opened", "updated"],
     can_manage: false as const,
+    ...REPLIES,
   };
   return owner
     ? {
@@ -4294,6 +4885,7 @@ it.each(
   const server = serve();
   server.permissionLevel = owner ? LEVEL_MANAGE : LEVEL_READ;
   const rule = connectionRule(provider, owner);
+  rule.ask_ticket_link = true;
   const healthy = connectionRule(provider, owner, "healthy");
   healthy.health = healthy.can_manage ? { state: "healthy", action: null } : { state: "healthy" };
   healthy.desired_state = "active";
@@ -4360,14 +4952,41 @@ it.each(
       "href",
       provider === "github" ? "/settings/integrations" : "/settings/mcp",
     );
+  // Each rule shares Slack's reply group; the browser sends the boxes exactly as set.
+  expect(row.getByText("Events: PR opened, Updated")).not.toBeVisible();
+  fireEvent.click(row.getByText("Connection details", { exact: true }));
+  const box = (label: string) => row.getByRole("checkbox", { name: label });
+  const ask = "Ask Lead to post link to Factory ticket";
+  expect(box("Allow Lead to reply")).toBeChecked();
+  expect(box(ask)).toBeChecked();
+  expect(row.queryByRole("checkbox", { name: "Post as @omni" })).toBeNull();
+  if (owner) {
+    fireEvent.click(box("Allow Lead to reply"));
+    expect(box(ask)).toBeDisabled();
+    expect(box(ask)).toBeChecked();
+    fireEvent.click(
+      row.getByRole("button", { name: `Save reply settings for ${rule.source_label}` }),
+    );
+    await waitFor(() => expect(box(ask)).not.toBeChecked());
+    expect(box("Allow Lead to reply")).not.toBeChecked();
+    expect(server.calls.filter((call) => call.method === "PUT")).toMatchObject([
+      {
+        path: `${PROJECT}/connections/rules/${rule.id}/reply-settings`,
+        body: { allow_lead_reply: false, ask_ticket_link: true },
+      },
+    ]);
+    expect(Object.keys(server.calls.at(-1)!.body as object)).toHaveLength(2);
+    expect(server.ruleQueries).toHaveLength(1);
+  } else {
+    for (const checkbox of row.getAllByRole("checkbox")) expect(checkbox).toBeDisabled();
+    expect(row.queryByRole("button", { name: /Save reply settings/ })).toBeNull();
+  }
   // Row states, disclosure and refresh rules are shared; Jira covers them once.
   if (provider !== "jira") return;
   expect(within(connectionPage).queryByText(/Connect a host/)).toBeNull();
   expect(row.getByText("Paused · Needs repair")).toBeVisible();
   expect(within(connectionPage).getByText("Active")).toBeVisible();
   expect(within(connectionPage).getByText("Paused", { exact: true })).toBeVisible();
-  expect(row.getByText("Events: PR opened, Updated")).not.toBeVisible();
-  fireEvent.click(row.getByText("Connection details", { exact: true }));
   expect(row.getByText("Events: PR opened, Updated")).toBeVisible();
   expect(row.queryByText(/Destination/)).toBeNull();
   if (owner) {
