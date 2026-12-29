@@ -2361,6 +2361,28 @@ class ConversationStore(ABC):
             self.set_labels(conversation_id, {key: value})
         return True
 
+    def set_label_unless_set(self, conversation_id: str, key: str, value: str) -> str | None:
+        """
+        Set one label on an existing conversation only while it has none.
+
+        This default reads then writes, which is enough for stores without concurrent
+        writers; SQL stores override it with one transaction holding the conversation.
+
+        :param conversation_id: The conversation to update.
+        :param key: The label key, e.g. ``"omnigent.chrome_browser.desktop_device"``.
+        :param value: The value to set.
+        :returns: ``None`` when it was set; else the value the label already held.
+        :raises ConversationNotFoundError: If the conversation doesn't exist.
+        """
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None:
+            raise ConversationNotFoundError(conversation_id)
+        current = conversation.labels.get(key)
+        if current is not None:
+            return current
+        self.set_labels(conversation_id, {key: value}, require_conversation=True)
+        return None
+
     def arm_loop(self, conversation_id: str, timer_id: str) -> str | None:
         """Record a loop and return the previous timer ID. Concurrent stores must serialize
         this change with supersession and stop on the same source.

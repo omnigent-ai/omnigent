@@ -134,7 +134,7 @@ async def _bind(client: httpx.AsyncClient, session: str, device_id: str | None) 
         _binding_path(session), json={"device_id": device_id}, headers=_OWNER
     )
     assert response.status_code == 200, response.text
-    assert response.json()["device_id"] == device_id
+    assert response.json() == {"device_id": device_id}
 
 
 async def _park(
@@ -1020,10 +1020,14 @@ async def test_a_mac_chrome_claim_for_a_finished_action_takes_no_lease(
 
 
 async def _bind_if_unbound(
-    client: httpx.AsyncClient, session: str, device_id: str
+    client: httpx.AsyncClient,
+    session: str,
+    device_id: str,
+    *,
+    headers: dict[str, str] = _OWNER,
 ) -> httpx.Response:
-    return await client.put(
-        _binding_path(session), json={"device_id": device_id, "if_unbound": True}, headers=_OWNER
+    return await client.post(
+        f"{_binding_path(session)}/bind_if_unbound", json={"device_id": device_id}, headers=headers
     )
 
 
@@ -1040,16 +1044,41 @@ async def test_bind_if_unbound_binds_an_unbound_session_and_names_its_generation
     assert label == f"device-1#{body['generation']}"
 
 
-@pytest.mark.parametrize("bound_to", ["device-2", "device-1"])
-async def test_bind_if_unbound_never_takes_a_bound_session(
-    auth_client: httpx.AsyncClient, session_id: str, db_uri: str, bound_to: str
+async def test_bind_if_unbound_never_takes_a_session_bound_to_another_device(
+    auth_client: httpx.AsyncClient, session_id: str, db_uri: str
 ) -> None:
-    await _bind(auth_client, session_id, bound_to)
+    await _bind(auth_client, session_id, "device-2")
     store = SqlAlchemyConversationStore(db_uri)
     before = store.get_labels(session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,))
     response = await _bind_if_unbound(auth_client, session_id, "device-1")
     assert response.status_code == 409, response.text
     assert store.get_labels(session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)) == before
+
+
+async def test_bind_if_unbound_answers_the_same_devices_binding_as_it_is(
+    auth_client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    # Another window on the same Mac bound it first, from its Chrome tab.
+    await _bind(auth_client, session_id, "device-1")
+    store = SqlAlchemyConversationStore(db_uri)
+    before = store.get_labels(session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,))
+    response = await _bind_if_unbound(auth_client, session_id, "device-1")
+    assert response.status_code == 200, response.text
+    assert store.get_labels(session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)) == before
+    assert response.json() == {
+        "device_id": "device-1",
+        "generation": before[CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY].partition("#")[2],
+    }
+
+
+async def test_the_plain_binding_put_still_moves_a_bound_session(
+    auth_client: httpx.AsyncClient, session_id: str
+) -> None:
+    # "Use this Mac's Chrome instead": the user's own choice, unconditional as before.
+    await _bind(auth_client, session_id, "device-2")
+    await _bind(auth_client, session_id, "device-1")
+    read = await auth_client.get(_binding_path(session_id), headers=_OWNER)
+    assert read.json() == {"device_id": "device-1"}
 
 
 async def test_only_one_of_two_racing_binds_if_unbound_wins(
@@ -1065,18 +1094,79 @@ async def test_only_one_of_two_racing_binds_if_unbound_wins(
     assert read.json() == {"device_id": winner}
 
 
+@pytest.mark.parametrize(("headers", "status"), [(_EDITOR, 403), (_ADMIN, 403), (_STRANGER, 404)])
 async def test_bind_if_unbound_is_the_owners_alone(
-    auth_client: httpx.AsyncClient, session_id: str, db_uri: str
+    auth_client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+    headers: dict[str, str],
+    status: int,
 ) -> None:
     _share(db_uri, session_id)
-    response = await auth_client.put(
-        _binding_path(session_id),
-        json={"device_id": "device-1", "if_unbound": True},
-        headers=_EDITOR,
-    )
-    assert response.status_code == 403
+    response = await _bind_if_unbound(auth_client, session_id, "device-1", headers=headers)
+    assert response.status_code == status
     read = await auth_client.get(_binding_path(session_id), headers=_OWNER)
     assert read.json() == {"device_id": None}
+
+
+async def test_bind_if_unbound_racing_a_session_delete_answers_404_and_leaves_no_label(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes import chrome_browser_desktop
+
+    is_session_owner = chrome_browser_desktop.is_session_owner
+
+    def then_deleted(*args: Any, **kwargs: Any) -> bool:
+        owner = is_session_owner(*args, **kwargs)
+        # Deleted between the owner check and the conditional write, in the route's worker
+        # thread, which has no event loop of its own.
+        asyncio.run(SqlAlchemyConversationStore(db_uri).delete_conversation(session_id))
+        return owner
+
+    monkeypatch.setattr(chrome_browser_desktop, "is_session_owner", then_deleted)
+    response = await _bind_if_unbound(auth_client, session_id, "device-1")
+
+    assert response.status_code == 404, response.text
+    labels = SqlAlchemyConversationStore(db_uri).get_labels(
+        session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)
+    )
+    assert labels == {}
+
+
+@pytest.mark.parametrize("who", ["editor", "admin"])
+async def test_a_refused_promotion_doesnt_mark_the_session_as_others_input(
+    auth_client: httpx.AsyncClient,
+    held_unbound_action: tuple[str, dict[str, Any], str, asyncio.Task[httpx.Response]],
+    db_uri: str,
+    who: str,
+) -> None:
+    from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
+
+    session, event, token, _request = held_unbound_action
+    bound = (await _bind_if_unbound(auth_client, session, "device-1")).json()
+    if who == "editor":
+        _share(db_uri, session)
+    refused = await _promote(
+        auth_client,
+        session,
+        event["action_id"],
+        claim_token=token,
+        generation=bound["generation"],
+        headers=_EDITOR if who == "editor" else _ADMIN,
+    )
+    assert refused["promoted"] is False
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.get_labels(session, (FOREIGN_INPUT_LABEL_KEY,)) == {}
+    # Unshared again, the owner's own promotion still goes through.
+    if who == "editor":
+        SqlAlchemyPermissionStore(db_uri).revoke(_EDITOR["X-Forwarded-Email"], session)
+    promoted = await _promote(
+        auth_client, session, event["action_id"], claim_token=token, generation=bound["generation"]
+    )
+    assert promoted == {"promoted": True}
 
 
 @pytest_asyncio.fixture()

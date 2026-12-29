@@ -145,12 +145,19 @@ let available: ReturnType<typeof vi.fn<() => Promise<{ ok: boolean; reason?: str
 async function serverFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const request = input instanceof Request ? input : null;
   const url = new URL(request?.url ?? String(input), window.location.href);
-  if (url.pathname !== BINDING) return network.fetch(input, init);
-  if ((init?.method ?? request?.method ?? "GET") === "PUT") {
+  const conditional = url.pathname === `${BINDING}/bind_if_unbound`;
+  if (url.pathname !== BINDING && !conditional) return network.fetch(input, init);
+  if (conditional || (init?.method ?? request?.method ?? "GET") === "PUT") {
     const body = init?.body ?? (request ? await request.text() : "{}");
-    server.device = (JSON.parse(String(body)) as { device_id: string | null }).device_id;
+    const device = (JSON.parse(String(body)) as { device_id: string | null }).device_id;
+    if (conditional && server.device !== null && server.device !== device) {
+      return new Response("{}", { status: 409 });
+    }
+    server.device = device;
     server.puts.push(server.device);
-    return new Response("{}", { status: 200 });
+    return new Response(JSON.stringify({ device_id: device, generation: "g1" }), {
+      status: 200,
+    });
   }
   server.reads += 1;
   if (server.readStatus !== 200) return new Response("{}", { status: server.readStatus });

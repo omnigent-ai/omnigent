@@ -68,22 +68,25 @@ function bindingServer() {
     puts: [] as (string | null)[],
     /** Runs as a PUT arrives, before it applies: another Mac binding meanwhile, say. */
     beforePut: null as (() => void) | null,
+    /** A server from before the conditional bind: its route answers 404. */
+    oldServer: false,
   };
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = input instanceof Request ? input : null;
     const url = new URL(request?.url ?? String(input), window.location.href);
     const method = init?.method ?? request?.method ?? "GET";
-    if (url.pathname !== BINDING) return new Response("{}", { status: 404 });
-    if (method === "PUT") {
+    const conditional = url.pathname === `${BINDING}/bind_if_unbound`;
+    if (url.pathname !== BINDING && !conditional) return new Response("{}", { status: 404 });
+    if (conditional && server.oldServer) return new Response("{}", { status: 404 });
+    if (method === "PUT" || conditional) {
       const body = init?.body ?? (request ? await request.text() : "{}");
-      const { device_id: device, if_unbound: ifUnbound } = JSON.parse(String(body)) as {
-        device_id: string | null;
-        if_unbound?: boolean;
-      };
+      const { device_id: device } = JSON.parse(String(body)) as { device_id: string | null };
       server.puts.push(device);
       server.beforePut?.();
       if (server.putStatus !== 200) return new Response("{}", { status: server.putStatus });
-      if (ifUnbound && server.device !== null) return new Response("{}", { status: 409 });
+      if (conditional && server.device !== null && server.device !== device) {
+        return new Response("{}", { status: 409 });
+      }
       server.device = device;
       return new Response(JSON.stringify({ device_id: device, generation: "g1" }), {
         status: 200,
@@ -146,6 +149,16 @@ describe("chooseMacChrome", () => {
       kind: "elsewhere",
       canTakeOver: true,
     });
+  });
+
+  it("binds as before on a server without the conditional bind", async () => {
+    const bridge = desktop();
+    server.oldServer = true;
+    expect(await chooseMacChrome({ sessionId: "conv_1", bridge, readOnly: false })).toEqual({
+      kind: "mac",
+      bind: true,
+    });
+    expect(server.device).toBe(THIS_MAC);
   });
 
   it("checks this Mac can run Chrome before binding", async () => {

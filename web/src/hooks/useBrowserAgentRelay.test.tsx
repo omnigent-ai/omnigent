@@ -1499,7 +1499,15 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     refuse,
     putStatus = 200,
     putHangs = false,
-  }: { refuse?: string; putStatus?: number; putHangs?: boolean } = {}) {
+    oldServer = false,
+    promoteHangs = false,
+  }: {
+    refuse?: string;
+    putStatus?: number;
+    putHangs?: boolean;
+    oldServer?: boolean;
+    promoteHangs?: boolean;
+  } = {}) {
     const server = {
       binding: null as { device: string; generation: string } | null,
       generations: 0,
@@ -1515,25 +1523,28 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
         if (url.includes("/action_claim/")) {
           return jsonResponse({ claimed: true, claim_token: "tok_embedded" });
         }
-        if (url.endsWith("/chrome_browser/desktop")) {
-          if (init?.method === "PUT") {
-            if (putHangs) return new Promise(() => {});
-            if (putStatus !== 200) return statusResponse(putStatus);
-            const body = JSON.parse(init.body ?? "{}") as {
-              device_id: string;
-              if_unbound?: boolean;
-            };
-            if (body.if_unbound && server.binding !== null) return statusResponse(409);
-            server.bind(body.device_id);
-            return statusResponse(200, {
-              device_id: body.device_id,
-              generation: server.binding?.generation,
-            });
+        if (url.endsWith("/chrome_browser/desktop/bind_if_unbound")) {
+          if (oldServer) return statusResponse(404);
+          if (putHangs) return new Promise(() => {});
+          if (putStatus !== 200) return statusResponse(putStatus);
+          const body = JSON.parse(init?.body ?? "{}") as { device_id: string };
+          if (server.binding !== null && server.binding.device !== body.device_id) {
+            return statusResponse(409);
           }
+          if (server.binding === null) server.bind(body.device_id);
+          return statusResponse(200, {
+            device_id: body.device_id,
+            generation: server.binding?.generation,
+          });
+        }
+        if (url.endsWith("/chrome_browser/desktop")) {
+          // The plain PUT moves a bound session: the desktop never sends it on its own.
+          if (init?.method === "PUT") throw new Error("unexpected unconditional bind");
           return jsonResponse({ device_id: server.binding?.device ?? null });
         }
         if (url.includes("/action_promote/")) {
           server.beforePromote?.();
+          if (promoteHangs) return new Promise(() => {});
           const body = JSON.parse(init?.body ?? "{}") as Record<string, string>;
           server.promotions.push(body);
           const refused =
@@ -1555,7 +1566,7 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
 
   const bindingPuts = () =>
     authenticatedFetch.mock.calls
-      .filter((c) => (c[1] as { method?: string })?.method === "PUT")
+      .filter((c) => String(c[0]).endsWith("/bind_if_unbound"))
       .map((c) => JSON.parse((c[1] as { body: string }).body) as unknown);
 
   const callOrder = (url: string) =>
@@ -1584,7 +1595,7 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     expect(callOrder("/action_claim/")).toBeLessThan(
       macChrome.consent.mock.invocationCallOrder[ask],
     );
-    expect(bindingPuts()).toEqual([{ device_id: DEVICE, if_unbound: true }]);
+    expect(bindingPuts()).toEqual([{ device_id: DEVICE }]);
     // The same lease, promoted under that bind, after the session's host lookup and before
     // anything runs.
     expect(server.promotions).toEqual([
@@ -1648,17 +1659,21 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     { refuse: "shared", why: /only a session its owner doesn't share/ },
     { refuse: "turned_off", why: /has the Mac's Chrome turned off/ },
     { refuse: "not_owner", why: /only the session's owner's desktop/ },
-    { refuse: "expired", why: /didn't allow it \(expired\)/ },
   ])(
     "runs an allowed first action embedded, saying why, when the server refuses its promotion ($refuse)",
     async ({ refuse, why }) => {
       const session = `conv_offer_refused_${refuse}`;
       const { bridge, macChrome } = installMacChrome(null);
       const server = unboundServer({ refuse });
+      const heard: string[] = [];
+      const stop = onMacChromeAction((_session, action) => heard.push(action));
       await runAction(
         macEvent("navigate", { url: "https://example.com" }, null, `baction_${refuse}`),
         { source: session },
       );
+      stop();
+      // The Chrome tab is shown only for a run there.
+      expect(heard).toEqual([]);
       expect(server.promotions).toHaveLength(1);
       expect(macChrome.agent).not.toHaveBeenCalled();
       expect(bridge.browserOpenOrNavigate).toHaveBeenCalledTimes(1);
@@ -1671,6 +1686,167 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
       expect(result.notice).toMatch(why);
     },
   );
+
+  it.each(["expired", "wrong_token"])(
+    "runs nothing when the promotion says the lease is gone (%s)",
+    async (refuse) => {
+      const session = `conv_offer_lease_${refuse}`;
+      const { bridge, macChrome } = installMacChrome(null);
+      unboundServer({ refuse });
+      await runAction(
+        macEvent("navigate", { url: "https://example.com" }, null, `baction_lease_${refuse}`),
+        { source: session },
+      );
+      expect(macChrome.agent).not.toHaveBeenCalled();
+      expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+      expect(postedResult().result).toEqual({ ok: false, error: AGENT_ACTION_EXPIRED_ERROR });
+    },
+  );
+
+  it("runs nothing when the relay goes away while the promotion is refused", async () => {
+    const session = "conv_offer_gone_during_promote";
+    const { bridge, macChrome } = installMacChrome(null);
+    const server = unboundServer({ refuse: "shared" });
+    const hook = renderRelay();
+    server.beforePromote = () => hook.unmount();
+    emitBrowserActionRequest(
+      macEvent("navigate", { url: "https://example.com" }, null, "baction_gone"),
+      session,
+    );
+    await vi.waitFor(() =>
+      expect(postedResult().result).toEqual({
+        ok: false,
+        error: "browser relay context changed",
+      }),
+    );
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+  });
+
+  it("runs no advanced action when the switch goes off while the promotion is asked", async () => {
+    writeBrowserAgentToolsEnabled(true);
+    const session = "conv_offer_switch_off_during_promote";
+    const { macChrome } = installMacChrome(null);
+    getSessionSlim.mockImplementation(async (id: string) => ({
+      id,
+      hostId: null,
+      parentSessionId: null,
+      labels: { "omnigent.browser_agent_tools": "on" },
+    }));
+    const server = unboundServer();
+    server.beforePromote = () => writeBrowserAgentToolsEnabled(false);
+    try {
+      await runAction(macEvent("hover", { ref: 1 }, null, "baction_switch_promote"), {
+        source: session,
+      });
+    } finally {
+      writeBrowserAgentToolsEnabled(true);
+    }
+    expect(server.promotions).toHaveLength(1);
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect((postedResult().result as { error?: string }).error).toContain(
+      "browser_hover is turned off",
+    );
+  });
+
+  it("runs embedded, with time left, when the promotion doesn't answer", async () => {
+    const session = "conv_offer_promote_hangs";
+    const { bridge, macChrome } = installMacChrome(null);
+    const realNow = Date.now;
+    const server = unboundServer({ promoteHangs: true });
+    server.beforePromote = () => {
+      // The promotion stalls with the action's time running down.
+      const late = realNow() + 24_000;
+      Date.now = () => late;
+    };
+    try {
+      await runAction(
+        macEvent("navigate", { url: "https://example.com" }, null, "baction_promote_hangs"),
+        { source: session },
+      );
+    } finally {
+      Date.now = realNow;
+    }
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalledTimes(1);
+    const { result } = postedResult() as { result: { ok: boolean; notice?: string } };
+    expect(result.ok).toBe(true);
+    expect(result.notice).toMatch(/the server didn't answer in time/);
+  });
+
+  it("doesn't say the dialog is open when the checks before it are slow", async () => {
+    const session = "conv_offer_slow_preflight";
+    const { bridge, macChrome } = installMacChrome(null);
+    const realNow = Date.now;
+    macChrome.consent.mockImplementation(async (_session: string, op: string) => {
+      if (op !== "get") return true;
+      // By the checks, the action's time is nearly out.
+      const late = realNow() + 27_000;
+      Date.now = () => late;
+      return null;
+    });
+    const serve = (unboundServer(), authenticatedFetch.getMockImplementation()!);
+    authenticatedFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      // The owner's binding read, before any dialog, stalls.
+      if (url.endsWith("/chrome_browser/desktop") && !init?.method) return new Promise(() => {});
+      return serve(url, init);
+    });
+    try {
+      await runAction(
+        macEvent("navigate", { url: "https://example.com" }, null, "baction_slow_preflight"),
+        { source: session },
+      );
+    } finally {
+      Date.now = realNow;
+    }
+    expect(macChrome.consent).not.toHaveBeenCalledWith(session, "ask");
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    const { result } = postedResult() as { result: { error?: string; notice?: string } };
+    expect(result.error).not.toBe(MAC_CHROME_CONSENT_PENDING_ERROR);
+    expect(result.notice).toMatch(/checking whether it may run there took too long/);
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("never binds unconditionally on a server without the conditional bind", async () => {
+    const session = "conv_offer_old_server";
+    const { bridge, macChrome } = installMacChrome(null);
+    const server = unboundServer({ oldServer: true });
+    await runAction(
+      macEvent("navigate", { url: "https://example.com" }, null, "baction_old_server"),
+      { source: session },
+    );
+    expect(bindingPuts()).toEqual([{ device_id: DEVICE }]);
+    expect(
+      authenticatedFetch.mock.calls.some((c) => (c[1] as { method?: string })?.method === "PUT"),
+    ).toBe(false);
+    expect(server.binding).toBeNull();
+    expect(server.promotions).toEqual([]);
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs on this Mac when another window here bound the session while the dialog was open", async () => {
+    const session = "conv_offer_same_mac";
+    const { bridge, macChrome } = installMacChrome(null);
+    const server = unboundServer();
+    macChrome.consent.mockImplementation(async (_session: string, op: string) => {
+      if (op === "get") return null;
+      // This Mac's other window opened the session's Chrome tab, which bound it here.
+      server.bind(DEVICE);
+      return true;
+    });
+    await runAction(
+      macEvent("navigate", { url: "https://example.com" }, null, "baction_same_mac"),
+      { source: session },
+    );
+    // That binding as it is, no new one, and the lease promoted under it.
+    expect(server.generations).toBe(1);
+    expect(server.promotions).toEqual([
+      { claim_token: "tok_embedded", device_id: DEVICE, generation: "gen_1" },
+    ]);
+    expect(macChrome.agent).toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+  });
 
   it("never takes a session another Mac bound while this one's dialog was open", async () => {
     const session = "conv_offer_other_mac";
@@ -1686,7 +1862,7 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
       macEvent("navigate", { url: "https://example.com" }, null, "baction_other_mac"),
       { source: session },
     );
-    expect(bindingPuts()).toEqual([{ device_id: DEVICE, if_unbound: true }]);
+    expect(bindingPuts()).toEqual([{ device_id: DEVICE }]);
     expect(server.binding).toEqual({ device: "mac-other", generation: "gen_1" });
     expect(server.promotions).toEqual([]);
     expect(macChrome.agent).not.toHaveBeenCalled();
@@ -1792,7 +1968,7 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     );
     // Not asked again: the saved Allow binds it, and the action runs on the Mac.
     expect(macChrome.consent.mock.calls.filter((c) => c[1] === "ask")).toHaveLength(1);
-    expect(bindingPuts()).toEqual([{ device_id: DEVICE, if_unbound: true }]);
+    expect(bindingPuts()).toEqual([{ device_id: DEVICE }]);
     expect(server.promotions).toHaveLength(1);
     expect(macChrome.agent).toHaveBeenCalled();
   });
@@ -1806,7 +1982,7 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
       source: session,
     });
     expect(macChrome.consent).not.toHaveBeenCalledWith(session, "ask");
-    expect(bindingPuts()).toEqual([{ device_id: DEVICE, if_unbound: true }]);
+    expect(bindingPuts()).toEqual([{ device_id: DEVICE }]);
     expect(server.promotions).toHaveLength(1);
     expect(macChrome.agent).toHaveBeenCalled();
     expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
