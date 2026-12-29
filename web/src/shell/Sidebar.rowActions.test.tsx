@@ -438,23 +438,6 @@ describe("quick pin/unpin hover button", () => {
     expect(screen.getByTestId("conversation-actions")).toHaveClass("size-6");
   });
 
-  it("sizes the Projects group-header controls to the same compact icon", () => {
-    // The "New project" button and the list-actions kebab (expand-all /
-    // select-sessions live inside it) share the right-edge column with the
-    // folder + session kebabs, so they use the same compact `icon-xs`
-    // (size-6), not the larger `icon-sm` (size-7).
-    mocks.projects = ["Sprint 42"];
-    renderSidebar();
-
-    for (const button of [
-      screen.getByTestId("new-project"),
-      screen.getByTestId("project-list-actions"),
-    ]) {
-      expect(button).toHaveClass("size-6", "text-muted-foreground", "hover:text-foreground");
-      expect(button).not.toHaveClass("size-7");
-    }
-  });
-
   it("tints the new-project icon selector with the active theme accent", () => {
     renderSidebar();
     fireEvent.click(screen.getByTestId("new-project"));

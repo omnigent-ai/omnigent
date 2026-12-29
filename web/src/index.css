@@ -522,11 +522,11 @@
   )[data-active="true"],
 .composer-agent-menu[data-input-method="pointer"]:not([data-initial-selection="true"])
   :is(
-    [role^="menuitem"]:not(.composer-agent-select, .composer-agent-edit),
+    [role^="menuitem"]:not(.composer-agent-select, .composer-agent-edit, .composer-effort-stop),
     .composer-agent-row
   ):not([data-disabled]):hover,
 .composer-agent-menu[data-input-method="keyboard"]
-  [role^="menuitem"]:not(.composer-agent-select, .composer-agent-edit):focus,
+  [role^="menuitem"]:not(.composer-agent-select, .composer-agent-edit, .composer-effort-stop):focus,
 .composer-agent-menu[data-input-method="keyboard"] .composer-agent-row:focus-within,
 .composer-agent-menu
   [role="menuitem"][aria-haspopup="menu"][data-state="open"]:not(
@@ -560,6 +560,55 @@
 
 .composer-agent-config-menu :is([role="menuitem"], [role="menuitemcheckbox"]) {
   min-height: 28px;
+}
+
+/* Allocate the remaining menu height to the model catalog on desktop and mobile. */
+.composer-agent-menu:has([data-model-list]) {
+  display: flex;
+  flex-direction: column;
+}
+
+.composer-agent-menu:has([data-model-list])
+  :is([role="separator"], [data-harness-menu-section-label]),
+.composer-agent-menu:has([data-model-list]) > [role^="menuitem"] {
+  flex-shrink: 0;
+}
+
+/* Keep at least one model reachable when a harness adds extra configuration sections. */
+.composer-agent-menu [data-model-section]:has(> [data-model-list]:not(:empty)) {
+  min-height: 3.75rem;
+}
+.composer-agent-menu [data-model-section]:has(> [data-model-list]):has(input) {
+  min-height: 6.5rem;
+}
+
+.composer-agent-menu .composer-effort-slider .composer-effort-stop {
+  display: grid;
+  width: 1.25rem;
+  height: 1.75rem;
+  min-height: 0;
+  place-items: center;
+  padding: 0;
+  background: transparent;
+  @variant max-md {
+    /* Grow the hit area equally on both sides so each dot stays aligned with the thumb. */
+    margin-inline: calc((1.25rem - 44px) / 2);
+  }
+}
+.composer-effort-stop [data-slot="dropdown-menu-checkbox-item-indicator"] {
+  display: none;
+}
+.composer-agent-menu[data-input-method="keyboard"]
+  .composer-effort-slider
+  :is(.composer-effort-stop, [role="slider"]):focus {
+  outline: 2px solid var(--foreground);
+  outline-offset: 2px;
+}
+.composer-effort-slider > span:has(> [role="slider"]) {
+  pointer-events: none;
+}
+.composer-effort-slider:has([role="slider"][data-disabled]) {
+  opacity: 0.6;
 }
 
 /* Density rules above are unlayered, so opted-in app targets need the same cascade priority. */
