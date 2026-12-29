@@ -77,7 +77,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.budgets import Deadline, budget
 from tests.debug_log_helpers import capture_debug_rows
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import RecordingObserver, create_test_agent, observe_activity
 from tests.server.helpers import websocket_scope as _websocket_scope
 
 pytestmark = pytest.mark.asyncio
@@ -88,6 +88,18 @@ _RUNNER_NOT_AVAILABLE = (
     "The runner for this session is not available — it may have failed to start. "
     "See the host logs."
 )
+
+
+def _assert_persisted_as_failure(observer: RecordingObserver, session_id: str) -> None:
+    """Check the send's one log is its input, consumed as a failed turn."""
+    (logged,) = observer.logs
+    assert (logged.name, logged.session_id, logged.http_status) == (
+        "session.input",
+        session_id,
+        202,
+    )
+    assert logged.attributes == {"outcome": "persisted_as_failure", "policy_verdict": "allow"}
+    assert logged.body.type == "message"
 
 
 def _host_offline_message() -> str:
@@ -4292,6 +4304,7 @@ async def test_message_relaunch_workspace_missing_persists_error_turn(
     await create_responder
     assert create_resp.status_code == 201, create_resp.text
     session_id = create_resp.json()["id"]
+    observer = observe_activity()
 
     set_runner_client(None)
     relaunch_responder = asyncio.create_task(
@@ -4317,6 +4330,8 @@ async def test_message_relaunch_workspace_missing_persists_error_turn(
     assert msg_resp.status_code == 202, (
         f"expected 202, got {msg_resp.status_code}: {msg_resp.text}"
     )
+    assert msg_resp.json()["rejected"] is True
+    _assert_persisted_as_failure(observer, session_id)
 
     items = await client.get(f"/v1/sessions/{session_id}/items")
     assert items.status_code == 200, items.text
@@ -5790,6 +5805,7 @@ async def test_side_chat_message_source_refusal_persists_error_turn(
     comm, runners, source, side_chat_id = await _side_chat_with_exited_source_runner(
         client, app, db_uri, monkeypatch, "claude-native"
     )
+    observer = observe_activity()
     responder = asyncio.create_task(
         _serve_one_launch(
             comm,
@@ -5809,6 +5825,7 @@ async def test_side_chat_message_source_refusal_persists_error_turn(
         f"expected the message to be consumed, got {response.status_code}: {response.text}"
     )
     assert response.json()["rejected"] is True
+    _assert_persisted_as_failure(observer, side_chat_id)
     assert response.json()["reason"] == expected_message
     items = await client.get(f"/v1/sessions/{side_chat_id}/items")
     assert items.status_code == 200, items.text
@@ -6004,3 +6021,185 @@ async def test_recovery_binding_is_durable_before_host_receives_launch(
     )
     assert (await task).runner_id == bound_id
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "inline-cleanup",
+        "inline-started",
+        "inline-owneroff",
+        "host-cleanup",
+        "host-owner",
+        "host-certified",
+        "relaunch-cleanup",
+        "relaunch-unfiled",
+        "relaunch-original",
+        "relaunch-refreshed",
+    ],
+)
+async def test_runner_bind_sites_refuse_sessions_cleanup_fenced(
+    runtime_init: None, db_uri: str, tmp_path: Path, case: str
+) -> None:
+    """With Factory on, a bind refuses a session cleanup fenced after its launch read it."""
+    import sqlalchemy as sa
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.server.routes.sessions import _launch_runner_on_host
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        project_cleanup_certificate,
+    )
+
+    class FactoryOn(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return feature is Feature.FACTORY
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return self.enabled(feature) and case != "inline-owneroff"
+
+    launch, change = case.split("-")
+    app = _host_app(
+        db_uri, tmp_path, feature_flags=FactoryOn(), project_store=SqlAlchemyProjectStore(db_uri)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        comm = await _connect_host(app)
+        responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+        try:
+            agent = await create_test_agent(client)
+            project = await client.post("/v1/projects", json={"name": "Launch"})
+            project_id = project.json()["id"]
+            for enabled in (True, False) if change == "started" else (True,):
+                assert app.state.factory.settings.update(
+                    project_id, actor_user_id=None, changes={"enabled": enabled}
+                )
+            store = app.state.factory.conversation_store
+            started_config = None
+            if change == "started":
+                from omnigent.db.db_models import SqlProject
+                from omnigent.stores.project_store.sqlalchemy_store import (
+                    decode_config,
+                    encode_config,
+                )
+
+                with store._engine.connect() as connection:
+                    config = decode_config(
+                        connection.scalar(
+                            sa.select(SqlProject.config).where(SqlProject.id == project_id)
+                        )
+                    )
+                config["factory"]["session_cleanup_started"] = True
+                started_config = encode_config(config, seal=False)
+            session_id = ""
+            if launch != "inline":
+                session_id = store.create_conversation(
+                    agent_id=agent["id"],
+                    project_id=project_id,
+                    host_id=_HOST_ID,
+                    workspace=_WORKSPACE,
+                ).id
+            if launch == "relaunch":
+                store.replace_runner_id(session_id, "old-generation")
+            if change == "certified":
+                store.update_conversation(session_id, archived=True)
+                certificate = project_cleanup_certificate(project_id, "fingerprint")
+                store.set_labels(session_id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: certificate})
+            filed = store.get_conversation(session_id) if session_id else None
+            if change == "original":
+                # The wake re-read the session after cleanup unfiled it.
+                assert store.set_conversation_project(session_id, None)
+            launched = store.get_conversation(session_id) if session_id else None
+            if change == "refreshed":
+                # Cleanup archives it after the relaunch read it, before the relaunch's refresh.
+                assert store.archive_conversation_if_project(
+                    session_id, expected_project_id=project_id
+                )
+            changed = False
+            bind_project_reads: list[str] = []
+
+            def change_before_bind(_connection, _cursor, statement, *_args):
+                nonlocal changed
+                operation = current_query_name() or ""
+                if "FROM projects" in statement and operation.endswith(
+                    ("set_runner_id", "replace_runner_id")
+                ):
+                    bind_project_reads.append(statement)
+                if (
+                    changed
+                    or change not in {"cleanup", "started", "owner", "unfiled"}
+                    or not statement.startswith("BEGIN")
+                    or not operation.endswith(("set_runner_id", "replace_runner_id"))
+                ):
+                    return
+                changed = True
+                (target,) = store.list_project_conversation_ids_page(project_id)
+                if change == "started":
+                    # Cleanup starts after the inline create read the project, then archives.
+                    with store._engine.begin() as connection:
+                        connection.execute(
+                            sa.update(SqlProject)
+                            .where(SqlProject.id == project_id)
+                            .values(config=started_config)
+                        )
+                if change in {"cleanup", "started"}:
+                    assert store.archive_conversation_if_project(
+                        target, expected_project_id=project_id
+                    )
+                elif change == "owner":
+                    store.update_conversation(target, archived=True)
+                elif change == "unfiled":
+                    assert store.set_conversation_project(target, None)
+
+            sa.event.listen(store._engine, "before_cursor_execute", change_before_bind)
+            try:
+                if launch == "relaunch":
+                    registry = app.state.host_registry
+                    assert launched is not None
+                    options = {"original_launch": filed} if change == "original" else {}
+                    attempt = await _launch_runner_on_host(
+                        launched, store, registry, registry.get(_HOST_ID), **options
+                    )
+                    assert attempt.error_code == "session_binding_changed", attempt
+                    assert len(bind_project_reads) == 1
+                    current = store.get_conversation(session_id)
+                    assert current is not None and current.runner_id == "old-generation"
+                    # No launch frame reached the host.
+                    assert not responder.done()
+                    return
+                body: dict[str, Any] = {"workspace": _WORKSPACE}
+                if launch == "inline":
+                    url = "/v1/sessions"
+                    body.update(agent_id=agent["id"], host_id=_HOST_ID, project_id=project_id)
+                else:
+                    url, body["session_id"] = f"/v1/hosts/{_HOST_ID}/runners", session_id
+                response = await client.post(url, json=body)
+            finally:
+                sa.event.remove(store._engine, "before_cursor_execute", change_before_bind)
+            (session_id,) = store.list_project_conversation_ids_page(project_id)
+            current = store.get_conversation(session_id)
+            if change == "owneroff":
+                assert response.status_code == 201, response.text
+                assert current is not None and current.runner_id == response.json()["runner_id"]
+                # Its owner's flag is off, so the bind reads no project row.
+                assert bind_project_reads == []
+                return
+            assert current is not None and current.archived
+            if change == "owner":
+                # The owner's own archive writes no withdrawal, so it still binds.
+                assert response.status_code == 200, response.text
+                assert current.runner_id == response.json()["runner_id"]
+                return
+            assert response.status_code == (409 if launch == "inline" else 400), response.text
+            assert "Project cleanup archived session" in response.text
+            assert current.runner_id is None and current.project_id == project_id
+            # The bind decides from the row it reads on its own connection.
+            assert len(bind_project_reads) == 1
+        finally:
+            responder.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await responder
+            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+            await comm.wait()

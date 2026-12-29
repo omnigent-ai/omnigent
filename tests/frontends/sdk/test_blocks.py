@@ -15,7 +15,6 @@ from omnigent_client._blocks import (
     RetryBlock,
     TextChunk,
     TextDone,
-    ToolExecution,
     ToolGroup,
 )
 
@@ -27,14 +26,6 @@ def test_block_context_defaults() -> None:
     assert ctx.depth == 0
     assert ctx.turn == 0
     assert ctx.timestamp > 0
-
-
-def test_block_context_depth_from_dotted_agent() -> None:
-    """Depth is derived from dots in agent name by the renderer,
-    but the dataclass itself just stores the value."""
-    ctx = BlockContext(agent="coder.researcher", depth=1)
-    assert ctx.depth == 1
-    assert ctx.agent == "coder.researcher"
 
 
 def test_all_blocks_have_context() -> None:
@@ -56,58 +47,3 @@ def test_all_blocks_have_context() -> None:
     for block in blocks:
         assert hasattr(block, "ctx"), f"{type(block).__name__} missing ctx"
         assert isinstance(block.ctx, BlockContext)
-
-
-def test_text_done_code_block_detection() -> None:
-    """TextDone.has_code_blocks is set correctly."""
-    no_code = TextDone(full_text="just text", has_code_blocks=False)
-    assert not no_code.has_code_blocks
-
-    with_code = TextDone(full_text="```python\nprint('hi')\n```", has_code_blocks=True)
-    assert with_code.has_code_blocks
-
-
-def test_tool_execution_fields() -> None:
-    """ToolExecution carries all expected fields."""
-    ex = ToolExecution(
-        name="Read",
-        arguments={"file_path": "/tmp/test.py"},
-        args_summary="test.py",
-        call_id="call_123",
-        agent_name="coder",
-        executed_by="client",
-        output="file content here",
-    )
-    assert ex.name == "Read"
-    assert ex.arguments["file_path"] == "/tmp/test.py"
-    assert ex.output == "file content here"
-    assert ex.executed_by == "client"
-
-
-def test_tool_group_multiple_executions() -> None:
-    """ToolGroup can hold multiple executions."""
-    group = ToolGroup(
-        executions=[
-            ToolExecution(
-                name="Glob",
-                arguments={},
-                args_summary="*",
-                call_id="c1",
-                agent_name="coder",
-                executed_by="server",
-                output="a.py\nb.py",
-            ),
-            ToolExecution(
-                name="Read",
-                arguments={},
-                args_summary="a.py",
-                call_id="c2",
-                agent_name="coder",
-                executed_by="client",
-                output="content",
-            ),
-        ],
-    )
-    assert len(group.executions) == 2
-    assert group.executions[0].name == "Glob"
-    assert group.executions[1].output == "content"

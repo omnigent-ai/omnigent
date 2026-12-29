@@ -717,11 +717,36 @@ def test_copilot_ready_via_default_databricks_provider(
     assert configured_harness_map()["copilot"] is True
 
 
-@pytest.mark.parametrize(("provider_name", "ready"), [("router", True), ("gone", False)])
+@pytest.mark.parametrize(
+    ("provider_name", "anthropic_key_set", "openai_key_set", "ready"),
+    [
+        ("router", True, False, True),
+        ("router", False, True, True),
+        ("router", False, False, False),
+        ("gone", True, True, False),
+    ],
+    ids=[
+        "default-family-keyed",
+        "other-family-keyed",
+        "unresolved-credential",
+        "missing-provider",
+    ],
+)
 def test_copilot_ready_via_selected_compatible_provider(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider_name: str, ready: bool
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    provider_name: str,
+    anthropic_key_set: bool,
+    openai_key_set: bool,
+    ready: bool,
 ) -> None:
-    """copilot.backend: provider is ready only when it names a usable provider."""
+    """copilot.backend: provider is ready only when its provider can launch.
+
+    The provider must exist and at least one of its families must resolve a
+    credential locally, so a key on the non-default family still readies it
+    (an agent pinned to that family's model launches); a reference to an unset
+    key is a first-turn auth failure, not a credential.
+    """
     _all_clis_installed(monkeypatch)
     (tmp_path / "config.yaml").write_text(
         yaml.safe_dump(
@@ -729,9 +754,14 @@ def test_copilot_ready_via_selected_compatible_provider(
                 "providers": {
                     "router": {
                         "kind": "gateway",
+                        "anthropic": {
+                            "base_url": "https://llm.example.com",
+                            "api_key_ref": "env:ROUTER_ANTHROPIC_KEY",
+                            "models": {"default": "claude-sonnet-4-6"},
+                        },
                         "openai": {
                             "base_url": "https://llm.example.com/v1",
-                            "api_key_ref": "env:ROUTER_KEY",
+                            "api_key_ref": "env:ROUTER_OPENAI_KEY",
                         },
                     }
                 },
@@ -739,9 +769,19 @@ def test_copilot_ready_via_selected_compatible_provider(
             }
         )
     )
+    for var, key_set in (
+        ("ROUTER_ANTHROPIC_KEY", anthropic_key_set),
+        ("ROUTER_OPENAI_KEY", openai_key_set),
+    ):
+        if key_set:
+            monkeypatch.setenv(var, "fixture-key")
+        else:
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(f"OMNIGENT_{var}", raising=False)
     # A GitHub token does not make up for a selected provider that cannot launch.
     monkeypatch.setenv("GH_TOKEN", "gho_ambient")
     assert configured_harness_map()["copilot"] is ready
+    assert harness_is_configured("copilot") is ready  # the host launch gate agrees
 
 
 def test_copilot_ready_via_databricks_workspace_profile(

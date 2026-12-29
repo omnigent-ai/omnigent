@@ -80,6 +80,19 @@ export function withPreviousPanelSession(state: unknown, sessionId: string) {
   return { ...stateRecord(state), [PREVIOUS_PANEL_SESSION_STATE]: sessionId };
 }
 
+const RESTORED_VIEW_STATE = "restoredView";
+
+/** For an entry that reopened a remembered view: the ticket it reopened, or "" for none. */
+export function restoredView(state: unknown): string | null {
+  const ticketId = stateRecord(state)[RESTORED_VIEW_STATE];
+  return typeof ticketId === "string" ? ticketId : null;
+}
+
+/** *state* noting that this entry reopened a remembered view, with *ticketId* if any. */
+export function withRestoredView(state: unknown, ticketId: string | null) {
+  return { ...stateRecord(state), [RESTORED_VIEW_STATE]: ticketId ?? "" };
+}
+
 const TEAM_EDITOR_RETURN_STATE = "teamEditorReturn";
 
 /** The chat whose team card opened the team editor, kept on the editor's history entry. */
@@ -197,4 +210,21 @@ export function projectNameFromHomePath(pathname: string): string | null {
   } catch {
     return null;
   }
+}
+
+export const CONNECTIONS_PAGE_PARAM = "connections";
+export const CONNECTION_ID_PARAM = "connection";
+
+/** Open the verified managing connection without resolving its project name over HTTP. */
+export function projectConnectionPath(
+  name: string,
+  projectId: string,
+  provider: string,
+  id: string,
+) {
+  const [path, query] = projectHomePath(name, projectId).split("?");
+  const search = new URLSearchParams(query);
+  search.set(CONNECTIONS_PAGE_PARAM, provider);
+  search.set(CONNECTION_ID_PARAM, id);
+  return `${path}?${search}`;
 }
