@@ -318,6 +318,8 @@ class McpPolicyAdapter:
                 "session_interrupt",
                 "reviewer_set",
                 "home_space_set",
+                "board_readers_get",
+                "board_readers_set",
                 "stages_set",
                 "slack_thread_reply_slot",
                 "slack_thread_reply_record",
@@ -375,6 +377,8 @@ class McpPolicyAdapter:
                     actor = {**(actor or {}), "run_as": item.created_by}
                     if params["name"] in {
                         "home_space_set",
+                        "board_readers_get",
+                        "board_readers_set",
                         "ticket_create",
                         "ticket_update",
                         "ticket_comment",

@@ -107,16 +107,23 @@ def files_by_content(root: Path) -> dict[str, bytes]:
 
 
 @contextlib.contextmanager
-def one_shot_fault(db_uri: str, table: str) -> Iterator[dict[str, bool]]:
+def one_shot_fault(
+    db_uri: str, table: str, *, after: str | None = None
+) -> Iterator[dict[str, bool]]:
     """Fail the next SELECT from *table* in the database driver, once, while armed.
 
-    The fault is raised by SQLAlchemy's execution event on the server's own engine, so the
+    With *after*, a regex, the fault arms itself once a statement matching it runs. The
+    fault is raised by SQLAlchemy's execution event on the server's own engine, so the
     request sees the storage error the production read would see.
     """
     state = {"armed": False}
     reads = re.compile(rf"\bFROM\s+{table}\b")
+    arms = re.compile(after) if after is not None else None
 
     def before_execute(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if arms is not None and arms.search(statement):
+            state["armed"] = True
+            return
         if state["armed"] and statement.lstrip().upper().startswith("SELECT"):
             if reads.search(statement):
                 state["armed"] = False

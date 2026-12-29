@@ -38,6 +38,7 @@ from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
 from omnigent.factory.access import FactoryCaller, agent_caller, not_found
+from omnigent.factory.board_readers import read_board_readers, set_board_readers
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
@@ -53,7 +54,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.intake import FileTicket, PreparedIntake, file_ticket, prepare_intake
 from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY, tool_turn
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import MAX_BOARD_READERS, factory_settings
 from omnigent.factory.router_source import require_router_source
 from omnigent.factory.runtime import COORDINATION_LABEL_KEYS, collect_ticket_writes
 from omnigent.factory.session_control import interrupt_session
@@ -215,6 +216,19 @@ class _ReviewerSet(_Arguments):
 
 class _HomeSpaceSet(_Arguments):
     space_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$", max_length=_ID_MAX_CHARS)
+
+
+class _BoardReadersSet(_Arguments):
+    readers: list[Annotated[str, Id]] = Field(
+        max_length=MAX_BOARD_READERS,
+        description="Every project id that may read this board, in order. Projects left out "
+        "lose access; an empty list removes every reader.",
+    )
+    base_revision: str = Field(
+        min_length=1,
+        max_length=_ID_MAX_CHARS,
+        description="The revision board_readers_get returned.",
+    )
 
 
 class _IdentityPage(_Arguments):
@@ -585,16 +599,19 @@ async def _set_reviewers(call: _Call, arguments: BaseModel) -> dict[str, Any]:
 _SESSION_GRANT_MAX_PAGES = 10
 
 
-def _require_owner_private_session(call: _Call, source: Conversation, project: Project) -> None:
+def _require_owner_private_session(
+    call: _Call,
+    source: Conversation,
+    project: Project,
+    refusal_message: str = "The Home space is linked only from a Lead session that is the "
+    "owner's alone",
+) -> None:
     """Refuse unless nobody but the owner can add input to the Lead's session. Reads a
     bounded number of grant pages and refuses when they don't settle it, when the cursor
     stalls, or when the check can't be answered."""
     from omnigent.server.auth import LEVEL_COMMENT, RESERVED_USER_LOCAL, level_satisfies
 
-    refusal = OmnigentError(
-        "The Home space is linked only from a Lead session that is the owner's alone",
-        code=ErrorCode.FORBIDDEN,
-    )
+    refusal = OmnigentError(refusal_message, code=ErrorCode.FORBIDDEN)
     owner = project.user_id
     if owner is None or call.request is None:
         raise refusal
@@ -624,18 +641,23 @@ def _require_owner_private_session(call: _Call, source: Conversation, project: P
     raise refusal
 
 
-async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
-    """Link a Space to the project's Home tab from the Lead's own session, for the owner."""
-    assert isinstance(arguments, _HomeSpaceSet)
+def _require_owner_turn(call: _Call, refusal: str) -> None:
+    """Refuse unless the gateway verified that the project's owner opened this turn."""
     if call.request is not None and (
         call.opener is None or call.opener != call.caller.project.user_id
     ):
-        raise OmnigentError(
-            "The Home space can only be linked from a turn the owner opened, and this call "
-            "can't show that. Record it with omnigent_factory__home_space_suggest so the "
-            "board offers it to the owner.",
-            code=ErrorCode.FORBIDDEN,
-        )
+        raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN)
+
+
+async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    """Link a Space to the project's Home tab from the Lead's own session, for the owner."""
+    assert isinstance(arguments, _HomeSpaceSet)
+    _require_owner_turn(
+        call,
+        "The Home space can only be linked from a turn the owner opened, and this call "
+        "can't show that. Record it with omnigent_factory__home_space_suggest so the "
+        "board offers it to the owner.",
+    )
     return await _lead_home_space_write(
         call,
         arguments.space_id,
@@ -721,6 +743,78 @@ async def _lead_home_space_write(
             source_session_id=source.id,
             space_id=space_id,
             previous_space_id=result[previous_key] or "",
+        )
+        return result
+
+    return await to_thread_joined(run)
+
+
+def _owner_lead_source(call: _Call, action: str) -> tuple[Conversation, Project]:
+    """The Lead's own session and its project, for a turn the owner opened in a session
+    nobody else can add input to."""
+    _require_owner_turn(
+        call,
+        "Board readers can only be read or changed in a turn the project's owner opened. "
+        "Ask the owner, or tell them they can edit them in Config → Ownership & access.",
+    )
+    refusal = OmnigentError(
+        "Only the project's Lead, in its own session, can read or change its board readers",
+        code=ErrorCode.FORBIDDEN,
+    )
+    if call.request is None:
+        raise refusal
+    source, project = require_router_source(
+        call.request,
+        call.factory,
+        call.caller,
+        action=action,
+        refusal=refusal,
+        lead_only=True,
+        project=call.caller.project,
+        conversation=call.conversation,
+    )
+    private = (
+        "Board readers are read or changed only from a Lead session that is the owner's alone"
+    )
+    _require_owner_private_session(call, source, project, private)
+    # A project Editor or Manager can add input to the Lead's session without a session grant.
+    try:
+        shared = call.factory.project_has_other_editors(project)
+    except Exception as exc:
+        raise OmnigentError(private, code=ErrorCode.FORBIDDEN) from exc
+    if shared:
+        raise OmnigentError(private, code=ErrorCode.FORBIDDEN)
+    return source, project
+
+
+async def _get_board_readers(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    """The projects whose Lead may read this board, for the owner."""
+    assert isinstance(arguments, _NoArguments)
+
+    def run() -> dict[str, Any]:
+        _, project = _owner_lead_source(call, "Reading the project's board readers")
+        return read_board_readers(call.factory, call.caller, project)
+
+    return await to_thread_joined(run)
+
+
+async def _set_board_readers(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    """Replace this board's readers for the owner, against the revision the Lead read."""
+    assert isinstance(arguments, _BoardReadersSet)
+
+    def run() -> dict[str, Any]:
+        source, project = _owner_lead_source(call, "Changing the project's board readers")
+        result = set_board_readers(
+            call.factory, call.caller, project, arguments.readers, arguments.base_revision
+        )
+        add_audit_attrs(
+            factory_tool="board_readers_set",
+            source_session_id=source.id,
+            asker_user_id=call.caller.user_id or "",
+            added_reader_project_ids=",".join(result["added"]),
+            removed_reader_project_ids=",".join(result["removed"]),
+            previous_revision=result["previous_revision"],
+            revision=result["revision"],
         )
         return result
 
@@ -1175,6 +1269,25 @@ TOOLS: tuple[_Tool, ...] = (
         "refuses once a Home space is linked or the owner has hidden the suggestion." + _SCOPE,
         _HomeSpaceSet,
         _suggest_home_space,
+    ),
+    _Tool(
+        "board_readers_get",
+        "Read which projects' Leads may read this project's board and file on it, with "
+        "each one's name when the owner can see it, and the list's revision. Only the "
+        "Lead's own session may call, in a turn the owner opened." + _SCOPE,
+        _NoArguments,
+        _get_board_readers,
+    ),
+    _Tool(
+        "board_readers_set",
+        "Replace the projects whose Leads may read this project's board and file on it, "
+        "when the owner asks. Read board_readers_get first and pass its revision as "
+        f"base_revision. Send the full list, at most {MAX_BOARD_READERS} project ids. "
+        "Links are one way: this lets the listed projects read this board, not this "
+        "project read theirs. Only the Lead's own session may call, in a turn the owner "
+        "opened." + _SCOPE,
+        _BoardReadersSet,
+        _set_board_readers,
     ),
     _Tool(
         "session_interrupt",

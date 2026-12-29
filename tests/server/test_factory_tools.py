@@ -334,6 +334,8 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             ("file_comments", {"action": "list", "file_id": "0" * 32}),
             ("home_space_set", {"space_id": "overview_1"}),
             ("home_space_suggest", {"space_id": "overview_1"}),
+            ("board_readers_get", {}),
+            ("board_readers_set", {"readers": [], "base_revision": "0" * 16}),
         ):
             called = await _rpc(
                 client, agent, "tools/call", {"name": name, "arguments": arguments}
