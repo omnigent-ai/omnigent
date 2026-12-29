@@ -11047,6 +11047,37 @@ async def test_a_failed_read_after_creation_still_publishes_its_events(
     assert [event.kind for event in committed] == ["created"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_agent", [False, True], ids=["person", "agent"])
+async def test_priority_updates_preserve_router_wake_policy(board: _Board, by_agent: bool) -> None:
+    """Guard human priority digests while an agent's priority-only update stays routine."""
+    project = board.project()
+    lead = board.lead(project)
+    worker = board.session(project)
+    ticket = board.ticket(project)
+    caller = board.agent(project, worker) if by_agent else board.person(project)
+    for level in (1, 2, 3, 4, 0):
+        tickets.update_ticket(board.factory, caller, ticket, priority=level)
+    board.worker._clock = lambda: time.time() + 600
+    await board.worker.run_pass()
+    assert board.sent.to() == ([] if by_agent else [lead])
+    assert (
+        board.states(project, ticket, "updated")
+        == [NOTIFICATION_SKIPPED if by_agent else NOTIFICATION_QUEUED] * 5
+    )
+    if not by_agent:
+        [turn] = board.sent.turns
+        for before, after in (
+            ("none", "Urgent"),
+            ("Urgent", "High"),
+            ("High", "Medium"),
+            ("Medium", "Low"),
+            ("Low", "none"),
+        ):
+            assert f"- priority: {before} → {after}" in turn.text
+        assert "priority changed" not in turn.text
+
+
 def _role_reads(statements: Iterable[str]) -> int:
     """How many of *statements* list the project's roles."""
     return sum(

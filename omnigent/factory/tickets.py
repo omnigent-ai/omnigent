@@ -30,7 +30,7 @@ import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from urllib.parse import unquote
 
 from sqlalchemy.orm import Session
@@ -550,6 +550,7 @@ def ticket_view(ticket: Ticket, roles: Roles) -> dict[str, Any]:
         "title": ticket.title,
         "description": ticket.description,
         "stage_id": ticket.stage_id,
+        "priority": ticket.priority,
         "labels": shown_labels(ticket.labels, roles),
         "related_ids": list(ticket.related_ids),
         "latest_update": ticket.latest_update,
@@ -976,6 +977,7 @@ def create_ticket(
     title: str,
     description: str = "",
     stage_id: str | None = None,
+    priority: int = 0,
     labels: Sequence[Mapping[str, Any]] = (),
     related_ids: Sequence[str] = (),
     external_ref: str | None = None,
@@ -1017,6 +1019,8 @@ def create_ticket(
     validated_labels = _labels(factory, caller.project, labels)
     stored = _scanned_labels(caller, validated_labels, found)
     created: dict[str, Any] = {"title": title, "description": description, "labels": stored}
+    if priority:
+        created["priority"] = priority
     if found:
         created["redacted"] = found
     related = _related(None, related_ids)
@@ -1099,6 +1103,7 @@ def create_ticket(
             caller.project.id,
             title=title,
             description=description,
+            priority=priority,
             choose_stage=choose,
             check_project=check_project
             if source_id is not None or any(label["key"] in SIGN_OFFS for label in stored)
@@ -1146,6 +1151,7 @@ def update_ticket(
     title: str | None = None,
     description: str | None = None,
     stage_id: str | None = None,
+    priority: int | None = None,
     add_labels: Sequence[Mapping[str, Any]] = (),
     remove_labels: Sequence[str] = (),
     related_ids: Sequence[str] | None = None,
@@ -1205,7 +1211,7 @@ def update_ticket(
     )
     comment = _text(comment, "comment", COMMENT_MAX_CHARS) if comment is not None else None
     posted = _comment(caller, comment, audience or default, final) if comment is not None else None
-    requested = (new_title, new_description, stage_id, related, posted)
+    requested = (new_title, new_description, stage_id, priority, related, posted)
     if all(value is None for value in requested) and not (added or removed or linked or options):
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
@@ -1279,6 +1285,8 @@ def update_ticket(
             )
             if value is not None and value != previous_value
         }
+        if priority is not None and priority != ticket.priority:
+            changes["priority"] = {"before": ticket.priority, "after": priority}
         payload: dict[str, Any] = {"changes": changes}
         if settled.cleared_by is not None:
             payload["cleared_by"] = settled.cleared_by
@@ -1297,6 +1305,7 @@ def update_ticket(
         return TicketChange(
             title=new_title,
             description=new_description,
+            priority=priority,
             stage_id=changes.get("stage_id"),
             labels=labels,
             related_ids=related,
@@ -2188,6 +2197,7 @@ def list_tickets(
     caller: FactoryCaller,
     *,
     stage_id: str | None = None,
+    order: Literal["newest", "priority"] = "newest",
     owner: OwnerSelection = None,
     kind: str | None = None,
     after: str | None = None,
@@ -2197,6 +2207,10 @@ def list_tickets(
 ) -> dict[str, Any]:
     """One page of the project's tickets, newest first, optionally in one stage and
     either finished since *completed_since* or narrowed by owner or kind.
+
+    With ``order="priority"``, a stage is required and other filters are refused.
+    Levels 1 through 4 precede 0, newest first within each level. Its cursor cannot
+    resume a newest-first listing, or vice versa.
 
     With *completed_since*, only tickets that finished at or after it (see
     :func:`completed_at`), each with its ``completed_at``, still newest filed first. A
@@ -2216,6 +2230,16 @@ def list_tickets(
         ``CONFLICT`` where this database can't compare owner ids exactly.
     """
     require_level(caller, LEVEL_READ)
+    if order not in ("newest", "priority"):
+        raise _invalid("Choose newest or priority order")
+    if order == "priority" and (
+        stage_id is None
+        or owner is not None
+        or kind is not None
+        or needs is not None
+        or completed_since is not None
+    ):
+        raise _invalid("priority order requires stage_id and cannot combine with other filters")
     selected = _board_filter(caller, needs)
     if completed_since is not None:
         if selected.active:
@@ -2250,6 +2274,7 @@ def list_tickets(
     with _store_errors():
         query: dict[str, Any] = {
             "stage_id": stage_id,
+            "order": order,
             "owner": owner,
             "kind": kind,
             "stage_ids": stage_ids,
