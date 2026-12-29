@@ -420,15 +420,17 @@ it.each([
     const messages: string[] = [];
     const observer = new MutationObserver(() => messages.push(alert.textContent ?? ""));
     observer.observe(alert, { childList: true, characterData: true, subtree: true });
+    const readers = screen.getByRole("list", { name: "Board readers" });
+    const readerLabels: string[] = [];
     const successWindowLabels: string[] = [];
     // The scheduler exposes the query-success render before Retry’s finally; deferred fetches alone batch it away.
     notifyManager.setScheduler((notify) => {
       flushSync(notify);
+      const label = readers.textContent ?? "";
+      readerLabels.push(label);
       const query = client.getQueryState(["factory-board-reader-projects", "shared"]);
       if (query?.status === "success" && query.fetchStatus === "idle") {
-        successWindowLabels.push(
-          screen.getByRole("list", { name: "Board readers" }).textContent ?? "",
-        );
+        successWindowLabels.push(label);
       }
     });
     try {
@@ -462,7 +464,7 @@ it.each([
         expect(messages.join("\n")).not.toContain("Could not load shared projects");
         expect(successWindowLabels[0]).toContain("Loading project name…");
         expect(successWindowLabels[0]).not.toContain("Unavailable project");
-        expect(successWindowLabels.join("\n")).not.toContain("(name not loaded)");
+        expect(readerLabels.join("\n")).not.toContain("(name not loaded)");
         expect(screen.getByText("Unavailable project")).toBeVisible();
       }
     } finally {
