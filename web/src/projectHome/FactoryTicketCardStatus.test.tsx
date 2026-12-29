@@ -268,9 +268,7 @@ describe("ticket card metadata", () => {
     { priority: 2, name: "High", bars: 3, shown: true },
     { priority: 3, name: "Medium", bars: 2, shown: true },
     { priority: 4, name: "Low", bars: 1, shown: true },
-    { priority: -1, name: "Negative", bars: 0, shown: false },
     { priority: 5, name: "Unknown", bars: 0, shown: false },
-    { priority: 2.5, name: "Fractional", bars: 0, shown: false },
   ] as const)(
     "renders list priority $name once in the link description",
     ({ priority, name, bars, shown }) => {

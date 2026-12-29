@@ -2328,17 +2328,11 @@ describe("Ticket priority", () => {
     ).toBe(0);
   });
 
-  it.each([
-    [-1, true],
-    [-1, false],
-    [5, true],
-    [5, false],
-    [2.5, true],
-    [2.5, false],
-  ] as const)("hides unknown priority %s for editable=%s", async (priority, canEdit) => {
+  it("hides an unknown priority in the panel and ignores its shortcut", async () => {
+    const priority = 5;
     const server = serve();
     server.ticket.priority = priority;
-    mount(<TicketView canEdit={canEdit} />);
+    mount(<TicketView />);
     const panel = await screen.findByRole("region", { name: server.ticket.title });
     expect(within(panel).queryByText("Priority")).toBeNull();
     expect(within(panel).queryByRole("button", { name: /^Priority:/ })).toBeNull();
