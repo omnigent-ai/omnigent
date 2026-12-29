@@ -9258,6 +9258,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         pending_periods_enabled = bool(
             self.factory_pending_periods_enabled and self.factory_pending_periods_enabled()
         )
+        clears_pending_period = (
+            not pending_periods_enabled
+            and count <= 0
+            and self._pending_elicitation_since_exists is not False
+        )
         if pending_periods_enabled:
             now = now_epoch()
             # MySQL evaluates SET left to right, so the period must read the old count first.
@@ -9288,7 +9293,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .where(*conditions)
                 .values(pending_elicitation_count=count)
             )
-            if count <= 0 and self._pending_elicitation_since_exists is not False:
+            if clears_pending_period:
                 statement = statement.values(pending_elicitation_since=None)
 
         def write(session: Session) -> None:
@@ -9296,15 +9301,12 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         try:
             run_write_transaction(self._session_immediate, "set_pending_elicitation_count", write)
-        except DBAPIError as exc:
-            if (
-                pending_periods_enabled
-                or count > 0
-                or not _is_missing_pending_elicitation_since(exc)
-            ):
+        except SQLAlchemyError as exc:
+            if not clears_pending_period:
                 raise
-            self._pending_elicitation_since_exists = False
-            # Undefined columns abort PostgreSQL transactions, so retry in a fresh one.
+            if isinstance(exc, DBAPIError) and _is_missing_pending_elicitation_since(exc):
+                self._pending_elicitation_since_exists = False
+            # Keep count-only writes working; the next zero repairs a transiently missed clear.
             statement = (
                 update(SqlConversationMetadata)
                 .where(*conditions)

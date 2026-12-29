@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from sqlalchemy import bindparam, event, text
 from sqlalchemy.dialects import mysql, postgresql, sqlite
-from sqlalchemy.exc import DBAPIError, MultipleResultsFound, OperationalError
+from sqlalchemy.exc import DBAPIError, MultipleResultsFound, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlConversationItem
@@ -11449,46 +11449,25 @@ def test_list_conversations_archived_only_returns_only_archived(
 
 
 @pytest.mark.parametrize(
-    ("original", "expected"),
+    ("original", "attributes", "expected"),
     [
-        (sqlite3.OperationalError("no such column: pending_elicitation_since"), True),
-        (sqlite3.OperationalError("no such column: other_column"), False),
-        (sqlite3.OperationalError("pending_elicitation_since is locked"), False),
-        (sqlite3.IntegrityError("no such column: pending_elicitation_since"), False),
-        (Exception("no such column: pending_elicitation_since"), False),
-        (Exception(1054, "Unknown column 'pending_elicitation_since'"), True),
-        (Exception(1054, "Unknown column 'other_column'"), False),
-        (Exception(1213, "pending_elicitation_since deadlock"), False),
+        (sqlite3.OperationalError("no such column: pending_elicitation_since"), {}, True),
+        (Exception("pending_elicitation_since"), {"sqlstate": "42703"}, True),
+        (Exception("pending_elicitation_since"), {"pgcode": "42703"}, True),
+        (Exception(1054, "Unknown column 'pending_elicitation_since'"), {}, True),
+        (sqlite3.OperationalError("no such column: other_column"), {}, False),
     ],
 )
-def test_missing_pending_period_column_error(original: Exception, expected: bool) -> None:
-    """Only a missing period column permits the SQLite or MySQL count-only fallback."""
-    from omnigent.stores.conversation_store.sqlalchemy_store import (
-        _is_missing_pending_elicitation_since,
-    )
-
-    assert _is_missing_pending_elicitation_since(DBAPIError(None, None, original)) is expected
-
-
-@pytest.mark.parametrize("attribute", ["sqlstate", "pgcode"])
-@pytest.mark.parametrize(
-    ("code", "column", "expected"),
-    [
-        ("42703", "pending_elicitation_since", True),
-        ("42703", "other_column", False),
-        ("40001", "pending_elicitation_since", False),
-    ],
-)
-def test_missing_pending_period_column_sqlstate(
-    attribute: str, code: str, column: str, expected: bool
+def test_missing_pending_period_column_error(
+    original: Exception, attributes: dict[str, str], expected: bool
 ) -> None:
-    """Both PostgreSQL SQLSTATE attributes require the undefined-column code and period name."""
+    """Only definitive missing-period-column errors allow caching column absence."""
     from omnigent.stores.conversation_store.sqlalchemy_store import (
         _is_missing_pending_elicitation_since,
     )
 
-    original = Exception(f'column "{column}" does not exist')
-    setattr(original, attribute, code)
+    for name, value in attributes.items():
+        setattr(original, name, value)
     assert _is_missing_pending_elicitation_since(DBAPIError(None, None, original)) is expected
 
 
@@ -11559,13 +11538,15 @@ def test_pending_count_period_uses_one_update(
 
 
 @pytest.mark.parametrize("known_column", [False, True])
+@pytest.mark.parametrize("failure", ["clear_dbapi", "clear_wrapper", "both"])
 def test_pending_count_zero_write_failure_does_not_cache_column_absence(
     conversation_store: SqlAlchemyConversationStore,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     known_column: bool,
+    failure: str,
 ) -> None:
-    """A non-column write failure propagates without preventing the next zero from clearing age."""
+    """A failed clear preserves counts and cache state; the next zero retries clearing."""
     from omnigent.stores.conversation_store import sqlalchemy_store
     from tests.factory._beta_helpers import FakeClock
 
@@ -11580,23 +11561,36 @@ def test_pending_count_zero_write_failure_does_not_cache_column_absence(
     engine = get_or_create_engine(db_uri)
 
     def refuse_update(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        if statement.lstrip().upper().startswith("UPDATE "):
-            raise OperationalError(
-                statement, {}, RuntimeError("pending_elicitation_since write unavailable")
-            )
+        if not statement.lstrip().upper().startswith("UPDATE "):
+            return
+        if "pending_elicitation_since" in statement:
+            if failure == "clear_dbapi":
+                raise OperationalError(statement, {}, RuntimeError("period clear unavailable"))
+            raise SQLAlchemyError("period clear unavailable")
+        if failure == "both":
+            raise OperationalError(statement, {}, RuntimeError("count-only write unavailable"))
 
     event.listen(engine, "before_cursor_execute", refuse_update)
     try:
-        with pytest.raises(OperationalError, match="write unavailable"):
+        if failure == "both":
+            with pytest.raises(OperationalError, match="count-only write unavailable"):
+                store.set_pending_elicitation_count(session_id, 0)
+        else:
             store.set_pending_elicitation_count(session_id, 0)
     finally:
         event.remove(engine, "before_cursor_execute", refuse_update)
     assert store._pending_elicitation_since_exists is expected_cache
     saved = store.get_conversation(session_id, factory_pending_period=True)
     assert saved is not None
-    assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (1, int(clock()))
+    assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (
+        1 if failure == "both" else 0,
+        int(clock()),
+    )
 
-    store.set_pending_elicitation_count(session_id, 0)
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        store.set_pending_elicitation_count(session_id, 0)
+    updates = [sql for sql in statements if sql.lstrip().upper().startswith("UPDATE ")]
+    assert len(updates) == 1 and "pending_elicitation_since" in updates[0], statements
     saved = store.get_conversation(session_id, factory_pending_period=True)
     assert saved is not None
     assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (0, None)

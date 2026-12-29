@@ -7,8 +7,8 @@ store method, the conversation store paths that write agent rows, and the agent 
 bundle routes against a database migrated only to the revision before the column.
 The database would reject a statement that names the column, and a listener also
 checks that no statement on ``agents`` mentions it. The same database also lacks
-``pending_elicitation_since``: at most one rejected zero-count UPDATE per store
-may name it, and every other statement must be free of it.
+``pending_elicitation_since``. For that column, at most one rejected zero-count UPDATE
+per store instance names the column; no other statement does.
 """
 
 from __future__ import annotations
