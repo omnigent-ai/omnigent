@@ -44,7 +44,11 @@
 
 import { startVisibleInterval } from "@/lib/visibleInterval";
 import { isSupersededWrite } from "@/lib/supersededWrite";
-import { getCachedServerInfo, reducedUiPollingEnabled } from "@/lib/capabilities";
+import {
+  getCachedServerInfo,
+  reducedUiPollingEnabled,
+  streamDrivenRefreshEnabled,
+} from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import type {
@@ -8650,6 +8654,9 @@ export async function startStreamPump(
   // When login-page answers began, since the last successful stream open.
   let nonSseAnswersSince: number | null = null;
   let previousStreamEpoch: string | null = null;
+  // Set when this pump's own max-age timer ended the open, so the next open
+  // is a planned reopen rather than a drop.
+  let plannedReopenOwed = false;
   const nativePreviewBaselines = new Map<string, string>();
   // A host can be learned while an open is pending or backing off; the bind
   // snapshot may predate that gap even without a successful open.
@@ -8706,6 +8713,8 @@ export async function startStreamPump(
       streamAttemptActivity.set(attempt, Date.now());
       openedHost = getSessionHost(id);
       liveAttempt = attempt;
+      const plannedReopen = plannedReopenOwed;
+      plannedReopenOwed = false;
       let maxAgeTimer: ReturnType<typeof setTimeout> | null = null;
       // Whether this attempt opened, so its close is signaled exactly once.
       let streamOpened = false;
@@ -8802,6 +8811,15 @@ export async function startStreamPump(
 
         const reconnecting = hasConnected || hostReaddressed;
         const streamEpoch = streamRes.headers.get("x-omnigent-stream-epoch");
+        // The same server epoch across a planned reopen means no restart or
+        // replica change happened in between, so the reopen's backfill sees
+        // settled status. A missing header counts as a changed epoch.
+        const sameEpochPlannedReopen =
+          plannedReopen &&
+          !hostReaddressed &&
+          streamEpoch !== null &&
+          streamEpoch === previousStreamEpoch &&
+          streamDrivenRefreshEnabled();
         if (!hasConnected) clearSseLog(id);
         hasConnected = true;
         streamOpened = true;
@@ -8812,7 +8830,10 @@ export async function startStreamPump(
         nonSseAnswersSince = null;
         presenceIdle.noteReported(idle);
         streamAttemptActivity.set(attempt, Date.now());
-        maxAgeTimer = setTimeout(() => attempt.abort(), SSE_MAX_STREAM_AGE_MS);
+        maxAgeTimer = setTimeout(() => {
+          if (!attempt.signal.aborted) plannedReopenOwed = true;
+          attempt.abort();
+        }, SSE_MAX_STREAM_AGE_MS);
         if (reconnecting) {
           if (previousStreamEpoch === null || streamEpoch === null) {
             nativePreviewBaselines.clear();
@@ -8874,8 +8895,10 @@ export async function startStreamPump(
           // Re-read status a few times over the next ~20s so a status that
           // settles shortly after reconnect clears in seconds. Guarded +
           // idempotent, and scoped to the active conversation by
-          // reconcileActiveSessionStatus itself.
-          scheduleStatusCatchup(true);
+          // reconcileActiveSessionStatus itself. A same-epoch planned reopen
+          // had no restart to settle, so it keeps only the launch-stage
+          // re-reads unless its backfill failed.
+          scheduleStatusCatchup(!sameEpochPlannedReopen || missedEventRecovery.backfillOwed);
         } else {
           // A launch's `ready` sent before this first open subscribed is in no snapshot
           // read yet, so re-read its stage over the next ~20 s while it still shows.

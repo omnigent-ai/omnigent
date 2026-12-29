@@ -90,6 +90,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "chrome_browser_agent_tools": False,
         "shared_session_updates_socket": False,
         "reduced_ui_polling": True,
+        "stream_driven_refresh": False,
         "pull_requests_v2": False,
         "pull_request_open_in_omnigent": False,
         "pull_request_metadata_sdk": False,

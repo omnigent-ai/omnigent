@@ -128,6 +128,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "chrome_browser_agent_tools": False,
         "shared_session_updates_socket": False,
         "reduced_ui_polling": True,
+        "stream_driven_refresh": False,
         "pull_requests_v2": False,
         # Off: it follows pull_requests_v2 while no deployment names it.
         "pull_request_open_in_omnigent": False,

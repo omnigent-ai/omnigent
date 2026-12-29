@@ -102,6 +102,7 @@ class Feature(StrEnum):
     SPACE_OPERATION_HISTORY = "space_operation_history"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     REDUCED_UI_POLLING = "reduced_ui_polling"
+    STREAM_DRIVEN_REFRESH = "stream_driven_refresh"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     PULL_REQUEST_METADATA_SDK = "pull_request_metadata_sdk"
@@ -768,6 +769,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.32.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.STREAM_DRIVEN_REFRESH,
+        description=(
+            "Let clients rely on the session streams instead of re-reading what they carry: "
+            "skip the reconnect status re-reads after the UI's own planned stream reopen "
+            "to the same server epoch"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
     ),
     FeatureDefinition(
         feature=Feature.SHARED_SESSION_UPDATES_SOCKET,

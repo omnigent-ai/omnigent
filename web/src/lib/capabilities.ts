@@ -101,6 +101,7 @@ export type FeatureKey =
   | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
   | "reduced_ui_polling"
+  | "stream_driven_refresh"
   | "factory"
   | "terminal_theme_colors"
   | "terminal_file_upload"
@@ -785,6 +786,11 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
 /** Read the server's polling policy without adding another capability request. */
 export function reducedUiPollingEnabled(): boolean {
   return isFeatureEnabled(getCachedServerInfo() ?? "loading", "reduced_ui_polling");
+}
+
+/** Whether a same-epoch planned stream reopen skips the reconnect status re-reads. */
+export function streamDrivenRefreshEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "stream_driven_refresh");
 }
 
 /** Whether a listed comparison's diffs come from the host's patch, read at each file load. */
