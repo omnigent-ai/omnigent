@@ -8,6 +8,9 @@ import {
   RECONNECT_STRETCH_AFTER,
 } from "./reconnectBackoff";
 import { observeServerResponse } from "./serverRestart";
+import type * as ServerRestartModule from "./serverRestart";
+import type * as SocketModule from "./sessionUpdatesSocket";
+import type * as ThrottleModule from "./throttleWindow";
 import {
   RATE_LIMIT_WAIT_JITTER,
   noteRateLimited,
@@ -305,6 +308,39 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
       socket.stop();
       vi.resetModules();
     }
+  });
+
+  it("sends no host key when host routing is off, even with a modal host known", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "false");
+    // Workspace mode turns routing on too; the dev config sets it from a workspace server URL.
+    vi.stubEnv("VITE_DATABRICKS_WORKSPACE", "false");
+    const { resolveModalHost, setSessionHost } = await import("./sessionHost");
+    const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
+    setSessionHost("sess_oss", "host_oss");
+    resolveModalHost(["host_oss"]);
+    try {
+      socket.start();
+      const first = latestWs();
+      expect(new URL(first.url).searchParams.has("omnigent_slice_key")).toBe(false);
+      first.open();
+      first.close();
+      vi.advanceTimersByTime(RECONNECT_CEILING_MS);
+      expect(latestWs()).not.toBe(first);
+      expect(new URL(latestWs().url).searchParams.has("omnigent_slice_key")).toBe(false);
+    } finally {
+      socket.stop();
+      vi.resetModules();
+    }
+  });
+
+  it("advertises the comment permission level in the socket URL", () => {
+    // Browsers can't set WebSocket headers; without this the server reports
+    // commenters as read in snapshot/changed frames.
+    sessionUpdatesSocket.start();
+    const url = new URL(latestWs().url);
+    expect(url.pathname.endsWith("/v1/sessions/updates")).toBe(true);
+    expect(url.searchParams.get("omnigent_permission_levels")).toBe("comment");
   });
 
   it("forces a reconnect after the watchdog window of total silence", () => {
@@ -1022,6 +1058,124 @@ describe("sharing the updates socket between tabs", () => {
     const otherHost = await namesFor("csrf=token-one", "host_b");
     expect(otherHost).not.toEqual(first);
   });
+
+  /**
+   * One browser's tabs: a Web Lock has one holder at a time and queues the
+   * rest, and a BroadcastChannel message reaches the browser's other channels
+   * of the same name. Replaces stubBrowser's stand-ins, which never grant.
+   */
+  function shareBrowserBetweenTabs(): void {
+    const held = new Set<string>();
+    const queues = new Map<string, (() => void)[]>();
+    const grantNext = (name: string) => {
+      if (held.has(name)) return;
+      const next = queues.get(name)?.shift();
+      if (next === undefined) return;
+      held.add(name);
+      next();
+    };
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: (name: string, options: { signal?: AbortSignal }, callback: () => unknown) =>
+          new Promise<void>((resolve, reject) => {
+            const run = () => {
+              void Promise.resolve(callback()).then(() => {
+                held.delete(name);
+                grantNext(name);
+                resolve();
+              });
+            };
+            options.signal?.addEventListener("abort", () => {
+              const queue = queues.get(name) ?? [];
+              if (!queue.includes(run)) return;
+              queue.splice(queue.indexOf(run), 1);
+              reject(new DOMException("aborted", "AbortError"));
+            });
+            queues.set(name, [...(queues.get(name) ?? []), run]);
+            grantNext(name);
+          }),
+        query: async () => ({ held: [...held].map((name) => ({ name, mode: "exclusive" })) }),
+      },
+    });
+    type Listener = ((event: { data: unknown }) => void) | null;
+    const channels = new Set<{ name: string; onmessage: Listener }>();
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class {
+        onmessage: Listener = null;
+        readonly name: string;
+        constructor(name: string) {
+          this.name = name;
+          channels.add(this);
+        }
+        postMessage(message: unknown): void {
+          for (const channel of channels) {
+            if (channel !== this && channel.name === this.name) {
+              channel.onmessage?.({ data: structuredClone(message) });
+            }
+          }
+        }
+        close(): void {
+          channels.delete(this);
+        }
+      },
+    );
+  }
+
+  /** A tab still on an older build, whose socket doesn't ask for the comment level. */
+  async function loadOlderTab() {
+    vi.resetModules();
+    const host = await import("./host");
+    host.setOmnigentHostConfig({
+      resolveWebSocketUrl: (path) => {
+        const url = new URL(path, `ws://${window.location.host}`);
+        url.searchParams.delete("omnigent_permission_levels");
+        return url.toString();
+      },
+    });
+    return import("./sessionUpdatesSocket");
+  }
+
+  it.each([
+    ["the tab asking for the comment level leads", ["current", "older"]],
+    ["the older tab leads", ["older", "current"]],
+  ] as const)(
+    "never shares a socket with a tab that doesn't ask for the comment level: %s",
+    async (_case, order) => {
+      stubBrowser(true);
+      shareBrowserBetweenTabs();
+      releaseIdentity();
+      /** Opens a tab on the given build, watching a session of its own. */
+      async function openTab(build: "current" | "older") {
+        const { sessionUpdatesSocket: socket } =
+          build === "current" ? await loadTab() : await loadOlderTab();
+        socket.setWatched([`sess_${build}`]);
+        socket.start();
+        const ws = latestWs();
+        ws.open();
+        await settle();
+        return { build, socket, ws };
+      }
+      // The second tab starts once the first has settled into its group.
+      const tabs = [await openTab(order[0]), await openTab(order[1])];
+
+      // Each tab dialed its own socket, and only the current one asks for the level.
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      for (const { build, socket, ws } of tabs) {
+        const levels = new URL(ws.url).searchParams.get("omnigent_permission_levels");
+        expect(levels).toBe(build === "current" ? "comment" : null);
+        // The other tab's session never reached this socket, which is still this tab's.
+        const other = build === "current" ? "sess_older" : "sess_current";
+        const watched = ws.sent.flatMap(
+          (frame) => (frame as { session_ids?: string[] }).session_ids ?? [],
+        );
+        expect(watched).toContain(`sess_${build}`);
+        expect(watched).not.toContain(other);
+        expect(ws.closeCount).toBe(0);
+        socket.stop();
+      }
+    },
+  );
 });
 
 describe("sessionUpdatesSocket after many opens that never connect", () => {
@@ -1212,5 +1366,103 @@ describe("sessionUpdatesSocket after many opens that never connect", () => {
     expect(FakeWebSocket.instances.length).toBe(dials);
     vi.advanceTimersByTime(40_000);
     expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+});
+
+describe("sessionUpdatesSocket on a project route under a rate limit", () => {
+  // A fresh module graph, so the server info and the page's window are this case's own.
+  let modules: {
+    serverRestart: typeof ServerRestartModule;
+    sockets: typeof SocketModule;
+    throttle: typeof ThrottleModule;
+  };
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(JSON.stringify({ ticket_activity_push: true, factory_project_updates: true })),
+    );
+    vi.resetModules();
+    const { resolveServerInfo } = await import("./capabilities");
+    await resolveServerInfo();
+    modules = {
+      serverRestart: await import("./serverRestart"),
+      sockets: await import("./sessionUpdatesSocket"),
+      throttle: await import("./throttleWindow"),
+    };
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    modules.sockets.setFactoryUpdatesProject("first");
+  });
+
+  afterEach(() => {
+    modules.sockets.setFactoryUpdatesProject(null);
+    modules.throttle.resetRateLimitWindowForTests();
+    vi.clearAllTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("still falls back to the root route after three failed opens while a window is open at the dial", async () => {
+    const answer = (retryAfter: string) =>
+      modules.serverRestart.observeServerResponse(() =>
+        Promise.resolve(
+          new Response("{}", {
+            status: 429,
+            headers: { "content-type": "application/json", "Retry-After": retryAfter },
+          }),
+        ),
+      );
+    await answer("1");
+    const socket = new modules.sockets.SessionUpdatesSocket("/v1/factory/updates");
+    try {
+      // The first dial waits out the window; another panel's 429 then extends it, and that
+      // wait's end dials while the window is still open. No 429 comes during the handshakes.
+      socket.start();
+      vi.advanceTimersByTime(500);
+      await answer("10");
+      vi.advanceTimersByTime(500);
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        expect(FakeWebSocket.instances).toHaveLength(attempt);
+        expect(new URL(latestWs().url).pathname).toBe("/v1/projects/first/factory/updates");
+        latestWs().close(1006);
+        vi.advanceTimersByTime(11_000);
+      }
+      expect(FakeWebSocket.instances).toHaveLength(4);
+      expect(new URL(latestWs().url).pathname).toBe("/v1/factory/updates");
+    } finally {
+      socket.stop();
+    }
+  });
+
+  it("doesn't count a handshake refused while the page is rate limited as a failed open", async () => {
+    const socket = new modules.sockets.SessionUpdatesSocket("/v1/factory/updates");
+    try {
+      socket.start();
+      for (let attempt = 1; attempt <= 4; attempt += 1) {
+        // Another request's 429 opens the window while this handshake is pending.
+        // oxlint-disable-next-line no-await-in-loop -- each attempt follows the previous close
+        await modules.serverRestart.observeServerResponse(() =>
+          Promise.resolve(
+            new Response("{}", {
+              status: 429,
+              headers: { "content-type": "application/json", "Retry-After": "1" },
+            }),
+          ),
+        );
+        expect(FakeWebSocket.instances).toHaveLength(attempt);
+        latestWs().close(1006);
+        vi.advanceTimersByTime(RECONNECT_CEILING_MS);
+        // Three failed opens would fall back to the root route; a refused one keeps the project's.
+        expect(FakeWebSocket.instances).toHaveLength(attempt + 1);
+        expect(new URL(latestWs().url).pathname).toBe("/v1/projects/first/factory/updates");
+      }
+    } finally {
+      socket.stop();
+    }
   });
 });

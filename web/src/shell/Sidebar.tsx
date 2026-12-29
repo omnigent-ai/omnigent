@@ -7,6 +7,7 @@ import {
 } from "@/lib/nestedSessionDrafts";
 import {
   EVERY_SESSION_FAMILY_COLLAPSED,
+  continuesSessionFamily,
   heldFolderRows,
   orderSessionFamilies,
   isIndentedSibling,
@@ -56,6 +57,8 @@ import {
   useSidebarTeamSessions,
   useSidebarSharedTeamSessions,
   useFactorySessionProjectFixed,
+  useFactoryRoleSessionActionsHidden,
+  isCachedFactoryRoleCurrentSession,
   isFactorySessionSummary,
 } from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
@@ -599,6 +602,7 @@ const EnclosingProjectFolderContext = createContext<{
   id: string | null;
   name: string;
   factory: boolean;
+  shared: boolean;
   rolesBySessionId: ReadonlyMap<string, ProjectIdentity>;
 } | null>(null);
 // Row-invariant values resolved once at the list owner and shared, so a row
@@ -2514,6 +2518,8 @@ function ProjectFolder({
     query.fetchNextPage,
     expanded ? conversations.findIndex((c) => c.id === activeConversationId) : -1,
     isListed,
+    query.data?.pages.length,
+    continuesSessionFamily,
   );
   const visibleCount = display.rows.length;
   // The project-scoped composer lists a ghost row at the top of the folder, as a
@@ -2546,11 +2552,13 @@ function ProjectFolder({
   const growFrom = useRef<{ height: number; count: number } | null>(null);
   useLayoutEffect(() => {
     const from = growFrom.current;
-    growFrom.current = null;
     if (from && listRef.current && listRef.current.childElementCount > from.count) {
+      growFrom.current = null;
       slideOpenAppendedRows(listRef.current, from.height, from.count);
+    } else if (!display.isLoadingMore) {
+      growFrom.current = null;
     }
-  }, [visibleCount]);
+  }, [visibleCount, display.isLoadingMore]);
   const showMore = () => {
     growFrom.current = {
       height: listRef.current?.offsetHeight ?? 0,
@@ -2678,6 +2686,7 @@ function ProjectFolder({
       id: projectId,
       name,
       factory: factoryFolder,
+      shared: !!shared,
       rolesBySessionId: new Map(
         canShowRoles
           ? (roster?.data ?? []).flatMap((role) =>
@@ -2688,7 +2697,7 @@ function ProjectFolder({
           : [],
       ),
     }),
-    [projectId, name, roster, canShowRoles, factoryFolder],
+    [projectId, name, roster, canShowRoles, factoryFolder, shared],
   );
   const sessionError = shared ? sharedRows.isError : query.isError;
   const sessionFetching = shared ? sharedRows.isFetching : query.isFetching;
@@ -2737,10 +2746,9 @@ function ProjectFolder({
   } else if (display.hasMore) {
     footer = (
       <ProjectShowMoreRow
-        loading={!shared && query.isFetchingNextPage}
+        loading={display.isLoadingMore || (!shared && query.isFetchingNextPage)}
         marker={hiddenMarker}
         onShowMore={showMore}
-        alignTitleWithFamilies={collapsedFamilies !== EVERY_SESSION_FAMILY_COLLAPSED}
       />
     );
   }
@@ -3070,13 +3078,10 @@ function ProjectShowMoreRow({
   loading,
   marker,
   onShowMore,
-  alignTitleWithFamilies = false,
 }: {
   loading: boolean;
   marker: SessionState | null;
   onShowMore: () => unknown;
-  /** Start the label at the session titles' edge past the family icon gutter. */
-  alignTitleWithFamilies?: boolean;
 }) {
   return (
     <div className="pl-6">
@@ -3092,7 +3097,6 @@ function ProjectShowMoreRow({
           SIDEBAR_ROW,
           "relative flex w-full cursor-pointer items-center text-left text-muted-foreground transition-colors aria-disabled:cursor-default",
           SIDEBAR_HOVER_HIGHLIGHT,
-          alignTitleWithFamilies && "pl-8",
         )}
       >
         {loading ? (
@@ -3589,14 +3593,18 @@ function ConversationList({
     // by the `omnigent.pinned` label value (pin time, or a dragged position;
     // newest pin at the bottom), NOT by `updated_at`, so a
     // pinned session holds its slot when a new message bumps its `updated_at`.
+    // A family's members still follow the selected ordering.
     // Pins are ownership-agnostic, so the Pinned section always shows every
     // non-archived pin regardless of the My/Shared/All/Archived filter — it's
     // scoped to notArchived (not tabScoped), so an owned pin stays visible on
     // the Shared tab, a shared pin stays visible on My sessions, and the pins
     // don't vanish on the Archived tab either. (An archived session is never
     // pinned into the live sections — hence notArchived, not allWithPinned.)
+    const pinnedRows = notArchived.filter((c) => isSessionPinned(c, pinnedSet));
     const pinned = orderSessionFamilies(
-      orderByPinnedTimestamp(notArchived.filter((c) => isSessionPinned(c, pinnedSet))),
+      orderByPinnedTimestamp(pinnedRows),
+      undefined,
+      sortConversations(pinnedRows, activeOverride, frozenKeys, sortBy, customOrder),
     );
     const pinnedIdSet = new Set(pinned.map((c) => c.id));
 
@@ -3781,6 +3789,9 @@ function ConversationList({
     conversationsQuery.hasNextPage,
     conversationsQuery.fetchNextPage,
     listRows.findIndex((c) => c.id === resolvedActiveId),
+    undefined,
+    undefined,
+    continuesSessionFamily,
   );
   const sections = useMemo(() => {
     const sharedCount = Math.min(loadedSections.shared.length, displayPagination.rows.length);
@@ -4203,6 +4214,11 @@ function ConversationList({
       if (
         (action.kind === "move" || action.kind === "ungroup") &&
         event.active.data.current?.canMoveProject === false
+      )
+        return;
+      if (
+        (action.kind === "pin" || action.kind === "unpin") &&
+        event.active.data.current?.canPin === false
       )
         return;
       if (action.kind === "move") {
@@ -6286,7 +6302,6 @@ function ConversationSection({
       familyParentId={familyParentId(conv)}
       familyExpanded={familyExpandedState(conv)}
       familyMenuCount={familyMenuCount(conv) || undefined}
-      alignTitleWithFamilies={!headsOnly}
       onToggleFamily={() => onToggleFamily(conv.family!.id)}
       isActive={isRowActive(conv)}
       inActiveGrid={gridMembers.has(conv.id)}
@@ -6568,6 +6583,7 @@ export function ConversationMenuItems({
   reorder?: { previousId?: string; nextId?: string };
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const info = useServerInfo();
   useMutedProjects();
   const isMuted = isSessionMuted(conversation);
@@ -6751,17 +6767,21 @@ export function ConversationMenuItems({
       )}
       {/* Desktop pins from the hover button unless Settings hides it; archived
           rows omit Pin (archive outranks pin). */}
-      {onTogglePinned && !kanbanCard && !isArchived && !isIndentedSibling(conversation) && (
-        <C.Item
-          data-testid="pin-conversation"
-          disabled={pinSaving || (!isPinned && atPinCap)}
-          className={cn("mobile-touch-target", showQuickActions && "md:hidden")}
-          onSelect={() => onTogglePinned(conversation.id)}
-        >
-          {isPinned ? <PinOffIcon className="size-3.5" /> : <PinIcon className="size-3.5" />}
-          {isPinned ? "Unpin" : "Pin"}
-        </C.Item>
-      )}
+      {onTogglePinned &&
+        !kanbanCard &&
+        !isArchived &&
+        !roleActionsHidden &&
+        !isIndentedSibling(conversation) && (
+          <C.Item
+            data-testid="pin-conversation"
+            disabled={pinSaving || (!isPinned && atPinCap)}
+            className={cn("mobile-touch-target", showQuickActions && "md:hidden")}
+            onSelect={() => onTogglePinned(conversation.id)}
+          >
+            {isPinned ? <PinOffIcon className="size-3.5" /> : <PinIcon className="size-3.5" />}
+            {isPinned ? "Unpin" : "Pin"}
+          </C.Item>
+        )}
       {/* Single-user mode has no other users to share with — omit the item
           entirely rather than showing it disabled. */}
       {!kanbanCard &&
@@ -6984,7 +7004,7 @@ export function ConversationMenuItems({
             </TooltipContent>
           </Tooltip>
         ))}
-      {isOwner ? (
+      {roleActionsHidden ? null : isOwner ? (
         <C.Item
           className="mobile-touch-target"
           data-testid="archive-conversation"
@@ -7025,7 +7045,9 @@ export function ConversationMenuItems({
           always-dead row; Leave is the action that row should have offered all
           along, so it reuses the slot, the trash icon, and the destructive
           styling rather than adding a button beneath it. Single-user mode has no
-          sharing, so it keeps the plain owner Delete. */}
+          sharing, so it keeps the plain owner Delete. Leave shows only when the
+          server advertises it; until then, or where grants come from outside the
+          server, the owner-only Delete comes back, greyed with its reason like Archive. */}
       {isOwner || isSingleUser ? (
         <C.Item
           className="mobile-touch-target"
@@ -7036,6 +7058,25 @@ export function ConversationMenuItems({
           <Trash2Icon className="size-3.5" />
           Delete
         </C.Item>
+      ) : info === "loading" || info.session_leave_enabled !== true ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <div>
+              <C.Item
+                className="mobile-touch-target"
+                data-testid="delete-conversation"
+                variant="destructive"
+                disabled
+              >
+                <Trash2Icon className="size-3.5" />
+                Delete
+              </C.Item>
+            </div>
+          </TooltipTrigger>
+          <TooltipContent side="left">
+            Only the session owner can delete this session
+          </TooltipContent>
+        </Tooltip>
       ) : (
         <C.Item
           className="mobile-touch-target"
@@ -7547,7 +7588,6 @@ function ConversationRowImpl({
   conversation,
   familyIndented = false,
   familyExpanded,
-  alignTitleWithFamilies = false,
   familyNestedCount,
   familyMenuCount,
   familyParentTitle,
@@ -7576,8 +7616,6 @@ function ConversationRowImpl({
   placement?: VirtualRowPlacement;
   familyIndented?: boolean;
   familyExpanded?: boolean;
-  /** Reserve the family icon's gutter so every title lines up with nested titles. */
-  alignTitleWithFamilies?: boolean;
   /** Loaded nested sessions under this family parent, for its tooltip. */
   familyNestedCount?: number;
   /** Nested sessions reached from the session title menu, badged on their hidden family's head. */
@@ -7610,6 +7648,7 @@ function ConversationRowImpl({
   reorderIndex?: number;
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
   let pinTooltip = isPinned ? "Unpin" : "Pin";
@@ -7801,6 +7840,10 @@ function ConversationRowImpl({
   const viewerId = useContext(ViewerIdContext);
   const resolvedViewerId = useContext(ResolvedViewerIdContext);
   const isOwner = isOwnedByViewer(conversation, viewerId);
+  // When pins hold only the viewer's own sessions, pinning someone else's
+  // session is refused, so its row offers no Pin.
+  const { pinsIncludeShared, sharedAvailable } = useContext(SidebarConfigContext);
+  const canPin = isOwner || (pinsIncludeShared && sharedAvailable);
   // Server-wide sharing kill switch (OMNIGENT_SHARING_MODE=off) reported by
   // /v1/info — disables the row's Share item even for managers. Fail open
   // (share enabled) while the capability probe is still loading. From context.
@@ -7935,16 +7978,16 @@ function ConversationRowImpl({
   const trailingLayout =
     TRAILING_SLOT_LAYOUT[trailingSlotKind(sessionState, hasSessionIndicator, showUpdated)];
   const showHarness = show.includes("harness");
+  const enclosingFolder = useContext(EnclosingProjectFolderContext);
   const resolvedFactoryRole = useFactorySessionRole({
     sidebar: true,
-    cacheOnly: isFactorySessionSummary(conversation),
+    cacheOnly: isFactorySessionSummary(conversation) || enclosingFolder?.shared === true,
     sessionId: conversation.id,
     projectId: !isOwner || isFeatureEnabled(serverInfo, "factory") ? conversation.project_id : null,
     labels: conversation.labels,
   });
   // A row in its own project's folder already sits under that name; pins, other
   // groupings and runs placed in the automation folder don't.
-  const enclosingFolder = useContext(EnclosingProjectFolderContext);
   const factoryRole =
     resolvedFactoryRole ??
     (conversation.project_id === enclosingFolder?.id
@@ -8005,6 +8048,7 @@ function ConversationRowImpl({
       isPinned,
       canManage: isOwner && !familyIndented && !isIndentedSibling(conversation),
       canMoveProject: !isIndentedSibling(conversation) && !hasFixedFactoryProject(conversation),
+      canPin: !roleActionsHidden,
       canMoveNest: canMoveNest && nestMoves.canJoin,
       canDetachNest: canMoveNest && !!conversation.family,
       familyId: conversation.family?.id,
@@ -8085,9 +8129,7 @@ function ConversationRowImpl({
       <li ref={setPlacedRowRef} className={cn(familyIndented && "ml-6")} {...placementProps}>
         <SidebarEditRow
           // Same gutter as the row's title: pl-7 + the input's px-1 match the row's pl-8.
-          className={cn(
-            (familyExpanded !== undefined || (alignTitleWithFamilies && !familyIndented)) && "pl-7",
-          )}
+          className={familyExpanded !== undefined ? "pl-7" : undefined}
           // Prefer the just-committed name so a rename reopened before the
           // prop catches up starts from what the row shows.
           initialTitle={pendingTitle ?? conversation.title ?? ""}
@@ -8125,7 +8167,7 @@ function ConversationRowImpl({
     canStop,
     canMarkUnread,
     currentProject,
-    onTogglePinned,
+    onTogglePinned: canPin ? onTogglePinned : undefined,
     onMarkUnread: () => markConversationUnread(conversation.id, conversation.updated_at),
     onMarkRead: () => markConversationRead(conversation.id, conversation.updated_at),
     onProjectAssigned,
@@ -8264,9 +8306,7 @@ function ConversationRowImpl({
           "w-full",
           // Touch reaches the row menu by long press.
           "mobile-touch-target",
-          // Aligns the parent title with its nested rows' titles (ml-6 + px-2); other
-          // top-level rows keep the same gutter so every title starts at one edge.
-          (familyExpanded !== undefined || (alignTitleWithFamilies && !familyIndented)) && "pl-8",
+          familyExpanded !== undefined && "pl-8",
           // Mobile drops the pin + kebab (see the trailing controls below), so it
           // reserves only what the badge needs — the same width desktop uses at
           // rest, before hover reveals the controls.
@@ -8472,7 +8512,9 @@ function ConversationRowImpl({
           {/* Archived rows omit the pin entirely: pinning is meaningless there
               (archive outranks pin), so there's no pin action even on hover. */}
           {showQuickActions &&
+            canPin &&
             !isArchived &&
+            !roleActionsHidden &&
             !familyIndented &&
             !isIndentedSibling(conversation) && (
               <Tooltip disableHoverableContent>
@@ -8515,7 +8557,7 @@ function ConversationRowImpl({
           {/* Archive is owner-only, same as the kebab's Archive item; non-owners
               don't get the quick affordance and instead see that item disabled
               with an explanation. */}
-          {showQuickActions && isOwner && (
+          {showQuickActions && isOwner && !roleActionsHidden && (
             <Tooltip disableHoverableContent>
               <TooltipContent
                 shortcut={
@@ -8945,7 +8987,6 @@ const ConversationRow = memo(ConversationRowImpl, (prev, next) => {
   return (
     prev.familyIndented === next.familyIndented &&
     prev.familyExpanded === next.familyExpanded &&
-    prev.alignTitleWithFamilies === next.alignTitleWithFamilies &&
     prev.familyNestedCount === next.familyNestedCount &&
     prev.familyMenuCount === next.familyMenuCount &&
     prev.familyParentTitle === next.familyParentTitle &&
@@ -9975,6 +10016,7 @@ function BulkActionBar({
   onProjectAssigned?: (projectName: string) => void;
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const factoryOn = useFactoryFeature();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const quickPick = useQuickPickPaletteEnabled();
@@ -10016,18 +10058,21 @@ function BulkActionBar({
   );
   const deleteSourceAutomations = useDeleteSourceAutomations();
 
-  const archivedSelected = useMemo(
-    () => ownedSelected.filter((c) => c.archived === true),
-    [ownedSelected],
+  // A role's current session offers no Archive, so archiving the selection leaves it out.
+  // Read from the cached rosters each render; nothing is fetched.
+  const archivableSelected = ownedSelected.filter(
+    (c) => !isCachedFactoryRoleCurrentSession(queryClient, c, factoryOn),
   );
-
-  const nonArchivedSelected = useMemo(
-    () => ownedSelected.filter((c) => c.archived !== true),
-    [ownedSelected],
-  );
+  const archivedSelected = archivableSelected.filter((c) => c.archived === true);
+  const nonArchivedSelected = archivableSelected.filter((c) => c.archived !== true);
 
   const allSelectedSameArchiveGroup =
-    ownedSelected.length > 0 && (archivedSelected.length === 0 || nonArchivedSelected.length === 0);
+    archivableSelected.length > 0 &&
+    (archivedSelected.length === 0 || nonArchivedSelected.length === 0);
+  // Owned rows that are all a role's current session leave nothing to archive.
+  const showArchive =
+    (ownedSelected.length === 0 || archivableSelected.length > 0) &&
+    !(allSelectedSameArchiveGroup && archivedSelected.length > 0);
 
   const count = selectedIds.size;
   const isBusy = bulkArchive.isPending || bulkDelete.isPending || bulkMove.isPending;
@@ -10189,7 +10234,8 @@ function BulkActionBar({
       unread: unreadSelected.length,
       flaggable: flaggableSelected.length,
       owned: ownedSelected.length,
-      ownedArchived: archivedSelected.length,
+      archivable: archivableSelected.length,
+      archivableArchived: archivedSelected.length,
       canMove: canMoveSelection,
       busy: isBusy,
     },
@@ -10268,7 +10314,7 @@ function BulkActionBar({
                 <TooltipContent side="bottom">Mark as unread</TooltipContent>
               </Tooltip>
             )}
-            {!(allSelectedSameArchiveGroup && archivedSelected.length > 0) && (
+            {showArchive && (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button

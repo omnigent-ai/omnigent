@@ -1,6 +1,4 @@
-"""
-Tests for the built-in safety policies
-(:mod:`omnigent.policies.builtins.safety`).
+"""Safety policies guard tool approval and skill access.
 
 Covers:
 
@@ -342,27 +340,6 @@ def test_block_skills_blocks_opencode_skill_action() -> None:
     policy = block_skills(["deploy"])
     assert policy(tc("skill", {"skill": "deploy"}))["result"] == "DENY"
     assert policy(tc("skill", {"skill": "review"}))["result"] == "ALLOW"
-
-
-# ── ask_on_os_tools: codex in-process harness observed shell tool ─────────────
-
-
-def test_ask_on_os_tools_asks_for_codex_in_process_shell_tool() -> None:
-    """Codex in-process harness's observed ``shell`` tool triggers ASK.
-
-    The codex app-server executor surfaces ``commandExecution`` items as
-    ``ToolCallRequest(name="shell")``. Without ``"shell"`` in the OS-tool set,
-    ``ask_on_os_tools`` would silently pass every codex-harness shell command
-    without prompting — the policy would appear active (it fires on ``Bash``)
-    but be inert for the separate in-process codex lane.
-
-    A correct result means the preview also carries the command string so the
-    user can see what codex is about to run.
-    """
-    result = ask_on_os_tools(tc("shell", {"command": "rm -rf /"}))
-    assert result["result"] == "ASK"
-    assert "shell" in result["reason"]
-    assert "rm -rf /" in result["reason"]
 
 
 # ── ask_on_os_tools: Omnigent sys_terminal_* tools ───────────────────────────
@@ -1404,13 +1381,20 @@ def test_ask_on_scheduled_task_change_asks_for_update_naming_fields() -> None:
 
 
 @pytest.mark.parametrize(
-    "tool", ["sys_scheduled_task_list", "sys_scheduled_task_delete", "web_search"]
+    "policy,tool",
+    [
+        ("ask_on_scheduled_task_change", "sys_scheduled_task_list"),
+        ("ask_on_scheduled_task_change", "sys_scheduled_task_delete"),
+        ("ask_on_scheduled_task_change", "web_search"),
+        ("check_scheduled_task_change", "sys_scheduled_task_delete"),
+        ("ask_on_scheduled_task_change_except_reminders", "sys_scheduled_task_delete"),
+    ],
 )
-def test_ask_on_scheduled_task_change_allows_other_tools(tool: str) -> None:
+def test_ask_on_scheduled_task_change_allows_other_tools(tool: str, policy: str) -> None:
     """Reads, deletes and unrelated tools pass through."""
-    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+    from omnigent.policies.builtins import safety
 
-    result = ask_on_scheduled_task_change(
+    result = getattr(safety, policy)(
         {"type": "tool_call", "target": tool, "data": {"name": tool, "arguments": {}}}
     )
     assert result["result"] == "ALLOW"

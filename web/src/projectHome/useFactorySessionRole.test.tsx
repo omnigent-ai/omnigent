@@ -59,14 +59,36 @@ it("shares one summary-enabled roster request between the reader and board", asy
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const { result, unmount } = renderHook(
-    () => ({
-      reader: useSidebarSharedTeamSessions(projectId, true, "owner@example.com"),
+  const { result, rerender, unmount } = renderHook(
+    ({ loaded }: { loaded: Conversation[] }) => ({
+      reader: useSidebarSharedTeamSessions(projectId, true, "owner@example.com", loaded),
       board: useFactoryLead(projectId),
     }),
-    { wrapper },
+    { wrapper, initialProps: { loaded: [] as Conversation[] } },
   );
   await waitFor(() => expect(result.current.reader.sessions[0]?.id).toBe("lead"));
+  expect(result.current.reader.sessions[0].labels).toEqual({
+    "omnigent.project_identity_id": "orchestrator",
+  });
+  rerender({
+    loaded: [
+      {
+        id: "lead",
+        object: "conversation",
+        title: "Loaded lead",
+        created_at: 1,
+        updated_at: 1,
+        permission_level: 1,
+        project_id: projectId,
+        owner: "owner@example.com",
+        labels: { custom: "kept" },
+      },
+    ],
+  });
+  expect(result.current.reader.sessions[0].labels).toEqual({
+    custom: "kept",
+    "omnigent.project_identity_id": "orchestrator",
+  });
   expect(result.current.board.lead?.active_session_id).toBe("lead");
   const request = `/v1/projects/${projectId}/identities?limit=100&include_sessions=true`;
   expect(requests).toEqual([request]);
@@ -287,6 +309,78 @@ it.each([true, false])(
     questionRow.unmount();
     approvalRow.unmount();
     pinControls.unmount();
+    client.clear();
+  },
+);
+
+it.each([true, false])(
+  "keeps a worker heading its role's family out of the sidebar only with Factory on: %s",
+  async (factoryOn) => {
+    const projectId = "example-project";
+    const session = (id: string, extra: Partial<Conversation> = {}): Conversation => ({
+      id,
+      object: "conversation",
+      title: id,
+      created_at: 0,
+      updated_at: 0,
+      permission_level: null,
+      project_id: projectId,
+      status: "idle",
+      labels: {},
+      ...extra,
+    });
+    const roleFamily = { id: "old-role", representative_id: "worker", pinned: false };
+    // No role row is loaded, so only the role-created family asks for the project's settings.
+    const rows = [
+      session("worker", { family: { ...roleFamily, role_created: true } }),
+      session("nested", { family: { ...roleFamily, role_created: true } }),
+      session("person-family", {
+        family: { id: "person", representative_id: "person-family", pinned: false },
+      }),
+      session("elsewhere", {
+        project_id: "other-project",
+        family: { id: "other", representative_id: "elsewhere", pinned: false, role_created: true },
+      }),
+    ];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+      if (url.pathname.endsWith("/identities"))
+        return Promise.resolve(Response.json({ data: [], next_cursor: null }));
+      // The other project has Factory off, so its role-created family stays listed.
+      if (url.pathname.endsWith("/factory"))
+        return Promise.resolve(
+          Response.json({ enabled: factoryOn && url.pathname.includes(projectId) }),
+        );
+      throw new Error(`Unexpected request: ${url.pathname}`);
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider
+          info={{
+            ...FALLBACK_SERVER_INFO,
+            factory_available: true,
+            features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+          }}
+        >
+          {children}
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    );
+    const { result, unmount } = renderHook(() => useSidebarTeamSessions(rows, "viewer"), {
+      wrapper,
+    });
+    const ids = () => result.current.map((row) => row.id);
+    const listed = ["worker", "nested", "person-family", "elsewhere"];
+    // Until the project's settings say Factory is on, every row stays listed.
+    expect(ids()).toEqual(listed);
+    await waitFor(() =>
+      expect(client.getQueryData(factoryKeys.settings(projectId))).toEqual({
+        enabled: factoryOn,
+      }),
+    );
+    await waitFor(() => expect(ids()).toEqual(factoryOn ? ["person-family", "elsewhere"] : listed));
+    unmount();
     client.clear();
   },
 );

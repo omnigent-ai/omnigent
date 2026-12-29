@@ -61,7 +61,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   copy replaces the whole parked draft, even with no text or no attachments; the
   token leaves the URL and is released once the composer takes it. An agent
   suggestion's action button in the Inbox uses the same handoff with the action's
-  prompt, so the viewer edits and sends it.
+  prompt, so the viewer edits and sends it. An action with `target: "source_session"`
+  does not open the composer: it sends its prompt as the viewer's message to the
+  posting session, in place (see `automation-failures.md`). Omni Advisor
+  items never carry that target (the server refuses it) and keep the composer handoff.
 - `offline-hosts`: the new-session host picker keeps other offline hosts collapsed,
   revealing five at a time in server recency order in a scrollable list. The selected
   offline host and desktop reconnect action stay visible. Closing the menu resets it.
@@ -115,7 +118,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `project-session-defaults`: Project settings store a default agent and, for
   Claude Code, Codex, and Pi, a default model and reasoning effort; the
   new-session composer opened in that project (`/?project=<name>`) starts with
-  them. A project created with a repository seeds its sandbox provider and
+  them. Picking an agent with another harness clears the saved model, effort and
+  default permission mode; another agent on the same harness keeps them. A
+  project created with a repository seeds its sandbox provider and
   repository into a sandbox pick, and a managed create without those fields takes
   them from the project. A malformed saved repository (for example a legacy bare
   string) is ignored. The Fork dialog and CLI, API, and scheduled creates don't apply model
@@ -129,12 +134,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
-- `project-factory-slack-links`: Connections → **Manage channel links** shows
-  **Slack channels** only to the project owner when Factory and beta storage
-  are available. The owner can page through linked channels and link or unlink
-  one immediately. Conflicts and other failures retain the
-  current list and form draft; unavailable or older servers make no Slack-link
-  request.
+- `project-factory-slack-links`: **Connections → Slack → Open** shows linked
+  channels to project readers when Factory and beta storage are available.
+  **Connection details** starts collapsed. Only the owner gets **Link channel**,
+  **Pause**/**Resume**, **Repair** and immediate **Disconnect**. **Show more**
+  pages through links; failures show **Retry** and retain existing rows and the
+  form draft. A direct connection link selects its row without granting access.
+  Unavailable settings make no Slack-links request.
 - `config-cycle-hotkeys`: Ctrl+Alt+M cycles models and Ctrl+Alt+E cycles effort
   in both composers (Ctrl on every platform). The relevant menu briefly opens
   with the selected choice highlighted, preserving draft and input focus. In an
@@ -531,6 +537,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `agent-pending-draft`: while a session's agent binding is still resolving
   ("Waiting for agents…"), the message box and its reply-quote text stay
   editable and selectable; only sending waits for the agent.
+- `access-lock`: a collaborator without edit access can't message the agent.
+  The message box is disabled and reads "You have read-only access to this
+  session" for a Viewer, or "You have comment-only access to this session" for a
+  Commenter, who can still comment on the session's files. Send and Interrupt
+  are unavailable, and Escape doesn't stop a running turn. A structural
+  read-only reason, such as a mirrored transcript, replaces either placeholder.
 - `browser-pointer-queue`: desktop Design-mode instructions (older shells) follow
   the same queue and always-steer preference, keeping their element screenshots.
   Annotate/Draw requests skip the queue: they wait in their own outbox, saved in
@@ -760,7 +772,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   tools**; on a React page, **Parent component** in Annotate steps the pick out
   to the component around the element. Where they're unavailable (older shells),
   enable Design mode instead, click an element, type an instruction in the
-  floating popup, and use Send or Enter.
+  floating popup, and use Send or Enter. In a read-only sub-agent session (a
+  Claude Code sub-agent, or a closed sub-agent other than a Codex side chat) the
+  send is refused with "This session is read-only."
 - With the `chrome_browser` feature on, the session's **Chrome browser** tab has
   the same Draw (no Annotate) over a still of its page, sent through the same
   outbox; see `chrome-browser-draw` in [the Chrome browser map](chrome-browser.md).
@@ -780,7 +794,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   time-of-day greeting. With Factory on for you and `factory_home_ideas` on
   (off by default), choose an idea card under **Build your Agent Factory**: it
   replaces the draft and focuses the composer without sending
-  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). The composer is then in
+  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). **Custom**, above the
+  cards, enters the same mode with an empty prompt asking what the factory
+  should do; it clears a card's untouched prompt but keeps typed text and tags.
+  Its name, **My project**, skips one a saved project has (**My project 2**, …),
+  even once the list loads late, until renamed or created. The composer is then in
   project mode: Send reads **Create project**, and a bar above the prompt names
   the project and its folder. Click the name to rename it (Enter keeps, Escape
   discards), or open the folder to choose a new folder, the current one, or
@@ -789,10 +807,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   automatic-review mode (Auto on Claude, Approve for me on Codex), or its default
   where Factory offers none, and the note says so. An agent whose Lead can't
   start (Pi on a server that declares no Pi role mode, or Cursor without Ask,
-  Plan or Auto-review) gets a note and a disabled Create. In a sandbox, the profile picker shows and keeps the
-  provider's default profile, which the project's sandboxes use; a provider
-  without a default, or whose default it no longer lists, is refused the same
-  way; if it lists profiles, the picker reads **No default profile**. File tags
+  Plan or Auto-review) gets a note and a disabled Create. In a sandbox, the profile picker is hidden,
+  because the project's sandboxes use the provider's default profile; ✕ brings
+  it back with the composer's pick. A provider without a default, or whose
+  default it no longer lists, is refused the same way. File tags
   work only when the project uses the current folder. Create makes the folder
   and project, then
   opens its Lead with the prompt and tags. A failed create keeps the prompt and
@@ -871,7 +889,8 @@ and opens the composer with its prompt`).
   Claude Code, Codex, or Pi as the agent, then set **Model** and **Effort**.
   Click **New session in project** and check the pill shows both.
 - As the project owner with Factory and beta storage enabled, open **Connections
-  → Manage channel links** to page through, link and unlink Slack channels. Confirm
+  → Slack → Open** to page through links with **Show more**, **Link channel** or
+  **Disconnect**. Confirm
   changes save immediately and a channel-claim conflict preserves every field.
 - Attach files or type `/` before the first send.
 - For a managed sandbox, submit a prompt and close the browser once the session
@@ -1157,7 +1176,7 @@ composer with its prompt`).
   ladder and precedence cases in `web/src/shell/ProjectSettingsDialog.test.tsx`
   and `web/src/shell/NewChatDialog.projectPrefill.test.tsx`.
 - **`project-factory-slack-links`:**
-  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the main link/unlink
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the main **Link channel**/**Disconnect**
   flow and the project Factory opt-in boundary. The server authorization and
   uniqueness contract is covered by `tests/server/test_factory_beta_slack_link.py`.
 - **`effort-picker`, SDK in-session composer:**

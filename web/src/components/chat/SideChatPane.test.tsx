@@ -74,7 +74,17 @@ vi.mock("@/store/chatStore", async (importOriginal) => ({
   ensureConversationStreamed: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock("@/components/composer/ComposerAddMenu", () => ({ ComposerAddMenu: () => null }));
+// The menu is stubbed to a bare trigger that calls its attach handler; the menu itself is not under test here.
+vi.mock("@/components/composer/ComposerAddMenu", () => ({
+  ComposerAddMenu: ({ testIdPrefix, onAttach }: { testIdPrefix: string; onAttach: () => void }) => (
+    <button
+      type="button"
+      aria-label="Add"
+      data-testid={`${testIdPrefix}-attach`}
+      onClick={onAttach}
+    />
+  ),
+}));
 const mic = vi.hoisted(() => ({ current: null as ComposerMicButtonProps | null }));
 vi.mock("@/components/ComposerMicButton", () => ({
   ComposerMicButton: (props: ComposerMicButtonProps) => {
@@ -407,6 +417,15 @@ describe("side-chat working indicator", () => {
     expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(localStorage.getItem(`omnigent.sideChatInherited:${childId}`)).toBeNull();
+  });
+  it.each([
+    ['"Loading session…"', undefined],
+    ["the status of a send on its way", "Starting your project’s Lead…"],
+  ] as const)("shows %s while a full session's history loads", (_case, emptyStatus) => {
+    conversationRegistry.acquire(childId).setState({ loadingConversation: true });
+    renderPane(<SideChatPane childId={childId} fullSession emptyStatus={emptyStatus} />);
+    expect(screen.getByRole("status")).toHaveTextContent(emptyStatus ?? "Loading session…");
+    if (emptyStatus) expect(screen.queryByText("Loading session…")).toBeNull();
   });
   it.each([
     ['"No messages yet"', undefined],
@@ -820,6 +839,26 @@ describe("side chat opened from a + button", () => {
     expect(screen.getByTestId("side-chat-input")).not.toHaveFocus();
     expect(screen.getByTestId("main-composer")).toHaveFocus();
     expect(useChatStore.getState().sideChatComposers[childId]?.autoFocus).toBe(false);
+  });
+});
+
+describe("side chat attach picker", () => {
+  it("keeps the file input laid out inside the + trigger's wrapper, invisible and out of the way", () => {
+    const { container } = renderPane(<SideChatPane childId={childId} />);
+    const trigger = screen.getByTestId("side-chat-attach");
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(input).not.toHaveClass("hidden");
+    expect(input).not.toHaveAttribute("hidden");
+    expect(input).toHaveClass("absolute", "inset-0", "opacity-0", "pointer-events-none");
+    expect(input).toHaveAttribute("tabindex", "-1");
+    expect(input).toHaveAttribute("aria-hidden", "true");
+    expect(input.parentElement).toHaveClass("relative");
+    expect(input.parentElement).toContainElement(trigger);
+
+    const clicked = vi.fn();
+    input.addEventListener("click", clicked);
+    fireEvent.click(trigger);
+    expect(clicked).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1262,6 +1301,40 @@ describe("side-chat selection reply", () => {
     expect(screen.queryByAltText("shot.png")).toBeNull();
   });
 
+  it("refuses attachments in a Codex side chat and keeps Send disabled without text", () => {
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+    mockSession.labels = {
+      "omnigent.wrapper": "codex-native-ui-subagent",
+      "omnigent.codex_native.subagent_thread_id": "thread_side",
+    };
+    mockSession.snapshot = { kind: "sub_agent", parentSessionId: "conv_main" };
+    useChatStore.setState({
+      sideChatComposers: {
+        [childId]: { text: "", files: [new File(["x"], "stale.png", { type: "image/png" })] },
+      },
+    });
+    renderPane(<SideChatPane childId={childId} />);
+    const input = screen.getByTestId("side-chat-input");
+    const file = new File([new Uint8Array(10)], "shot.png", { type: "image/png" });
+    fireEvent.paste(input, {
+      clipboardData: { items: [{ kind: "file", type: file.type, getAsFile: () => file }] },
+    });
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      "Codex side chats take text only. Attachments can't be sent.",
+    );
+    expect(useChatStore.getState().sideChatComposers[childId].files).toEqual([]);
+    expect(screen.queryByAltText("shot.png")).toBeNull();
+    expect(screen.getByTestId("side-chat-send")).toBeDisabled();
+    fireEvent.change(input, { target: { value: "Just text" } });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      "Just text",
+      "agent_side",
+      undefined,
+      expect.anything(),
+    );
+  });
+
   it.each([false, true])("inserts pasted text as typed input (pending: %s)", (pending) => {
     if (!pending) conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
     renderPane(<SideChatPane childId={pending ? "pending:side" : childId} />);
@@ -1306,8 +1379,16 @@ describe("side-chat selection reply", () => {
 
   it("does not offer Reply in a read-only side chat", () => {
     renderPane(<SideChatPane childId={childId} readOnly />);
-    selectText(screen.getByText("This side chat has ended and can’t be continued."));
+    selectText(screen.getByText("This session is read-only."));
     expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+  });
+
+  it("tells a viewer who can't send to an open side chat that the session is read-only", () => {
+    renderPane(<SideChatPane childId={childId} readOnly />);
+
+    expect(screen.getByText("This session is read-only.")).toBeInTheDocument();
+    expect(screen.queryByText("This side chat has ended and can’t be continued.")).toBeNull();
+    expect(screen.queryByTestId("side-chat-input")).toBeNull();
   });
 
   it("does not offer Reply while a side chat is starting", () => {
@@ -3015,6 +3096,27 @@ describe("side-chat slash commands", () => {
     return input as HTMLTextAreaElement;
   }
 
+  it("keeps the first line of a long draft in view when Tab completes a skill", async () => {
+    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
+    skillsFixture.current = { skills: [review], skillsStatus: "ready" };
+    renderPane(<SideChatPane childId={childId} />);
+    const rest = "\nmore context".repeat(20);
+    const input = typeSlash(`/rev${rest}`);
+    await userEvent.click(input);
+    fireEvent.select(input, { target: { selectionStart: 4, selectionEnd: 4 } });
+    // jsdom has no layout. Give the draft a scrollable ten-row viewport.
+    input.style.lineHeight = "20px";
+    input.style.padding = "0px";
+    Object.defineProperties(input, {
+      scrollHeight: { value: 420 },
+      clientHeight: { value: 200 },
+    });
+    fireEvent.keyDown(input, { key: "Tab" });
+    expect(input).toHaveValue(`/review${rest}`);
+    expect(input.selectionStart).toBe(7);
+    expect(input.scrollTop).toBe(0);
+  });
+
   it("offers the child's skills when typing / in a live side chat", () => {
     conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     skillsFixture.current = { skills: [review], skillsStatus: "ready" };
@@ -4224,7 +4326,9 @@ describe("side-chat Factory question tray", () => {
     expect(composerCard()).toHaveClass("ring-brand-accent");
     expect(input()).toHaveValue("The billing service");
     expect(suggestionNote()).toBeVisible();
-    expect(composerCard()).toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(composerCard()).toHaveClass("[&_.composer-input-text]:text-foreground");
+    expect(input()).toBeEnabled();
+    expect(input()).not.toHaveAttribute("readonly");
 
     fireEvent.click(screen.getByTestId("side-chat-send"));
     await waitFor(() => expect(entry.getState().pendingUserMessages).toHaveLength(1));

@@ -1,3 +1,4 @@
+import { FactoryTicketLinksProvider } from "@/components/blocks/FactoryTicketLink";
 import {
   memo,
   startTransition,
@@ -586,23 +587,26 @@ function TranscriptImpl({
               <>
                 {/* Older pages prepend here while their request is in flight. */}
                 {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-                <FactoryCardPinsProvider pins={factoryPins}>
-                  <VirtualBubbleList
-                    bubbles={display.streamBubbles}
-                    scrollEl={scroller?.el ?? null}
-                    lastAssistantIndex={lastAssistantIndex}
-                    showsWorking={display.showsWorking}
-                    sessionIdle={sessionStatus === "idle"}
-                    conversationId={display.conversationId}
-                    hasTasks={display.hasTasks}
-                    loadingMoreHistory={display.loadingMoreHistory}
-                    disableVirtualization={disableVirtualization}
-                    messageId={messageId}
-                    onGeometryChange={onGeometryChange}
-                  />
-                  {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
-                  <PinnedFactoryCards pins={factoryPins} />
-                </FactoryCardPinsProvider>
+                <FactoryTicketLinksProvider sessionId={display.conversationId}>
+                  <FactoryCardPinsProvider pins={factoryPins}>
+                    <VirtualBubbleList
+                      bubbles={display.streamBubbles}
+                      scrollEl={scroller?.el ?? null}
+                      lastAssistantIndex={lastAssistantIndex}
+                      showsWorking={display.showsWorking}
+                      sessionIdle={sessionStatus === "idle"}
+                      conversationId={display.conversationId}
+                      hasTasks={display.hasTasks}
+                      loadingMoreHistory={display.loadingMoreHistory}
+                      disableVirtualization={disableVirtualization}
+                      recoveryDisabled={readOnly}
+                      messageId={messageId}
+                      onGeometryChange={onGeometryChange}
+                    />
+                    {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
+                    <PinnedFactoryCards pins={factoryPins} />
+                  </FactoryCardPinsProvider>
+                </FactoryTicketLinksProvider>
                 {/* Pending elicitation cards, floated to the bottom of the chat
                 so an outstanding question stays in view. Newest renders last,
                 nearest the composer. Above the Working… indicator. */}
@@ -899,7 +903,7 @@ function rememberTranscriptView(convId: string, snap: TranscriptViewSnapshot): v
 /** Physical "is this scroll element at (or within a hair of) its bottom". */
 const BOTTOM_EPSILON_PX = 8;
 /** Space between virtualized rows, shared by the virtualizer's offsets and the list's layout. */
-const ROW_GAP_PX = 16;
+const ROW_GAP_PX = 24;
 const RESTORE_CANCEL_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
 function bubbleIndexForItem(bubbles: readonly Bubble[], itemId: string): number {
   const index = bubbles.findIndex(
@@ -956,6 +960,7 @@ export function VirtualBubbleList({
   hasTasks,
   loadingMoreHistory,
   disableVirtualization,
+  recoveryDisabled = false,
   messageId,
   onGeometryChange,
 }: {
@@ -968,6 +973,8 @@ export function VirtualBubbleList({
   hasTasks: boolean;
   loadingMoreHistory: boolean;
   disableVirtualization: boolean;
+  /** Hide retry/recovery controls when the surrounding session is read-only. */
+  recoveryDisabled?: boolean;
   messageId?: string | null;
   /** Publishes virtualizer-derived geometry up to the rail/spacer. */
   onGeometryChange: (geometry: TranscriptGeometry) => void;
@@ -1477,6 +1484,9 @@ export function VirtualBubbleList({
         void c.scrollToBottom("instant");
       };
       pinBottom();
+      // A measurement render before the scroll event can otherwise unmount the latest reply.
+      if (virtualizerRef.current.scrollElement === scrollEl && !prependCommitRef.current)
+        virtualizerRef.current.scrollOffset = scrollEl.scrollTop;
       // Runs after sibling layout effects (notably LatestTurnSpacer) but before
       // the browser's next paint.
       queueMicrotask(() => {
@@ -1653,6 +1663,7 @@ export function VirtualBubbleList({
               actionsPersistent={
                 index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
               }
+              recoveryDisabled={recoveryDisabled}
             />
           </div>
         ))}
@@ -1692,6 +1703,7 @@ export function VirtualBubbleList({
               actionsPersistent={
                 item.index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
               }
+              recoveryDisabled={recoveryDisabled}
             />
           </div>
         );

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
 
+from omnigent.harnesses.claude_native import bridge, forwarder
 from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
@@ -22,7 +24,10 @@ from tests.harnesses.claude_native.forwarder._support import (
 
 
 @pytest.mark.asyncio
-async def test_forwarder_posts_visible_transcript_items(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["missing-root", "sandboxed-root"])
+async def test_forwarder_posts_visible_transcript_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandboxed: bool
+) -> None:
     """
     The background forwarder reads Claude JSONL and posts Omnigent items.
 
@@ -129,6 +134,33 @@ async def test_forwarder_posts_visible_transcript_items(tmp_path: Path) -> None:
             "transcript_path": str(transcript_path),
         },
     )
+    if sandboxed:
+        bridge.set_sandboxed_transcript_root(bridge_dir, tmp_path)
+    monkeypatch.setattr(bridge, "_SANDBOXED_TRANSCRIPT_ROOTS", {})
+    monkeypatch.setattr(bridge, "_TRANSCRIPT_ROOT_RECORDS", {})
+    root_record = bridge._transcript_root_record(bridge_dir)
+    root_lookups = 0
+    lookups_per_pass: list[int] = []
+    two_passes = asyncio.Event()
+    original_lstat = os.lstat
+    original_retry_delay = forwarder._loop_retry_delay_s
+
+    def count_root_lookup(path, *args, **kwargs):
+        nonlocal root_lookups
+        if path == root_record:
+            root_lookups += 1
+        return original_lstat(path, *args, **kwargs)
+
+    def pass_finished(poll_interval_s, failures):
+        nonlocal root_lookups
+        lookups_per_pass.append(root_lookups)
+        root_lookups = 0
+        if len(lookups_per_pass) >= 2:
+            two_passes.set()
+        return original_retry_delay(poll_interval_s, failures)
+
+    monkeypatch.setattr(os, "lstat", count_root_lookup)
+    monkeypatch.setattr(forwarder, "_loop_retry_delay_s", pass_finished)
     server, thread, base_url = _start_recording_server()
     task = asyncio.create_task(
         forward_claude_transcript_to_session(
@@ -147,6 +179,7 @@ async def test_forwarder_posts_visible_transcript_items(tmp_path: Path) -> None:
         # ``test_forwarder_publishes_no_status_for_assistant_output`` asserts
         # directly.
         requests = [await _get_recorded_item_request(server) for _index in range(7)]
+        await asyncio.wait_for(two_passes.wait(), timeout=5)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -155,6 +188,7 @@ async def test_forwarder_posts_visible_transcript_items(tmp_path: Path) -> None:
         server.server_close()
         thread.join(timeout=5.0)
 
+    assert lookups_per_pass == [1] * len(lookups_per_pass), lookups_per_pass
     assert [request["path"] for request in requests] == ["/v1/sessions/conv_abc/events"] * 7
     assert [request["body"]["type"] for request in requests] == ["external_conversation_item"] * 7
     posted = [request["body"]["data"] for request in requests]
