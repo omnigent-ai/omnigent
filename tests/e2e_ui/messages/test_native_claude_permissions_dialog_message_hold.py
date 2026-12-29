@@ -12,6 +12,7 @@ of the queue, and the dialog is left two Escapes deep on its add-rule field.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -36,7 +37,8 @@ _log = logging.getLogger(__name__)
 # The add-rule field's title and footer on this Claude Code build.
 _RULE_EDITOR_TITLE = "permission rule"
 _RULE_EDITOR_FOOTER = ("Enter to submit", "Esc to cancel")
-_ADD_RULE_ROW = "❯ 1. Add a new rule"
+# The list pads row numbers once it holds ten or more rules.
+_ADD_RULE_ROW = re.compile(r"❯ 1\.\s+Add a new rule")
 # The rule list's footer offers tab switching; transcript text only ever says "/model to switch".
 _LIST_FOOTER = "←/→ to switch"
 _DIALOG_TIMEOUT_S = 40.0
@@ -97,7 +99,7 @@ def _open_add_rule_field(page: Page, base_url: str, session_id: str) -> None:
     _wait_for_pane(
         base_url,
         session_id,
-        lambda pane: _marker_rendered(pane, _ADD_RULE_ROW),
+        lambda pane: _ADD_RULE_ROW.search(pane) is not None,
         what="the add-rule row",
     )
     page.keyboard.press("Enter")
