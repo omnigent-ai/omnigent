@@ -25,7 +25,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from http.client import BadStatusLine, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20236,6 +20236,7 @@ def _forget_transcript_roots(monkeypatch: pytest.MonkeyPatch) -> None:
         "_TRANSCRIPT_ROOT_RECORDS",
     ):
         monkeypatch.setattr(claude_native_bridge, name, {})
+    monkeypatch.setattr(claude_native_bridge, "_TRANSCRIPT_ROOT_RECORD_FOLDERS", set())
 
 
 def _worktree_move_hook_entries(settings: dict[str, Any]) -> list[dict[str, Any]]:
@@ -20526,6 +20527,155 @@ def test_missing_transcript_root_record_preserves_launch_confinement(
             assert branched_prompt(found) is not None
 
 
+@pytest.mark.parametrize("reader", ["lookup", "cycle"])
+@pytest.mark.parametrize("observer", ["prepared", "cold"])
+@pytest.mark.parametrize("launch", ["current", "legacy", "lost-pin"])
+def test_ordinary_memory_cannot_bypass_a_reused_sandbox_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reader: str,
+    observer: str,
+    launch: str,
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    _start_session(bridge_dir, outside)
+    if observer == "cold":
+        _forget_transcript_roots(monkeypatch)
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+
+    # Another runner has separate memory but reuses the same durable bridge key.
+    with monkeypatch.context() as writer:
+        _forget_transcript_roots(writer)
+        replacement = claude_native_bridge.prepare_bridge_dir(
+            "conv_replacement",
+            bridge_id="conv_sandboxed",
+            workspace=tmp_path / "workspace",
+            sandboxed_transcript_root=root,
+        )
+        assert replacement == bridge_dir
+        claude_native_bridge.record_hook_event(
+            bridge_dir,
+            {
+                "hook_event_name": "SessionStart",
+                "session_id": "session-1",
+                "transcript_path": str(outside),
+            },
+            check_transcript_root=False,
+        )
+        if launch == "legacy":
+            claude_native_bridge._sandboxed_transcript_marker(bridge_dir).unlink()
+        elif launch == "lost-pin":
+            claude_native_bridge._transcript_root_record(bridge_dir).unlink()
+
+    with (
+        claude_native_bridge.transcript_read_cycle(bridge_dir)
+        if reader == "cycle"
+        else nullcontext()
+    ):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found is not None
+        assert read_transcript_path(bridge_dir) is None
+        assert _read_items(outside, found) == []
+
+
+@pytest.mark.parametrize("observer", ["prepared", "cold"])
+@pytest.mark.parametrize("store", ["absent", "other-session"])
+def test_ordinary_cycles_probe_metadata_without_caching_a_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observer: str, store: str
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    if store == "other-session":
+        claude_native_bridge.set_sandboxed_transcript_root(bridge_dir.parent / "other", root)
+    if observer == "cold":
+        _forget_transcript_roots(monkeypatch)
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+    records = claude_native_bridge._transcript_root_record(bridge_dir).parent
+    lstat_calls: list[Path] = []
+    original_lstat = os.lstat
+
+    def counted_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path).is_relative_to(records):
+            lstat_calls.append(Path(path))
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", counted_lstat)
+    for _ in range(3):
+        lstat_calls.clear()
+        with claude_native_bridge.transcript_read_cycle(bridge_dir):
+            found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+            assert found is None
+            assert [item.item_type for item in _read_items(outside, found)] == ["message"]
+            assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+        assert len(lstat_calls) == (1 if store == "absent" else 2), lstat_calls
+        if observer == "cold":
+            assert (
+                claude_native_bridge._transcript_root_key(bridge_dir)
+                not in claude_native_bridge._SANDBOXED_TRANSCRIPT_ROOTS
+            )
+
+
+@pytest.mark.parametrize("reader", ["lookup", "cycle"])
+@pytest.mark.parametrize("error", [errno.EACCES, errno.ENOTDIR])
+def test_ordinary_marker_lookup_errors_refuse_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str, error: int
+) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    marker = claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
+    marker.parent.parent.mkdir(mode=0o700)
+    original_lstat = os.lstat
+
+    def unavailable_marker(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if path == marker:
+            raise OSError(error, "marker lookup unavailable")
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", unavailable_marker)
+    with (
+        claude_native_bridge.transcript_read_cycle(bridge_dir)
+        if reader == "cycle"
+        else nullcontext()
+    ):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found is not None
+        assert _read_items(outside, found) == []
+
+
+@pytest.mark.parametrize("component", ["pin", "marker"])
+@pytest.mark.parametrize("error", [errno.EACCES, errno.ENOTDIR])
+def test_ordinary_preparation_cleanup_errors_never_leave_ordinary_permission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, component: str, error: int
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    with monkeypatch.context() as writer:
+        _forget_transcript_roots(writer)
+        claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root)
+    blocked = (
+        claude_native_bridge._transcript_root_record(bridge_dir)
+        if component == "pin"
+        else claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
+    )
+    original_unlink = Path.unlink
+
+    def unavailable_cleanup(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == blocked:
+            raise OSError(error, "metadata cleanup unavailable")
+        original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "unlink", unavailable_cleanup)
+        with pytest.raises(OSError) as refused:
+            claude_native_bridge.prepare_bridge_dir(
+                "conv_sandboxed", workspace=tmp_path / "workspace"
+            )
+        assert refused.value.errno == error
+    found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    assert found is not None
+    assert _read_items(outside, found) == []
+    _forget_transcript_roots(monkeypatch)
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is not None
+
+
 @pytest.mark.parametrize("launch_root", ["pinned", "pending"])
 def test_legacy_sandbox_pin_preserves_provenance_across_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_root: str
@@ -20587,6 +20737,15 @@ def test_trusted_bridge_replacement_clears_sandbox_provenance(
     _forget_transcript_roots(monkeypatch)
     with claude_native_bridge.transcript_read_cycle(bridge_dir):
         assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is not None
+
+    marker = claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
+    shutil.rmtree(bridge_dir)
+    assert marker.is_file()
+    claude_native_bridge._transcript_root_record(bridge_dir).unlink()
+    _forget_transcript_roots(monkeypatch)
+    found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    assert found is not None
+    assert _read_items(outside, found) == []
 
     claude_native_bridge.prepare_bridge_dir(
         "conv_replacement", bridge_id="conv_sandboxed", workspace=tmp_path / "workspace"

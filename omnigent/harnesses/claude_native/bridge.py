@@ -5601,6 +5601,8 @@ class PinnedTranscriptRoot(Path):
 
 _SANDBOXED_TRANSCRIPT_ROOTS: dict[str, Path | None] = {}
 _TRANSCRIPT_ROOT_RECORDS: dict[str, tuple[tuple[int, int, int], PinnedTranscriptRoot]] = {}
+# A presence hint only: absence and ordinary-session authority are never cached.
+_TRANSCRIPT_ROOT_RECORD_FOLDERS: set[Path] = set()
 _SANDBOXED_TRANSCRIPT_ROOTS_LOCK = threading.Lock()
 _TRANSCRIPT_READ_CYCLE_ROOTS: ContextVar[Mapping[str, Path | None] | None] = ContextVar(
     "claude_transcript_read_cycle_roots", default=None
@@ -5635,7 +5637,7 @@ def _has_sandboxed_transcript_marker(bridge_dir: Path) -> bool:
 
 
 def _mark_sandboxed_transcripts(bridge_dir: Path) -> None:
-    """Persist launch provenance before publishing a pin or starting any reader."""
+    """Persist provenance before a pin; independent readers can outlive bridge cleanup."""
     _write_json_file(_sandboxed_transcript_marker(bridge_dir), {})
 
 
@@ -5784,18 +5786,22 @@ def set_sandboxed_transcript_root(
     :raises ValueError: When *root* is not an absolute path.
     :raises RuntimeError: When *root* is reached through a symlink outside *write_roots*,
         or is not a real directory.
+    :raises OSError: When launch metadata cannot be published or cleared safely.
     """
     if root is not None and not root.is_absolute():
         raise ValueError("a sandboxed transcript root must be absolute")
     record = _transcript_root_record(bridge_dir)
+    key = _transcript_root_key(bridge_dir)
+    # Failed preparation must not retain an earlier launch's unrestricted reads.
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        _TRANSCRIPT_ROOT_RECORDS.pop(key, None)
+        _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
     trusted: Path | None = None
     if root is None:
         record.unlink(missing_ok=True)
         _sandboxed_transcript_marker(bridge_dir).unlink(missing_ok=True)
     else:
         _mark_sandboxed_transcripts(bridge_dir)
-        with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
-            _SANDBOXED_TRANSCRIPT_ROOTS[_transcript_root_key(bridge_dir)] = REFUSE_TRANSCRIPT_READS
     if root == REFUSE_TRANSCRIPT_READS:
         trusted = REFUSE_TRANSCRIPT_READS
         _ensure_secure_dir(record.parent)
@@ -5811,8 +5817,6 @@ def set_sandboxed_transcript_root(
             record, {"root": path, "resolved": resolved, "device": device, "inode": inode}
         )
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
-        key = _transcript_root_key(bridge_dir)
-        _TRANSCRIPT_ROOT_RECORDS.pop(key, None)
         _SANDBOXED_TRANSCRIPT_ROOTS[key] = trusted
 
 
@@ -5820,19 +5824,36 @@ def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
     """Resolve a pin; a sandbox launch whose pin is lost refuses every read."""
     record = _transcript_root_record(bridge_dir)
     key = _transcript_root_key(bridge_dir)
+    owner = os.getuid() if hasattr(os, "getuid") else None
+    folder = None
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        known_folder = record.parent in _TRANSCRIPT_ROOT_RECORD_FOLDERS
     try:
+        if not known_folder:
+            # One failed probe proves neither the pin nor its nested marker exists.
+            folder = os.lstat(record.parent)
+            if (
+                not stat.S_ISDIR(folder.st_mode)
+                or (owner is not None and folder.st_uid != owner)
+                or stat.S_IMODE(folder.st_mode) & 0o077
+            ):
+                return _REFUSED_TRANSCRIPT_ROOT
+            with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+                _TRANSCRIPT_ROOT_RECORD_FOLDERS.add(record.parent)
         status = os.lstat(record)
-        folder = os.lstat(record.parent)
+        if folder is None:
+            folder = os.lstat(record.parent)
     except FileNotFoundError:
         with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
             known_root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
             had_pin = key in _TRANSCRIPT_ROOT_RECORDS
-        if known_root is not None or had_pin or _has_sandboxed_transcript_marker(bridge_dir):
+        if known_root is not None or had_pin:
+            return _REFUSED_TRANSCRIPT_ROOT
+        if (known_folder or folder is not None) and _has_sandboxed_transcript_marker(bridge_dir):
             return _REFUSED_TRANSCRIPT_ROOT
         return None
     except OSError:
         return _REFUSED_TRANSCRIPT_ROOT
-    owner = os.getuid() if hasattr(os, "getuid") else None
     if (
         not stat.S_ISREG(status.st_mode)
         or not stat.S_ISDIR(folder.st_mode)
@@ -5908,8 +5929,10 @@ def sandboxed_transcript_root(bridge_dir: Path) -> Path | None:
     if cycle_roots is not None and key in cycle_roots:
         return cycle_roots[key]
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
-        if key in _SANDBOXED_TRANSCRIPT_ROOTS:
-            return _SANDBOXED_TRANSCRIPT_ROOTS[key]
+        root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
+        if root is not None:
+            return root
+    # Another process can reuse a prepared ordinary bridge for a sandbox launch.
     return _read_transcript_root_record(bridge_dir)
 
 
