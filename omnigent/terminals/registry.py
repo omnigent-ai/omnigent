@@ -56,6 +56,8 @@ from omnigent.inner.terminal import (
     TerminalInstance,
     build_terminal_os_env_spec,
     create_terminal_instance,
+    mask_trusted_root_git,
+    refuse_git_dir_cwd,
     sdk_default_sandbox_applies,
 )
 
@@ -267,6 +269,7 @@ class TerminalRegistry:
         parent_os_env: OSEnvSpec | None = None,
         cwd_override: str | None = None,
         sandbox_override: str | None = None,
+        cwd_trusted_root: str | None = None,
         program_status_app: str | None = None,
         prepare_terminal: Callable[[TerminalInstance], Awaitable[None]] | None = None,
         model_access_factory: Callable[[], ClaudeModelAccess | None] | None = None,
@@ -305,6 +308,9 @@ class TerminalRegistry:
             ``allow_cwd_override`` flag.
         :param sandbox_override: Optional sandbox override, already
             vetted against ``allow_sandbox_override``.
+        :param cwd_trusted_root: The session root to check *cwd_override*
+            against for ``.git``, when *spec* has the override materialized as
+            its cwd.
         :param agent_accessible: Whether a new instance is reachable through the
             model-facing ``sys_terminal_*`` tools (see
             :attr:`TerminalInstance.agent_accessible`). Launch sites that do not
@@ -335,6 +341,7 @@ class TerminalRegistry:
             parent_os_env_spec=parent_os_env,
             cwd_override=cwd_override,
             sandbox_override=sandbox_override,
+            cwd_trusted_root=cwd_trusted_root,
         )
         model_access = None
         if environment_spec.sandbox is None or environment_spec.sandbox.type != "none":
@@ -349,6 +356,24 @@ class TerminalRegistry:
         ):
             environment_spec.sandbox = _default_sandbox_for_platform()
             spec = replace(spec, os_env=environment_spec)
+            # The shell this terminal runs is now actually sandboxed, so the .git cwd
+            # refusal applies (SEC-38820); until this point the cwd was unsandboxed.
+            if cwd_override is not None:
+                # An override above the root needs the root's git metadata masked, as for a
+                # named sandbox (SEC-38820).
+                mask_trusted_root_git(
+                    environment_spec,
+                    cwd_trusted_root
+                    if cwd_trusted_root is not None
+                    else (parent_os_env.cwd if parent_os_env is not None else None),
+                )
+            refuse_git_dir_cwd(
+                environment_spec.cwd,
+                cwd_trusted_root,
+                allowed_root=(
+                    parent_os_env.cwd if parent_os_env is not None and parent_os_env.cwd else None
+                ),
+            )
             # The effective environment already contains the cwd override.
             cwd_override = None
         timings.mark("model_access")
@@ -385,6 +410,7 @@ class TerminalRegistry:
                 **shared_environment_args,
                 cwd_override=cwd_override,
                 sandbox_override=sandbox_override,
+                cwd_trusted_root=cwd_trusted_root,
                 conversation_link=self.conversation_link_for_id(conversation_id),
                 model_access=model_access,
             )

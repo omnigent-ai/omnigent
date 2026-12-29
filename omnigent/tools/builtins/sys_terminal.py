@@ -90,6 +90,10 @@ class _ValidatedLaunchArgs:
         ``terminal_name``.
     :param cwd_override: LLM-supplied cwd, or ``None``.
     :param sandbox_override: LLM-supplied sandbox, or ``None``.
+    :param cwd_trusted_root: The §4.6 cwd the terminal would get without
+        the override, which the ``.git`` cwd check measures the override
+        against, or ``None`` before :meth:`SysTerminalLaunchTool.invoke`
+        resolves it.
     """
 
     terminal_name: str
@@ -97,6 +101,7 @@ class _ValidatedLaunchArgs:
     terminal_spec: TerminalEnvSpec
     cwd_override: str | None
     sandbox_override: str | None
+    cwd_trusted_root: str | None = None
 
 
 @dataclass(frozen=True)
@@ -634,6 +639,17 @@ class SysTerminalLaunchTool(Tool):
             return json.dumps({"error": f"cwd override rejected: {exc}"})
         if validated.cwd_override is not None:
             validated = replace(validated, cwd_override=resolved_cwd)
+        if validated.cwd_override is not None:
+            # The inner ``.git`` check needs the root the override was vetted against: the §4.6
+            # cwd without the override, or the host cwd the inner builder falls back to. The
+            # vetted path also becomes a placeholder spec's cwd below.
+            validated = replace(
+                validated,
+                cwd_trusted_root=self._resolve_cwd(
+                    None, validated.terminal_spec, ctx, validated.sandbox_override
+                )
+                or os.getcwd(),
+            )
         parent_os_env = _synthesize_parent_os_env(self._spec.os_env, resolved_cwd)
         materialized_terminal_spec = _materialize_terminal_spec_for_launch(
             validated.terminal_spec, resolved_cwd
@@ -744,6 +760,7 @@ class SysTerminalLaunchTool(Tool):
                     # precedence flows through parent_os_env.
                     cwd_override=validated.cwd_override,
                     sandbox_override=validated.sandbox_override,
+                    cwd_trusted_root=validated.cwd_trusted_root,
                     agent_accessible=True,
                 )
             )
