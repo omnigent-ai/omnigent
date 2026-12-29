@@ -1,8 +1,9 @@
-"""Real Claude keeps a dangerous ``rm`` prompt open while Omnigent holds its approval.
+"""Real Claude keeps a dangerous ``rm`` prompt open while an approval wait is parked.
 
-Claude Code denies this prompt in auto mode after a deadline. A parked permission
-hook makes the runner watcher cancel that countdown, so a late verdict still lands.
-Only model replies are scripted; Claude's safety check, dialog and tmux run live.
+Claude Code denies this prompt in auto mode after a deadline. While an approval
+wait marker is fresh, the runner watcher cancels that countdown. Model replies are
+scripted, hooks are disabled, the marker is seeded directly and the late rejection
+is typed into the terminal; Claude's safety check, dialog and tmux run live.
 """
 
 from __future__ import annotations
@@ -42,8 +43,8 @@ _DEADLINE_S = 8
 _COUNTDOWN = "Claude Code will automatically deny this request in"
 _PROMPT = "Do you want to proceed?"
 _SELF_DENY = "denied by a built-in Claude Code safety check"
-# Never approve: an empty variable turns this into a glob at the filesystem root.
-_RM_COMMAND = "rm -rf $OMNIGENT_E2E_UNSET_DIR/*omnigent-e2e-stale*"
+# Claude flags this variable path even when set; the scratch value contains a mistaken run.
+_RM_COMMAND = "rm -rf $OMNIGENT_E2E_STALE_DIR/*omnigent-e2e-stale*"
 
 
 def _flat(pane: str) -> str:
@@ -58,6 +59,10 @@ async def test_real_claude_rm_prompt_outlives_its_deadline_only_while_a_hook_wai
     workspace = tmp_path / "workspace"
     config_dir.mkdir()
     workspace.mkdir()
+    stale_dir = tmp_path / "stale"
+    stale_dir.mkdir()
+    decoy = stale_dir / "keep-omnigent-e2e-stale"
+    decoy.touch()
     (config_dir / ".claude.json").write_text(
         json.dumps(
             {
@@ -90,6 +95,7 @@ async def test_real_claude_rm_prompt_outlives_its_deadline_only_while_a_hook_wai
         }
         env.update(
             CLAUDE_CONFIG_DIR=str(config_dir),
+            OMNIGENT_E2E_STALE_DIR=str(stale_dir),
             ANTHROPIC_AUTH_TOKEN="local-auto-deny-test",
             ANTHROPIC_BASE_URL=base_url,
             CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST="1",
@@ -182,6 +188,7 @@ async def test_real_claude_rm_prompt_outlives_its_deadline_only_while_a_hook_wai
             if not hook_waiting:
                 await poll_until_async(lambda: gateway.tool_results, timeout_s=_DEADLINE_S + 10)
                 assert _SELF_DENY in json.dumps(gateway.tool_results)
+                assert decoy.exists()
                 return
 
             await wait_for_terminal_screen(
@@ -205,5 +212,6 @@ async def test_real_claude_rm_prompt_outlives_its_deadline_only_while_a_hook_wai
                 description="Claude accepting the late rejection",
             )
             assert _flat(_SELF_DENY) not in _flat(rejected)
+            assert decoy.exists()
         finally:
             await terminals.shutdown()

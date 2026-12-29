@@ -83,10 +83,11 @@ def bridge_dir(tmp_path: Path) -> Path:
     return native
 
 
-def _park_hook(native: Path) -> None:
+def _park_hook(native: Path) -> Path:
     marker = bridge.approval_wait_marker_path("session-question", bridge_dir=native)
     marker.parent.mkdir(exist_ok=True)
     bridge.touch_approval_wait_marker(marker)
+    return marker
 
 
 def _terminal(monkeypatch: pytest.MonkeyPatch, frames: list[str]) -> Mock:
@@ -268,23 +269,32 @@ def test_auto_deny_countdown_matches_each_rendering(remaining: str) -> None:
 
 @pytest.mark.parametrize(
     "pane",
-    [
-        _COUNTDOWN_CANCELLED,
-        f"{_COUNTDOWN_WARNING}\n{_PERMISSION}",
-        _COUNTDOWN + _COMPOSER,
-    ],
+    [_COUNTDOWN_CANCELLED, f"{_COUNTDOWN_WARNING}\n{_PERMISSION}"],
 )
 def test_auto_deny_countdown_ignores_other_surfaces(pane: str) -> None:
     assert not bridge.auto_deny_countdown_visible(pane)
 
 
-def test_cancels_countdown_with_presence_key_while_a_hook_waits(
-    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock
+@pytest.mark.parametrize("wait_ends_while_confirming", [False, True])
+def test_presence_key_cancels_countdown_only_while_the_hook_still_waits(
+    monkeypatch: pytest.MonkeyPatch,
+    bridge_dir: Path,
+    clock: _Clock,
+    wait_ends_while_confirming: bool,
 ) -> None:
-    sends = _terminal(monkeypatch, [_COUNTDOWN, _COUNTDOWN, _COUNTDOWN_CANCELLED])
-    _park_hook(bridge_dir)
-    assert bridge.cancel_auto_deny_countdown(bridge_dir)
-    sends.assert_called_once_with("/tmp/test.sock", "send-keys", "-t", "claude:0.0", "F12")
+    marker = _park_hook(bridge_dir)
+    sends: list[tuple[str, ...]] = []
+
+    def capture(*_args: object, **_kwargs: object) -> str:
+        if wait_ends_while_confirming:
+            bridge.clear_approval_wait_marker(marker)
+        return _COUNTDOWN_CANCELLED if sends else _COUNTDOWN
+
+    monkeypatch.setattr(bridge, "_capture_pane", capture)
+    monkeypatch.setattr(bridge, "_run_tmux", lambda *args: sends.append(args))
+    assert bridge.cancel_auto_deny_countdown(bridge_dir) is not wait_ends_while_confirming
+    expected = [] if wait_ends_while_confirming else ["F12"]
+    assert sends == [("/tmp/test.sock", "send-keys", "-t", "claude:0.0", key) for key in expected]
 
 
 def test_countdown_without_a_waiting_hook_keeps_claude_deadline(

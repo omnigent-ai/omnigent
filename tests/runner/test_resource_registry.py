@@ -4302,18 +4302,19 @@ async def test_claude_native_cancels_auto_deny_countdown_while_a_hook_waits(
     marker = claude_bridge.approval_wait_marker_path("child", bridge_dir=launch_bridge)
     marker.parent.mkdir()
     claude_bridge.touch_approval_wait_marker(marker)
-    frames = [_AUTO_DENY_COUNTDOWN_PANE, _AUTO_DENY_COUNTDOWN_PANE, _CLAUDE_RM_PERMISSION_PANE]
-    send_keys = Mock()
-    monkeypatch.setattr(claude_bridge, "_capture_pane", Mock(side_effect=frames))
-    monkeypatch.setattr(claude_bridge, "_run_tmux", send_keys)
+    sends: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        claude_bridge,
+        "_capture_pane",
+        lambda *_args: _CLAUDE_RM_PERMISSION_PANE if sends else _AUTO_DENY_COUNTDOWN_PANE,
+    )
+    monkeypatch.setattr(claude_bridge, "_run_tmux", lambda *args: sends.append(args))
     monkeypatch.setattr(claude_bridge, "_CLAUDE_READY_POLL_INTERVAL_S", 0.0)
 
     instance._remember_pane_snapshot(_AUTO_DENY_COUNTDOWN_PANE)
     on_tick()
 
-    send_keys.assert_called_once_with(
-        str(instance.socket_path), "send-keys", "-t", instance.tmux_target, "F12"
-    )
+    assert sends == [(str(instance.socket_path), "send-keys", "-t", instance.tmux_target, "F12")]
 
 
 @pytest.mark.asyncio

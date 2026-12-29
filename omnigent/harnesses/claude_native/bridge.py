@@ -10306,23 +10306,29 @@ def _live_dialog_text(pane: str) -> str | None:
     return "".join("".join(lines[rules[-1] + 1 :]).split())
 
 
-def _acknowledge_auto_mode_billing_notice(socket_path: str, tmux_target: str) -> bool:
+def _acknowledge_auto_mode_billing_notice(
+    socket_path: str, tmux_target: str, may_press: Callable[[], bool] | None = None
+) -> bool:
     return _press_while_visible(
         socket_path,
         tmux_target,
         auto_mode_billing_notice_visible,
         "Enter",
         "acknowledged auto-mode classifier-billing notice",
+        may_press,
     )
 
 
-def _cancel_auto_deny_countdown(socket_path: str, tmux_target: str) -> bool:
+def _cancel_auto_deny_countdown(
+    socket_path: str, tmux_target: str, may_press: Callable[[], bool] | None = None
+) -> bool:
     return _press_while_visible(
         socket_path,
         tmux_target,
         auto_deny_countdown_visible,
         _AUTO_DENY_PRESENCE_KEY,
         "cancelled a permission prompt's auto-deny countdown",
+        may_press,
     )
 
 
@@ -10332,8 +10338,12 @@ def _press_while_visible(
     visible: Callable[[str], bool],
     key: str,
     action: str,
+    may_press: Callable[[], bool] | None = None,
 ) -> bool:
-    """Confirm the surface on fresh frames before each bounded keypress."""
+    """Confirm the surface on fresh frames before each bounded keypress.
+
+    :param may_press: Rechecked right before each key, e.g. that a hook still waits.
+    """
     deadline = time.monotonic() + _CONFIRM_DIALOG_ACCEPT_TIMEOUT_S
     last_press: float | None = None
     confirmed = False
@@ -10345,6 +10355,8 @@ def _press_while_visible(
         if not confirmed:
             confirmed = True
         elif last_press is None or now - last_press >= _CONFIRM_DIALOG_RETRY_INTERVAL_S:
+            if may_press is not None and not may_press():
+                return last_press is not None
             _run_tmux(socket_path, "send-keys", "-t", tmux_target, key)
             _logger.info("claude-native: %s", action)
             last_press = now
@@ -10410,7 +10422,7 @@ def _watcher_keypress(
     expected_tmux_target: str | None,
     *,
     approval_wait: bool,
-    press: Callable[[str, str], bool],
+    press: Callable[[str, str, Callable[[], bool]], bool],
 ) -> bool:
     """Press a key for the runner's terminal watcher without waiting for another writer.
 
@@ -10433,9 +10445,13 @@ def _watcher_keypress(
                     return False
                 if expected_tmux_target is not None and target != expected_tmux_target:
                     return False
-                if _has_approval_wait(bridge_dir) != approval_wait:
+
+                def wait_unchanged() -> bool:
+                    return _has_approval_wait(bridge_dir) == approval_wait
+
+                if not wait_unchanged():
                     return False
-                return press(socket_path, target)
+                return press(socket_path, target, wait_unchanged)
         except FileLockTimeout:
             return False
     finally:
