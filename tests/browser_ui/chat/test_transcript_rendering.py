@@ -897,13 +897,17 @@ def test_one_line_reply_uses_the_space_reserved_by_working(
     reserved = working.evaluate(height_from_user)
 
     reply = message_item("reply", "assistant", "Hello!", response_id=response_id)
+    reply["phase"] = "final_answer"
     chat.emit({"event": "response.output_item.done", "data": {"item": reply}})
     bubble = page.get_by_test_id("message-bubble").filter(has_text="Hello!")
     expect(bubble.get_by_test_id("copy-message-link")).to_be_attached()
     expect(working).to_have_count(0)
     assert bubble.evaluate(height_from_user) == pytest.approx(reserved, abs=1)
 
+    interrupt = page.get_by_role("button", name="Interrupt", exact=True)
+    expect(interrupt).to_be_visible()
     chat.emit_idle(response_id)
+    expect(interrupt).to_be_hidden()
     expect(bubble.get_by_test_id("copy-message-link")).to_be_visible()
     assert bubble.evaluate(height_from_user) == pytest.approx(reserved, abs=1)
 

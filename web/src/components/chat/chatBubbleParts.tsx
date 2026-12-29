@@ -863,7 +863,7 @@ export function workingIndicatorLabel(
   return WORKING_LABEL;
 }
 
-type ReplyHandoff = "awaiting" | "text" | undefined;
+type ReplyHandoff = "awaiting" | "preview" | "answer" | undefined;
 
 const ASSISTANT_ACTION_ROW_SIZE = "min-h-4 mobile-touch-target";
 
@@ -950,7 +950,7 @@ export function WorkingIndicator({ handoff }: { handoff?: ReplyHandoff } = {}) {
         // The toggle switches to the root session's terminal, not a side chat's.
         terminalView: !scopedConversationId && (terminalFirst?.isTerminalFirst ?? false),
       });
-  if (label === WORKING_LABEL && handoff === "text") return null;
+  if (label === WORKING_LABEL && handoff === "answer") return null;
   const reserveReply = label === WORKING_LABEL && handoff === "awaiting";
   return (
     <>
@@ -1006,8 +1006,9 @@ export function replyHandoff(bubbles: readonly Bubble[]): ReplyHandoff {
   }
   if (tail?.kind !== "assistant" || tail.items.length !== 1 || tail.continued) return;
   const item = tail.items[0];
-  if (item?.kind === "text" && item.phase !== "commentary" && item.text.trimStart()) return "text";
-  return undefined;
+  if (item?.kind !== "text" || item.phase === "commentary" || !item.text.trimStart()) return;
+  // A native preview can look final before the harness identifies it as commentary.
+  return item.final && item.phase === "final_answer" ? "answer" : "preview";
 }
 
 /**
@@ -1032,7 +1033,7 @@ export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({
   }
   useLayoutEffect(() => {
     if (!show && !closing) wasAwaitingReply.current = false;
-    if (show && handoff !== "text") wasAwaitingReply.current = awaitingReply;
+    if (show && (awaitingReply || handoff === undefined)) wasAwaitingReply.current = awaitingReply;
     const row = rowRef.current;
     if (!closing || !row) return;
     if (!row.firstElementChild || (wasAwaitingReply.current && !awaitingReply)) {
@@ -1070,7 +1071,7 @@ export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({
       className={cn("empty:hidden", closing && awaitingReply && "invisible")}
     >
       <WorkingIndicator
-        handoff={handoff === "text" && !wasAwaitingReply.current ? undefined : handoff}
+        handoff={handoff === "answer" && !wasAwaitingReply.current ? undefined : handoff}
       />
     </div>
   );
