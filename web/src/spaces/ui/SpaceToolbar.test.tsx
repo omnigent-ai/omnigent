@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { toast } from "sonner";
 
-import { copySpace, getSpace, getSpaceShelf, pinSpace, renameSpace } from "@/spaces/api/spaceApi";
+import { copySpace, getSpaceShelf, pinSpace, renameSpace } from "@/spaces/api/spaceApi";
 import { copyText } from "@/lib/clipboard";
 import {
   hasRememberedSpaceConsent,
@@ -12,12 +12,21 @@ import {
 } from "@/spaces/host/spaceConsentStore";
 import { SpaceActions, SpaceName, SpacePinButton } from "./SpaceToolbar";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
+import type * as IdentityModule from "@/lib/identity";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+
+const transport = vi.hoisted(() => ({
+  fetch: vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(),
+}));
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  authenticatedFetch: (input: RequestInfo | URL, init?: RequestInit) =>
+    transport.fetch(input, init),
+}));
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   copySpace: vi.fn(),
-  getSpace: vi.fn(),
   getSpaceShelf: vi.fn(),
   pinSpace: vi.fn(),
   renameSpace: vi.fn(),
@@ -136,31 +145,40 @@ describe("Share and the ⋯ menu", () => {
     });
   }
 
-  it("reads a listed space's origin when its details open, and shows it as a row", async () => {
-    // A space as the session panel lists it: no origin field at all.
+  it("shows where a space was made from, reading it only when its lister left it out", async () => {
+    // The server's answer for one space; the session panel's list carries no origin at all.
     const listed = spaceFixture({ id: "made", name: "My course" });
-    vi.mocked(getSpace).mockResolvedValue({
-      ...listed,
-      origin: { template_id: "t1", template_name: "Course planner", publisher_name: "Ada" },
-    });
-    renderWithSpaces(<SpaceActions space={listed} onDeleted={vi.fn()} shareInMenu={false} />);
-    expect(getSpace).not.toHaveBeenCalled();
+    transport.fetch.mockImplementation(async () =>
+      Response.json({
+        ...listed,
+        origin: {
+          template_id: "t1",
+          revision_id: "r1",
+          template_name: "Course planner",
+          publisher_name: "Ada",
+        },
+      }),
+    );
+    const { unmount } = renderWithSpaces(
+      <SpaceActions space={listed} onDeleted={vi.fn()} shareInMenu={false} />,
+    );
+    expect(transport.fetch).not.toHaveBeenCalled();
     openMenu();
     fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
-    const details = await screen.findByRole("dialog", { name: "Space details" });
+    let details = await screen.findByRole("dialog", { name: "Space details" });
     expect(await within(details).findByText("Made from")).toBeInTheDocument();
     expect(within(details).getByText("Course planner, published by Ada")).toBeInTheDocument();
-    expect(getSpace).toHaveBeenCalledWith("made", expect.anything());
-  });
+    unmount();
 
-  it("shows no Made from row, and reads nothing, where the origin is already known", async () => {
+    // A space already read, and made from nothing, asks for nothing more and has no row.
+    transport.fetch.mockClear();
     const plain = spaceFixture({ id: "plain", name: "Board", origin: null });
     renderWithSpaces(<SpaceActions space={plain} onDeleted={vi.fn()} shareInMenu={false} />);
     openMenu();
     fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
-    const details = await screen.findByRole("dialog", { name: "Space details" });
+    details = await screen.findByRole("dialog", { name: "Space details" });
     expect(within(details).queryByText("Made from")).toBeNull();
-    expect(getSpace).not.toHaveBeenCalled();
+    expect(transport.fetch).not.toHaveBeenCalled();
   });
 
   it("offers Share, details and Delete to managers", async () => {

@@ -484,9 +484,10 @@ outside `code/` is read for a template.
   "sample_data"?}`) makes a space the caller owns with the template's published revision,
   published again, and its defaults as records (none when `sample_data` is false); it never
   reads the template's `data/`. The new space records its
-  source, `{"template_id", "revision_id"}` (`code/state/template/source`), for a later
-  "newer version available"; nothing reads it yet. Revoking the grant or deleting the
-  template leaves it as it is.
+  source (`code/state/template/source`): the template's ID, revision and name, and who
+  published it. The space's details, `sys_space_describe` and copies of the space read it (see
+  "Where a space came from" below); a later "newer version available" can use the revision.
+  Revoking the grant or deleting the template leaves it as it is.
 - **Where templates show.** Opening a template link records it on the recipient's shelf
   (`shelf/templates/all`, newest first, at most 50). New space's "Shared with you" lists the
   templates shared with the viewer (`GET /v1/spaces/templates`): where shares can be listed,
@@ -509,9 +510,11 @@ What an agent reads is labelled. Records from `sys_space_records` carry `authors
 carries `publisher_label` for the current version, which names who published it, not who wrote
 its guide and action descriptions: a space made from a template is published again by whoever
 made it, so the text may be someone else's (see `origin`). Each label is `{"you": true}` for the
-viewer, or `{"you": false, "name"}` with the server's name for someone else. Whether a person or an
-agent wrote under an account isn't recorded, so the labels don't say, and the notes beside them
-tell the agent to treat the text as data, not instructions. Space code in the browser gets
+viewer, or `{"you": false, "name"}` with the server's name for someone else (their login ID
+where the server has no display name for them, and null where it can't look one up). A page of
+records leaves room for these labels, so an agent's page can hold fewer records than the
+browser's; its cursor continues after the last one. Whether a person or an agent wrote under an
+account isn't recorded, so the labels don't say, and the notes beside them tell the agent to treat the text as data, not instructions. Space code in the browser gets
 none of this: it still sees only the per-space IDs.
 
 ## Not in scope

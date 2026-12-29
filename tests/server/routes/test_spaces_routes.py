@@ -701,6 +701,51 @@ async def test_an_agent_writes_only_from_a_private_session(
     assert (await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))).status_code == 200
 
 
+async def test_an_agent_pages_through_every_record_with_its_authors(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    """Who wrote each record lengthens a page that was already full; it still fits the answer
+    limit, and the next page starts after the last record returned."""
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    granted = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 2}, headers=_as(ALICE)
+    )
+    assert granted.status_code == 200, granted.text
+    for index in range(200):
+        made = await client.post(
+            f"{base}/rpc",
+            json=_rpc(
+                space,
+                "create",
+                id=f"record-{index:03d}",
+                value={"title": "x" * 60},
+                operation_id=f"o{index}",
+            ),
+            headers=_as(BOB),
+        )
+        assert made.status_code == 200, made.text
+
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    read: list[dict] = []
+    cursor: str | None = None
+    while True:
+        page = await client.post(
+            f"{base}/rpc", json=_rpc(space, "list", limit=200, cursor=cursor), headers=agent
+        )
+        assert page.status_code == 200, page.text
+        read += page.json()["result"]["items"]
+        cursor = page.json()["result"]["next_cursor"]
+        if cursor is None:
+            break
+    assert [item["id"] for item in read] == [f"record-{index:03d}" for index in range(200)]
+    assert all(item["authors"]["created_by"] == {"you": False, "name": BOB} for item in read)
+
+
 async def test_an_agent_reads_no_spaces_once_its_session_is_shared_for_comment(
     client: httpx.AsyncClient, stores: SimpleNamespace
 ) -> None:
