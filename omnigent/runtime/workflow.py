@@ -1630,7 +1630,7 @@ def _configure_direct_databricks_codex(
         )
 
     from omnigent.harnesses.codex_native.app_server import _databricks_codex_gateway
-    from omnigent.inner.databricks_executor import _databricks_gateway_host
+    from omnigent.inner.databricks_executor import _databricks_gateway_host, _databrickscfg_path
 
     conflicting_names: tuple[LiteralString, ...] = (
         "HARNESS_CODEX_SIGNER_PROVIDER",
@@ -1652,14 +1652,14 @@ def _configure_direct_databricks_codex(
     selected_config_file = os.environ.get("DATABRICKS_CONFIG_FILE")
     if selected_config_file:
         try:
-            selected_config_file = str(Path(selected_config_file).absolute())
-        except OSError:
+            selected_config_file = str(_databrickscfg_path().absolute())
+        except (OSError, RuntimeError):
             raise HarnessConfigurationError(
                 "The selected Databricks profile file cannot be resolved. Check it and retry."
             ) from None
     try:
         host = _databricks_gateway_host(provider.profile)
-    except (configparser.Error, UnicodeError):
+    except (configparser.Error, UnicodeError, OSError):
         raise HarnessConfigurationError(
             "The Databricks profile configuration is malformed. Fix the configuration and retry."
         ) from None

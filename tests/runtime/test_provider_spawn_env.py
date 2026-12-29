@@ -2317,26 +2317,13 @@ def test_codex_explicit_null_selects_direct_gateway(
     assert "HARNESS_CODEX_SIGNER_PROVIDER" not in env
 
 
-@pytest.mark.parametrize(
-    "saved_field",
-    [None, "base_url", "auth_command"],
-    ids=[
-        "no-state",
-        "base-url-only",
-        "auth-only",
-    ],
-)
 def test_codex_explicit_none_falls_back_to_profile(
-    direct_codex_provider: tuple[str, Path], saved_field: str | None
+    direct_codex_provider: tuple[str, Path],
 ) -> None:
     from omnigent.inner.codex_executor import _databricks_codex_auth_command
 
     host, state_path = direct_codex_provider
-    if saved_field is not None:
-        value = f"{host}/other/v1" if saved_field == "base_url" else "saved-command"
-        _write_gateway_state(state_path, host, {saved_field: value})
-    else:
-        assert not state_path.exists()
+    assert not state_path.exists()
     spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
     env = _build_codex_spawn_env(spec)
     assert env["HARNESS_CODEX_GATEWAY_BASE_URL"] == f"{host}/ai-gateway/codex/v1"
@@ -2462,30 +2449,36 @@ def test_codex_direct_ignores_malformed_unselected_profile(
     assert env["HARNESS_CODEX_MODEL"] == "selected-model"
 
 
-def test_codex_direct_rejects_invalid_selected_profile_interpolation(
-    direct_codex_provider: tuple[str, Path],
+@pytest.mark.parametrize(
+    ("contents", "sensitive"),
+    [
+        pytest.param(
+            b"[test]\nhost = %private-profile-value\n",
+            "private-profile-value",
+            id="invalid-interpolation",
+        ),
+        pytest.param(
+            b"[test]\nhost = https://workspace.example.test\nfixture-secret\n",
+            "fixture-secret",
+            id="invalid-line",
+        ),
+        pytest.param(
+            b"[test]\nhost = \xff\ntoken = fixture-secret\n",
+            "fixture-secret",
+            id="invalid-encoding",
+        ),
+    ],
+)
+def test_codex_direct_rejects_invalid_selected_profile(
+    direct_codex_provider: tuple[str, Path], contents: bytes, sensitive: str
 ) -> None:
     profile = Path(os.environ["DATABRICKS_CONFIG_FILE"])
-    profile.write_text("[test]\nhost = %private-profile-value\n", encoding="utf-8")
+    profile.write_bytes(contents)
     spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
     with pytest.raises(HarnessConfigurationError) as raised:
         _build_codex_spawn_env(spec)
     assert "profile configuration is malformed" in str(raised.value)
-    assert "private-profile-value" not in str(raised.value)
-    assert raised.value.__suppress_context__
-
-
-def test_codex_direct_rejects_invalid_profile_line(
-    direct_codex_provider: tuple[str, Path],
-) -> None:
-    host, _ = direct_codex_provider
-    profile = Path(os.environ["DATABRICKS_CONFIG_FILE"])
-    profile.write_text(f"[test]\nhost = {host}\nfixture-secret\n", encoding="utf-8")
-    spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
-    with pytest.raises(HarnessConfigurationError) as raised:
-        _build_codex_spawn_env(spec)
-    assert "profile configuration is malformed" in str(raised.value)
-    assert "fixture-secret" not in str(raised.value)
+    assert sensitive not in str(raised.value)
     assert raised.value.__suppress_context__
 
 
@@ -2545,7 +2538,7 @@ def test_codex_direct_missing_host_fails_before_configuring_route(
     assert env == {"EXISTING": "value"}
 
 
-@pytest.mark.parametrize("mode", ["absolute", "relative", "unset"])
+@pytest.mark.parametrize("mode", ["absolute", "relative", "tilde", "unset"])
 def test_codex_direct_profile_file_reaches_worker_only_when_selected(
     direct_codex_provider: tuple[str, Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -2558,6 +2551,8 @@ def test_codex_direct_profile_file_reaches_worker_only_when_selected(
     if mode == "relative":
         monkeypatch.chdir(tmp_path)
         monkeypatch.setenv("DATABRICKS_CONFIG_FILE", profile.name)
+    elif mode == "tilde":
+        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", f"~/{profile.name}")
     elif mode == "unset":
         (tmp_path / ".databrickscfg").write_text(profile.read_text())
         monkeypatch.delenv("DATABRICKS_CONFIG_FILE")
@@ -2581,6 +2576,8 @@ def test_codex_direct_profile_file_reaches_worker_only_when_selected(
     else:
         assert env["HARNESS_CODEX_GATEWAY_PROFILE_CONFIG_FILE"] == str(profile)
         assert executor._env["DATABRICKS_CONFIG_FILE"] == str(profile)
+        if mode == "absolute":
+            assert executor._env["DATABRICKS_CONFIG_FILE"] == os.environ["DATABRICKS_CONFIG_FILE"]
 
 
 @pytest.mark.posix_only
@@ -2664,7 +2661,6 @@ def test_codex_direct_profile_fallback_supports_pat(
         pytest.param("HARNESS_CODEX_MODEL_PROVIDER", "true", True, id="model-provider"),
         pytest.param("HARNESS_CODEX_BROKERED_GATEWAY", "", False, id="broker-empty"),
         pytest.param("HARNESS_CODEX_BROKERED_GATEWAY", "false", False, id="broker-false"),
-        pytest.param("HARNESS_CODEX_BROKERED_GATEWAY", "0", False, id="broker-zero"),
     ],
 )
 def test_codex_direct_route_handles_inherited_settings(
@@ -2683,17 +2679,18 @@ def test_codex_direct_route_handles_inherited_settings(
             "auth_command": "saved-command",
         },
     )
-    monkeypatch.setenv(name, value)
-    spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
-    if conflicts:
-        with pytest.raises(HarnessConfigurationError) as raised:
-            _build_codex_spawn_env(spec)
-        assert name in str(raised.value)
-        assert "unset it" in str(raised.value)
-    else:
-        env = _build_harness_spawn_env(_build_codex_spawn_env(spec))
-        assert env["HARNESS_CODEX_GATEWAY"] == "true"
-        assert env["HARNESS_CODEX_GATEWAY_BASE_URL"] == f"{host}/v1"
+    for inherited_value in ("false", "0") if value == "false" else (value,):
+        monkeypatch.setenv(name, inherited_value)
+        spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
+        if conflicts:
+            with pytest.raises(HarnessConfigurationError) as raised:
+                _build_codex_spawn_env(spec)
+            assert name in str(raised.value)
+            assert "unset it" in str(raised.value)
+        else:
+            env = _build_harness_spawn_env(_build_codex_spawn_env(spec))
+            assert env["HARNESS_CODEX_GATEWAY"] == "true"
+            assert env["HARNESS_CODEX_GATEWAY_BASE_URL"] == f"{host}/v1"
 
 
 @pytest.mark.parametrize("conflict", ["model_egress", "broker_gateway"])

@@ -230,7 +230,6 @@ def test_structured_gateway_auth_rejects_non_direct_routes(
         "no-gateway",
         "jailed",
         "missing-host",
-        "empty-host",
         "relative-file",
     ],
 )
@@ -243,28 +242,24 @@ def test_profile_file_forwarding_rejects_unsafe_context(route: str) -> None:
     os_env = OSEnvSpec(
         sandbox=OSEnvSandboxSpec(type="linux_bwrap" if route == "jailed" else "none")
     )
-    with pytest.raises(ValueError, match="profile file forwarding requires an absolute path"):
-        CodexExecutor(
-            codex_path="/bin/echo",
-            os_env=os_env,
-            gateway=route != "no-gateway",
-            brokered_gateway=route == "brokered",
-            gateway_host=(
-                None
-                if route == "missing-host"
-                else ""
-                if route == "empty-host"
-                else "https://model.example.test"
-            ),
-            base_url_override="https://model.example.test/v1",
-            gateway_auth_command=BROKERED_CODEX_AUTH_COMMAND
-            if route in {"brokered", "placeholder"}
-            else "helper",
-            signer_launch_config=signer if route == "signer" else None,
-            gateway_profile_config_file="profile.ini"
-            if route == "relative-file"
-            else "/tmp/profile.ini",
-        )
+    gateway_hosts = (None, "") if route == "missing-host" else ("https://model.example.test",)
+    for gateway_host in gateway_hosts:
+        with pytest.raises(ValueError, match="profile file forwarding requires an absolute path"):
+            CodexExecutor(
+                codex_path="/bin/echo",
+                os_env=os_env,
+                gateway=route != "no-gateway",
+                brokered_gateway=route == "brokered",
+                gateway_host=gateway_host,
+                base_url_override="https://model.example.test/v1",
+                gateway_auth_command=BROKERED_CODEX_AUTH_COMMAND
+                if route in {"brokered", "placeholder"}
+                else "helper",
+                signer_launch_config=signer if route == "signer" else None,
+                gateway_profile_config_file="profile.ini"
+                if route == "relative-file"
+                else "/tmp/profile.ini",
+            )
 
 
 def test_brokered_gateway_pins_generated_thread_provider() -> None:
