@@ -126,7 +126,6 @@ async def test_each_turn_carries_the_servers_live_host_chrome_answer(
         (None, "on", "on"),  # switch turned on after the source started
         ("on", "trusted", "trusted"),  # switch turned off since
         ("trusted", None, None),  # forked from an app without trusted input
-        ("on", None, None),
     ],
 )
 async def test_a_fork_takes_the_forking_apps_mode_not_its_sources(

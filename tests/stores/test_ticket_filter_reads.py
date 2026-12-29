@@ -656,3 +656,96 @@ def test_filtered_reads_use_their_index_without_sorting(
                 problems[statement] = found
     print(f"{dialect} filtered-read plans checked: {len(captured)}")
     assert problems == {}
+
+
+def test_priority_pages_use_bounded_index_ranges(
+    store: SqlAlchemyProjectTicketStore,
+) -> None:
+    """Guard priority keysets, tenant isolation and a single bounded SQL statement per page."""
+    from sqlalchemy.dialects import mysql, postgresql, sqlite
+
+    project, other = uuid.uuid4().hex, uuid.uuid4().hex
+    for selected in (project, other):
+        _ensure_project(store, selected)
+    seeded = []
+    for index, level in enumerate((0, 4, 2, 1, 3, 1, 0, 2, 1, 3, 4, 0)):
+        ticket = store.create_ticket(
+            project, title="Queue", description="", stage_id="open", priority=level, actor=ACTOR
+        )
+        with store._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.workspace_id == 0,
+                    SqlProjectTicket.project_id == project,
+                    SqlProjectTicket.id == ticket.id,
+                )
+                .values(created_at=1000 + index // 5)
+            )
+        seeded.append(store.get_ticket(project, ticket.id))
+    for selected, stage in ((other, "open"), (project, "done")):
+        store.create_ticket(
+            selected, title="Outside", description="", stage_id=stage, priority=1, actor=ACTOR
+        )
+    with workspace_scope(7):
+        _ensure_project(store, project)
+        store.create_ticket(
+            project,
+            title="Other workspace",
+            description="",
+            stage_id="open",
+            priority=1,
+            actor=ACTOR,
+        )
+    expected = sorted(seeded, key=lambda ticket: (ticket.created_at, ticket.id), reverse=True)
+    expected.sort(key=lambda ticket: ticket.priority or 5)
+    captured = []
+
+    def capture(
+        _conn: Any, _cursor: Any, statement: str, parameters: Any, context: Any, _many: Any
+    ) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and "project_tickets" in statement:
+            captured.append((statement, parameters, context.invoked_statement))
+
+    sa.event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        pages = _walk(
+            lambda after: store.list_tickets(
+                project, stage_id="open", order="priority", after=after, limit=2
+            )
+        )
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", capture)
+    assert [ticket for page in pages for ticket in page] == [ticket.id for ticket in expected]
+    assert all(len(page) == 2 for page in pages)
+    assert len(captured) == len(pages)
+    assert all("LIMIT" in statement for statement, _, _ in captured)
+    statement, parameters, expression = captured[0]
+    # Each level has its own backwards index scan; the outer sort sees at most 5 * 3 keys.
+    assert statement.upper().count("LIMIT") == 6
+    for dialect in (sqlite.dialect(), postgresql.dialect(), mysql.dialect()):
+        compiled = str(expression.compile(dialect=dialect))
+        assert compiled.upper().count("LIMIT") == 6
+        if dialect.name == "mysql":
+            assert compiled.count("FORCE INDEX (ix_project_tickets_stage_priority)") == 5
+        else:
+            assert "FORCE INDEX" not in compiled
+        print(f"{dialect.name} priority SQL: {compiled}")
+    if store._dialect == "sqlite":
+        with store._engine.connect() as connection:
+            plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+        details = [row[-1] for row in plan]
+        assert sum("ix_project_tickets_stage_priority" in detail for detail in details) == 5, (
+            details
+        )
+        assert all(
+            "USE TEMP B-TREE" not in detail for detail in details if "project_tickets" in detail
+        )
+    first = store.list_tickets(project, stage_id="open", order="priority", limit=2)
+    newest = store.list_tickets(project, stage_id="open", limit=2)
+    for order, after in (("newest", first.next_cursor), ("priority", newest.next_cursor)):
+        with pytest.raises(TicketStoreError, match="cursor"):
+            store.list_tickets(project, stage_id="open", order=order, after=after)
+    for filters in ({}, {"stage_id": "open", "owner": ""}, {"stage_id": "open", "kind": ""}):
+        with pytest.raises(TicketStoreError, match="requires stage_id"):
+            store.list_tickets(project, order="priority", **filters)

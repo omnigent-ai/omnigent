@@ -12,8 +12,8 @@ import { readPinnedConversationIds } from "./sidebarNav";
 /** How long the post-unpin Undo pill stays up — long enough to catch a mis-click. */
 const UNPIN_UNDO_DURATION_MS = 5000;
 
-/** Stable id so a newer unpin replaces the pill instead of stacking another. */
-const UNPIN_UNDO_TOAST_ID = "unpin-undo";
+/** Numbers each pill's toast id, so a closing pill can't take a newer one with it. */
+let pillCount = 0;
 
 /** The pin toggle's `mutateAsync` (`useTogglePinnedConversation`). */
 type WritePin = (vars: { id: string; pinned: boolean; pinnedAt?: number }) => Promise<unknown>;
@@ -40,7 +40,8 @@ function isPinnedNow(queryClient: QueryClient, id: string, previousPersonalPin?:
  * keeps its numeric jump shortcut); it does nothing if the session was pinned
  * again meanwhile, so it can't move that newer pin. A refused or failed unpin
  * rolls itself back and offers nothing. A newer unpin replaces the pill rather
- * than merging, since pin writes run one at a time.
+ * than merging, since pin writes run one at a time. The pill closes on time even
+ * while the pointer rests on it, and its close button dismisses it at once.
  *
  * @param queryClient - The app query client, to read the current pin state.
  * @param writePin - The pin toggle's `mutateAsync`.
@@ -57,8 +58,11 @@ export function unpinWithUndo(
   const pinnedAt = Number.isFinite(previous) && previous > 0 ? previous : undefined;
   writePin({ id, pinned: false })
     .then(() => {
+      toast.dismiss(`unpin-undo-${pillCount}`);
+      pillCount += 1;
+      const toastId = `unpin-undo-${pillCount}`;
       toast("Unpinned session", {
-        id: UNPIN_UNDO_TOAST_ID,
+        id: toastId,
         description: before?.title || undefined,
         duration: UNPIN_UNDO_DURATION_MS,
         action: {
@@ -68,8 +72,11 @@ export function unpinWithUndo(
             void writePin({ id, pinned: true, pinnedAt }).catch(() => {});
           },
         },
+        closeButton: true,
         testId: "unpin-undo-toast-item",
       });
+      // Sonner pauses its own countdown while the pointer rests on the pill.
+      setTimeout(() => toast.dismiss(toastId), UNPIN_UNDO_DURATION_MS);
     })
     // The toggle's own onError already rolls the row back and reports it.
     .catch(() => {});

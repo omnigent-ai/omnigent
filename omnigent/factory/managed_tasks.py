@@ -130,12 +130,15 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
     source = config.get("source")
     project = target.get("projectId")
     binding, rule = target.get("bindingId"), target.get("ruleId")
-    if binding is not None:
+    github_rule = config.get("provider") == "github"
+    if binding is not None and not github_rule:
         if source != "slack":
             return None
         connection, kind = binding, "slack_binding"
     else:
+        # A GitHub rule's header also names a binding for older servers, and then its provider.
         connection, kind = rule, "connection_rule"
+        source = "github" if github_rule else source
     if not isinstance(project, str) or not isinstance(connection, str):
         return None
     if parse_id(project) != project or parse_id(connection) != connection:
@@ -144,6 +147,12 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
     known = PROVIDERS.get(source) if isinstance(source, str) else None
     provider = source if known is not None and known.kind == kind else None
     return WatcherTarget(project, connection, kind, provider)
+
+
+def watcher_header(config: Mapping[str, Any]) -> str:
+    """The header line :func:`watcher_target` reads, with markup characters escaped."""
+    text = json.dumps(config, separators=(",", ":"), ensure_ascii=False)
+    return _HEADER_PREFIX + text.replace("<", "\\u003c").replace(">", "\\u003e") + " -->\n"
 
 
 def is_connection_watcher(
@@ -159,6 +168,20 @@ def document_provider(kind: str, payload: Mapping[str, Any]) -> ConnectionProvid
     if len(candidates) == 1:
         return candidates[0]
     return next((p for p in candidates if p.source == payload.get("provider")), None)
+
+
+def target_provider(target: WatcherTarget) -> ConnectionProvider:
+    """The provider *target* names, or its kind's only provider."""
+    provider = PROVIDERS.get(target.provider) if target.provider else None
+    provider = provider or document_provider(target.kind, {})
+    if provider is None:
+        raise ValueError(f"A {target.kind} target names its provider")
+    return provider
+
+
+def connection_label(provider: ConnectionProvider) -> str:
+    """How messages name one of *provider*'s connections, such as "Slack link"."""
+    return f"{provider.name} {provider.noun}"
 
 
 def manager_mutation_guard(request: Any, task: Any, action: str) -> Callable[[Any], None] | None:

@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
@@ -1602,6 +1603,31 @@ async def test_unknown_binding_never_authorizes_task_retirement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "jira"])
+async def test_only_a_github_rule_watcher_is_skipped_without_a_pause(
+    make: Any, provider: str
+) -> None:
+    """A newer server's GitHub rule watcher, also shaped as a Slack manager's, is skipped, not
+    paused, after the same link read. Another provider's header still reads as a Slack manager
+    whose link is missing."""
+    app, _client, project, _binding, task = await _manager(make)
+    tasks = app.state.scheduled_task_store
+    rule = uuid.uuid4().hex
+    target = {"projectId": project, "bindingId": rule, "ruleId": rule}
+    header = {"source": "slack", "provider": provider, "factoryTarget": target}
+    prompt = f"<!-- omnigent-trigger v1 {json.dumps(header, separators=(',', ':'))} -->\nWatch"
+    task = tasks.update(task.id, prompt=prompt)
+    # Factory is on, and no Slack link has the rule's id.
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        delivered, run = await _fire(app, task)
+    assert delivered == [] and run.status == "skipped"
+    github = provider == "github"
+    assert tasks.get(task.id).state == ("active" if github else "paused")
+    # Both read the link the header names before the skip or the pause.
+    assert any(table.startswith("beta_factory_") for table in _factory_tables(statements))
+
+
+@pytest.mark.asyncio
 async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     """Settings owns state and canonical rebuilding, while Automations exposes only reads."""
     from omnigent.factory.beta.slack_manager import manager_configuration
@@ -1761,6 +1787,22 @@ async def test_provisioning_failure_and_interrupted_repair_recover(
         linked = await _link(client, project)
     assert linked.status_code == 200 and linked.json()["manager_state"] == "needs_repair"
     binding = linked.json()
+    # Before its watcher exists, a start or Repair in flight shows starting until it expires.
+    kind, claim = slack_link.BINDING_KIND, slack_link.CLAIM_KIND
+    for started_at, state, reason in (
+        (time.time(), "starting", "Repair is in progress; polling is held."),
+        (0, "needs_repair", "A previous repair did not finish; click Repair. Polling is held."),
+        (None, "needs_repair", "Use Repair to restore this Slack manager"),
+    ):
+        marker = None if started_at is None else {"token": "other", "started_at": started_at}
+        assert factory.beta.update_claim_metadata(
+            project, kind, binding["id"], {"manager_operation": marker}, claim_kind=claim
+        )
+        with recorded_statements(engines=[factory.beta._engine]) as statements:
+            listed = (await client.get(_links(project))).json()["data"][0]
+        assert (listed["manager_state"], listed["manager_reason"]) == (state, reason)
+        # Health judges the listed link without reading it again.
+        assert sum("beta_factory_docs" in sql for sql in statements) == 1, statements
     path = f"{_links(project)}/{binding['id']}"
     repaired = await client.post(path + "/repair")
     assert repaired.status_code == 200, repaired.text
@@ -2061,3 +2103,19 @@ async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any
     # A fresh pooled connection's PRAGMAs depend on pool timing, not on the poll's work.
     queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
     assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS, "\n".join(queries)
+
+
+@pytest.mark.asyncio
+async def test_a_repairs_held_sync_leaves_an_unusable_replacement_paused(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under its own marker, Repair resumes the replacement only if it could fire."""
+    app, client, project, binding, _ = await _manager(make)
+    unusable = ("session_unusable", "The session can't continue.")
+    monkeypatch.setattr(
+        app.state.factory, "slack_manager_session_problem", lambda task, source: unusable
+    )
+    repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert repaired.status_code == 200, repaired.text
+    replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
+    assert replacement.session_id is not None and replacement.state == "paused"

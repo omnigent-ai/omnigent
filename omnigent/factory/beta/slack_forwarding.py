@@ -23,10 +23,6 @@ from omnigent.factory.session_messaging import (
     link_context,
 )
 from omnigent.factory.slack_trigger import factory_target
-from omnigent.server.routes.scheduled_task_permissions import (
-    owns_scheduled_task,
-    scheduled_task_owner_id,
-)
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
 if TYPE_CHECKING:
@@ -129,7 +125,6 @@ def forwarding_destination(
     project = factory.project(project_id, refresh_gate=False)
     if (
         project is None
-        or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
         or not factory.enabled_for(project.user_id)
         or not factory_enabled(project.config)
     ):
@@ -142,6 +137,7 @@ def forwarding_destination(
     assert binding is not None
     from omnigent.factory.beta.slack_manager import manager_configuration
     from omnigent.factory.beta.watcher_health import watcher_matches
+    from omnigent.factory.beta.watcher_ownership import watcher_owned
     from omnigent.factory.managed_tasks import WatcherTarget
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
@@ -149,7 +145,9 @@ def forwarding_destination(
 
     canonical = manager_configuration(project.id, binding_id, binding["channel_id"])
     watcher = WatcherTarget(project.id, binding_id, "slack_binding")
-    if not watcher_matches(task, watcher, canonical=canonical):
+    if not watcher_owned(SLACK, binding, task) or not watcher_matches(
+        task, watcher, canonical=canonical
+    ):
         refuse()
     conversations = factory.conversation_store
     if conversations is None:
