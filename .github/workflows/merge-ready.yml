@@ -6,7 +6,7 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && format('Merge Ready #
 # Triggers: `/merge` comment (write-access commenter only),
 # `pull_request_target` label changes,
 # `workflow_run` on CI completion (same-repo AND fork PRs -- ctx resolves the
-# PR from the head SHA), and `workflow_dispatch` (programmatic/manual
+# PR from the payload or the head ref), and `workflow_dispatch` (programmatic/manual
 # re-evaluation of one PR). Posted via the REST API (not the job's implicit
 # check run) so the status lands on the PR head SHA, since these jobs run on
 # the default branch.
@@ -23,7 +23,7 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && format('Merge Ready #
 on:
   # Label changes refresh automatic dependency eligibility; workflow_run
   # re-evaluates on CI completion for all PRs
-  # (same-repo and fork -- ctx resolves the PR from the head SHA).
+  # (same-repo and fork -- ctx resolves the PR from the payload or head ref).
   # pull_request_target (not pull_request) so this workflow always runs from
   # main -- a PR cannot modify the gate logic by editing this file.
   pull_request_target:
@@ -240,20 +240,102 @@ jobs:
           # Via env, not interpolated: author-controlled, so direct
           # interpolation would be a shell-injection vector.
           WF_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+          WF_SHA: ${{ github.event.workflow_run.head_sha }}
+          WF_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          WF_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           CHECK_RUN_SHA: ${{ github.event.check_run.head_sha }}
+          CHECK_PRS: ${{ toJSON(github.event.check_run.pull_requests) }}
+          CHECK_HEAD_BRANCH: ${{ github.event.check_run.check_suite.head_branch }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           PR_INPUT: ${{ inputs.pr }}
           RESOLVED_SHA: ${{ needs.resolve-head.outputs.sha }}
         run: |
-          # Resolve the open PR from a head SHA -- fork-PR events leave the
-          # payload's pull_requests array empty (cross-repo). Use the search
-          # API, not GET /commits/{sha}/pulls: that endpoint does not associate
-          # a fork PR's head commit (it lives in the fork, not this repo), so it
-          # returns nothing for every fork PR and the gate silently skips them.
-          # The search index covers fork-PR head SHAs.
-          resolve_pr_from_sha() {
-            gh api "search/issues?q=repo:$REPO+type:pr+state:open+sha:$1" \
-              --jq '.items[0].number // empty' 2>/dev/null || true
+          set -euo pipefail
+          # Fork events leave pull_requests empty, and commit pull lists miss
+          # fork heads. Resolve those PRs from the head ref or a sibling suite.
+          # Search is capped at 30 requests/minute and fails during CI bursts.
+          payload_pr() {
+            local json="${1:-}"
+            if [[ -z "$json" || "$json" == "null" ]]; then
+              return 0
+            fi
+            jq -r '.[0].number // empty' <<<"$json"
+          }
+          require_sha() {
+            if ! [[ "$1" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Expected a head SHA"
+              exit 1
+            fi
+          }
+          pr_from_head_ref() {
+            local owner="$1" branch="$2" sha="$3" pulls
+            if [[ -z "$owner" || -z "$branch" ]]; then
+              return 0
+            fi
+            if ! [[ "$owner" =~ ^[A-Za-z0-9-]+$ ]]; then
+              echo "::error::Unexpected head repository owner"
+              exit 1
+            fi
+            if ! pulls=$(gh api --method GET "repos/$REPO/pulls" \
+              -f state=open -f head="${owner}:${branch}" -f per_page=100); then
+              echo "::error::Failed to list open PRs for ${owner}:${branch}"
+              exit 1
+            fi
+            jq -r --arg sha "$sha" \
+              '[.[] | select(.head.sha == $sha) | .number][0] // empty' <<<"$pulls"
+          }
+          pr_from_branch() {
+            local branch="$1" sha="$2" owner="${REPO%%/*}" name="${REPO#*/}" response
+            if ! response=$(gh api graphql \
+              -f query='query($owner:String!, $name:String!, $branch:String!) { repository(owner:$owner, name:$name) { pullRequests(states:OPEN, headRefName:$branch, first:100) { nodes { number headRefOid } } } }' \
+              -f owner="$owner" -f name="$name" -f branch="$branch"); then
+              echo "::error::Failed to list open PRs for branch ${branch}"
+              exit 1
+            fi
+            jq -r --arg sha "$sha" \
+              '[.data.repository.pullRequests.nodes[]? | select(.headRefOid == $sha) | .number][0] // empty' \
+              <<<"$response"
+          }
+          branch_from_check_suites() {
+            local sha="$1"
+            local branches
+            if ! branches=$(gh api --paginate "repos/$REPO/commits/$sha/check-suites?per_page=100" \
+              --jq '.check_suites[] | .head_branch | select(type == "string" and length > 0)'); then
+              echo "::error::Failed to list check suites for ${sha}"
+              exit 1
+            fi
+            awk 'NF && !seen { print; seen=1 }' <<<"$branches"
+          }
+          pr_from_open_heads() {
+            local sha="$1" owner="${REPO%%/*}" name="${REPO#*/}" cursor="" response number
+            while true; do
+              if [[ -n "$cursor" ]]; then
+                if ! response=$(gh api graphql \
+                  -f query='query($owner:String!, $name:String!, $cursor:String!) { repository(owner:$owner, name:$name) { pullRequests(states:OPEN, first:100, after:$cursor) { nodes { number headRefOid } pageInfo { hasNextPage endCursor } } } }' \
+                  -f owner="$owner" -f name="$name" -f cursor="$cursor"); then
+                  echo "::error::Failed to scan open PRs for ${sha}"
+                  exit 1
+                fi
+              else
+                if ! response=$(gh api graphql \
+                  -f query='query($owner:String!, $name:String!) { repository(owner:$owner, name:$name) { pullRequests(states:OPEN, first:100) { nodes { number headRefOid } pageInfo { hasNextPage endCursor } } } }' \
+                  -f owner="$owner" -f name="$name"); then
+                  echo "::error::Failed to scan open PRs for ${sha}"
+                  exit 1
+                fi
+              fi
+              number=$(jq -r --arg sha "$sha" \
+                '[.data.repository.pullRequests.nodes[]? | select(.headRefOid == $sha) | .number][0] // empty' \
+                <<<"$response")
+              if [[ -n "$number" ]]; then
+                echo "$number"
+                return 0
+              fi
+              if [[ $(jq -r '.data.repository.pullRequests.pageInfo.hasNextPage' <<<"$response") != "true" ]]; then
+                return 0
+              fi
+              cursor=$(jq -r '.data.repository.pullRequests.pageInfo.endCursor' <<<"$response")
+            done
           }
           if [[ "${{ github.event_name }}" == "pull_request_target" ]]; then
             PR="${{ github.event.pull_request.number }}"
@@ -279,16 +361,40 @@ jobs:
             SHA="$RESOLVED_SHA"
           elif [[ "${{ github.event_name }}" == "check_run" ]]; then
             SHA="$CHECK_RUN_SHA"
-            PR=$(resolve_pr_from_sha "$SHA")
+            require_sha "$SHA"
+            PR=$(payload_pr "$CHECK_PRS")
+            if [[ -z "$PR" ]]; then
+              branch="$CHECK_HEAD_BRANCH"
+              attempts="${CHECK_SUITE_LOOKUP_ATTEMPTS:-4}"
+              delay="${CHECK_SUITE_LOOKUP_DELAY_S:-2}"
+              for ((i = 1; i <= attempts; i++)); do
+                if [[ -z "$branch" ]]; then
+                  branch=$(branch_from_check_suites "$SHA")
+                fi
+                if [[ -n "$branch" ]]; then
+                  PR=$(pr_from_branch "$branch" "$SHA")
+                  break
+                fi
+                if ((i < attempts)); then
+                  sleep "$delay"
+                fi
+              done
+              if [[ -z "$PR" && -z "$branch" ]]; then
+                PR=$(pr_from_open_heads "$SHA")
+              fi
+            fi
             if [[ -z "$PR" ]]; then
               echo "::notice::Skipped: DCO check_run has no associated open PR"
               echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           else
-            PR=$(echo "$WF_PRS" | jq -r '.[0].number // empty')
-            SHA="${{ github.event.workflow_run.head_sha }}"
-            [[ -z "$PR" ]] && PR=$(resolve_pr_from_sha "$SHA")
+            SHA="$WF_SHA"
+            require_sha "$SHA"
+            PR=$(payload_pr "$WF_PRS")
+            if [[ -z "$PR" ]]; then
+              PR=$(pr_from_head_ref "$WF_HEAD_OWNER" "$WF_HEAD_BRANCH" "$SHA")
+            fi
             if [[ -z "$PR" ]]; then
               echo "::notice::Skipped: workflow_run has no associated PR (push to main, etc)"
               echo "skip=true" >> "$GITHUB_OUTPUT"
