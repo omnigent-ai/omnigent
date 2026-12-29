@@ -674,12 +674,20 @@ class _QueuedWakeLock(asyncio.Lock):
 
     def __init__(self) -> None:
         super().__init__()
+        self.acquiring = asyncio.Event()
         self.queued = asyncio.Event()
+        self.released = asyncio.Event()
 
     async def acquire(self) -> bool:
+        self.acquiring.set()
         if self.locked():
             self.queued.set()
         return await super().acquire()
+
+    def release(self) -> None:
+        # Event waiters run before the lock's woken waiter, exposing the release gap.
+        self.released.set()
+        super().release()
 
 
 @pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
@@ -772,6 +780,85 @@ async def test_forced_wake_queued_on_host_lock_preserves_recovered_host(
     assert (len(provider.resumed), provider.start_count) == (1, 2)
     assert hosts.is_online(launch.host_id)
     assert hosts.resolve_launch_token(launch.host_id, provider.host_starts[1].token) is not None
+
+
+@pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
+async def test_forced_wake_entering_lock_release_gap_preserves_recovered_host(
+    db_uri: str, single_flight: bool, resume_features: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A forced wake entering before a queued waiter runs preserves that waiter's recovery."""
+    hosts, provider, deployment, launch = await _launch(db_uri, running=False)
+    _age_heartbeat(db_uri, launch.host_id)
+    lock = _QueuedWakeLock()
+    monkeypatch.setitem(managed._resume_locks, launch.host_id, lock)
+    provider.status_results = [True]
+    provider.status_gate = threading.Event()
+    provider.resume_gate = threading.Event()
+    state = ManagedLaunch(asyncio.Event())
+
+    async def wake(*, skip_if_running: bool = False) -> None:
+        # Exercise lock contention independently of the outer task-sharing registry.
+        await managed._resume_managed_host(
+            launch.host_id,
+            hosts,
+            deployment,
+            session_id=None,
+            repos=(),
+            force=True,
+            seen_at=None,
+            skip_if_running=skip_if_running,
+            on_stage=None,
+            agent_name=None,
+            slice_key_enabled=False,
+            launch_state=state if skip_if_running else None,
+        )
+
+    async def wake_in_gap() -> None:
+        await lock.released.wait()
+        assert not lock.locked()
+        await wake()
+
+    tasks = [asyncio.create_task(wake(skip_if_running=True))]
+    try:
+        assert await asyncio.to_thread(provider.status_entered.wait, 10)
+        if not single_flight:
+            serve_feature_flags(lambda: FeatureFlags())
+        tasks.append(asyncio.create_task(wake()))
+        await asyncio.wait_for(lock.queued.wait(), 5)
+        lock.acquiring.clear()
+        tasks.append(asyncio.create_task(wake_in_gap()))
+        provider.status_gate.set()
+        assert await asyncio.to_thread(provider.resume_entered.wait, 10)
+        await asyncio.wait_for(lock.acquiring.wait(), 5)
+    finally:
+        provider.status_gate.set()
+        provider.resume_gate.set()
+        await asyncio.gather(*tasks)
+
+    assert state.left_running_host
+    assert provider.resumed == [launch.sandbox_id]
+    assert hosts.is_online(launch.host_id)
+    assert hosts.resolve_launch_token(launch.host_id, provider.host_starts[1].token) is not None
+    assert launch.host_id not in managed._resume_entries
+
+
+@pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
+async def test_online_wake_leaves_no_resume_lock_or_entry(
+    db_uri: str, single_flight: bool, resume_features: None
+) -> None:
+    """An already online host needs no retained resume lock or in-flight entry."""
+    if not single_flight:
+        serve_feature_flags(lambda: FeatureFlags())
+    hosts, provider, deployment, launch = await _launch(db_uri, running=True)
+    initial_start = provider.host_starts[0]
+
+    await resume_managed_host(launch.host_id, hosts, deployment)
+
+    assert launch.host_id not in managed._resume_locks
+    assert launch.host_id not in managed._resume_entries
+    assert provider.resumed == []
+    assert provider.host_starts == [initial_start]
+    assert hosts.is_online(launch.host_id)
 
 
 @pytest.mark.parametrize("outcome", ["resumed", "failed", "running", "unknown"])
