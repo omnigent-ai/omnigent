@@ -453,9 +453,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         factory = request.app.state.factory
         rules = ConnectionRuleStore(factory.beta)
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
-        removed = await asyncio.to_thread(retire_rule, factory, rule, actor=caller.user_id)
-        if removed:
-            await sync_manager(request, removed, removed=True)
+
+        async def retire_and_unregister() -> None:
+            removed = await asyncio.to_thread(retire_rule, factory, rule, actor=caller.user_id)
+            if removed:
+                await sync_manager(request, removed, removed=True)
+
+        # A request cancelled during the Delete waits for it, so its timer is still removed.
+        await await_joined(retire_and_unregister())
         return {"object": "connection_rule", "id": rule.id, "deleted": True}
 
     @router.put(base + "/{rule_id}/reply-settings")
