@@ -15,7 +15,9 @@ from tests.e2e_ui.start_session.test_start_session import (
 )
 
 
-@pytest.mark.parametrize("width", [1181, 1600])
+# The config submenu is wide enough for Effort beside Models, so it has room on
+# the right only on wide viewports; narrower ones flip it to the left.
+@pytest.mark.parametrize("width", [1181, 1920])
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_model_selector_stays_adjacent_and_reachable(
     seeded_session: tuple[str, str], width: int, theme: str
@@ -132,7 +134,7 @@ async def _drive_adjacent_selector(base_url: str, session_id: str, width: int, t
             await edit.hover()
             gap_x = (
                 (trigger_box["x"] + trigger_box["width"] + child_box["x"]) / 2
-                if width == 1600
+                if width == 1920
                 else (child_box["x"] + child_box["width"] + trigger_box["x"]) / 2
             )
             await page.mouse.move(gap_x, child_box["y"] + 20, steps=20)
