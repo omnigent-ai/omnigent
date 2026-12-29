@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
@@ -277,6 +278,8 @@ from omnigent.util.session_lifecycle import title_without_closed_marker
 _logger = logging.getLogger(__name__)
 
 _DELETE_METADATA_BATCH_SIZE = 100
+# A failed column check is retried, but not on every answered prompt.
+_PENDING_PERIOD_COLUMN_RETRY_S = 60.0
 _DELETE_LABEL_BATCH_SIZE = 100
 _LABEL_KEY_BATCH_SIZE = 500
 _USAGE_METADATA_BATCH_SIZE = 500
@@ -2151,6 +2154,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # session_journal_entries, session_journal_heads.
         self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._pending_elicitation_since_exists: bool | None = None
+        self._pending_elicitation_since_retry_at = 0.0
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.conversation_store",
@@ -9240,7 +9244,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversationMetadata.workspace_id == current_workspace_id(),
             SqlConversationMetadata.id == conversation_id,
         )
-        if self.factory_pending_periods_enabled and self.factory_pending_periods_enabled():
+        pending_periods_enabled = bool(
+            self.factory_pending_periods_enabled and self.factory_pending_periods_enabled()
+        )
+        if pending_periods_enabled:
             now = now_epoch()
             # MySQL evaluates SET left to right, so the period must read the old count first.
             statement = (
@@ -9271,8 +9278,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .values(pending_elicitation_count=count)
             )
             if count <= 0:
-                if self._pending_elicitation_since_exists is None:
-                    self._pending_elicitation_since_exists = False
+                if (
+                    self._pending_elicitation_since_exists is None
+                    and time.monotonic() >= self._pending_elicitation_since_retry_at
+                ):
+                    self._pending_elicitation_since_retry_at = (
+                        time.monotonic() + _PENDING_PERIOD_COLUMN_RETRY_S
+                    )
                     try:
                         with query_name_scope(
                             "omnigent.conversation_store.inspect_pending_period_column"
@@ -9295,6 +9307,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             session.execute(statement)
 
         run_write_transaction(self._session_immediate, "set_pending_elicitation_count", write)
+        if pending_periods_enabled:
+            self._pending_elicitation_since_exists = True
 
     def set_background_work_running(
         self,
