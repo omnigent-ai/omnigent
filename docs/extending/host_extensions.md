@@ -30,6 +30,10 @@ server-provided session ID and canonical harness (if present), the validated
 workspace, token-bound runner ID, and server URL.
 It runs on the runner-spawn worker thread immediately before the runner starts.
 Keep it short and local; exceptions are logged and the runner still starts.
+It can run while a `start()` that overran its budget is still finishing, or
+while `stop()` cleans up after a failed start, and it runs alongside the
+event-loop callbacks and `owned_pids` reads. Make it tolerate partial
+initialization and guard any state it shares with them.
 
 The host allows one second for `start()` before connecting and five seconds for
 `stop()` during graceful in-process shutdown. It logs and cancels callbacks

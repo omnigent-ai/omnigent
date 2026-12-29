@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -508,6 +510,12 @@ def test_extension_child_retains_its_exit_status(
     try:
         assert process.stdout is not None
         assert process.stdout.read() == b""
+        # Stdout EOF can precede the exit; the reaper must see a waitable child.
+        if hasattr(os, "waitid"):
+            deadline = time.monotonic() + 5.0
+            while os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                assert time.monotonic() < deadline, "child did not exit"
+                time.sleep(0.01)
         extension.pids.add(process.pid)
         if not ownership_raises:
             assert process.pid in host._tracked_runner_pids()
