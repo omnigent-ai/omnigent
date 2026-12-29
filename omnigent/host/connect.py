@@ -207,9 +207,11 @@ from omnigent.onboarding.harness_auth import (
 )
 from omnigent.onboarding.harness_install import (
     harness_cli_installed,
+    harness_cli_unusable_reason,
     harness_cli_version,
     harness_setup_hint,
     invalidate_harness_probe_caches,
+    launch_probe_scope,
     try_install_harness_cli,
     ui_install_key,
 )
@@ -2393,9 +2395,11 @@ class HostProcess:
         log_runner_id = (
             token_bound_runner_id(frame.binding_token) if frame.binding_token.strip() else None
         )
+        # The probe scope lets a refusal name this launch's own CLI probe outcome.
         with (
             runner_log_scope(frame.session_id, log_runner_id),
             scheduled_run_scope(frame.scheduled_run, session_id=frame.session_id),
+            launch_probe_scope(),
         ):
             _logger.info(
                 "Runner launch requested",
@@ -2481,11 +2485,19 @@ class HostProcess:
                     )
         if not harness_ready:
             setup_hint = await asyncio.to_thread(harness_setup_hint, frame.harness)
+            # Say whether the CLI is missing or outdated; None when the CLI isn't
+            # the cause (e.g. missing credentials), so the message stays as before.
+            unusable_reason = (
+                await asyncio.to_thread(harness_cli_unusable_reason, frame.harness)
+                if frame.harness is not None
+                else None
+            )
+            reason = f" ({unusable_reason})" if unusable_reason else ""
             return self._launch_failed(
                 frame,
                 (
                     f"harness {frame.harness!r} is not configured on host "
-                    f"{self._identity.name!r} — {setup_hint}"
+                    f"{self._identity.name!r}{reason} — {setup_hint}"
                 ),
                 error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE,
             )
