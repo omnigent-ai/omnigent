@@ -31,6 +31,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import click
 import psutil  # type: ignore[import-untyped]
@@ -482,14 +483,14 @@ def _reused_server_listener_is_ours(port: int, pid: int) -> bool:
 
     On Linux every socket that can accept a connection to ``127.0.0.1:port``
     must be owned by our uid, read from ``/proc/net/tcp{,6}`` (which, unlike
-    ``lsof``, also lists other users' sockets). Elsewhere the recorded *pid*
-    must hold the listening socket (psutil). Windows has neither, so it keeps
-    the probe-only check. A mismatch is logged whatever the kill switch says.
+    ``lsof``, also lists other users' sockets). On Windows every such socket's
+    process must run as the current user (:func:`_windows_listener_ownership`).
+    Elsewhere the recorded *pid* must hold the listening socket (psutil). A
+    mismatch is logged whatever the kill switch says.
 
     :param port: Loopback port from the pidfile, e.g. ``6767``.
     :param pid: Server PID from the pidfile.
-    :returns: ``True`` when the listener is ours, or the check is switched off
-        or unavailable on this platform.
+    :returns: ``True`` when the listener is ours, or the check is switched off.
     """
     owned = _listener_ownership(port, pid)
     if owned:
@@ -518,8 +519,60 @@ def _listener_ownership(port: int, pid: int) -> bool | None:
     if uids is not None:
         return uids == {os.getuid()}
     if sys.platform == "win32":
-        return True
+        return _windows_listener_ownership(port)
     return _pid_listens_on_port(pid, port)
+
+
+def _windows_loopback_listener_pids(port: int) -> set[int] | None:
+    """Return the pids of the TCP sockets that can accept ``127.0.0.1:port``, via psutil.
+
+    Windows has no ``/proc/net/tcp``, but its TCP table names the owning pid of
+    every socket, including other users'.
+
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: The pids (empty when nothing listens), or ``None`` when the table
+        can't be read or a listener's pid isn't reported.
+    """
+    try:
+        connections = psutil.net_connections(kind="tcp")
+    except psutil.Error:
+        return None
+    pids: set[int] = set()
+    for conn in connections:
+        if conn.status != psutil.CONN_LISTEN or not conn.laddr or conn.laddr.port != port:
+            continue
+        try:
+            addr = ipaddress.ip_address(conn.laddr.ip.split("%", 1)[0])
+        except ValueError:
+            continue
+        if not _accepts_ipv4_loopback(addr):
+            continue
+        if conn.pid is None:
+            return None
+        pids.add(conn.pid)
+    return pids
+
+
+def _windows_listener_ownership(port: int) -> bool | None:
+    """Whether every listener that can accept ``127.0.0.1:port`` runs as the current user.
+
+    The Windows counterpart of the uid check on Linux. A process another user
+    owns usually can't be opened without admin rights, so its owner is unknown
+    rather than assumed ours.
+
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: ``True`` when ours, ``False`` when another user's or nothing
+        listens, and ``None`` when an owner can't be read.
+    """
+    pids = _windows_loopback_listener_pids(port)
+    if pids is None:
+        return None
+    try:
+        current_user = psutil.Process().username()
+        owners = {psutil.Process(pid).username() for pid in pids}
+    except psutil.Error:
+        return None
+    return owners == {current_user}
 
 
 def _pid_listens_on_port(pid: int, port: int) -> bool | None:
@@ -1113,7 +1166,18 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
                 _wait_for_local_omnigent_server(spawned.base_url, spawned.proc, spawned.log_path)
         except click.ClickException as exc:
             startup_error = exc
-        foreign_owner = _foreign_port_owner(port, spawned.proc.pid, two_process=two_process)
+        foreign_owner, unverifiable = _spawned_port_check(
+            port, spawned.proc.pid, two_process=two_process, answered=startup_error is None
+        )
+        if foreign_owner is None and unverifiable:
+            _terminate_pid(spawned.proc.pid)
+            _record_server_startup_failure(spawned.log_path)
+            raise LocalServerStartupError(
+                f"The listeners on port {port} could not be identified, so the new local "
+                "server was stopped before anything was sent to it. Set "
+                "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0 to skip this check. "
+                f"Server log: {spawned.log_path}"
+            )
         if foreign_owner is None:
             if startup_error is not None:
                 raise startup_error
@@ -1197,7 +1261,42 @@ def _await_doomed_child_exit(proc: subprocess.Popen[bytes]) -> None:
     _terminate_pid(proc.pid)
 
 
-def _foreign_port_owner(port: int, own_pid: int, *, two_process: bool = False) -> int | None:
+_UNREAD = object()
+
+
+def _spawned_port_check(
+    port: int, own_pid: int, *, two_process: bool = False, answered: bool = False
+) -> tuple[int | None, bool]:
+    """Classify a just-spawned server's port from one read of its listeners.
+
+    Both answers come from the same Windows TCP table read, so a table that
+    can't be read is never followed by a second read that hides a foreign
+    listener.
+
+    :param port: Loopback TCP port the child was asked to bind, e.g. ``6767``.
+    :param own_pid: Our spawned child's pid.
+    :param answered: Whether the child answered ``/health``, so a listener must be in the table.
+    :returns: ``(foreign_owner, unverifiable)`` as :func:`_foreign_port_owner`
+        and :func:`_spawned_listener_unverifiable` would return them.
+    """
+    listener_pids = _windows_loopback_listener_pids(port) if sys.platform == "win32" else None
+    return (
+        _foreign_port_owner(
+            port, own_pid, two_process=two_process, windows_listener_pids=listener_pids
+        ),
+        _spawned_listener_unverifiable(
+            port, windows_listener_pids=listener_pids, answered=answered
+        ),
+    )
+
+
+def _foreign_port_owner(
+    port: int,
+    own_pid: int,
+    *,
+    two_process: bool = False,
+    windows_listener_pids: Any = _UNREAD,
+) -> int | None:
     """Return the pid of a foreign process listening on *port*, if any.
 
     Best-effort via ``lsof`` (:func:`_pid_listening_on_port`): when ``lsof``
@@ -1205,18 +1304,102 @@ def _foreign_port_owner(port: int, own_pid: int, *, two_process: bool = False) -
     caller proceeds, matching the pre-existing degraded behavior of
     :func:`stop_untracked_local_server`.
 
+    Windows has no ``lsof`` and its child binds the port itself, so there every
+    listener comes from psutil's TCP table instead, and
+    :func:`_spawned_listener_unverifiable` covers a table that can't be read.
+
     :param port: Loopback TCP port the child was asked to bind, e.g. ``6767``.
     :param own_pid: Our spawned child's pid.
-    :returns: The listening pid when it is NOT *own_pid*, else ``None``.
+    :param windows_listener_pids: A Windows table read already made for this
+        check, so the caller and :func:`_spawned_listener_unverifiable` judge
+        the same read. Read here when not given.
+    :returns: The listening pid when it is neither *own_pid* nor, on Windows,
+        started by it; else ``None``. On Windows with
+        ``OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0``, always ``None``, as before
+        the owner check.
     """
-    owner = _pid_listening_on_port(port)
-    if owner is None or owner == own_pid:
-        return None
-    if two_process:
-        with contextlib.suppress(psutil.Error):
-            if psutil.Process(owner).ppid() == own_pid:
-                return None
-    return owner
+    if sys.platform == "win32":
+        if os.environ.get(_REUSE_OWNER_CHECK_ENV_VAR, "1").strip() == "0":
+            return None
+        if windows_listener_pids is _UNREAD:
+            windows_listener_pids = _windows_loopback_listener_pids(port)
+        candidates = sorted(windows_listener_pids or ())
+    else:
+        lsof_owner = _pid_listening_on_port(port)
+        candidates = [] if lsof_owner is None else [lsof_owner]
+    for owner in candidates:
+        if owner == own_pid:
+            continue
+        if sys.platform == "win32":
+            # A venv's python.exe is a launcher that runs the base interpreter as its child, and
+            # that child (or, with two_process, its child) holds the listener.
+            if _started_by(owner, own_pid):
+                continue
+        elif two_process:
+            with contextlib.suppress(psutil.Error):
+                if psutil.Process(owner).ppid() == own_pid:
+                    continue
+        return owner
+    return None
+
+
+def _started_by(pid: int, ancestor: int, *, max_depth: int = 3) -> bool:
+    """Whether *ancestor* started *pid*, directly or through intermediate processes.
+
+    Windows reuses pids and keeps a process's parent pid after the parent exits,
+    so a hop counts only when the child started no earlier than the process
+    now holding its parent pid.
+
+    :param pid: The listener's pid.
+    :param ancestor: Our spawned child's pid.
+    :param max_depth: Parent links followed, e.g. 3 for a launcher, its
+        interpreter and a two-process server.
+    :returns: ``True`` when *ancestor* is on *pid*'s parent chain.
+    """
+    with contextlib.suppress(psutil.Error):
+        child = psutil.Process(pid)
+        for _ in range(max_depth):
+            parent_pid = child.ppid()
+            if parent_pid <= 0:
+                return False
+            parent = psutil.Process(parent_pid)
+            if child.create_time() < parent.create_time():
+                return False
+            if parent_pid == ancestor:
+                return True
+            child = parent
+    return False
+
+
+def _spawned_listener_unverifiable(
+    port: int, *, windows_listener_pids: Any = _UNREAD, answered: bool = False
+) -> bool:
+    """Whether a just-spawned Windows server's port has listeners we can't identify.
+
+    The parent sends its admin token once the child answers ``/health``. On
+    POSIX the parent hands the child a socket it already bound, so nothing else
+    can listen there. Windows children bind the port themselves, so another
+    local user can take it first; when the TCP table can't be read, that can't
+    be ruled out. ``OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0`` skips this.
+
+    :param port: Loopback TCP port the child was asked to bind, e.g. ``6767``.
+    :param windows_listener_pids: A Windows table read already made for this
+        check; read here when not given.
+    :param answered: Whether the child answered ``/health``. Something then
+        listens on *port*, so a table that shows no listener there doesn't
+        identify the one that answered.
+    :returns: ``True`` only on Windows, with the check on, when the listeners
+        on *port* can't be read, or none is shown after the child answered.
+    """
+    if sys.platform != "win32":
+        return False
+    if os.environ.get(_REUSE_OWNER_CHECK_ENV_VAR, "1").strip() == "0":
+        return False
+    if windows_listener_pids is _UNREAD:
+        windows_listener_pids = _windows_loopback_listener_pids(port)
+    if windows_listener_pids is None:
+        return True
+    return answered and not windows_listener_pids
 
 
 def listen_fd_handoff_enabled() -> bool:
