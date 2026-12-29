@@ -8,17 +8,21 @@ import logging
 import httpx
 import pytest
 
+from omnigent.llms._responses_to_chat import chat_stream_to_response_events
 from omnigent.llms.adapters.anthropic import (
     _anthropic_to_chat,
     _chat_to_anthropic,
     _clear_model_metadata_cache,
+    _convert_assistant_message,
     _convert_tool_choice,
     _convert_tools,
     _get_anthropic_model_metadata,
     _stream_request,
+    _stream_to_chat_chunks,
     _translate_part_to_anthropic,
 )
 from omnigent.llms.errors import ContextWindowExceededError, PermanentLLMError
+from omnigent.llms.types import FunctionCallOutput, ResponseCompletedEvent
 from omnigent.models.model_metadata import (
     ModelMetadata,
     ModelReasoningMetadata,
@@ -738,6 +742,119 @@ async def test_stream_to_chat_chunks_tool_use() -> None:
     tc = tool_start["choices"][0]["delta"]["tool_calls"][0]
     assert tc["id"] == "tu_1"
     assert tc["function"]["name"] == "get_weather"
+
+
+@pytest.mark.parametrize(
+    "middle_events",
+    [
+        pytest.param(
+            ['data: {"type": "content_block_stop", "index": 0}'],
+            id="no-input-delta",
+        ),
+        pytest.param(
+            [
+                'data: {"type": "content_block_delta", "index": 0,'
+                ' "delta": {"type": "input_json_delta", "partial_json": ""}}',
+                'data: {"type": "content_block_stop", "index": 0}',
+            ],
+            id="empty-input-delta",
+        ),
+        pytest.param([], id="no-content-block-stop"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_stream_to_chat_chunks_zero_argument_tool_gets_empty_object(
+    middle_events: list[str],
+) -> None:
+    """Zero-argument streamed tool calls emit {} so next-turn replay succeeds."""
+    lines = [
+        'data: {"type": "message_start", "message": {"id": "msg_zero",'
+        ' "model": "claude-test", "usage": {"input_tokens": 5}}}',
+        'data: {"type": "content_block_start", "index": 0,'
+        ' "content_block": {"type": "tool_use", "id": "tu_now",'
+        ' "name": "current_time", "input": {}}}',
+        *middle_events,
+        'data: {"type": "message_delta", "delta": {"stop_reason": "tool_use"},'
+        ' "usage": {"output_tokens": 4}}',
+    ]
+
+    async def _aiter():
+        for line in lines:
+            yield line
+
+    events = [
+        event
+        async for event in chat_stream_to_response_events(
+            _stream_to_chat_chunks(_aiter()),
+            model="claude-test",
+        )
+    ]
+    completed = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    tool_calls = [
+        output for output in completed.response.output if isinstance(output, FunctionCallOutput)
+    ]
+    assert [(call.call_id, call.name, call.arguments) for call in tool_calls] == [
+        ("tu_now", "current_time", "{}")
+    ]
+    replayed = _convert_assistant_message(
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": tool_calls[0].call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_calls[0].name,
+                        "arguments": tool_calls[0].arguments,
+                    },
+                }
+            ],
+        }
+    )
+    assert replayed["content"][0]["input"] == {}
+
+
+@pytest.mark.asyncio
+async def test_stream_to_chat_chunks_interleaved_tool_use_routes_by_block_index() -> None:
+    """Deltas and stops target the matching tool call when SSE block indices interleave."""
+    lines = [
+        'data: {"type": "message_start", "message": {"id": "msg_multi",'
+        ' "model": "claude-test", "usage": {"input_tokens": 5}}}',
+        'data: {"type": "content_block_start", "index": 0,'
+        ' "content_block": {"type": "tool_use", "id": "tu_0",'
+        ' "name": "get_weather", "input": {}}}',
+        'data: {"type": "content_block_start", "index": 1,'
+        ' "content_block": {"type": "tool_use", "id": "tu_1",'
+        ' "name": "current_time", "input": {}}}',
+        'data: {"type": "content_block_delta", "index": 0,'
+        ' "delta": {"type": "input_json_delta", "partial_json": "{\\"city\\": \\"London\\"}"}}',
+        'data: {"type": "content_block_stop", "index": 0}',
+        'data: {"type": "content_block_stop", "index": 1}',
+        'data: {"type": "message_delta", "delta": {"stop_reason": "tool_use"},'
+        ' "usage": {"output_tokens": 8}}',
+    ]
+
+    async def _aiter():
+        for line in lines:
+            yield line
+
+    events = [
+        event
+        async for event in chat_stream_to_response_events(
+            _stream_to_chat_chunks(_aiter()),
+            model="claude-test",
+        )
+    ]
+    completed = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    tool_calls = [
+        output for output in completed.response.output if isinstance(output, FunctionCallOutput)
+    ]
+    assert [(call.call_id, call.name, json.loads(call.arguments)) for call in tool_calls] == [
+        ("tu_0", "get_weather", {"city": "London"}),
+        ("tu_1", "current_time", {}),
+    ]
 
 
 @pytest.mark.asyncio

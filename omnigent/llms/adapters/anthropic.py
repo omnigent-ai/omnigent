@@ -593,6 +593,14 @@ def _anthropic_to_chat(resp: dict[str, Any]) -> dict[str, Any]:
 # ── Streaming ─────────────────────────────────────────────
 
 
+def _stream_block_index(data: dict[str, Any]) -> int | None:
+    """Return the integer SSE content-block index, excluding booleans."""
+    index = data.get("index")
+    if isinstance(index, int) and not isinstance(index, bool):
+        return index
+    return None
+
+
 async def _stream_to_chat_chunks(
     lines: AsyncIterator[str],
 ) -> AsyncIterator[dict[str, Any]]:
@@ -607,6 +615,9 @@ async def _stream_to_chat_chunks(
     metadata: dict[str, str] = {}
     usage_data: dict[str, int] = {}
     tool_call_index = -1
+    active_tool_index: int | None = None
+    tool_call_index_by_block: dict[int, int] = {}
+    tool_calls_without_input: set[int] = set()
 
     async for line in lines:
         if not line.startswith("data: "):
@@ -625,8 +636,13 @@ async def _stream_to_chat_chunks(
 
         if event_type == "content_block_start":
             block = data.get("content_block", {})
+            block_idx = _stream_block_index(data)
             if block.get("type") == "tool_use":
                 tool_call_index += 1
+                active_tool_index = tool_call_index
+                tool_calls_without_input.add(tool_call_index)
+                if block_idx is not None:
+                    tool_call_index_by_block[block_idx] = tool_call_index
                 yield _make_chunk(
                     metadata,
                     delta={
@@ -640,6 +656,8 @@ async def _stream_to_chat_chunks(
                         ]
                     },
                 )
+            else:
+                active_tool_index = None
             continue
 
         if event_type == "content_block_delta":
@@ -650,22 +668,60 @@ async def _stream_to_chat_chunks(
                     delta={"content": delta_block["text"]},
                 )
             elif delta_block.get("type") == "input_json_delta":
+                partial_json = delta_block["partial_json"]
+                if partial_json:
+                    block_idx = _stream_block_index(data)
+                    target_index = (
+                        tool_call_index_by_block.get(block_idx, tool_call_index)
+                        if block_idx is not None
+                        else tool_call_index
+                    )
+                    tool_calls_without_input.discard(target_index)
+                    yield _make_chunk(
+                        metadata,
+                        delta={
+                            "tool_calls": [
+                                {
+                                    "index": target_index,
+                                    "function": {"arguments": partial_json},
+                                }
+                            ]
+                        },
+                    )
+            continue
+
+        if event_type == "content_block_stop":
+            block_idx = _stream_block_index(data)
+            target_index = (
+                tool_call_index_by_block.pop(block_idx, None)
+                if block_idx is not None
+                else active_tool_index
+            )
+            if target_index is not None and target_index in tool_calls_without_input:
+                tool_calls_without_input.discard(target_index)
+                # Zero-argument tools stream no input; match the non-streaming "{}".
                 yield _make_chunk(
                     metadata,
                     delta={
-                        "tool_calls": [
-                            {
-                                "index": tool_call_index,
-                                "function": {
-                                    "arguments": delta_block["partial_json"],
-                                },
-                            }
-                        ]
+                        "tool_calls": [{"index": target_index, "function": {"arguments": "{}"}}]
                     },
                 )
+            if block_idx is None or target_index == active_tool_index:
+                active_tool_index = None
             continue
 
         if event_type == "message_delta":
+            # Flush any tool call that ended without content_block_stop.
+            for pending_index in sorted(tool_calls_without_input):
+                yield _make_chunk(
+                    metadata,
+                    delta={
+                        "tool_calls": [{"index": pending_index, "function": {"arguments": "{}"}}]
+                    },
+                )
+            tool_calls_without_input.clear()
+            tool_call_index_by_block.clear()
+            active_tool_index = None
             if delta_usage := data.get("usage"):
                 usage_data["output_tokens"] = delta_usage.get("output_tokens", 0)
             stop_reason = data.get("delta", {}).get("stop_reason")
