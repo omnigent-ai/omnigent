@@ -15,6 +15,14 @@
   syntax: "*";
   inherits: false;
 }
+@property --app-sidebar-width {
+  syntax: "*";
+  inherits: false;
+}
+@property --omnigent-sidebar-width {
+  syntax: "*";
+  inherits: false;
+}
 
 /* Streamdown ships utility classes pre-compiled in its dist; this @source
  * pragma tells Tailwind v4 to scan those files so the classes survive the
@@ -1578,6 +1586,7 @@ html[data-electron-mac] .electron-sidebar-header-actions {
 /* Keep Collapse beside the traffic lights while the sidebar is open, and dock
  * the Back/Forward pair at its right edge. */
 html[data-electron-mac] .app-shell[data-sidebar-open] .electron-sidebar-header-actions {
+  --app-sidebar-width: inherit;
   right: calc(100% - var(--app-sidebar-width) + 0.75rem);
 }
 html[data-electron-mac]
