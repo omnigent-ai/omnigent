@@ -5566,6 +5566,15 @@ class CodexExecutor(Executor):
         self._home_env_var = home_env_var
         self._home_dir_name = home_dir_name
         self._cli_owns_config = cli_owns_config
+        if gateway_auth_config is not None and (
+            not gateway
+            or brokered_gateway
+            or signer_launch_config is not None
+            or gateway_auth_command == BROKERED_CODEX_AUTH_COMMAND
+        ):
+            raise ValueError(
+                "structured Codex auth requires an unbrokered gateway with non-placeholder auth"
+            )
         resolved_codex = codex_path or self._find_cli()
         if not resolved_codex:
             raise ImportError(self._cli_missing_message())

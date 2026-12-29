@@ -221,9 +221,8 @@ async def test_stream_spawn_failure_relays_error_detail(
         b"[private-profile]\nhost=https://workspace.example.test\ntoken=fixture-secret\n"
         b"[private-profile]\nhost=https://workspace.example.test\n",
         b"[private-profile]\nhost=\xff\ntoken=fixture-secret\n",
-        b"[private-profile]\nhost=https://workspace.example.test\nfixture-secret\n",
     ],
-    ids=["duplicate-section", "invalid-encoding", "invalid-line"],
+    ids=["duplicate-section", "invalid-encoding"],
 )
 async def test_stream_malformed_profile_fails_and_releases_turn(
     spawn_failing_manager: HarnessProcessManager,

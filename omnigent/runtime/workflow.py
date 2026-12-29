@@ -412,8 +412,8 @@ def _configure_brokered_codex_with_ucode(
     _configure_brokered_codex_for_profile(env, spec, profile)
 
 
-def _load_codex_provider_state(profile: str):
-    workspace_url = get_workspace_url_for_profile(profile)
+def _load_codex_provider_state(profile: str | None, *, workspace_url: str | None = None):
+    workspace_url = workspace_url or (get_workspace_url_for_profile(profile) if profile else None)
     state = read_ucode_state(workspace_url) if workspace_url is not None else None
     agent_state = state.agent("codex") if state is not None else None
     return state, agent_state
@@ -1672,17 +1672,11 @@ def _configure_direct_databricks_codex(
         if refresh_ms is not None
         else "",
         HARNESS_CODEX_GATEWAY_AUTH_CONFIG=json.dumps(auth_config) if auth_config else "",
+        HARNESS_CODEX_DIRECT_GATEWAY_AUTH="true",
     )
     if "HARNESS_CODEX_MODEL" not in env:
         try:
-            _, agent_state = (
-                _load_codex_provider_state(provider.profile) if provider.profile else (None, None)
-            )
-        except configparser.Error:
-            raise HarnessConfigurationError(
-                "The Databricks profile configuration is malformed. "
-                "Fix the configuration and retry."
-            ) from None
+            _, agent_state = _load_codex_provider_state(provider.profile, workspace_url=host)
         except (OSError, ValueError):
             agent_state = None
         env["HARNESS_CODEX_MODEL"] = (agent_state.model if agent_state is not None else None) or (
@@ -1703,9 +1697,11 @@ def _apply_codex_provider_env(
     :param spec: The agent spec.
     :param provider: The launch's resolved provider, or ``None`` when none resolved.
     """
+    direct_gateway = False
     if provider is not None:
         sandbox = spec.os_env.sandbox if spec.os_env is not None else None
         if provider.kind == DATABRICKS_KIND and sandbox is not None and sandbox.type == "none":
+            direct_gateway = True
             _configure_direct_databricks_codex(env, spec, provider)
         elif provider.kind == DATABRICKS_KIND:
             _configure_brokered_codex_with_ucode(env, spec, provider)
@@ -1720,6 +1716,10 @@ def _apply_codex_provider_env(
         # provider above, and the executor rejects a double pin.)
         env["HARNESS_CODEX_MODEL_PROVIDER"] = "openai"
     _bind_codex_gateway_credential(env, spec)
+    if not direct_gateway:
+        for name in ("HARNESS_CODEX_DIRECT_GATEWAY_AUTH", "HARNESS_CODEX_GATEWAY_AUTH_CONFIG"):
+            if name in env or name in os.environ:
+                env[name] = ""
 
 
 def _codex_broker_gateway_enabled(spec: AgentSpec) -> bool:
