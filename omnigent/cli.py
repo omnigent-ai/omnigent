@@ -13197,7 +13197,16 @@ def host_attach(
             auth=_server_auth(server_url=base_url),
             timeout=httpx.Timeout(30.0, read=120.0),
         ) as client:
-            resp = await client.get(f"/v1/sessions/{url_component(session_id)}")
+            # Only runner_id is needed, so skip the items, liveness and usage reads.
+            resp = await client.get(
+                f"/v1/sessions/{url_component(session_id)}",
+                params={
+                    "include_items": "false",
+                    "include_liveness": "false",
+                    "include_live_status": "false",
+                    "include_usage": "false",
+                },
+            )
             if resp.status_code != 200:
                 raise click.ClickException(
                     f"Couldn't read session {session_id!r} ({resp.status_code}): "

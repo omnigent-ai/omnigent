@@ -86,6 +86,13 @@ def test_launches_on_this_machines_host(
     assert _body(launch) == {"session_id": _SESSION, "workspace": str(tmp_path.resolve())}
     # Like the picker: one launch, no polling or re-bind afterwards.
     assert [c.request.method for c in server.router.calls] == ["GET", "POST"]
+    # The preflight read asks for the session record alone.
+    assert dict(server.snapshot.calls.last.request.url.params) == {
+        "include_items": "false",
+        "include_liveness": "false",
+        "include_live_status": "false",
+        "include_usage": "false",
+    }
 
 
 @pytest.mark.parametrize("workspace", ["/srv/proj", "C:\\work"])
