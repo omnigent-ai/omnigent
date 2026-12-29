@@ -1,0 +1,102 @@
+// An automation change's review on its approval card. A pending update shows what it changes
+// in the task as stored now; anything else shows its instructions folded to a few lines.
+
+import { useQuery } from "@tanstack/react-query";
+import { ChevronRightIcon } from "lucide-react";
+import { useState } from "react";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { scheduledTaskKey } from "@/hooks/useScheduledTasks";
+import { isRetryableRequestError } from "@/lib/queryRetry";
+import { compareScheduledTaskSettings, type ScheduledTaskReview } from "@/lib/scheduledTaskReview";
+import { getScheduledTask } from "@/lib/scheduledTasksApi";
+import { TextLineDiff } from "@/projectHome/TextLineDiff";
+import { ElicitationMessage } from "./ElicitationMessage";
+
+const INSTRUCTIONS_CLASS =
+  "rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words";
+
+export function ScheduledTaskChangeReview({
+  review,
+  pending,
+}: {
+  review: ScheduledTaskReview;
+  pending: boolean;
+}) {
+  // Once answered, the stored task may already hold the new text, so only a pending update compares.
+  const taskId = pending && review.storedAsIs ? review.taskId : null;
+  return (
+    <>
+      <ElicitationMessage message={review.summary} className="whitespace-pre-line" />
+      {taskId === null ? (
+        <Instructions text={review.instructions} folded />
+      ) : (
+        <StoredTaskChanges review={review} taskId={taskId} />
+      )}
+    </>
+  );
+}
+
+/** The update's changes to the task as the server has it now; folded instructions until then. */
+function StoredTaskChanges({ review, taskId }: { review: ScheduledTaskReview; taskId: string }) {
+  const task = useQuery({
+    queryKey: scheduledTaskKey(taskId),
+    queryFn: () => getScheduledTask(taskId),
+    staleTime: 0,
+    retry: (failures, error) => isRetryableRequestError(error) && failures < 3,
+  });
+  // A copy cached before this card may predate an earlier change, so compare a fresh read only.
+  const current = task.isFetchedAfterMount && task.status === "success" ? task.data : null;
+  if (current === null) return <Instructions text={review.instructions} folded />;
+  const { changed, unchanged } = compareScheduledTaskSettings(review.summary, current);
+  return (
+    <div className="flex flex-col gap-2 text-sm" data-testid="scheduled-task-changes">
+      {(changed.length > 0 || unchanged.length > 0) && (
+        <ul className="flex flex-col gap-0.5">
+          {changed.map(({ label, from, to }) => (
+            <li key={label}>
+              {label}: <code className="font-mono">{from}</code> →{" "}
+              <code className="font-mono">{to}</code>
+            </li>
+          ))}
+          {unchanged.length > 0 && (
+            <li className="text-muted-foreground">Unchanged: {unchanged.join(", ")}</li>
+          )}
+        </ul>
+      )}
+      {current.prompt === review.instructions ? (
+        <p className="text-muted-foreground">The instructions are unchanged.</p>
+      ) : (
+        <TextLineDiff
+          before={current.prompt}
+          after={review.instructions}
+          testId="scheduled-task-change-diff"
+        />
+      )}
+      <Instructions text={review.instructions} folded={false} />
+    </div>
+  );
+}
+
+/** The full instructions on demand, below their first lines when *folded*. */
+function Instructions({ text, folded }: { text: string; folded: boolean }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="group flex flex-col gap-1 text-sm">
+      {folded && !open && (
+        <pre
+          className={`line-clamp-3 ${INSTRUCTIONS_CLASS}`}
+          data-testid="scheduled-task-instructions-start"
+        >
+          {text}
+        </pre>
+      )}
+      <CollapsibleTrigger className="flex w-fit cursor-pointer items-center gap-1 text-muted-foreground hover:text-foreground">
+        <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
+        Show full instructions
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <pre className={`max-h-64 overflow-y-auto ${INSTRUCTIONS_CLASS}`}>{text}</pre>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}

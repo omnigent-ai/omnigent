@@ -76,6 +76,7 @@ import { splitSentSessionMentions } from "@/lib/composerMentions";
 import { isNativePolicyName, nativePolicyDisplayName } from "@/lib/nativeCodingAgents";
 import { type BashCommandSubject, bashCommandOf } from "@/lib/approvalSubject";
 import { formatPreview } from "@/lib/previewFormat";
+import { scheduledTaskReviewOf } from "@/lib/scheduledTaskReview";
 import type { RenderItem } from "@/lib/renderItems";
 import { Link, useLocation } from "@/lib/routing";
 import { WORKFLOW_QUESTION_PHASE } from "@/lib/sessionJournal";
@@ -98,6 +99,7 @@ import {
   schemaFields,
 } from "./ElicitationSchemaForm";
 import { ExitPlanModeReview } from "./ExitPlanModeReview";
+import { ScheduledTaskChangeReview } from "./ScheduledTaskChangeReview";
 import { FileEditDiffView } from "./FileEditBody";
 import { ToolValueView } from "./ToolValueView";
 import { FilePathAwareMessageResponse, SessionMentionPill } from "./ChatMarkdown";
@@ -680,6 +682,10 @@ export function ApprovalCard({
     () => (fileEdit ? getFileEditDiff(fileEdit.toolName, fileEdit.toolInput) : null),
     [fileEdit],
   );
+  const scheduledTaskReview = useMemo(
+    () => scheduledTaskReviewOf(policyName, message),
+    [policyName, message],
+  );
   // Hide the raw JSON preview for AskUserQuestion (the form already
   // renders the questions + options structurally) and for option-
   // button mode (the buttons render the choices). Codex command
@@ -693,7 +699,8 @@ export function ApprovalCard({
     isMultiChoice ||
     isSchemaForm ||
     isCodexCommandApproval ||
-    fileEditDiff !== null
+    fileEditDiff !== null ||
+    scheduledTaskReview !== null
       ? ""
       : formatPreview(contentPreview);
   const execPolicyAmendment =
@@ -1140,7 +1147,11 @@ export function ApprovalCard({
               </>
             ) : showGatingMessage ? (
               <>
-                <ElicitationMessage message={message} className="whitespace-pre-line" />
+                {scheduledTaskReview ? (
+                  <ScheduledTaskChangeReview review={scheduledTaskReview} pending={false} />
+                ) : (
+                  <ElicitationMessage message={message} className="whitespace-pre-line" />
+                )}
                 {agyPermission?.actionDescription && (
                   <span
                     className="text-sm text-muted-foreground"
@@ -1265,7 +1276,11 @@ export function ApprovalCard({
           </>
         ) : (
           <>
-            <ElicitationMessage message={message} className="whitespace-pre-line" />
+            {scheduledTaskReview ? (
+              <ScheduledTaskChangeReview review={scheduledTaskReview} pending />
+            ) : (
+              <ElicitationMessage message={message} className="whitespace-pre-line" />
+            )}
             {agyPermission?.actionDescription && (
               <span className="text-sm text-muted-foreground" data-testid="agy-action-description">
                 {agyPermission.actionDescription}

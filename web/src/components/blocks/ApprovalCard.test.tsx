@@ -3576,3 +3576,156 @@ describe("ApprovalCard — shell command and working directory", () => {
     expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/project");
   });
 });
+
+describe("ApprovalCard — automation change review", () => {
+  const STORED_TASK = {
+    id: "st_review",
+    name: "Nightly triage",
+    prompt: "Triage new issues.\nLabel each by area.\nPost a summary.",
+    rrule: "FREQ=DAILY;BYHOUR=9",
+    owner_user_id: "owner@example.com",
+    agent_id: "ag_1",
+    timezone: "UTC",
+    permission_mode: null,
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_100,
+    model_override: null,
+    reasoning_effort: null,
+    workspace: null,
+    host_id: null,
+    execution_target: "connected_host",
+    state: "active",
+    last_run_at: null,
+    last_run_conversation_id: null,
+  };
+  const NEW_INSTRUCTIONS = "Triage new issues.\nLabel each by team.\nPost a summary.";
+  const fetchMock = vi.fn();
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // The review text the server writes for a scheduled-task create or update.
+  function reviewMessage(request: string, permission: string, settings: string) {
+    return [
+      `Agent wants to ${request}.`,
+      `Task permission setting: ${permission}`,
+      `Settings: ${settings}`,
+      "Full automation instructions:",
+      NEW_INSTRUCTIONS,
+      "Approve?",
+    ].join("\n");
+  }
+
+  function renderReview(message: string, status: "pending" | "responded" = "pending") {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ApprovalCard
+          elicitationId="elic_task_change"
+          message={message}
+          phase="tool_call"
+          policyName="__check_scheduled_task_change"
+          contentPreview='{"arguments": {"prompt": "Triage new issues."}}'
+          requestedSchema={{}}
+          status={status}
+          response={status === "pending" ? null : { action: "accept" }}
+        />
+      </QueryClientProvider>,
+    );
+  }
+
+  function storedTaskResponse(status = 200) {
+    return new Response(JSON.stringify(status === 200 ? STORED_TASK : { detail: "Not found" }), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  it("shows a pending update's changes to the stored task, with the full text on demand", async () => {
+    fetchMock.mockResolvedValue(storedTaskResponse());
+    renderReview(
+      reviewMessage(
+        "update scheduled task st_review",
+        "approve-for-me (skips approval prompts, so unattended runs act without asking)",
+        "agent_id=ag_1, rrule=FREQ=DAILY;BYHOUR=17, permission_mode=approve-for-me",
+      ),
+    );
+
+    const diff = await screen.findByTestId("scheduled-task-change-diff");
+    const changedLines = [...diff.querySelectorAll("[data-kind=removed], [data-kind=added]")];
+    expect(changedLines.map((line) => line.textContent)).toEqual([
+      "− Label each by area.",
+      "+ Label each by team.",
+    ]);
+    const changes = screen.getByTestId("scheduled-task-changes");
+    expect(changes).toHaveTextContent("Permission mode: agent default → approve-for-me");
+    expect(changes).toHaveTextContent("Schedule: FREQ=DAILY;BYHOUR=9 → FREQ=DAILY;BYHOUR=17");
+    expect(changes).toHaveTextContent("Unchanged: Time zone, Agent");
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/v1/scheduled-tasks/st_review");
+    expect(screen.queryByText(/"arguments"/)).toBeNull();
+
+    expect(screen.queryByText(/Label each by team\.\s+Post a summary\./)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Show full instructions" }));
+    expect(screen.getByText(/Label each by team\.\s+Post a summary\./)).toBeInTheDocument();
+  });
+
+  it("leaves out a setting whose text could be read two ways", async () => {
+    fetchMock.mockResolvedValue(storedTaskResponse());
+    // A name that repeats another setting's key could otherwise pass for that setting.
+    renderReview(
+      reviewMessage(
+        "update scheduled task st_review",
+        "agent default (no task override)",
+        "name=Nightly, agent_id=ag_1, agent_id=ag_2, permission_mode=None",
+      ),
+    );
+
+    const changes = await screen.findByTestId("scheduled-task-changes");
+    expect(changes).toHaveTextContent("Unchanged: Permission mode, Schedule, Time zone");
+    expect(changes).not.toHaveTextContent("Agent");
+  });
+
+  it.each([
+    {
+      case: "a create",
+      request: "create scheduled task 'Nightly triage'",
+      status: "pending" as const,
+      stored: null,
+    },
+    {
+      case: "an update to a task it can't read",
+      request: "update scheduled task st_review",
+      status: "pending" as const,
+      stored: 404,
+    },
+    {
+      case: "an answered update",
+      request: "update scheduled task st_review",
+      status: "responded" as const,
+      stored: null,
+    },
+  ])("folds the instructions of $case", async ({ request, status, stored }) => {
+    if (stored !== null) fetchMock.mockResolvedValue(storedTaskResponse(stored));
+    renderReview(
+      reviewMessage(request, "agent default (no task override)", "agent_id=ag_1"),
+      status,
+    );
+
+    if (stored !== null) await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    else expect(fetchMock).not.toHaveBeenCalled();
+    const start = await screen.findByTestId("scheduled-task-instructions-start");
+    expect(start).toHaveClass("line-clamp-3");
+    expect(screen.queryByTestId("scheduled-task-change-diff")).toBeNull();
+    expect(screen.getByText(`Agent wants to ${request}.`, { exact: false })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Show full instructions" }));
+    expect(screen.queryByTestId("scheduled-task-instructions-start")).toBeNull();
+    expect(screen.getByText(/Label each by team\.\s+Post a summary\./)).toBeInTheDocument();
+  });
+});
