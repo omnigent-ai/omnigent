@@ -1,5 +1,5 @@
 // Sends this tab hasn't seen answered, and queued messages, per session in sessionStorage
-// (localStorage in the phone apps, see `recordStorage`).
+// (localStorage in the phone apps, see `inPhoneApp`).
 // The server can hold a POST for minutes (a sandbox launch or wake) without persisting
 // it, and the queue lives in memory, so a reload would otherwise lose the text.
 import { isAndroidShell, isIOSShell } from "./nativeBridge";
@@ -43,15 +43,13 @@ function parseQueue(entry: unknown): UnsentSend[] | null {
 }
 
 /**
- * Where the records live. A phone app's WebView starts each launch with empty sessionStorage,
- * and the OS closes a backgrounded app at will, so the app keeps them in localStorage. It has
- * one WebView, so no other tab can offer back a message it still holds. A browser keeps
- * sessionStorage's per-tab scope for that reason.
+ * A phone app's WebView starts each launch with empty sessionStorage, and the OS closes a
+ * backgrounded app at will, so the app keeps the records in localStorage. It has one WebView,
+ * so no other tab can offer back a message it still holds. A browser keeps sessionStorage's
+ * per-tab scope for that reason.
  */
-function recordStorage(): Storage {
-  if (!isIOSShell() && !isAndroidShell()) return window.sessionStorage;
-  for (const key of [UNSENT_SENDS_KEY, QUEUED_SENDS_KEY]) adoptSessionRecords(key);
-  return window.localStorage;
+function inPhoneApp(): boolean {
+  return isIOSShell() || isAndroidShell();
 }
 
 function parseRecordMap(raw: string | null): Record<string, unknown> {
@@ -65,44 +63,39 @@ function parseRecordMap(raw: string | null): Record<string, unknown> {
   }
 }
 
-/**
- * Earlier builds kept the app's records in sessionStorage, which a WebView reload keeps. Move
- * them to localStorage once, so an update mid-hold still offers the message back.
- */
-function adoptSessionRecords(key: string): void {
-  const legacy = window.sessionStorage.getItem(key);
-  if (legacy === null) return;
-  const merged = {
-    ...parseRecordMap(legacy),
-    ...parseRecordMap(window.localStorage.getItem(key)),
-  };
-  if (Object.keys(merged).length > 0) window.localStorage.setItem(key, JSON.stringify(merged));
-  window.sessionStorage.removeItem(key);
-}
-
-function read<T>(key: string, parse: (entry: unknown) => T | null): Record<string, T> {
-  if (typeof window === "undefined") return {};
+function readRecordMap(storage: Storage, key: string): Record<string, unknown> {
   try {
-    const raw = recordStorage().getItem(key);
-    const entries: unknown = raw ? JSON.parse(raw) : {};
-    if (typeof entries !== "object" || entries === null || Array.isArray(entries)) return {};
-    const records: Record<string, T> = {};
-    for (const [conversationId, entry] of Object.entries(entries)) {
-      const record = parse(entry);
-      if (record !== null) records[conversationId] = record;
-    }
-    return records;
+    return parseRecordMap(storage.getItem(key));
   } catch {
     return {};
   }
 }
 
+function read<T>(key: string, parse: (entry: unknown) => T | null): Record<string, T> {
+  if (typeof window === "undefined") return {};
+  // Earlier builds kept the app's records in sessionStorage, which a WebView reload keeps.
+  const entries = inPhoneApp()
+    ? {
+        ...readRecordMap(window.sessionStorage, key),
+        ...readRecordMap(window.localStorage, key),
+      }
+    : readRecordMap(window.sessionStorage, key);
+  const records: Record<string, T> = {};
+  for (const [conversationId, entry] of Object.entries(entries)) {
+    const record = parse(entry);
+    if (record !== null) records[conversationId] = record;
+  }
+  return records;
+}
+
 function write(records: Record<string, unknown>, key: string): void {
   if (typeof window === "undefined") return;
   try {
-    const storage = recordStorage();
+    const storage = inPhoneApp() ? window.localStorage : window.sessionStorage;
     if (Object.keys(records).length === 0) storage.removeItem(key);
     else storage.setItem(key, JSON.stringify(records));
+    // `records` already holds what an earlier build left there, so drop that copy.
+    if (storage !== window.sessionStorage) window.sessionStorage.removeItem(key);
   } catch {
     // Storage full or unavailable: a reload mid-send loses the text, as before.
   }

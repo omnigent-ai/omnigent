@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   clearUnsentSends,
@@ -75,6 +75,26 @@ describe("unsent-send records in the phone apps", () => {
     rememberQueuedSends("conv_1", []);
     window.sessionStorage.clear();
     expect(peekQueuedSends("conv_1")).toEqual([]);
+  });
+
+  it("still offers back an earlier build's records when localStorage can't take them", () => {
+    rememberQueuedSends("conv_1", [{ stableId: "s1", text: "held", authorId: "user_a" }]);
+    (window as unknown as { omnigentNative?: unknown }).omnigentNative = { kind: "ios" };
+    rememberUnsentSend("conv_2", { stableId: "s2", text: "posting", authorId: "user_a" });
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    try {
+      rememberQueuedSends("conv_3", [{ stableId: "s3", text: "other", authorId: "user_a" }]);
+      expect(peekQueuedSends("conv_1").map((r) => r.text)).toEqual(["held"]);
+      expect(peekUnsentSends("conv_2").map((r) => r.text)).toEqual(["posting"]);
+    } finally {
+      setItem.mockRestore();
+    }
+
+    rememberQueuedSends("conv_1", []);
+    expect(peekQueuedSends("conv_1")).toEqual([]);
+    expect(window.sessionStorage.getItem("omnigent.queuedSends")).toBeNull();
   });
 
   it("keeps a browser tab's records out of localStorage", () => {
