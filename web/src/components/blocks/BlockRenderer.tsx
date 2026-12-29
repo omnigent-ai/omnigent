@@ -7,10 +7,8 @@
 // 1. Tool-run folding: within a contiguous run of tool / native_tool
 //    items, tools fold into a single summary line describing what's
 //    hidden ("Read 2 files", rendered by `ToolGroupSummary`). While
-//    the run is the live activity, the trailing `STREAMING_TAIL`
-//    tools stay visible as individual rows so the user can watch
-//    recent steps. Still-in-progress spinners, durable routing/fan-out
-//    cards and messages to other sessions never fold regardless of position.
+//    the run is live, one rotating row shows the latest call. Routing
+//    cards and messages to other sessions stay in the transcript.
 //
 // 2. Turn folding: once settled, each work run collapses behind a
 //    "Worked" row, sub-agent notices included. Pending elicitations,
@@ -19,13 +17,13 @@
 //    folds narration too (Codex commentary, else all but the last message).
 
 import type { ReactNode } from "react";
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRightIcon } from "lucide-react";
 import { LIVE_ITEM_PREFIX } from "@/lib/blocks";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
+import { TraceDisclosureTrigger } from "@/components/ai-elements/TraceDisclosureTrigger";
 import { formatDuration } from "@/lib/relativeTime";
 import type { RenderItem } from "@/lib/renderItems";
 import { outboundSessionMessage } from "@/lib/sessionMessageOrigin";
@@ -45,14 +43,12 @@ import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
 import { ActivityNotice } from "./TaskActivityMessage";
 import { TerminalCommandCard } from "./TerminalCommandCard";
 import { ErrorBanner, PolicyDeniedBanner, RetryIndicator } from "./StatusBlocks";
-import { ToolCard, ToolGroupSummary } from "./ToolCard";
+import { LiveToolRun, ToolCard, ToolGroupSummary } from "./ToolCard";
 import { foldNoticeRuns, type TaskMarkerItem, type TurnSegment } from "./turnSegments";
 
 // Re-exported for the existing import sites; it lives in ./ChatMarkdown so
 // surfaces rendered *by* this module can use it without an import cycle.
 export { FilePathAwareMessageResponse } from "./ChatMarkdown";
-
-const STREAMING_TAIL = 3;
 
 // How long fold eligibility must hold before the "Worked for" fold
 // appears on a live bubble. Long enough to absorb transient settled
@@ -69,12 +65,6 @@ const FOLD_SETTLE_DEBOUNCE_MS = 500;
 // old history still mounts folded with no delay.
 const RECENT_ACTIVITY_WINDOW_S = 15;
 const FOLD_RECENT_MOUNT_DEBOUNCE_MS = 3_000;
-
-// How long a user-initiated fold expand parks the scroller's scroll
-// anchoring. Covers the 200ms `turn-fold-expand` height animation (see
-// index.css) with slack — anchoring would otherwise pin the answer
-// below the fold and glide the growing trace off the top.
-const FOLD_EXPAND_ANCHOR_HOLD_MS = 400;
 
 interface BlockRendererProps {
   items: RenderItem[];
@@ -227,10 +217,8 @@ export function rendersOnlyWorkedFold(inputs: FoldInputs): boolean {
 }
 
 type ToolRunFragment =
-  | {
-      kind: "group";
-      tools: RenderItem[];
-    }
+  | { kind: "group"; tools: RenderItem[] }
+  | { kind: "live"; tools: RenderItem[] }
   | {
       kind: "standalone";
       tool: RenderItem;
@@ -390,7 +378,7 @@ export function BlockRenderer({
 /**
  * Render a flat item sequence with tool-run folding. `liveEdge` marks
  * the sequence as the live activity: the trailing tool run keeps its
- * visible `STREAMING_TAIL` and a trailing reasoning item shows the
+ * latest call visible and a trailing reasoning item shows the
  * streaming shimmer. `indexBase` offsets positional fallback keys so a
  * partitioned slice keys consistently with its position in the turn.
  */
@@ -425,26 +413,8 @@ function renderSequence(
       const isStreamingRun = runStart === streamingRunStart;
       const fragments = partitionToolRun(run, isStreamingRun);
 
-      if (isStreamingRun && fragments[0]?.kind === "group") {
-        const [group, ...tail] = fragments;
-        // Wrap (fold line + trailing tail) in a single MessageContent
-        // child so the message column's `gap-2` only applies AROUND the
-        // run, not BETWEEN its rows. The tail rows sit at the same
-        // indent as the fold line — they're peers in one flat run, like
-        // the terminal's step list; only the fold's expanded contents
-        // are nested (inside `ToolGroupSummary`).
-        rendered.push(
-          <div key={`tool-group-with-tail:${indexBase + runStart}`} className="space-y-1">
-            <ToolGroupSummary tools={group.tools} />
-            {tail.map((fragment, idx) =>
-              renderToolRunFragment(fragment, indexBase + runStart, idx),
-            )}
-          </div>,
-        );
-      } else {
-        for (let idx = 0; idx < fragments.length; idx += 1) {
-          rendered.push(renderToolRunFragment(fragments[idx]!, indexBase + runStart, idx));
-        }
+      for (let idx = 0; idx < fragments.length; idx += 1) {
+        rendered.push(renderToolRunFragment(fragments[idx]!, indexBase + runStart, idx));
       }
       previousRenderedItemWasText = false;
       continue;
@@ -699,55 +669,11 @@ function TurnWorkedFold({
     return () => cancelAnimationFrame(frame);
   }, [inPlace, open]);
 
-  // A USER-initiated expand (never the animateCollapse mount-close)
-  // opens INSTANTLY — no height animation — and snaps the fold row to
-  // the top of the scroller so the trace reads from its beginning. The
-  // animation is what defeated the snap: it opens at height 0, so at
-  // snap time the scroller has no room yet (the snap clamps at the old
-  // max-scroll), and the 200ms of growth then plays out against the
-  // stick-to-bottom pin (which rides the bottom on the last turn) or
-  // native scroll anchoring (which pins the answer below) — either way
-  // the row glides off the top and the click appears to do nothing.
-  // Instant height means the first layout already has the full trace:
-  // the snap lands, and there is no growth window left to fight over.
-  const rowRef = useRef<HTMLDivElement | null>(null);
-  const [userOpened, setUserOpened] = useState(false);
-  const scrollOnOpenRef = useRef(false);
-  const scrollLock = useContext(ConversationScrollLockContext);
   const handleOpenChange = (next: boolean) => {
     userChangedOpenRef.current = true;
-    scrollOnOpenRef.current = next;
-    setUserOpened(next);
     setInPlace(false);
     setOpen(next);
   };
-  useLayoutEffect(() => {
-    if (!open || !scrollOnOpenRef.current) return;
-    scrollOnOpenRef.current = false;
-    const row = rowRef.current;
-    if (!row) return;
-    // Release StickToBottom's bottom-lock first (same recipe as
-    // JumpToTopButton): viewing the last turn the view is pinned, and
-    // the expand's resize otherwise fires the library's scrollToBottom
-    // (isAtBottom is still true from the pre-click view), overriding
-    // the snap and riding the bottom — the click appears to do nothing.
-    if (scrollLock) {
-      scrollLock.stopScroll();
-      scrollLock.state.isAtBottom = false;
-      scrollLock.state.escapedFromLock = true;
-    }
-    const scroller = nearestScrollContainer(row);
-    // Park native scroll anchoring across the expand commit. The
-    // restore deliberately outlives the effect (no cleanup): the timer
-    // must fire even if the fold re-renders or unmounts mid-hold.
-    if (scroller) {
-      scroller.style.overflowAnchor = "none";
-      window.setTimeout(() => {
-        scroller.style.overflowAnchor = "";
-      }, FOLD_EXPAND_ANCHOR_HOLD_MS);
-    }
-    row.scrollIntoView?.({ block: "start" });
-  }, [open, scrollLock]);
 
   return (
     // Named `group/turn-fold` so only this collapsible's own chevron
@@ -761,7 +687,6 @@ function TurnWorkedFold({
       data-testid="turn-worked-fold"
     >
       <div
-        ref={rowRef}
         className={cn("turn-fold-row", inPlace && "turn-fold-row-enter")}
         // The grown row stops clipping, so the trigger's focus ring shows.
         onAnimationEnd={(event) => {
@@ -770,10 +695,13 @@ function TurnWorkedFold({
       >
         {/* The grow-in collapses this wrapper; the trigger's padding would floor it. */}
         <div>
-          <CollapsibleTrigger className="flex cursor-pointer items-center gap-2 rounded-sm py-1 text-left text-muted-foreground text-ui outline-none transition-colors hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50">
+          <TraceDisclosureTrigger className="mobile-touch-target flex w-fit max-w-full cursor-pointer items-center gap-1 rounded-md py-1 text-left text-muted-foreground text-ui outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors">
             <span className="shrink-0">{label}</span>
-            <ChevronRightIcon className="size-2.5 shrink-0 transition-transform group-data-[state=open]/turn-fold:rotate-90" />
-          </CollapsibleTrigger>
+            <ChevronRightIcon
+              aria-hidden="true"
+              className="size-2.5 shrink-0 group-data-[state=open]/turn-fold:rotate-90 motion-safe:transition-transform"
+            />
+          </TraceDisclosureTrigger>
         </div>
       </div>
       {/* Height animation lives in index.css (it needs Radix's measured
@@ -782,9 +710,7 @@ function TurnWorkedFold({
       {/* Keep pt-2/pl-4 and the vertical pin inside the collapsible
           content so the spacing and guide shrink with its existing
           height animation. */}
-      <CollapsibleContent
-        className={cn("turn-fold-content", userOpened && "turn-fold-content-instant")}
-      >
+      <CollapsibleContent className="turn-fold-content">
         <div className={cn("relative flex flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}>
           {!inPlace && (
             <span
@@ -800,28 +726,9 @@ function TurnWorkedFold({
   );
 }
 
-/** Nearest ancestor that actually scrolls vertically (overflow-y auto/scroll). */
-function nearestScrollContainer(el: HTMLElement): HTMLElement | null {
-  for (let p = el.parentElement; p; p = p.parentElement) {
-    const overflowY = getComputedStyle(p).overflowY;
-    if (overflowY === "auto" || overflowY === "scroll") return p;
-  }
-  return null;
-}
-
-/**
- * Split a contiguous tool run into the part that folds into the
- * collapsed summary group versus the part rendered individually.
- *
- * For the live-streaming run, the trailing `STREAMING_TAIL` tools
- * (regardless of state) stay outside the group so the user can watch
- * the most recent activity; any other run folds entirely. In-progress
- * spinners and persistent routing plan cards never fold, so a routing
- * judgement isn't swallowed mid-fan-out when later spawns push it past
- * the tail window.
- */
+/** Persistent cards split runs. Only the trailing ordinary calls share the live preview. */
 function partitionToolRun(run: RenderItem[], isStreamingRun: boolean): ToolRunFragment[] {
-  const tailStart = isStreamingRun ? Math.max(0, run.length - STREAMING_TAIL) : run.length;
+  const liveStart = isStreamingRun ? run.findLastIndex(isPersistentToolCard) + 1 : run.length;
   const fragments: ToolRunFragment[] = [];
   let group: RenderItem[] = [];
   const flushGroup = () => {
@@ -829,9 +736,9 @@ function partitionToolRun(run: RenderItem[], isStreamingRun: boolean): ToolRunFr
     fragments.push({ kind: "group", tools: group });
     group = [];
   };
-  for (let index = 0; index < run.length; index += 1) {
+  for (let index = 0; index < liveStart; index += 1) {
     const item = run[index]!;
-    if (index >= tailStart || isInProgressTool(item) || isPersistentToolCard(item)) {
+    if (isInProgressTool(item) || isPersistentToolCard(item)) {
       flushGroup();
       fragments.push({ kind: "standalone", tool: item, index });
     } else {
@@ -839,6 +746,7 @@ function partitionToolRun(run: RenderItem[], isStreamingRun: boolean): ToolRunFr
     }
   }
   flushGroup();
+  if (liveStart < run.length) fragments.push({ kind: "live", tools: run.slice(liveStart) });
   return fragments;
 }
 
@@ -847,6 +755,9 @@ function renderToolRunFragment(
   runStart: number,
   fragmentIndex: number,
 ): ReactNode {
+  if (fragment.kind === "live") {
+    return <LiveToolRun key={`tool-live:${runStart}:${fragmentIndex}`} tools={fragment.tools} />;
+  }
   if (fragment.kind === "group") {
     return (
       <ToolGroupSummary key={`tool-group:${runStart}:${fragmentIndex}`} tools={fragment.tools} />
