@@ -31,7 +31,11 @@ def parse_page(
     headers: Mapping[str, str] | None = None,
     error_body: Mapping[str, Any] | None = None,
 ) -> PageResult:
-    """Repository id and feed binding must be verified by the transport caller."""
+    """Repository id and feed binding must be verified by the transport caller.
+
+    Items are keyed by their repository-local number, which the item read takes;
+    *review_events* maps each pull's number to its issue events.
+    """
     interruption = check_response(error_body or {}, status, headers=headers)
     if interruption is not None:
         return interruption
@@ -39,13 +43,13 @@ def parse_page(
         raise ValueError("A numeric repository id is required")
     if outstanding_only and review_events is not None:
         raise ValueError("Choose review history or outstanding snapshot")
-    # A pull in the issues feed has a different id from its pull; the pulls feed carries it.
+    # A pull in the issues feed shares its pull's number; only the pulls feed carries it.
     gap = None
     items = [(item, False) for item in issues if "pull_request" not in item]
     items.extend((item, True) for item in pulls)
     occurrences = []
     for item, is_pull in items:
-        item_id = str(item["id"])
+        item_id = str(item["number"])
         opened = issue_item(item)
         common = {
             "provider_instance": provider_instance,

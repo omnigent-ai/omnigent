@@ -441,6 +441,8 @@ export interface StageCount extends TicketCount {
 export interface TicketActions {
   needs?: "you" | "input";
   owner?: string | readonly string[];
+  /** Stage lists only; kind counts use group=kind and value instead. */
+  kind?: string;
   onUnsupportedOwnerFilter?: () => void;
 }
 
@@ -555,6 +557,7 @@ export const factoryKeys = {
       viewer,
       actions.needs ?? null,
       actions.owner ?? null,
+      ...(actions.kind === undefined ? [] : ["kind", actions.kind]),
     ] as const,
   boardReadState: (projectId: string, viewer: string | null) =>
     [
@@ -610,8 +613,21 @@ export interface SlackManagerRecovery {
   failed: string[];
 }
 
+/** A connection's Lead reply settings, as the server reads and saves them. */
+export interface ReplySettings {
+  allow_lead_reply: boolean;
+  ask_ticket_link: boolean;
+  /** Slack only. */
+  post_as_bot?: boolean;
+}
+
+/** Every Slack link and rule view carries its reply settings, for every reader. */
+export interface ReplySettingsView extends ReplySettings {
+  post_as_bot_available: boolean;
+}
+
 /** One Slack channel link; private watcher fields are present only for the project owner. */
-export interface SlackLink {
+export interface SlackLink extends ReplySettingsView {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
   created_manager_task_id?: string | null;
@@ -680,7 +696,7 @@ export function watcherActionLabel(action: WatcherAction | null | undefined): st
 export const CONNECTION_RULE_PROVIDERS = ["jira", "linear", "github", "pagerduty"] as const;
 export type ConnectionRuleProvider = (typeof CONNECTION_RULE_PROVIDERS)[number];
 
-interface ConnectionRuleRead {
+interface ConnectionRuleRead extends ReplySettingsView {
   object: "project.connection_rule";
   id: string;
   project_id: string;
@@ -1065,6 +1081,34 @@ export async function listConnectionRules(
   return page;
 }
 
+/** Replace a rule's reply settings (owner only); rules have no Post as @omni. */
+export async function saveConnectionRuleReplySettings(
+  projectId: string,
+  ruleId: string,
+  { allow_lead_reply, ask_ticket_link }: ReplySettings,
+): Promise<ConnectionRule> {
+  return validateConnectionRule(
+    await send(
+      projectPath(projectId, `/connections/rules/${encodeURIComponent(ruleId)}/reply-settings`),
+      "PUT",
+      { allow_lead_reply, ask_ticket_link },
+    ),
+  );
+}
+
+/** Replace a Slack link's reply settings (owner only). */
+export function saveSlackReplySettings(
+  projectId: string,
+  linkId: string,
+  { allow_lead_reply, ask_ticket_link, post_as_bot }: ReplySettings,
+): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/reply-settings`),
+    "PUT",
+    { allow_lead_reply, ask_ticket_link, post_as_bot },
+  );
+}
+
 /** Link a Slack channel to a Factory project (owner only). */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
   return send(projectPath(projectId, "/slack/links"), "POST", link, true);
@@ -1150,6 +1194,15 @@ async function ticketPage(
   };
 }
 
+function kindFiltered<T>(page: T, kind: string | undefined): T {
+  if (kind !== undefined) {
+    const applied = page as { group?: unknown; value?: unknown };
+    if (applied.group !== "kind" || applied.value !== kind)
+      throw new ApiError("This server can't filter tickets by Kind.", 409, null);
+  }
+  return page;
+}
+
 /** One page of a stage's tickets, newest first. */
 export function listTickets(
   projectId: string,
@@ -1161,11 +1214,11 @@ export function listTickets(
   return ticketPage(
     projectPath(
       projectId,
-      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions) })}`,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind })}`,
     ),
     signal,
     actions,
-  );
+  ).then((page) => kindFiltered(page, actions.kind));
 }
 
 /** One page of the project's tickets, newest first, in one stage or, without `stageId`, all of them. */
@@ -1213,12 +1266,7 @@ export async function listCellTickets(
     ...actions,
     owner: params.owner,
   });
-  if (filter.group === "kind") {
-    const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
-    if (applied.group !== "kind" || applied.value !== filter.value)
-      throw new ApiError("This server does not support grouping by Kind.", 409, null);
-  }
-  return page;
+  return kindFiltered(page, filter.group === "kind" ? filter.value : undefined);
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */

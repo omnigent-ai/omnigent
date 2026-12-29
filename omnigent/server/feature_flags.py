@@ -21,10 +21,12 @@ FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
 # Retired features; leftover names or ``-name`` kill switches are ignored with a warning.
 # ``gadgets`` was renamed to ``spaces``; the old name never enables anything. Panes always have
-# sharp corners, so ``floating_panes`` no longer does anything.
+# sharp corners, so ``floating_panes`` no longer does anything. Daytona v2 images never go
+# inactive, so ``daytona_snapshot_reactivation`` has nothing left to reactivate.
 _RETIRED_FEATURES = frozenset(
     {
         "custom_agents_settings_ui",
+        "daytona_snapshot_reactivation",
         "floating_panes",
         "gadgets",
         "sidebar_saved_views",
@@ -36,7 +38,6 @@ class Feature(StrEnum):
     """Canonical release-feature keys accepted by ``OMNIGENT_FEATURES``."""
 
     SANDBOX_PROFILES = "sandbox_profiles"
-    DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
     CHILD_QUESTIONS_TO_PARENT = "child_questions_to_parent"
     SCRIPTED_SESSIONS = "scripted_sessions"
@@ -69,6 +70,7 @@ class Feature(StrEnum):
     AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     SESSION_TIMERS = "session_timers"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
+    TIMER_HOST_RETRIES = "timer_host_retries"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
@@ -106,6 +108,7 @@ class Feature(StrEnum):
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_AGENT_ROLE_MENTIONS = "factory_agent_role_mentions"
+    FACTORY_UNDELIVERED_NOTICES = "factory_undelivered_notices"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_TICKET_ACTIVITY_FORWARD = "factory_ticket_activity_forward"
@@ -178,14 +181,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.KMS_ENVELOPE_WRITES,
         description="Store credentials over 4096 serialized bytes with a KMS data key",
-        owner="server",
-        review_by_release="0.32.0",
-        frontend_visible=False,
-        default_enabled=False,
-    ),
-    FeatureDefinition(
-        feature=Feature.DAYTONA_SNAPSHOT_REACTIVATION,
-        description="Check and reactivate registered Daytona snapshots before sandbox creation",
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
@@ -430,6 +425,21 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TIMER_HOST_RETRIES,
+        description=(
+            "Fire a timer again after a jittered, growing wait when its wake was refused, "
+            "before anything was sent, because the session's host is connected to another "
+            "replica: for up to 30 minutes after it was due, and for a repeating timer only "
+            "before its next firing. Off, such a firing fails as before. Safe beside older "
+            "database schedulers: one fires a waiting retry as it does any due timer"
+        ),
+        owner="server",
+        # On by default; remove the flag and its off path in 0.34.0.
+        review_by_release="0.34.0",
+        default_enabled=True,
         frontend_visible=False,
     ),
     FeatureDefinition(
@@ -805,6 +815,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         follows=Feature.FACTORY,
     ),
     FeatureDefinition(
+        feature=Feature.FACTORY_UNDELIVERED_NOTICES,
+        description="Show confirmed missed role notifications on tickets and in router digests",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY_OUTBOX_ELECTION,
         description="Elect a timed notification scanner where replicas can save remote turns",
         owner="server",
@@ -1147,6 +1164,21 @@ def github_etag_reads_stamp() -> bool | None:
         return current().enabled(Feature.GITHUB_ETAG_READS)
     except Exception:  # off is the safe side: it adds no calls
         _logger.warning("Couldn't read github_etag_reads; stamping off", exc_info=True)
+        return False
+
+
+def working_copy_snapshot_stamp() -> bool | None:
+    """
+    Whether ``working_copy_snapshot`` is on right now, stamped on the workspace calls that
+    read snapshots. ``None`` outside a server; a failing provider stamps off, the default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.WORKING_COPY_SNAPSHOT)
+    except Exception:  # off is the safe side: the host then keeps its own flag
+        _logger.warning("Couldn't read working_copy_snapshot; stamping off", exc_info=True)
         return False
 
 

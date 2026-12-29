@@ -33,7 +33,14 @@ const wire = {
   title: "Ramp up",
   body_md: "Body",
   links: [{ type: "pr", ref: "https://github.com/acme/app/pull/7" }],
-  actions: [{ label: "Ramp up", prompt: "Ramp it" }, { label: 3 }],
+  actions: [
+    { label: "Ramp up", prompt: "Ramp it" },
+    { label: 3 },
+    { label: "Reply", prompt: "Go on", target: "source_session" },
+    { label: "Fresh", prompt: "Start", target: "new_session" },
+    { label: "Odd", prompt: "Odd", target: "somewhere_else" },
+    { label: "Num", prompt: "Num", target: 7 },
+  ],
   media: [{ type: "chart", chart: { version: 1 } }, { type: 3 }, "x"],
   source_session_id: "sess",
   status: "unread",
@@ -85,7 +92,14 @@ describe("API calls", () => {
       unreadCountCapped: true,
     });
     expect(result.data[0]).toMatchObject({ id: "sug_1", bodyMd: "Body", sourceSessionId: "sess" });
-    expect(result.data[0].actions).toEqual([{ label: "Ramp up", prompt: "Ramp it" }]);
+    // Only source_session is kept as a target; anything else reads as a new session.
+    expect(result.data[0].actions).toEqual([
+      { label: "Ramp up", prompt: "Ramp it" },
+      { label: "Reply", prompt: "Go on", target: "source_session" },
+      { label: "Fresh", prompt: "Start" },
+      { label: "Odd", prompt: "Odd" },
+      { label: "Num", prompt: "Num" },
+    ]);
     // Blocks without a string type are dropped; the rest pass through for their renderer.
     expect(result.data[0].media).toEqual([{ type: "chart", chart: { version: 1 } }]);
   });

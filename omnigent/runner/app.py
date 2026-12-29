@@ -209,6 +209,7 @@ from omnigent.runner.session_init_protocol import (
 )
 from omnigent.runner.session_instructions import (
     claim_instructions_publication,
+    claude_sdk_session_instructions,
     deliver_in_claim_order,
     forget_session_instructions,
     latest_session_instructions,
@@ -216,6 +217,7 @@ from omnigent.runner.session_instructions import (
     mark_delivery_unresolved,
     remember_given_instructions,
     remember_pending_instructions,
+    remember_sdk_session_instructions,
     remember_session_instructions,
     remember_session_skills,
     session_instructions_update,
@@ -2999,7 +3001,9 @@ def create_runner_app(
         :param diagnosis: The exit's :func:`classify_terminal_failure` result.
         """
         message = _format_required_terminal_exit_output(event, diagnosis)
-        error: dict[str, Any] = {"code": "required_terminal_exited", "message": message}
+        # A diagnosis with its own code (e.g. the host process limit) names the cause.
+        code = (diagnosis.error_code if diagnosis else None) or "required_terminal_exited"
+        error: dict[str, Any] = {"code": code, "message": message}
         if diagnosis is not None:
             error["title"] = diagnosis.title
             error["cause"] = diagnosis.cause
@@ -3668,6 +3672,11 @@ def create_runner_app(
         # Save the session's instructions so that every launch after this one adds them.
         # An empty string clears the saved text; a message without the field keeps it.
         remember_session_instructions(session_id, envelope.session_instructions)
+        remember_sdk_session_instructions(
+            session_id,
+            envelope.sdk_session_instructions,
+            session_instructions=envelope.session_instructions,
+        )
         remember_session_skills(session_id, envelope.session_skills)
         return _SessionInitContext(envelope=envelope)
 
@@ -5001,6 +5010,11 @@ def create_runner_app(
             # request's value as well, so that its newer text or clear is not lost, but
             # only when its envelope names the same session, as init itself requires.
             remember_session_instructions(session_id, envelope.session_instructions)
+            remember_sdk_session_instructions(
+                session_id,
+                envelope.sdk_session_instructions,
+                session_instructions=envelope.session_instructions,
+            )
             remember_session_skills(session_id, envelope.session_skills)
         return JSONResponse(
             status_code=response.status_code,
@@ -7951,6 +7965,7 @@ def create_runner_app(
                     cached_spec,
                     _raw_per_request_instructions,
                     [],
+                    framework_instructions=claude_sdk_session_instructions(harness_name, conv),
                 )
             # Warn once per (conversation, harness, delivery) if the agent has
             # authored instructions but the harness can't deliver them.
@@ -8780,7 +8795,12 @@ def create_runner_app(
                             _instr_body = {
                                 **body,
                                 "instructions": build_instructions(
-                                    _instr_spec_ds, _per_req_instr, []
+                                    _instr_spec_ds,
+                                    _per_req_instr,
+                                    [],
+                                    framework_instructions=claude_sdk_session_instructions(
+                                        harness_name, conv_id
+                                    ),
                                 ),
                             }
                         if _authored_ds and harness_name:
@@ -12678,7 +12698,9 @@ def _build_spawn_env_from_spec(
     # readout but the turn still uses the provider/catalog default.
     if model_override and env is not None:
         model_key = _HARNESS_MODEL_ENV_KEY.get(harness)
-        if model_key is not None:
+        # The Copilot builder already applied the override, resolved against the
+        # selected provider's model aliases.
+        if model_key is not None and harness != "copilot":
             env[model_key] = model_override
 
     # Routing visibility: log the resolved gateway target so operators can
