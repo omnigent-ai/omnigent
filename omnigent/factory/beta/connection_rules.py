@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from omnigent.factory.beta.kinds import (
     DOC_KINDS,
@@ -26,7 +26,11 @@ from omnigent.factory.connectors.types import (
     SourceOccurrence,
 )
 from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS
+from omnigent.server.auth import canonical_owner
 from omnigent.util.uuid import parse_uuid
+
+if TYPE_CHECKING:
+    from omnigent.entities import Project
 
 _logger = logging.getLogger(__name__)
 
@@ -84,6 +88,12 @@ class ConnectionRule:
         rule = cls(**values)
         _require_field_types(rule)
         return rule
+
+
+def connection_owner(project: Project | None) -> str | None:
+    """The user *project*'s connection rules belong to: its owner, or the local user on a
+    single-user server, as each rule's ``account_ref.principal_user_id`` records it."""
+    return canonical_owner(project.user_id) if project is not None else None
 
 
 #: The ``source_scope`` field holding each provider's stable source id.

@@ -11,7 +11,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlProject
 from omnigent.entities import Project
-from omnigent.factory.beta.acceptance import DeliveryReason, PendingDelivery
+from omnigent.factory.beta.acceptance import DeliveryReason, PendingDelivery, delivery_key
 from omnigent.factory.beta.connection_rules import ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.disclosure import (
     ItemFetch,
@@ -22,6 +22,7 @@ from omnigent.factory.beta.disclosure import (
 from omnigent.factory.beta.source_access import Granted, NotVisible, Revoked, SourceGrant, Unknown
 from omnigent.factory.connectors.types import Item, PageResult
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.test_factory_accept_page import (
@@ -232,6 +233,45 @@ async def test_current_authority_before_disclosure(
     expected = {"item_id": record.item_id, **source_ask(current or world.rule)}
     assert source.calls == ([("fetch_item", expected)] if change in FETCHED else [])
     assert decision.item is (outcome if action == "disclose" else None)
+
+
+@pytest.mark.parametrize("single_user", [True, False], ids=["single-user", "multi-user"])
+async def test_an_ownerless_projects_rules_are_the_local_users_on_a_single_user_server(
+    request: pytest.FixtureRequest, db_uri: str, monkeypatch: pytest.MonkeyPatch, single_user: bool
+) -> None:
+    world = make_world(request, db_uri)
+    ownerless = sa.update(SqlProject).where(SqlProject.id == world.rule.project_id)
+    with world.projects._engine.begin() as connection:
+        connection.execute(ownerless.values(user_id=None))
+    local = replace(
+        world.rule,
+        id=uuid.uuid4().hex,
+        account_ref=replace(world.rule.account_ref, principal_user_id=RESERVED_USER_LOCAL),
+        manager_task_id=_task(world.tasks).id,
+    )
+    assert world.rules.put(local, expected_revision=None)
+    item = occurrence("local")
+    page = PageResult((item,))
+    assert world.beta.accept_page(local, local.manager_task_id, page).accepted == 1
+    stored = world.beta.get_doc(local.project_id, "pending_delivery", delivery_key(local, item))
+    record = PendingDelivery.from_payload(stored.payload)
+    if single_user:
+        monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    else:
+        monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+    decision = await decide_disclosure(
+        record,
+        current_rule=local,
+        projects=world.projects_by_id(),
+        fetch_item=Source(ITEM).fetch_item,
+    )
+    if single_user:
+        assert (decision.action, decision.reason) == ("disclose", None)
+    else:
+        assert (decision.action, decision.reason) == (
+            "invalidate",
+            DeliveryReason.ACCESS_UNAVAILABLE,
+        )
 
 
 # How each row's TicketLink differs from one naming TICKET on the record's own item.
