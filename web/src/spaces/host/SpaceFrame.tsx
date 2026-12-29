@@ -1161,7 +1161,7 @@ export function SpaceFrame({
       shownPendingInputRef.current = null;
       setShownPendingInput(null);
       // Focus returning to the space's frame here (the popover's, and the space's own after the
-      // event below) is not a gesture, so it must not let the next call through.
+      // event below) is not a gesture, so an old click must not let the next call through.
       if (returnFocus) {
         gateRef.current?.ignoreFrameFocusFor(
           PENDING_INPUT_FOCUS_RETURN_MS + PENDING_INPUT_FOCUS_IGNORE_MS,

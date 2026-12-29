@@ -293,9 +293,12 @@ the SDK at any time, so the web app (`spaceGestureGate.ts`) reads only host-side
 
 When the viewer closes the pending-input popover (Escape or Close), the host puts focus back in
 the space's frame and asks the space to focus the control that opened it, so keyboard users keep
-their place. That focus is not a gesture: the gate ignores focus arriving in the frame for half a
-second after the popover closes, so it can't allow the next call. A real click inside the
-frame in that half second isn't counted, and the viewer clicks again.
+their place. That focus is not a gesture. When focus arrives in the frame within half a second of
+the popover closing, the gate waits until it has seen the page without transient activation, so
+the click that opened or closed the popover can't pay for the next call. After that, a click or
+key press inside the frame counts, even though focus never left it. One made before the old
+activation ends (about five seconds) is refused, and the viewer clicks again. A browser without
+the activation API always needs that second click.
 
 A gesture lets space code open a page or queue one of its declared actions. A queued action
 is sent to the viewer's own space session as a message saying which space asked and with what

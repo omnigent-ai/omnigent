@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createSpaceGestureGate } from "./spaceGestureGate";
 
@@ -170,6 +170,60 @@ describe.each<FrameFocusReport>(["focusin", "window blur"])("space gesture gate 
     gestureInFrame();
     expect(gate.claim()).toBe(true);
     gate.dispose();
+  });
+
+  it("counts a new click under returned focus once the old activation has ended", () => {
+    vi.useFakeTimers();
+    try {
+      const { gate, gestureInFrame, state, advance } = setUp();
+      gate.ignoreFrameFocusFor(500);
+      gestureInFrame();
+
+      // Focus never leaves the frame, so the host sees no event for the click, only its activation.
+      state.active = false;
+      vi.advanceTimersByTime(200);
+      advance(6_000);
+      expect(gate.frameFocused()).toBe(true);
+      state.active = true;
+
+      expect(gate.claim()).toBe(true);
+      gate.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses returned focus while the old activation lasts, however long the wait", () => {
+    vi.useFakeTimers();
+    try {
+      const { gate, gestureInFrame, advance } = setUp();
+      gate.ignoreFrameFocusFor(500);
+      gestureInFrame();
+      vi.advanceTimersByTime(4_000);
+      advance(4_000);
+
+      expect(gate.claim()).toBe(false);
+      gate.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses returned focus when the new activation came from Omnigent's own page", () => {
+    vi.useFakeTimers();
+    try {
+      const { gate, gestureInFrame, hostButton, state } = setUp({ active: false });
+      gate.ignoreFrameFocusFor(500);
+      gestureInFrame();
+      // A host control that keeps focus where it was.
+      hostButton.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      state.active = true;
+
+      expect(gate.claim()).toBe(false);
+      gate.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reports focus in the frame, where a selection can come from", () => {

@@ -1705,19 +1705,18 @@ describe("SpaceFrame", () => {
       await allow("p1");
       await show("s1", "sess_1");
       await screen.findByTestId("space-pending-input-popover");
+      // Past the one-second spacing of calls, so only the returned focus can refuse the next one.
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 1_050);
+        });
+      });
       fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
       await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
 
-      // The first call's activation ended; the frame then takes focus again without a click, as
-      // when the space puts focus back on its Answer trigger.
-      const activation = navigator.userActivation as { isActive: boolean };
-      activation.isActive = false;
-      await act(async () => {
-        await new Promise((resolve) => {
-          setTimeout(resolve, 250);
-        });
-      });
-      activation.isActive = true;
+      // The page still has the first click's activation when the space puts focus back on its
+      // Answer trigger, without a click.
+      expect(navigator.userActivation.isActive).toBe(true);
       act(() => {
         (document.activeElement as HTMLElement | null)?.blur();
         frame.focus();

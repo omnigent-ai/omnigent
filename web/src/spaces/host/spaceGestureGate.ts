@@ -4,6 +4,8 @@
 const MIN_CALL_INTERVAL_MS = 1000;
 // About how long browsers keep transient activation after a click.
 const ACTIVATION_WINDOW_MS = 5000;
+// How often the gate looks for an old activation to end after focus was put back in the frame.
+const ACTIVATION_POLL_MS = 100;
 const HOST_GESTURES = ["pointerdown", "mousedown", "touchstart", "keydown"] as const;
 
 export interface SpaceGestureGate {
@@ -12,8 +14,9 @@ export interface SpaceGestureGate {
   /** Whether focus is inside the space's frame, where a selection the frame reports can come from. */
   frameFocused: () => boolean;
   /**
-   * Ignores focus arriving in the frame for `ms`, for focus the host itself puts there (or asks the
-   * frame to take) without a gesture. A real click in that time must be repeated.
+   * For focus the host itself puts in the frame (or asks the frame to take) without a gesture:
+   * focus arriving there in the next `ms` counts only once the page has been seen without
+   * activation. A call then needs a new activation, which can only come from inside the frame.
    */
   ignoreFrameFocusFor: (ms: number) => void;
   dispose: () => void;
@@ -44,29 +47,47 @@ export function createSpaceGestureGate({
   let focusedAtTime = Number.NEGATIVE_INFINITY;
   let lastHostGesture = 0;
   let ignoreUntil = Number.NEGATIVE_INFINITY;
+  // Set while returned focus waits for the activation that was there before it to end.
+  let returnedAt: number | null = null;
+  let poll: ReturnType<typeof setInterval> | undefined;
   let lastCallAt = Number.NEGATIVE_INFINITY;
 
   const frameFocused = () => {
     const active = ownerDocument.activeElement;
     return active !== null && active !== frameHost && frameHost.contains(active);
   };
-  const onFocusIn = (event: FocusEvent) => {
-    if (event.target !== frameHost && now() >= ignoreUntil) {
-      sequence += 1;
-      focusedAt = sequence;
-      focusedAtTime = now();
+  const stopWaiting = () => {
+    returnedAt = null;
+    clearInterval(poll);
+    poll = undefined;
+  };
+  const countReturnedFocus = () => {
+    if (returnedAt === null || hasActivation() !== false) return;
+    focusedAt = returnedAt;
+    stopWaiting();
+  };
+  const onFrameFocus = () => {
+    sequence += 1;
+    if (now() < ignoreUntil) {
+      focusedAt = null;
+      returnedAt = sequence;
+      poll ??= setInterval(countReturnedFocus, ACTIVATION_POLL_MS);
+      countReturnedFocus();
+      return;
     }
+    stopWaiting();
+    focusedAt = sequence;
+    focusedAtTime = now();
+  };
+  const onFocusIn = (event: FocusEvent) => {
+    if (event.target !== frameHost) onFrameFocus();
   };
   // Chrome fires no focusin on the frame element when a click moves focus into the frame; Omnigent's
   // window only loses focus, with the frame already its active element. Element blur events do not
   // bubble, so this non-capturing listener hears only the window's own.
   const view = ownerDocument.defaultView;
   const onWindowBlur = () => {
-    if (frameFocused() && now() >= ignoreUntil) {
-      sequence += 1;
-      focusedAt = sequence;
-      focusedAtTime = now();
-    }
+    if (frameFocused()) onFrameFocus();
   };
   // Untrusted events count too: only Omnigent's own scripts can dispatch them in its document,
   // and counting them only makes the gate stricter.
@@ -95,6 +116,7 @@ export function createSpaceGestureGate({
         activated;
       if (focused) {
         focusedAt = null;
+        stopWaiting();
         frameHost.focus({ preventScroll: true });
       }
       if (allowed) {
@@ -107,6 +129,7 @@ export function createSpaceGestureGate({
       ignoreUntil = now() + ms;
     },
     dispose: () => {
+      stopWaiting();
       frameHost.removeEventListener("focusin", onFocusIn);
       view?.removeEventListener("blur", onWindowBlur);
       for (const type of HOST_GESTURES) {
