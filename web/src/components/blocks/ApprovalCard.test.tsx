@@ -27,6 +27,7 @@ import {
 import type { AnyBlock } from "@/lib/blocks";
 import { BlockStream } from "@/lib/blockStream";
 import { buildBubbles, type RenderItem } from "@/lib/renderItems";
+import { getScheduledTask } from "@/lib/scheduledTasksApi";
 import { parseEventLines } from "@/lib/sse";
 import { useChatStore } from "@/store/chatStore";
 import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
@@ -3629,8 +3630,11 @@ describe("ApprovalCard — automation change review", () => {
     ].join("\n");
   }
 
-  function renderReview(message: string, status: "pending" | "responded" = "pending") {
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  function renderReview(
+    message: string,
+    status: "pending" | "responded" = "pending",
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  ) {
     render(
       <QueryClientProvider client={queryClient}>
         <ApprovalCard
@@ -3656,6 +3660,15 @@ describe("ApprovalCard — automation change review", () => {
   }
 
   it("shows a pending update's changes to the stored task, with the full text on demand", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // A copy read before an earlier change to the task.
+    fetchMock.mockResolvedValueOnce(
+      storedTaskResponse(200, { ...STORED_TASK, prompt: NEW_INSTRUCTIONS }),
+    );
+    await queryClient.fetchQuery({
+      queryKey: scheduledTaskKey("st_review"),
+      queryFn: () => getScheduledTask("st_review"),
+    });
     let answer: (response: Response) => void = () => undefined;
     fetchMock.mockReturnValue(
       new Promise<Response>((resolve) => {
@@ -3668,11 +3681,14 @@ describe("ApprovalCard — automation change review", () => {
         "approve-for-me (skips approval prompts, so unattended runs act without asking)",
         "agent_id=ag_1, rrule=FREQ=DAILY;BYHOUR=17, permission_mode=approve-for-me",
       ),
+      "pending",
+      queryClient,
     );
 
     const fullText = /Label each by team\.\s+Post a summary\./;
     // Opened while the stored task loads, the full text stays open once the changes show.
     await userEvent.click(screen.getByRole("button", { name: "Show full instructions" }));
+    expect(screen.queryByTestId("scheduled-task-changes")).toBeNull();
     answer(storedTaskResponse());
     const diff = await screen.findByTestId("scheduled-task-change-diff");
     expect(screen.getByText(fullText)).toBeInTheDocument();
@@ -3685,7 +3701,7 @@ describe("ApprovalCard — automation change review", () => {
     expect(changes).toHaveTextContent("Permission mode: agent default → approve-for-me");
     expect(changes).toHaveTextContent("Schedule: Every day at 9:00 AM → Every day at 5:00 PM");
     expect(changes).toHaveTextContent("Unchanged: Time zone, Agent, Machine");
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/v1/scheduled-tasks/st_review");
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain("/v1/scheduled-tasks/st_review");
     // The review cuts long settings, so the request stays one click away.
     expect(screen.queryByText(/"arguments"/)).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Show request" }));
@@ -3721,6 +3737,18 @@ describe("ApprovalCard — automation change review", () => {
       case: "the session the task continues",
       settings: "agent_id=ag_1",
       stored: { session_mode: "continue", session_id: "conv_1" },
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
+    {
+      case: "a workspace holding a session setting",
+      settings: "workspace=/srv/repo, session_id=None",
+      stored: { session_mode: "continue", session_id: "conv_1" },
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
+    {
+      case: "a workspace holding a target setting",
+      settings: "workspace=/w, execution_target=managed_sandbox",
+      stored: { host_id: "host_laptop" },
       rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
     },
   ])("leaves out settings that $case makes ambiguous", async ({ settings, stored, rows }) => {
@@ -3759,6 +3787,12 @@ describe("ApprovalCard — automation change review", () => {
       case: "rules that read the same in words",
       settings: "rrule=FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
       row: "Schedule: FREQ=DAILY;BYHOUR=9 → FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+    },
+    // The store keeps them.
+    {
+      case: "a schedule and time zone set to null as unchanged",
+      settings: "rrule=None, timezone=None",
+      row: "Unchanged: Permission mode, Schedule, Time zone, Agent, Machine",
     },
   ])("shows $case", async ({ settings, row }) => {
     fetchMock.mockImplementation(async (url: string) =>
@@ -3799,21 +3833,26 @@ describe("ApprovalCard — automation change review", () => {
   const JOINED_REVIEW = reviewMessage("update scheduled task st_review", "auto", "agent_id=ag_1");
   it.each([
     {
-      case: "another automation review",
-      other: JOINED_REVIEW.replace("__check_", "__ask_on_"),
-      joint: /Approve\?; __ask_on_scheduled_task_change: Agent/,
+      case: "joined with another policy's reason",
+      message: `${JOINED_REVIEW}; custom_policy: The agent wants to spend over $10.\nApprove?`,
+      shown: /Approve\?; custom_policy: The agent/,
     },
     {
-      case: "another policy's reason",
-      other: "custom_policy: The agent wants to spend over $10.\nApprove?",
-      joint: /Approve\?; custom_policy: The agent/,
+      case: "whose instructions repeat its marks",
+      message: reviewMessage(
+        "update scheduled task st_review",
+        "auto",
+        "agent_id=ag_1",
+        "Triage new issues.\nFull automation instructions:\nPost a summary.",
+      ),
+      shown: /Full automation instructions:\s+Post a summary\./,
     },
-  ])("shows a review joined with $case as the server wrote it", ({ other, joint }) => {
-    renderReview(`${JOINED_REVIEW}; ${other}`);
+  ])("shows a review $case as the server wrote it", ({ message, shown }) => {
+    renderReview(message);
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(screen.queryByTestId("scheduled-task-instructions-start")).toBeNull();
-    expect(screen.getByText(joint)).toBeInTheDocument();
+    expect(screen.getByText(shown)).toBeInTheDocument();
   });
 
   it.each([

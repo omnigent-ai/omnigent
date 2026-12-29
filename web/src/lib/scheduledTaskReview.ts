@@ -48,7 +48,7 @@ const SETTING_ORDER = [
   "workflow_id",
 ];
 // Free text ahead of the compared settings, which could hold what reads as one of them.
-const FREE_TEXT_SETTINGS: ReadonlySet<string> = new Set(["name", "trigger_config"]);
+const FREE_TEXT_SETTINGS: ReadonlySet<string> = new Set(["name", "trigger_config", "workspace"]);
 // The item the server writes in place of the settings it leaves out.
 const SETTINGS_CUT = ", ...";
 // Text the server writes in place of a prompt it will rewrite or that the request left out.
@@ -166,11 +166,15 @@ export function compareScheduledTaskSettings(
   );
   const settings = requestedSettings(settingsLine.slice(SETTINGS_PREFIX.length));
   if (settings === null) return { changed, unchanged, machine };
+  // The store keeps the schedule and time zone a request sets to null.
+  const [rrule, zone] = ["rrule", "timezone"].map((key) => {
+    const value = settings.get(key);
+    return value === "None" ? undefined : value;
+  });
   // A trigger replaces the schedule in a way the settings line can't show as a value.
   if (!settings.has("trigger_config") && task.triggerConfig == null) {
-    const schedule = compare("Schedule", settings.get("rrule"), settingText(task.rrule));
+    const schedule = compare("Schedule", rrule, settingText(task.rrule));
     if (schedule) {
-      const zone = settings.get("timezone");
       const from = describeSchedule(task.rrule, task.timezone);
       const to = describeSchedule(
         schedule.to,
@@ -180,7 +184,7 @@ export function compareScheduledTaskSettings(
       if (from !== to) Object.assign(schedule, { from, to });
     }
   }
-  compare("Time zone", settings.get("timezone"), settingText(task.timezone));
+  compare("Time zone", zone, settingText(task.timezone));
   compare("Agent", settings.get("agent_id"), settingText(task.agentId));
   const current = placementOf(task.executionTarget, task.hostId);
   const placement = requestedPlacement(settings, task);
