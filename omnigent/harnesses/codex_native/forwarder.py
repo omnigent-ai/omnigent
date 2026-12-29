@@ -10190,6 +10190,8 @@ async def _post_status(
             session_id,
             event_type="external_session_status",
             data=data,
+            # Terminal outcomes survive transient outages; transient status edges stay bounded.
+            max_attempts=None if status in {"idle", "failed"} else _POST_MAX_ATTEMPTS,
         )
     _log_failed_session_event_post("external_session_status", response)
     return response is not None and response.status_code < 400
@@ -11490,7 +11492,7 @@ def _log_post_transport_failure(
 def _session_event_is_idempotent(event_type: str, data: _JsonObject) -> bool:
     """Return whether retrying this event cannot append a duplicate item."""
     source_id = data.get("source_id")
-    return (
+    return event_type == "external_session_status" or (
         event_type == "external_conversation_item"
         and isinstance(source_id, str)
         and bool(source_id.strip())

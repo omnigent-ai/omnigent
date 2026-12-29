@@ -971,3 +971,88 @@ async def test_shutdown_wakes_a_post_already_waiting_out_a_rate_limit(
     assert posted == ["external_session_usage"]
     dead_letters = (tmp_path / "dead_letter.jsonl").read_text().splitlines()
     assert [json.loads(line)["event_type"] for line in dead_letters] == ["external_session_usage"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["idle", "failed"])
+async def test_post_status_retries_terminal_edge_until_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    """Terminal idle/failed edges survive brief 5xx outages instead of dropping after 3 tries."""
+    monkeypatch.setattr(fwd, "_sleep", AsyncMock())
+    request = httpx.Request("POST", "http://test")
+    client = _SequencedPostClient(
+        [
+            httpx.Response(502, request=request),
+            httpx.Response(502, request=request),
+            httpx.Response(502, request=request),
+            httpx.Response(502, request=request),
+            httpx.Response(202, request=request),
+        ]
+    )
+
+    try:
+        posted = await fwd._post_status(
+            client,  # type: ignore[arg-type]
+            "conv_codex1",
+            status,
+            response_id="codex_turn_1",
+        )
+    finally:
+        fwd._reset_forward_health()
+
+    assert posted is True
+    assert len(client.calls) == 5
+    assert [call[1]["data"]["status"] for call in client.calls] == [status] * 5
+
+
+@pytest.mark.asyncio
+async def test_post_status_keeps_running_edge_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient running edges stay bounded to _POST_MAX_ATTEMPTS."""
+    monkeypatch.setattr(fwd, "_sleep", AsyncMock())
+    request = httpx.Request("POST", "http://test")
+    client = _SequencedPostClient([httpx.Response(502, request=request) for _ in range(5)])
+
+    try:
+        posted = await fwd._post_status(
+            client,  # type: ignore[arg-type]
+            "conv_codex1",
+            "running",
+            response_id="codex_turn_1",
+        )
+    finally:
+        fwd._reset_forward_health()
+
+    assert posted is False
+    assert len(client.calls) == fwd._POST_MAX_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_post_status_does_not_retry_permanent_400_on_terminal_edge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Permanent 4xx rejections stop immediately even for terminal edges."""
+    monkeypatch.setattr(fwd, "_sleep", AsyncMock())
+    request = httpx.Request("POST", "http://test")
+    client = _SequencedPostClient(
+        [
+            httpx.Response(400, request=request),
+            httpx.Response(202, request=request),
+        ]
+    )
+
+    try:
+        posted = await fwd._post_status(
+            client,  # type: ignore[arg-type]
+            "conv_codex1",
+            "idle",
+            response_id="codex_turn_1",
+        )
+    finally:
+        fwd._reset_forward_health()
+
+    assert posted is False
+    assert len(client.calls) == 1
