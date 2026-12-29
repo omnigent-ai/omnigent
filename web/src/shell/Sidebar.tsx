@@ -5466,13 +5466,21 @@ function ConversationList({
             {activeDrag || draggedProject ? (
               <div
                 className={cn(
-                  "pointer-events-none max-w-[16rem] truncate rounded-md border bg-card-solid px-3 py-2 text-ui shadow-tooltip",
-                  // Leave the hovered row and its insertion line visible under the pointer.
-                  activeDrag && "w-fit -translate-y-[calc(100%+1rem)]",
+                  "pointer-events-none max-w-[16rem] truncate rounded-md border text-ui",
+                  // Keep the grab point fixed and leave the destination title and line visible.
+                  activeDrag
+                    ? "flex justify-end bg-card-solid/20 p-1"
+                    : "bg-card-solid px-3 py-2 shadow-tooltip",
                 )}
-                style={draggedProject && dragOrigin.current ? { maxWidth: "none" } : undefined}
+                style={dragOrigin.current ? { maxWidth: "none" } : undefined}
               >
-                {draggedProject ?? activeDrag?.label}
+                {activeDrag ? (
+                  <span className="max-w-1/2 truncate rounded bg-card-solid px-2 py-1 shadow-tooltip">
+                    {activeDrag.label}
+                  </span>
+                ) : (
+                  draggedProject
+                )}
               </div>
             ) : null}
           </DragOverlay>,
