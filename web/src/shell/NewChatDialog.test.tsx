@@ -8876,6 +8876,16 @@ describe("NewChatLandingScreen", () => {
     expect(screen.queryByTestId("new-chat-landing-worktree-chip")).toBeNull();
   });
 
+  it("defaults to New Sandbox when hosts load before the server info", async () => {
+    const { rerenderWith } = renderLanding("loading");
+    rerenderWith({ managed_sandboxes_enabled: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-host-chip").getAttribute("aria-label")).toContain(
+        "New Sandbox",
+      ),
+    );
+  });
+
   it("labels the sandbox option with the server's provider name", async () => {
     // sandbox_provider drives the per-provider label. "modal" must read
     // "Modal Sandbox" on both the chip and the dropdown option — if the
