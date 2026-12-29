@@ -828,7 +828,7 @@ export function SideChatPane({
               )}
             </div>
           ) : (
-            <div ref={listRef} className="flex flex-col gap-4">
+            <div ref={listRef} className="flex flex-col gap-6">
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >

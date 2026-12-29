@@ -280,13 +280,13 @@ it("remeasures scrollMargin when task padding changes without changing bubbles",
     const row = view.container.querySelector<HTMLElement>('[data-index="1"]')!;
     expect(row).toHaveAttribute("data-bubble-key", "user:user-1");
     const wrapper = row.parentElement!;
-    expect(wrapper).toHaveStyle("padding-top: 216px; padding-bottom: 216px");
+    expect(wrapper).toHaveStyle("padding-top: 224px; padding-bottom: 224px");
     wrapper.getBoundingClientRect = () => ({ top: 64 }) as DOMRect;
 
     view.rerender(list(true, scrollEl, vi.fn(), false, bubbles));
 
     await waitFor(() => expect(vi.mocked(useVirtualizer).mock.lastCall?.[0].scrollMargin).toBe(64));
-    expect(wrapper).toHaveStyle("padding-top: 216px; padding-bottom: 216px");
+    expect(wrapper).toHaveStyle("padding-top: 224px; padding-bottom: 224px");
   } finally {
     vi.mocked(useVirtualizer).mockImplementation(passThrough);
   }
