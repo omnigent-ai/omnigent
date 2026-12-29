@@ -11087,6 +11087,7 @@ async def _expiry_pass(
     worker = FactoryNotifications(
         board.factory,
         board.sent,
+        clock=lambda: events[0]["created_at"],
         batch_writes_enabled=lambda: True,
         undelivered_notices_enabled=lambda: flag_reads.append(None) or flag,
         resolve_sessions=_Lookup(board) if lookup else None,
@@ -11255,6 +11256,7 @@ async def test_expiry_line_shares_the_cap_with_saved_misses(
     worker = FactoryNotifications(
         board.factory,
         board.sent,
+        clock=lambda: event.created_at,
         batch_writes_enabled=lambda: True,
         undelivered_notices_enabled=lambda: True,
     )
@@ -11316,6 +11318,7 @@ async def test_expiry_names_only_roles_that_waited(
     worker = FactoryNotifications(
         board.factory,
         board.sent,
+        clock=lambda: event.created_at,
         batch_writes_enabled=lambda: writes,
         undelivered_notices_enabled=lambda: True,
     )
