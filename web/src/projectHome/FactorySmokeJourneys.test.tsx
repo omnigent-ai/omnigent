@@ -2262,7 +2262,7 @@ describe("Ticket priority", () => {
   });
 
   it.each([undefined, 0, 1, 2, 3, 4] as const)(
-    "gates priority %s for readers and older servers",
+    "announces priority %s once for readers and hides it on older servers",
     async (priority) => {
       const server = serve();
       server.ticket.priority = priority;
@@ -2272,8 +2272,12 @@ describe("Ticket priority", () => {
         priority === undefined
           ? null
           : ["No priority", "Urgent", "High", "Medium", "Low"][priority];
-      if (name) expect(within(panel).getByRole("img", { name })).toBeVisible();
-      else expect(within(panel).queryByText("Priority")).toBeNull();
+      if (name) {
+        const chip = within(panel).getByText(name);
+        expect(chip).toBeVisible();
+        expect(chip.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+        expect(within(chip).queryByRole("img")).toBeNull();
+      } else expect(within(panel).queryByText("Priority")).toBeNull();
       expect(screen.queryByRole("button", { name: /^Priority:/ })).toBeNull();
       fireEvent.keyDown(document.body, { key: "p" });
       expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();

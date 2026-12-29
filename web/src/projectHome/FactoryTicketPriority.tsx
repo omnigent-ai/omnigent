@@ -41,6 +41,7 @@ export function TicketPriorityIcon({
   const filledBars = priority >= 2 ? 5 - priority : 0;
   return (
     <Icon
+      aria-hidden
       role="img"
       aria-label={TICKET_PRIORITY_NAMES[priority]}
       className={cn(
