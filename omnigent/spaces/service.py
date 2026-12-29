@@ -2243,7 +2243,8 @@ class SpaceService:
         if pinned:
             self._resolve(app_id)
             hidden = [pin["id"] for pin in others if not kept[pin["id"]][1].read]
-            if len(others) - len(hidden) >= MAX_PINNED_SPACES:
+            # Pinning one again adds nothing, even past the limit once withheld pins return.
+            if app_id not in kept and len(others) - len(hidden) >= MAX_PINNED_SPACES:
                 raise CapacityExceeded(f"At most {MAX_PINNED_SPACES} spaces can be pinned")
             # Hidden pins can't be seen to be unpinned, so they never refuse a new one; past the
             # stored limit the oldest of them make room.

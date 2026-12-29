@@ -4781,6 +4781,12 @@ def test_withheld_pins_never_use_up_the_viewers_limit(spaces: Fixture) -> None:
     grant([*first, *second], READ)
     assert pinned() == [*first[1:], *second, late]
 
+    # Now past the limit, the viewer can still pin one of them again, but not a new one.
+    viewer.pin(first[1], {"pinned": True})
+    assert pinned() == [*first[2:], *second, late, first[1]]
+    with pytest.raises(CapacityExceeded):
+        pin("Still too many")
+
 
 def test_only_publishers_read_unpublished_revisions(spaces: Fixture) -> None:
     owner = spaces.service()
