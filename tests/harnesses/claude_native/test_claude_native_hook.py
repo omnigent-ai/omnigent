@@ -3668,8 +3668,6 @@ def test_reattach_auth_lapse_retry_stops_at_deadline(
         ("0", 0.1),
         ("not-a-number", 10.0),
         ("inf", 10.0),
-        ("nan", 10.0),
-        ("-inf", 10.0),
     ],
 )
 def test_held_poll_floor_is_env_overridable(

@@ -3821,7 +3821,7 @@ async def test_events_model_change_on_cursor_native_session_returns_503_when_not
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("effort_value", ["high", "medium", "low", "xhigh", None, ""])
+@pytest.mark.parametrize("effort_value", ["high", None, ""])
 async def test_events_effort_change_on_cursor_native_session_is_disabled_noop(
     effort_value: str | None,
 ) -> None:

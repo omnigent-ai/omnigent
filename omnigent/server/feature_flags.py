@@ -70,6 +70,7 @@ class Feature(StrEnum):
     AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     SESSION_TIMERS = "session_timers"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
+    TIMER_HOST_RETRIES = "timer_host_retries"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
@@ -424,6 +425,21 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TIMER_HOST_RETRIES,
+        description=(
+            "Fire a timer again after a jittered, growing wait when its wake was refused, "
+            "before anything was sent, because the session's host is connected to another "
+            "replica: for up to 30 minutes after it was due, and for a repeating timer only "
+            "before its next firing. Off, such a firing fails as before. Safe beside older "
+            "database schedulers: one fires a waiting retry as it does any due timer"
+        ),
+        owner="server",
+        # On by default; remove the flag and its off path in 0.34.0.
+        review_by_release="0.34.0",
+        default_enabled=True,
         frontend_visible=False,
     ),
     FeatureDefinition(
