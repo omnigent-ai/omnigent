@@ -28,12 +28,12 @@ or later. From 6 January 2027 Daytona
 while it has no free capacity, and earlier releases can't wait for them.
 
 Omnigent uses the Daytona SDK's v2 client, which connects to Daytona Cloud.
-To stay on Daytona v0 until Daytona retires it, pin Omnigent 0.26, the last
-release on Daytona v0. For a self-hosted Daytona, use Omnigent 0.25, the last
-release on Daytona SDK 0.x, which honors `DAYTONA_API_URL`:
+To stay on Daytona v0, pin Omnigent 0.27, the last release on Daytona v0. For
+a self-hosted Daytona, use Omnigent 0.25, the last release on Daytona SDK
+0.x, which honors `DAYTONA_API_URL`:
 
 ```bash
-pip install 'omnigent[daytona]>=0.26,<0.27'   # Daytona v0
+pip install 'omnigent[daytona]>=0.27,<0.28'   # Daytona v0
 pip install 'omnigent[daytona]>=0.25,<0.26'   # self-hosted Daytona
 ```
 
@@ -59,7 +59,7 @@ can reach any public `server_url` and model endpoint.
 
 ## Upgrading from Daytona v0
 
-Omnigent 0.26 and earlier ran on Daytona v0. Later releases run on
+Omnigent 0.27 and earlier ran on Daytona v0. Later releases run on
 Daytona v2 only, and Omnigent can't reach sandboxes it created on v0:
 
 - A managed session recorded on a v0 sandbox gets a fresh v2 sandbox on
@@ -83,7 +83,7 @@ Before you upgrade:
 Upgrade every server replica at once. A server on one platform can't find
 sandboxes created on the other, so while old and new replicas run side by
 side, each replaces the other's sandboxes with fresh ones, and the replaced
-sandboxes keep billing. The same happens if you roll back to 0.26: sessions
+sandboxes keep billing. The same happens if you roll back to 0.27: sessions
 get fresh v0 sandboxes, so delete the v2 sandboxes labelled `omnigent-name`
 from the [dashboard](https://app.daytona.com) or with
 `daytona sandbox delete <id>`.
