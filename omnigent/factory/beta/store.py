@@ -109,6 +109,7 @@ from omnigent.factory.beta.acceptance import (
     OVERLAP_SECONDS,
     PAGE_OCCURRENCE_LIMIT,
     PROJECT_BACKLOG_LIMIT,
+    AcceptForwardedResult,
     AcceptPageResult,
     DeliveryBacklog,
     DeliveryReason,
@@ -138,7 +139,12 @@ from omnigent.factory.beta.kinds import (
     key_format,
 )
 from omnigent.factory.beta.kpi_models import parse_revision
-from omnigent.factory.connectors.types import CheckpointState, PageResult, unseen_occurrences
+from omnigent.factory.connectors.types import (
+    CheckpointState,
+    PageResult,
+    SourceOccurrence,
+    unseen_occurrences,
+)
 from omnigent.factory.managed_tasks import managed_task_run_allowed
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
@@ -791,9 +797,29 @@ def _locked_payload(
 class _DeliveryBacklogFull(Exception):
     """Roll back a refused page's whole transaction, even a newly initialized kind lock."""
 
-    def __init__(self, cursor: str | CheckpointState | None) -> None:
-        super().__init__()
-        self.cursor = cursor
+
+@dataclass(frozen=True)
+class _Acceptance:
+    """What one accept step read and wrote, for its caller's records in the same transaction.
+
+    :param rule: The current rule, read under its row lock.
+    :param candidates: The occurrences the caller chose under the locks.
+    :param keys: Each candidate's receipt key, by its identity.
+    :param fresh: The unseen candidates, including any too large to keep.
+    :param receipts: The receipts written.
+    :param oversized: How many fresh candidates were too large for a receipt.
+    :param stored_payloads: The stored receipts' payloads by key, when the caller read them.
+    """
+
+    workspace: int
+    now: int
+    rule: ConnectionRule
+    candidates: Sequence[SourceOccurrence]
+    keys: dict[tuple[str, ...], str]
+    fresh: Sequence[SourceOccurrence]
+    receipts: list[PendingDelivery]
+    oversized: int
+    stored_payloads: dict[str, dict[str, Any] | None] = field(default_factory=dict)
 
 
 class _DeliveryStateMismatch(Exception):
@@ -874,14 +900,23 @@ def _open_counts(records: Sequence[PendingDelivery]) -> Counter[str]:
 
 
 def _stored_keys(
-    session: Session, workspace: int, project: str, kind: int, keys: Collection[str]
-) -> set[str]:
-    """Which of *keys* name a stored document of *kind* in *project*, read by key alone."""
+    session: Session,
+    workspace: int,
+    project: str,
+    kind: int,
+    keys: Collection[str],
+    *,
+    payloads: bool = False,
+) -> dict[str, dict[str, Any] | None]:
+    """Which of *keys* name a stored document of *kind* in *project*, read by key; with
+    *payloads*, each with its payload (``{}`` when damaged), else ``None``."""
     return {
-        key.decode()
+        row[0].decode(): _readable(row[1], max_decoded_bytes=DECODED_LIMITS.get(kind))
+        if payloads
+        else None
         for chunk in batched(keys, _KEY_LOOKUP_BATCH)
-        for key in session.scalars(
-            select(SqlBetaFactoryDoc.doc_key)
+        for row in session.execute(
+            select(SqlBetaFactoryDoc.doc_key, *([_RAW_DOC_PAYLOAD] if payloads else []))
             .prefix_with(_HINT, dialect="mysql")
             .with_hint(SqlBetaFactoryDoc, "FORCE INDEX (PRIMARY)", "mysql")
             .where(
@@ -1068,41 +1103,16 @@ class SqlAlchemyBetaFactoryStore:
         atomically before confirming its page. A page holds at most
         ``PAGE_OCCURRENCE_LIMIT`` occurrences; a larger one raises ``ValueError`` before
         any database work."""
-        # The rules module imports the store, so its reader is imported on use.
-        from omnigent.factory.beta.connection_rules import read_connection_rule
-
         if len(page.occurrences) > PAGE_OCCURRENCE_LIMIT:
             raise ValueError(f"A page holds at most {PAGE_OCCURRENCE_LIMIT} occurrences")
         project = _project(rule.project_id)
-        if not self._gate(project):
-            return AcceptPageResult(gated=True)
-        workspace, now = current_workspace_id(), int(self._clock())
-        rule_spec = _doc_kind("connection_rule", project)
         checkpoint_spec = _doc_kind("watcher_checkpoint", project)
-        receipt_spec = DOC_KINDS["pending_delivery"]
-        rule_key = _key(rule_spec, rule.id)
+        rule_key = _key(_doc_kind("connection_rule", project), rule.id)
         authority = rule_authority_digest(rule)
-        self._take_write(workspace, project, "watcher_checkpoint", checkpoint_spec)
-        self._take_write(workspace, project, "pending_delivery", receipt_spec)
+        checkpoint = WatcherCheckpoint()
 
-        def fences(stored: dict[str, Any]) -> bool:
-            return (
-                managed_task_run_allowed(stored, task_id)
-                and rule_authority_digest(read_connection_rule(stored)) == authority
-            )
-
-        def write(session: Session) -> AcceptPageResult:
-            payload = _compare_locked(
-                session, _doc_pk(workspace, project, rule_spec.code, rule_key), fences
-            )
-            if not payload:
-                return AcceptPageResult(stale=True)
-            current = read_connection_rule(payload)
-            destination = _project(current.project_id)
-            if not self._gate(destination):
-                return AcceptPageResult(gated=True)
-            # All receipt writers serialize on the destination kind before counting.
-            self._lock_kind(session, workspace, destination, receipt_spec, now)
+        def window(session: Session, workspace: int) -> list[SourceOccurrence]:
+            nonlocal checkpoint
             checkpoint = _watcher_checkpoint(
                 _locked_payload(
                     session, _doc_pk(workspace, project, checkpoint_spec.code, rule_key)
@@ -1111,52 +1121,203 @@ class SqlAlchemyBetaFactoryStore:
             if checkpoint.authority_digest != authority:
                 # Progress read under another source authority starts over.
                 checkpoint = WatcherCheckpoint()
-            previous = checkpoint.previous_cursor
-            low_water, high_water = checkpoint.low_water, checkpoint.high_water
-            backlog = _locked_delivery_backlog(session, workspace, destination)
+            low_water = checkpoint.low_water
             floor = None if low_water is None else low_water - OVERLAP_SECONDS
-            window = [
+            return [
                 occurrence
                 for occurrence in page.occurrences
                 if floor is None
                 or occurrence.occurred_at is None
                 or occurrence.occurred_at.timestamp() >= floor
             ]
-            keys = {
-                occurrence.identity: delivery_key(current, occurrence) for occurrence in window
-            }
-            stored_keys = _stored_keys(
-                session, workspace, destination, receipt_spec.code, set(keys.values())
-            )
-            fresh = unseen_occurrences(
-                window,
-                frozenset(identity for identity, key in keys.items() if key in stored_keys),
-            )
-            pending = []
-            for occurrence in fresh:
-                occurred_at = (
-                    occurrence.occurred_at.timestamp() if occurrence.occurred_at else None
-                )
-                if occurred_at is not None:
+
+        def confirm(session: Session, accepted: _Acceptance) -> AcceptPageResult:
+            low_water, high_water = checkpoint.low_water, checkpoint.high_water
+            for occurrence in accepted.fresh:
+                if occurrence.occurred_at is not None:
+                    occurred_at = occurrence.occurred_at.timestamp()
                     high_water = (
                         max(high_water, occurred_at) if high_water is not None else occurred_at
                     )
-                pending.append(
-                    PendingDelivery(
-                        dedup_key=keys[occurrence.identity],
-                        connection_id=current.id,
-                        authority_digest=authority,
-                        principal_user_id=current.account_ref.principal_user_id,
-                        provider=occurrence.provider,
-                        provider_instance=occurrence.provider_instance,
-                        item_id=occurrence.item_id,
-                        event=occurrence.event,
-                        occurrence_id=occurrence.occurrence_id,
-                        occurred_at=occurred_at,
-                        state="pending",
-                        created_at=now,
-                    )
+            cursor = page.confirmed_cursor(checkpoint.previous_cursor, durably_accepted=True)
+            gap = checkpoint_reason(page.coverage_gap, gap=True)
+            retry = checkpoint_reason(page.retry_reason)
+            if cursor is CheckpointState.COMPLETE and not gap and not retry:
+                low_water = high_water
+            if gap is None and len(accepted.candidates) < len(page.occurrences):
+                # Occurrences older than the re-read window were dropped unseen.
+                gap = "late_occurrence"
+            if gap is None and accepted.oversized:
+                gap = "oversized_occurrence"
+            self._put_delivery_doc(
+                session,
+                accepted.workspace,
+                project,
+                "watcher_checkpoint",
+                rule_key,
+                accepted.now,
+                replace(
+                    checkpoint,
+                    cursor=None if isinstance(cursor, CheckpointState) else cursor,
+                    complete=cursor is CheckpointState.COMPLETE,
+                    low_water=low_water,
+                    high_water=high_water,
+                    coverage_gap=gap,
+                    retry_reason=retry,
+                    authority_digest=authority,
+                ),
+            )
+            return AcceptPageResult(
+                len(accepted.receipts),
+                len(accepted.candidates) - len(accepted.fresh),
+                len(page.occurrences) - len(accepted.candidates) + accepted.oversized,
+                new_cursor=cursor,
+                coverage_gap=gap,
+                retry_reason=retry,
+            )
+
+        outcome = self._accept(
+            rule,
+            task_id,
+            "accept_connection_page",
+            window,
+            confirm,
+            also_writes=("watcher_checkpoint",),
+        )
+        if isinstance(outcome, AcceptPageResult):
+            return outcome
+        if outcome == "backlog_full":
+            return AcceptPageResult(backlog_full=True, new_cursor=checkpoint.previous_cursor)
+        return AcceptPageResult(stale=outcome == "stale", gated=outcome == "gated")
+
+    def accept_forwarded(
+        self, rule: ConnectionRule, task_id: str, occurrence: SourceOccurrence
+    ) -> AcceptForwardedResult:
+        """Accept one occurrence its watcher forwards, through the same step as a page.
+
+        A forwarded occurrence moves no checkpoint. One already accepted whose receipt is
+        still pending under the same authority returns that receipt again, so a retried
+        delivery keeps its key.
+        """
+
+        def settle(_session: Session, accepted: _Acceptance) -> AcceptForwardedResult:
+            if accepted.receipts:
+                return AcceptForwardedResult(receipt=accepted.receipts[0])
+            if accepted.oversized:
+                return AcceptForwardedResult(dropped=True)
+            stored = accepted.stored_payloads.get(accepted.keys[occurrence.identity])
+            try:
+                receipt = PendingDelivery.from_payload(stored) if stored else None
+            except ValueError:
+                receipt = None
+            if (
+                receipt is not None
+                and receipt.state == "pending"
+                and receipt.authority_digest == rule_authority_digest(accepted.rule)
+            ):
+                return AcceptForwardedResult(receipt=receipt)
+            return AcceptForwardedResult(duplicate=True)
+
+        outcome = self._accept(
+            rule,
+            task_id,
+            "accept_forwarded_occurrence",
+            lambda *_: [occurrence],
+            settle,
+            read_stored=True,
+        )
+        if isinstance(outcome, AcceptForwardedResult):
+            return outcome
+        return AcceptForwardedResult(
+            stale=outcome == "stale",
+            gated=outcome == "gated",
+            backlog_full=outcome == "backlog_full",
+        )
+
+    def _accept(
+        self,
+        rule: ConnectionRule,
+        task_id: str,
+        operation: str,
+        candidates: Callable[[Session, int], Sequence[SourceOccurrence]],
+        settle: Callable[[Session, _Acceptance], _T],
+        *,
+        also_writes: Sequence[str] = (),
+        read_stored: bool = False,
+    ) -> _T | Literal["stale", "gated", "backlog_full"]:
+        """The one accept step: fence the watcher by its task, run state and *rule*'s
+        authority, then retain a receipt for each unseen occurrence atomically, within
+        its destination's backlog limits.
+
+        :param candidates: The occurrences to accept, chosen once the locks are held.
+        :param settle: Writes the caller's own records in the same transaction.
+        :param also_writes: Other kinds *settle* writes, each spending a write token.
+        :param read_stored: Read the stored receipts' payloads with their keys, for *settle*.
+        """
+        # The rules module imports the store, so its reader is imported on use.
+        from omnigent.factory.beta.connection_rules import read_connection_rule
+
+        project = _project(rule.project_id)
+        if not self._gate(project):
+            return "gated"
+        workspace, now = current_workspace_id(), int(self._clock())
+        rule_spec = _doc_kind("connection_rule", project)
+        receipt_spec = DOC_KINDS["pending_delivery"]
+        rule_key = _key(rule_spec, rule.id)
+        authority = rule_authority_digest(rule)
+        for kind in also_writes:
+            self._take_write(workspace, project, kind, _doc_kind(kind, project))
+        self._take_write(workspace, project, "pending_delivery", receipt_spec)
+
+        def fences(stored: dict[str, Any]) -> bool:
+            return (
+                managed_task_run_allowed(stored, task_id)
+                and rule_authority_digest(read_connection_rule(stored)) == authority
+            )
+
+        def write(session: Session) -> _T | Literal["stale", "gated"]:
+            payload = _compare_locked(
+                session, _doc_pk(workspace, project, rule_spec.code, rule_key), fences
+            )
+            if not payload:
+                return "stale"
+            current = read_connection_rule(payload)
+            destination = _project(current.project_id)
+            if not self._gate(destination):
+                return "gated"
+            # All receipt writers serialize on the destination kind before counting.
+            self._lock_kind(session, workspace, destination, receipt_spec, now)
+            chosen = candidates(session, workspace)
+            backlog = _locked_delivery_backlog(session, workspace, destination)
+            keys = {item.identity: delivery_key(current, item) for item in chosen}
+            lookup = set(keys.values())
+            stored_payloads = _stored_keys(
+                session, workspace, destination, receipt_spec.code, lookup, payloads=read_stored
+            )
+            stored_keys = set(stored_payloads)
+            fresh = unseen_occurrences(
+                chosen,
+                frozenset(identity for identity, key in keys.items() if key in stored_keys),
+            )
+            pending = [
+                PendingDelivery(
+                    dedup_key=keys[occurrence.identity],
+                    connection_id=current.id,
+                    authority_digest=authority,
+                    principal_user_id=current.account_ref.principal_user_id,
+                    provider=occurrence.provider,
+                    provider_instance=occurrence.provider_instance,
+                    item_id=occurrence.item_id,
+                    event=occurrence.event,
+                    occurrence_id=occurrence.occurrence_id,
+                    occurred_at=(
+                        occurrence.occurred_at.timestamp() if occurrence.occurred_at else None
+                    ),
+                    state="pending",
+                    created_at=now,
                 )
+                for occurrence in fresh
+            ]
             # An occurrence too large for its receipt is dropped for good, as a coverage gap.
             fitting = [
                 item
@@ -1175,7 +1336,7 @@ class SqlAlchemyBetaFactoryStore:
                         and len(backlog.project_by_connection) >= rule_spec.cap
                     )
                 ):
-                    raise _DeliveryBacklogFull(previous)
+                    raise _DeliveryBacklogFull
                 if pending:
                     # One counter move and one insert per page, not per receipt.
                     self._count(session, workspace, destination, receipt_spec, len(pending), now)
@@ -1205,16 +1366,6 @@ class SqlAlchemyBetaFactoryStore:
                         )
                         .values(expires_day=kept)
                     )
-                cursor = page.confirmed_cursor(previous, durably_accepted=True)
-                gap = checkpoint_reason(page.coverage_gap, gap=True)
-                retry = checkpoint_reason(page.retry_reason)
-                if cursor is CheckpointState.COMPLETE and not gap and not retry:
-                    low_water = high_water
-                if gap is None and len(window) < len(page.occurrences):
-                    # Occurrences older than the re-read window were dropped unseen.
-                    gap = "late_occurrence"
-                if gap is None and oversized:
-                    gap = "oversized_occurrence"
                 self._put_delivery_doc(
                     session,
                     workspace,
@@ -1224,49 +1375,36 @@ class SqlAlchemyBetaFactoryStore:
                     now,
                     replace(
                         backlog.with_open_change(current.id, len(pending)),
-                        # The connection registers only with an accepted page.
+                        # The connection registers only with an accepted occurrence.
                         project_by_connection={
                             **backlog.project_by_connection,
                             current.id: project,
                         },
                     ),
                 )
-                self._put_delivery_doc(
+                return settle(
                     session,
-                    workspace,
-                    project,
-                    "watcher_checkpoint",
-                    rule_key,
-                    now,
-                    replace(
-                        checkpoint,
-                        cursor=None if isinstance(cursor, CheckpointState) else cursor,
-                        complete=cursor is CheckpointState.COMPLETE,
-                        low_water=low_water,
-                        high_water=high_water,
-                        coverage_gap=gap,
-                        retry_reason=retry,
-                        authority_digest=authority,
+                    _Acceptance(
+                        workspace,
+                        now,
+                        current,
+                        chosen,
+                        keys,
+                        fresh,
+                        pending,
+                        oversized,
+                        stored_payloads,
                     ),
                 )
-                return AcceptPageResult(
-                    len(pending),
-                    len(window) - len(fresh),
-                    len(page.occurrences) - len(window) + oversized,
-                    new_cursor=cursor,
-                    coverage_gap=gap,
-                    retry_reason=retry,
-                )
-
             except BetaCapError as error:
                 if error.limit == "pending_delivery":
-                    raise _DeliveryBacklogFull(previous) from error
+                    raise _DeliveryBacklogFull from error
                 raise
 
         try:
-            return self._write_delivery("accept_connection_page", write)
-        except _DeliveryBacklogFull as full:
-            return AcceptPageResult(backlog_full=True, new_cursor=full.cursor)
+            return self._write_delivery(operation, write)
+        except _DeliveryBacklogFull:
+            return "backlog_full"
 
     def transition_delivery(
         self,

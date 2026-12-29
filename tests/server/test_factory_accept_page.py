@@ -23,6 +23,7 @@ from omnigent.factory.beta.acceptance import (
     OVERLAP_SECONDS,
     PAGE_OCCURRENCE_LIMIT,
     PROJECT_BACKLOG_LIMIT,
+    AcceptForwardedResult,
     DeliveryBacklog,
     DeliveryReason,
     PendingDelivery,
@@ -147,8 +148,18 @@ def test_replay_and_restricted_payload(ready: Any) -> None:
     }
 
 
-@pytest.mark.parametrize("fence", ["task", "missing", "paused", "source_scope", "account_ref"])
-def test_stale_watcher_writes_nothing(ready: Any, fence: str) -> None:
+@pytest.mark.parametrize(
+    ("fence", "entry"),
+    [
+        *[
+            (fence, "page")
+            for fence in ("task", "missing", "paused", "source_scope", "account_ref")
+        ],
+        # A forward shares the page's fences; the task fence shows it maps a stale watcher.
+        ("task", "forwarded"),
+    ],
+)
+def test_stale_watcher_writes_nothing(ready: Any, fence: str, entry: str) -> None:
     beta, _, rule = ready
     if fence == "missing":
         rule = replace(rule, id=uuid.uuid4().hex)
@@ -165,15 +176,56 @@ def test_stale_watcher_writes_nothing(ready: Any, fence: str) -> None:
         _write_rule(beta, rule, account_ref=account)
     task = "stale" if fence == "task" else rule.manager_task_id
     with recorded_statements(engines=[beta._engine]) as statements:
-        result = beta.accept_page(rule, task, PageResult((occurrence(),)))
-    assert result.stale
-    assert result.accepted == result.duplicate == result.dropped == 0
+        if entry == "forwarded":
+            assert beta.accept_forwarded(rule, task, occurrence()) == AcceptForwardedResult(
+                stale=True
+            )
+        else:
+            result = beta.accept_page(rule, task, PageResult((occurrence(),)))
+            assert result.stale
+            assert result.accepted == result.duplicate == result.dropped == 0
     assert not any(
         sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements
     )
     assert checkpoint(beta, rule) is None
     assert receipts(beta, rule) == []
     assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") is None
+
+
+def test_a_forwarded_occurrence_shares_a_page_receipt(ready: Any) -> None:
+    """An identical canonical occurrence is one receipt whether a forward or a page accepts
+    it, and a pending receipt comes back for its retry."""
+    beta, _, rule = ready
+    item = occurrence(RESTRICTED)
+    first = beta.accept_forwarded(rule, rule.manager_task_id, item)
+    assert first.receipt is not None and first.receipt.state == "pending"
+    assert first.receipt.dedup_key == delivery_key(rule, item)
+    assert RESTRICTED not in repr(first)
+    assert checkpoint(beta, rule) is None
+    assert beta.accept_forwarded(rule, rule.manager_task_id, item) == first
+    assert beta.accept_page(rule, rule.manager_task_id, PageResult((item,))).duplicate == 1
+    assert len(receipts(beta, rule)) == 1
+    assert_backlog_matches_receipts(beta, rule)
+    paged = occurrence("paged")
+    assert beta.accept_page(rule, rule.manager_task_id, PageResult((paged,))).accepted == 1
+    assert beta.accept_forwarded(rule, rule.manager_task_id, paged).receipt is not None
+    key = first.receipt.dedup_key
+    assert beta.transition_delivery(rule.project_id, key, "pending", "delivered").changed
+    done = AcceptForwardedResult(duplicate=True)
+    assert beta.accept_forwarded(rule, rule.manager_task_id, item) == done
+    assert len(receipts(beta, rule)) == 2
+    assert_backlog_matches_receipts(beta, rule)
+
+
+def test_a_receipt_pending_under_another_authority_is_not_returned(ready: Any) -> None:
+    beta, _, rule = ready
+    item = occurrence()
+    assert beta.accept_forwarded(rule, rule.manager_task_id, item).receipt is not None
+    _write_rule(beta, rule, source_scope={"project": "OTHER"})
+    changed = replace(rule, source_scope={"project": "OTHER"})
+    done = AcceptForwardedResult(duplicate=True)
+    assert beta.accept_forwarded(changed, rule.manager_task_id, item) == done
+    assert len(receipts(beta, rule)) == 1
 
 
 @pytest.mark.parametrize("database_error", [OperationalError, StatementError])
@@ -306,11 +358,16 @@ def test_backlog_refusal_rolls_back_entire_page(ready: Any, limit: str) -> None:
     assert checkpoint(beta, rule) == before
     assert receipts(beta, rule) == []
     assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
+    refused = AcceptForwardedResult(backlog_full=True)
     if limit == "registry":
+        assert beta.accept_forwarded(rule, rule.manager_task_id, occurrence("one")) == refused
+        assert receipts(beta, rule) == []
         return
     assert beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence(),))).accepted == 1
     full = beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("extra"),)))
     assert full.backlog_full
+    assert beta.accept_forwarded(rule, rule.manager_task_id, occurrence("extra")) == refused
+    assert len(receipts(beta, rule)) == 1
     assert beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence(),))).duplicate == 1
 
 
@@ -333,7 +390,8 @@ def test_gate_performs_no_database_work(ready: Any, db_uri: str) -> None:
     closed = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: False)
     with recorded_statements(engines=[beta._engine]) as statements:
         result = closed.accept_page(rule, rule.manager_task_id, PageResult((occurrence(),)))
-    assert result.gated
+        forwarded = closed.accept_forwarded(rule, rule.manager_task_id, occurrence())
+    assert result.gated and forwarded.gated
     with recorded_statements(engines=[beta._engine]) as extra_statements:
         assert closed.transition_delivery(
             rule.project_id, "0" * 64, "pending", "delivered", None
@@ -1290,6 +1348,9 @@ def test_oversized_occurrence_is_dropped_as_a_coverage_gap(ready: Any) -> None:
     assert RESTRICTED not in repr(result)
     assert [doc.payload["item_id"] for doc in receipts(beta, rule)] == ["first"]
     assert checkpoint(beta, rule).payload["coverage_gap"] == "oversized_occurrence"
+    forwarded = beta.accept_forwarded(rule, rule.manager_task_id, long_item)
+    assert forwarded == AcceptForwardedResult(dropped=True)
+    assert [doc.payload["item_id"] for doc in receipts(beta, rule)] == ["first"]
     assert_backlog_matches_receipts(beta, rule)
 
 

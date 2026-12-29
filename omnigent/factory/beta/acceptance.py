@@ -254,6 +254,24 @@ class AcceptPageResult:
 
 
 @dataclass(frozen=True)
+class AcceptForwardedResult:
+    """One forwarded occurrence's acceptance.
+
+    :param receipt: Its pending receipt, to deliver: a new one, or one still pending from
+        an earlier forward of the same occurrence.
+    :param duplicate: It already has a receipt that isn't pending.
+    :param dropped: It is too large for a receipt.
+    """
+
+    receipt: PendingDelivery | None = field(default=None, repr=False)
+    duplicate: bool = False
+    dropped: bool = False
+    stale: bool = False
+    backlog_full: bool = False
+    gated: bool = False
+
+
+@dataclass(frozen=True)
 class TransitionDeliveryResult:
     changed: bool = False
     mismatch: bool = False
