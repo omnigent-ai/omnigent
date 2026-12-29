@@ -72,6 +72,7 @@ class _RecordingStore:
         self.touches: list[list[str]] = []
         self.clears: list[tuple[str, int | None]] = []
         self.labels: dict[str, dict[str, str]] = {}
+        self.label_reads: list[tuple[str, ...]] = []
         self.children: dict[str, list[str]] = {}
         # Stored pending counts by session, kept current by count writes.
         self.child_pending: dict[str, int] = {}
@@ -83,6 +84,11 @@ class _RecordingStore:
 
     def get_conversation(self, conversation_id: str) -> SimpleNamespace:
         return SimpleNamespace(labels=self.labels.get(conversation_id, {}))
+
+    def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]:
+        self.label_reads.append(keys)
+        labels = self.labels.get(conversation_id, {})
+        return {key: labels[key] for key in keys if key in labels}
 
     def list_child_conversation_ids_page(
         self, parent_conversation_id: str, *, limit: int = 128
@@ -893,6 +899,10 @@ def test_scheduled_run_completion_idle_transitions_to_succeeded(legacy_run: bool
         # A report from an earlier run of a continued session doesn't fail this one.
         ("run_0 blocked Old reason", ("succeeded", None, None)),
         (None, ("succeeded", None, None)),
+        # A reason the report route would refuse is never trusted from the label.
+        ("run_1 failed  ", ("succeeded", None, None)),
+        ("run_1 failed two\nlines", ("succeeded", None, None)),
+        ("run_1 failed " + "x" * 201, ("succeeded", None, None)),
     ],
 )
 def test_a_run_its_agent_reported_ends_as_failed_with_the_reason(
@@ -911,6 +921,7 @@ def test_a_run_its_agent_reported_ends_as_failed_with_the_reason(
     finally:
         session_live_state.configure(None)
     assert sched.update_calls == [("run_1", *expected)]
+    assert conversations.label_reads == [(SCHEDULED_TASK_OUTCOME_LABEL_KEY,)]
 
 
 @pytest.mark.parametrize(

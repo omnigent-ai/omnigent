@@ -193,6 +193,7 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_OUTCOME_LABEL_KEY,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
@@ -4520,6 +4521,13 @@ def create_scheduled_tasks_router(
                 )
         return {"timer_id": task.id, "status": "cancelled"}
 
+    def _continues_session(run: ScheduledTaskRun, conv: Conversation) -> bool:
+        """Whether *run* sent its prompt into a session an earlier run created."""
+        if conv.labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY) == run.id:
+            return False
+        task = store.get(run.scheduled_task_id)
+        return task is not None and task.continues_session
+
     # Called by the runner's sys_scheduled_run_report tool.
     @timers.post("/sessions/{session_id}/scheduled-run-outcome", include_in_schema=False)
     async def report_scheduled_run_outcome(
@@ -4528,14 +4536,28 @@ def create_scheduled_tasks_router(
         """Record the outcome the session's running scheduled run reports.
 
         The run's end then saves it as failed with this reason, so it shows in the Inbox.
+        Reports aren't supported for a run that continues a session: that run ends
+        when its prompt is delivered, before its agent can report.
 
         :returns: ``{"recorded": true, "run_id": ...}``, or ``{"recorded": false,
-            "reason": "no_running_run"}`` outside a scheduled run.
+            "reason": ...}`` with ``"continued_session_not_supported"`` for such a
+            run, else ``"no_running_run"`` outside a scheduled run.
         """
-        _, conv = await _timer_session(request, session_id, label_keys=())
+        label_keys = (SCHEDULED_TASK_RUN_LABEL_KEY, SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY)
+        _, conv = await _timer_session(request, session_id, label_keys=label_keys)
+        unsupported = {"recorded": False, "reason": "continued_session_not_supported"}
         run = await asyncio.to_thread(store.get_running_run_by_conversation, conv.id)
         if run is None:
+            # The run the session last served may have ended at its prompt's delivery.
+            last_run_id = conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
+            last_run = await asyncio.to_thread(store.get_run, last_run_id) if last_run_id else None
+            if last_run is not None and await asyncio.to_thread(
+                _continues_session, last_run, conv
+            ):
+                return unsupported
             return {"recorded": False, "reason": "no_running_run"}
+        if await asyncio.to_thread(_continues_session, run, conv):
+            return unsupported
         value = encode_agent_reported_outcome(run.id, body.outcome, body.reason.strip())
         await asyncio.to_thread(
             conversation_store.set_labels, conv.id, {SCHEDULED_TASK_OUTCOME_LABEL_KEY: value}

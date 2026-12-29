@@ -67,9 +67,11 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_OUTCOME_LABEL_KEY,
     SCHEDULED_TASK_POLICIES_CLEARED,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -8469,6 +8471,58 @@ async def test_a_run_its_agent_reports_shows_in_the_inbox_with_its_reason(auth_c
     assert [(item["run_id"], item["reason"]) for item in inbox.json()["data"]] == [
         (run_id, body["reason"])
     ]
+
+
+@pytest.mark.parametrize(
+    ("run_status", "created_the_session", "expected"),
+    [
+        # The run sent its prompt into the session an earlier run created.
+        ("running", False, {"recorded": False, "reason": "continued_session_not_supported"}),
+        ("succeeded", False, {"recorded": False, "reason": "continued_session_not_supported"}),
+        # The run that created the session ends with its turn, like any new session's.
+        ("running", True, {"recorded": True}),
+        ("succeeded", True, {"recorded": False, "reason": "no_running_run"}),
+    ],
+)
+async def test_a_run_that_continues_a_session_cannot_report_its_outcome(
+    auth_client, db_uri, run_status: str, created_the_session: bool, expected: dict[str, object]
+):
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    task_id = created.json()["id"]
+    session_id = _owned_session(db_uri)
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    store.update(task_id, session_mode="continue", session_id=session_id)
+    run_id = uuid.uuid4().hex
+    store.create_run(
+        run_id=run_id,
+        scheduled_task_id=task_id,
+        status=run_status,
+        scheduled_at=100,
+        conversation_id=session_id,
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    initial_run_id = run_id if created_the_session else uuid.uuid4().hex
+    conversations.set_labels(
+        session_id,
+        {
+            SCHEDULED_TASK_RUN_LABEL_KEY: run_id,
+            SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: initial_run_id,
+        },
+    )
+
+    response = await auth_client.post(
+        f"/v1/sessions/{session_id}/scheduled-run-outcome",
+        json={"outcome": "failed", "reason": "The build broke"},
+        headers=_headers(),
+    )
+
+    assert response.json() == (
+        {**expected, "run_id": run_id} if expected["recorded"] else expected
+    )
+    labels = conversations.get_labels(session_id, (SCHEDULED_TASK_OUTCOME_LABEL_KEY,))
+    assert bool(labels) is expected["recorded"]
 
 
 async def test_automation_inbox_owner_scope_and_cursor(auth_client, db_uri):

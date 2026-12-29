@@ -288,4 +288,12 @@ def agent_reported_failure(value: str | None, run_id: str) -> tuple[str, str] | 
     parts = (value or "").split(" ", 2)
     if len(parts) != 3 or parts[0] != run_id or parts[1] not in AGENT_REPORTED_ERROR_CODES:
         return None
-    return AGENT_REPORTED_ERROR_CODES[parts[1]], parts[2]
+    reason = parts[2]
+    if (
+        not reason.strip()
+        or len(reason) > AGENT_REPORTED_REASON_MAX_CHARS
+        or "\r" in reason
+        or "\n" in reason
+    ):
+        return None
+    return AGENT_REPORTED_ERROR_CODES[parts[1]], reason

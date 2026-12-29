@@ -5108,6 +5108,7 @@ _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_space_comment_list",
     "mcp__omnigent__sys_space_revision_get",
     "mcp__omnigent__sys_session_rename",
+    "mcp__omnigent__sys_scheduled_run_report",
     "mcp__omnigent__sys_session_link_pr",
     "mcp__omnigent__sys_project_update",
     "mcp__omnigent__sys_trigger_subscription_update",

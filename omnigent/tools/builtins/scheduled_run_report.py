@@ -25,7 +25,9 @@ class SysScheduledRunReportTool(Tool):
             "as access or a missing input) or failed. When the turn ends, the run is "
             "saved as failed with your one-line reason, so the owner sees it in the "
             "Automations inbox. The last report in the run wins. Outside a scheduled "
-            "run it records nothing (returns no_running_run)."
+            "run it records nothing (returns no_running_run). Reports aren't supported "
+            "for a run that continues an existing session, because that run ends when "
+            "its prompt is delivered (returns continued_session_not_supported)."
         )
 
     def get_schema(self) -> dict[str, Any]:

@@ -451,12 +451,8 @@ def _agent_reported_failure(conversation_id: str, run_id: str) -> tuple[str, str
     conversations = _store
     if conversations is None:
         return None
-    conversation = conversations.get_conversation(conversation_id)
-    if conversation is None:
-        return None
-    return agent_reported_failure(
-        conversation.labels.get(SCHEDULED_TASK_OUTCOME_LABEL_KEY), run_id
-    )
+    labels = conversations.get_labels(conversation_id, (SCHEDULED_TASK_OUTCOME_LABEL_KEY,))
+    return agent_reported_failure(labels.get(SCHEDULED_TASK_OUTCOME_LABEL_KEY), run_id)
 
 
 def _agent_worked_on_run(conversation_id: str, run_id: str) -> bool:

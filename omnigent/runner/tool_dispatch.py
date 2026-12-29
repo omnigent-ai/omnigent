@@ -86,6 +86,7 @@ from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import AGENT_DOWNLOAD_TOOL_HEADER, ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
+    _is_unrouted,
     execute_journal_tool,
     read_server_info_response,
     server_session_triggers_enabled,
@@ -8853,6 +8854,9 @@ async def _report_scheduled_run_via_rest(
         )
     except httpx.HTTPError as exc:
         return json.dumps({"error": f"{tool} failed: {exc}"})
+    # A server older than the route answers as it does for any unknown path.
+    if _is_unrouted(response):
+        return json.dumps({"recorded": False, "reason": "server_unsupported"})
     if response.status_code >= 400:
         return json.dumps(
             {"error": f"{tool} returned {response.status_code}", "detail": response.text[:200]}
