@@ -74,7 +74,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
 )
 
 if TYPE_CHECKING:
-    from omnigent.entities import Project, ScheduledTask
+    from omnigent.entities import Conversation, Project, ScheduledTask
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.permission_store import PermissionStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -217,21 +217,29 @@ def _observed_health(
     payload: dict[str, Any],
     task: ScheduledTask | None,
     lead_started: Callable[[], bool],
+    read: list[Conversation] | None = None,
 ) -> WatcherHealth:
-    """Read an owned watcher's grants and session, then judge it against *payload*."""
+    """Read an owned watcher's grants and session, then judge it against *payload*. The
+    session read is added to *read*, if given."""
     built = watcher_configuration(target, payload)
     conversations, permissions = factory.conversation_store, factory.slack_manager_permissions
     check = factory.slack_manager_session_problem
+
+    def session(session_id: str) -> Conversation | None:
+        keys = watcher_session_label_keys()
+        found = (
+            conversations.get_conversation(session_id, label_keys=keys) if conversations else None
+        )
+        if read is not None and found is not None:
+            read.append(found)
+        return found
+
     return observed_watcher_health(
         target_provider(target),
         payload,
         task,
         target=target,
-        session=lambda session_id: (
-            conversations.get_conversation(session_id, label_keys=watcher_session_label_keys())
-            if conversations
-            else None
-        ),
+        session=session,
         session_grants=lambda source: (
             permissions.list_direct_for_session(source.id, limit=2) if permissions else None
         ),
@@ -243,7 +251,11 @@ def _observed_health(
 
 
 def _binding_problem(
-    factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any], target: WatcherTarget
+    factory: FactoryRuntime,
+    task: ScheduledTask,
+    payload: dict[str, Any],
+    target: WatcherTarget,
+    read: list[Conversation] | None = None,
 ) -> str | None:
     provider = target_provider(target)
     if not is_current_watcher(provider, payload, task):
@@ -254,7 +266,7 @@ def _binding_problem(
     # Firing doesn't wait for the Lead, so its check is skipped. Every caller handles a held
     # marker itself, so judge the watcher without it.
     unmarked = {**payload, "manager_operation": None}
-    health = _observed_health(factory, target, unmarked, task, lambda: True)
+    health = _observed_health(factory, target, unmarked, task, lambda: True, read)
     if health.state == "starting":
         # A failed start's session is capped by the fire's own read of its attempts.
         return _first_start_refusal(factory, task, provider) if task.session_id is None else None
@@ -308,9 +320,10 @@ def pause_unbound_manager(
             generated = is_current_watcher(provider, binding, task)
             if generated and binding.get("manager_operation") is not None:
                 return f"The {label} is being changed; polling is held."
-            problem = _binding_problem(factory, task, binding, target)
+            read: list[Conversation] = []
+            problem = _binding_problem(factory, task, binding, target, read)
             if problem is None:
-                return None
+                return _busy_refusal(task, read)
             # Settings already applies Pause. A stale read must not undo a newer Resume.
             if not generated or binding.get("desired_state", "active") == "active":
 
@@ -341,6 +354,15 @@ def pause_unbound_manager(
 
     _pause_unbound_task(tasks, task, target)
     return reason
+
+
+def _busy_refusal(task: ScheduledTask, read: list[Conversation]) -> str | None:
+    """A skip-mode watcher's run, such as Run now, is skipped while its session still works."""
+    from omnigent.server.scheduled.fire import _session_is_busy
+
+    if task.overlap_mode == "skip" and any(_session_is_busy(found.id, found) for found in read):
+        return "This watcher's last run is still going; this run was skipped."
+    return None
 
 
 def _pause_unbound_task(
