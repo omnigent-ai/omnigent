@@ -788,6 +788,147 @@ def test_reconnect_with_rotated_host_id_repoints_bound_conversations(
     )
 
 
+def _scheduled_task_store(db_uri: str) -> Any:
+    """A scheduled-task store over the test database that accepts host pins."""
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+        SqlAlchemyScheduledTaskStore,
+    )
+
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)
+    return tasks
+
+
+def _create_pinned_task(
+    tasks: Any, user_id: str | None, host_id: str, *, task_id: str | None = None, **fields: Any
+) -> str:
+    """Create a daily task owned by *user_id* and pinned to *host_id*; returns its id."""
+    fields.setdefault("rrule", "FREQ=DAILY;BYHOUR=9;BYMINUTE=0")
+    task = tasks.create(
+        scheduled_task_id=task_id or uuid.uuid4().hex,
+        name="Nightly triage",
+        prompt="Triage the inbox",
+        user_id=user_id,
+        agent_id=uuid.uuid4().hex,
+        timezone="UTC",
+        host_id=host_id,
+        **fields,
+    )
+    return task.id
+
+
+def test_reconnect_with_rotated_host_id_repoints_pinned_scheduled_tasks(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """A machine that lost its identity file keeps its automations and timers on reconnect."""
+    from omnigent.server.scheduled.fire import _require_pinned_host
+    from omnigent.server.scheduled.schedule import timer_rule
+
+    old_host_id, new_host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    conversation = SqlAlchemyConversationStore(db_uri).create_conversation(
+        host_id=old_host_id, workspace="/work/proj"
+    )
+    tasks = _scheduled_task_store(db_uri)
+
+    def pinned(user_id: str | None, **fields: Any) -> str:
+        return _create_pinned_task(tasks, user_id, old_host_id, **fields)
+
+    automation = pinned(owner)
+    ownerless = pinned(None)
+    first_run_at = now_epoch() + 600
+    timer = pinned(
+        owner,
+        rrule=timer_rule(600, repeat=True),
+        session_mode="continue",
+        session_id=conversation.id,
+        first_run_at=first_run_at,
+        kind="timer",
+        schedule_anchor=first_run_at - 600,
+    )
+    # Another owner's task could never run on this host, so the rotation leaves it alone.
+    foreign = pinned("erin@example.com")
+
+    with serving_features({Feature.ROTATION_MOVES_SCHEDULED_TASKS}):
+        rotated = host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    assert rotated.host_id == new_host_id
+    rebound = SqlAlchemyConversationStore(db_uri).get_conversation(conversation.id)
+    assert rebound is not None and rebound.host_id == new_host_id
+    for task_id in (automation, ownerless, timer):
+        task = tasks.get(task_id)
+        assert task is not None and task.host_id == new_host_id
+        host = _require_pinned_host(
+            host_store.get_host(task.host_id),
+            task.user_id,
+            task.account_generation,
+            task.host_id,
+        )
+        assert host.host_id == new_host_id
+    assert tasks.get(foreign).host_id == old_host_id
+
+
+@pytest.mark.parametrize(("pinned_count", "moved"), [(3, 3), (5, 3)], ids=["at_limit", "over"])
+def test_rotated_host_moves_at_most_its_pin_limit_in_one_bounded_read(
+    host_store: HostStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    pinned_count: int,
+    moved: int,
+) -> None:
+    """A rotation reads its pins once with a LIMIT, moves up to the limit by key, and warns."""
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr("omnigent.stores.host_store.HOST_PINNED_TASK_LIMIT", 3)
+    old_host_id, other_host_id, new_host_id = (uuid.uuid4().hex for _ in range(3))
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    tasks = _scheduled_task_store(db_uri)
+    # Created with the flag off, so the pin limit doesn't stop the host passing it.
+    owned = [_create_pinned_task(tasks, owner, old_host_id) for _ in range(pinned_count)]
+    elsewhere = _create_pinned_task(tasks, owner, other_host_id)
+
+    with (
+        serving_features({Feature.ROTATION_MOVES_SCHEDULED_TASKS}),
+        recorded_statements(engines=[host_store._engine]) as statements,
+    ):
+        host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    owned_hosts = [tasks.get(task_id).host_id for task_id in owned]
+    assert owned_hosts.count(new_host_id) == moved
+    assert owned_hosts.count(old_host_id) == pinned_count - moved
+    assert tasks.get(elsewhere).host_id == other_host_id
+    task_statements = [sql for sql in statements if "scheduled_tasks" in sql]
+    [read] = [sql for sql in task_statements if sql.lstrip().startswith("SELECT")]
+    assert "LIMIT" in read and "scheduled_tasks.host_id =" in read
+    [write] = [sql for sql in task_statements if sql.lstrip().startswith("UPDATE")]
+    assert re.search(r"scheduled_tasks\.id IN", write)
+    warned = [record for record in caplog.records if "stay on the old host id" in record.message]
+    assert bool(warned) is (pinned_count > moved)
+
+
+def test_rotation_with_the_flag_off_leaves_pinned_tasks_and_reads_none(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """With the rotation flag off, a rotation neither reads nor moves scheduled tasks."""
+    from tests._helpers.statements import recorded_statements
+
+    old_host_id, new_host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    tasks = _scheduled_task_store(db_uri)
+    pinned = [_create_pinned_task(tasks, user_id, old_host_id) for user_id in (owner, None)]
+
+    with recorded_statements(engines=[host_store._engine]) as statements:
+        rotated = host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    assert rotated.host_id == new_host_id
+    assert [tasks.get(task_id).host_id for task_id in pinned] == [old_host_id, old_host_id]
+    assert not [sql for sql in statements if "scheduled_tasks" in sql]
+
+
 def test_reown_host_id_across_owner_change_preserves_conversation_binding(
     host_store: HostStore,
     db_uri: str,
@@ -1231,6 +1372,23 @@ def test_owner_host_probe_counts_deleted_rows_in_its_bounded_window(
             .values(deleted_at=now_epoch())
         )
     assert host_store.owner_may_have_online_host("alice@example.com") is expected
+
+
+@pytest.mark.parametrize("user_hosts_only", [False, True])
+def test_owner_host_probe_can_leave_out_managed_sandboxes(
+    host_store: HostStore, db_uri: str, user_hosts_only: bool
+) -> None:
+    """A live sandbox is one of the owner's hosts unless only user hosts are asked for."""
+    host_id = uuid.uuid4().hex
+    host_store.upsert_on_connect(host_id, "sandbox", "alice@example.com")
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlHost)
+            .where(SqlHost.workspace_id == current_workspace_id(), SqlHost.host_id == host_id)
+            .values(sandbox_provider="modal")
+        )
+    probe = host_store.owner_may_have_online_host
+    assert probe("alice@example.com", user_hosts_only=user_hosts_only) is not user_hosts_only
 
 
 def test_is_online_true_for_fresh_online_host(host_store: HostStore) -> None:
