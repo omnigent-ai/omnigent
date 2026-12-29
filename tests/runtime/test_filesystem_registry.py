@@ -2894,11 +2894,13 @@ def test_a_modified_submodule_is_not_a_missing_baseline(
 def test_session_backed_reader_reports_unavailable_submodule_baseline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Session-backed readers go through the sandbox helper, which runs only these three commands.
+    # Session-backed readers go through the sandbox helper, which runs only these commands.
     repo = _modified_submodule_repo(tmp_path, monkeypatch)
+    commands: list[str] = []
 
     def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
-        assert argv[0] in {"status", "diff", "show"}, argv
+        assert argv[0] in {"status", "diff", "show", "ls-tree", "cat-file"}, argv
+        commands.append(argv[0])
         return subprocess.run(
             ["git", *argv],
             cwd=cwd,
@@ -2911,6 +2913,8 @@ def test_session_backed_reader_reports_unavailable_submodule_baseline(
 
     with pytest.raises(GitStatusUnavailable, match="could not read the HEAD baseline"):
         registry.get_baseline("sub")
+    # The listing classifies the gitlink; no blob read follows.
+    assert commands == ["ls-tree"]
 
 
 @pytest.mark.parametrize("edit", ["tracked", "untracked", "staged"])
