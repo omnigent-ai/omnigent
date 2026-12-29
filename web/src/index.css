@@ -3363,6 +3363,15 @@ body {
   }
 }
 
+/* A newly delivered final answer reserves its space while the worked heading settles. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-answer-waiting],
+  [data-role="assistant"]:has([data-answer-waiting], [data-answer-streaming])
+    [data-assistant-actions] {
+    visibility: hidden;
+  }
+}
+
 .new-project-working-directory-content {
   overflow: hidden;
 }

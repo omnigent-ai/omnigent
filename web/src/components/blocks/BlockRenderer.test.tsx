@@ -1002,6 +1002,173 @@ describe("BlockRenderer dispatch", () => {
       expect(screen.getByText("Called 1 tool")).toBeDefined();
     });
 
+    function recordAnswerFades() {
+      const previousAnimate = Object.getOwnPropertyDescriptor(Element.prototype, "animate");
+      const fades: { node: Element; delay: number }[] = [];
+      Object.defineProperty(Element.prototype, "animate", {
+        configurable: true,
+        value(this: Element, _frames: unknown, options: KeyframeAnimationOptions) {
+          fades.push({ node: this, delay: options.delay ?? 0 });
+          return { cancel: () => {} };
+        },
+      });
+      onTestFinished(() => {
+        if (previousAnimate) Object.defineProperty(Element.prototype, "animate", previousAnimate);
+        else Reflect.deleteProperty(Element.prototype, "animate");
+      });
+      return fades;
+    }
+
+    it("reveals a new final answer below Worked, then its actions, without replaying it", () => {
+      const fades = recordAnswerFades();
+      const commentary: RenderItem = {
+        kind: "text",
+        itemId: "intro",
+        final: true,
+        phase: "commentary",
+        text: "I'll check.",
+      };
+      const trace = [commentary, tool(1, "Bash")];
+      const answer: RenderItem = {
+        kind: "text",
+        itemId: "answer",
+        final: true,
+        phase: "final_answer",
+        text: "Summary with **emphasis**.\n\n- First\n- Second\n- Third",
+      };
+      const view = (items: RenderItem[], status: "running" | "idle") => (
+        <div data-role="assistant">
+          <div>
+            <BlockRenderer items={items} sessionStatus={status} workedForS={9} />
+          </div>
+          <div data-assistant-actions="">
+            <button type="button">Copy</button>
+          </div>
+        </div>
+      );
+      const { rerender, unmount } = render(view(trace, "running"));
+      expect(screen.getByText("I'll check.")).toBeVisible();
+      expect(fades).toHaveLength(0);
+      rerender(view([...trace, answer], "running"));
+      const heading = screen.getByRole("button", { name: "Worked for 9s" });
+      expect(fades.map(({ node }) => node.tagName)).toEqual([
+        "BUTTON",
+        "P",
+        "LI",
+        "LI",
+        "LI",
+        "BUTTON",
+      ]);
+      expect(fades[0]!.node).toBe(heading);
+      expect(fades[0]!.delay).toBe(0);
+      expect(fades[1]!.delay).toBeGreaterThan(0);
+      expect(fades[4]!.delay - fades[1]!.delay).toBeCloseTo(240);
+      expect(fades[5]!.node).toBe(screen.getByRole("button", { name: "Copy" }));
+      expect(fades[5]!.delay - fades[4]!.delay).toBeCloseTo(140);
+      const paragraph = screen.getByText("emphasis").closest("p");
+      rerender(view([...trace, answer], "idle"));
+      expect(screen.getByText("emphasis").closest("p")).toBe(paragraph);
+      expect(fades).toHaveLength(6);
+      unmount();
+      render(view([...trace, answer], "idle"));
+      expect(fades).toHaveLength(6);
+    });
+
+    it("fades only new paragraphs when the final label arrives mid-stream", async () => {
+      const fades = recordAnswerFades();
+      const answer: Extract<RenderItem, { kind: "text" }> = {
+        kind: "text",
+        itemId: "answer",
+        streamKey: "text#1",
+        final: false,
+        text: "First.",
+      };
+      const view = (text: typeof answer) => (
+        <div data-role="assistant">
+          <div>
+            <BlockRenderer items={[tool(1), text]} sessionStatus="running" />
+          </div>
+          <div data-assistant-actions="">
+            <button type="button">Copy</button>
+          </div>
+        </div>
+      );
+      const { rerender } = render(view(answer));
+      const first = screen.getByText("First.");
+      const marked = { ...answer, phase: "final_answer" } as const;
+      rerender(view(marked));
+      expect(screen.getByRole("button", { name: "Worked" })).toBeVisible();
+      expect(fades.map(({ node }) => node.tagName)).toEqual(["BUTTON"]);
+      rerender(view({ ...marked, text: "First.\n\nSecond." }));
+      const second = await screen.findByText("Second.");
+      await waitFor(() => expect(fades.map(({ node }) => node)).toContain(second));
+      expect(fades.find(({ node }) => node === second)?.delay).toBe(0);
+      expect(fades.some(({ node }) => node === first)).toBe(false);
+      const actions = screen.getByText("Copy");
+      expect(fades.some(({ node }) => node === actions)).toBe(false);
+      rerender(view({ ...marked, text: "First.\n\nSecond.", final: true }));
+      await waitFor(() => expect(fades.at(-1)?.node).toBe(actions));
+    });
+
+    it("shows the final answer immediately with reduced motion", () => {
+      const fades = recordAnswerFades();
+      const original = window.matchMedia.bind(window);
+      const preference = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+        ...original(query),
+        matches: query === "(prefers-reduced-motion: reduce)",
+      }));
+      onTestFinished(() => preference.mockRestore());
+      const trace = [tool(1)];
+      const { rerender } = render(<BlockRenderer items={trace} sessionStatus="running" />);
+      rerender(
+        <BlockRenderer
+          items={[
+            ...trace,
+            {
+              kind: "text",
+              itemId: "answer",
+              final: true,
+              phase: "final_answer",
+              text: "Found it.",
+            },
+          ]}
+          sessionStatus="idle"
+        />,
+      );
+      expect(screen.getByRole("button", { name: "Worked" })).toBeVisible();
+      expect(screen.getByText("Found it.")).toBeVisible();
+      expect(fades).toHaveLength(0);
+    });
+
+    it("stages a newly completed unlabelled answer but keeps already streamed text visible", async () => {
+      const calls = [tool(1, "Bash")];
+      const answer: RenderItem = {
+        kind: "text",
+        itemId: "answer",
+        final: true,
+        text: "Found it.",
+        streamKey: "text#1",
+      };
+      const view = (items: RenderItem[], status: "running" | "idle") => (
+        <BlockRenderer items={items} sessionStatus={status} />
+      );
+      const { rerender, unmount } = render(view(calls, "running"));
+      rerender(view([...calls, answer], "idle"));
+      const section = screen.getByTestId("assistant-text-section");
+      expect(section).toHaveAttribute("data-answer-waiting");
+      await screen.findByRole("button", { name: "Worked" });
+      expect(section).not.toHaveAttribute("data-answer-waiting");
+      unmount();
+
+      const streamed = render(view([...calls, { ...answer, final: false }], "running"));
+      const paragraph = screen.getByText("Found it.");
+      streamed.rerender(view([...calls, answer], "idle"));
+      expect(screen.getByText("Found it.")).toBe(paragraph);
+      expect(screen.getByTestId("assistant-text-section")).not.toHaveAttribute(
+        "data-answer-waiting",
+      );
+    });
+
     it("folds Codex commentary into one row without the opt-in", () => {
       const items: RenderItem[] = [
         {
