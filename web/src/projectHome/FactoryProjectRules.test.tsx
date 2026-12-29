@@ -390,7 +390,13 @@ it.each([false, true])(
     fireEvent.click(retry);
     expect(await screen.findByRole("combobox", { name: "Loading projects…" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Retry loading projects" })).toBe(retry);
-    expect(retry).toBeDisabled();
+    expect(retry).toHaveAttribute("aria-disabled", "true");
+    expect(retry).not.toBeDisabled();
+    expect(retry).toHaveFocus();
+    await act(async () => {
+      fireEvent.click(retry);
+    });
+    expect(requests).toBe(cached ? 3 : 2);
     expect(retry).toHaveFocus();
     finishRetry({ data: [], next_cursor: null });
     await waitFor(() =>
@@ -435,7 +441,7 @@ it.each(["loading", "failed", "truncated"] as const)(
   },
 );
 
-it("keeps the picker usable during a background shared-project refetch", async () => {
+it("keeps unavailable reader labels stable and the picker usable during a background shared-project refetch", async () => {
   let requests = 0;
   let finishScan!: () => void;
   const pending = new Promise<void>((resolve) => {
@@ -450,17 +456,24 @@ it("keeps the picker usable during a background shared-project refetch", async (
   const { client } = renderRules(
     "rules_section=people",
     LEVEL_MANAGE,
-    { board_readers: [] },
+    { board_readers: ["missing"] },
     true,
     [{ id: "owned", name: "Gamma Board", factory_enabled: true }],
   );
-  fireEvent.click(screen.getByRole("button", { name: "Edit board readers" }));
-  const picker = await screen.findByRole("combobox", { name: "Add a project" });
+  const readers = screen.getByRole("list", { name: "Board readers" });
+  expect(await within(readers).findByText("Unavailable project")).toBeVisible();
   let refresh!: Promise<void>;
   act(() => {
     refresh = client.invalidateQueries({ queryKey: ["factory-board-reader-projects", "shared"] });
   });
   await waitFor(() => expect(requests).toBe(2));
+  expect(within(readers).getByText("Unavailable project")).toBeVisible();
+  expect(within(readers).queryByText("Loading project name…")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Edit board readers" }));
+  const picker = screen.getByRole("combobox", { name: "Add a project" });
+  expect(
+    screen.getByRole("button", { name: "Remove Unavailable project (missing)" }),
+  ).toBeEnabled();
   expect(picker).toBeEnabled();
   expect(picker).toHaveAccessibleName("Add a project");
   expect(screen.queryByRole("combobox", { name: "Loading projects…" })).toBeNull();

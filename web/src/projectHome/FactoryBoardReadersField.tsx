@@ -72,10 +72,10 @@ export function FactoryBoardReadersField({
 
   const name = (id: string) =>
     projects.find((project) => project.id === id)?.name ??
-    (shared.isFetching
-      ? "Loading project name…"
-      : shared.isSuccess && !shared.data.truncated
-        ? "Unavailable project"
+    (shared.isSuccess && !shared.data.truncated && !retryingProjects
+      ? "Unavailable project"
+      : shared.isFetching
+        ? "Loading project name…"
         : `${id} (name not loaded)`);
   const unavailable = (id: string) => !projects.some((project) => project.id === id);
   const description = (id: string) =>
@@ -206,8 +206,10 @@ export function FactoryBoardReadersField({
           <Button
             size="sm"
             variant="outline"
-            disabled={shared.isFetching}
+            aria-disabled={shared.isFetching || retryingProjects}
+            className="aria-disabled:cursor-default aria-disabled:opacity-50"
             onClick={() => {
+              if (shared.isFetching || retryingProjects) return;
               setRetryingProjects(true);
               void shared.refetch().finally(() => setRetryingProjects(false));
             }}
