@@ -17,4 +17,3 @@ def _clear_probe_caches() -> None:
     """
     harness_install._LOGIN_PROBE_CACHE.clear()
     harness_install._VERSION_PROBE_CACHE.clear()
-    harness_install._LAST_VERSION_PROBE.clear()

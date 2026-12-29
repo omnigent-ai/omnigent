@@ -2238,27 +2238,25 @@ def test_harness_cli_unusable_reason_names_an_outdated_version(
 ) -> None:
     """An outdated CLI is named with its version and the supported range, from one probe.
 
-    Once that probe's outcome expires, the CLI isn't blamed until it's probed again.
+    Only the launch that probed it is handed that outcome: neither a reason asked
+    for outside it nor a later launch that didn't probe the CLI is.
     """
     spec = _claude_on_path(tmp_path, monkeypatch)
     probes: list[list[str]] = []
     monkeypatch.setattr(hi, "run_isolated", _version_probe("0.0.1 (Claude Code)\n", probes))
-    now = 100.0
-    monkeypatch.setattr(hi, "time", SimpleNamespace(monotonic=lambda: now))
 
     # The launch preflight refuses the CLI, and the reason comes from its probe.
-    assert hi.missing_harness_cli("claude-native", hi.READINESS_CLI_PROBE_TIMEOUT_S) is spec
-    reason = hi.harness_cli_unusable_reason("claude-native")
+    with hi.launch_probe_scope():
+        assert hi.missing_harness_cli("claude-native", hi.READINESS_CLI_PROBE_TIMEOUT_S) is spec
+        reason = hi.harness_cli_unusable_reason("claude-native")
+    outside_reason = hi.harness_cli_unusable_reason("claude-native")
+    with hi.launch_probe_scope():
+        later_reason = hi.harness_cli_unusable_reason("claude-native")
 
     assert reason == f"claude 0.0.1 is outside the supported range >={spec.min_version}"
+    assert outside_reason is None
+    assert later_reason is None
     assert len(probes) == 1
-
-    now += hi._VERSION_PROBE_CACHE_TTL_S
-    assert hi.harness_cli_unusable_reason("claude-native") is None
-    assert len(probes) == 1
-    assert hi.missing_harness_cli("claude-native", hi.READINESS_CLI_PROBE_TIMEOUT_S) is spec
-    assert hi.harness_cli_unusable_reason("claude-native") == reason
-    assert len(probes) == 2
 
 
 def test_harness_cli_unusable_reason_names_both_range_bounds(
@@ -2273,8 +2271,11 @@ def test_harness_cli_unusable_reason_names_both_range_bounds(
         hi, "run_isolated", _version_probe(f"{hi.OPENCODE_MAX_VERSION_EXCLUSIVE}\n", [])
     )
 
-    assert hi.missing_harness_cli("opencode-native") is not None
-    assert hi.harness_cli_unusable_reason("opencode-native") == (
+    with hi.launch_probe_scope():
+        assert hi.missing_harness_cli("opencode-native") is not None
+        reason = hi.harness_cli_unusable_reason("opencode-native")
+
+    assert reason == (
         f"opencode {hi.OPENCODE_MAX_VERSION_EXCLUSIVE} is outside the supported range "
         f">={hi.OPENCODE_MIN_VERSION}, <{hi.OPENCODE_MAX_VERSION_EXCLUSIVE}"
     )
@@ -2311,10 +2312,11 @@ def test_harness_cli_unusable_reason_names_a_failed_version_probe(
         ),
     )
 
-    assert hi.missing_harness_cli("claude-native", hi.READINESS_CLI_PROBE_TIMEOUT_S) is spec
-    assert hi.harness_cli_unusable_reason("claude-native") == (
-        "claude --version failed or printed no usable version"
-    )
+    with hi.launch_probe_scope():
+        assert hi.missing_harness_cli("claude-native", hi.READINESS_CLI_PROBE_TIMEOUT_S) is spec
+        reason = hi.harness_cli_unusable_reason("claude-native")
+
+    assert reason == "claude --version failed or printed no usable version"
     assert len(probes) == 1
 
 
@@ -2333,7 +2335,7 @@ def _hung_version_probe(probe_timeouts: list[object]) -> Callable[..., object]:
 def test_harness_cli_unusable_reason_judges_a_cli_again_once_it_answers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each readiness probe replaces the last outcome the reason is read from.
+    """Within a launch, each readiness probe replaces the outcome the reason is read from.
 
     A hung ``--version`` leaves the version unknown, not wrong, so the CLI isn't
     blamed. A CLI that timed out and then answers is judged on its version again,
@@ -2342,22 +2344,25 @@ def test_harness_cli_unusable_reason_judges_a_cli_again_once_it_answers(
     spec = _claude_on_path(tmp_path, monkeypatch)
     probe_timeouts: list[object] = []
     monkeypatch.setattr(hi, "run_isolated", _hung_version_probe(probe_timeouts))
-    assert hi.harness_cli_installed(ANTHROPIC_FAMILY, hi.READINESS_CLI_PROBE_TIMEOUT_S) is False
-    assert hi.harness_cli_unusable_reason("claude-native") is None
-    assert probe_timeouts == [hi.READINESS_CLI_PROBE_TIMEOUT_S]
-    probes: list[list[str]] = []
-    monkeypatch.setattr(hi, "run_isolated", _version_probe("0.0.1 (Claude Code)\n", probes))
+    with hi.launch_probe_scope():
+        assert (
+            hi.harness_cli_installed(ANTHROPIC_FAMILY, hi.READINESS_CLI_PROBE_TIMEOUT_S) is False
+        )
+        assert hi.harness_cli_unusable_reason("claude-native") is None
+        assert probe_timeouts == [hi.READINESS_CLI_PROBE_TIMEOUT_S]
+        probes: list[list[str]] = []
+        monkeypatch.setattr(hi, "run_isolated", _version_probe("0.0.1 (Claude Code)\n", probes))
 
-    assert hi.harness_cli_installed(ANTHROPIC_FAMILY) is False
-    assert hi.harness_cli_unusable_reason("claude-native") == (
-        f"claude 0.0.1 is outside the supported range >={spec.min_version}"
-    )
-    assert len(probes) == 1
+        assert hi.harness_cli_installed(ANTHROPIC_FAMILY) is False
+        assert hi.harness_cli_unusable_reason("claude-native") == (
+            f"claude 0.0.1 is outside the supported range >={spec.min_version}"
+        )
+        assert len(probes) == 1
 
-    monkeypatch.setattr(hi, "_VERSION_PROBE_CACHE", {})
-    monkeypatch.setattr(hi, "run_isolated", _hung_version_probe([]))
-    assert hi.harness_cli_installed(ANTHROPIC_FAMILY) is False
-    assert hi.harness_cli_unusable_reason("claude-native") is None
+        monkeypatch.setattr(hi, "_VERSION_PROBE_CACHE", {})
+        monkeypatch.setattr(hi, "run_isolated", _hung_version_probe([]))
+        assert hi.harness_cli_installed(ANTHROPIC_FAMILY) is False
+        assert hi.harness_cli_unusable_reason("claude-native") is None
 
 
 def test_harness_cli_unusable_reason_none_for_a_usable_cli(
@@ -2368,8 +2373,9 @@ def test_harness_cli_unusable_reason_none_for_a_usable_cli(
     probes: list[list[str]] = []
     monkeypatch.setattr(hi, "run_isolated", _version_probe(f"{spec.min_version}\n", probes))
 
-    assert hi.missing_harness_cli("claude-native") is None
-    assert hi.harness_cli_unusable_reason("claude-native") is None
+    with hi.launch_probe_scope():
+        assert hi.missing_harness_cli("claude-native") is None
+        assert hi.harness_cli_unusable_reason("claude-native") is None
     assert len(probes) == 1
 
 

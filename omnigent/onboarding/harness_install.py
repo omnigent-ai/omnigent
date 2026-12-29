@@ -36,6 +36,7 @@ when the credentials file is absent — see ``ambient._claude_login_detected``.)
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import json
 import logging
@@ -48,6 +49,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
@@ -830,15 +832,39 @@ def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessIn
     return spec
 
 
+# The version-range probes of one launch, keyed by binary signature: the version,
+# or None when ``--version`` failed to start, exited nonzero or printed no version.
+# A timeout removes the entry. Set only inside :func:`launch_probe_scope`.
+_LAUNCH_VERSION_PROBES: contextvars.ContextVar[dict[tuple[str, int, int], str | None] | None] = (
+    contextvars.ContextVar("launch_version_probes", default=None)
+)
+
+
+@contextlib.contextmanager
+def launch_probe_scope() -> Iterator[None]:
+    """Record a launch's CLI version probes for :func:`harness_cli_unusable_reason`.
+
+    ``asyncio.to_thread`` copies the context, so a probe in a worker thread the
+    launch starts is recorded here. Probes run elsewhere, such as the host's
+    background readiness checks, aren't, so a refusal never names their outcome.
+    """
+    token = _LAUNCH_VERSION_PROBES.set({})
+    try:
+        yield
+    finally:
+        _LAUNCH_VERSION_PROBES.reset(token)
+
+
 def harness_cli_unusable_reason(harness: str) -> str | None:
     """Why the CLI *harness* needs can't be used, for a launch refusal.
 
     Names the two causes :func:`missing_harness_cli` rejects a CLI for: the binary
     isn't found, or its version is outside the supported range. It reads the
-    outcome of the launch's readiness probe of the same binary and never runs
-    ``--version`` itself, so the refusal isn't held past the launch deadline. A CLI
-    whose probe timed out, or that wasn't probed in the last minute, gets no
-    reason: its version is unknown rather than wrong.
+    outcome of this launch's readiness probe of the same binary, recorded by
+    :func:`launch_probe_scope`, and never runs ``--version`` itself, so the
+    refusal isn't held past the launch deadline. A CLI whose probe timed out, or
+    that this launch didn't probe, gets no reason: its version is unknown rather
+    than wrong.
 
     :param harness: An executor harness identifier or alias, e.g.
         ``"claude-native"`` or ``"devin"``.
@@ -860,11 +886,10 @@ def harness_cli_unusable_reason(harness: str) -> str | None:
     if spec.min_version is None and spec.max_version_exclusive is None:
         return None
     sig = _binary_signature(binary)
-    with _PROBE_CACHE_LOCK:
-        last = _LAST_VERSION_PROBE.get(sig) if sig is not None else None
-    if last is None or time.monotonic() >= last[1]:
+    probes = _LAUNCH_VERSION_PROBES.get()
+    if sig is None or probes is None or sig not in probes:
         return None
-    version = last[0]
+    version = probes[sig]
     if version is None:
         return f"{spec.binary} --version failed or printed no usable version"
     if _version_in_range(spec, version):
@@ -981,12 +1006,6 @@ _PROBE_CACHE_LOCK = threading.Lock()
 _VERSION_PROBE_CACHE_TTL_S = 60.0
 _LOGIN_PROBE_CACHE_TTL_S = 120.0
 _PROBE_CACHE_MAX_ENTRIES = 64
-# The last completed version-range probe per binary signature: its version, or
-# None when it failed to start, exited nonzero or printed no version, with an expiry on the
-# monotonic clock; a timeout removes the entry. Readiness never reads it. It hands
-# the readiness outcome to :func:`harness_cli_unusable_reason`, so a refusal
-# names the cause without probing the CLI again.
-_LAST_VERSION_PROBE: dict[tuple[str, int, int], tuple[str | None, float]] = {}
 
 
 def _cli_probe_cwd() -> str | None:
@@ -1017,7 +1036,6 @@ def invalidate_harness_probe_caches() -> None:
     """Force fresh CLI version and login probes after refresh or installation."""
     with _PROBE_CACHE_LOCK:
         _VERSION_PROBE_CACHE.clear()
-        _LAST_VERSION_PROBE.clear()
         _LOGIN_PROBE_CACHE.clear()
 
 
@@ -1056,21 +1074,18 @@ def _harness_cli_version_satisfies(
     """
     if spec.min_version is None and spec.max_version_exclusive is None:
         return True
-    sig = _binary_signature(binary)
+    probes = _LAUNCH_VERSION_PROBES.get()
+    sig = _binary_signature(binary) if probes is not None else None
     try:
         version = _harness_cli_version_string(spec, binary, timeout, raise_on_timeout=True)
     except subprocess.TimeoutExpired:
-        if sig is not None:
-            with _PROBE_CACHE_LOCK:
-                _LAST_VERSION_PROBE.pop(sig, None)
+        if probes is not None and sig is not None:
+            probes.pop(sig, None)
         if raise_on_timeout:
             raise
         return False
-    if sig is not None:
-        with _PROBE_CACHE_LOCK:
-            if len(_LAST_VERSION_PROBE) >= _PROBE_CACHE_MAX_ENTRIES:
-                _LAST_VERSION_PROBE.clear()
-            _LAST_VERSION_PROBE[sig] = (version, time.monotonic() + _VERSION_PROBE_CACHE_TTL_S)
+    if probes is not None and sig is not None:
+        probes[sig] = version
     return _version_in_range(spec, version)
 
 

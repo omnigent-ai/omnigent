@@ -211,6 +211,7 @@ from omnigent.onboarding.harness_install import (
     harness_cli_version,
     harness_setup_hint,
     invalidate_harness_probe_caches,
+    launch_probe_scope,
     try_install_harness_cli,
     ui_install_key,
 )
@@ -2394,9 +2395,11 @@ class HostProcess:
         log_runner_id = (
             token_bound_runner_id(frame.binding_token) if frame.binding_token.strip() else None
         )
+        # The probe scope lets a refusal name this launch's own CLI probe outcome.
         with (
             runner_log_scope(frame.session_id, log_runner_id),
             scheduled_run_scope(frame.scheduled_run, session_id=frame.session_id),
+            launch_probe_scope(),
         ):
             _logger.info(
                 "Runner launch requested",
