@@ -651,22 +651,22 @@ function RollingToolRow({
 
 /** The header counts the calls available in its disclosure. Parallel calls can still be running. */
 export function ToolGroupSummary({ tools, live = false }: { tools: RenderItem[]; live?: boolean }) {
-  const pending = tools.filter(
-    (item) => item.kind === "tool" && item.state === "input-available",
-  ).length;
   const cancelled = tools.filter((item) => item.kind === "tool" && item.explicitlyCancelled).length;
   const completed = tools.filter(
     (item) =>
       item.kind !== "tool" || (item.state !== "input-available" && !item.explicitlyCancelled),
   );
-  const phrases = [
+  // After the first result, count outcomes. A fast call can start and finish between
+  // paints; toggling a pending suffix on every start makes the heading flicker.
+  const outcomes = [
     completed.length ? formatToolRunLabel(completed.map(toolRunCall)) : "",
     cancelled ? `cancelled ${cancelled} tool${cancelled === 1 ? "" : "s"}` : "",
-    pending ? `${pending} tool${pending === 1 ? "" : "s"} running` : "",
   ]
     .filter(Boolean)
     .join(", ");
-  const label = phrases.charAt(0).toUpperCase() + phrases.slice(1);
+  const label = outcomes
+    ? outcomes.charAt(0).toUpperCase() + outcomes.slice(1)
+    : formatToolRunLabel(tools.map(toolRunCall), "running");
   const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
   return (
     // The named group rotates only the summary chevron when the history opens.
