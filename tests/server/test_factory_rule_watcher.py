@@ -102,9 +102,20 @@ async def rule_project(make: Any) -> tuple[FastAPI, httpx.AsyncClient, str]:
     return app, client, project
 
 
-async def saved_rule(make: Any) -> tuple[FastAPI, httpx.AsyncClient, str, ConnectionRule, Any]:
+def make_live(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
+    """Run *provider*'s rules on this server, as the release that makes it live will."""
+    monkeypatch.setitem(PROVIDERS, provider, replace(PROVIDERS[provider], live=True))
+    live = tuple(name for name in RULE_PROVIDERS if PROVIDERS[name].live)
+    monkeypatch.setattr(connection_rule_reads, "LIVE_RULE_PROVIDERS", live)
+
+
+async def saved_rule(
+    make: Any, provider: str = "github"
+) -> tuple[FastAPI, httpx.AsyncClient, str, ConnectionRule, Any]:
     app, client, project = await rule_project(make)
-    response = await save(client, project, _body())
+    instance, scope, event = SOURCES[provider]
+    body = _body(provider=provider, provider_instance=instance, source_scope=scope, events=[event])
+    response = await save(client, project, body)
     assert response.status_code == 200, response.text
     rule = ConnectionRuleStore(app.state.factory.beta).get(project, response.json()["id"])
     [task] = watchers(app)
@@ -255,10 +266,12 @@ async def test_a_jira_rule_is_refused_by_repair_and_by_a_second_save(make: Any) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "jira"])
 async def test_pause_resume_repair_and_delete_change_the_watcher_through_its_rule(
-    make: Any,
+    make: Any, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    app, client, project, rule, task = await saved_rule(make)
+    make_live(monkeypatch, provider)
+    app, client, project, rule, task = await saved_rule(make, provider)
     tasks, url = app.state.scheduled_task_store, _rules(project, rule.id)
     paused = await client.post(url + "/pause")
     assert paused.status_code == 200, paused.text
@@ -397,10 +410,12 @@ class _OwnerOff(FeatureFlags):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "jira"])
 async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
-    make: Any,
+    make: Any, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    app, _, _, _, task = await saved_rule(make)
+    make_live(monkeypatch, provider)
+    app, _, _, _, task = await saved_rule(make, provider)
     prompts: list[str] = []
     delivered, run = await _fire(app, task, prompts=prompts)
     assert delivered == [(task.session_id, task.prompt)]
