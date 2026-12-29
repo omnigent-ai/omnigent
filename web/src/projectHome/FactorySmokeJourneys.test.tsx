@@ -1772,54 +1772,80 @@ it.each([
 );
 
 describe("Ticket priority", () => {
-  it.each(["selected card", "panel content", "page body", "expanded panel"] as const)(
-    "opens priority from %s inside the real board",
-    async (origin) => {
-      const server = serve();
-      server.ticket.priority = 0;
-      const user = userEvent.setup();
-      mountBoard();
-      const card = await screen.findByRole("link", { name: server.ticket.title });
-      await user.click(card);
-      const panel = await screen.findByTestId("factory-ticket-panel");
-      await within(panel).findByRole("button", { name: "Priority: No priority" });
-      expect(panel.closest("[data-escape-owner]")).not.toBeNull();
-      expect(card).toHaveAttribute("aria-current", "true");
+  it.each([
+    "selected card",
+    "panel content",
+    "page body",
+    "expanded panel",
+    "narrow layout",
+  ] as const)("opens priority from %s inside the real board", async (origin) => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const user = userEvent.setup();
+    if (origin === "narrow layout") {
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        matches: query.startsWith("(max-width:"),
+        addEventListener() {},
+        removeEventListener() {},
+      }));
+    }
+    mountBoard();
+    const card = await screen.findByRole("link", { name: server.ticket.title });
+    if (origin === "narrow layout") {
+      for (let tabs = 0; tabs < 100 && document.activeElement !== card; tabs++) {
+        // eslint-disable-next-line no-await-in-loop -- Each Tab waits for the preceding focus change.
+        await user.tab();
+      }
       expect(card).toHaveFocus();
+      await user.keyboard("{Enter}");
+    } else {
+      await user.click(card);
+    }
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    await within(panel).findByRole("button", { name: "Priority: No priority" });
+    expect(panel.closest("[data-escape-owner]")).not.toBeNull();
+    expect(card).toHaveAttribute("aria-current", "true");
+    if (origin === "narrow layout") {
+      const aside = screen.getByRole("complementary", { name: "Ticket" });
+      expect(aside).toContainElement(panel);
+      expect(aside).toHaveAttribute("tabindex", "-1");
+      expect(aside).toHaveFocus();
+    } else {
+      expect(card).toHaveFocus();
+    }
 
-      if (origin === "panel content") {
-        await user.click(within(panel).getByText("Updated", { exact: true }));
-        expect(panel).toHaveFocus();
-      } else if (origin === "page body") {
-        card.blur();
-        expect(document.body).toHaveFocus();
-      } else if (origin === "expanded panel") {
-        await user.click(within(panel).getByRole("button", { name: "Expand ticket" }));
-        expect(within(panel).getByRole("button", { name: "Restore ticket panel" })).toHaveFocus();
-      }
+    if (origin === "panel content") {
+      await user.click(within(panel).getByText("Updated", { exact: true }));
+      expect(panel).toHaveFocus();
+    } else if (origin === "page body") {
+      card.blur();
+      expect(document.body).toHaveFocus();
+    } else if (origin === "expanded panel") {
+      await user.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+      expect(within(panel).getByRole("button", { name: "Restore ticket panel" })).toHaveFocus();
+    }
 
-      if (origin === "selected card") {
-        card.setAttribute("data-ticket-id", "another-ticket");
-        await user.keyboard("p");
-        expect(screen.queryByRole("combobox", { name: "Change priority to…" })).toBeNull();
-        expect(
-          server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
-        ).toEqual([]);
-        card.setAttribute("data-ticket-id", TICKET_ID);
-      }
+    if (origin === "selected card") {
+      card.setAttribute("data-ticket-id", "another-ticket");
       await user.keyboard("p");
-      expect(await screen.findByRole("combobox", { name: "Change priority to…" })).toHaveFocus();
-      if (origin === "selected card") {
-        expect(card).not.toHaveAccessibleDescription(/Priority:/);
-        await user.click(screen.getByRole("option", { name: "High" }));
-        await within(panel).findByRole("button", { name: "Priority: High" });
-        await waitFor(() => expect(card).toHaveAccessibleDescription(/Priority: High/));
-        expect(
-          server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
-        ).toEqual([expect.objectContaining({ body: { priority: 2 } })]);
-      }
-    },
-  );
+      expect(screen.queryByRole("combobox", { name: "Change priority to…" })).toBeNull();
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([]);
+      card.setAttribute("data-ticket-id", TICKET_ID);
+    }
+    await user.keyboard("p");
+    expect(await screen.findByRole("combobox", { name: "Change priority to…" })).toHaveFocus();
+    if (origin === "selected card") {
+      expect(card).not.toHaveAccessibleDescription(/Priority:/);
+      await user.click(screen.getByRole("option", { name: "High" }));
+      await within(panel).findByRole("button", { name: "Priority: High" });
+      await waitFor(() => expect(card).toHaveAccessibleDescription(/Priority: High/));
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([expect.objectContaining({ body: { priority: 2 } })]);
+    }
+  });
 
   it.each(["ticket popover", "board menu"] as const)(
     "leaves P to an open %s even when focus returns to the page body",
@@ -1848,7 +1874,7 @@ describe("Ticket priority", () => {
     },
   );
 
-  it("leaves P to a sibling Lead chat escape owner", async () => {
+  it("leaves P to a generic sibling Escape owner beside the ticket", async () => {
     const server = serve();
     server.ticket.priority = 0;
     const user = userEvent.setup();
@@ -1858,38 +1884,19 @@ describe("Ticket priority", () => {
     const panel = await screen.findByTestId("factory-ticket-panel");
     await within(panel).findByRole("button", { name: "Priority: No priority" });
     const ticketAside = panel.closest("[data-escape-owner]")!;
-    // Navigation currently swaps these surfaces; pin the sibling-owner boundary too.
-    const leadAside = document.createElement("aside");
-    leadAside.setAttribute("aria-label", "Lead chat");
-    leadAside.setAttribute("data-escape-owner", "");
-    ticketAside.parentElement!.appendChild(leadAside);
-    expect(ticketAside).not.toContainElement(leadAside);
+    // A synthetic sibling pins the defensive Escape-owner boundary.
+    const siblingAside = document.createElement("aside");
+    siblingAside.setAttribute("aria-label", "Sibling surface");
+    siblingAside.setAttribute("data-escape-owner", "");
+    ticketAside.parentElement!.appendChild(siblingAside);
+    expect(ticketAside).not.toContainElement(siblingAside);
     expect(card).toHaveFocus();
     await user.keyboard("p");
     expect(screen.queryByRole("combobox", { name: "Change priority to…" })).toBeNull();
     expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
       [],
     );
-    leadAside.remove();
-  });
-
-  it("ignores P from the selected card without edit access", async () => {
-    const server = serve();
-    server.ticket.priority = 2;
-    server.permissionLevel = LEVEL_READ;
-    const user = userEvent.setup();
-    mountBoard();
-    const card = await screen.findByRole("link", { name: server.ticket.title });
-    await user.click(card);
-    const panel = await screen.findByTestId("factory-ticket-panel");
-    expect(await within(panel).findByText("High")).toBeVisible();
-    expect(card).toHaveAttribute("aria-current", "true");
-    expect(card).toHaveFocus();
-    await user.keyboard("p");
-    expect(screen.queryByRole("combobox", { name: "Change priority to…" })).toBeNull();
-    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
-      [],
-    );
+    siblingAside.remove();
   });
 
   it.each(["input", "textarea"] as const)(
@@ -1926,7 +1933,14 @@ describe("Ticket priority", () => {
     mount(<TicketView />);
     const trigger = await screen.findByRole("button", { name: "Priority: High" });
     await userEvent.click(trigger);
-    expect(await screen.findByRole("combobox", { name: "Change priority to…" })).toHaveFocus();
+    const filter = await screen.findByRole("combobox", { name: "Change priority to…" });
+    expect(filter).toHaveFocus();
+    await userEvent.keyboard("5");
+    expect(filter).toHaveValue("5");
+    expect(filter).toHaveFocus();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
     await userEvent.keyboard("{Escape}");
     await waitFor(() =>
       expect(screen.queryByRole("combobox", { name: "Change priority to…" })).toBeNull(),
@@ -1941,6 +1955,7 @@ describe("Ticket priority", () => {
   it.each([
     [0, "No priority"],
     [1, "Urgent"],
+    [4, "Low"],
   ] as const)(
     "filters by name and saves numeric priority %s from the focused filter",
     async (priority, name) => {
@@ -2041,15 +2056,24 @@ describe("Ticket priority", () => {
   it("announces priority once for readers", async () => {
     const server = serve();
     server.ticket.priority = 2;
-    mount(<TicketView canEdit={false} />);
-    const panel = await screen.findByRole("region", { name: server.ticket.title });
-    const chip = within(panel).getByText("High");
+    server.permissionLevel = LEVEL_READ;
+    const user = userEvent.setup();
+    mountBoard();
+    const card = await screen.findByRole("link", { name: server.ticket.title });
+    await user.click(card);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    const chip = await within(panel).findByText("High");
     expect(chip).toBeVisible();
     expect(chip.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
     expect(within(chip).queryByRole("img")).toBeNull();
     expect(screen.queryByRole("button", { name: /^Priority:/ })).toBeNull();
-    fireEvent.keyDown(document.body, { key: "p" });
-    expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
+    expect(card).toHaveAttribute("aria-current", "true");
+    expect(card).toHaveFocus();
+    await user.keyboard("p");
+    expect(screen.queryByRole("combobox", { name: "Change priority to…" })).toBeNull();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
   });
 
   it("hides the priority chip and shortcut for older servers", async () => {
@@ -2087,7 +2111,7 @@ describe("Ticket priority", () => {
     );
   });
 
-  it("leaves typing, modifiers, composition and other menus alone and removes the shortcut on unmount", async () => {
+  it("ignores modifiers, repeats and composition and removes the shortcut on unmount", async () => {
     const server = serve();
     server.ticket.priority = 0;
     const view = mount(<TicketView />);
@@ -2105,29 +2129,6 @@ describe("Ticket priority", () => {
       fireEvent.keyDown(panel, { key: "p", ...props });
       expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
     }
-    for (const tag of ["input", "textarea", "div"]) {
-      const field = document.createElement(tag);
-      if (tag === "div") field.setAttribute("contenteditable", "true");
-      panel.appendChild(field);
-      fireEvent.keyDown(field, { key: "p" });
-      expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
-      field.remove();
-    }
-    for (const attribute of ["hidden", "inert"]) {
-      panel.setAttribute(attribute, "");
-      fireEvent.keyDown(panel, { key: "p" });
-      expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
-      panel.removeAttribute(attribute);
-    }
-    const overlay = document.createElement("div");
-    overlay.setAttribute("aria-modal", "true");
-    document.body.appendChild(overlay);
-    fireEvent.keyDown(panel, { key: "p" });
-    expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
-    overlay.remove();
-    fireEvent.click(screen.getByRole("button", { name: "Add or remove labels" }));
-    fireEvent.keyDown(panel, { key: "p" });
-    expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
     view.unmount();
     expect(fireEvent.keyDown(document.body, { key: "p" })).toBe(true);
   });

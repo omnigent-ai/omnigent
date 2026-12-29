@@ -99,6 +99,7 @@ export function TicketPriorityPicker({
     function openOnPriorityKey(event: KeyboardEvent) {
       const target = event.target;
       const panel = trigger.current?.closest("[data-testid=factory-ticket-panel]");
+      const ticketOwner = panel?.closest("[data-escape-owner]");
       if (
         event.defaultPrevented ||
         event.key.toLowerCase() !== "p" ||
@@ -112,6 +113,7 @@ export function TicketPriorityPicker({
           (target instanceof HTMLInputElement || isTextEntry(target))) ||
         (target instanceof Element &&
           target !== document.body &&
+          target !== ticketOwner &&
           !panel?.contains(target) &&
           target
             .closest("[data-ticket-id][aria-current='true']")
