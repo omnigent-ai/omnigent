@@ -479,6 +479,42 @@ def test_read_many_reads_each_session_in_one_query(
     assert (read[OTHER].synced, read[SESSION].synced) == (True, False)
 
 
+def test_d1_reads_of_a_full_page_split_under_its_bind_cap(
+    store: SessionPullRequestStore,
+    conversations: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.db.utils import D1_MAX_BOUND_PARAMETERS, get_or_create_engine
+
+    sessions = [secrets.token_hex(16) for _ in range(100)]
+    for number, session in enumerate(sessions, start=1):
+        conversations.create_conversation(conversation_id=session)
+        store.apply_report(session, [_report(f"https://github.com/example/app/pull/{number}")])
+    engine = get_or_create_engine(db_uri)
+    bind_counts: list[int] = []
+
+    def record(_conn: object, _cursor: object, statement: str, parameters: Any, *_: Any) -> None:
+        if "pull_requests" in statement:
+            bind_counts.append(len(parameters))
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert len(store.read_many(sessions)) == len(store.summaries(sessions)) == 100
+        assert bind_counts == [101, 101], "other dialects read a page in one query"
+        bind_counts.clear()
+        monkeypatch.setattr(engine.dialect, "name", "cloudflare_d1")
+        read = store.read_many(sessions)
+        summaries = store.summaries(sessions)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert bind_counts == [D1_MAX_BOUND_PARAMETERS, 2] * 2
+    assert set(read) == set(summaries) == set(sessions)
+    for number, session in enumerate(sessions, start=1):
+        assert [entry.number for entry in read[session].entries] == [number]
+        assert summaries[session].primary.number == number  # type: ignore[union-attr]
+
+
 @conversation_databases
 def test_a_pr_keeps_the_run_its_session_served_when_the_server_first_stored_it(
     store: SessionPullRequestStore, conversations: SqlAlchemyConversationStore

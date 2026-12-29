@@ -198,6 +198,14 @@ async def test_runner_owned_session_reads_pass_trim_params(
         )
 
 
+# The linked-PR read sys_session_get_info makes beside the snapshot.
+_EXPECTED_PULL_REQUEST_READ = (
+    f"/v1/sessions/{_SESSION_ID}/pull-requests",
+    {"limit": 100},
+    {ORCHESTRATION_SOURCE_HEADER: _SESSION_ID},
+)
+
+
 @pytest.mark.asyncio
 async def test_session_get_info_keeps_only_its_projected_lookups() -> None:
     """``sys_session_get_info`` reports ``status`` and ``runner_online``, so only those stay on."""
@@ -210,7 +218,8 @@ async def test_session_get_info_keeps_only_its_projected_lookups() -> None:
             f"/v1/sessions/{_SESSION_ID}",
             {**_EXPECTED_TRIM_PARAMS, "include_liveness": "true", "include_live_status": "true"},
             {ORCHESTRATION_SOURCE_HEADER: _SESSION_ID},
-        )
+        ),
+        _EXPECTED_PULL_REQUEST_READ,
     ]
 
 
@@ -231,7 +240,8 @@ async def test_session_get_info_loads_usage_only_when_asked() -> None:
                 "include_live_status": "true",
             },
             {ORCHESTRATION_SOURCE_HEADER: _SESSION_ID},
-        )
+        ),
+        _EXPECTED_PULL_REQUEST_READ,
     ]
 
 

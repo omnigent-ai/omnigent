@@ -11529,6 +11529,55 @@ async def test_sys_session_get_info_tolerates_host_and_project_read_failures(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "logged"),
+    [
+        (None, "Session conv_target pull request read failed"),
+        (httpx.Response(500, json={"error": "boom"}), "returned HTTP 500"),
+        # A server without the route: expected in a mixed fleet, so not a warning.
+        (httpx.Response(404), None),
+    ],
+    ids=["unreachable", "server-error", "older-server"],
+)
+async def test_sys_session_get_info_omits_pull_requests_when_their_read_fails(
+    failure: httpx.Response | None,
+    logged: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failed PR read leaves the metadata intact, without PR fields."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(200, json={"id": "conv_target", "title": "Parser work"})
+        if request.url.path == "/v1/sessions/conv_target/pull-requests":
+            if failure is None:
+                raise httpx.ConnectError("server went away", request=request)
+            return failure
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        with caplog.at_level(logging.WARNING):
+            output = await execute_tool(
+                tool_name="sys_session_get_info",
+                arguments=json.dumps({"session_id": "conv_target"}),
+                server_client=server_client,
+                conversation_id="conv_caller",
+            )
+
+    info = json.loads(output)
+    assert info["title"] == "Parser work"
+    assert "pull_requests" not in info
+    if logged is None:
+        assert "pull request read" not in caplog.text
+    else:
+        assert logged in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_sys_session_get_info_reports_null_readiness_without_host() -> None:
     """Skip the host lookup when the session has no bound host."""
     from omnigent.runner.tool_dispatch import execute_tool

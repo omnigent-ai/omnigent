@@ -4227,6 +4227,9 @@ class SessionListItem(BaseModel):
     :param pull_requests_synced: Whether the server has imported the session's
         PRs from its host, so a missing ``pull_request`` means "none" rather than
         "not known yet". ``None`` on servers without PR storage.
+    :param pull_requests: With ``pull_requests_limit``, up to that many linked
+        pull requests, created ones first, then in display order; ``None``
+        otherwise and for a session without any.
     """
 
     family: SessionFamily | None = None
@@ -4277,6 +4280,7 @@ class SessionListItem(BaseModel):
     pull_request: SessionPullRequestSummary | None = None
     additional_pull_request_numbers: tuple[int, ...] | None = None
     pull_requests_synced: bool | None = None
+    pull_requests: list[SessionPullRequest] | None = None
 
 
 class SessionPageBoundary(BaseModel):

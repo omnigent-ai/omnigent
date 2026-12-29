@@ -515,6 +515,7 @@ from omnigent.server.schemas import (
     SessionFamily,
     SessionListItem,
     SessionModelEvent,
+    SessionPullRequest,
     SessionPullRequestSummary,
     SessionResponse,
     SessionStatusEvent,
@@ -1704,6 +1705,7 @@ def _build_session_list_item(
     comments_fingerprint: CommentsFingerprint | None,
     harness: str | None = None,
     pull_requests: SessionSummary | None = None,
+    listed_pull_requests: list[SessionPullRequest] | None = None,
     project_level: int | None = None,
     pending_revision: int = 0,
 ) -> SessionListItem:
@@ -1754,6 +1756,7 @@ def _build_session_list_item(
     :param harness: Resolved session harness from the batch's cached agent specs.
     :param pull_requests: The conversation's stored PR summary, or ``None``
         when PR storage is unavailable.
+    :param listed_pull_requests: The linked PRs a caller asked to list, if any.
     :param project_level: The level the session's project gives *user_id*, if any.
     :returns: The assembled :class:`SessionListItem`.
     """
@@ -1848,6 +1851,7 @@ def _build_session_list_item(
             else None
         ),
         pull_requests_synced=pull_requests.synced if pull_requests else None,
+        pull_requests=listed_pull_requests,
     )
 
 

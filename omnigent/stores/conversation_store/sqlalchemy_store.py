@@ -89,6 +89,7 @@ from omnigent.db.enum_codecs import (
 from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
+    D1_MAX_BOUND_PARAMETERS,
     SchemaPolicy,
     _supports_fts5,
     build_search_snippet,
@@ -1783,9 +1784,9 @@ def _read_pending_input_statuses(
     return rows if failed_limit else rows[:limit]
 
 
-# Per-query bound-parameter ceilings: Cloudflare D1 caps a single query at
-# 100 binds; SQLite's floor is 999 on pre-3.32 builds (MySQL allows 65535).
-_D1_MAX_BOUND_PARAMETERS = 100
+# Per-query bound-parameter ceilings: SQLite's floor is 999 on pre-3.32
+# builds (MySQL allows 65535).
+_D1_MAX_BOUND_PARAMETERS = D1_MAX_BOUND_PARAMETERS
 _SQLITE_MAX_BOUND_PARAMETERS = 999
 # Byte budget for dialects without a per-statement packet limit. MySQL reads
 # the connection's actual max_allowed_packet instead (see

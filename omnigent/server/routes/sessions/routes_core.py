@@ -347,6 +347,7 @@ from omnigent.server.schemas import (
     SessionListItem,
     SessionManagedHostRequest,
     SessionProjectSummary,
+    SessionPullRequest,
     SessionResponse,
     SessionRewindAttachment,
     SessionRewindRequest,
@@ -400,7 +401,7 @@ from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore, factory_config_enabled
-from omnigent.stores.session_pull_request_store import SessionSummary
+from omnigent.stores.session_pull_request_store import SessionSummary, summarize
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
@@ -454,6 +455,10 @@ RoleSessionReplace = Callable[
     Awaitable[tuple[str, bool]],
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
+# Bound ``GET /v1/sessions?pull_requests_limit`` and the pages it may expand,
+# so the response the event loop encodes stays small.
+_LISTED_PULL_REQUESTS_MAX = 5
+_LISTED_PULL_REQUESTS_PAGE_MAX = 100
 _SESSION_GRANT_BATCH_SIZE = 500
 # Four UTF-8 bytes per character keep each encoded slice within 16 KiB.
 _CURSOR_FILTER_CHUNK_CHARS = 4 * 1024
@@ -990,6 +995,7 @@ class _SessionBatchReads:
     child_ids_by_parent: dict[str, list[str]]
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
+    listed_pull_requests: dict[str, list[SessionPullRequest]]
     project_levels: dict[str, int] = dataclasses.field(default_factory=dict)
     # Resolved after the read scope closes: a harness lookup may fetch a bundle.
     agent_names_by_id: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -3964,6 +3970,7 @@ def register_core_routes(
         pinned: bool = Query(default=False),
         expand_families: bool = Query(default=False),
         visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
+        pull_requests_limit: int = Query(default=0, ge=0, le=_LISTED_PULL_REQUESTS_MAX),
     ) -> Response:
         """
         List sessions with cursor-based pagination.
@@ -4035,6 +4042,10 @@ def register_core_routes(
             ``"all"`` (default) returns all accessible non-archived
             sessions, matching the legacy behaviour. ``include_archived``
             adds archived rows to ``"mine"``, ``"shared"`` and ``"all"``.
+        :param pull_requests_limit: When positive, each row also lists up to
+            this many of its linked pull requests (``pull_requests``), from
+            the same read as its PR summary. ``limit`` may then be at most 100,
+            without ``expand_families``.
         :returns: A :class:`PaginatedList` of
             :class:`SessionListItem`.
         """
@@ -4050,6 +4061,12 @@ def register_core_routes(
         # with 401 instead (user_id stays None only when auth is
         # disabled entirely — no auth_provider).
         user_id = _require_user(request, auth_provider)
+        if pull_requests_limit and (limit > _LISTED_PULL_REQUESTS_PAGE_MAX or expand_families):
+            raise OmnigentError(
+                f"pull_requests_limit needs limit <= {_LISTED_PULL_REQUESTS_PAGE_MAX} "
+                "and no expand_families",
+                code=ErrorCode.INVALID_INPUT,
+            )
         # An empty cursor (``?after=``) means the same as omitting it.
         after = after or None
         before = before or None
@@ -4359,22 +4376,31 @@ def register_core_routes(
                                 perms_by_conv[row_id].extend(owner.grants or ())
                         else:
                             perms_by_conv = permission_store.list_for_sessions(conv_ids)
+                    project_levels = (
+                        _project_levels(user_id, list_batch, perms_by_conv, user_is_admin)
+                        if permission_store is not None
+                        else {}
+                    )
+                    agents_by_id = _session_agents(list_batch)
+                    child_ids_by_parent = conversation_store.list_child_conversation_ids_by_parent(
+                        conv_ids
+                    )
+                    comments_fingerprints = _comments_fingerprints_sync(conv_ids)
+                    # Kept last: a failed PR read rolls the shared scope back.
+                    pull_request_summaries, listed_pull_requests = _page_pull_requests_sync(
+                        conv_ids, pull_requests_limit
+                    )
                     batches.append(
                         _SessionBatchReads(
                             conversations=list(list_batch),
                             conv_ids=conv_ids,
                             perms_by_conv=perms_by_conv,
-                            project_levels=(
-                                _project_levels(user_id, list_batch, perms_by_conv, user_is_admin)
-                                if permission_store is not None
-                                else {}
-                            ),
-                            agents_by_id=_session_agents(list_batch),
-                            child_ids_by_parent=(
-                                conversation_store.list_child_conversation_ids_by_parent(conv_ids)
-                            ),
-                            comments_fingerprints=_comments_fingerprints_sync(conv_ids),
-                            pull_request_summaries=_pull_request_summaries_sync(conv_ids),
+                            project_levels=project_levels,
+                            agents_by_id=agents_by_id,
+                            child_ids_by_parent=child_ids_by_parent,
+                            comments_fingerprints=comments_fingerprints,
+                            pull_request_summaries=pull_request_summaries,
+                            listed_pull_requests=listed_pull_requests,
                         )
                     )
             # Harness resolution may load agent bundles, so it runs after the
@@ -4485,6 +4511,7 @@ def register_core_routes(
                         child_session_ids=child_ids_by_parent[conv.id],
                         comments_fingerprint=comments_fingerprints.get(conv.id),
                         pull_requests=batch.pull_request_summaries.get(conv.id),
+                        listed_pull_requests=batch.listed_pull_requests.get(conv.id),
                         project_level=batch.project_levels.get(conv.id),
                     )
                     for conv in list_batch
@@ -4603,6 +4630,36 @@ def register_core_routes(
             rollback_shared_reads()
             _logger.warning("Could not load session pull requests", exc_info=True)
             return {}
+
+    def _page_pull_requests_sync(
+        conv_ids: list[str], listed_limit: int
+    ) -> tuple[dict[str, SessionSummary], dict[str, list[SessionPullRequest]]]:
+        """
+        Read a list batch's PR summaries, plus up to ``listed_limit`` PRs per session.
+
+        Listing PRs swaps the summary read for :meth:`read_many` over the same
+        rows, so the batch still makes one PR query.
+
+        :param conv_ids: Session ids in the batch, e.g. ``["conv_abc123"]``.
+        :param listed_limit: PRs to list per session; ``0`` lists none.
+        :returns: The summaries and the listed PRs by session id; both empty on failure.
+        """
+        if listed_limit == 0 or pull_request_store is None or not conv_ids:
+            return _pull_request_summaries_sync(conv_ids), {}
+        try:
+            stored = pull_request_store.read_many(conv_ids)
+        except Exception:  # The list must load even if PR storage fails.
+            rollback_shared_reads()
+            _logger.warning("Could not load session pull requests", exc_info=True)
+            return {}, {}
+        return (
+            {conv_id: summarize(prs) for conv_id, prs in stored.items()},
+            {
+                conv_id: server_prs.listed_pull_requests(prs, listed_limit)
+                for conv_id, prs in stored.items()
+                if prs.entries
+            },
+        )
 
     def _refresh_pull_requests(
         summaries: dict[str, SessionSummary],
@@ -4784,8 +4841,9 @@ def register_core_routes(
         # None. Dumping it as an explicit null would overwrite a snippet the
         # search response put in the client cache, making the palette's match
         # preview flicker away on the next stream tick. Omitting the key leaves
-        # the cached snippet untouched.
-        return [item.model_dump(exclude={"search_snippet"}) for item in items]
+        # the cached snippet untouched. pull_requests is likewise only set when
+        # GET /v1/sessions?pull_requests_limit= asks for it, so it is left out too.
+        return [item.model_dump(exclude={"search_snippet", "pull_requests"}) for item in items]
 
     @router.websocket("/sessions/updates")
     async def session_updates(websocket: WebSocket) -> None:

@@ -295,6 +295,16 @@ def list_page(page: PullRequestPage) -> SessionPullRequestList:
     )
 
 
+def listed_pull_requests(stored: SessionPullRequests, limit: int) -> list[SessionPullRequest]:
+    """Serialize up to ``limit`` of a session's PRs, created ones first, for a list row.
+
+    :param stored: The session's PRs in display order.
+    :param limit: The most PRs to return.
+    """
+    created_first = sorted(stored.entries, key=lambda entry: entry.relationship != "created")
+    return [SessionPullRequest(**entry_payload(entry)) for entry in created_first[:limit]]
+
+
 def primary_summary(entry: StoredPullRequest) -> dict[str, Any]:
     """Serialize a session's first PR for its ``SessionListItem``.
 

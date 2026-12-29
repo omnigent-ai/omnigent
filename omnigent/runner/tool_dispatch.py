@@ -847,6 +847,10 @@ _RUNNER_STATUS_CONCURRENCY = 8
 _SESSION_LIST_DEFAULT_VISIBILITY = "mine"
 # Newest sessions ``sys_session_list`` returns when the agent passes no ``limit``.
 _SESSION_LIST_DEFAULT_LIMIT = 50
+# Linked PRs each session tool row shows; ``pull_request_count`` gives the total.
+_SESSION_TOOL_PULL_REQUESTS_LIMIT = 5
+# Largest ``GET /v1/sessions`` page the server expands with linked PRs.
+_SESSION_LIST_PULL_REQUESTS_PAGE_MAX = 100
 # Most sessions one ``created_by_this_session`` call scans before it returns a cursor.
 _CREATED_SESSIONS_SCAN_LIMIT = 5 * _AGENT_LIST_PAGE_LIMIT
 _SESSION_LIST_VISIBILITIES = ("mine", "shared", "all")
@@ -7249,6 +7253,69 @@ async def _host_harnesses_or_none(
     return readiness if isinstance(readiness, dict) else None
 
 
+def _linked_pull_request_fields(entries: object, additional_numbers: object = None) -> _JsonObject:
+    """
+    Project a session's linked PRs for a session tool result, created ones first.
+
+    :param entries: ``SessionPullRequest`` payloads from the server, e.g.
+        ``[{"url": "https://github.com/o/r/pull/7", "relationship": "created"}]``.
+    :param additional_numbers: A list row's ``additional_pull_request_numbers``:
+        the PRs after its primary one.
+    :returns: ``pull_requests`` (at most :data:`_SESSION_TOOL_PULL_REQUESTS_LIMIT`)
+        and ``pull_request_count``, or ``{}`` when the session links none.
+    """
+    if not isinstance(entries, list):
+        return {}
+    projected: list[_JsonObject] = [
+        {
+            "url": entry["url"],
+            "repository": entry.get("repository"),
+            "number": entry.get("number"),
+            "relationship": entry.get("relationship"),
+            **{key: entry[key] for key in ("title", "state") if entry.get(key) is not None},
+        }
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("url"), str)
+    ]
+    if not projected:
+        return {}
+    projected.sort(key=lambda entry: entry["relationship"] != "created")
+    linked = 1 + len(additional_numbers) if isinstance(additional_numbers, list) else 0
+    return {
+        "pull_requests": projected[:_SESSION_TOOL_PULL_REQUESTS_LIMIT],
+        "pull_request_count": max(linked, len(projected)),
+    }
+
+
+async def _session_pull_request_fields(
+    session_id: object,
+    server_client: httpx.AsyncClient,
+    headers: dict[str, str] | None,
+) -> _JsonObject:
+    """Return :func:`_linked_pull_request_fields` for one session, or ``{}`` if unreadable."""
+    try:
+        resp = await server_client.get(
+            f"{_session_url(session_id)}/pull-requests",
+            params={"limit": 100},
+            headers=headers,
+            timeout=30.0,
+        )
+        if resp.status_code != 200:
+            # An older server has no such route; that's expected, not a failure.
+            _logger.log(
+                logging.DEBUG if resp.status_code == 404 else logging.WARNING,
+                "Session %s pull request read returned HTTP %s",
+                session_id,
+                resp.status_code,
+            )
+            return {}
+        entries = resp.json().get("data")
+    except Exception:
+        _logger.warning("Session %s pull request read failed", session_id, exc_info=True)
+        return {}
+    return _linked_pull_request_fields(entries)
+
+
 async def _project_name_or_none(
     project_id: str | None,
     server_client: httpx.AsyncClient,
@@ -7350,8 +7417,9 @@ async def _session_get_info_via_rest(
     count). Runner connectivity comes from the snapshot's liveness, falling
     back to ``GET /v1/runners/{id}/status`` (``runner_online`` is ``None``
     when the lookup fails or no runner is bound); host readiness is
-    best-effort via ``GET /v1/hosts/{id}``, and the project name via
-    ``GET /v1/projects/{id}``. The full transcript is
+    best-effort via ``GET /v1/hosts/{id}``, the project name via
+    ``GET /v1/projects/{id}``, and linked PRs via
+    ``GET /v1/sessions/{id}/pull-requests``. The full transcript is
     intentionally omitted — that is what ``sys_session_get_history`` returns.
 
     Maps a 404 to ``session_not_found`` and 401/403 to ``access_denied``
@@ -7375,13 +7443,14 @@ async def _session_get_info_via_rest(
             {"error": "sys_session_get_info requires a non-empty 'session_id' string"}
         )
     include_usage = args.get("include_usage") is True
+    source_headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None
     try:
         # ``status`` and ``runner_online`` are projected, so keep their lookups.
         resp = await _get_session_metadata(
             server_client,
             raw_target,
             timeout=30.0,
-            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None,
+            headers=source_headers,
             include_usage=include_usage,
             include_liveness=True,
             include_live_status=True,
@@ -7399,10 +7468,11 @@ async def _session_get_info_via_rest(
     pending = pending_value if isinstance(pending_value, list) else []
     snap_agent_name = _optional_string(snap.get("agent_name"))
     snap_host_id = _optional_string(snap.get("host_id"))
-    runner_online, configured_harnesses, project_name = await asyncio.gather(
+    runner_online, configured_harnesses, project_name, pull_requests = await asyncio.gather(
         _session_runner_online(snap, server_client),
         _host_harnesses_or_none(snap_host_id, server_client),
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
+        _session_pull_request_fields(raw_target, server_client, source_headers),
     )
     usage = {"usage": _session_usage_projection(snap)} if include_usage else {}
     pending_input_ids, pending_truncated = _session_input_ids(snap.get("pending_inputs"))
@@ -7458,6 +7528,7 @@ async def _session_get_info_via_rest(
             # waiting on.
             "pending_elicitations": pending,
             "pending_elicitation_count": len(pending),
+            **pull_requests,
             **usage,
         }
     )
@@ -8835,6 +8906,10 @@ async def _collect_global_sessions(
         "order": "desc",
         "visibility": server_visibility,
     }
+    # created_by_this_session scans 1000-row pages; they skip PRs rather than make
+    # the server refuse the page.
+    if limit <= _SESSION_LIST_PULL_REQUESTS_PAGE_MAX:
+        params["pull_requests_limit"] = _SESSION_TOOL_PULL_REQUESTS_LIMIT
     if project is not None:
         params["project"] = project
     if isinstance(agent_name, str) and agent_name:
@@ -8894,6 +8969,10 @@ async def _collect_global_sessions(
                     {"owner": r.get("owner")}
                     if visibility != _SESSION_LIST_DEFAULT_VISIBILITY
                     else {}
+                ),
+                # Absent from servers that predate pull_requests_limit.
+                **_linked_pull_request_fields(
+                    r.get("pull_requests"), r.get("additional_pull_request_numbers")
                 ),
             }
             for r in rows
