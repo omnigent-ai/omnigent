@@ -11054,6 +11054,18 @@ def _role_reads(statements: Iterable[str]) -> int:
     )
 
 
+def _age_past_expiry(board: _Board, event_ids: list[str]) -> None:
+    """Age events in storage, so new notice lines are fresh and their digest isn't due."""
+    with sa.create_engine(board.db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketEvent)
+            .where(SqlProjectTicketEvent.id.in_(event_ids))
+            .values(
+                created_at=SqlProjectTicketEvent.created_at - notifications.PENDING_MAX_AGE_SECONDS
+            )
+        )
+
+
 async def _expiry_pass(
     board: _Board, *, flag: bool, case: str, lookup: bool = False
 ) -> tuple[list[str], list[str], int, FactoryNotifications, Project]:
@@ -11070,15 +11082,7 @@ async def _expiry_pass(
             if role.name == "QA"
         ]
         assert board.factory.identities.delete_identity(project.id, qa.id, actor_user_id=OWNER)
-    # Aged in storage, so new notice lines are fresh and their digest isn't due in this pass.
-    with sa.create_engine(board.db_uri).begin() as connection:
-        connection.execute(
-            sa.update(SqlProjectTicketEvent)
-            .where(SqlProjectTicketEvent.id.in_([event["id"] for event in events]))
-            .values(
-                created_at=SqlProjectTicketEvent.created_at - notifications.PENDING_MAX_AGE_SECONDS
-            )
-        )
+    _age_past_expiry(board, [event["id"] for event in events])
     flag_reads: list[None] = []
     worker = FactoryNotifications(
         board.factory,
@@ -11240,6 +11244,7 @@ async def test_expiry_line_shares_the_cap_with_saved_misses(
         notification_state=NOTIFICATION_PENDING,
     )
     assert event is not None
+    _age_past_expiry(board, [event.id])
     if roles_fail:
         # Only the role listing fails: the pass also checks that the project's Lead exists.
         # Expiry settles before it reads the roles, so a failed read can't be retried.
@@ -11250,7 +11255,6 @@ async def test_expiry_line_shares_the_cap_with_saved_misses(
     worker = FactoryNotifications(
         board.factory,
         board.sent,
-        clock=lambda: event.created_at + notifications.PENDING_MAX_AGE_SECONDS,
         batch_writes_enabled=lambda: True,
         undelivered_notices_enabled=lambda: True,
     )
@@ -11308,10 +11312,10 @@ async def test_expiry_names_only_roles_that_waited(
         notification_state=NOTIFICATION_PENDING,
     )
     assert event is not None
+    _age_past_expiry(board, [event.id])
     worker = FactoryNotifications(
         board.factory,
         board.sent,
-        clock=lambda: event.created_at + notifications.PENDING_MAX_AGE_SECONDS,
         batch_writes_enabled=lambda: writes,
         undelivered_notices_enabled=lambda: True,
     )
