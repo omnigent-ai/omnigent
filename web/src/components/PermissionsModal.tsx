@@ -20,7 +20,15 @@ import {
   useState,
 } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { CheckIcon, InfoIcon, LinkIcon, QrCodeIcon, Trash2Icon, UserPlusIcon } from "lucide-react";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  InfoIcon,
+  LinkIcon,
+  QrCodeIcon,
+  Trash2Icon,
+  UserPlusIcon,
+} from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -56,6 +64,7 @@ import {
 import { sessionQueryOptions, useSession } from "@/hooks/useSession";
 import { usePublicSharingMaxLevel } from "@/hooks/useSharing";
 import { useUserSearch } from "@/hooks/useUserSearch";
+import { useOmnigentAnalytics } from "@/lib/analytics";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { SHARING_OFF_REASON } from "@/lib/capabilities";
 import { copyText } from "@/lib/clipboard";
@@ -152,6 +161,83 @@ function RoleSelectItem({ role, disabled }: { role: RoleOption; disabled?: boole
       </span>
     </SelectItem>
   );
+}
+
+/**
+ * A session role picker as a native `<select>`: the browser owns its keyboard and focus
+ * handling, and it opens without a portal. Each option's title says what the role lets
+ * someone do.
+ */
+function RoleNativeSelect({
+  id,
+  ariaLabel,
+  value,
+  roles,
+  disabled,
+  className,
+  componentId,
+  onValueChange,
+}: {
+  id?: string;
+  ariaLabel: string;
+  value: string;
+  roles: readonly RoleOption[];
+  disabled?: boolean;
+  className?: string;
+  /** Records each choice under this id. A role carries no PII. */
+  componentId?: string;
+  onValueChange: (value: string) => void;
+}) {
+  const { trackValueChange } = useOmnigentAnalytics();
+  return (
+    <div className={cn("relative", className)}>
+      <select
+        id={id}
+        aria-label={ariaLabel}
+        className="h-8 w-full cursor-pointer appearance-none rounded-lg border border-input bg-transparent py-1 pr-8 pl-2.5 text-ui outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 enabled:hover:border-border-strong disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 dark:hover:bg-muted"
+        value={value}
+        disabled={disabled}
+        onChange={(event) => {
+          if (componentId) {
+            trackValueChange(componentId, "select", event.target.value, { valueHasNoPii: true });
+          }
+          onValueChange(event.target.value);
+        }}
+      >
+        {roles.map((role) => (
+          <option key={role.value} value={String(role.value)} title={role.description}>
+            {role.label}
+          </option>
+        ))}
+      </select>
+      <ChevronDownIcon
+        aria-hidden="true"
+        className="pointer-events-none absolute top-1/2 right-2 size-4 -translate-y-1/2 text-muted-foreground"
+      />
+    </div>
+  );
+}
+
+/**
+ * Focus the dialog's first enabled control that isn't a tooltip trigger, else the dialog.
+ * Radix opens a tooltip when focus lands on its trigger, so opening focus skips them.
+ */
+function focusFirstNonTooltipControl(content: HTMLElement) {
+  const controls = content.querySelectorAll<HTMLElement>(
+    'button, input, select, textarea, [tabindex]:not([tabindex="-1"])',
+  );
+  for (const control of controls) {
+    if (
+      control.tabIndex < 0 ||
+      control.matches(":disabled") ||
+      control.closest('[data-slot="tooltip-trigger"]')
+    ) {
+      continue;
+    }
+    control.focus();
+    if (document.activeElement === control) return;
+  }
+  content.focus();
 }
 
 /** The automation fields its share dialog shows. */
@@ -319,6 +405,9 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   // Comment sharing can turn off while Commenter is picked. The picker then leaves Commenter
   // out, so a new grant goes back to Viewer rather than ask for a level the server refuses.
   if (newLevel === String(LEVEL_COMMENT) && !commentSharingEnabled) setNewLevel(String(LEVEL_READ));
+  // Likewise read-only sharing, which can arrive with the server info after Editor is picked:
+  // the session picker leaves Editor out and, being native, can't show a level it doesn't list.
+  if (!space && sharingReadOnly && newLevel === String(LEVEL_EDIT)) setNewLevel(String(LEVEL_READ));
   const [error, setError] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(false);
   const [checkingPermissions, setCheckingPermissions] = useState(false);
@@ -613,10 +702,14 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
       <DialogContent
         className="sm:max-w-md"
         // Opened from a control outside a Radix trigger, so Radix has nothing to return focus to.
-        onOpenAutoFocus={() => {
+        onOpenAutoFocus={(event) => {
           const active = document.activeElement;
           openerRef.current =
             active instanceof HTMLElement && active !== document.body ? active : null;
+          // Radix would focus the first tabbable control, which can be the files info button
+          // when the add form is disabled; that opens its tooltip unasked.
+          event.preventDefault();
+          focusFirstNonTooltipControl(event.currentTarget as HTMLElement);
         }}
         onCloseAutoFocus={(event) => {
           const opener = openerRef.current;
@@ -832,48 +925,48 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                 >
                   Level
                 </label>
-                <Select
-                  value={newLevel}
-                  onValueChange={setNewLevel}
-                  disabled={workspaceBlocked}
-                  componentId="diagnostics.permissions.grant_level"
-                  valueHasNoPii
-                >
-                  <SelectTrigger
-                    className={cn("mt-1", space || commentSharingEnabled ? "w-32" : "w-24")}
-                    aria-label="New user permission"
+                {space ? (
+                  <Select
+                    value={newLevel}
+                    onValueChange={setNewLevel}
+                    disabled={workspaceBlocked}
+                    componentId="diagnostics.permissions.grant_level"
+                    valueHasNoPii
                   >
-                    {space ? (
+                    <SelectTrigger className="mt-1 w-32" aria-label="New user permission">
                       <SelectValue />
-                    ) : (
-                      <SelectValue>{roleLabel(Number(newLevel))}</SelectValue>
+                    </SelectTrigger>
+                    <SelectContent position="popper" align="start">
+                      {/* Read-only sharing caps new grants below Edit: view or template use. */}
+                      {spaceLevels
+                        .filter(
+                          (level) => !sharingReadOnly || !grantCovers(level.value, LEVEL_EDIT),
+                        )
+                        .map((level) => (
+                          <SelectItem key={level.value} value={String(level.value)}>
+                            {level.label}
+                          </SelectItem>
+                        ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <RoleNativeSelect
+                    id="perm-level"
+                    ariaLabel="New user permission"
+                    className={cn("mt-1", commentSharingEnabled ? "w-32" : "w-24")}
+                    value={newLevel}
+                    disabled={workspaceBlocked}
+                    componentId="diagnostics.permissions.grant_level"
+                    // Read-only sharing caps new grants at Viewer or Comment; hide Editor.
+                    // Comment is offered only where comment sharing is on.
+                    roles={SESSION_ROLES.filter(
+                      (role) =>
+                        (role.value !== LEVEL_COMMENT || commentSharingEnabled) &&
+                        (!sharingReadOnly || role.value !== LEVEL_EDIT),
                     )}
-                  </SelectTrigger>
-                  <SelectContent
-                    position="popper"
-                    align="start"
-                    className={space ? undefined : "w-72"}
-                  >
-                    {space
-                      ? // Read-only sharing caps new grants below Edit: view or template use.
-                        spaceLevels
-                          .filter(
-                            (level) => !sharingReadOnly || !grantCovers(level.value, LEVEL_EDIT),
-                          )
-                          .map((level) => (
-                            <SelectItem key={level.value} value={String(level.value)}>
-                              {level.label}
-                            </SelectItem>
-                          ))
-                      : // Read-only sharing caps new grants at Viewer or Comment; hide Editor.
-                        // Comment is offered only where comment sharing is on.
-                        SESSION_ROLES.filter(
-                          (role) =>
-                            (role.value !== LEVEL_COMMENT || commentSharingEnabled) &&
-                            (!sharingReadOnly || role.value !== LEVEL_EDIT),
-                        ).map((role) => <RoleSelectItem key={role.value} role={role} />)}
-                  </SelectContent>
-                </Select>
+                    onValueChange={setNewLevel}
+                  />
+                )}
               </div>
             )}
             <Button
@@ -1596,7 +1689,7 @@ function GrantRow({
           {levels?.find((level) => level.value === permission.level)?.label ??
             roleLabel(permission.level)}
         </span>
-      ) : (
+      ) : levels ? (
         <Select
           value={String(permission.level)}
           onValueChange={(v) => onChangeLevel(permission.user_id, parseInt(v, 10))}
@@ -1606,25 +1699,32 @@ function GrantRow({
             className={cn("h-8", levelWidth)}
             aria-label={`Permission level for ${permission.user_id}`}
           >
-            {levels ? <SelectValue /> : <SelectValue>{roleLabel(permission.level)}</SelectValue>}
+            <SelectValue />
           </SelectTrigger>
-          <SelectContent position="popper" align="start" className={levels ? undefined : "w-72"}>
-            {levels
-              ? levels.map((level) => (
-                  <SelectItem key={level.value} value={String(level.value)}>
-                    {level.label}
-                  </SelectItem>
-                ))
-              : // Keep an existing comment grant's value renderable even after the server turns
-                // comment sharing off.
-                SESSION_ROLES.filter(
-                  (role) =>
-                    role.value !== LEVEL_COMMENT ||
-                    commentSharingEnabled ||
-                    permission.level === LEVEL_COMMENT,
-                ).map((role) => <RoleSelectItem key={role.value} role={role} />)}
+          <SelectContent position="popper" align="start">
+            {levels.map((level) => (
+              <SelectItem key={level.value} value={String(level.value)}>
+                {level.label}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
+      ) : (
+        <RoleNativeSelect
+          ariaLabel={`Permission level for ${permission.user_id}`}
+          className={levelWidth}
+          value={String(permission.level)}
+          disabled={busy || levelDisabled}
+          // Keep an existing comment grant's value renderable even after the server turns
+          // comment sharing off.
+          roles={SESSION_ROLES.filter(
+            (role) =>
+              role.value !== LEVEL_COMMENT ||
+              commentSharingEnabled ||
+              permission.level === LEVEL_COMMENT,
+          )}
+          onValueChange={(v) => onChangeLevel(permission.user_id, parseInt(v, 10))}
+        />
       )}
       {isOwner ? (
         <span className="size-7 shrink-0" aria-hidden="true" />
