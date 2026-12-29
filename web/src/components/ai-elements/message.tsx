@@ -556,8 +556,17 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
 
   return (
     <div className="my-4 flex flex-col" data-streamdown="table-wrapper">
+      <div className="overflow-auto rounded-xl border border-border bg-background">
+        <table
+          className={cn("w-full divide-y divide-border", className)}
+          data-streamdown="table"
+          {...props}
+        >
+          {children}
+        </table>
+      </div>
       {showControls && (
-        <div className="flex min-h-10 items-center justify-end gap-1 px-2 py-1">
+        <div className="chat-table-actions flex min-h-10 items-center justify-end gap-1 px-2 py-1">
           {exportButtons}
           {showFullscreen && (
             <Button
@@ -573,15 +582,6 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
           )}
         </div>
       )}
-      <div className="overflow-auto rounded-xl border border-border bg-background">
-        <table
-          className={cn("w-full divide-y divide-border", className)}
-          data-streamdown="table"
-          {...props}
-        >
-          {children}
-        </table>
-      </div>
       {fullscreenOverlay}
     </div>
   );

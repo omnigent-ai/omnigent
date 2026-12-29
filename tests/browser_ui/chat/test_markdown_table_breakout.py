@@ -85,7 +85,7 @@ _GEOMETRY_PROBE = """() => {
         paneRight: pane.getBoundingClientRect().right,
         scrollerOverflow: scroller.scrollWidth - scroller.clientWidth,
         innerOverflow: wrappers.map((wrapper) => {
-            const inner = wrapper.querySelector('div:last-child');
+            const inner = wrapper.querySelector('table').parentElement;
             return inner.scrollWidth - inner.clientWidth;
         }),
     };
@@ -203,14 +203,16 @@ def test_folded_tables_stay_reachable_inside_the_fold(
     geometry = fold_content.evaluate(
         """(fold) => {
             const wrapper = fold.querySelector('[data-streamdown="table-wrapper"]');
-            const inner = wrapper.querySelector('div:last-child');
-            const controls = wrapper.querySelector('.flex.items-center.justify-end');
+            const inner = wrapper.querySelector('table').parentElement;
+            const controls = wrapper.querySelector('.chat-table-actions');
             const foldRect = fold.getBoundingClientRect();
             const wrapperRect = wrapper.getBoundingClientRect();
             return {
                 foldRight: foldRect.right,
                 wrapperRight: wrapperRect.right,
                 controlsRight: controls.getBoundingClientRect().right,
+                controlsTop: controls.getBoundingClientRect().top,
+                tableBottom: inner.getBoundingClientRect().bottom,
                 innerOverflow: inner.scrollWidth - inner.clientWidth,
             };
         }"""
@@ -219,4 +221,5 @@ def test_folded_tables_stay_reachable_inside_the_fold(
     # its inner scroller, so the trailing columns stay reachable by scrolling.
     assert geometry["wrapperRight"] <= geometry["foldRight"] + 1
     assert geometry["controlsRight"] <= geometry["foldRight"] + 1
+    assert geometry["controlsTop"] >= geometry["tableBottom"] - 1
     assert geometry["innerOverflow"] > 50

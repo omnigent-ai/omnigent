@@ -2328,6 +2328,13 @@ body {
   }
 }
 
+/* Open export menus toward the table so a chat fold cannot clip them below the footer. */
+.chat-table-actions button + .absolute {
+  top: auto;
+  bottom: 100%;
+  margin-block: 0 0.25rem;
+}
+
 /* Wide tables break out of the reading column, Pageless-style: a table grows
  * past the column only as far as its content needs, up to the pane's free
  * space. width:max-content sizes the wrapper to the table's unwrapped width,
