@@ -280,6 +280,11 @@ async def test_pause_resume_repair_and_delete_change_the_watcher_through_its_rul
         "paused",
     )
     assert tasks.get(task.id).state == "paused"
+    # While this server can't run the provider, Resume leaves its watcher paused.
+    monkeypatch.setitem(PROVIDERS, provider, replace(PROVIDERS[provider], live=False))
+    held = await client.post(url + "/resume")
+    assert (held.status_code, tasks.get(task.id).state) == (200, "paused"), held.text
+    make_live(monkeypatch, provider)
     resumed = await client.post(url + "/resume")
     assert resumed.json()["health"]["state"] == "healthy", resumed.text
     assert tasks.get(task.id).state == "active"
