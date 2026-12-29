@@ -63,6 +63,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_since_with_position,
     read_transcript_path,
     sandboxed_transcript_root,
+    stat_transcript,
     stop_hook_feedback_cancels,
     tally_transcript_cost,
     transcript_has_forked_from_marker,
@@ -3400,10 +3401,12 @@ _UNRESOLVED_SUBAGENT_METAS_MAX_ENTRIES = 1024
 _SUBAGENT_RESOLVE_ATTEMPTS = 8
 
 
-def _file_change_key(path: Path) -> tuple[str, int, int] | tuple[str]:
+def _file_change_key(
+    path: Path, transcript_root: Path | None
+) -> tuple[str, int, int] | tuple[str]:
     """Name, size and mtime of *path*, or just its name when it cannot be stat'd."""
     try:
-        stat = path.stat()
+        stat = stat_transcript(path, transcript_root)
     except OSError:
         return (path.name,)
     return (path.name, stat.st_size, stat.st_mtime_ns)
@@ -3413,13 +3416,17 @@ def _subagent_resolve_inputs(
     transcript_path: Path,
     subagents_dir: Path,
     meta_paths: list[Path],
+    transcript_root: Path | None,
 ) -> dict[Path, tuple[object, ...]]:
     """Stat the files resolving each meta reads: the meta itself and every transcript."""
     transcripts = tuple(
-        _file_change_key(path)
+        _file_change_key(path, transcript_root)
         for path in [transcript_path, *sorted(subagents_dir.glob("agent-*.jsonl"))]
     )
-    return {meta_path: (_file_change_key(meta_path), transcripts) for meta_path in meta_paths}
+    return {
+        meta_path: (_file_change_key(meta_path, transcript_root), transcripts)
+        for meta_path in meta_paths
+    }
 
 
 def _subagent_meta_set_aside(meta_path: Path, inputs: tuple[object, ...]) -> bool:
@@ -3619,7 +3626,11 @@ async def _forward_available_subagents(
     # Stat before reading, so a write landing during this pass makes the next one retry.
     resolve_inputs = (
         await asyncio.to_thread(
-            _subagent_resolve_inputs, transcript_path, subagents_dir, candidate_meta_paths
+            _subagent_resolve_inputs,
+            transcript_path,
+            subagents_dir,
+            candidate_meta_paths,
+            transcript_root,
         )
         if candidate_meta_paths
         else {}
@@ -4044,7 +4055,7 @@ def _transcript_cost_size_cached(
     ):
         return None
     try:
-        size = transcript_path.stat().st_size
+        size = stat_transcript(transcript_path, transcript_root).st_size
     except OSError:
         return None
     cached = cache.get(transcript_path)
@@ -6651,6 +6662,7 @@ def _promote_pending_settle(
     *,
     transcript_path: Path,
     byte_offset: int,
+    transcript_root: Path | None = None,
 ) -> bool:
     """
     Activate a pending turn settle once the transcript is quiescent.
@@ -6666,6 +6678,8 @@ def _promote_pending_settle(
     :param items: Transcript items read this poll (may be empty).
     :param transcript_path: Transcript file that supplied the batch.
     :param byte_offset: Offset after the last complete record read.
+    :param transcript_root: A sandboxed session's transcript root; a refused file
+        isn't quiescent.
     :returns: ``True`` when the pending settle was activated.
     """
     pending = dedupe.pending_settled_response_id
@@ -6674,9 +6688,13 @@ def _promote_pending_settle(
     if any(item.response_id == pending for item in items):
         return False
     try:
-        if transcript_path.stat().st_size != byte_offset:
+        if stat_transcript(transcript_path, transcript_root).st_size != byte_offset:
             return False
     except FileNotFoundError:
+        return False
+    except OSError:
+        if transcript_root is None:
+            raise
         return False
     dedupe.settled_response_id = pending
     dedupe.settled_at = dedupe.pending_settled_at
@@ -6981,6 +6999,7 @@ async def _forward_available_items(
                 items,
                 transcript_path=state.transcript_path,
                 byte_offset=result.byte_offset,
+                transcript_root=transcript_root,
             )
             if (
                 promoted
@@ -7386,6 +7405,7 @@ async def _forward_available_items(
         items,
         transcript_path=state.transcript_path,
         byte_offset=result.byte_offset,
+        transcript_root=transcript_root,
     )
     fingerprint = _jsonl_cursor_fingerprint(
         state.transcript_path, result.byte_offset, transcript_root=transcript_root

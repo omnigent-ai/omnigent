@@ -20449,6 +20449,133 @@ def test_sandboxed_transcript_readers_do_not_read_through_a_symlink(
     assert read(root) == refused
 
 
+@pytest.mark.parametrize(
+    "reader", ["subagent-resolve-key", "cost-cache", "pending-settle", "resume-prefix"]
+)
+def test_sandboxed_transcript_stats_take_no_size_through_a_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str
+) -> None:
+    from omnigent.harnesses.claude_native import forwarder
+    from omnigent.runner.native import orchestration
+
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    outside.write_text(_REWOUND_TRANSCRIPT, encoding="utf-8")
+    transcript = root / "session-1" / "subagents" / "agent-a1.jsonl"
+    transcript.parent.mkdir(parents=True)
+    inside_size = len(_ASSISTANT_LINE.encode())
+    real_stat = os.stat
+
+    def stat_through_a_swap(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        # A stat by path finds the transcript linked to the larger outside file.
+        if os.fspath(path) == os.fspath(transcript) and not os.path.islink(transcript):
+            transcript.unlink()
+            transcript.symlink_to(outside)
+        return real_stat(path, *args, **kwargs)
+
+    def cost_cache_size(root: Path | None) -> int:
+        cache: dict[Path, Any] = {}
+        forwarder._transcript_cost_size_cached(
+            transcript, include_sidechains=True, cache=cache, transcript_root=root
+        )
+        return cache[transcript].size
+
+    def settles(root: Path | None) -> bool:
+        dedupe = forwarder._ForwardDedupeState()
+        dedupe.pending_settled_response_id = "resp_a"
+        return forwarder._promote_pending_settle(
+            dedupe, [], transcript_path=transcript, byte_offset=inside_size, transcript_root=root
+        )
+
+    # Each reader, what it takes from the transcript itself, and what it takes through the link.
+    readers: dict[str, tuple[Callable[[Path | None], object], object, object]] = {
+        "subagent-resolve-key": (
+            lambda root: forwarder._file_change_key(transcript, root)[1],
+            inside_size,
+            len(_REWOUND_TRANSCRIPT),
+        ),
+        "cost-cache": (cost_cache_size, inside_size, len(_REWOUND_TRANSCRIPT)),
+        "pending-settle": (settles, True, False),
+        "resume-prefix": (
+            lambda root: orchestration._measured_prefix_bytes(transcript, root),
+            inside_size,
+            len(_REWOUND_TRANSCRIPT),
+        ),
+    }
+    read, confined, followed = readers[reader]
+    monkeypatch.setattr(os, "stat", stat_through_a_swap)
+    for transcript_root, expected in ((root, confined), (None, followed)):
+        transcript.unlink(missing_ok=True)
+        transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+        assert read(transcript_root) == expected
+
+
+@pytest.mark.timeout(30, method="signal")
+@pytest.mark.parametrize("swap", ["fifo", "outside-symlink"])
+def test_sandboxed_mcp_command_poll_reads_nothing_outside_its_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap: str
+) -> None:
+    from omnigent.harnesses.claude_native import mcp_controls
+
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    transcript = root / "session-1.jsonl"
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    _start_session(bridge_dir, transcript)
+    # Outside, past the transcript's length, a reply the command would accept.
+    command = "<command-name>/mcp</command-name><command-args>disable docs</command-args>"
+    stdout = "<local-command-stdout>from outside</local-command-stdout>"
+    outside.write_text(
+        _ASSISTANT_LINE
+        + json.dumps({"type": "user", "message": {"role": "user", "content": command}})
+        + "\n"
+        + json.dumps({"type": "user", "message": {"role": "user", "content": stdout}})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def swap_then_type(_bridge_dir: Path, **_kwargs: Any) -> None:
+        # The poll found the transcript and its size before this swap.
+        transcript.unlink()
+        if swap == "fifo":
+            os.mkfifo(transcript)
+        else:
+            transcript.symlink_to(outside)
+
+    monkeypatch.setattr(mcp_controls, "inject_slash_command", swap_then_type)
+    monkeypatch.setattr(mcp_controls, "_RESULT_POLL_S", 0.01)
+    with pytest.raises(mcp_controls.McpCommandUnconfirmed):
+        mcp_controls.run_mcp_command(
+            bridge_dir, "disable", "docs", reply_timeout_s=0.2, ready_timeout_s=1.0
+        )
+
+
+@pytest.mark.parametrize("fault", ["deleted", "replaced-by-a-file", "unreadable"])
+def test_sandboxed_read_logs_once_when_its_root_becomes_unusable(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, fault: str
+) -> None:
+    if fault == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root reads a folder whatever its mode")
+    _bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
+    transcript = root / "session-1.jsonl"
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger=claude_native_bridge.__name__):
+        # A transcript not written yet, under a usable root, is not a stale root.
+        assert _read_items(root / "not-yet-written.jsonl", root) == []
+        if fault == "unreadable":
+            root.chmod(0)
+        else:
+            shutil.rmtree(root)
+            if fault == "replaced-by-a-file":
+                Path(root).write_text("", encoding="utf-8")
+        try:
+            assert _read_items(transcript, root) == []
+            assert _read_items(transcript, root) == []
+        finally:
+            if fault == "unreadable":
+                root.chmod(0o700)
+    warnings = [record for record in caplog.records if "transcript root" in record.getMessage()]
+    assert len(warnings) == 1
+
+
 def test_unsandboxed_bridge_reads_reported_transcripts_as_before(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

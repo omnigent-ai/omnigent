@@ -5602,6 +5602,8 @@ class PinnedTranscriptRoot(Path):
         self.resolved = resolved
         self.device = device
         self.inode = inode
+        # Whether this session has logged that its root became unusable.
+        self.reported_unusable = False
 
 
 _SANDBOXED_TRANSCRIPT_ROOTS: dict[str, Path | None] = {}
@@ -5980,6 +5982,32 @@ def _pinned_root(root: Path) -> tuple[str, str, int, int] | None:
     return os.path.normpath(str(root)), root.resolved, root.device, root.inode
 
 
+def _report_unusable_root(root: Path | None) -> None:
+    """After a refused read, warn once per session if its pinned root itself is unusable."""
+    if not isinstance(root, PinnedTranscriptRoot) or root.reported_unusable:
+        return
+    pin = _pinned_root(root)
+    if pin is None:
+        return
+    _trusted, resolved, device, inode = pin
+    try:
+        descriptor = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            anchor = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        if (anchor.st_dev, anchor.st_ino) == (device, inode):
+            return
+    except OSError:
+        pass
+    root.reported_unusable = True
+    _logger.warning(
+        "Sandboxed Claude transcript root %s is gone, replaced or unreadable; this session's "
+        "transcript is not delivered until it is relaunched",
+        root,
+    )
+
+
 def _under(path: str, base: str) -> bool:
     return path.startswith(base.rstrip(os.sep) + os.sep)
 
@@ -6075,6 +6103,22 @@ def open_transcript(path: str | Path, root: Path | None) -> BinaryIO:
         os.close(descriptor)
         raise
     return os.fdopen(descriptor, "rb")
+
+
+def stat_transcript(path: str | Path, root: Path | None) -> os.stat_result:
+    """
+    Stat a transcript, on a handle :func:`open_transcript` confined when *root* is set.
+
+    :param path: Transcript path to stat.
+    :param root: The session's recorded root, or ``None`` when unsandboxed, which stats
+        the path as before.
+    :returns: The file's status.
+    :raises OSError: As ``os.stat`` raises, or as :func:`open_transcript` refuses the path.
+    """
+    if root is None:
+        return os.stat(path)
+    with open_transcript(path, root) as handle:
+        return os.fstat(handle.fileno())
 
 
 def open_transcript_directory(directory: str | Path, root: Path) -> int:
@@ -7847,6 +7891,7 @@ def _read_complete_jsonl_records(
                     )
                 )
     except FileNotFoundError as exc:
+        _report_unusable_root(transcript_root)
         return _JsonlReadResult(
             line_cursor=start_line,
             byte_offset=byte_offset,
@@ -7857,6 +7902,7 @@ def _read_complete_jsonl_records(
         if transcript_root is None:
             raise
         # A confined read that fails for any reason reads as missing.
+        _report_unusable_root(transcript_root)
         return _JsonlReadResult(
             line_cursor=start_line, byte_offset=byte_offset, records=[], os_error=exc
         )
