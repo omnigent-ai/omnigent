@@ -122,10 +122,15 @@ describe("ComposerConfigSections", () => {
     vi.spyOn(rail, "hasPointerCapture").mockReturnValue(true);
     fireEvent.pointerDown(rail, { button: 0, pointerId: 1, clientX: 100 });
     expect(thumb).toHaveAttribute("aria-valuetext", "Medium");
-    fireEvent.pointerMove(rail, { buttons: 1, pointerId: 1, clientX: 190 });
+    fireEvent.pointerCancel(rail, { pointerId: 1 });
+    expect(thumb).toHaveAttribute("aria-valuetext", "Low");
+    expect(choose).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(rail, { button: 0, pointerId: 2, clientX: 100 });
+    fireEvent.pointerMove(rail, { buttons: 1, pointerId: 2, clientX: 190 });
     expect(thumb).toHaveAttribute("aria-valuetext", "High");
     expect(choose).not.toHaveBeenCalled();
-    fireEvent.pointerUp(rail, { button: 0, pointerId: 1, clientX: 190 });
+    fireEvent.pointerUp(rail, { button: 0, pointerId: 2, clientX: 190 });
     expect(choose.mock.calls).toEqual([["High"]]);
   });
 

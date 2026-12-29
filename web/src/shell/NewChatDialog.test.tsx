@@ -5321,7 +5321,10 @@ describe("NewChatLandingScreen", () => {
     }
   });
 
-  it("offers model-specific Codex effort in the adjacent selector and sends the selection", async () => {
+  it.each([
+    { label: "High", effort: "high" },
+    { label: "Default", effort: undefined },
+  ])("submits the selected Codex model with $label effort", async ({ label, effort }) => {
     authenticatedFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ id: "conv_new" }),
@@ -5337,13 +5340,6 @@ describe("NewChatLandingScreen", () => {
     fireEvent.keyDown(slider, { key: "End" });
     expect(slider).toHaveAttribute("aria-valuetext", "High");
     expect(screen.queryByRole("button", { name: "Use default" })).toBeNull();
-    fireEvent.keyDown(slider, { key: "Home" });
-    expect(slider).toHaveAttribute("aria-valuetext", "Default");
-    expect(screen.getByTestId("new-chat-landing-agent-effort-default")).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-    fireEvent.keyDown(slider, { key: "End" });
     expect(screen.getAllByRole("menu")).toHaveLength(2);
     expect(screen.getByTestId("new-chat-landing-agent-effort-high")).toHaveAttribute(
       "aria-checked",
@@ -5362,9 +5358,15 @@ describe("NewChatLandingScreen", () => {
       "aria-checked",
       "true",
     );
+    const modelEffort = screen.getByRole("slider", { name: "Effort" });
+    if (effort === undefined) fireEvent.keyDown(modelEffort, { key: "Home" });
+    expect(modelEffort).toHaveAttribute("aria-valuetext", label);
+    expect(
+      screen.getByTestId(`new-chat-landing-agent-effort-${effort ?? "default"}`),
+    ).toBeChecked();
     closeMenu();
     const { body } = await submitAndReadBody();
-    expect(body.reasoning_effort).toBe("high");
+    expect(body.reasoning_effort).toBe(effort);
     expect(body.model_override).toBe("databricks-gpt-5-6");
   });
 
