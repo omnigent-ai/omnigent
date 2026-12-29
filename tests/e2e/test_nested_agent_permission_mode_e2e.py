@@ -1,7 +1,7 @@
 """A nested agent works in the permission mode of the native session that started it.
 
-Its own watch runs unattended too when one owner runs every session above it, up to
-the one a person started, in that session's mode or a stricter one.
+Its own watch and scheduled task run unattended too when one owner runs every session
+above it, up to the one a person started, in that session's mode or a stricter one.
 
 Real local server, host and native CLI processes; scripted model, no cloud sandbox.
 """
@@ -42,6 +42,7 @@ _ANTHROPIC_MODEL = "claude-sonnet-4-5"
 _RUN_TASK = "NESTED_MODE_RUN"
 _WORKER_REPORT = f"{_RUN_TASK}_WORKER_REPORT"
 _WORKER_TASK = "NESTED_MODE_WORKER_TASK"
+_SCHEDULED_TASK = "Nested review"
 
 
 @dataclass(frozen=True)
@@ -54,7 +55,8 @@ class _Harness:
     :param run_mode: The mode the run reports there.
     :param ready_token: Text in a model request once the Omnigent tools are listed.
     :param tool_guard: A tool every scripted request must advertise.
-    :param worker_watches: Whether the worker sets a watch, which must then run unattended.
+    :param worker_unattended: Whether the worker sets a watch and creates a scheduled
+        task, which must then run unattended.
     :param watch_asks: Whether that watch keeps its approval card instead.
     :param anthropic_model: The Anthropic model the CLI asks for.
     """
@@ -65,7 +67,7 @@ class _Harness:
     run_mode: str | None
     ready_token: str
     tool_guard: str
-    worker_watches: bool = True
+    worker_unattended: bool = True
     watch_asks: bool = False
     anthropic_model: str = _ANTHROPIC_MODEL
 
@@ -80,7 +82,7 @@ _HARNESSES = {
         "mcp__omnigent",
     ),
     # Without its owner's choice the worker relaunches bypassPermissions at default,
-    # so its own watch would still ask; this run sets none.
+    # so its own watch and task would still ask; this run sets neither.
     "claude": _Harness(
         "claude",
         PERMISSION_LAUNCH_ARGS["claude-native"]["bypassPermissions"],
@@ -88,7 +90,7 @@ _HARNESSES = {
         "bypassPermissions",
         '"mcp__omnigent__sys_session_create"',
         "mcp__omnigent__sys_session_message",
-        worker_watches=False,
+        worker_unattended=False,
     ),
     "claude-auto": _Harness(
         "claude",
@@ -367,10 +369,27 @@ def test_nested_agent_runs_unattended_like_its_creator(
                         )
                     ]
                 }
+                # It fires next on New Year's Day, after the test.
+                schedule = {
+                    "tool_calls": [
+                        _tool_call(
+                            cli,
+                            "sys_scheduled_task_create",
+                            {
+                                "name": _SCHEDULED_TASK,
+                                "agent_id": run_snapshot["agent_id"],
+                                "prompt": "NESTED_MODE_SCHEDULED_PROMPT",
+                                "rrule": "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=1;BYHOUR=9;BYMINUTE=0",
+                                "permission_mode": None,
+                            },
+                            "worker-schedule",
+                        )
+                    ]
+                }
                 configure(
                     _WORKER_TASK,
                     [
-                        *([watch] if spec.worker_watches else []),
+                        *([watch, schedule] if spec.worker_unattended else []),
                         {
                             "tool_calls": [
                                 _tool_call(
@@ -427,6 +446,8 @@ def test_nested_agent_runs_unattended_like_its_creator(
                     latest.update(session(worker))
                 run_snapshot = session(run)
                 watch_result = captured_tool_result(get_mock_requests(mock), "worker-watch")
+                schedule_result = captured_tool_result(get_mock_requests(mock), "worker-schedule")
+                tasks = client.get("/v1/scheduled-tasks").json()["scheduled_tasks"]
                 prompts = [json.dumps(prompt) for prompt in latest["pending_elicitations"]]
                 observed = {
                     "approval_prompts": [
@@ -436,14 +457,21 @@ def test_nested_agent_runs_unattended_like_its_creator(
                     "launch_args": latest["terminal_launch_args"],
                     "reported_mode": latest["labels"].get(spec.mode_label or ""),
                     "watch_started": "watch_id" in watch_result and "watching" in watch_result,
+                    "tasks": [task["name"] for task in tasks],
                 }
                 assert observed == {
                     "approval_prompts": [],
                     "launch_args": run_snapshot["terminal_launch_args"],
                     "reported_mode": spec.run_mode,
                     "watch_card": spec.watch_asks,
-                    "watch_started": spec.worker_watches and not spec.watch_asks,
-                }, f"worker-watch tool result: {json.dumps(watch_result)[:600]}"
+                    "watch_started": spec.worker_unattended and not spec.watch_asks,
+                    "tasks": [_SCHEDULED_TASK]
+                    if spec.worker_unattended and not spec.watch_asks
+                    else [],
+                }, (
+                    f"worker-watch tool result: {json.dumps(watch_result)[:600]}; "
+                    f"worker-schedule tool result: {json.dumps(schedule_result)[:600]}"
+                )
                 if not spec.watch_asks:
                     # The worker's report reached the run.
                     poll_until(lambda: "NESTED_MODE_RUN_GOT_REPORT" in items(run), timeout_s=120)

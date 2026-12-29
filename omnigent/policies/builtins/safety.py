@@ -1210,26 +1210,34 @@ def _reported_watch_count(event: PolicyEvent) -> int | None:
 def watcher_approval_skip(
     fallback: Callable[[PolicyEvent], PolicyResponse],
     wakeups_skip: Callable[[], bool],
+    task_review: Callable[[], str] | None = None,
 ) -> Callable[[PolicyEvent], PolicyResponse]:
-    """Let a watch or reminder *fallback* would ask about run once *wakeups_skip* says so.
+    """Let a call *fallback* would ask about run under a worker's chain checks.
 
-    *wakeups_skip* is called only then, so other calls read nothing. A watch still asks
-    once the session runs :data:`MAX_UNREVIEWED_WATCHES` by its runner's count.
+    A watch or reminder runs once *wakeups_skip* says so. A watch still asks once the
+    session runs :data:`MAX_UNREVIEWED_WATCHES` by its runner's count. A scheduled-task
+    create or update gets the review *task_review* names, as
+    :func:`check_scheduled_task_change` applies it. Each check is called only for its
+    calls, so other calls read nothing.
 
     :param fallback: The ordinary consent rule for the session.
     :param wakeups_skip: Zero-argument check that the session's chain qualifies.
+    :param task_review: Zero-argument check naming the review of the session's task
+        changes: ``"ask"``, ``"check"`` or ``"check_updates"``. ``None`` keeps *fallback*.
     :returns: A policy callable for :class:`FunctionPolicy`.
     """
 
     def review(event: PolicyEvent) -> PolicyResponse:
         verdict = fallback(event)
         target = event.get("target")
-        if (
-            verdict.get("result") != "ASK"
-            or event.get("type") != "tool_call"
-            or target not in ("sys_watch_set", "sys_reminder_set")
-            or not wakeups_skip()
-        ):
+        if verdict.get("result") != "ASK" or event.get("type") != "tool_call":
+            return verdict
+        if target in ("sys_scheduled_task_create", "sys_scheduled_task_update"):
+            chosen = task_review() if task_review is not None else "ask"
+            if chosen == "check_updates":
+                return check_scheduled_task_change(event, {"allow_routine_changes": "true"})
+            return check_scheduled_task_change(event) if chosen == "check" else verdict
+        if target not in ("sys_watch_set", "sys_reminder_set") or not wakeups_skip():
             return verdict
         data = event.get("data")
         args = data.get("arguments") if isinstance(data, dict) else None

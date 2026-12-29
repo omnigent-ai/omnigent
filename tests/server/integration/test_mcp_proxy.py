@@ -572,7 +572,8 @@ async def test_a_watcher_from_a_person_started_chain_runs_without_its_card(
 ) -> None:
     """A worker's ``sys_watch_set`` skips its card only in a person's chain.
 
-    Creating an automation from the same worker still asks.
+    In that chain, creating an automation from the same worker gets the review a person's
+    session in that mode would, so one that would run skipping approval still asks.
     """
     root_id = (await create_test_session(client, name="watch-root"))["id"]
     worker_id = await asyncio.to_thread(
@@ -606,7 +607,18 @@ async def test_a_watcher_from_a_person_started_chain_runs_without_its_card(
             _pending_policy_ask_writes.pop(elicitation_id, None)
             assert executions == []
 
-        task = await _call_guarded_tool(client, worker_id, runner_client, monkeypatch, _TASK_CALL)
+        call = _TASK_CALL
+        if skips_watcher_card:
+            task = await _call_guarded_tool(
+                client, worker_id, runner_client, monkeypatch, _TASK_CALL
+            )
+            assert task["result"].get("resultType") != "input_required", task
+            [execution] = executions
+            assert execution["params"]["name"] == "sys_scheduled_task_create"
+            executions.clear()
+            widened = {**_VALID_TASK, "permission_mode": "bypassPermissions"}
+            call = {**_TASK_CALL, "arguments": widened}
+        task = await _call_guarded_tool(client, worker_id, runner_client, monkeypatch, call)
         assert task["result"]["resultType"] == "input_required", task
         [(task_elicitation_id, task_card)] = task["result"]["inputRequests"].items()
         assert _TASK_CARD in task_card["params"]["message"], task_card
