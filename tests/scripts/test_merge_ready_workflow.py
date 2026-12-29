@@ -132,356 +132,6 @@ def test_resolver_does_not_publish_head_after_api_failure(tmp_path: Path) -> Non
     assert not outputs
 
 
-def _ctx_script(event: str, **replacements: str) -> str:
-    context = {"github.event_name": event, **replacements}
-    return re.sub(
-        r"\$\{\{ (.*?) \}\}",
-        lambda match: context.get(match.group(1), ""),
-        _step("evaluate", "ctx")["run"],
-    )
-
-
-def _run_ctx(
-    tmp_path: Path,
-    script: str,
-    *,
-    env: dict[str, str] | None = None,
-    replies: list[tuple[list[str], str, int]] | None = None,
-) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[list[str]]]:
-    if not shutil.which("bash") or not shutil.which("jq"):
-        pytest.skip("Workflow execution requires bash and jq")
-
-    (tmp_path / "replies.json").write_text(json.dumps(replies or []))
-    gh = tmp_path / "gh"
-    gh.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        "from pathlib import Path\n"
-        "root = Path(os.environ['MERGE_READY_TEST_DIR'])\n"
-        "calls = root / 'calls'\n"
-        "index = len(calls.read_text().splitlines()) if calls.exists() else 0\n"
-        "with calls.open('a') as stream: stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "replies = json.loads((root / 'replies.json').read_text())\n"
-        "if index >= len(replies):\n"
-        "    (root / 'unexpected').write_text('Unexpected gh call: ' + str(sys.argv[1:]))\n"
-        "    sys.exit(99)\n"
-        "prefix, output, code = replies[index]\n"
-        "if sys.argv[1:1+len(prefix)] != prefix:\n"
-        "    (root / 'unexpected').write_text('Wrong gh call: ' + str(sys.argv[1:]))\n"
-        "    sys.exit(99)\n"
-        "sys.stdout.write(output)\n"
-        "sys.exit(code)\n"
-    )
-    gh.chmod(0o755)
-    output_path = tmp_path / "output"
-    process_env = os.environ.copy()
-    process_env.pop("BASH_ENV", None)
-    process_env.update(
-        {
-            "PATH": f"{tmp_path}{os.pathsep}{process_env['PATH']}",
-            "GH_TOKEN": "test-token",
-            "REPO": "example/project",
-            "GITHUB_OUTPUT": str(output_path),
-            "MERGE_READY_TEST_DIR": str(tmp_path),
-            "CHECK_SUITE_LOOKUP_ATTEMPTS": "1",
-            "CHECK_SUITE_LOOKUP_DELAY_S": "0",
-            **(env or {}),
-        }
-    )
-    process = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
-        cwd=tmp_path,
-        env=process_env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    outputs = (
-        dict(line.split("=", 1) for line in output_path.read_text().splitlines())
-        if output_path.exists()
-        else {}
-    )
-    calls_path = tmp_path / "calls"
-    calls = (
-        [json.loads(line) for line in calls_path.read_text().splitlines()]
-        if calls_path.exists()
-        else []
-    )
-    return process, outputs, calls
-
-
-def test_workflow_run_uses_the_payload_pr_without_an_api_call(tmp_path: Path) -> None:
-    process, outputs, calls = _run_ctx(
-        tmp_path,
-        _ctx_script("workflow_run"),
-        env={
-            "WF_PRS": json.dumps(
-                [{"number": 123, "url": "https://api.github.com/repos/example/project/pulls/123"}]
-            ),
-            "WF_SHA": HEAD,
-            "WF_HEAD_OWNER": "contributor",
-            "WF_HEAD_BRANCH": "topic",
-        },
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-    assert outputs == {"pr": "123", "sha": HEAD}
-    assert not calls
-
-
-def test_fork_workflow_run_resolves_the_pr_from_the_head_ref(tmp_path: Path) -> None:
-    process, outputs, calls = _run_ctx(
-        tmp_path,
-        _ctx_script("workflow_run"),
-        env={
-            "WF_PRS": "[]",
-            "WF_SHA": HEAD,
-            "WF_HEAD_OWNER": "contributor",
-            "WF_HEAD_BRANCH": "topic",
-        },
-        replies=[
-            (
-                ["api", "--method", "GET", "repos/example/project/pulls"],
-                json.dumps([{"number": 77, "head": {"sha": HEAD}}]),
-                0,
-            )
-        ],
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-    assert outputs == {"pr": "77", "sha": HEAD}
-    assert calls == [
-        [
-            "api",
-            "--method",
-            "GET",
-            "repos/example/project/pulls",
-            "-f",
-            "state=open",
-            "-f",
-            "head=contributor:topic",
-            "-f",
-            "per_page=100",
-        ]
-    ]
-    assert not (tmp_path / "unexpected").exists()
-
-
-def test_fork_workflow_run_fails_when_the_head_ref_lookup_fails(tmp_path: Path) -> None:
-    process, outputs, calls = _run_ctx(
-        tmp_path,
-        _ctx_script("workflow_run"),
-        env={
-            "WF_PRS": "[]",
-            "WF_SHA": HEAD,
-            "WF_HEAD_OWNER": "contributor",
-            "WF_HEAD_BRANCH": "topic",
-        },
-        replies=[(["api", "--method", "GET", "repos/example/project/pulls"], "", 1)],
-    )
-    assert process.returncode != 0
-    assert not (tmp_path / "unexpected").exists()
-    assert len(calls) == 1
-    assert "Failed to list open PRs for contributor:topic" in process.stderr
-    assert "skip" not in outputs
-    assert "pr" not in outputs
-
-
-def test_check_run_uses_the_payload_pr_without_an_api_call(tmp_path: Path) -> None:
-    process, outputs, calls = _run_ctx(
-        tmp_path,
-        _ctx_script("check_run"),
-        env={
-            "CHECK_RUN_SHA": HEAD,
-            "CHECK_PRS": json.dumps(
-                [{"number": 55, "url": "https://api.github.com/repos/example/project/pulls/55"}]
-            ),
-            "CHECK_HEAD_BRANCH": "topic",
-        },
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-    assert outputs == {"pr": "55", "sha": HEAD}
-    assert not calls
-
-
-def test_fork_check_run_resolves_the_pr_from_a_sibling_check_suite(tmp_path: Path) -> None:
-    process, outputs, calls = _run_ctx(
-        tmp_path,
-        _ctx_script("check_run"),
-        env={"CHECK_RUN_SHA": HEAD, "CHECK_PRS": "[]", "CHECK_HEAD_BRANCH": ""},
-        replies=[
-            (
-                [
-                    "api",
-                    "--paginate",
-                    f"repos/example/project/commits/{HEAD}/check-suites?per_page=100",
-                ],
-                "topic\n",
-                0,
-            ),
-            (
-                ["api", "graphql"],
-                json.dumps(
-                    {
-                        "data": {
-                            "repository": {
-                                "pullRequests": {"nodes": [{"number": 88, "headRefOid": HEAD}]}
-                            }
-                        }
-                    }
-                ),
-                0,
-            ),
-        ],
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-    assert outputs == {"pr": "88", "sha": HEAD}
-    assert calls[0][:3] == [
-        "api",
-        "--paginate",
-        f"repos/example/project/commits/{HEAD}/check-suites?per_page=100",
-    ]
-    assert not (tmp_path / "unexpected").exists()
-    assert len(calls) == 2
-    assert calls[1][:2] == ["api", "graphql"]
-    assert "branch=topic" in calls[1]
-    assert not any("search/issues" in " ".join(call) for call in calls)
-
-
-def test_fork_check_run_scans_open_prs_when_the_branch_lookup_misses(tmp_path: Path) -> None:
-    process, outputs, calls = _run_ctx(
-        tmp_path,
-        _ctx_script("check_run"),
-        env={"CHECK_RUN_SHA": HEAD, "CHECK_PRS": "[]", "CHECK_HEAD_BRANCH": "main"},
-        replies=[
-            (
-                ["api", "graphql"],
-                json.dumps(
-                    {
-                        "data": {
-                            "repository": {
-                                "pullRequests": {"nodes": [{"number": 12, "headRefOid": "b" * 40}]}
-                            }
-                        }
-                    }
-                ),
-                0,
-            ),
-            (
-                ["api", "graphql"],
-                json.dumps(
-                    {
-                        "data": {
-                            "repository": {
-                                "pullRequests": {
-                                    "nodes": [{"number": 91, "headRefOid": HEAD}],
-                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
-                                }
-                            }
-                        }
-                    }
-                ),
-                0,
-            ),
-        ],
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-    assert outputs == {"pr": "91", "sha": HEAD}
-    assert len(calls) == 2
-    assert "branch=main" in calls[0]
-
-
-def test_fork_check_run_scans_open_prs_when_no_branch_is_known(tmp_path: Path) -> None:
-    process, outputs, calls = _run_ctx(
-        tmp_path,
-        _ctx_script("check_run"),
-        env={"CHECK_RUN_SHA": HEAD, "CHECK_PRS": "[]", "CHECK_HEAD_BRANCH": ""},
-        replies=[
-            (
-                [
-                    "api",
-                    "--paginate",
-                    f"repos/example/project/commits/{HEAD}/check-suites?per_page=100",
-                ],
-                "",
-                0,
-            ),
-            (
-                ["api", "graphql"],
-                json.dumps(
-                    {
-                        "data": {
-                            "repository": {
-                                "pullRequests": {
-                                    "nodes": [{"number": 91, "headRefOid": HEAD}],
-                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
-                                }
-                            }
-                        }
-                    }
-                ),
-                0,
-            ),
-        ],
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-    assert outputs == {"pr": "91", "sha": HEAD}
-    assert calls[1][:2] == ["api", "graphql"]
-    assert not any("search/issues" in " ".join(call) for call in calls)
-
-
-def test_check_run_lookup_failure_does_not_skip_the_gate(tmp_path: Path) -> None:
-    process, outputs, calls = _run_ctx(
-        tmp_path,
-        _ctx_script("check_run"),
-        env={"CHECK_RUN_SHA": HEAD, "CHECK_PRS": "[]", "CHECK_HEAD_BRANCH": ""},
-        replies=[
-            (
-                [
-                    "api",
-                    "--paginate",
-                    f"repos/example/project/commits/{HEAD}/check-suites?per_page=100",
-                ],
-                "",
-                1,
-            )
-        ],
-    )
-    assert process.returncode != 0
-    assert not (tmp_path / "unexpected").exists()
-    assert len(calls) == 1
-    assert "Failed to list check suites" in process.stderr
-    assert "skip" not in outputs
-
-
-def test_payload_pr_ignores_a_pull_request_from_another_repository(tmp_path: Path) -> None:
-    process, outputs, calls = _run_ctx(
-        tmp_path,
-        _ctx_script("workflow_run"),
-        env={
-            "WF_PRS": json.dumps(
-                [
-                    {
-                        "number": 9,
-                        "url": "https://api.github.com/repos/contributor/project/pulls/9",
-                    }
-                ]
-            ),
-            "WF_SHA": HEAD,
-            "WF_HEAD_OWNER": "contributor",
-            "WF_HEAD_BRANCH": "topic",
-        },
-        replies=[
-            (
-                ["api", "--method", "GET", "repos/example/project/pulls"],
-                json.dumps([{"number": 77, "head": {"sha": HEAD}}]),
-                0,
-            )
-        ],
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-    assert outputs == {"pr": "77", "sha": HEAD}
-    assert len(calls) == 1
-
-
 @pytest.mark.parametrize("event", ["workflow_dispatch", "issue_comment"])
 def test_evaluation_keeps_the_head_that_acquired_the_lock(tmp_path: Path, event: str) -> None:
     context = {"github.event_name": event, "github.event.issue.number": "123"}
@@ -499,6 +149,37 @@ def test_evaluation_keeps_the_head_that_acquired_the_lock(tmp_path: Path, event:
     assert process.returncode == 0, process.stdout + process.stderr
     assert outputs == {"pr": "123", "sha": HEAD}
     assert not calls
+
+
+@pytest.mark.parametrize("event", ["workflow_run", "check_run"])
+@pytest.mark.parametrize(
+    ("git_exit", "state", "expected"),
+    [(0, "open", {"pr": "123", "sha": HEAD}), (0, "closed", {"skip": "true"}), (1, "open", {})],
+)
+def test_evaluation_finds_fork_pr_from_pull_refs(
+    tmp_path: Path, event: str, git_exit: int, state: str, expected: dict[str, str]
+) -> None:
+    git = tmp_path / "git"
+    git.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\t%s\\n" {"b" * 40} refs/pull/122/head {HEAD} refs/pull/123/head\n'
+        f"exit {git_exit}\n"
+    )
+    git.chmod(0o755)
+    context = {"github.event_name": event, "github.event.workflow_run.head_sha": HEAD}
+    script = re.sub(
+        r"\$\{\{ (.*?) \}\}",
+        lambda match: context.get(match.group(1), ""),
+        _step("evaluate", "ctx")["run"],
+    )
+    process, outputs, _ = _run_step(
+        tmp_path,
+        script,
+        env={"WF_PRS": "[]", "CHECK_RUN_SHA": HEAD},
+        pull={"state": state, "head": {"sha": HEAD}},
+    )
+    assert (process.returncode == 0) == (git_exit == 0), process.stdout + process.stderr
+    assert outputs == expected
 
 
 @pytest.mark.parametrize(
