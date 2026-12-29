@@ -18,6 +18,7 @@ from omnigent.factory.beta.connection_rules import ConnectionRuleStore
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_destination
 from omnigent.factory.ticket_store import parse_id
+from omnigent.server.auth import LEVEL_READ
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta_slack_link import _features, _fire, _manager
@@ -95,7 +96,8 @@ async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "closed", ["factory_off", "owner_off", "another_owner", "rule_paused", "edited", "retargeted"]
+    "closed",
+    ["factory_off", "owner_off", "another_owner", "rule_paused", "edited", "retargeted", "shared"],
 )
 async def test_a_closed_gate_or_paused_rule_runs_no_turn_and_writes_no_session(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, closed: str
@@ -121,6 +123,13 @@ async def test_a_closed_gate_or_paused_rule_runs_no_turn_and_writes_no_session(
     elif closed == "retargeted":
         # The session's target label names another connection's watcher.
         factory.conversation_store.set_labels(task.session_id, {MANAGER_TARGET_LABEL: "p:r"})
+    elif closed == "shared":
+        # Shared while unlocked, with its header edited away, then given its header back.
+        tasks = app.state.scheduled_task_store
+        tasks.update(task.id, prompt="Watch")
+        app.state.permission_store.ensure_user(BOB)
+        app.state.permission_store.grant_for_scheduled_task(BOB, task.id, LEVEL_READ)
+        task = tasks.update(task.id, prompt=task.prompt)
     else:
         rules = ConnectionRuleStore(factory.beta)
         [rule] = rules.list_by_project(project).items

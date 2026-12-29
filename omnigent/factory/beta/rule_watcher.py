@@ -23,6 +23,7 @@ from omnigent.factory.beta.slack_manager import (
     MANAGER_NO_RESEND,
     MANAGER_SESSION_TOOLS,
     SLACK_MANAGER_INTERVAL_MINUTES,
+    _manager_sharing_problem,
     _prepare_manager_session,
     _usable_manager_session,
     create_watcher_task,
@@ -230,6 +231,9 @@ def start_rule_watcher(
             task = tasks.get(task_id)
             if task is None:
                 raise
+    elif (shared := _manager_sharing_problem(factory, task)) is not None:
+        # A task shared while it was unlocked would share the session it's given.
+        raise OmnigentError(shared, code=ErrorCode.CONFLICT)
     if not watcher_matches(
         task, WatcherTarget(rule.project_id, rule.id, "connection_rule"), canonical=configuration
     ):
@@ -296,6 +300,10 @@ def rule_watcher_problem(
         return _UNAVAILABLE
     if not managed_task_run_allowed(vars(rule), task.id):
         return "This connection is paused or changing in Connections; this run was skipped."
+    # A shared task's grants would reach the private session the fire continues.
+    shared = _manager_sharing_problem(factory, task)
+    if shared is not None:
+        return shared
     configuration = _configuration(rule)
     watcher = WatcherTarget(project_id, rule_id, "connection_rule")
     session = None

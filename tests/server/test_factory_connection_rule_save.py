@@ -19,7 +19,7 @@ from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.slack_trigger import ManagerPlacement, factory_target, is_rule_watcher
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
 from omnigent.server.scheduled.schedule import is_trigger_automation
 from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
@@ -213,6 +213,27 @@ async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
     assert [task.id for task in watchers(app) if task.id != reserved] == [
         duplicate[0].manager_task_id
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_refuses_a_reserved_task_shared_meanwhile(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    factory = app.state.factory
+    prepare = factory.slack_manager_create_session
+    monkeypatch.setattr(factory, "slack_manager_create_session", None)
+    assert (await save(client, project, _body())).status_code == 409
+    monkeypatch.setattr(factory, "slack_manager_create_session", prepare)
+    [rule] = ConnectionRuleStore(factory.beta).list_by_project(project).items
+    # Shared while unlocked, with its header edited away; the retry would restore it.
+    app.state.scheduled_task_store.update(rule.manager_task_id, prompt="Watch")
+    app.state.permission_store.ensure_user(BOB)
+    app.state.permission_store.grant_for_scheduled_task(BOB, rule.manager_task_id, LEVEL_READ)
+    response = await save(client, project, _body())
+    assert response.status_code == 409, response.text
+    task = app.state.scheduled_task_store.get(rule.manager_task_id)
+    assert task is not None and task.session_id is None
 
 
 @pytest.mark.asyncio
