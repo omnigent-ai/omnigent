@@ -18,8 +18,7 @@ import { TabStripScroller } from "../TabStripScroller";
 import type { TabStripWidth } from "../workspaceTabs/useTabStripWidth";
 import type { TabId } from "../workspaceTabs/workspacePlace";
 import { TAB_GAP } from "../workspaceTabs/tabStripWidth";
-import { useStripControlsWidth } from "./stripControlsWidth";
-import { StripDragContext, StripEntryDragKeyContext } from "./stripDrag";
+import { StripDragContext, type StripDragOut, StripEntryDragKeyContext } from "./stripDrag";
 import { TAB_STRIP_MOTION, tabStripMotionStyle } from "./tabStripMotion";
 import { StripEntryMotionContext, useTabStripPresence } from "./useTabStripPresence";
 
@@ -49,6 +48,8 @@ export interface WorkspaceSidebarStripTabs {
   entries: readonly WorkspaceSidebarStripEntry[];
   /** Lets a tab be dragged to `overKey`'s place; without it, the strip's tabs stay put. */
   onReorder?: (activeKey: string, overKey: string) => void;
+  /** Lets a dragged tab be dropped outside the strip, such as onto a pane. */
+  dragOut?: StripDragOut;
   /**
    * The pinned tabs stay put beside the others as they scroll; otherwise, such as where they
    * don't all fit, they scroll first among the others.
@@ -66,7 +67,6 @@ export function WorkspaceSidebarFrame({
   trailing,
   banner,
   contentRef,
-  onControlsWidth,
   children,
 }: {
   stripWidth: TabStripWidth;
@@ -83,12 +83,9 @@ export function WorkspaceSidebarFrame({
   /** Between the strip and the content, such as a notice about the selected tab. */
   banner?: ReactNode;
   contentRef?: RefObject<HTMLDivElement | null>;
-  /** Told the sidebar width at which the strip's fixed controls, such as Collapse, just fit. */
-  onControlsWidth?: (width: number) => void;
   /** The tabs' content: a `WorkspaceSidebarTabPanel` each, and anything shown over them. */
   children: ReactNode;
 }) {
-  useStripControlsWidth(stripWidth.areaRef, onControlsWidth);
   return (
     <>
       <div
@@ -124,6 +121,7 @@ export function WorkspaceSidebarFrame({
                   scope={tabs.scope}
                   entries={tabs.entries}
                   onReorder={tabs.onReorder}
+                  dragOut={tabs.dragOut}
                   stripWidth={stripWidth}
                   pinsStayPut={tabs.pinsStayPut ?? true}
                 />
@@ -151,12 +149,14 @@ function StripEntries({
   scope,
   entries,
   onReorder,
+  dragOut,
   stripWidth,
   pinsStayPut,
 }: {
   scope: string;
   entries: readonly WorkspaceSidebarStripEntry[];
   onReorder?: (activeKey: string, overKey: string) => void;
+  dragOut?: StripDragOut;
   stripWidth: TabStripWidth;
   pinsStayPut: boolean;
 }) {
@@ -213,6 +213,7 @@ function StripEntries({
       keys={entries.map((entry) => entry.key)}
       pinnedKeys={new Set(entries.filter((entry) => entry.pinned).map((entry) => entry.key))}
       onReorder={onReorder}
+      dragOut={dragOut}
     >
       {shown}
     </StripDragContext>
@@ -232,11 +233,17 @@ export function WorkspaceSidebarTabPanel({
   return (
     <div
       data-workspace-tab-panel={tabId}
+      // Hidden by an attribute, not a class: the typography plugin's `[class~="not-prose"] *` rules
+      // make any class change here restyle the whole tab.
+      data-tab-hidden={!selected || undefined}
       className={cn(
         "flex min-h-0 flex-1 flex-col",
-        // Not display:none: hidden rows would measure 0px and collapse
-        // a virtualized tree's height, losing its scroll position.
-        !selected && "invisible absolute inset-0",
+        // Not display:none: hidden rows would measure 0px and collapse a virtualized tree's
+        // height, losing its scroll position. Not visibility either: it's inherited, so each
+        // switch would restyle every row.
+        "data-tab-hidden:absolute data-tab-hidden:inset-0 data-tab-hidden:-z-1 data-tab-hidden:[content-visibility:hidden]",
+        "data-tab-hidden:not-supports-[content-visibility:hidden]:invisible",
+        "data-tab-hidden:not-supports-[content-visibility:hidden]:[&_*]:transition-none",
       )}
     >
       {children}

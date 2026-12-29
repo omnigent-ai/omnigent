@@ -13,24 +13,25 @@ turns). It provides, over agy's connect-RPC surface:
   turn — used by the executor instead of agy's ``SendAgentMessage`` RPC (which
   agy records as a ``SYSTEM_MESSAGE``, "not actually sent by the user", and would
   never mirror as a user turn) and instead of typing into the TUI over tmux;
-* **turn interrupt** via ``CancelCascadeSteps`` (:func:`cancel_cascade_steps`),
-  used by the executor's interrupt path.
+* **turn interrupt** via ``CancelCascadeInvocation`` (:func:`cancel_cascade_invocation`),
+  followed by a trajectory-status check to confirm the stop.
 
 How agy exposes a control surface (verified end-to-end; see
 ``docs/claude/antigravity-sidecar-spike.md``):
 
-* A running ``agy`` process opens **two** ephemeral ``127.0.0.1`` TCP LISTEN
-  ports. The **lower** one is a TLS HTTP/2 **connect-RPC** server hosting
-  ``exa.language_server_pb.LanguageServerService``; the higher one is a plain
-  HTTP surface that 404s. The TLS cert is self-signed, so the client uses
-  ``verify=False``.
+* A running ``agy`` process serves the **connect-RPC**
+  ``exa.language_server_pb.LanguageServerService`` on ephemeral ``127.0.0.1``
+  TCP LISTEN ports. Older releases open a TLS "HTTPS (gRPC)" port and a plain
+  "HTTP" port in no fixed order; agy 1.5.32 opens only the plain one. Discovery
+  prefers TLS and falls back to plain HTTP per agy. The TLS cert is self-signed,
+  so the client uses ``verify=False``.
 * The ports are ephemeral and not configurable
   (``ANTIGRAVITY_SIDECAR_WEB_PORT`` is a sidecar-plugin no-op), so they are
   discovered from the loopback socket table — psutil per agy pid (cross-platform
   and already a hard dependency), falling back to ``lsof`` and then to
   ``/proc/net/tcp`` on hosts where the socket cannot be attributed to a pid.
   Omnigent launches also have a private startup log that identifies the live
-  process and its HTTPS port, allowing authenticated discovery without socket
+  process and its RPC ports, allowing authenticated discovery without socket
   attribution. Environment proxies are disabled for all local RPC traffic.
 * Ownership probe: ``POST .../GetConversationMetadata`` with REQUEST body
   ``{"conversationId": "<id>"}`` returns HTTP 200 whose RESPONSE echoes that id at
@@ -67,8 +68,9 @@ import stat
 import struct
 import subprocess
 import threading
+import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlparse
@@ -78,19 +80,13 @@ import psutil
 
 _logger = logging.getLogger(__name__)
 
-# connect-RPC service + methods on agy's TLS port.
+# connect-RPC service + methods on agy's RPC port.
 _LS_SERVICE = "exa.language_server_pb.LanguageServerService"
 _METHOD_HEARTBEAT = "Heartbeat"
 _METHOD_GET_CONVERSATION_METADATA = "GetConversationMetadata"
-# Turn-cancel methods. The NAMES are verified present in the agy 1.0.8 binary
-# (``strings`` → ``LanguageServerService/{CancelCascadeInvocation,
-# CancelCascadeSteps,ForceStopCascadeTree}``), but their request CONTRACTS are
-# NOT verified: the proto field tags show ``CancelCascadeInvocationRequest`` and
-# friends key on an internal ``cascade_id`` / ``invocation_id`` (agy's per-turn
-# identifiers) that the transcript forwarder does NOT have — it only knows the
-# *conversation* id, not the live cascade/invocation id — and the stop semantics
-# are unconfirmed on a live process. The best-effort interrupt
-# (:func:`interrupt_turn`) is therefore wired OFF by default; see its TODO.
+# CancelCascadeInvocation takes the running cascade id, not the conversation id.
+# The audit path remains disabled because it does not bind the running cascade.
+_METHOD_CANCEL_CASCADE_INVOCATION = "CancelCascadeInvocation"
 _METHOD_FORCE_STOP_CASCADE_TREE = "ForceStopCascadeTree"
 _METHOD_GET_CASCADE_TRAJECTORY_STEPS = "GetCascadeTrajectorySteps"
 _METHOD_CANCEL_CASCADE_STEPS = "CancelCascadeSteps"
@@ -155,6 +151,9 @@ _LSOF_TIMEOUT_S = 5.0
 # monkeypatching ``os``.
 _PROC_FS = "/proc"
 
+# Shared with pgrep, so use POSIX extended regex syntax.
+_HOMEBREW_AGY_PATH = r"Caskroom/antigravity-cli/[^/]+/antigravity"
+
 # Upper bound on how many loopback listeners ``_candidate_agy_rpc_ports`` will
 # Heartbeat-probe in the ``/proc/net/tcp`` fallback, so a host with an unusual
 # number of loopback services cannot make turn injection block for
@@ -171,6 +170,9 @@ _MAX_LOGGED_AMBIGUOUS_IDS = 10
 _RPC_PORT_OWNERS: OrderedDict[int, psutil.Process] = OrderedDict()
 _RPC_PORT_OWNERS_LOCK = threading.Lock()
 _MAX_RPC_PORT_OWNERS = 128
+
+# Loopback ports whose last successful Heartbeat was over plain HTTP.
+_PLAIN_HTTP_RPC_PORTS: set[int] = set()
 
 
 def _assert_loopback_url(url: str) -> None:
@@ -198,15 +200,19 @@ def _assert_loopback_url(url: str) -> None:
     raise ValueError(f"refusing non-loopback connect-RPC URL (verify is disabled): {url!r}")
 
 
-def _rpc_url(port: int, method: str) -> str:
+def _rpc_url(port: int, method: str, scheme: str | None = None) -> str:
     """
     Build the connect-RPC URL for a LanguageServerService method.
 
-    :param port: agy connect-RPC (TLS) port, e.g. ``52548``.
+    :param port: agy connect-RPC port, e.g. ``52548``.
     :param method: RPC method name, e.g. ``"SendAgentMessage"``.
-    :returns: Full ``https://127.0.0.1:<port>/<service>/<method>`` URL.
+    :param scheme: ``"https"`` or ``"http"``. Defaults to the scheme the port
+        last answered ``Heartbeat`` over, else ``"https"``.
+    :returns: Full ``<scheme>://127.0.0.1:<port>/<service>/<method>`` URL.
     """
-    return f"https://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
+    if scheme is None:
+        scheme = "http" if port in _PLAIN_HTTP_RPC_PORTS else "https"
+    return f"{scheme}://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
 
 
 def _flag_value(args: list[str], flag: str) -> str | None:
@@ -232,11 +238,11 @@ def _namespace_pid(pid: int) -> int:
 
 
 def _logged_rpc_ports(pid: int) -> list[int]:
-    """Read the HTTPS bind announcement from this process's private launch log."""
+    """Read the RPC bind announcements from this process's private launch log."""
     try:
         process = psutil.Process(pid)
         args = process.cmdline()
-        if not args or Path(args[0]).name != "agy":
+        if not args or not _is_agy_executable(args[0]):
             return []
         filename = _flag_value(args, "--log-file")
         if not filename:
@@ -256,14 +262,17 @@ def _logged_rpc_ports(pid: int) -> list[int]:
             prefix + rf"Starting language server process with pid {_namespace_pid(pid)}", lines[0]
         ):
             return []
+        ports = []
         for line in lines[1:]:
             match = re.fullmatch(
-                prefix + r"Language server listening on random port at (\d+) for HTTPS \(gRPC\)",
+                prefix
+                + r"Language server listening on random port at (\d+) for (?:HTTPS \(gRPC\)|HTTP)",
                 line,
             )
-            if match and process.is_running():
-                port = int(match[1])
-                return [port] if 0 < port < 65536 else []
+            if match and 0 < int(match[1]) < 65536:
+                ports.append(int(match[1]))
+        if process.is_running():
+            return sorted(ports)
     except (OSError, psutil.Error):
         pass
     return []
@@ -279,7 +288,7 @@ def _csrf_token_from_process(port: int, process: psutil.Process) -> str | None:
         if not process.is_running():
             return None
         args = process.cmdline()
-        if not args or Path(args[0]).name != "agy":
+        if not args or not _is_agy_executable(args[0]):
             return None
         token = _flag_value(args, "--csrf_token")
         if token and port in _pid_rpc_ports(process.pid) and process.is_running():
@@ -339,7 +348,7 @@ def _rpc_headers(port: int, content_type: str = "application/json") -> dict[str,
 
 
 # httpx transport seam. ``None`` (production) lets httpx use its real loopback
-# TLS transport with cert verification disabled (agy's cert is self-signed and
+# transport with cert verification disabled (agy's cert is self-signed and
 # the endpoint is loopback-only). Tests set this to an ``httpx.MockTransport``
 # to assert the URL / headers / body of each RPC without a real socket.
 #
@@ -551,22 +560,24 @@ def _list_loopback_listen_ports() -> list[int]:
     return sorted(ports)
 
 
-def _heartbeat_ok(port: int) -> bool:
+def _heartbeat_ok(port: int, scheme: str = "https", *, timeout_s: float | None = None) -> bool:
     """
     Return whether a port answers the connect-RPC ``Heartbeat`` with HTTP 200.
 
-    This is the canonical "is this the TLS connect-RPC port" probe: agy's lower
-    port returns 200 for ``Heartbeat {}``; the higher plain-HTTP port does not
-    (it 404s, or the TLS handshake fails). Any transport/TLS error counts as
-    "not it".
+    This is the canonical "is this a connect-RPC port" probe. Any transport/TLS
+    error counts as "not it". On success, later RPCs to the port use ``scheme``.
 
     :param port: Candidate loopback port, e.g. ``52548``.
+    :param scheme: ``"https"`` for agy's TLS listener or ``"http"`` for its
+        plain one.
+    :param timeout_s: Optional caller deadline for a bounded stop operation.
     :returns: ``True`` only when ``Heartbeat`` returns HTTP 200.
     """
-    url = _rpc_url(port, _METHOD_HEARTBEAT)
+    url = _rpc_url(port, _METHOD_HEARTBEAT, scheme)
     _assert_loopback_url(url)
     try:
-        with _sync_client(_PROBE_TIMEOUT_S) as client:
+        timeout = _PROBE_TIMEOUT_S if timeout_s is None else timeout_s
+        with _sync_client(timeout) as client:
             response = client.post(
                 url,
                 headers=_rpc_headers(port),
@@ -574,10 +585,52 @@ def _heartbeat_ok(port: int) -> bool:
             )
     except httpx.HTTPError:
         return False
-    return response.status_code == 200
+    if response.status_code != 200:
+        return False
+    if scheme == "http":
+        _PLAIN_HTTP_RPC_PORTS.add(port)
+    else:
+        _PLAIN_HTTP_RPC_PORTS.discard(port)
+    return True
 
 
-def _conversation_matches(port: int, conversation_id: str) -> bool:
+def _answering_rpc_ports(ports: Sequence[int], *, timeout_s: float | None = None) -> Iterator[int]:
+    """Yield agy ports answering Heartbeat, preferring TLS within an optional deadline."""
+    deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+
+    def _probe_timeout() -> float | None:
+        if deadline is None:
+            return None
+        return min(_PROBE_TIMEOUT_S, deadline - time.monotonic())
+
+    found_tls = False
+    for port in ports:
+        remaining = _probe_timeout()
+        if remaining is not None and remaining <= 0:
+            break
+        answered = (
+            _heartbeat_ok(port) if remaining is None else _heartbeat_ok(port, timeout_s=remaining)
+        )
+        if answered:
+            found_tls = True
+            yield port
+    if not found_tls:
+        for port in ports:
+            remaining = _probe_timeout()
+            if remaining is not None and remaining <= 0:
+                break
+            answered = (
+                _heartbeat_ok(port, "http")
+                if remaining is None
+                else _heartbeat_ok(port, "http", timeout_s=remaining)
+            )
+            if answered:
+                yield port
+
+
+def _conversation_matches(
+    port: int, conversation_id: str, *, timeout_s: float | None = None
+) -> bool:
     """
     Return whether the agy on ``port`` owns ``conversation_id``.
 
@@ -598,13 +651,15 @@ def _conversation_matches(port: int, conversation_id: str) -> bool:
     :param port: Validated connect-RPC port, e.g. ``52548``.
     :param conversation_id: agy conversation id to look for, e.g.
         ``"90468e33-..."``.
+    :param timeout_s: Optional caller deadline for a bounded stop operation.
     :returns: ``True`` only when the server confirms it hosts ``conversation_id``
         (200 + ``metadata.rootConversationId == conversation_id``).
     """
     url = _rpc_url(port, _METHOD_GET_CONVERSATION_METADATA)
     _assert_loopback_url(url)
     try:
-        with _sync_client(_PROBE_TIMEOUT_S) as client:
+        timeout = _PROBE_TIMEOUT_S if timeout_s is None else timeout_s
+        with _sync_client(timeout) as client:
             response = client.post(
                 url,
                 headers=_rpc_headers(port),
@@ -701,7 +756,16 @@ class AntigravityRpcError(Exception):
     """
 
 
-def _post_rpc_raising(port: int, method: str, body: dict[str, object]) -> None:
+def _post_rpc_raising(
+    port: int,
+    method: str,
+    body: dict[str, object],
+    *,
+    timeout_s: float = _RPC_CALL_TIMEOUT_S,
+    require_2xx: bool = False,
+    deadline: float | None = None,
+    should_send: Callable[[], bool] | None = None,
+) -> None:
     """
     POST a JSON body to a functional connect-RPC method, raising on any failure.
 
@@ -718,6 +782,7 @@ def _post_rpc_raising(port: int, method: str, body: dict[str, object]) -> None:
     :param method: LanguageServerService method name, e.g.
         ``"SendUserCascadeMessage"``.
     :param body: The request object to JSON-encode and POST.
+    :param timeout_s: Request timeout; pass the interrupt's remaining deadline for stops.
     :returns: ``None`` on success (HTTP < 400).
     :raises AntigravityRpcError: On a transport error (wrapped) or any HTTP
         status >= 400 (message is the raw response body text).
@@ -725,16 +790,48 @@ def _post_rpc_raising(port: int, method: str, body: dict[str, object]) -> None:
     url = _rpc_url(port, method)
     _assert_loopback_url(url)
     try:
-        with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
-            response = client.post(
-                url,
-                headers=_rpc_headers(port),
-                content=json.dumps(body).encode("utf-8"),
-            )
+        with _sync_client(timeout_s) as client:
+            headers = _rpc_headers(port)
+            content = json.dumps(body).encode("utf-8")
+            if should_send is not None and not should_send():
+                raise AntigravityRpcError("cancel target changed")
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise AntigravityRpcError("cancel deadline expired")
+            if remaining is None:
+                response = client.post(url, headers=headers, content=content)
+            else:
+                response = client.post(url, headers=headers, content=content, timeout=remaining)
     except httpx.HTTPError as e:
         raise AntigravityRpcError(f"transport error contacting agy: {e}") from e
-    if response.status_code >= 400:
+    if response.status_code >= 400 or (require_2xx and not response.is_success):
         raise AntigravityRpcError(response.text)
+
+
+def cancel_cascade_invocation(
+    port: int,
+    cascade_id: str,
+    *,
+    timeout_s: float = _RPC_CALL_TIMEOUT_S,
+    deadline: float | None = None,
+    should_send: Callable[[], bool] | None = None,
+) -> bool:
+    """Request cancellation of agy's current invocation for ``cascade_id``."""
+    if timeout_s <= 0:
+        return False
+    try:
+        _post_rpc_raising(
+            port,
+            _METHOD_CANCEL_CASCADE_INVOCATION,
+            {"cascadeId": cascade_id},
+            timeout_s=timeout_s,
+            require_2xx=True,
+            deadline=deadline if deadline is not None else time.monotonic() + timeout_s,
+            should_send=should_send,
+        )
+    except AntigravityRpcError:
+        return False
+    return True
 
 
 def handle_user_interaction(
@@ -943,7 +1040,9 @@ def get_available_models(port: int) -> dict[str, object]:
     return inner if isinstance(inner, dict) else body
 
 
-def get_all_cascade_trajectories(port: int) -> dict[str, object]:
+def get_all_cascade_trajectories(
+    port: int, *, timeout_s: float | None = None
+) -> dict[str, object]:
     """
     Return agy's cascade-trajectory summaries from ``GetAllCascadeTrajectories``.
 
@@ -985,6 +1084,8 @@ def get_all_cascade_trajectories(port: int) -> dict[str, object]:
     these summaries; this function only fetches them.
 
     :param port: Validated connect-RPC port, e.g. ``52548``.
+    :param timeout_s: How long the call may take, or ``None`` for
+        :data:`_RPC_CALL_TIMEOUT_S`.
     :returns: The parsed response body (at minimum ``{"trajectorySummaries":
         {...}}``), or ``{}`` when the 200 body is not a dict (guards against a
         future agy returning a non-object 200).
@@ -997,7 +1098,7 @@ def get_all_cascade_trajectories(port: int) -> dict[str, object]:
     """
     url = _rpc_url(port, _METHOD_GET_ALL_CASCADE_TRAJECTORIES)
     _assert_loopback_url(url)
-    with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
+    with _sync_client(_RPC_CALL_TIMEOUT_S if timeout_s is None else timeout_s) as client:
         response = client.post(
             url,
             headers=_rpc_headers(port),
@@ -1183,19 +1284,20 @@ def _list_agy_pids() -> list[int]:
     """
     Return pids of running ``agy`` processes (best-effort).
 
-    Isolated as a seam so tests can stub it. Matches the agy binary path
-    (``.../bin/agy``) to avoid matching unrelated commands that merely mention
-    "agy". Prefers ``pgrep -f`` (portable across Linux + macOS); when ``pgrep``
-    is unavailable — e.g. a minimal container image without ``procps`` — falls
-    back to a ``/proc`` cmdline scan (:func:`_list_agy_pids_from_proc`) so
-    discovery still works rather than silently yielding no candidates (which
-    surfaces to the user as the misleading "is the agy terminal still open?").
+    Matches ``agy`` and the staged binary that Homebrew's launcher execs.
+    Checks argv[0] to exclude wrappers that pass either path as an argument.
+    Prefers ``pgrep -f`` (portable across Linux + macOS). When ``pgrep`` is
+    unavailable (e.g. a minimal container image without ``procps``), it falls
+    back to a ``/proc`` cmdline scan
+    (:func:`_list_agy_pids_from_proc`) so discovery still works rather than
+    silently yielding no candidates (which surfaces to the user as the
+    misleading "is the agy terminal still open?").
 
     :returns: Candidate agy pids, newest-not-guaranteed order.
     """
     try:
         completed = subprocess.run(
-            ["pgrep", "-f", r"bin/agy"],
+            ["pgrep", "-f", rf"(^|/)(agy|{_HOMEBREW_AGY_PATH})( |$)"],
             capture_output=True,
             text=True,
             timeout=_LSOF_TIMEOUT_S,
@@ -1223,7 +1325,10 @@ def _list_agy_pids() -> list[int]:
 
 
 def _is_agy_executable(executable: str) -> bool:
-    return executable == "bin/agy" or executable.endswith("/bin/agy")
+    return (
+        Path(executable).name == "agy"
+        or re.search(rf"(^|/){_HOMEBREW_AGY_PATH}\Z", executable) is not None
+    )
 
 
 def _list_agy_pids_from_proc() -> list[int]:
@@ -1231,10 +1336,8 @@ def _list_agy_pids_from_proc() -> list[int]:
     Enumerate agy pids by scanning ``/proc/<pid>/cmdline`` (no ``pgrep`` needed).
 
     The Linux-only fallback for :func:`_list_agy_pids`. Matches the executable
-    rather than wrapper arguments containing ``bin/agy``. The launcher satisfies this because
-    :func:`omnigent.harnesses.antigravity_native.launch.agy_binary_path` resolves to an
-    absolute ``.../bin/agy`` path. Unreadable or vanished ``/proc`` entries are
-    skipped; a missing ``/proc`` (non-Linux) yields ``[]``.
+    rather than wrapper arguments naming ``agy``. Unreadable or vanished ``/proc``
+    entries are skipped; a missing ``/proc`` (non-Linux) yields ``[]``.
 
     :returns: Candidate agy pids.
     """
@@ -1259,25 +1362,21 @@ def _list_agy_pids_from_proc() -> list[int]:
 
 def discover_language_server_port(pid: int) -> int | None:
     """
-    Resolve the connect-RPC (TLS) port for a known agy pid.
+    Resolve the connect-RPC port for a known agy pid.
 
-    Uses the pid's loopback sockets or private launch log and returns the first
-    (lowest) one that answers ``Heartbeat`` with HTTP 200 — agy's lower port is
-    the TLS connect-RPC surface and the higher one is plain HTTP that fails the
-    probe. Probing lowest-first means the connect-RPC port is found without
-    assuming the two ports are exactly adjacent.
+    Uses the pid's loopback sockets or private launch log and returns the lowest
+    one that answers ``Heartbeat`` with HTTP 200 over TLS, or over plain HTTP
+    when none answers over TLS.
 
     :param pid: agy process id, e.g. ``72753``.
     :returns: The validated connect-RPC port, or ``None`` when the process has
         no loopback listeners or none answer ``Heartbeat`` (e.g. agy has exited
         or has not finished binding).
     """
-    ports = _pid_rpc_ports(pid)
-    for port in ports:
-        if _heartbeat_ok(port):
-            _logger.debug("agy connect-RPC port resolved: pid=%s port=%s", pid, port)
-            return port
-    return None
+    port = next(_answering_rpc_ports(_pid_rpc_ports(pid)), None)
+    if port is not None:
+        _logger.debug("agy connect-RPC port resolved: pid=%s port=%s", pid, port)
+    return port
 
 
 # Bound on how deep the pane->agy descendant walk descends, so a pathological or
@@ -1408,7 +1507,7 @@ def _agy_pid_in_pane_subtree(pane_pid: int) -> int | None:
     sandboxed launch. So: if the pane pid is itself a live agy pid, return it;
     otherwise breadth-first walk the pane pid's descendants and return the first
     that is a live agy pid. The walk is intersected with :func:`_list_agy_pids`
-    (the same ``bin/agy`` cmdline match used everywhere) so a non-agy descendant
+    (the same executable-name match used everywhere) so a non-agy descendant
     is never mistaken for agy, and is depth- and visited-bounded so a cyclic or
     pathological process table cannot hang it.
 
@@ -1659,23 +1758,31 @@ def _can_attribute_any_agy_port() -> bool:
     return any(_pid_rpc_ports(pid) for pid in _list_agy_pids())
 
 
-def _candidate_agy_rpc_ports() -> list[int]:
+def _candidate_agy_rpc_ports(*, timeout_s: float | None = None) -> list[int]:
     """
     Return every live agy connect-RPC port, validated by ``Heartbeat``.
 
     Prefer process-owned sockets, then the process's private startup log.
     Authenticated probes use only a token bound to the destination by one of
     these sources. For legacy processes with neither source, scan the loopback
-    socket table without credentials. Callers still confirm conversation
+    socket table without credentials. Each attributed agy's ports are probed
+    over TLS first, then over plain HTTP. Callers still confirm conversation
     ownership before writing to a discovered port.
 
+    :param timeout_s: Optional total probe deadline for a bounded stop operation.
     :returns: Sorted connect-RPC ports that answer ``Heartbeat`` with HTTP 200.
     """
+    deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+
+    def _remaining() -> float | None:
+        return None if deadline is None else deadline - time.monotonic()
+
     agy_pids = _list_agy_pids()
-    ports: set[int] = set()
+    port_groups: dict[tuple[int, ...], None] = {}
     for pid in agy_pids:
-        ports.update(_pid_rpc_ports(pid))
-    if agy_pids and not ports:
+        if ports := _pid_rpc_ports(pid):
+            port_groups[tuple(ports)] = None
+    if agy_pids and not port_groups:
         loopback = _list_loopback_listen_ports()
         if len(loopback) > _MAX_FALLBACK_PROBE_PORTS:
             _logger.warning(
@@ -1686,8 +1793,30 @@ def _candidate_agy_rpc_ports() -> list[int]:
                 _MAX_FALLBACK_PROBE_PORTS,
             )
             loopback = loopback[:_MAX_FALLBACK_PROBE_PORTS]
-        ports.update(loopback)
-    return [port for port in sorted(ports) if _heartbeat_ok(port)]
+        # Without a CSRF token only a legacy TLS agy can answer these probes.
+        answering: list[int] = []
+        for port in loopback:
+            remaining = _remaining()
+            if remaining is not None and remaining <= 0:
+                break
+            probe_timeout = None if remaining is None else min(_PROBE_TIMEOUT_S, remaining)
+            answered = (
+                _heartbeat_ok(port)
+                if probe_timeout is None
+                else _heartbeat_ok(port, timeout_s=probe_timeout)
+            )
+            if answered:
+                answering.append(port)
+        return answering
+    if deadline is None:
+        return sorted({port for ports in port_groups for port in _answering_rpc_ports(ports)})
+    answering_ports: set[int] = set()
+    for ports in port_groups:
+        remaining = _remaining()
+        if remaining is None or remaining <= 0:
+            break
+        answering_ports.update(_answering_rpc_ports(ports, timeout_s=remaining))
+    return sorted(answering_ports)
 
 
 def conversation_id_owned_by_pid(pid: int, candidate_ids: Iterable[str]) -> str | None:
@@ -1777,7 +1906,9 @@ def conversation_id_owned_by_pid(pid: int, candidate_ids: Iterable[str]) -> str 
     return None
 
 
-def resolve_language_server_port(conversation_id: str) -> int | None:
+def resolve_language_server_port(
+    conversation_id: str, *, timeout_s: float | None = None
+) -> int | None:
     """
     Resolve agy's connect-RPC port for a conversation by validated discovery.
 
@@ -1798,11 +1929,27 @@ def resolve_language_server_port(conversation_id: str) -> int | None:
     :param conversation_id: agy conversation id the turn targets, e.g.
         ``"90468e33-..."``. Used to disambiguate when multiple agy processes
         run.
+    :param timeout_s: Optional total discovery deadline for a bounded stop.
     :returns: A validated connect-RPC port that hosts ``conversation_id``, or
         ``None`` when no running agy could be resolved.
     """
-    for port in _candidate_agy_rpc_ports():
-        if _conversation_matches(port, conversation_id):
+    deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+    ports = (
+        _candidate_agy_rpc_ports()
+        if timeout_s is None
+        else _candidate_agy_rpc_ports(timeout_s=timeout_s)
+    )
+    for port in ports:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            break
+        if remaining is None:
+            matches = _conversation_matches(port, conversation_id)
+        else:
+            matches = _conversation_matches(
+                port, conversation_id, timeout_s=min(_PROBE_TIMEOUT_S, remaining)
+            )
+        if matches:
             _logger.info(
                 "agy connect-RPC port resolved by conversation match: port=%s conversation=%s",
                 port,
@@ -1827,38 +1974,16 @@ async def interrupt_turn(port: int, conversation_id: str) -> bool:
     at ``DONE``), so a cancel can at most stop *subsequent* tools in the same
     turn — it never prevents the violation.
 
-    .. warning:: **Wired OFF — request contract unverified.**
-       agy 1.0.8 exposes ``ForceStopCascadeTree`` / ``CancelCascadeInvocation`` /
-       ``CancelCascadeSteps`` on the connect-RPC surface (method names verified in
-       the binary), but the request CONTRACT is **not** verified: the proto field
-       tags show these key on an internal ``cascade_id`` / ``invocation_id`` —
-       agy's per-turn identifiers, which are NOT exposed in the transcript and
-       which this forwarder does not hold (it only knows the *conversation* id).
-       The stop semantics are also unconfirmed against a live process. Until the
-       request shape (and the cascade-id source) is verified end-to-end, this
-       function does not issue an RPC: it logs and returns ``False`` so the gated
-       caller treats the interrupt as unavailable and relies on the audit warning
-       alone.
+    .. warning:: **Wired OFF.** This audit caller knows the conversation id but
+       does not bind the running cascade id required by ``CancelCascadeInvocation``.
+       It must not guess a target from the conversation id.
 
-       TODO(antigravity-interrupt): verify ``ForceStopCascadeTreeRequest`` (does
-       it accept the conversation id, or does it require a cascade id obtained
-       from ``GetCascadeTrajectorySteps`` / a metadata RPC?) on a live agy, then
-       implement the POST (a loopback connect-RPC call like the
-       ``GetConversationMetadata`` probe above) and flip
-       ``_INTERRUPT_ON_AUDIT_DENY`` (forwarder) to opt-in.
-
-    :param port: agy connect-RPC (TLS) port, e.g. ``52548``.
+    :param port: agy connect-RPC port, e.g. ``52548``.
     :param conversation_id: agy conversation id whose turn should be stopped.
-    :returns: ``True`` when agy accepted the cancel; ``False`` when the interrupt
-        is unavailable (currently always, pending contract verification) or the
-        call failed. Never raises — fail-open.
+    :returns: ``False`` because this audit path cannot identify the running cascade.
     """
-    # Intentionally not issuing an RPC: the request contract is unverified and
-    # the forwarder lacks agy's internal cascade/invocation id. Returning False
-    # keeps the caller fail-open (the audit warning still surfaces). The method
-    # constant is referenced so the verified name is not dead and a future
-    # implementation has the anchor.
-    del port  # unused until the contract is verified (see warning above)
+    # The audit caller lacks the running cascade id; its warning remains visible.
+    del port
     _logger.debug(
         "agy turn interrupt requested but unavailable (RPC %s contract unverified); "
         "relying on the audit warning only: conversation=%s",

@@ -65,7 +65,7 @@ export function CommentReactionsBar({
         );
       })}
       {addReaction && (
-        // The smiley runs the card's Add Reaction… command, as its ⋯ menu and ⌘K do. It stays
+        // The smiley runs the card's Add reaction… command, as its ⋯ menu and ⌘K do. It stays
         // the popover's trigger, so closing the picker returns focus to it from any entry point.
         <Popover open={pickerOpen} onOpenChange={(open) => !open && setPickerOpen(false)}>
           <PopoverTrigger asChild>

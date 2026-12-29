@@ -115,8 +115,9 @@ def _open_review(
     sidebar, review = open_diffs(page, base_url, session_id, _WINDOW)
     sidebar.get_by_role("button", name="Full screen", exact=True).click()
     expect(page.locator("[data-maximized]")).to_have_count(1)
+    # The review's count of files, as the viewed count of a review that keeps marks.
     expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
-        f"{len(files)} file" + ("s" if len(files) > 1 else ""), timeout=60_000
+        f"0 / {len(files)} viewed", timeout=60_000
     )
     if reveal is not None:
         choose_in_tree(page, sidebar, reveal)

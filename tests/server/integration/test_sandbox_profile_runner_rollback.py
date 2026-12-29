@@ -14,6 +14,7 @@ from omnigent.host.frames import HostHelloFrame
 from omnigent.server.managed_hosts import ManagedHostLaunch
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.orchestration import _bind_and_launch_managed_runner
+from tests._helpers.statements import recorded_statements
 from tests.server.integration._sandbox_profile_support import (
     _OWNER,
     _Env,
@@ -27,6 +28,7 @@ from tests.server.integration._sandbox_profile_support import (
 @pytest.mark.parametrize("relaunch", [False, True])
 async def test_failed_runner_preserves_only_persistent_host_affinity(
     env: _Env,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
     relaunch: bool,
@@ -49,6 +51,7 @@ async def test_failed_runner_preserves_only_persistent_host_affinity(
     tracker.begin(session_id)
     bind_host = env.conversations.bind_profiled_host
     clear_host = env.conversations.clear_host_binding
+    rollback_sql: list[str] = []
     clear_started, release_clear = threading.Event(), threading.Event()
 
     def failed_bind(*args, **kwargs) -> None:
@@ -58,9 +61,14 @@ async def test_failed_runner_preserves_only_persistent_host_affinity(
     def delayed_clear(*args, **kwargs):
         clear_started.set()
         assert release_clear.wait(timeout=10)
-        return clear_host(*args, **kwargs)
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            result = clear_host(*args, **kwargs)
+        rollback_sql.extend(statements)
+        return result
 
-    async def launch_runner(conv: Conversation, *_args: object) -> object:
+    async def launch_runner(
+        conv: Conversation, *_args: object, expected_host_id: str | None = None
+    ) -> object:
         runner_id = uuid.uuid4().hex
         env.conversations.replace_runner_id(conv.id, runner_id)
         return sessions_routes._HostLaunchAttempt(
@@ -109,6 +117,14 @@ async def test_failed_runner_preserves_only_persistent_host_affinity(
                 await asyncio.wait_for(task, timeout=10)
 
     assert launch.settled.is_set() and launch.error is not None
+    assert (
+        launch.error
+        == {
+            "profile": "failed to bind managed host",
+            "runner": "harness is unavailable",
+            "tunnel": "managed runner did not connect after launch",
+        }[failure]
+    )
     assert env.catalog.get_session_snapshot(session_id) == snapshot
     session = env.conversations.get_conversation(session_id)
     assert session is not None
@@ -118,6 +134,8 @@ async def test_failed_runner_preserves_only_persistent_host_affinity(
         assert env.hosts.get_host(host_id) is not None
         assert env.recording.terminations == []
     else:
+        assert rollback_sql
+        assert not any("conversation_labels" in sql for sql in rollback_sql), rollback_sql
         assert session.host_id is None and session.workspace is None
         assert session.runner_id is None
         assert env.catalog._store.get_session_host_id(session_id) is None

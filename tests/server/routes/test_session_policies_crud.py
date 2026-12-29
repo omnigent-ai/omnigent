@@ -8,7 +8,11 @@ a ``policy_store``. These tests use the shared policy app with a route-only clie
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from collections.abc import AsyncIterator
+from typing import Any
 from unittest.mock import patch
 
 import httpx
@@ -21,6 +25,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 
 
 @pytest_asyncio.fixture()
@@ -82,6 +87,46 @@ async def test_create_session_policy_duplicate_name(
     assert resp.status_code == 409
 
 
+async def test_concurrent_creates_of_one_name_get_one_policy_and_conflicts(
+    client: httpx.AsyncClient, session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same-name creates in flight together are written one at a time.
+
+    The store checks that the name is free before it inserts, and on a non-SQLite
+    database two overlapping writes could both pass that check. On the event loop
+    they never overlapped, and the routes keep that while writing in a worker:
+    exactly one create succeeds, the rest get 409, and only one policy is stored.
+    """
+    in_flight = peak = 0
+    counter = threading.Lock()
+    real_create = SqlAlchemyPolicyStore.create
+
+    def slow_create(self: SqlAlchemyPolicyStore, *args: Any, **kwargs: Any) -> Any:
+        nonlocal in_flight, peak
+        with counter:
+            in_flight += 1
+            peak = max(peak, in_flight)
+        try:
+            time.sleep(0.2)
+            return real_create(self, *args, **kwargs)
+        finally:
+            with counter:
+                in_flight -= 1
+
+    monkeypatch.setattr(SqlAlchemyPolicyStore, "create", slow_create)
+    responses = await asyncio.gather(
+        *(
+            client.post(f"/v1/sessions/{session_id}/policies", json=_policy_payload(name="same"))
+            for _ in range(3)
+        )
+    )
+
+    assert sorted(r.status_code for r in responses) == [200, 409, 409]
+    assert peak == 1
+    listed = await client.get(f"/v1/sessions/{session_id}/policies")
+    assert [p["name"] for p in listed.json()["data"] if p["name"] == "same"] == ["same"]
+
+
 async def test_create_session_policy_nonexistent_session(
     client: httpx.AsyncClient,
 ) -> None:
@@ -106,6 +151,50 @@ async def test_create_session_policy_unregistered_python(
         ),
     )
     assert resp.status_code == 400
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+async def test_create_session_cel_policy_rejects_expression_failing_on_a_phase(
+    client: httpx.AsyncClient, session_id: str
+) -> None:
+    """A CEL policy that cannot evaluate on some event type is not stored."""
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/policies",
+        json=_policy_payload(
+            name="unguarded_cel",
+            type="python",
+            handler="omnigent.policies.builtins.cel.cel_policy",
+            factory_params={
+                "expression": 'event.data.name == "sys_os_shell" ? {"result": "DENY"} : null'
+            },
+        ),
+    )
+    assert resp.status_code == 400
+    assert "fails to evaluate a request event" in resp.json()["error"]["message"]
+    listed = await client.get(f"/v1/sessions/{session_id}/policies")
+    assert [p for p in listed.json()["data"] if p["source"] == "session"] == []
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+async def test_create_session_cel_policy_accepts_guarded_expression(
+    client: httpx.AsyncClient, session_id: str
+) -> None:
+    """A CEL policy that evaluates on every event type is stored."""
+    expression = (
+        'event.type == "tool_call" && event.data.name == "sys_os_shell"'
+        ' ? {"result": "DENY"} : null'
+    )
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/policies",
+        json=_policy_payload(
+            name="guarded_cel",
+            type="python",
+            handler="omnigent.policies.builtins.cel.cel_policy",
+            factory_params={"expression": expression},
+        ),
+    )
+    assert resp.status_code == 200
+    assert resp.json()["factory_params"] == {"expression": expression}
 
 
 # ── GET /sessions/{session_id}/policies ───────────────────────────────

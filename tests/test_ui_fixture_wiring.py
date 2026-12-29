@@ -160,3 +160,145 @@ def test_codex(native_codex_mock_session):
     result.stdout.fnmatch_lines(["*managed ANTHROPIC_BASE_URL overrides the mock provider*"])
     assert "private.example" not in result.stdout.str()
     assert "secret" not in result.stdout.str()
+
+
+def _drive_makereport_hook(item: object, report: object) -> None:
+    """Run the real ``pytest_runtest_makereport`` hookwrapper for a failed call phase."""
+    from types import SimpleNamespace
+
+    from tests.e2e_ui import conftest as fixtures
+
+    hook = fixtures.pytest_runtest_makereport(item, SimpleNamespace(when="call"))
+    next(hook)
+    try:
+        hook.send(SimpleNamespace(get_result=lambda: report))
+    except StopIteration:
+        return
+    raise AssertionError("hook did not finish after the outcome was sent")
+
+
+def _failed_item(output_dir: Path, stash: object) -> object:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        stash=stash,
+        fixturenames=["live_server"],
+        funcargs={"output_path": str(output_dir)},
+        config=SimpleNamespace(getoption=lambda name, default=None: default),
+        get_closest_marker=lambda name: None,
+    )
+
+
+def test_failed_artifact_capture_notes_the_error_without_raising(tmp_path: Path) -> None:
+    """A failed evidence write through the real hook is noted on the report, not raised."""
+    from types import SimpleNamespace
+
+    from tests.e2e_ui import conftest as fixtures
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file, not a directory", encoding="utf-8")
+    item = _failed_item(blocker / "case", pytest.Stash())
+    item.stash[fixtures._TEST_LOG_START_KEY] = fixtures._TestLogStart(offsets={})
+    report = SimpleNamespace(failed=True, skipped=False, sections=[])
+
+    _drive_makereport_hook(item, report)
+
+    assert report.sections
+    assert "mkdir" in report.sections[0][1]
+
+
+def test_one_failed_copy_does_not_skip_the_other_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A copy that cannot be written is noted, and the remaining logs are still copied."""
+    from types import SimpleNamespace
+
+    from tests.e2e_ui import conftest as fixtures
+
+    stdio_dir = tmp_path / "stdio"
+    stdio_dir.mkdir()
+    (stdio_dir / "a.log").write_text("first\n", encoding="utf-8")
+    (stdio_dir / "b.log").write_text("second\n", encoding="utf-8")
+    output_dir = tmp_path / "case"
+    output_dir.mkdir()
+    # The copy target for a.log is a directory, so writing it fails.
+    (output_dir / "shared-a.log").mkdir()
+    monkeypatch.setitem(
+        fixtures._server_state,
+        "shared_runner_logs",
+        fixtures._RunnerLogFiles(stdio_dir, tmp_path / "runner-process.log"),
+    )
+    monkeypatch.setitem(fixtures._server_state, "server_process_log", tmp_path / "server.log")
+    item = _failed_item(output_dir, pytest.Stash())
+    item.stash[fixtures._TEST_LOG_START_KEY] = fixtures._TestLogStart(offsets={})
+    report = SimpleNamespace(failed=True, skipped=False, sections=[])
+
+    _drive_makereport_hook(item, report)
+
+    assert (output_dir / "shared-b.log").read_text(encoding="utf-8") == "second\n"
+    assert any("shared-a.log" in text for _, text in report.sections)
+
+
+def test_recovered_runner_logs_hold_only_the_failing_tests_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runner recovered by an earlier test is still captured, with only this test's lines."""
+    from types import SimpleNamespace
+
+    from tests.e2e_ui import conftest as fixtures
+
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    monkeypatch.setitem(
+        fixtures._server_state,
+        "shared_runner_logs",
+        fixtures._RunnerLogFiles(shared_dir, tmp_path / "shared-runner-process.log"),
+    )
+    monkeypatch.setitem(fixtures._server_state, "server_process_log", tmp_path / "server.log")
+    recovered_dir = tmp_path / "respawn"
+    recovered_dir.mkdir()
+    recovered_process = tmp_path / "respawn-process.log"
+    monkeypatch.setitem(fixtures._server_state, "respawn_runner_logs", [])
+    # Test A recovers the runner and writes its lines; test B starts after that.
+    fixtures._server_state["respawn_runner_logs"].append(
+        fixtures._RunnerLogFiles(recovered_dir, recovered_process)
+    )
+    (recovered_dir / "runner.log").write_text("A-stdio\n", encoding="utf-8")
+    recovered_process.write_text("A-process\n", encoding="utf-8")
+    stash = pytest.Stash()
+    fixtures._record_test_log_start(stash)
+    # Test B writes through the recovered runner, then fails.
+    with (recovered_dir / "runner.log").open("a", encoding="utf-8") as handle:
+        handle.write("B-stdio\n")
+    with recovered_process.open("a", encoding="utf-8") as handle:
+        handle.write("B-process\n")
+    output_dir = tmp_path / "case"
+    item = _failed_item(output_dir, stash)
+    report = SimpleNamespace(failed=True, skipped=False, sections=[])
+
+    _drive_makereport_hook(item, report)
+
+    assert (output_dir / "respawn-1-runner-process.log").read_text(
+        encoding="utf-8"
+    ) == "B-process\n"
+    assert (output_dir / "respawn-1-runner.log").read_text(encoding="utf-8") == "B-stdio\n"
+
+
+def test_copy_stays_within_cap_when_the_log_grows_mid_copy(tmp_path: Path) -> None:
+    """Bytes appended between measuring and reading do not push the copy past the cap."""
+    from tests.e2e_ui import conftest as fixtures
+
+    line = "x" * 99 + "\n"
+    source = tmp_path / "runner.log"
+    source.write_text(line * 30_000, encoding="utf-8")
+    target = tmp_path / "copy.log"
+
+    def grow() -> None:
+        with source.open("a", encoding="utf-8") as handle:
+            handle.write(line * 10_000)
+
+    fixtures._write_log_tail(target, source, after_measure=grow)
+
+    copied = target.read_bytes()
+    assert len(copied) <= fixtures._FAILURE_LOG_TAIL_BYTES
+    assert copied.endswith(b"\n")

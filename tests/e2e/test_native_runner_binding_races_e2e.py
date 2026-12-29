@@ -228,10 +228,12 @@ def test_native_send_rechecks_binding_after_runner_miss(
         result = _wait(
             lambda: (
                 rows
-                if answer in json.dumps(rows := _items(client, owner.base_url, session_id))
+                if answer
+                in (transcript := json.dumps(rows := _items(client, owner.base_url, session_id)))
+                and prompt in transcript
                 else None
             ),
-            "the native CLI's reply to the original message",
+            "the native CLI's prompt receipt and reply",
         )
         assert sum(answer in json.dumps(item) for item in result) == 1, result
         assert sum(prompt in json.dumps(item) for item in result) == 1, result

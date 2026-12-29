@@ -189,15 +189,8 @@ describe("markdownListStackFormat on hand-edited descriptions", () => {
   });
 
   it("never verifies a section a code example holds", () => {
-    // A no-break space can't close the fence, and an outdented fence opens a new one.
-    for (const before of [
-      "```\n```\u00a0\n",
-      "- Example\n  ```\n  sample\n```\n",
-      "- Example\n   ```\n   sample\n ```\n",
-      "-\tExample\n   ```\n",
-    ]) {
-      expect(parse(`${before}${LINEAR}\`\`\`\n`)).toBeNull();
-    }
+    // Where a fence opens and closes is markdownLines' to decide; its tests hold those cases.
+    expect(parse(`\`\`\`\n${LINEAR}\`\`\`\n`)).toBeNull();
   });
 
   it("never verifies a section inside an HTML comment", () => {

@@ -1,4 +1,5 @@
-// Check Again reports a change only where the fresh read shows that very change made: a closed
+// @vitest-environment node
+// Check again reports a change only where the fresh read shows that very change made: a closed
 // PR keeps its draft flag, so it never confirms Ready or Convert, and a report goes once.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";

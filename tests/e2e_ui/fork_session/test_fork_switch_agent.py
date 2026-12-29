@@ -35,12 +35,14 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterator
 
 import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
 from tests.e2e_ui.conftest import _FILES_PROBE_ENV_AGENT_NAME
+from tests.e2e_ui.sessions._sidebar_helpers import delete_forked_sessions
 
 # Unique marker so the copied-transcript assertion can't match UI chrome or
 # another test's message.
@@ -49,6 +51,11 @@ _MARKER = "tangerine-switch-marker"
 _WRAPPER_LABEL_KEY = "omnigent.wrapper"
 _CARRY_HISTORY_LABEL_KEY = "omnigent.fork.carry_history"
 _SOURCE_EXTERNAL_SESSION_LABEL_KEY = "omnigent.fork.source_external_session_id"
+
+
+@pytest.fixture(autouse=True)
+def _delete_forks(pytestconfig: pytest.Config, page: Page, live_server: str) -> Iterator[None]:
+    yield from delete_forked_sessions(pytestconfig, page, live_server)
 
 
 def _agent_id_by_name(base_url: str, name: str) -> str:

@@ -48,6 +48,25 @@ def _run(monkeypatch: pytest.MonkeyPatch, tool_name: str) -> tuple[dict, bool]:
     return json.loads(out.getvalue() or "{}"), called["hit"]
 
 
+def test_an_unencodable_request_is_blocked_not_raised(
+    monkeypatch: pytest.MonkeyPatch, wired_env: None
+) -> None:
+    """A forced encoding failure reaches the real post path and blocks the tool call."""
+
+    def cannot_encode(*_args: object, **_kwargs: object) -> None:
+        raise RecursionError("maximum recursion depth exceeded while encoding")
+
+    monkeypatch.setattr("omnigent.native.native_policy_hook._post_evaluate_request", cannot_encode)
+    monkeypatch.setattr(
+        "sys.stdin", io.StringIO(json.dumps({"tool_name": "terminal", "tool_input": {}}))
+    )
+    out = io.StringIO()
+    monkeypatch.setattr("sys.stdout", out)
+    hermes_policy_hook.main()
+    result = json.loads(out.getvalue())
+    assert result["decision"] == "block"
+
+
 @pytest.mark.parametrize(
     "tool_name",
     [

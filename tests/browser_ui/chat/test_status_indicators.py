@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import re
 from itertools import pairwise
 
 import pytest
@@ -16,10 +14,6 @@ from tests.browser_ui.chat.session_contract import (
     session_status_event,
 )
 
-_WORKING_LABEL_RE = re.compile(
-    r"^(Working|Cooking|Crunching|Tinkering|Pondering|Brewing|Noodling|Wrangling|"
-    r"Conjuring|Assembling|Percolating|Untangling|Scheming|Finagling|Whirring|Puzzling)…$"
-)
 _MONITOR_TASK = {
     "id": "monitor-ci",
     "type": "shell",
@@ -125,68 +119,143 @@ def test_mobile_layout_reveals_timestamps_and_pending_steering(
         }"""
     )
     assert notice_box is not None and timestamp_box is not None
-    assert notice_box["y"] == pytest.approx(timestamp_box["y"], abs=1)
-    assert notice_box["x"] + notice_box["width"] <= timestamp_box["x"] + 1
+    assert notice_box["y"] + notice_box["height"] / 2 == pytest.approx(
+        timestamp_box["y"] + timestamp_box["height"] / 2, abs=1
+    )
+    body = page.get_by_test_id("user-message-body")
+    expect(body).to_have_css("opacity", "0.7")
+    _assert_steering_hint_aligned(notice)
+    body.tap()
+    expect(footer.get_by_test_id("message-timestamp").locator("..")).to_have_css("opacity", "0")
+    expect(notice).to_have_css("opacity", "1")
 
 
-@pytest.mark.parametrize("message", ["text", "attachment"])
-def test_steering_explanation_stays_visible_on_desktop(
-    page: Page, chat_session_contract: ChatSessionContract, message: str
+def _assert_steering_hint_aligned(notice: Locator) -> None:
+    """The full hint wraps inside the chat beside the right-aligned actions."""
+    geometry = notice.evaluate(
+        """notice => {
+          const bubble = notice.closest('[data-testid="message-bubble"]');
+          return {
+            hint: notice.getBoundingClientRect().toJSON(),
+            container: bubble.getBoundingClientRect().toJSON(),
+            body: bubble.querySelector('[data-testid="user-message-body"]')
+              .getBoundingClientRect().toJSON(),
+            row: notice.nextElementSibling.getBoundingClientRect().toJSON(),
+            clipped: notice.scrollWidth > notice.clientWidth,
+          };
+        }"""
+    )
+    hint, body, row = geometry["hint"], geometry["body"], geometry["row"]
+    assert hint["right"] <= row["left"]
+    assert row["right"] == pytest.approx(body["right"], abs=1)
+    assert hint["top"] + hint["height"] / 2 == pytest.approx(row["top"] + row["height"] / 2, abs=1)
+    assert hint["left"] >= geometry["container"]["left"] - 1
+    assert not geometry["clipped"]
+
+
+@pytest.mark.parametrize("message", ["short", "long", "attachment"])
+@pytest.mark.parametrize("width", [640, 1280])
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_steering_explanation_reveals_on_hover_and_restores_opacity_when_read(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    message: str,
+    width: int,
+    theme: str,
 ) -> None:
-    """An unread steer shows its note and whole footer without waiting for hover."""
+    """Unread content is faded; hover/focus reveals aligned details without moving it."""
     chat = chat_session_contract
     chat.harness = "codex-native"
     chat.update_session(status="running", labels={"omnigent.wrapper": "codex-native-ui"})
     chat.contract.json(f"/v1/sessions/{chat.session_id}/codex_goal", {"goal": None})
     chat.reject_uploads = False
-    page.set_viewport_size({"width": 1280, "height": 900})
+    if width == 640:
+        # The desktop app retains hover controls in a narrow window.
+        page.add_init_script(
+            """window.omnigentDesktop = {
+              kind: "electron",
+              setBadgeCount() {},
+              notify() { return Promise.resolve(false); },
+              onNotificationActivated() { return () => {}; },
+            };"""
+        )
+    page.emulate_media(color_scheme=theme)
+    page.set_viewport_size({"width": width, "height": 900})
     page.goto(chat.url)
     chat.wait_for_stream()
     chat.emit_busy("current")
     expect(page.get_by_test_id("working-indicator")).to_be_visible()
     page.evaluate("localStorage.setItem('omnigent:always-steer', 'true')")
     chat.event_ack = {"queued": True, "pending_id": "steer"}
-    if message == "text":
-        page.get_by_label("Message the agent").fill("Read this after your current step")
+    if message != "attachment":
+        text = "floo" if message == "short" else "Read this after your current step. " * 8
+        page.get_by_label("Message the agent").fill(text)
     else:
         page.locator('form.chat-composer-form input[type="file"]').set_input_files(
             [{"name": "notes.txt", "mimeType": "text/plain", "buffer": b"Notes"}]
         )
     send = page.get_by_role("button", name="Send", exact=True)
     expect(send).to_be_enabled()
-    send.click()
+    with page.expect_response(
+        lambda response: response.url.endswith(f"/{chat.session_id}/events")
+    ):
+        send.click()
     notice = page.get_by_test_id("message-awaiting-agent")
-    expect(notice).to_be_visible()
+    expect(notice).to_have_count(1)
     page.mouse.move(0, 0)
-    opacity = """element => {
-      let value = 1;
-      for (let node = element; node; node = node.parentElement)
-        value *= Number(getComputedStyle(node).opacity);
-      return value;
-    }"""
-    for element in (notice, page.get_by_test_id("message-timestamp")):
-        page.wait_for_function(
-            f"element => ({opacity})(element) >= 0.99", arg=element.element_handle()
-        )
+    expect(notice).to_have_css("opacity", "0")
+    body = page.get_by_test_id("user-message-body")
+    expect(body).to_have_css("opacity", "0.7")
+    bubble = page.get_by_test_id("message-bubble").filter(has=notice)
+    page.wait_for_function(
+        "element => element.getAnimations().every(a => a.playState === 'finished')",
+        arg=bubble.element_handle(),
+    )
+    resting_box = bubble.bounding_box()
+    body.hover()
+    expect(notice).to_have_css("opacity", "1")
+    expect(body).to_have_css("opacity", "0.7")
+    expect(page.get_by_test_id("message-timestamp").locator("..")).to_have_css("opacity", "1")
+    assert bubble.bounding_box() == pytest.approx(resting_box, abs=1)
+    _assert_steering_hint_aligned(notice)
 
+    page.mouse.move(0, 0)
+    expect(notice).to_have_css("opacity", "0")
+    focus_target = (
+        notice
+        if message == "attachment"
+        else bubble.get_by_role("button", name="Copy", exact=True)
+    )
+    focus_target.focus()
+    expect(focus_target).to_be_focused()
+    expect(notice).to_have_css("opacity", "1")
+    _assert_steering_hint_aligned(notice)
 
-def _presented_frames_per_second(page: Page, seconds: float) -> float:
-    browser = page.context.browser
-    assert browser is not None
-    browser.start_tracing(page=page, categories=["viz"])
-    page.wait_for_timeout(seconds * 1000)
-    events = json.loads(browser.stop_tracing())["traceEvents"]
-    return sum(event.get("name") == "Display::DrawAndSwap" for event in events) / seconds
+    content = chat.event_posts[-1]["body"]["data"]["content"]
+    chat.emit(
+        {
+            "event": "session.input.consumed",
+            "data": {
+                "type": "session.input.consumed",
+                "data": {
+                    "item_id": "read-steer",
+                    "type": "message",
+                    "cleared_pending_id": "steer",
+                    "data": {"role": "user", "content": content, "user_authored": True},
+                },
+            },
+        }
+    )
+    expect(notice).to_have_count(0)
+    expect(body).to_have_css("opacity", "1")
+    expect(page.get_by_test_id("copy-message-link")).to_be_enabled()
 
 
 def test_bare_idle_clears_the_live_working_indicator(
     page: Page,
     chat_session_contract: ChatSessionContract,
 ) -> None:
-    """The real SPA consumes a running edge followed by an id-less idle.
-
-    While no events arrive, the Working indicator keeps moving without redrawing at display rate.
-    """
+    """The real SPA consumes a running edge followed by an id-less idle."""
     chat = chat_session_contract
     page.goto(chat.url)
     expect(page.get_by_label("Message the agent")).to_be_visible(timeout=20_000)
@@ -195,20 +264,11 @@ def test_bare_idle_clears_the_live_working_indicator(
 
     chat.emit_busy("browser-turn")
     expect(working).to_be_visible(timeout=10_000)
-    working_font = working.locator(".text-shimmer").evaluate(
+    working_font = working.get_by_text("Working…", exact=True).evaluate(
         "element => getComputedStyle(element).fontFamily"
     )
     body_font = page.evaluate("() => getComputedStyle(document.body).fontFamily")
     assert working_font == body_font
-    shimmer = working.locator(".text-shimmer").element_handle()
-    started = shimmer.evaluate("element => getComputedStyle(element).backgroundPosition")
-    frames_per_second = _presented_frames_per_second(page, 3)
-    assert 5 <= frames_per_second < 30, f"a waiting session drew {frames_per_second:.1f} frames/s"
-    page.wait_for_function(
-        f"element => getComputedStyle(element).backgroundPosition !== {json.dumps(started)}",
-        arg=shimmer,
-        timeout=2_000,
-    )
 
     chat.emit_idle(None)
     expect(working).to_be_hidden(timeout=10_000)
@@ -325,46 +385,25 @@ _RECORD_CLOSING_ROW = """(() => {
 })()"""
 
 
-# Pauses the indicator's animations and steps them through 3.4s, recording what moves.
-_STEP_WORKING_ANIMATIONS = """(indicator) => {
-  const starfish = indicator.querySelector(".otto-working");
-  const eye = starfish.querySelector(".otto-eye");
-  const label = indicator.querySelector(".text-shimmer");
-  const animations = indicator.getAnimations({ subtree: true });
-  for (const animation of animations) animation.pause();
-  const frames = [];
-  for (let time = 0; time <= 3400; time += 100) {
-    for (const animation of animations) animation.currentTime = time;
-    const row = starfish.parentElement.getBoundingClientRect();
-    frames.push({
-      starfishTop: starfish.getBoundingClientRect().top - row.top,
-      eyeHeight: eye.getBoundingClientRect().height,
-      labelShimmer: getComputedStyle(label).backgroundPosition,
-    });
-  }
-  return frames;
-}"""
-
-
-def test_working_starfish_holds_still_while_it_blinks_and_the_label_shimmers(
+@pytest.mark.parametrize("reduced_motion", [False, True], ids=["animated", "reduced-motion"])
+def test_working_label_respects_reduced_motion(
     page: Page,
     chat_session_contract: ChatSessionContract,
+    reduced_motion: bool,
 ) -> None:
-    """Only the starfish's eyes and the label animate while Working shows."""
+    """The working label shimmers only when the reader allows motion."""
     chat = chat_session_contract
+    page.emulate_media(reduced_motion="reduce" if reduced_motion else "no-preference")
     page.goto(chat.url)
     expect(page.get_by_label("Message the agent")).to_be_visible(timeout=20_000)
     chat.wait_for_stream()
-    working = page.get_by_test_id("working-indicator")
-
     chat.emit_busy("browser-turn")
-    expect(working).to_be_visible(timeout=10_000)
 
-    frames = working.evaluate(_STEP_WORKING_ANIMATIONS)
-    tops = sorted({frame["starfishTop"] for frame in frames})
-    assert len(tops) == 1, f"the starfish moved between offsets {tops}"
-    assert len({frame["eyeHeight"] for frame in frames}) > 1, "the eyes stopped blinking"
-    assert len({frame["labelShimmer"] for frame in frames}) > 1, "the label stopped shimmering"
+    working = page.get_by_test_id("working-indicator")
+    label = working.get_by_text("Working…", exact=True)
+    expect(label).to_be_visible(timeout=10_000)
+    expect(label).to_have_css("animation-name", "none" if reduced_motion else "tw-shimmer")
+    expect(working.locator("svg")).to_have_count(0)
 
 
 def test_blocked_reason_reaches_the_live_working_indicator(
@@ -394,7 +433,7 @@ def test_blocked_reason_reaches_the_live_working_indicator(
 
     chat.emit(session_status_event(chat.session_id, "running"))
     expect(working).not_to_contain_text("Waiting for your approval", timeout=10_000)
-    expect(working.get_by_text(_WORKING_LABEL_RE)).to_be_visible(timeout=10_000)
+    expect(working.get_by_text("Working…", exact=True)).to_be_visible(timeout=10_000)
 
     chat.emit_idle(None)
     expect(working).to_be_hidden(timeout=10_000)

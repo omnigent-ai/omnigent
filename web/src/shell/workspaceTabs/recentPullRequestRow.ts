@@ -39,6 +39,15 @@ export function knownPullRequestStatus(
   return hasNewerPullRequestLifecycle(linked, details, readAt) ? linked : details;
 }
 
+/** A PR's title from its details already read, or else from the session's link to it. */
+export function knownPullRequestTitle(
+  url: string,
+  facts: RecentPullRequestFacts,
+): string | undefined {
+  const linked = facts.linked.find((pr) => pr.url === url);
+  return facts.details.get(url)?.title?.trim() || linked?.title?.trim() || undefined;
+}
+
 export interface RecentPullRequestRow {
   label: string;
   /** `author · [provider · host ·] repository`, leaving out what isn't known. */
@@ -75,9 +84,8 @@ export function recentPullRequestRows(
   return new Map(
     urls.map((url) => {
       const details = facts.details.get(url);
-      const linked = linkedByUrl.get(url);
       const identity = identities.get(url);
-      const title = details?.title?.trim() || linked?.title?.trim() || undefined;
+      const title = knownPullRequestTitle(url, facts);
       const author = details?.author?.trim() || undefined;
       const where = identity ? [...identity.qualifiers, identity.repository].filter(Boolean) : [];
       const description = [author, ...where].filter(Boolean).join(" · ");

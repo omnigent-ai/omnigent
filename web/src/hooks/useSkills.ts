@@ -48,6 +48,12 @@ export async function fetchSkills(
   return { skills: body.skills, warnings };
 }
 
+// Stable empties: callers memoize on these, so a fresh array per render would defeat them.
+const NO_SKILLS: SkillSummary[] = [];
+const NO_WARNINGS: string[] = [];
+const SESSION_SKILLS_REFRESH_MS = 5 * 60_000;
+const SKILLS_RETRY_MS = 60_000;
+
 /** Shared cache key, so other host-scoped readers reuse the composer's catalogs. */
 export function skillsQueryKey(target: SkillsTarget | null) {
   return ["skills", target?.sessionId, target] as const;
@@ -68,10 +74,13 @@ export function useSkills({ target, enabled = true, starting = false }: SkillsOp
     queryFn: available ? ({ signal }) => fetchSkills(target, signal) : skipToken,
     enabled: available,
     staleTime: 30_000,
-    refetchInterval: (skillsQuery) =>
-      available && (target.sessionId !== undefined || skillsQuery.state.status === "error")
-        ? 60_000
-        : false,
+    refetchInterval: (skillsQuery) => {
+      if (!available) return false;
+      if (skillsQuery.state.status === "error") return SKILLS_RETRY_MS;
+      if (target.sessionId === undefined) return false;
+      // Incomplete discoveries keep retrying promptly; complete catalogs change infrequently.
+      return skillsQuery.state.data?.warnings.length ? SKILLS_RETRY_MS : SESSION_SKILLS_REFRESH_MS;
+    },
     retry: false,
   });
   const skillsStatus: SkillsStatus = !available
@@ -84,8 +93,8 @@ export function useSkills({ target, enabled = true, starting = false }: SkillsOp
         ? "error"
         : "ready";
   return {
-    skills: available ? (query.data?.skills ?? []) : [],
-    skillsWarnings: available ? (query.data?.warnings ?? []) : [],
+    skills: available ? (query.data?.skills ?? NO_SKILLS) : NO_SKILLS,
+    skillsWarnings: available ? (query.data?.warnings ?? NO_WARNINGS) : NO_WARNINGS,
     skillsStatus,
     refetch: query.refetch,
   };

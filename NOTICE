@@ -64,6 +64,9 @@ ________________
 
 This Software contains code from the following open source projects, licensed under the MIT license (https://opensource.org/license/mit):
 
+feather - https://github.com/feathericons/feather
+Copyright (c) 2013-present Cole Bemis
+
 setuptools - https://pypi.org/project/setuptools/
 Copyright setuptools contributors.
 
@@ -146,6 +149,9 @@ Copyright (c) 2009, Jay Loden, Dave Daeschler, Giampaolo Rodola. All rights rese
 ________________
 
 This Software contains code from the following open source projects, licensed under the ISC license (https://opensource.org/license/isc):
+
+lucide - https://github.com/lucide-icons/lucide
+Copyright (c) 2026 Lucide Icons and Contributors
 
 pexpect - https://pypi.org/project/pexpect/
 Copyright (c) 2013-2016, Pexpect development team. Copyright (c) 2012, Noah Spurrier.

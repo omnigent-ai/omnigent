@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useMemo, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { isRetryableRequestError } from "@/lib/queryRetry";
+import { ApiError } from "@/lib/sessionsApi";
 import { EXTENSIONS_QUERY_KEY, fetchExtensionCatalog } from "./catalog";
 import type { ExtensionCatalogItem } from "./types";
 
@@ -24,6 +26,8 @@ export async function loadExtensionCatalog(
     return await fetcher(signal);
   } catch (error) {
     if (signal?.aborted) throw error;
+    // A rate limit or a server error passes: fail the read so it is read again later.
+    if (error instanceof ApiError && isRetryableRequestError(error)) throw error;
     console.warn("Extension catalog is unavailable");
     return EMPTY_EXTENSIONS;
   }

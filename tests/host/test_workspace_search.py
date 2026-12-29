@@ -25,6 +25,9 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     FILE_SEARCH_MODE_FUZZY,
     FILE_SEARCH_MODE_SUBSTRING,
     FILE_SEARCH_MODE_UNSPECIFIED,
+    FILE_SEARCH_SOURCE_GIT_INDEX,
+    FILE_SEARCH_SOURCE_UNSPECIFIED,
+    FILE_SEARCH_SOURCE_WORKING_TREE,
     SEARCH_ORDER_PRIORITY,
     SEARCH_ORDER_UNSPECIFIED,
     SEARCH_ORDER_WALK,
@@ -54,19 +57,20 @@ def _fresh_listers() -> Iterator[None]:
     workspace_text_priority._changes.clear()
 
 
-async def _search(root: Path, query: str, **fields: object) -> SearchFilesResponse:
-    request = SearchFilesRequest(query=query, mode=FILE_SEARCH_MODE_SUBSTRING, **fields)  # type: ignore[arg-type]
+# Most cases cover the working tree, untracked and ignored files included; the
+# index-only default has its own tests.
+async def _search_in(root: Path, mode: int, query: str, **fields: object) -> SearchFilesResponse:
+    fields.setdefault("source", FILE_SEARCH_SOURCE_WORKING_TREE)
+    request = SearchFilesRequest(query=query, mode=mode, **fields)  # type: ignore[arg-type]
     return await search_files(root, request)
+
+
+async def _search(root: Path, query: str, **fields: object) -> SearchFilesResponse:
+    return await _search_in(root, FILE_SEARCH_MODE_SUBSTRING, query, **fields)
 
 
 async def _fuzzy(root: Path, query: str, **fields: object) -> SearchFilesResponse:
-    request = SearchFilesRequest(query=query, mode=FILE_SEARCH_MODE_FUZZY, **fields)  # type: ignore[arg-type]
-    return await search_files(root, request)
-
-
-async def _search_in(root: Path, mode: int, query: str, **fields: object) -> SearchFilesResponse:
-    request = SearchFilesRequest(query=query, mode=mode, **fields)  # type: ignore[arg-type]
-    return await search_files(root, request)
+    return await _search_in(root, FILE_SEARCH_MODE_FUZZY, query, **fields)
 
 
 # Both ways of finding files must consider the same candidates.
@@ -103,11 +107,18 @@ async def test_ignored_files_are_searched_only_when_asked(
 ) -> None:
     root = _ignoring_repository(tmp_path / "repo")
 
-    response = await _search_in(root, mode, "main", include_git_ignored=include_git_ignored)
+    response = await _search_in(
+        root,
+        mode,
+        "main",
+        source=FILE_SEARCH_SOURCE_WORKING_TREE,
+        include_git_ignored=include_git_ignored,
+    )
 
     assert sorted(_paths(response)) == expected
     assert response.indexed_paths == 4  # a.txt, src/main.py, src/new_main.py, src/.gitignore
     assert not response.truncated and not response.untracked_unavailable
+    assert response.source == FILE_SEARCH_SOURCE_WORKING_TREE
 
 
 async def test_listed_symlinks_show_whether_or_not_ignored_files_are_searched(
@@ -189,12 +200,66 @@ async def test_ignored_matches_cannot_crowd_out_an_unignored_one(tmp_path: Path)
     assert "zzz_match" not in _paths(shown)
 
 
-async def test_a_subfolder_search_reports_paths_beneath_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("source", "expected", "indexed_paths"),
+    [
+        (FILE_SEARCH_SOURCE_GIT_INDEX, ["main.py"], 1),
+        (FILE_SEARCH_SOURCE_WORKING_TREE, ["main.py", "new_main.py"], 3),
+    ],
+    ids=["git-index", "working-tree"],
+)
+async def test_a_subfolder_search_reports_paths_beneath_it(
+    tmp_path: Path, source: int, expected: list[str], indexed_paths: int
+) -> None:
     root = _ignoring_repository(tmp_path / "repo")
+    for directory in ("other", "src-other", "srcx"):
+        (root / directory).mkdir()
+        for index in range(32):
+            (root / directory / f"main_{index:03}.py").write_text("x")
+    _git(root, "add", "other", "src-other", "srcx")
+    listing = await files_module.workspace_files(root).list_files(
+        files_module.Deadline(10), untracked=source == FILE_SEARCH_SOURCE_WORKING_TREE
+    )
+    assert listing is not None
+    checked = 0
 
-    response = await _search(root, "main", path="src")
+    class CountedPath(str):
+        def startswith(
+            self, prefix: str | tuple[str, ...], start: int = 0, end: int | None = None
+        ) -> bool:
+            nonlocal checked
+            checked += 1
+            return super().startswith(prefix, start, end)
 
-    assert _paths(response) == ["main.py", "new_main.py"]
+    listing.tracked[:] = [CountedPath(path) for path in listing.tracked]
+
+    response = await _search(root, "main", path="src", source=source)
+
+    assert _paths(response) == expected
+    assert response.indexed_paths == indexed_paths
+    assert checked <= 2  # one tracked file, then the first path outside src/
+
+
+async def test_an_index_only_substring_search_does_not_copy_the_tracked_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _ignoring_repository(tmp_path / "repo")
+    listing = await files_module.workspace_files(root).list_files(
+        files_module.Deadline(10), untracked=False
+    )
+    assert listing is not None
+    search_indexed_paths = workspace_search.search_indexed_paths
+
+    def search_listed_paths(*args: object, **kwargs: object) -> object:
+        assert args[1] is listing.tracked
+        return search_indexed_paths(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(workspace_search, "search_indexed_paths", search_listed_paths)
+
+    response = await _search(root, "main", source=FILE_SEARCH_SOURCE_GIT_INDEX)
+
+    assert _paths(response) == ["src/main.py"]
+    assert response.indexed_paths == 2
 
 
 @_BOTH_MODES
@@ -305,6 +370,74 @@ async def test_fuzzy_results_keep_to_the_path_scopes_and_globs(tmp_path: Path) -
     assert _paths(globbed) == ["docs/workspace.md"]
 
 
+@pytest.mark.parametrize(
+    ("base", "expected_tracked", "expected_untracked"),
+    [
+        ("src", ["a.txt", "deep/b.txt"], ["deep/new.txt", "new-a.txt", "new-z.txt"]),
+        ("src/deep", ["b.txt"], ["new.txt"]),
+        ("missing", [], []),
+    ],
+)
+def test_a_scoped_corpus_checks_only_the_tracked_paths_beneath_it(
+    tmp_path: Path,
+    base: str,
+    expected_tracked: list[str],
+    expected_untracked: list[str],
+) -> None:
+    checked = 0
+
+    class CountedPath(str):
+        def startswith(
+            self, prefix: str | tuple[str, ...], start: int = 0, end: int | None = None
+        ) -> bool:
+            nonlocal checked
+            checked += 1
+            return super().startswith(prefix, start, end)
+
+    tracked = sorted(
+        CountedPath(path)
+        for path in [
+            *(f"aaa/{index:04}.txt" for index in range(4096)),
+            "src",
+            "src-other/outside.txt",
+            "src/a.txt",
+            "src/deep/b.txt",
+            "srcx/outside.txt",
+            *(f"zzz/{index:04}.txt" for index in range(4096)),
+        ]
+    )
+    listing = files_module.FileListing(
+        tracked=tracked,
+        untracked=[
+            "src/new-z.txt",
+            "src/a.txt",  # staged since the untracked listing
+            "src/deep/new.txt",
+            "src-other/outside.txt",
+            "src/new-a.txt",
+        ],
+        incomplete=False,
+    )
+    search = workspace_search._FuzzySearch(
+        root=tmp_path,
+        base=base,
+        scope=DirectoryScope((), ()),
+        query="",
+        limit=10,
+        include=[],
+        exclude=[],
+        include_git_ignored=False,
+        listing=listing,
+        source=FILE_SEARCH_SOURCE_WORKING_TREE,
+        in_scope=lambda path: True,
+        describe_link=lambda *args: pytest.fail("Corpora must not read metadata"),
+    )
+
+    corpora = workspace_search._git_corpora(search)
+
+    assert [corpus.paths for corpus in corpora] == [expected_tracked, expected_untracked]
+    assert checked <= len(expected_tracked) + 1
+
+
 async def test_fuzzy_mode_skips_deleted_files_and_never_describes_outside_links(
     tmp_path: Path,
 ) -> None:
@@ -378,14 +511,50 @@ async def test_directory_scopes_are_literal_paths_matched_by_component(tmp_path:
     assert _paths(ignored_too) == ["src/hit.txt"]
 
 
-def test_overlapping_scopes_are_reduced_to_the_outermost(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("includes", "excludes", "expected"),
+    [
+        (
+            ["a/b/c", "a", "a/b", "a"],
+            ["a/x", "a/x/y", "a/x"],
+            DirectoryScope(includes=("a",), excludes=("a/x",)),
+        ),
+        (
+            ["a/b/c", "a-", "a", "a/b", "a.b", "a0", "a-/b", "a.b/c"],
+            ["a/x/y", "a/x-", "a/x", "a/x.y", "a/x0", "a/x-/y"],
+            DirectoryScope(
+                includes=("a", "a-", "a.b", "a0"),
+                excludes=("a/x", "a/x-", "a/x.y", "a/x0"),
+            ),
+        ),
+        (["a/b", "", "a"], [], DirectoryScope(includes=(), excludes=())),
+        ([], [], DirectoryScope(includes=(), excludes=())),
+    ],
+)
+def test_overlapping_scopes_are_reduced_to_the_outermost(
+    tmp_path: Path, includes: list[str], excludes: list[str], expected: DirectoryScope
+) -> None:
     for directory in ("a/b/c", "a/x"):
         (tmp_path / directory).mkdir(parents=True)
 
-    scope = DirectoryScope.parse(tmp_path, ["a/b/c", "a", "a/b", "a"], ["a/x", "a/x/y", "a/x"])
+    assert DirectoryScope.parse(tmp_path, includes, excludes) == expected
 
-    assert scope == DirectoryScope(includes=("a",), excludes=("a/x",))
-    assert DirectoryScope.parse(tmp_path, ["a", ""], []).includes == ()
+
+def test_many_disjoint_scopes_need_only_linear_ancestry_checks() -> None:
+    checked = 0
+
+    class CountedPath(str):
+        def startswith(
+            self, prefix: str | tuple[str, ...], start: int = 0, end: int | None = None
+        ) -> bool:
+            nonlocal checked
+            checked += 1
+            return super().startswith(prefix, start, end)
+
+    directories = [CountedPath(f"packages/module-{index:04d}/src") for index in range(4096)]
+
+    assert workspace_search._outermost(directories[::-1]) == tuple(directories)
+    assert checked <= len(directories)
 
 
 @pytest.mark.parametrize(
@@ -460,6 +629,50 @@ async def test_an_untracked_listing_failure_is_reported_with_the_tracked_results
 
     assert _paths(response) == ["a.txt"]
     assert response.untracked_unavailable
+
+
+@_BOTH_MODES
+@pytest.mark.parametrize(
+    "source",
+    [FILE_SEARCH_SOURCE_UNSPECIFIED, FILE_SEARCH_SOURCE_GIT_INDEX],
+    ids=["default", "git index"],
+)
+async def test_an_index_only_search_never_walks_and_says_what_it_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, source: int
+) -> None:
+    """By default, or when asked, only Git's index answers; the walk's options are ignored."""
+    root = _ignoring_repository(tmp_path / "repo")
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("an index-only search walked the disk")
+
+    monkeypatch.setattr(workspace_search, "walk_search", refuse)
+    response = await _search_in(
+        root, mode, "main", source=source, include_git_ignored=True, retry_untracked=True
+    )
+
+    assert _paths(response) == ["src/main.py"] and response.indexed_paths == 2
+    assert response.untracked_unavailable  # new_main.py and build/main.o may be missing
+    assert response.source == FILE_SEARCH_SOURCE_GIT_INDEX
+
+
+@_BOTH_MODES
+async def test_outside_a_repository_every_source_walks_and_says_so(
+    tmp_path: Path, mode: int
+) -> None:
+    (tmp_path / "main.py").write_text("x")
+
+    response = await _search_in(tmp_path, mode, "main", source=FILE_SEARCH_SOURCE_GIT_INDEX)
+
+    assert _paths(response) == ["main.py"] and not response.untracked_unavailable
+    assert response.source == FILE_SEARCH_SOURCE_WORKING_TREE
+
+
+async def test_an_unknown_source_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ConnectError) as refused:
+        await _search(tmp_path, "main", source=7)
+
+    assert refused.value.code == Code.INVALID_ARGUMENT
 
 
 async def test_searching_runs_only_hardened_git_and_writes_nothing(

@@ -128,14 +128,14 @@ export const FILTER_FIELDS: readonly FilterField[] = [
   },
   {
     id: "head",
-    label: "Head Branch",
+    label: "Head branch",
     multi: false,
     valuesOf: (entry) => branchOf(entry, "head_ref"),
     labelOfKey: (key) => key,
   },
   {
     id: "base",
-    label: "Base Branch",
+    label: "Base branch",
     multi: false,
     valuesOf: (entry) => branchOf(entry, "base_ref"),
     labelOfKey: (key) => key,

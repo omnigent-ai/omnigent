@@ -1,6 +1,9 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import {
+  EVERY_SESSION_FAMILY_COLLAPSED,
+  continuesSessionFamily,
   heldFolderRows,
   isIndentedSibling,
   isSessionPinned,
@@ -11,6 +14,22 @@ const member = (id: string, created_at: number, representative_id = "a") =>
   ({ id, created_at, family: { id: "family", representative_id, pinned: false } }) as Conversation;
 
 describe("session families", () => {
+  it("recognizes consecutive family members without joining standalone rows", () => {
+    const parent = member("parent", 1);
+    const nested = member("nested", 2);
+    expect(continuesSessionFamily(nested, parent)).toBe(true);
+    expect(continuesSessionFamily(parent, nested)).toBe(true);
+    expect(
+      continuesSessionFamily({ ...nested, family: { ...nested.family!, id: "other" } }, parent),
+    ).toBe(false);
+    for (const family of [null, undefined]) {
+      const standalone = { id: "standalone", family } as Conversation;
+      expect(continuesSessionFamily(standalone, parent)).toBe(false);
+      expect(continuesSessionFamily(parent, standalone)).toBe(false);
+      expect(continuesSessionFamily(standalone, standalone)).toBe(false);
+    }
+  });
+
   it("keeps family position, promotes the canonical representative and never nests twice", () => {
     const [a, b, c] = [member("a", 1), member("b", 2), member("c", 3)];
     const standalone = { id: "x", created_at: 4 } as Conversation;
@@ -25,6 +44,19 @@ describe("session families", () => {
     expect(orderSessionFamilies(promoted).map((row) => row.id)).toEqual(["b", "c"]);
     expect(isIndentedSibling(promoted[1])).toBe(false);
     expect(orderSessionFamilies([b])).toEqual([b]);
+    // Nested members keep the sorted order they arrive in, or a separate member order.
+    expect(orderSessionFamilies([standalone, b, a, c]).map((row) => row.id)).toEqual([
+      "x",
+      "a",
+      "b",
+      "c",
+    ]);
+    expect(
+      orderSessionFamilies([b, standalone, a, c], undefined, [c, b, a]).map((row) => row.id),
+    ).toEqual(["a", "c", "b", "x"]);
+    expect(
+      orderSessionFamilies([b, standalone, a, c], undefined, [{ ...b }]).map((row) => row.id),
+    ).toEqual(["a", "b", "c", "x"]);
     // Removal reaches the list before the server's replacement metadata.
     expect(orderSessionFamilies([c, standalone, b]).map((row) => row.id)).toEqual(["b", "c", "x"]);
     expect(b.family?.representative_id).toBe("a");
@@ -52,10 +84,35 @@ describe("session families", () => {
     const ids = (held: Conversation[]) => held.map((row) => row.id);
     const none = new Set<string>();
     expect(ids(heldFolderRows(rows, "b", none))).toEqual(["a", "c", "b"]);
+    expect(ids(heldFolderRows([standalone, b, a, c], "b", none))).toEqual(["a", "b", "c"]);
     expect(ids(heldFolderRows(rows, "x", none))).toEqual(["x"]);
     expect(heldFolderRows(rows, "missing", none)).toEqual([]);
     const collapsed = new Set(["family"]);
     expect(ids(heldFolderRows(rows, "a", collapsed))).toEqual(["a", "c", "b"]);
     expect(ids(heldFolderRows(rows, "b", collapsed))).toEqual(["b"]);
+  });
+
+  it("lists only family heads, holding the head for an open nested session, when every family collapses", () => {
+    const [a, b, c] = [member("a", 1), member("b", 2), member("c", 3)];
+    const standalone = { id: "x", created_at: 4 } as Conversation;
+    const rows = [standalone, a, c, b];
+    const ids = (held: Conversation[]) => held.map((row) => row.id);
+    expect(ids(orderSessionFamilies(rows, EVERY_SESSION_FAMILY_COLLAPSED))).toEqual(["x", "a"]);
+    expect(ids(heldFolderRows(rows, "b", EVERY_SESSION_FAMILY_COLLAPSED))).toEqual(["a"]);
+    expect(ids(heldFolderRows(rows, "x", EVERY_SESSION_FAMILY_COLLAPSED))).toEqual(["x"]);
+    const draft = { ...member("temp:draft", 5), nested_draft_source_id: "a" };
+    const creating = { ...member("temp:creating", 6), provisional: true };
+    const withDrafts = [...rows, draft, creating];
+    expect(ids(orderSessionFamilies(withDrafts, EVERY_SESSION_FAMILY_COLLAPSED))).toEqual([
+      "x",
+      "a",
+      "temp:creating",
+      "temp:draft",
+    ]);
+    expect(ids(heldFolderRows(withDrafts, "b", EVERY_SESSION_FAMILY_COLLAPSED))).toEqual([
+      "a",
+      "temp:creating",
+      "temp:draft",
+    ]);
   });
 });

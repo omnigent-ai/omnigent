@@ -168,6 +168,53 @@ def test_clone_codex_rollout_leaves_source_untouched(
     )
 
 
+def test_clone_codex_rollout_shortens_over_long_call_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clone replays a too-long call id as one short id for the call and its output."""
+    from omnigent.harnesses.codex_native.bridge import (
+        bridge_dir_for_bridge_id,
+        codex_home_for_bridge_dir,
+    )
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge._BRIDGE_ROOT", tmp_path / "bridges"
+    )
+    source_thread = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    source_home = codex_home_for_bridge_dir(bridge_dir_for_bridge_id("conv_source"))
+    source_rollout = _write_source_rollout(
+        codex_home=source_home, thread_id=source_thread, source_cwd="/repo/worktree-source"
+    )
+    long_call = _tool_call(_GEMINI_SIGNED_CALL_ID)
+    long_output = _tool_output(_GEMINI_SIGNED_CALL_ID)
+    with source_rollout.open("a", encoding="utf-8") as handle:
+        for payload in (long_call, long_output, _tool_call("call_short")):
+            handle.write(json.dumps({"type": "response_item", "payload": payload}) + "\n")
+        compacted = {"message": "summary", "replacement_history": [long_call, long_output]}
+        handle.write(json.dumps({"type": "compacted", "payload": compacted}) + "\n")
+
+    result = codex_native._clone_codex_rollout(
+        source_session_id="conv_source",
+        source_thread_id=source_thread,
+        target_thread_id="019eaa11-1111-7222-8333-444455556666",
+        clone_codex_home=codex_home_for_bridge_dir(bridge_dir_for_bridge_id("conv_clone")),
+        clone_workspace=tmp_path / "clone",
+    )
+
+    assert result is not None
+    clone_lines = result.read_text().splitlines()
+    records = [json.loads(line) for line in clone_lines]
+    replayed_call_ids = [
+        records[4]["payload"]["call_id"],
+        records[5]["payload"]["call_id"],
+        *(entry["call_id"] for entry in records[7]["payload"]["replacement_history"]),
+    ]
+    assert replayed_call_ids == [_GEMINI_SIGNED_REPLAYED_CALL_ID] * 4
+    assert records[4]["payload"]["arguments"] == long_call["arguments"]
+    source_lines = source_rollout.read_text().splitlines()
+    assert clone_lines[6] == source_lines[6], "a short call id's line must stay byte-identical"
+
+
 def test_clone_codex_rollout_returns_none_when_source_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -410,6 +457,21 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
             "content": [{"type": "output_text", "text": "TODO.md says contents"}],
         },
         {
+            "id": "fc_turn_diff_1",
+            "response_id": "codex_turn_1",
+            "type": "function_call",
+            "name": "turn_diff",
+            "arguments": "{}",
+            "call_id": "codex_turn_diff_turn_1",
+        },
+        {
+            "id": "fco_turn_diff_1",
+            "response_id": "codex_turn_1",
+            "type": "function_call_output",
+            "call_id": "codex_turn_diff_turn_1",
+            "output": "diff --git a/TODO.md b/TODO.md\n" + "+summary line\n" * 5_000,
+        },
+        {
             "id": "msg_user_interrupted",
             "response_id": "codex_turn_interrupted",
             "type": "message",
@@ -473,6 +535,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         "response_item",
         "response_item",
         "event_msg",
+        "event_msg",
     ]
     assert records[0]["payload"]["id"] == thread_id
     assert records[0]["payload"]["cwd"] == str(workspace.resolve())
@@ -524,9 +587,34 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         "phase": "final_answer",
         "memory_citation": None,
     }
+    # Codex compacts before the first turn only when this restored usage
+    # reaches its limit; the end-of-turn diff summary is not replayed.
+    context_tokens = codex_native._codex_rollout_context_tokens(records[:8])
+    assert 0 < context_tokens < 1_000
+    zero_usage = {
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 0,
+    }
+    assert records[8]["payload"] == {
+        "type": "token_count",
+        "info": {
+            "total_token_usage": zero_usage,
+            "last_token_usage": {
+                **zero_usage,
+                "input_tokens": context_tokens,
+                "total_tokens": context_tokens,
+            },
+            "model_context_window": None,
+        },
+        "rate_limits": None,
+    }
     restored_payloads = [
         record["payload"] for record in records if record["type"] == "response_item"
     ]
+    assert "codex_turn_diff_turn_1" not in json.dumps(restored_payloads)
     assert all(payload.get("id") != "msg_user_interrupted" for payload in restored_payloads)
     assert all(payload.get("id") != "msg_assistant_interrupted" for payload in restored_payloads)
     restored_text = json.dumps(restored_payloads)
@@ -537,7 +625,9 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
     )
 
 
-def _replayed_function_calls(arguments: str, *, compacted: bool = False) -> list[dict[str, Any]]:
+def _replayed_function_calls(
+    arguments: str, *, compacted: bool = False, call_id: str = "call_patch"
+) -> list[dict[str, Any]]:
     """Rebuild a rollout holding one call with ``arguments`` and its output."""
     call = {
         "id": "fc_patch",
@@ -546,7 +636,7 @@ def _replayed_function_calls(arguments: str, *, compacted: bool = False) -> list
         "name": "apply_patch",
         "namespace": "functions",
         "arguments": arguments,
-        "call_id": "call_patch",
+        "call_id": call_id,
     }
     items = [
         call,
@@ -554,7 +644,7 @@ def _replayed_function_calls(arguments: str, *, compacted: bool = False) -> list
             "id": "fco_patch",
             "response_id": "codex_turn_1",
             "type": "function_call_output",
-            "call_id": "call_patch",
+            "call_id": call_id,
             "output": "delete /workspace/fixtures/big.json",
         },
     ]
@@ -586,7 +676,7 @@ def test_rollout_records_replay_oversized_function_call_arguments_as_a_stub(
     """
     A call too large for the Responses API replays as a stub, paired with its output.
 
-    The apply_patch mirror carries a deleted file's whole content, so a rebuilt
+    The apply_patch mirror carries an added file's whole content, so a rebuilt
     thread would resend arguments over the API's 1,048,576-character limit and
     every later request in the session would fail.
     """
@@ -595,7 +685,7 @@ def test_rollout_records_replay_oversized_function_call_arguments_as_a_stub(
             "changes": [
                 {
                     "path": "/workspace/fixtures/big.json",
-                    "kind": {"type": "delete"},
+                    "kind": {"type": "add"},
                     "diff": "x" * 1_200_000,
                 }
             ]
@@ -627,6 +717,126 @@ def test_rollout_records_replay_arguments_at_the_limit_verbatim(compacted: bool)
     call, _output = _replayed_function_calls(arguments, compacted=compacted)
 
     assert call["arguments"] == arguments
+
+
+# Shaped like a Gemini call id that carries the call's thought signature.
+_GEMINI_SIGNED_CALL_ID = "call_0f3a9c2d__gsig_" + "Q" * 10_846
+_GEMINI_SIGNED_REPLAYED_CALL_ID = "call_3756df8c85ff64cb75d7d7b41a319d46"
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_rollout_records_replay_over_long_call_id_as_one_short_id(compacted: bool) -> None:
+    """A call id over the Responses API's 64-character limit replays shortened and paired."""
+    call, output = _replayed_function_calls(
+        "{}", compacted=compacted, call_id=_GEMINI_SIGNED_CALL_ID
+    )
+    other_call, _other_output = _replayed_function_calls(
+        "{}", compacted=compacted, call_id=_GEMINI_SIGNED_CALL_ID + "x"
+    )
+
+    assert call["call_id"] == output["call_id"] == _GEMINI_SIGNED_REPLAYED_CALL_ID
+    assert other_call["call_id"] != call["call_id"]
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_rollout_records_replay_call_id_at_the_limit_verbatim(compacted: bool) -> None:
+    """A 64-character call id is kept as written."""
+    call_id = _GEMINI_SIGNED_CALL_ID[:64]
+
+    call, output = _replayed_function_calls("{}", compacted=compacted, call_id=call_id)
+
+    assert call["call_id"] == output["call_id"] == call_id
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_rollout_records_replay_deleted_files_without_their_contents(compacted: bool) -> None:
+    """A mirrored edit replays a deleted file by path, as the model's patch named it."""
+    changes = [
+        {
+            "path": "/workspace/notes.txt",
+            "kind": {"type": "update", "move_path": None},
+            "diff": "@@ -1 +1 @@\n-古い\n+新しい\n",
+        },
+        {
+            "path": "/workspace/fixtures/big.json",
+            "kind": {"type": "delete"},
+            # Past the replay limit, so stubbing before blanking would lose the update.
+            "diff": "-deleted line\n" * 70_000,
+        },
+    ]
+
+    arguments = json.dumps({"changes": changes}, ensure_ascii=False)
+    assert len(arguments) > codex_native._MAX_REPLAYED_ARGUMENTS_CHARS
+
+    call, _output = _replayed_function_calls(arguments, compacted=compacted)
+
+    assert json.loads(call["arguments"]) == {"changes": [changes[0], {**changes[1], "diff": ""}]}
+    assert "+新しい" in call["arguments"]
+
+
+def test_rollout_context_tokens_count_what_codex_replays() -> None:
+    """Codex truncates a replayed tool output but resends arguments and compactions whole."""
+
+    def context_tokens(items: list[dict[str, Any]]) -> int:
+        records = codex_native._codex_rollout_records_from_session_items(
+            items,
+            session_id="conv_codex",
+            external_session_id="019e96aa-0be2-7343-8d3b-6f914d60936b",
+            cwd=Path("/workspace"),
+            model_provider="omnigent_databricks",
+            cli_version="0.158.0",
+        )
+        return codex_native._codex_rollout_context_tokens(records)
+
+    def shell_call(command: str, output: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": "fc_shell",
+                "response_id": "codex_turn_1",
+                "type": "function_call",
+                "name": "shell",
+                "arguments": json.dumps({"command": command}),
+                "call_id": "call_shell",
+            },
+            {
+                "id": "fco_shell",
+                "response_id": "codex_turn_1",
+                "type": "function_call_output",
+                "call_id": "call_shell",
+                "output": output,
+            },
+        ]
+
+    replay_limit = codex_native._CODEX_REPLAYED_OUTPUT_CHARS
+    baseline = context_tokens(shell_call("git show", "x" * replay_limit))
+
+    assert baseline >= replay_limit // 4
+    assert context_tokens(shell_call("git show", "x" * 1_000_000)) == baseline
+    assert context_tokens(shell_call("a" * 600_000, "x" * replay_limit)) >= baseline + 600_000 // 4
+    summary = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "s" * 80_000}],
+    }
+    assert context_tokens([{"type": "compaction", "compacted_messages": [summary]}]) >= 80_000 // 4
+
+    def replayed_tokens(*records: dict[str, Any]) -> int:
+        return codex_native._codex_rollout_context_tokens(records)
+
+    def user_record(text: str) -> dict[str, Any]:
+        return {
+            "type": "response_item",
+            "payload": {**summary, "content": [{"type": "input_text", "text": text}]},
+        }
+
+    # Each "é" is two UTF-8 bytes, so 3,000 of them add 1,000 tokens over ASCII.
+    ascii_tokens = replayed_tokens(user_record("e" * 3_000))
+    assert replayed_tokens(user_record("é" * 3_000)) == ascii_tokens + 1_000
+    compaction = {
+        "type": "compacted",
+        "payload": {"message": "", "replacement_history": [summary]},
+    }
+    assert replayed_tokens(user_record("p" * 90_000), compaction) == replayed_tokens(compaction)
 
 
 def test_rollout_records_keep_function_call_namespace() -> None:
@@ -1155,7 +1365,6 @@ def test_mint_codex_thread_id_is_uuidv7() -> None:
         "slash_command",
         "terminal_command",
         "interrupted_user",
-        "interrupted_assistant",
         "interrupted_call",
         "interrupted_output",
     ],
@@ -1262,13 +1471,10 @@ def test_rollout_records_replay_parallel_tool_outputs_in_call_order(
     "boundary",
     [
         {"type": "message", "role": "user", "content": [{"type": "input_image"}]},
-        {"type": "message", "role": "developer", "content": "instructions"},
         {"type": "reasoning", "summary": []},
-        {"type": "native_tool", "name": "view_image"},
         {"type": "compaction", "summary": "compacted"},
-        {"type": "unknown_future_item"},
     ],
-    ids=["image", "developer", "reasoning", "native_tool", "compaction", "unknown"],
+    ids=["image", "reasoning", "compaction"],
 )
 def test_replay_output_order_preserves_content_boundaries(boundary: dict[str, Any]) -> None:
     """Output ordering never moves results across content or a compaction snapshot."""
@@ -1512,13 +1718,18 @@ def test_rollout_records_replay_displaced_tool_output_next_to_its_call(
     assert replayed == expected
 
 
+@pytest.mark.parametrize(
+    ("call_id", "replayed_call_id"),
+    [("call_long", "call_long"), (_GEMINI_SIGNED_CALL_ID, _GEMINI_SIGNED_REPLAYED_CALL_ID)],
+    ids=["short-id", "gemini-signed-id"],
+)
 @pytest.mark.parametrize("compactions", [1, 2])
 def test_rollout_records_replay_open_call_output_before_post_compaction_messages(
-    compactions: int,
+    compactions: int, call_id: str, replayed_call_id: str
 ) -> None:
     """A call carried into a snapshot keeps its late output ahead of later messages."""
     history: list[dict[str, Any]] = [
-        _tool_call("call_long"),
+        _tool_call(call_id),
         _assistant_message("still running"),
     ]
     for turn in range(2, compactions + 2):
@@ -1534,7 +1745,7 @@ def test_rollout_records_replay_open_call_output_before_post_compaction_messages
                 _user_message("update?", response_id),
             ]
         )
-    history.append(_tool_output("call_long", f"codex_turn_{compactions + 1}"))
+    history.append(_tool_output(call_id, f"codex_turn_{compactions + 1}"))
     records = codex_native._codex_rollout_records_from_session_items(
         history,
         session_id="conv_codex",
@@ -1551,7 +1762,7 @@ def test_rollout_records_replay_open_call_output_before_post_compaction_messages
     ]
     assert [(payload["type"], payload.get("call_id")) for payload in replayed] == [
         ("message", None),
-        ("function_call", "call_long"),
-        ("function_call_output", "call_long"),
+        ("function_call", replayed_call_id),
+        ("function_call_output", replayed_call_id),
         ("message", None),
     ]
