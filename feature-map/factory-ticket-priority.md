@@ -15,8 +15,9 @@ in work order: Urgent, High, Medium, Low, then none.
 
 Use `ticket_create` or `ticket_update` with `priority`: 1 Urgent, 2 High, 3 Medium,
 4 Low, or 0 none. Read it with `ticket_get`. Use `ticket_list` with a `stage_id`
-and `order: "priority"` to choose work in priority order. There is no priority UI.
-The same fields work on the project's REST ticket endpoints.
+and `order: "priority"` to choose work in priority order.
+The same fields work on the project's REST ticket endpoints. For the web picker,
+card icons and board sorting, see [Ticket priority](./factory-ticket-media.md#ticket-priority).
 
 ## Driving it with the repro environment
 

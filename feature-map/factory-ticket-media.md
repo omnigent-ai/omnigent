@@ -68,7 +68,8 @@ opens the same viewer. Modified and middle clicks keep the browser default; link
 ### Ticket priority
 
 On a server that returns ticket priority, open a card or a direct ticket link.
-Editors can click the priority chip or press P outside text fields and other menus.
+Editors can click the priority chip. P works only within the ticket panel or
+when focus is on the page body, outside text fields and other menus.
 Filter “Change priority to…” by name, then choose No priority, Urgent, High, Medium
 or Low. The number keys 0–4 choose those levels even while the filter has focus;
 0 clears priority. Readers see the chip without an editor. Tickets without the
@@ -78,9 +79,9 @@ Cards show a priority icon except for No priority. In the board controls beside
 Filter and Group, choose Sort → Priority: Urgent, High, Medium, Low, then none,
 newest first within each level. Clear Owner and Needs filters and grouping to
 use Priority; the menu explains when it is unavailable. Default restores the existing order.
-Sort appears once a loaded
-ticket has priority support and stays available when filters match no tickets;
-search keeps its existing ordering. Changing sorts
+Sort appears once a loaded ticket has shown priority support. When filters match
+no tickets, Sort relies on support already seen from an unfiltered load; an
+initially empty board cannot discover support. Search keeps its existing ordering. Changing sorts
 shows the usual lane loading state and starts a fresh first page.
 
 ### Completed-ticket final update
