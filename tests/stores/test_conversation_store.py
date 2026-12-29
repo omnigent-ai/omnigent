@@ -11514,13 +11514,13 @@ def test_pending_count_period_uses_one_update(
 
 
 @pytest.mark.parametrize("recover_with_factory", [False, True])
-def test_pending_count_survives_a_cached_column_inspection_failure(
+def test_pending_count_retries_a_failed_column_check(
     conversation_store: SqlAlchemyConversationStore,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     recover_with_factory: bool,
 ) -> None:
-    """Failed probes preserve count writes, throttle retries, and allow fresh prompt periods."""
+    """Failed probes retry; ``since`` stays set inside the retry window on purpose."""
     from types import SimpleNamespace
 
     from omnigent.db.query_context import current_query_name
@@ -11531,7 +11531,9 @@ def test_pending_count_survives_a_cached_column_inspection_failure(
     monotonic_clock = FakeClock()
     monotonic_clock.now = 0.0
     monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
-    monkeypatch.setattr(sqlalchemy_store, "time", SimpleNamespace(monotonic=monotonic_clock))
+    monkeypatch.setattr(
+        sqlalchemy_store, "time", SimpleNamespace(monotonic=monotonic_clock), raising=False
+    )
     enabled = True
     conversation_store.factory_pending_periods_enabled = lambda: enabled
     session_id = conversation_store.create_conversation().id
@@ -11596,6 +11598,64 @@ def test_pending_count_survives_a_cached_column_inspection_failure(
         )
     finally:
         event.remove(engine, "before_cursor_execute", refuse_first_inspection)
+
+
+def test_pending_period_stale_start_survives_factory_reenable_until_next_zero(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The retry window bounds a stale start; a successful column write lets zero clear it."""
+    from types import SimpleNamespace
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monotonic_clock = FakeClock()
+    monotonic_clock.now = 0.0
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    monkeypatch.setattr(
+        sqlalchemy_store, "time", SimpleNamespace(monotonic=monotonic_clock), raising=False
+    )
+    conversation_store.factory_pending_periods_enabled = lambda: True
+    session_id = conversation_store.create_conversation().id
+    conversation_store.set_pending_elicitation_count(session_id, 1)
+    start = int(clock())
+
+    store = SqlAlchemyConversationStore(db_uri)
+    enabled = False
+    store.factory_pending_periods_enabled = lambda: enabled
+    engine = get_or_create_engine(db_uri)
+    inspections = 0
+
+    def refuse_inspection(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        nonlocal inspections
+        if current_query_name() == "omnigent.conversation_store.inspect_pending_period_column":
+            inspections += 1
+            raise OperationalError(statement, {}, RuntimeError("schema read unavailable"))
+
+    event.listen(engine, "before_cursor_execute", refuse_inspection)
+    try:
+        for enabled, count, expected_since in (
+            (False, 0, start),
+            (False, 1, start),
+            (True, 2, start),
+            (False, 0, None),
+        ):
+            clock.now += 1
+            monotonic_clock.now += 1
+            store.set_pending_elicitation_count(session_id, count)
+            saved = store.get_conversation(session_id, factory_pending_period=True)
+            assert saved is not None
+            assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (
+                count,
+                expected_since,
+            )
+        assert inspections == 1
+    finally:
+        event.remove(engine, "before_cursor_execute", refuse_inspection)
 
 
 def test_pending_period_restarts_after_answering_while_factory_is_off(
