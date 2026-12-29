@@ -80,7 +80,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -137,6 +137,11 @@ class MaskedEntry:
 
     path: Path
     kind: MaskKind
+
+
+def is_hidden_entry(name: str, allow_hidden: Collection[str]) -> bool:
+    """Whether a basename is hidden by the sandbox's effective dotpath allowlist."""
+    return name.startswith(".") and "*" not in allow_hidden and name not in allow_hidden
 
 
 def scan_cwd_mask_entries(
@@ -249,7 +254,6 @@ def scan_cwd_mask_entries(
         return entries
 
     allow = set(allow_hidden)
-    allow_all_hidden = "*" in allow
     safe_root_list = list(safe_roots)
     cap_enabled = overflow != "unlimited"
     logger = logging.getLogger(logger_name) if logger_name else _LOGGER
@@ -293,7 +297,7 @@ def scan_cwd_mask_entries(
 
             child_path = Path(child.path)
             should_mask = False
-            if child.name.startswith(".") and not allow_all_hidden and child.name not in allow:
+            if is_hidden_entry(child.name, allow):
                 should_mask = True
             elif child.is_symlink():
                 resolved_target = child_path.resolve(strict=False)

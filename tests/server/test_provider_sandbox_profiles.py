@@ -773,6 +773,47 @@ def test_runner_binding_checks_only_its_host_after_unrelated_factory_failure(
         assert bind() is False
 
 
+def test_runner_rotation_refuses_a_session_cleanup_archived_after_its_read(catalog, profiles):
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.project_session_cleanup import runner_binding_project
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    store = catalog._store.conversations
+    location = store.storage_location
+    projects = SqlAlchemyProjectStore(location)
+    factory = FactoryRuntime(
+        location,
+        enabled_for=lambda _owner: True,
+        may_be_enabled=lambda: True,
+        access_provider=SqlProjectShareProvider(location),
+        conversation_store=store,
+        project_store=projects,
+    )
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", None)
+    factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+    store.runner_binding_project = lambda member, read_project: runner_binding_project(
+        factory, member, refuse_missing=True, read_project=read_project
+    )
+    profiles.allowed[(_ALICE, 0)] = [_BUILD]
+    profile = catalog.resolve("build", user_id=_ALICE)
+    source_id, host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    _accept(catalog, source_id, profile)
+    _bind(catalog, source_id, host_id)
+    store.replace_runner_id(source_id, "profile-runner")
+    target = store.create_conversation(project_id=project_id)
+    # The PATCH read the session before cleanup archived it; the rotation's bind refuses.
+    assert store.archive_conversation_if_project(target.id, expected_project_id=project_id)
+    archived = store.get_conversation(target.id)
+    rotation = {"conversation_store": store, "host_store": catalog._host_store, "user_id": _ALICE}
+    with pytest.raises(OmnigentError, match="archive state changed"):
+        catalog.reassign_runner(target, "profile-runner", **rotation)
+    assert store.get_conversation(target.id) == archived
+    assert catalog.get_session_snapshot(target.id) is None
+    factory.close()
+
+
 def test_unrelated_provider_outage_does_not_block_default_launches(catalog, profiles):
     deployment = catalog._deployment
     assert deployment is not None
