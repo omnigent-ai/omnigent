@@ -70,15 +70,19 @@ it.each([
 });
 
 it.each([
-  [true, ["members", "policies", "sharing"]],
-  [false, ["policies", "sharing"]],
-  [undefined, ["members", "policies", "sharing"]],
+  [false, true, ["members", "policies", "sharing"]],
+  [false, false, ["policies", "sharing"]],
+  [false, undefined, ["members", "policies", "sharing"]],
+  [true, true, ["policies"]],
 ] as const)(
-  "hides an admin's Members search only where the server reports no user directory: %j",
-  (available, sections) => {
+  "with single_user %j and user_directory_available %j, offers an admin search for %j",
+  (singleUser, available, sections) => {
     viewer.isAdmin = true;
+    // A server with a login page; settingsNav's tests cover header auth.
     const { targets } = searchTargets({
       ...FALLBACK_SERVER_INFO,
+      login_url: "/login",
+      single_user: singleUser,
       user_directory_available: available,
     });
     const admin = new Set(
