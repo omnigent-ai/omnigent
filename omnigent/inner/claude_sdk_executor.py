@@ -2333,7 +2333,7 @@ def _claude_internal_write_files() -> list[pathlib.Path]:
 
 
 def _sandbox_cwd_path(spec_cwd: str | None, *, selected_cwd: str | None = None) -> pathlib.Path:
-    """The sandbox root as named, before symlinks are resolved (SEC-38901 checks the name)."""
+    """The sandbox root as named, before symlinks are resolved, so the workspace pin sees it."""
     base = pathlib.Path(os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or os.getcwd()).resolve(
         strict=False
     )

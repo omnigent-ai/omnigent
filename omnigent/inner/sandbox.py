@@ -3868,10 +3868,8 @@ def pin_session_workspace(
         pins = _pins_workspace(policy)
     if not pins:
         return physical
-    # Each workspace is pinned on its own, so an absolute os_env cwd above the session's
-    # workspace, or a sibling checkout, is pinned and verified as the workspace it names.
-    # ``..`` is collapsed first, so only one that follows a link reaches the check below.
-    # Only a relative name reads the process cwd, which a re-cloned checkout may have deleted.
+    # Each named workspace (a parent or sibling of the session's included) gets its own pin.
+    # Collapse ``..`` first; only traversal after a link reaches this check.
     named = Path(raw_cwd)
     absolute = _collapse_dotdot_before_links(
         named if named.is_absolute() else Path(os.getcwd()) / named
