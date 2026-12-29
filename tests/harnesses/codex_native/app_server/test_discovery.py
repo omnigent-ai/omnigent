@@ -776,7 +776,17 @@ def test_codex_probe_home_is_keyed_by_the_source_home(
 
 @pytest.mark.parametrize(
     "change",
-    ["catalog-content", "catalog-path", "default-model", "profile", "auth", "source-home"],
+    [
+        "catalog-content",
+        "catalog-path",
+        "default-model",
+        "profile",
+        "auth",
+        "wrapper",
+        "wrapper-args",
+        "no-wrapper",
+        "source-home",
+    ],
 )
 def test_codex_catalog_fingerprint_tracks_configured_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
@@ -788,6 +798,7 @@ def test_codex_catalog_fingerprint_tracks_configured_catalog(
     config = tmp_path / "config.toml"
     config.write_text('model = "first"\nmodel_catalog_json = "models.json"\n')
     monkeypatch.setattr(app_server, "_codex_home_config_source_from_env", lambda: tmp_path)
+    monkeypatch.setattr(app_server, "_configured_app_server_command", lambda: ("wrap-a", "--"))
     launch = NativeCodexLaunch([], None, None)
     before = app_server.codex_catalog_fingerprint(launch, codex_path=sys.executable)
 
@@ -803,6 +814,14 @@ def test_codex_catalog_fingerprint_tracks_configured_catalog(
         )
     elif change == "auth":
         (tmp_path / "auth.json").write_text("{}")
+    elif change == "wrapper":
+        monkeypatch.setattr(app_server, "_configured_app_server_command", lambda: ("wrap-b", "--"))
+    elif change == "wrapper-args":
+        monkeypatch.setattr(
+            app_server, "_configured_app_server_command", lambda: ("wrap-a", "--profile", "other")
+        )
+    elif change == "no-wrapper":
+        monkeypatch.setattr(app_server, "_configured_app_server_command", lambda: ())
     else:
         monkeypatch.setattr(
             app_server, "_codex_home_config_source_from_env", lambda: tmp_path / "other"

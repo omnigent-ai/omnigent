@@ -2326,6 +2326,8 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
     serving model names the previous release printed. The binary is
     resolved the same way the probe launches it. Databricks profile keys also
     include the locally configured host, so repointing a profile is a miss.
+    The configured app-server wrapper is part of the key too: the probe starts
+    Codex through it, and the wrapper can change what model/list returns.
 
     :param launch: The resolved launch (``resolve_native_codex_launch``).
     :param codex_path: Optional Codex executable override, matching the
@@ -2343,6 +2345,7 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
         launch.model,
         tuple(launch.config_overrides),
         binary_identity(codex_path or _find_codex_cli()),
+        _configured_app_server_command(),
     )
 
 
