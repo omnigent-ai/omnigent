@@ -2721,6 +2721,8 @@ def create_app(
     harness_install: bool | Callable[[], bool] | None = None,
     mcp_disabled_servers: bool | Callable[[], bool] | None = None,
     comment_sharing: bool | Callable[[], bool] | None = None,
+    peer_session_messaging: bool | Callable[[], bool] | None = None,
+    sibling_session_destinations: str | Callable[[], str] | None = None,
     server_config: dict[str, Any] | None = None,
     feature_flags: FeatureFlags | None = None,
     extension_state: ExtensionPluginState | None = None,
@@ -3025,6 +3027,16 @@ def create_app(
         ``comment_sharing_enabled``.
         Rollback order: see the ``3fd1939f09ed`` migration docstring. An older
         build treats level 5 as owner access.
+    :param peer_session_messaging: Whether sessions may message other sessions,
+        within the ``session_orchestration`` and ``peer_session_messaging``
+        features. ``None`` uses the admin-editable file setting (default on); a
+        static bool or a zero-arg callable resolved per request is authoritative,
+        so ``GET /v1/sharing`` reports it as not editable and ``PUT`` rejects it.
+    :param sibling_session_destinations: Where nested agents may run:
+        ``"current_host"``, ``"current_host_or_new_sandbox"`` or ``"any_host"``.
+        Same shape as ``peer_session_messaging``: ``None`` uses the admin-editable
+        file setting (default ``any_host``); a static value or callable is
+        authoritative. An unknown value limits nested agents to the current host.
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
@@ -4630,10 +4642,43 @@ def create_app(
         read_sibling_session_destinations_override,
     )
 
-    def _resolve_sibling_session_destinations() -> SiblingSessionDestinations:
-        return read_sibling_session_destinations_override() or SiblingSessionDestinations.ANY_HOST
+    if sibling_session_destinations is None:
 
-    app.state.sibling_session_destinations = _resolve_sibling_session_destinations
+        def _resolve_sibling_session_destinations() -> SiblingSessionDestinations:
+            override = read_sibling_session_destinations_override()
+            return override or SiblingSessionDestinations.ANY_HOST
+
+        app.state.sibling_session_destinations = _resolve_sibling_session_destinations
+    elif callable(sibling_session_destinations):
+        _sibling_callable = sibling_session_destinations
+        app.state.sibling_session_destinations = lambda: SiblingSessionDestinations.coerce(
+            _sibling_callable()
+        )
+    else:
+        _sibling_static = SiblingSessionDestinations.coerce(sibling_session_destinations)
+        app.state.sibling_session_destinations = lambda: _sibling_static
+    app.state.sibling_session_destinations_writable = sibling_session_destinations is None
+    from omnigent.server.sharing_settings import (
+        peer_session_messaging_available,
+        peer_session_messaging_enabled,
+    )
+
+    # Deployment limits still apply under a pinned setting.
+    if peer_session_messaging is None:
+        app.state.peer_session_messaging = lambda: peer_session_messaging_enabled(
+            app.state.feature_flags
+        )
+    elif callable(peer_session_messaging):
+        _peer_callable = peer_session_messaging
+        app.state.peer_session_messaging = lambda: (
+            peer_session_messaging_available(app.state.feature_flags) and bool(_peer_callable())
+        )
+    else:
+        _peer_static = bool(peer_session_messaging)
+        app.state.peer_session_messaging = lambda: (
+            peer_session_messaging_available(app.state.feature_flags) and _peer_static
+        )
+    app.state.peer_session_messaging_writable = peer_session_messaging is None
     from omnigent.server.server_config import parse_filesystem_attachment_policy
 
     if callable(filesystem_attachment_allowed_extensions):

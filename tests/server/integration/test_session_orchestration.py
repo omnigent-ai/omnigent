@@ -35,11 +35,14 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
-from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
+from omnigent.tools.builtins.session_message import (
+    INVALID_SESSION_MESSAGE_TARGET,
+    SESSION_MESSAGE_MAX_CHARS,
+)
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.integration.conversation_helpers import set_created_at
-from tests.server.integration.test_managed_startup_inputs import auth_app as auth_app
+from tests.server.integration.test_managed_startup_inputs import _auth_app
 from tests.server.integration.test_managed_startup_inputs import (
     startup_permissions as startup_permissions,
 )
@@ -993,6 +996,12 @@ def orchestration_environment(monkeypatch, request, tmp_path):
 
 
 @pytest.fixture
+def auth_app(runtime_init, db_uri, tmp_path, request, startup_permissions):
+    """The shared sandbox app; an indirect parameter gives it ``create_app`` options."""
+    return _auth_app(db_uri, tmp_path, startup_permissions, **getattr(request, "param", {}))
+
+
+@pytest.fixture
 async def peers(auth_client, auth_app, db_uri, monkeypatch):
     source = await _create_session_as(auth_client, "", "alice")
     target = await _create_session_as(auth_client, "", "alice")
@@ -1172,6 +1181,33 @@ async def test_server_can_disable_peer_messaging(
     result = await _send(auth_client, source, target)
     assert "Messaging other sessions is disabled" in result["detail"], result
     assert not captured.get("posts")
+
+
+@pytest.mark.parametrize(
+    ("auth_app", "pinned"),
+    [
+        ({}, False),
+        ({"peer_session_messaging": False}, True),
+        ({"peer_session_messaging": lambda: False}, True),
+    ],
+    ids=["unpinned", "pinned", "pinned-callable"],
+    indirect=["auth_app"],
+)
+@pytest.mark.parametrize("alias", [False, True], ids=["session", "lead"])
+async def test_deployment_pin_overrides_admin_peer_messaging_setting(
+    auth_client, peers, pinned, alias
+):
+    source, target, captured = peers
+    write_peer_session_messaging_override(True)
+    # No manager is associated, so "lead" names no destination unless messaging is off.
+    result = await _send(auth_client, source, {"id": "lead"} if alias else target)
+    if pinned:
+        assert "Messaging other sessions is disabled" in result["detail"], result
+        assert not captured.get("posts")
+    elif alias:
+        assert result.get("error") == INVALID_SESSION_MESSAGE_TARGET, result
+    else:
+        assert result.get("queued") is True, result
 
 
 async def test_admin_can_disable_and_restore_peer_messaging(auth_client, peers, db_uri):
@@ -5464,6 +5500,52 @@ async def test_sibling_destination_policy_is_enforced_before_creation(
     if not allowed:
         assert "server policy" in response.text
         assert traffic == []
+
+
+@pytest.mark.parametrize(
+    ("auth_app", "allowed"),
+    [
+        ({}, True),
+        ({"sibling_session_destinations": "current_host"}, False),
+        ({"sibling_session_destinations": lambda: "current_host"}, False),
+    ],
+    ids=["unpinned", "pinned", "pinned-callable"],
+    indirect=["auth_app"],
+)
+async def test_pinned_sibling_destinations_are_enforced_at_creation(
+    auth_client, peers, db_uri, monkeypatch, allowed
+):
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.sharing_settings import (
+        SiblingSessionDestinations,
+        write_sibling_session_destinations_override,
+    )
+
+    source, _, _ = peers
+    # The admin setting allows any host; only a pin limits nested agents to the current one.
+    write_sibling_session_destinations_override(SiblingSessionDestinations.ANY_HOST)
+    launches = []
+
+    async def finish_managed_launch(**kwargs):
+        launches.append(kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", finish_managed_launch)
+    store = SqlAlchemyConversationStore(db_uri)
+    before = {session.id for session in store.list_conversations().data}
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": source["agent_id"],
+            "sibling_source_id": source["id"],
+            "host_type": "managed",
+        },
+    )
+    assert response.status_code == (201 if allowed else 403), response.text
+    created = {session.id for session in store.list_conversations().data} - before
+    assert len(created) == int(allowed)
+    if not allowed:
+        assert "server policy" in response.text
+        assert launches == []
 
 
 @pytest.mark.parametrize(
