@@ -16,6 +16,7 @@ import { ENTER_KEY, ESC_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import { scheduledTaskKey } from "@/hooks/useScheduledTasks";
 import type { ClaudeQuestion, ClaudeQuestionOption } from "@/lib/askUserQuestion";
 import {
   askUserQuestionSignature,
@@ -3643,6 +3644,7 @@ describe("ApprovalCard — automation change review", () => {
         />
       </QueryClientProvider>,
     );
+    return queryClient;
   }
 
   function storedTaskResponse(status = 200, task = STORED_TASK) {
@@ -3692,20 +3694,32 @@ describe("ApprovalCard — automation change review", () => {
     expect(screen.queryByText(fullText)).toBeNull();
   });
 
-  it("leaves out a setting whose text could be read two ways", async () => {
+  it.each([
+    {
+      case: "a name that holds another setting",
+      settings: "name=Nightly, timezone=Asia/Tokyo",
+      rows: ["Unchanged: Permission mode, Schedule, Agent"],
+    },
+    {
+      case: "a repeated setting",
+      settings: "agent_id=ag_1, agent_id=ag_2",
+      rows: ["Unchanged: Permission mode"],
+    },
+  ])("leaves out settings that $case makes ambiguous", async ({ settings, rows }) => {
     fetchMock.mockResolvedValue(storedTaskResponse());
-    // A name that repeats another setting's key could otherwise pass for that setting.
     renderReview(
       reviewMessage(
         "update scheduled task st_review",
         "agent default (no task override)",
-        "name=Nightly, agent_id=ag_1, agent_id=ag_2, permission_mode=None",
+        `${settings}, permission_mode=None`,
       ),
     );
 
     const changes = await screen.findByTestId("scheduled-task-changes");
-    expect(changes).toHaveTextContent("Unchanged: Permission mode, Schedule, Time zone");
-    expect(changes).not.toHaveTextContent("Agent");
+    const shown = within(changes)
+      .getAllByRole("listitem")
+      .map((row) => row.textContent);
+    expect(shown).toEqual(rows);
   });
 
   it("folds a saved workflow's run that a new agent may rewrite", async () => {
@@ -3726,16 +3740,24 @@ describe("ApprovalCard — automation change review", () => {
     expect(screen.getByTestId("scheduled-task-instructions-start")).toHaveTextContent(run);
   });
 
-  it("shows two policies' joined reviews as the server wrote them", () => {
-    const review = reviewMessage("update scheduled task st_review", "auto", "agent_id=ag_1");
-    const other = review.replace("__check_scheduled_task_change", "__ask_on_scheduled_task_change");
-    renderReview(`${review}; ${other}`);
+  const JOINED_REVIEW = reviewMessage("update scheduled task st_review", "auto", "agent_id=ag_1");
+  it.each([
+    {
+      case: "another automation review",
+      other: JOINED_REVIEW.replace("__check_", "__ask_on_"),
+      joint: /Approve\?; __ask_on_scheduled_task_change: Agent/,
+    },
+    {
+      case: "another policy's reason",
+      other: "custom_policy: The agent wants to spend over $10.\nApprove?",
+      joint: /Approve\?; custom_policy: The agent/,
+    },
+  ])("shows a review joined with $case as the server wrote it", ({ other, joint }) => {
+    renderReview(`${JOINED_REVIEW}; ${other}`);
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(screen.queryByTestId("scheduled-task-instructions-start")).toBeNull();
-    expect(
-      screen.getByText(/Approve\?; __ask_on_scheduled_task_change: Agent/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(joint)).toBeInTheDocument();
   });
 
   it.each([
@@ -3757,15 +3779,33 @@ describe("ApprovalCard — automation change review", () => {
       status: "responded" as const,
       stored: null,
     },
-  ])("folds the instructions of $case", async ({ request, status, stored }) => {
-    if (stored !== null) fetchMock.mockResolvedValue(storedTaskResponse(stored));
-    renderReview(
-      reviewMessage(request, "agent default (no task override)", "agent_id=ag_1"),
+    {
+      case: "an update whose prompt the server writes",
+      request: "update scheduled task st_review",
+      status: "pending" as const,
+      stored: null,
+      lead: "Runs its saved workflow. The server writes the prompt that runs it, keeping the specifics of the current prompt below.\n",
+    },
+  ])("folds the instructions of $case", async ({ request, status, stored, lead = "" }) => {
+    if (stored !== null) fetchMock.mockImplementation(async () => storedTaskResponse(stored));
+    const queryClient = renderReview(
+      reviewMessage(
+        request,
+        "agent default (no task override)",
+        "agent_id=ag_1",
+        `${lead}${NEW_INSTRUCTIONS}`,
+      ),
       status,
     );
 
-    if (stored !== null) await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
-    else expect(fetchMock).not.toHaveBeenCalled();
+    if (stored !== null) {
+      // The read fails for good, so it isn't asked again.
+      await vi.waitFor(() =>
+        expect(queryClient.getQueryState(scheduledTaskKey("st_review"))?.status).toBe("error"),
+      );
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(screen.getByText(/Couldn't load this automation/)).toBeInTheDocument();
+    } else expect(fetchMock).not.toHaveBeenCalled();
     const start = await screen.findByTestId("scheduled-task-instructions-start");
     expect(start).toHaveClass("line-clamp-3");
     expect(screen.queryByTestId("scheduled-task-change-diff")).toBeNull();

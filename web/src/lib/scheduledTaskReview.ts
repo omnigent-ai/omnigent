@@ -12,6 +12,8 @@ export const SCHEDULED_TASK_REVIEW_POLICIES: ReadonlySet<string> = new Set([
 
 const INSTRUCTIONS_MARK = "\nFull automation instructions:\n";
 const APPROVE_TAIL = "\nApprove?";
+// The engine joins the reasons of several asking policies with "; ".
+const JOINED_REASON = `${APPROVE_TAIL}; `;
 const REQUEST_RE = /^Agent wants to (create|update) scheduled task (.+)\.$/;
 const LEGACY_PREFIX = "Legacy partial update:";
 const PERMISSION_PREFIX = "Task permission setting: ";
@@ -21,6 +23,33 @@ const PERMISSION_RE =
   /^(agent default \(no task override\)|\S+)(?: \(skips approval prompts, so unattended runs act without asking\))?(?:; a continued session keeps its own permission mode)?$/;
 // The server's cut for each setting's value.
 const SETTING_VALUE_CHARS = 60;
+// The settings the server writes first, in its order; it sorts the rest by key after them.
+const SETTING_ORDER = [
+  "name",
+  "agent_id",
+  "rrule",
+  "trigger_config",
+  "timezone",
+  "state",
+  "host_id",
+  "workspace",
+  "execution_target",
+  "project_name",
+  "project_id",
+  "session_mode",
+  "session_id",
+  "permission_mode",
+  "max_cost_usd",
+  "max_retries",
+  "overlap_mode",
+  "model_override",
+  "reasoning_effort",
+  "workflow_id",
+];
+// Free text ahead of the compared settings, which could hold what reads as one of them.
+const FREE_TEXT_SETTINGS: ReadonlySet<string> = new Set(["name", "trigger_config"]);
+// The item the server writes in place of the settings it leaves out.
+const SETTINGS_CUT = ", ...";
 // Text the server writes in place of a prompt it will rewrite or that the request left out.
 const NOT_STORED_AS_IS =
   /^(?:Runs (?:the|its) saved workflow\b.*The server writes the prompt that runs it,|\(unchanged; not supplied by legacy caller\)$)|\nSpecifics for each run of its saved workflow:\n/s;
@@ -51,6 +80,8 @@ export function scheduledTaskReviewOf(
     return null;
   }
   const review = message.slice(prefix.length);
+  // Another policy's reason may follow, and these marks can't tell where this review ends.
+  if (review.includes(JOINED_REASON)) return null;
   const mark = review.indexOf(INSTRUCTIONS_MARK);
   // A second mark means two policies' reviews joined, or instructions quoting the mark.
   if (mark < 0 || review.indexOf(INSTRUCTIONS_MARK, mark + 1) >= 0) return null;
@@ -107,7 +138,6 @@ export function compareScheduledTaskSettings(
   ) {
     return { changed, unchanged };
   }
-  const settings = settingsLine.slice(SETTINGS_PREFIX.length);
   const compare = (label: string, requested: string | null | undefined, current: string) => {
     // A value the server cut can't tell a change past the cut from none.
     if (requested === null || requested?.endsWith("...")) return;
@@ -119,12 +149,14 @@ export function compareScheduledTaskSettings(
     requestedPermissionMode(lines[permissionAt]!.slice(PERMISSION_PREFIX.length)),
     task.permissionMode ?? "agent default",
   );
+  const settings = requestedSettings(settingsLine.slice(SETTINGS_PREFIX.length));
+  if (settings === null) return { changed, unchanged };
   // A trigger replaces the schedule in a way the settings line can't show as a value.
-  if (settingValue(settings, "trigger_config") === undefined) {
-    compare("Schedule", settingValue(settings, "rrule"), settingText(task.rrule));
+  if (!settings.has("trigger_config")) {
+    compare("Schedule", settings.get("rrule"), settingText(task.rrule));
   }
-  compare("Time zone", settingValue(settings, "timezone"), settingText(task.timezone));
-  compare("Agent", settingValue(settings, "agent_id"), settingText(task.agentId));
+  compare("Time zone", settings.get("timezone"), settingText(task.timezone));
+  compare("Agent", settings.get("agent_id"), settingText(task.agentId));
   return { changed, unchanged };
 }
 
@@ -139,11 +171,32 @@ function requestedPermissionMode(value: string): string | null | undefined {
   return mode.startsWith("agent default") ? "agent default" : mode;
 }
 
-/** *key*'s value on the settings line: undefined when not requested, null when ambiguous. */
-function settingValue(settings: string, key: string): string | null | undefined {
-  const matches = [...settings.matchAll(new RegExp(`(?:^|, )${key}=(.*?)(?=, [a-z_]+=|$)`, "gs"))];
-  if (matches.length === 0) return undefined;
-  return matches.length === 1 ? matches[0]![1]! : null;
+/**
+ * Each setting on the *settings* line by key, null for one after free text that could hold it.
+ * Null when the keys aren't in the order the server writes them, so some value holds a key.
+ */
+function requestedSettings(settings: string): Map<string, string | null> | null {
+  const requested = new Map<string, string | null>();
+  if (settings === "(none)") return requested;
+  const line = settings.endsWith(SETTINGS_CUT) ? settings.slice(0, -SETTINGS_CUT.length) : settings;
+  const matches = [...line.matchAll(/(?:^|, )([^\s=,]+)=/g)];
+  if (matches[0]?.index !== 0) return null;
+  let lastKnown = -1;
+  let lastOther: string | null = null;
+  let afterFreeText = false;
+  for (const [index, match] of matches.entries()) {
+    const key = match[1]!;
+    const known = SETTING_ORDER.indexOf(key);
+    const inOrder =
+      known >= 0 ? lastOther === null && known > lastKnown : lastOther === null || key > lastOther;
+    if (!inOrder) return null;
+    if (known >= 0) lastKnown = known;
+    else lastOther = key;
+    const end = matches[index + 1]?.index ?? line.length;
+    requested.set(key, afterFreeText ? null : line.slice(match.index + match[0].length, end));
+    afterFreeText ||= FREE_TEXT_SETTINGS.has(key);
+  }
+  return requested;
 }
 
 /** A stored value as the settings line writes it: Python's text for it, cut to its length. */

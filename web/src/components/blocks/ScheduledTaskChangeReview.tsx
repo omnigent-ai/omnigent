@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronRightIcon } from "lucide-react";
 import { useState } from "react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { scheduledTaskKey } from "@/hooks/useScheduledTasks";
+import { retryRunStats, scheduledTaskKey } from "@/hooks/useScheduledTasks";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { parseSavedWorkflowRun } from "@/lib/savedWorkflowRun";
 import { compareScheduledTaskSettings, type ScheduledTaskReview } from "@/lib/scheduledTaskReview";
@@ -60,11 +60,23 @@ function StoredTaskChanges({
     queryKey: scheduledTaskKey(taskId),
     queryFn: () => getScheduledTask(taskId),
     staleTime: 0,
-    retry: (failures, error) => isRetryableRequestError(error) && failures < 3,
+    // The shared rule can't see that a task error for a missing or hidden task is final.
+    retry: (failures, error) => isRetryableRequestError(error) && retryRunStats(failures, error),
   });
   // A copy cached before this card may predate an earlier change, so compare a fresh read only.
   const current = task.isFetchedAfterMount && task.status === "success" ? task.data : null;
-  if (current === null) return <Instructions {...instructions} folded />;
+  if (current === null) {
+    return (
+      <>
+        {task.isError && (
+          <p className="text-sm text-muted-foreground">
+            Couldn&apos;t load this automation, so its changes can&apos;t be shown.
+          </p>
+        )}
+        <Instructions {...instructions} folded />
+      </>
+    );
+  }
   const { changed, unchanged } = compareScheduledTaskSettings(review.summary, current);
   const sameText = current.prompt === review.instructions;
   // A new agent may start a saved workflow another way, so the server can rewrite its run.
