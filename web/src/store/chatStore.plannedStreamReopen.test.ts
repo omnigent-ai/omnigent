@@ -9,6 +9,7 @@ import {
 } from "./chatStore";
 
 import {
+  assistantMessage,
   defaultFetchHandler,
   fetchMock,
   mockResponse,
@@ -216,6 +217,62 @@ describe("chatStore — planned stream reopen", () => {
     expect(off.afterBackfill).toBeGreaterThanOrEqual(catchups);
     expect(on).toEqual(off);
   });
+
+  it.each([
+    ["on", true],
+    ["off", false],
+  ] as const)(
+    "clears Working… from the reopen backfill when the turn ends in the recycle gap (%s)",
+    async (_, enabled) => {
+      setGate(enabled);
+      const route = routeStreams(["epoch-a", "epoch-a"]);
+      const finalItem = assistantMessage("resp_live", "All done");
+      let serverStatus: "running" | "idle" = "running";
+      const routed = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const response = await routed(input, init);
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.split("?")[0] !== SNAPSHOT_PATH || (init?.method ?? "GET") !== "GET") {
+          return response;
+        }
+        const body = (await response.json()) as Record<string, unknown>;
+        return mockResponse({
+          ...body,
+          status: serverStatus,
+          active_response_id: serverStatus === "running" ? "resp_live" : null,
+        });
+      });
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: SESSION,
+        abortController: controller,
+        status: "streaming",
+        sessionStatus: "running",
+        activeResponse: { responseId: "resp_live", state: "streaming", error: null },
+        blocks: [],
+      });
+      const loop = startStreamPump(SESSION, controller, setState, getState);
+      try {
+        await vi.advanceTimersByTimeAsync(1);
+        await advanceWithHeartbeats(() => route.sinks[0]!, SSE_MAX_STREAM_AGE_MS - 1_000);
+        expect(useChatStore.getState().sessionStatus).toBe("running");
+        // The turn ends on the server with none of its events reaching the closing stream.
+        serverStatus = "idle";
+        seedSession(SESSION, [finalItem]);
+        await vi.advanceTimersByTimeAsync(1_001);
+        expect(route.sinks).toHaveLength(2);
+        await advanceWithHeartbeats(() => route.sinks[1]!, 1_000);
+        const state = useChatStore.getState();
+        expect(state.sessionStatus).toBe("idle");
+        expect(state.activeResponse?.state).toBe("completed");
+        expect(state.blocks.some((block) => block.ctx.itemId === finalItem.id)).toBe(true);
+      } finally {
+        controller.abort();
+        await vi.advanceTimersByTimeAsync(20);
+        await loop;
+      }
+    },
+  );
 
   it("treats only the next open as planned", async () => {
     const route = routeStreams(["epoch-a", "epoch-a", "epoch-a"]);
