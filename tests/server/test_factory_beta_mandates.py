@@ -84,6 +84,12 @@ async def test_tool_proposer_receives_one_outcome_turn(
     conversations.touch_runner_liveness([conv.runner_id], int(time.time()))
     await _tool_propose(client, session_id, "Ship weekly.")
     proposal = (await client.get(_path(project))).json()["items"][0]
+    assert app.state.factory.beta.update_doc(
+        project,
+        "mandate_proposal",
+        proposal["id"],
+        lambda payload: {**payload, "proposed_at": 1798154519},
+    )
     url = f"{_path(project)}/{proposal['id']}/{action}"
     body = {"json": {"text": "Ship daily."}} if action == "accept-edited" else {}
     response = await client.post(url, **body)
@@ -96,7 +102,7 @@ async def test_tool_proposer_receives_one_outcome_turn(
         {
             "type": "input_text",
             "text": f"Your mandate proposal {proposal['id'][:8]}, "
-            f"proposed {proposal['updated_at']}, {wording}",
+            f"proposed 2026-12-24 23:21Z, {wording}",
         }
     ]
     assert (await client.post(url, **body)).status_code == 404

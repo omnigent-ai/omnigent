@@ -381,19 +381,43 @@ async def test_a_gateway_mounted_with_factory_off_still_refuses_every_call(
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
 
 
-async def test_project_get_adds_no_queries_when_beta_storage_is_unavailable(
+@pytest.mark.parametrize("availability", ["beta-not-ready", "read-error"])
+async def test_project_get_preserves_mandate_when_proposals_are_unavailable(
     client_for: Any,  # noqa: F811
     db_uri: str,
+    availability: str,
 ) -> None:
-    """The project response builder keeps its zero-query baseline while beta storage is closed."""
+    """Proposal reads preserve the mandate and add no queries while beta storage is closed."""
+    import sqlalchemy as sa
+
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     headers = _agent_in(db_uri, project_id)
     app = client._transport.app
+    app.state.factory.settings.update(
+        project_id, actor_user_id=ALICE, changes={"mandate": "Ship the release."}
+    )
+    if availability == "read-error":
+
+        def unavailable(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            if "beta_factory_docs" in statement:
+                raise sa.exc.OperationalError(statement, None, RuntimeError("Storage unavailable"))
+
+        engine = app.state.factory.beta._engine
+        sa.event.listen(engine, "before_cursor_execute", unavailable)
+        try:
+            failed, result = await _call(client, headers, "project_get")
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", unavailable)
+        assert not failed, result
+        assert result["mandate"] == "Ship the release."
+        assert result["open_mandate_proposals"] is None
+        return
     app.state.factory_beta_ready = lambda: False
     failed, result = await _call(client, headers, "project_get")
     assert not failed, result
+    assert result["mandate"] == "Ship the release."
     assert result["open_mandate_proposals"] == []
 
     factory = app.state.factory

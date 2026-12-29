@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import uuid
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, get_args
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -31,7 +32,7 @@ _log = logging.getLogger(__name__)
 
 Outcome = Literal["accepted", "edited", "dismissed", "replaced"]
 
-# Failures that only cost a card its outcome, or leave a replaced proposal stored.
+# Optional proposal reads and writes must not fail the primary operation.
 _BEST_EFFORT_ERRORS = (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError)
 
 
@@ -79,7 +80,7 @@ def _readable_proposals(runtime: "FactoryRuntime", project_id: str) -> list[Doc]
 
 def open_proposals_for_agent(
     runtime: "FactoryRuntime", project_id: str, session_id: str
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     """Expose waiting proposals without sharing their text or source sessions."""
     if (
         not runtime.may_be_enabled()
@@ -87,7 +88,11 @@ def open_proposals_for_agent(
         or not runtime.beta_open(project_id)
     ):
         return []
-    docs = _readable_proposals(runtime, project_id)
+    try:
+        docs = _readable_proposals(runtime, project_id)
+    except _BEST_EFFORT_ERRORS:
+        _log.warning("Could not read open mandate proposals", exc_info=True)
+        return None
     replaced = replaced_among(docs)
     return [
         {
@@ -166,11 +171,12 @@ async def _notify_outcome(
     }
     if outcome not in phrases:
         return
-    text = (
-        f"Your mandate proposal {doc.key[:8]}, "
-        f"proposed {proposal_view(doc)['updated_at']}, {phrases[outcome]}"
-    )
     try:
+        proposed_at = datetime.fromtimestamp(proposal_view(doc)["updated_at"], UTC)
+        text = (
+            f"Your mandate proposal {doc.key[:8]}, "
+            f"proposed {proposed_at:%Y-%m-%d %H:%MZ}, {phrases[outcome]}"
+        )
         delivered = await request.app.state.turn_delivery.deliver(
             session_id,
             TurnDeliveryRequest(

@@ -926,7 +926,8 @@ TOOLS: tuple[_Tool, ...] = (
         "cancelled) last, its max_concurrent_helpers limit, and the identity this session "
         "works as with its project-specific instructions. open_mandate_proposals lists "
         "waiting proposal ids and proposed_at times, newest first; yours says whether "
-        "this session proposed each one. Re-read it when they may have "
+        "this session proposed each one. null means the proposals couldn't be read. "
+        "Re-read it when they may have "
         "changed: the newest text wins over what you were started with." + _SCOPE,
         _NoArguments,
         _project,
