@@ -1765,6 +1765,64 @@ it.each([
 );
 
 describe("Ticket priority", () => {
+  it.each(["selected card", "panel content", "page body", "expanded panel"] as const)(
+    "opens priority from %s inside the real board",
+    async (origin) => {
+      const server = serve();
+      server.ticket.priority = 0;
+      const user = userEvent.setup();
+      mountBoard();
+      const card = await screen.findByRole("link", { name: server.ticket.title });
+      await user.click(card);
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByRole("button", { name: "Priority: No priority" });
+      expect(panel.closest("[data-escape-owner]")).not.toBeNull();
+      expect(card).toHaveAttribute("aria-current", "true");
+      expect(card).toHaveFocus();
+
+      if (origin === "panel content") {
+        await user.click(within(panel).getByText("Updated", { exact: true }));
+        expect(panel).toHaveFocus();
+      } else if (origin === "page body") {
+        card.blur();
+        expect(document.body).toHaveFocus();
+      } else if (origin === "expanded panel") {
+        await user.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+        expect(within(panel).getByRole("button", { name: "Restore ticket panel" })).toHaveFocus();
+      }
+
+      await user.keyboard("p");
+      expect(await screen.findByRole("combobox", { name: "Change priority to…" })).toHaveFocus();
+    },
+  );
+
+  it.each(["ticket popover", "board menu"] as const)(
+    "leaves P to an open %s even when focus returns to the page body",
+    async (surface) => {
+      const server = serve({ headerControls: true });
+      server.ticket.priority = 0;
+      const user = userEvent.setup();
+      mountBoard();
+      await user.click(await screen.findByRole("link", { name: server.ticket.title }));
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByRole("button", { name: "Priority: No priority" });
+      await user.click(
+        screen.getByRole("button", {
+          name: surface === "ticket popover" ? "Add or remove labels" : "Group tickets into lanes",
+        }),
+      );
+      const content =
+        surface === "ticket popover"
+          ? await screen.findByRole("textbox", { name: "Key" })
+          : await screen.findByRole("menu");
+      (document.activeElement as HTMLElement).blur();
+      expect(document.body).toHaveFocus();
+      await user.keyboard("p");
+      expect(content).toBeVisible();
+      expect(screen.queryByRole("combobox", { name: "Change priority to…" })).toBeNull();
+    },
+  );
+
   it("returns focus to the trigger after Escape closes the picker without writing", async () => {
     const server = serve();
     server.ticket.priority = 2;

@@ -107,11 +107,15 @@ export function TicketPriorityPicker({
         isImeCompositionKeyEvent({ nativeEvent: event }) ||
         (target instanceof HTMLElement &&
           (target instanceof HTMLInputElement || isTextEntry(target))) ||
-        (target instanceof Element && target !== document.body && !panel?.contains(target)) ||
+        (target instanceof Element &&
+          target !== document.body &&
+          !panel?.contains(target) &&
+          !target.closest("[data-ticket-id][aria-current='true']")) ||
         panel?.closest("[hidden], [inert]") ||
         isKeyOwningOverlayOpen() ||
         isFocusInDialogOrMenu() ||
-        isEscapeOwnerOpen()
+        document.querySelector('[role="menu"][data-state="open"]') ||
+        isEscapeOwnerOpen(trigger.current)
       )
         return;
       event.preventDefault();
