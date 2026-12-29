@@ -684,11 +684,11 @@ describe("BlockRenderer dispatch", () => {
   it.each([false, true])(
     "shows only the live tool heading until opened, including for burst arrivals (notice after = %s)",
     (noticeAfter) => {
-      const tool = (n: number): Extract<RenderItem, { kind: "tool" }> => ({
+      const tool = (n: number, name = "Bash"): Extract<RenderItem, { kind: "tool" }> => ({
         kind: "tool",
         itemId: `fc_${n}`,
         execution: {
-          name: "Bash",
+          name,
           arguments: { command: `echo ${n}` },
           argsSummary: "",
           callId: `c_${n}`,
@@ -775,17 +775,18 @@ describe("BlockRenderer dispatch", () => {
         state: "input-available",
         duration: undefined,
       };
-      rerender(
-        view([
-          ...calls,
-          nativeSearch,
-          { kind: "text", itemId: "next", text: "Checking the file.", final: true },
-          fileRead,
-        ]),
-      );
-      expect(screen.getByText("Ran 6 shell commands, ran 1 search")).not.toHaveClass(
-        "motion-safe:shimmer",
-      );
+      const laterRun = [tool(9, "sys_session_send"), fileRead];
+      const parallelCall = tool(8);
+      const pending = { ...parallelCall, state: "input-available", output: null } as const;
+      rerender(view([...calls, nativeSearch, pending, ...laterRun]));
+      expect(within(heading).getByText(/shell commands/)).toHaveClass("motion-safe:shimmer");
+      expect(screen.getByTitle("echo 3")).toBe(rows[2]);
+      expect(rows[2]).toHaveAttribute("aria-expanded", "true");
+
+      rerender(view([...calls, nativeSearch, parallelCall, ...laterRun]));
+      expect(within(heading).getByText(/shell commands/)).not.toHaveClass("motion-safe:shimmer");
+      expect(screen.getByTitle("echo 3")).toBe(rows[2]);
+      expect(rows[2]).toHaveAttribute("aria-expanded", "true");
       expect(heading).toHaveAttribute("aria-expanded", "true");
       expect(screen.getByRole("button", { name: /running/i })).toHaveAttribute(
         "aria-expanded",
