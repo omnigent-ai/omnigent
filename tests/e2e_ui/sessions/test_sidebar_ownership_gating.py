@@ -4,6 +4,7 @@ This is the end-to-end companion to the mocked ``Sidebar`` unit tests.
 The sidebar derives ownership
 (and every owner-only row action) from the session's ``owner`` — the creator's
 user id carried on each list row — NOT from an effective ``permission_level``.
+Only a row with no ``owner`` falls back to the level (``isOwnedByViewer``).
 The behavior under test:
 
 - A session's **owner** sees it, with the

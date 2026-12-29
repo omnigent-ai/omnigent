@@ -13,7 +13,9 @@ import {
   listProjectFiles,
   listProjectFolders,
 } from "@/lib/factoryApi";
-import { useSearchParams, useReplaceSearchParams } from "@/lib/routing";
+import { Link, useSearchParams, useReplaceSearchParams } from "@/lib/routing";
+import { getSessionSharePath } from "@/lib/shareLink";
+import { useFactoryLead } from "./useFactoryLead";
 import { PROJECT_TOOL_PARAM } from "./projectHomeNavigation";
 import {
   AutoFilePages,
@@ -54,6 +56,9 @@ export function ProjectFilesView({
   onClose?: () => void;
 }) {
   const colorScheme = useResolvedThemeMode();
+  const { lead } = useFactoryLead(projectId, false);
+  // The roster lists the session only when this viewer can read it.
+  const leadSessionId = lead?.active_session?.id ?? null;
   const [search] = useSearchParams();
   const replaceSearch = useReplaceSearchParams();
   const currentSearch = useRef(search);
@@ -192,6 +197,21 @@ export function ProjectFilesView({
           ref={scrollRoot}
           className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4 [overflow-anchor:none]"
         >
+          <p className="text-xs text-muted-foreground">
+            Saved project files: uploads and ticket attachments. Files that the Lead and roles write
+            in their working folders are in their sessions.
+            {leadSessionId && (
+              <>
+                {" "}
+                <Link
+                  to={getSessionSharePath(encodeURIComponent(leadSessionId))}
+                  className="underline underline-offset-2 hover:text-foreground"
+                >
+                  Open the Lead's session
+                </Link>
+              </>
+            )}
+          </p>
           <nav aria-label="Folder path" className="flex flex-wrap items-center gap-1 text-sm">
             <FolderIcon className="mr-1 size-4 text-muted-foreground" />
             <Button variant="ghost" size="sm" onClick={() => changeFolder("")}>
