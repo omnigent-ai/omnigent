@@ -75,7 +75,7 @@ import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
 import { RoleMentionTextarea } from "./FactoryRoleMentions";
 import { StageIcon } from "./FactoryStageAppearance";
-import { TicketPriorityPicker } from "./FactoryTicketPriority";
+import { isTicketPriority, TicketPriorityPicker } from "./FactoryTicketPriority";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
@@ -457,7 +457,7 @@ function FactoryTicketPanelBody({
               )}
             </dd>
           </div>
-          {ticket.priority !== undefined && (
+          {isTicketPriority(ticket.priority) && (
             <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
               <dt className="sr-only group-data-[columns=2]/ticket:not-sr-only group-data-[columns=2]/ticket:text-muted-foreground">
                 Priority

@@ -261,18 +261,21 @@ describe("label fitting", () => {
 
 describe("ticket card metadata", () => {
   it.each([
-    { priority: undefined, name: "Legacy", bars: 0 },
-    { priority: 0, name: "None", bars: 0 },
-    { priority: 1, name: "Urgent", bars: 0 },
-    { priority: 2, name: "High", bars: 3 },
-    { priority: 3, name: "Medium", bars: 2 },
-    { priority: 4, name: "Low", bars: 1 },
+    { priority: undefined, name: "Legacy", bars: 0, shown: false },
+    { priority: 0, name: "None", bars: 0, shown: false },
+    { priority: 1, name: "Urgent", bars: 0, shown: true },
+    { priority: 2, name: "High", bars: 3, shown: true },
+    { priority: 3, name: "Medium", bars: 2, shown: true },
+    { priority: 4, name: "Low", bars: 1, shown: true },
+    { priority: -1, name: "Negative", bars: 0, shown: false },
+    { priority: 5, name: "Unknown", bars: 0, shown: false },
+    { priority: 2.5, name: "Fractional", bars: 0, shown: false },
   ] as const)(
     "renders list priority $name in the icon and link description",
-    ({ priority, name, bars }) => {
+    ({ priority, name, bars, shown }) => {
       renderCard({ ...cardWith(null), priority }, { enabled: false });
       const link = screen.getByRole("link", { name: "Inbox filter by project" });
-      if (priority === undefined || priority === 0) {
+      if (!shown) {
         expect(screen.queryByRole("img")).toBeNull();
         expect(link).not.toHaveAccessibleDescription(/Priority/);
       } else {

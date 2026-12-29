@@ -24,6 +24,12 @@ import type { TicketEditWrite } from "./FactoryTicketLabelControls";
 export const TICKET_PRIORITY_NAMES = ["No priority", "Urgent", "High", "Medium", "Low"] as const;
 type Priority = NonNullable<TicketEdit["priority"]>;
 
+export function isTicketPriority(priority: Ticket["priority"]): priority is Priority {
+  return (
+    typeof priority === "number" && Number.isInteger(priority) && priority >= 0 && priority <= 4
+  );
+}
+
 export function TicketPriorityIcon({
   priority,
   className,
@@ -31,6 +37,7 @@ export function TicketPriorityIcon({
   priority: number;
   className?: string;
 }) {
+  if (!isTicketPriority(priority)) return null;
   const filledBars = priority >= 2 ? 5 - priority : 0;
   return (
     <Icon
@@ -81,7 +88,7 @@ export function TicketPriorityPicker({
 }) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
-  const editable = canEdit && priority !== undefined;
+  const editable = canEdit && isTicketPriority(priority);
   const shown = open && editable && active;
   useEffect(() => {
     if (!editable || !active || write.isPending || shown) return;
@@ -113,7 +120,7 @@ export function TicketPriorityPicker({
     return () => window.removeEventListener("keydown", openOnPriorityKey);
   }, [editable, active, write.isPending, shown]);
 
-  if (priority === undefined) return null;
+  if (!isTicketPriority(priority)) return null;
   const chip = (
     <>
       <TicketPriorityIcon priority={priority} />

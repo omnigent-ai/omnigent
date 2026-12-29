@@ -2242,6 +2242,25 @@ describe("Ticket priority", () => {
     ).toBe(1);
   });
 
+  it.each([
+    [-1, true],
+    [-1, false],
+    [5, true],
+    [5, false],
+    [2.5, true],
+    [2.5, false],
+  ] as const)("hides unknown priority %s for editable=%s", async (priority, canEdit) => {
+    const server = serve();
+    server.ticket.priority = priority;
+    mount(<TicketView canEdit={canEdit} />);
+    const panel = await screen.findByRole("region", { name: server.ticket.title });
+    expect(within(panel).queryByText("Priority")).toBeNull();
+    expect(within(panel).queryByRole("button", { name: /^Priority:/ })).toBeNull();
+    fireEvent.keyDown(document.body, { key: "p" });
+    expect(screen.queryByRole("combobox", { name: "Change priority to…" })).toBeNull();
+    expect(server.ticket.priority).toBe(priority);
+  });
+
   it.each([undefined, 0, 1, 2, 3, 4] as const)(
     "gates priority %s for readers and older servers",
     async (priority) => {
