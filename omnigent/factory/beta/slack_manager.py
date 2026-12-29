@@ -247,7 +247,8 @@ def _binding_problem(
     # Firing doesn't wait for the Lead, so its check is skipped.
     health = _observed_health(factory, target, payload, task, channel_id, lambda: True)
     if health.state == "starting":
-        return _first_start_refusal(factory, task)
+        # A failed start's session is capped by the fire's own read of its attempts.
+        return _first_start_refusal(factory, task) if task.session_id is None else None
     return run_refusal(SLACK, health)
 
 

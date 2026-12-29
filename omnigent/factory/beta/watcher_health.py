@@ -176,8 +176,13 @@ def watcher_health(
             launch = failed_managed_launch_reason(session) or "the sandbox did not start"
             return replace(repair, reason=start_failed_reason(provider, launch))
         desired = payload.get("desired_state", "paused" if task.state == "paused" else "active")
+        # A failed start's session is replaced on retry, so only a usable one may retry.
         if task.session_id is None or (
-            initializing and sandbox and session is not None and session.host_id is None
+            initializing
+            and sandbox
+            and session is not None
+            and session.host_id is None
+            and session_usable
         ):
             # A watcher with no session is starting while its marked first start can still run.
             if failure is not None:

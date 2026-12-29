@@ -430,6 +430,8 @@ async def test_a_stalled_first_start_needs_repair_and_gets_a_fresh_deadline(
         ("startup_launch_withdrawn", False),
         ("startup_launch_runner_0123456789abcdef", True),
         ("unmarked", False),
+        ("archived", False),
+        ("shared", False),
     ],
 )
 async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_never_ran(
@@ -463,6 +465,13 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
             {INITIALIZING_FIELD: None},
             claim_kind=slack_link.CLAIM_KIND,
         )
+    elif left == "archived":
+        app.state.factory.conversation_store.update_conversation(failed_session, archived=True)
+    elif left == "shared":
+        from omnigent.server.auth import LEVEL_READ
+        from tests.server.test_factory_beta import BOB
+
+        app.state.permission_store.grant(BOB, failed_session, LEVEL_READ)
     elif left.endswith("open_start"):
         stale = left == "stale_open_start"
         began = int(time.time()) - (STALE_RUN_MAX_AGE_SECONDS + 60 if stale else 0)
@@ -475,10 +484,25 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
         app.state.factory.conversation_store.append(failed_session, [item])
     retry = _Launches(app, fake)
     monkeypatch.setattr(sessions, "_run_managed_launch", retry)
+    permissions = app.state.permission_store
+    grants = permissions.list_direct_for_session(failed_session)
+    reads: list[str] = []
+    list_failed_runs = tasks.list_failed_runs
+    monkeypatch.setattr(
+        tasks,
+        "list_failed_runs",
+        lambda task_id, **kwargs: reads.append(task_id) or list_failed_runs(task_id, **kwargs),
+    )
     await _poll_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
     await _drain_managed_launches()
     assert (tasks.get(task.id).session_id != failed_session) is retried
     assert len(retry.provisioned) == (1 if retried else 0)
+    # One fire reads the attempts once, whichever check caps them.
+    assert len(reads) <= 1
+    if left in ("archived", "shared"):
+        # The owner's change is kept: the failed session is never discarded.
+        assert app.state.factory.conversation_store.get_conversation(failed_session) is not None
+        assert permissions.list_direct_for_session(failed_session) == grants
     if left == "unmarked":
         from omnigent.stores.conversation_store import STARTUP_SETTLED_BY_LABEL
 
