@@ -128,8 +128,9 @@ the header menu), and each place is a separate entry point.
   where ⌘K was opened.
 - `palette-session-actions`: with `quick_pick_palette` on, ⌘↵ (Ctrl+Enter) on
   any session's ⌘K row lists that session's row-menu actions, such as Open in
-  new window, Pin, Rename, Add to project, Mute, Archive and Delete; Back
-  returns to the row. Verb-first rows such as **Archive a Session…** ask which
+  new window, Pin, Rename, Add to project, Mute, Archive and Delete (or Leave
+  session; see `delete`); Back returns to the row. Verb-first rows such as
+  **Archive a Session…** ask which
   session first, searching as ⌘K does (a pasted `#123` or pull request link
   finds the loaded session linked to it), then list the picked session's
   actions on that verb, or say why it doesn't apply. Each action is checked
@@ -591,7 +592,11 @@ the header menu), and each place is a separate entry point.
   session opened from search lists on All and Shared, without Unarchive unless
   you own it. A shared session opened by direct link gets no row unless you
   have owner-level access, because the session response carries no owner.
-- `delete`: confirmed, then removed from the list and the server.
+- `delete`: confirmed, then removed from the list and the server. Only the
+  owner gets Delete. Someone the session is shared with gets **Leave session**
+  in Delete's place, in the row menu and in the palette's session actions. On
+  a server that turns leaving off, they get Delete greyed with the owner-only
+  reason instead.
 - `export`: Export in the header menu saves the transcript as a local file.
 - `share`: Share in the header menu or ⌘K opens the session's Share dialog. The
   role menu on the add form and each person's role menu offer Viewer and Editor.

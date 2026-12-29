@@ -886,6 +886,11 @@ class SqlConversationMetadata(OmnigentBase):
     live_status: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     # Outstanding elicitation (approval-prompt) count; NULL = never written.
     pending_elicitation_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Epoch seconds; NULL until observed. One nonzero-count period spans overlapping prompts.
+    # Only explicit readers/writers name it, so ordinary stores work before schema deployment.
+    pending_elicitation_since: Mapped[int | None] = mapped_column(
+        Integer().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
     # Whether the agent's work outlives its ended turn, e.g. a background shell;
     # NULL = never written.
     background_work_running: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
@@ -929,6 +934,7 @@ class SqlConversationMetadata(OmnigentBase):
             "OR typeof(background_work_reported_at) = 'integer'",
             name="ck_conversation_metadata_reported_at_integer",
         ).ddl_if(callable_=_on_sqlite_family),
+        *sqlite_value_checks("conversation_metadata", integers=("pending_elicitation_since",)),
         # Supports list_conversations_by_runner_id and get_runner_ids.
         Index("ix_conversation_metadata_runner_id", "workspace_id", "runner_id", "id"),
         Index("ix_conversation_metadata_host_id", "workspace_id", "host_id", "id"),

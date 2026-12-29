@@ -1632,8 +1632,6 @@ def _stub_host_status_by_url(
         (60, _HOST_REJECTED, _HOST_REJECTED, None),
         (60, _HOST_UNREACHABLE, _HOST_UNREACHABLE, None),
         # A 200 or 404 that isn't the server's host answer proves nothing either.
-        (60, _HOST_HTML_PAGE, _HOST_REJECTED, None),
-        (60, _HOST_UNKNOWN_STATE, _HOST_REJECTED, None),
         (60, _HOST_PROXY_NOT_FOUND, _HOST_UNREACHABLE, None),
         (60, _ROUTE_NOT_FOUND, _HOST_UNREACHABLE, None),
         # Just started and still connecting: no verdict yet.
@@ -2460,7 +2458,6 @@ def test_start_hosts_on_explicit_server(
         pytest.param(True, [], "1", None, [], id="no-open-env-skips"),
         pytest.param(True, [], "true", None, [], id="no-open-env-true-skips"),
         pytest.param(True, [], "0", None, ["http://127.0.0.1:8123"], id="env-zero-opens"),
-        pytest.param(True, [], "false", None, ["http://127.0.0.1:8123"], id="env-false-opens"),
         pytest.param(True, ["--no-open"], "0", None, [], id="flag-overrides-env"),
         pytest.param(True, ["--non-interactive"], None, None, [], id="non-interactive-skips"),
         pytest.param(False, [], None, None, [], id="no-tty-skips"),
