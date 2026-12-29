@@ -14,6 +14,7 @@ import type { RenderItem, ToolState } from "@/lib/renderItems";
 import * as toolValue from "@/lib/toolValue";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { TraceExpansionContext } from "@/components/ai-elements/TraceDisclosureTrigger";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
@@ -681,24 +682,24 @@ describe("BlockRenderer dispatch", () => {
   });
 
   it.each([false, true])(
-    "rolls one live call below a shimmering history heading (notice after = %s)",
+    "shows only the live tool heading until opened, including for burst arrivals (notice after = %s)",
     (noticeAfter) => {
-      const tool = (n: number, name = `tool_${n}`): Extract<RenderItem, { kind: "tool" }> => ({
+      const tool = (n: number, name = "Bash"): Extract<RenderItem, { kind: "tool" }> => ({
         kind: "tool",
         itemId: `fc_${n}`,
         execution: {
           name,
-          arguments: {},
+          arguments: { command: `echo ${n}` },
           argsSummary: "",
           callId: `c_${n}`,
           agentName: "nessie",
           executedBy: "server",
-          output: "ok",
+          output: String(n),
         },
-        output: "ok",
+        output: String(n),
         state: "output-available",
         startedAt: null,
-        duration: undefined,
+        duration: 0.017,
       });
       const view = (calls: RenderItem[]) => (
         <MemoryRouter>
@@ -714,75 +715,85 @@ describe("BlockRenderer dispatch", () => {
           />
         </MemoryRouter>
       );
-      const first = tool(1);
-      const pending = { ...first, state: "input-available", output: null } as const;
-      const { rerender } = render(view([pending]));
-      expect(screen.getByText("Using tools")).toHaveClass("motion-safe:shimmer");
-      const button = (n: number) => screen.getByRole("button", { name: `Tool ${n}` });
-      const firstButton = button(1);
-      rerender(view([first]));
-      expect(button(1)).toBe(firstButton);
-      expect(firstButton.querySelector(".animate-spin")).toBeInTheDocument();
-
-      rerender(view([pending, tool(2)]));
-      expect(
-        within(screen.getByRole("button", { name: "Tool 1" })).getByText("Tool 1"),
-      ).toHaveClass("motion-safe:shimmer");
-      const calls = [first, tool(2), tool(3), tool(4), tool(5)];
-      rerender(view(calls));
-      const heading = screen.getByRole("button", { name: "Called 4 tools" });
-      expect(screen.getByText("Called 4 tools")).toHaveClass("motion-safe:shimmer");
-      const entering = button(5).closest(".tool-row-entering")!;
-      expect(entering.previousElementSibling).toHaveAttribute("inert");
-      // React uses the WebKit event name in jsdom, which lacks AnimationEvent.
-      fireEvent(entering, new Event("webkitAnimationEnd", { bubbles: true }));
-      expect(entering.previousElementSibling).toBeNull();
-      expect(button(5)).toBeVisible();
-      expect(screen.queryByRole("button", { name: "Tool 4" })).toBeNull();
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const calls = Array.from({ length: 6 }, (_, i) => tool(i + 1));
+      const first = { ...calls[0]!, startedAt: performance.now() / 1000 };
+      const { container, rerender } = render(
+        view([{ ...first, state: "input-available", output: null, duration: undefined }]),
+        { wrapper: TooltipProvider },
+      );
+      const heading = screen.getByRole("button");
+      expect(heading).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTitle("echo 1")).toBeNull();
+      expect(screen.queryByTestId("running-dot")).toBeNull();
       fireEvent.click(heading);
-      expect(button(1)).toBeVisible();
-      expect(button(4)).toBeVisible();
+      const firstRow = screen.getByTitle("echo 1");
+      expect(within(firstRow).getByTestId("running-dot")).toBeVisible();
+      rerender(view([first]));
+      expect(screen.getByRole("button", { name: "Ran 1 shell command" })).toBe(heading);
+      expect(within(firstRow).queryByTestId("running-dot")).toBeNull();
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(firstRow).toHaveTextContent("17ms");
+      fireEvent.click(heading);
 
-      // The latest result stays readable while open, even as newer calls arrive.
-      fireEvent.click(button(5));
-      rerender(view([...calls, tool(6)]));
-      expect(button(5)).toHaveAttribute("aria-expanded", "true");
-      fireEvent.click(button(5));
-      expect(button(6).querySelector(".animate-spin")).toBeInTheDocument();
-      rerender(
-        view([...calls, tool(6), { kind: "text", itemId: "done", text: "Done.", final: true }]),
+      rerender(view(calls));
+      expect(screen.getByRole("button", { name: "Ran 6 shell commands" })).toBe(heading);
+      expect(screen.getByText("Ran 6 shell commands")).toHaveClass("motion-safe:shimmer");
+      expect(screen.getAllByRole("button")).toEqual([heading]);
+
+      fireEvent.click(heading);
+      const rows = calls.map((_, i) => screen.getByTitle(`echo ${i + 1}`));
+      expect(screen.getAllByRole("button")).toEqual([heading, ...rows]);
+      expect(container.querySelector(".animate-spin")).toBeNull();
+      fireEvent.click(rows[2]!);
+
+      const nativeSearch: RenderItem = {
+        kind: "native_tool",
+        itemId: "native_search",
+        toolType: "web_search",
+        label: "Web search",
+        data: {},
+      };
+      rerender(view([...calls, nativeSearch]));
+      const mixedHeading = screen.getByRole("button", {
+        name: "Ran 6 shell commands, ran 1 search",
+      });
+      expect(mixedHeading).toBe(heading);
+      expect(mixedHeading).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByTitle("echo 3")).toBe(rows[2]);
+      expect(rows[2]).toHaveAttribute("aria-expanded", "true");
+      expect(rows[2]).toHaveTextContent("17ms");
+      expect(screen.getByText("Web search")).toBeVisible();
+
+      const fileRead: RenderItem = {
+        ...tool(7),
+        execution: { ...tool(7).execution, name: "Read", arguments: { file_path: "notes.md" } },
+        output: null,
+        state: "input-available",
+        duration: undefined,
+      };
+      const laterRun = [tool(9, "sys_session_send"), fileRead];
+      const parallelCall = tool(8);
+      const pending = { ...parallelCall, state: "input-available", output: null } as const;
+      rerender(view([...calls, nativeSearch, pending, ...laterRun]));
+      expect(within(heading).getByText(/shell commands/)).toHaveClass("motion-safe:shimmer");
+      expect(screen.getByTitle("echo 3")).toBe(rows[2]);
+      expect(rows[2]).toHaveAttribute("aria-expanded", "true");
+
+      rerender(view([...calls, nativeSearch, parallelCall, ...laterRun]));
+      expect(within(heading).getByText(/shell commands/)).not.toHaveClass("motion-safe:shimmer");
+      expect(screen.getByTitle("echo 3")).toBe(rows[2]);
+      expect(rows[2]).toHaveAttribute("aria-expanded", "true");
+      expect(heading).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { name: "Reading 1 file" })).toHaveAttribute(
+        "aria-expanded",
+        "false",
       );
-      const settled = screen.getByText("Called 6 tools");
-      expect(settled).not.toHaveClass("motion-safe:shimmer");
-      fireEvent.click(settled);
-      expect(button(6).querySelector(".animate-spin")).toBeNull();
-
-      const second = tool(2);
-      const running = { ...second, state: "input-available", output: null } as const;
-      const third = tool(3);
-      const dispatch = tool(4, "sys_session_send");
-      rerender(view([first, running, third]));
-      const inspected = button(3);
-      fireEvent.click(inspected);
-      const tail = [third, dispatch, tool(5), tool(6)];
-      rerender(view([first, running, ...tail]));
-      expect(button(2)).toBeVisible();
-      expect(button(3)).toBe(inspected);
-      expect(inspected).toHaveAttribute("aria-expanded", "true");
-
-      const latest = button(6);
-      fireEvent.click(latest);
-      rerender(view([first, second, ...tail]));
-      expect(button(3)).toBe(inspected);
-      expect(inspected).toHaveAttribute("aria-expanded", "true");
-      expect(button(6)).toBe(latest);
-      expect(latest).toHaveAttribute("aria-expanded", "true");
-      expect(document.getElementById(inspected.getAttribute("aria-controls")!)).toHaveTextContent(
-        "ok",
-      );
-      fireEvent.click(inspected);
-      expect(screen.queryByRole("button", { name: "Tool 3" })).toBeNull();
-      expect(button(6)).toBe(latest);
+      expect(screen.getByText("Reading 1 file")).toHaveClass("motion-safe:shimmer");
+      expect(screen.queryByText("notes.md")).toBeNull();
     },
   );
 
@@ -3652,6 +3663,7 @@ describe("BlockRenderer pull request references", () => {
       "href",
       "https://github.com/acme/app/pull/4242",
     );
+    fireEvent.click(screen.getByRole("button", { name: "Read 1 file" }));
     fireEvent.click(screen.getByText("Read file"));
     const prose = await screen.findByTestId("tool-prose-value");
     expect(await within(prose).findByText("review")).toBeVisible();
