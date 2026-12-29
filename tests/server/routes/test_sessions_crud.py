@@ -909,55 +909,60 @@ def _seed_linked_pull_requests(db_uri: str, session_id: str, worked_on: int) -> 
     assert SessionPullRequestStore(db_uri).apply_report(session_id, reports) is not None
 
 
-@pytest.mark.parametrize(
-    ("pull_requests_limit", "store_method"), [(0, "summaries"), (5, "read_many")]
-)
+@pytest.mark.parametrize("pull_requests_limit", [0, 5])
 async def test_list_sessions_recovers_between_batches_after_pull_request_read_failure(
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     pull_requests_limit: int,
-    store_method: str,
 ) -> None:
     """A failed PR read in one list batch leaves the next batch's reads working.
 
     PR reads are each batch's last read, so two one-row batches put the
     second batch's grant read after the failure; on PostgreSQL it succeeds only
-    because the failure was rolled back. Listing PRs swaps the summary read for
-    ``read_many``, so the failed batch's row loses its PRs and the next keeps them.
+    because the failure was rolled back. The driver fails the first batch's real
+    PR SELECT, whether the summary read or, when listing PRs, ``read_many``.
     """
     from omnigent.server.routes.sessions import routes_core
-    from omnigent.stores.session_pull_request_store import SessionPullRequestStore
 
     first_id = await _create_owned_session(auth_client)
     second_id = await _create_owned_session(auth_client)
     for session_id in (first_id, second_id):
         _seed_linked_pull_requests(db_uri, session_id, worked_on=0)
     monkeypatch.setattr(routes_core, "_SESSION_LIST_BATCH_SIZE", 1)
-    original_read = getattr(SessionPullRequestStore, store_method)
-    calls: list[list[str]] = []
+    engine = get_or_create_engine(db_uri)
+    pull_request_reads: list[Any] = []
 
-    def read_failing_once(
-        self: SessionPullRequestStore, conversation_ids: list[str], **kwargs: Any
-    ) -> Any:
-        calls.append(list(conversation_ids))
-        if len(calls) == 1:
-            _failing_statement(db_uri)
-        return original_read(self, conversation_ids, **kwargs)
+    def fail_first_pull_request_read(
+        _conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any
+    ) -> tuple[str, Any]:
+        if statement.lstrip().startswith("SELECT") and "metadata.pull_requests" in statement:
+            pull_request_reads.append(parameters)
+            if len(pull_request_reads) == 1:
+                # The database itself rejects it, so PostgreSQL aborts the transaction.
+                statement = statement.replace(
+                    "omnigent_conversation_metadata", "table_that_does_not_exist"
+                )
+        return statement, parameters
 
-    monkeypatch.setattr(SessionPullRequestStore, store_method, read_failing_once)
     rollbacks = _count_rollbacks(monkeypatch, routes_core)
-    resp = await auth_client.get(
-        "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=mine"
-        f"&pull_requests_limit={pull_requests_limit}",
-        headers=_OWNER,
-    )
+    sa_event.listen(engine, "before_cursor_execute", fail_first_pull_request_read, retval=True)
+    try:
+        resp = await auth_client.get(
+            "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=mine"
+            f"&pull_requests_limit={pull_requests_limit}",
+            headers=_OWNER,
+        )
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", fail_first_pull_request_read)
     assert resp.status_code == 200, resp.text
-    rows = {row["id"]: row for row in resp.json()["data"]}
+    listed = resp.json()["data"]
+    rows = {row["id"]: row for row in listed}
     assert set(rows) == {first_id, second_id}
-    assert len(calls) == 2, "expected one PR read per one-row batch"
+    assert len(pull_request_reads) == 2, "expected one PR read per one-row batch"
     assert len(rollbacks) == 1, "the failed PR read must roll the shared scope back"
-    [[failed_id], [read_id]] = calls
+    # One-row batches are read and listed in page order.
+    failed_id, read_id = (row["id"] for row in listed)
     assert "pull_request" not in rows[failed_id]
     assert rows[read_id]["pull_request"]["url"] == _CREATED_PR
     if pull_requests_limit:
