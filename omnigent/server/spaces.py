@@ -1001,18 +1001,9 @@ def _caller(request: Request) -> str:
 
 def _is_factory_lead_session(source: Conversation | None) -> bool:
     """Whether *source* is a project's top-level Factory Lead session."""
-    if (
-        source is None
-        or source.project_id is None
-        or source.parent_conversation_id is not None
-        or source.side_chat_parent_id
-        or source.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
-        or source.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
-    ):
-        return False
-    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.planes.home_spaces import is_factory_lead_session
 
-    return source.labels.get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
+    return is_factory_lead_session(source)
 
 
 def _resolve_create_source(request: Request, body: Mapping[str, Any]) -> tuple[str, str | None]:
@@ -2105,7 +2096,14 @@ def create_spaces_router(
                         source_id = None
                     if source_id is not None:
                         request.state.space_source_conversation = (
-                            conversation_store.get_conversation(source_id)
+                            conversation_store.get_conversation(
+                                source_id,
+                                label_keys=(
+                                    PROJECT_IDENTITY_LABEL_KEY,
+                                    SIDE_CHAT_LABEL_KEY,
+                                    SIDE_CHAT_SOURCE_LABEL_KEY,
+                                ),
+                            )
                         )
             _bind_agent_source_session(request)
 

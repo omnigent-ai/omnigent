@@ -279,34 +279,8 @@ def test_home_space_link_unlink_and_replace_record_metrics_and_audit(
     spaces: LocalSpaceStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from collections import Counter
-
-    from opentelemetry import metrics
-    from opentelemetry.sdk.metrics import MeterProvider
-    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-
     from omnigent import debug_logging as dl
-    from omnigent.factory import project_settings as project_settings_mod
-
-    reader = InMemoryMetricReader()
-    provider = MeterProvider(metric_readers=[reader])
-    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
-    monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
-
-    def link_counts() -> dict[tuple[tuple[str, str], ...], int]:
-        data = reader.get_metrics_data()
-        if data is None:
-            return {}
-        totals: Counter[tuple[tuple[str, str], ...]] = Counter()
-        for resource in data.resource_metrics:
-            for scope in resource.scope_metrics:
-                for metric in scope.metrics:
-                    if metric.name != "omnigent.spaces.link.changes":
-                        continue
-                    for point in metric.data.data_points:
-                        key = tuple(sorted((str(k), str(v)) for k, v in point.attributes.items()))
-                        totals[key] += int(point.value)
-        return dict(totals)
+    from tests._helpers.otlp import capture_otel_counters
 
     def run_with_bag(fn: Callable[[], Any]) -> dict[str, str]:
         bag: dict[str, str] = {}
@@ -317,7 +291,11 @@ def test_home_space_link_unlink_and_replace_record_metrics_and_audit(
         finally:
             dl._audit_attrs_var.reset(token)
 
-    try:
+    with capture_otel_counters(monkeypatch) as counts:
+
+        def link_counts() -> dict[tuple[tuple[str, str], ...], int]:
+            return counts("omnigent.spaces.link.changes")
+
         project_id = _project(db_uri, OWNER)
         first, second, third = (
             published_space(spaces, name, owner=OWNER) for name in ("one", "two", "three")
@@ -397,32 +375,34 @@ def test_home_space_link_unlink_and_replace_record_metrics_and_audit(
                 )
             )
 
-        # Simulated transaction retry emits only once after commit.
-        real_run_write = project_settings_mod.run_write_transaction
-        attempts = 0
+        # Real DB-boundary retryable commit failure replays the transaction and emits only once.
+        class SerializationFailure(Exception):
+            sqlstate = "40001"
 
-        def run_twice(session_maker: Any, name: str, fn: Any) -> Any:
-            nonlocal attempts
+        commits = 0
 
-            def wrapped(session: Any) -> Any:
-                nonlocal attempts
-                attempts += 1
-                result = fn(session)
-                if attempts == 1:
-                    session.rollback()
-                    return fn(session)
-                return result
+        def interrupted(_connection: Any) -> None:
+            nonlocal commits
+            commits += 1
+            if commits == 1:
+                raise sa.exc.DBAPIError(
+                    "COMMIT", {}, SerializationFailure(1213, "concurrency conflict"), False
+                )
 
-            return real_run_write(session_maker, name, wrapped)
-
-        monkeypatch.setattr(project_settings_mod, "run_write_transaction", run_twice)
-        bag = run_with_bag(
-            lambda: settings.update(
-                project_id, actor_user_id=OWNER, changes={"home_space_id": None}
-            )
-        )
-        monkeypatch.setattr(project_settings_mod, "run_write_transaction", real_run_write)
-        assert attempts == 1
+        engine = get_or_create_engine(db_uri)
+        with monkeypatch.context() as driver:
+            if engine.dialect.name != "mysql":
+                driver.setattr(engine.dialect, "name", "cockroachdb")
+            sa.event.listen(engine, "commit", interrupted)
+            try:
+                bag = run_with_bag(
+                    lambda: settings.update(
+                        project_id, actor_user_id=OWNER, changes={"home_space_id": None}
+                    )
+                )
+            finally:
+                sa.event.remove(engine, "commit", interrupted)
+        assert commits == 2
         assert bag == {
             "space_id": second,
             "space_caller": "viewer",
@@ -456,5 +436,3 @@ def test_home_space_link_unlink_and_replace_record_metrics_and_audit(
             (("action", "link"), ("caller", "agent"), ("target", "factory_project")): 1,
             (("action", "replace"), ("caller", "agent"), ("target", "factory_project")): 1,
         }
-    finally:
-        provider.shutdown()

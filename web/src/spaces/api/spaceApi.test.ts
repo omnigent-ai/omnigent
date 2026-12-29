@@ -328,14 +328,16 @@ describe("per-viewer collections", () => {
 });
 
 describe("createSpace", () => {
-  it("sends optional source and builtin_template fields when provided", async () => {
-    fetchMock.mockResolvedValueOnce(json(WIRE_SPACE, 201));
+  it("transmits optional attribution fields, omits them when unset, and returns the parsed space", async () => {
+    fetchMock
+      .mockResolvedValueOnce(json({ ...WIRE_SPACE, id: "sp-tpl", name: "Where was I?" }, 201))
+      .mockResolvedValueOnce(json({ ...WIRE_SPACE, id: "sp-draft", name: "Board" }, 201));
 
-    await createSpace("Where was I?", undefined, {
+    const fromTemplate = await createSpace("Where was I?", undefined, {
       source: "new_dialog_builtin_template",
       builtinTemplate: "where-was-i",
     });
-
+    expect(fromTemplate).toMatchObject({ id: "sp-tpl", name: "Where was I?" });
     expect(fetchMock.mock.calls[0][0]).toBe("/v1/spaces");
     expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
@@ -343,14 +345,10 @@ describe("createSpace", () => {
       source: "new_dialog_builtin_template",
       builtin_template: "where-was-i",
     });
-  });
 
-  it("omits source and builtin_template when not given", async () => {
-    fetchMock.mockResolvedValueOnce(json(WIRE_SPACE, 201));
-
-    await createSpace("Board", "Track incidents");
-
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+    const legacy = await createSpace("Board", "Track incidents");
+    expect(legacy).toMatchObject({ id: "sp-draft", name: "Board" });
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
       name: "Board",
       description: "Track incidents",
     });

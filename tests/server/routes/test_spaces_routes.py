@@ -2403,36 +2403,10 @@ def space_counters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Any:
     """Capture real OTel SDK counter points emitted by Space routes."""
-    from collections import Counter
+    from tests._helpers.otlp import capture_otel_counters
 
-    from opentelemetry import metrics
-    from opentelemetry.sdk.metrics import MeterProvider
-    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-
-    reader = InMemoryMetricReader()
-    provider = MeterProvider(metric_readers=[reader])
-    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
-    monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
-
-    def read(metric_name: str) -> dict[tuple[tuple[str, str], ...], int]:
-        data = reader.get_metrics_data()
-        if data is None:
-            return {}
-        totals: Counter[tuple[tuple[str, str], ...]] = Counter()
-        for resource in data.resource_metrics:
-            for scope in resource.scope_metrics:
-                for metric in scope.metrics:
-                    if metric.name != metric_name:
-                        continue
-                    for point in metric.data.data_points:
-                        key = tuple(sorted((str(k), str(v)) for k, v in point.attributes.items()))
-                        totals[key] += int(point.value)
-        return dict(totals)
-
-    try:
+    with capture_otel_counters(monkeypatch) as read:
         yield read
-    finally:
-        provider.shutdown()
 
 
 async def test_space_create_sources_are_audited_and_counted(
@@ -2672,6 +2646,75 @@ async def test_session_space_link_and_unlink_audit_and_count_transitions_only(
         (("action", "unlink"), ("caller", "viewer"), ("target", "session")): 1,
         (("action", "link"), ("caller", "agent"), ("target", "session")): 1,
     }
+
+
+async def test_no_auth_create_attribution_reads_only_the_three_classifier_labels(
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    audit: _AuditRows,
+    space_counters: Any,
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    lead = stores.conversations.create_conversation(
+        project_id="2" * 32,
+        labels={
+            PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID,
+            "unrelated.one": "noise-1",
+            "unrelated.two": "noise-2",
+        },
+    )
+    app = _app(
+        stores,
+        tmp_path,
+        auth=UnifiedAuthProvider(source="header", local_single_user=True),
+    )
+    engine = get_or_create_engine(stores.db_uri)
+    label_queries: list[tuple[str, Any]] = []
+
+    def record_label_sql(
+        _conn: Any, _cursor: Any, statement: str, parameters: Any, *_rest: Any
+    ) -> None:
+        if "FROM conversation_labels" in statement:
+            label_queries.append((statement, parameters))
+
+    sa.event.listen(engine, "before_cursor_execute", record_label_sql)
+    try:
+        async for local_client in _client(app):
+            response = await local_client.post(
+                "/v1/spaces",
+                json={"name": "Local lead space"},
+                headers={ORCHESTRATION_SOURCE_HEADER: lead.id},
+            )
+            assert response.status_code == 201, response.text
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_label_sql)
+
+    [row] = _ends(await audit.settled("create_space"), "create_space")
+    assert row["attributes"]["space_caller"] == "agent"
+    assert row["attributes"]["space_create_source"] == "factory_lead"
+    assert space_counters("omnigent.spaces.created") == {
+        (("as_template", "false"), ("caller", "agent"), ("source", "factory_lead")): 1,
+    }
+    expected_keys = {
+        PROJECT_IDENTITY_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    }
+    assert len(label_queries) == 1
+    statement, params = label_queries[0]
+    assert re.search(r'conversation_labels\.[`"]?key[`"]?\s+IN\s*\(', statement), statement
+    bound_values = set(params.values() if isinstance(params, dict) else params)
+    assert expected_keys <= bound_values
+    assert "unrelated.one" not in bound_values and "unrelated.two" not in bound_values
 
 
 def test_an_emitter_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2135,13 +2135,29 @@ class SpaceService:
         # Session IDs may hold capitals, which document IDs do not allow.
         return hashlib.sha256(session_id.encode()).hexdigest()[:32]
 
-    def _save_shelf(self, collection: str, doc_id: str, current: Any, value: dict) -> None:
+    def _save_shelf(
+        self,
+        collection: str,
+        doc_id: str,
+        current: Any,
+        value: dict,
+        *,
+        outcome: WriteOutcome | None = None,
+    ) -> None:
         operation_id = f"{collection}-" + _digest([current.version if current else None, value])
         if current is None:
-            self._shelf.create(collection, doc_id, value, operation_id, self.viewer.user_id)
+            self._shelf.create(
+                collection, doc_id, value, operation_id, self.viewer.user_id, outcome=outcome
+            )
         elif current.value != value:
             self._shelf.replace(
-                collection, doc_id, value, current.version, operation_id, self.viewer.user_id
+                collection,
+                doc_id,
+                value,
+                current.version,
+                operation_id,
+                self.viewer.user_id,
+                outcome=outcome,
             )
         else:
             return
@@ -2338,9 +2354,11 @@ class SpaceService:
         if current is None and not shown and not hidden:
             note(space_link_target="session", space_link_action=action, space_link_changed=False)
             return self.session_spaces(session_id)
-        self._save_shelf("sessions", key, current, value)
-        note(space_link_target="session", space_link_action=action, space_link_changed=changed)
-        if changed:
+        outcome = WriteOutcome()
+        self._save_shelf("sessions", key, current, value, outcome=outcome)
+        committed = changed and outcome.created
+        note(space_link_target="session", space_link_action=action, space_link_changed=committed)
+        if committed:
             record_space_link(target="session", action=action, caller=caller)
         return self.session_spaces(session_id)
 

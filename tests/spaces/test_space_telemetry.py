@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -19,6 +18,7 @@ from omnigent.spaces.telemetry import (
     record_space_created,
     record_space_link,
 )
+from tests._helpers.otlp import capture_otel_counters
 
 _SECRET = "Quarterly board <b>SECRET</b> https://example.test/x?token=SECRET"
 
@@ -37,6 +37,12 @@ def request_bag() -> Iterator[None]:
 def test_note_records_enum_boolean_count_and_identifier_fields(request_bag: None) -> None:
     note(
         space_caller="agent",
+        space_create_source="new_dialog_builtin_template",
+        space_builtin_template="where-was-i",
+        space_as_template=False,
+        space_link_target="factory_project",
+        space_link_action="replace",
+        space_link_changed=True,
         space_publish_kind="republish",
         space_action_state="running",
         space_draft=True,
@@ -48,6 +54,12 @@ def test_note_records_enum_boolean_count_and_identifier_fields(request_bag: None
 
     assert dl.current_request_audit_attrs() == {
         "space_caller": "agent",
+        "space_create_source": "new_dialog_builtin_template",
+        "space_builtin_template": "where-was-i",
+        "space_as_template": "false",
+        "space_link_target": "factory_project",
+        "space_link_action": "replace",
+        "space_link_changed": "true",
         "space_publish_kind": "republish",
         "space_action_state": "running",
         "space_draft": "true",
@@ -103,109 +115,55 @@ def test_free_text_reaches_no_field() -> None:
     }
 
 
-@pytest.fixture()
-def space_metrics(
-    monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[Callable[[str], dict[tuple[tuple[str, str], ...], int]]]:
-    """Collect real OTel SDK counters without a global provider or exporter."""
-    from opentelemetry import metrics
-    from opentelemetry.sdk.metrics import MeterProvider
-    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-
-    reader = InMemoryMetricReader()
-    provider = MeterProvider(metric_readers=[reader])
-    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
-    monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
-
-    def counts(metric_name: str) -> dict[tuple[tuple[str, str], ...], int]:
-        data = reader.get_metrics_data()
-        if data is None:
-            return {}
-        totals: Counter[tuple[tuple[str, str], ...]] = Counter()
-        for resource in data.resource_metrics:
-            for scope in resource.scope_metrics:
-                for metric in scope.metrics:
-                    if metric.name != metric_name:
-                        continue
-                    for point in metric.data.data_points:
-                        key = tuple(sorted((str(k), str(v)) for k, v in point.attributes.items()))
-                        totals[key] += int(point.value)
-        return dict(totals)
-
-    try:
-        yield counts
-    finally:
-        provider.shutdown()
-
-
-def test_creation_source_and_link_audit_fields_are_allowlisted(request_bag: None) -> None:
-    note(
-        space_create_source="new_dialog_builtin_template",
-        space_builtin_template="where-was-i",
-        space_as_template=False,
-        space_link_target="factory_project",
-        space_link_action="replace",
-        space_link_changed=True,
-    )
-
-    assert dl.current_request_audit_attrs() == {
-        "space_create_source": "new_dialog_builtin_template",
-        "space_builtin_template": "where-was-i",
-        "space_as_template": "false",
-        "space_link_target": "factory_project",
-        "space_link_action": "replace",
-        "space_link_changed": "true",
-    }
-
-
 def test_space_created_and_link_counters_record_only_bounded_labels(
-    space_metrics: Callable[[str], dict[tuple[tuple[str, str], ...], int]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    record_space_created(source="new_dialog_custom", caller="viewer", as_template=False)
-    record_space_created(
-        source="new_dialog_builtin_template",
-        caller="viewer",
-        builtin_template="where-was-i",
-    )
-    record_space_created(
-        source="new_dialog_builtin_template",
-        caller="viewer",
-        builtin_template="unlisted-secret-name",
-    )
-    record_space_created(source="factory_lead", caller="agent", as_template=False)
-    # Invalid source or caller is dropped without raising or recording free text.
-    record_space_created(source="spoofed_source", caller="viewer")
-    record_space_created(source="new_dialog_custom", caller="spoofed_caller")
+    with capture_otel_counters(monkeypatch) as space_metrics:
+        record_space_created(source="new_dialog_custom", caller="viewer", as_template=False)
+        record_space_created(
+            source="new_dialog_builtin_template",
+            caller="viewer",
+            builtin_template="where-was-i",
+        )
+        record_space_created(
+            source="new_dialog_builtin_template",
+            caller="viewer",
+            builtin_template="unlisted-secret-name",
+        )
+        record_space_created(source="factory_lead", caller="agent", as_template=False)
+        # Invalid source or caller is dropped without raising or recording free text.
+        record_space_created(source="spoofed_source", caller="viewer")
+        record_space_created(source="new_dialog_custom", caller="spoofed_caller")
 
-    assert space_metrics("omnigent.spaces.created") == {
-        (("as_template", "false"), ("caller", "viewer"), ("source", "new_dialog_custom")): 1,
-        (
-            ("as_template", "false"),
-            ("builtin_template", "where-was-i"),
-            ("caller", "viewer"),
-            ("source", "new_dialog_builtin_template"),
-        ): 1,
-        (
-            ("as_template", "false"),
-            ("builtin_template", "other"),
-            ("caller", "viewer"),
-            ("source", "new_dialog_builtin_template"),
-        ): 1,
-        (("as_template", "false"), ("caller", "agent"), ("source", "factory_lead")): 1,
-    }
+        assert space_metrics("omnigent.spaces.created") == {
+            (("as_template", "false"), ("caller", "viewer"), ("source", "new_dialog_custom")): 1,
+            (
+                ("as_template", "false"),
+                ("builtin_template", "where-was-i"),
+                ("caller", "viewer"),
+                ("source", "new_dialog_builtin_template"),
+            ): 1,
+            (
+                ("as_template", "false"),
+                ("builtin_template", "other"),
+                ("caller", "viewer"),
+                ("source", "new_dialog_builtin_template"),
+            ): 1,
+            (("as_template", "false"), ("caller", "agent"), ("source", "factory_lead")): 1,
+        }
 
-    record_space_link(target="session", action="link", caller="viewer")
-    record_space_link(target="session", action="unlink", caller="viewer")
-    record_space_link(target="factory_project", action="replace", caller="agent")
-    # Invalid labels are dropped safely.
-    record_space_link(target="other", action="link", caller="viewer")
-    record_space_link(target="session", action="delete", caller="viewer")
+        record_space_link(target="session", action="link", caller="viewer")
+        record_space_link(target="session", action="unlink", caller="viewer")
+        record_space_link(target="factory_project", action="replace", caller="agent")
+        # Invalid labels are dropped safely.
+        record_space_link(target="other", action="link", caller="viewer")
+        record_space_link(target="session", action="delete", caller="viewer")
 
-    assert space_metrics("omnigent.spaces.link.changes") == {
-        (("action", "link"), ("caller", "viewer"), ("target", "session")): 1,
-        (("action", "unlink"), ("caller", "viewer"), ("target", "session")): 1,
-        (("action", "replace"), ("caller", "agent"), ("target", "factory_project")): 1,
-    }
+        assert space_metrics("omnigent.spaces.link.changes") == {
+            (("action", "link"), ("caller", "viewer"), ("target", "session")): 1,
+            (("action", "unlink"), ("caller", "viewer"), ("target", "session")): 1,
+            (("action", "replace"), ("caller", "agent"), ("target", "factory_project")): 1,
+        }
 
 
 def test_builtin_space_templates_match_web_gallery() -> None:
