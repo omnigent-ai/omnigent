@@ -84,7 +84,7 @@ def test_agent_reads_name_their_index(db_uri: str) -> None:
     store.set_factory_available(lambda _owner: True)
     with _mysql_reads(store._engine) as reads:
         assert len(store.list_user_agents(owner).data) == 2
-    assert _hints(reads)[-1] == ("agents", "ix_agents_owner_project_created")
+    assert _hints(reads) == [("agents", "ix_agents_owner_project_created")] * 2
 
 
 def test_scheduled_task_listings_name_their_index(db_uri: str) -> None:
