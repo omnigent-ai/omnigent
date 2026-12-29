@@ -2355,8 +2355,10 @@ async def _track_message_turn(
             created_by=created_by,
         )
         if hold.replay is not None:
-            # The message's turn ended during the send: deliver its report as the reply.
+            # The message's turn ended during the send: deliver its report as the reply,
+            # and let that turn's later reports reach this dispatch.
             hold.replay()
+            _subagent_work.note_message_turn_ended(child_id, hold.kept_turn, fresh.work_id)
         else:
             # Running, as an in-flight send registers, so the launch reaper leaves it.
             fresh.status = "running"

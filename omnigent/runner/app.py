@@ -267,6 +267,7 @@ from omnigent.runner.subagent_work import (
     note_message_turn_started,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
+    stale_message_turn_ack,
     subagent_needs_inbox_wake,
     unregister_child_session,
     unregister_subagent_work_for_session,
@@ -7210,6 +7211,9 @@ def create_runner_app(
         confirmed_cancellation: bool = False,
         turn: int | str | None = None,
     ) -> _SubagentDeliveryAck:
+        # A retried report of a turn that ended on an earlier dispatch must not settle this one.
+        if (stale := stale_message_turn_ack(child_session_id, turn)) is not None:
+            return stale
         ack = mark_subagent_work_terminal(
             child_session_id,
             status=status,
@@ -7218,7 +7222,9 @@ def create_runner_app(
             confirmed_completion=confirmed_completion,
             confirmed_cancellation=confirmed_cancellation,
         )
-        note_message_turn_ended(child_session_id, turn)
+        note_message_turn_ended(
+            child_session_id, turn, ack.entry.work_id if ack.entry is not None else None
+        )
         if ack.entry is not None and ack.delivered_now:
             _schedule_subagent_wake(ack.entry)
         if child_session_id in _message_send_holds:

@@ -9,7 +9,6 @@ child→parent mapping used to mirror child status onto the parent stream.
 from __future__ import annotations
 
 import asyncio
-import collections
 import dataclasses
 import enum
 import functools
@@ -408,9 +407,9 @@ class MessageSendHold:
 
 # In memory only, and ended by the send that began it, so it needs no teardown.
 _message_send_holds: dict[str, list[MessageSendHold]] = {}
-# The last few turns each own child reported ended, dropped with the child, so a replayed
-# start of one never joins a later message send.
-_ended_message_turns: dict[str, collections.deque[int | str]] = {}
+# The last few turns each own child reported ended, with the dispatch each settled, dropped
+# with the child: a replayed start never joins a later send, nor a retry a newer dispatch.
+_ended_message_turns: dict[str, dict[int | str, str | None]] = {}
 _ENDED_MESSAGE_TURNS_KEPT = 8
 
 
@@ -430,15 +429,33 @@ def note_message_turn_started(child_session_id: str, turn: int | str | None) -> 
         hold.turns.add(turn)
 
 
-def note_message_turn_ended(child_session_id: str, turn: int | str | None) -> None:
-    """Remember that an own child's turn reported its end."""
+def note_message_turn_ended(
+    child_session_id: str, turn: int | str | None, work_id: str | None
+) -> None:
+    """Remember that an own child's turn reported its end, to dispatch ``work_id``."""
     if turn is None or child_session_id not in _child_session_parents:
         return
-    ended = _ended_message_turns.setdefault(
-        child_session_id, collections.deque(maxlen=_ENDED_MESSAGE_TURNS_KEPT)
+    ended = _ended_message_turns.setdefault(child_session_id, {})
+    ended.pop(turn, None)
+    ended[turn] = work_id
+    if len(ended) > _ENDED_MESSAGE_TURNS_KEPT:
+        del ended[next(iter(ended))]
+
+
+def stale_message_turn_ack(
+    child_session_id: str, turn: int | str | None
+) -> _SubagentDeliveryAck | None:
+    """Acknowledge, unapplied, a report of a turn that ended on a dispatch since replaced."""
+    ended = _ended_message_turns.get(child_session_id, {})
+    entry = _subagent_work_by_child.get(child_session_id)
+    if turn is None or turn not in ended or entry is None or entry.work_id == ended[turn]:
+        return None
+    return _SubagentDeliveryAck(
+        entry=None,
+        delivered=True,
+        delivered_now=False,
+        reason=_SUBAGENT_DELIVERY_ALREADY_DELIVERED,
     )
-    if turn not in ended:
-        ended.append(turn)
 
 
 def end_message_send_hold(child_session_id: str, hold: MessageSendHold) -> None:
