@@ -62,6 +62,17 @@ _FINAL = (
     "in an end stage, or that this edit moves to one; needs Editor."
 )
 
+ExpectedPosition = Annotated[
+    int | None,
+    Field(
+        default=None,
+        strict=True,
+        ge=0,
+        le=2**31 - 1,
+        description="Only write if last_position still matches; otherwise return 409.",
+    ),
+]
+
 Audience = Literal["human", "agents"]
 Key = Annotated[str, Field(min_length=1, max_length=tickets.LABEL_KEY_MAX_CHARS)]
 Id = Annotated[str, Field(min_length=1, max_length=_ID_MAX_CHARS)]
@@ -129,10 +140,17 @@ class TicketCreate(BaseModel):
 
 
 class TicketEdit(BaseModel):
-    """Changes to a ticket, made at once; a field left out is kept."""
+    """Changes to a ticket, made at once; a field left out is kept.
+
+    To guard a write, read the ticket's ``last_position`` and pass it, for example
+    ``{"title": "Ready", "expected_last_position": 3}``. A mismatch returns 409.
+    This compares ticket activity, not all state: linked session state and project
+    settings may change without advancing the ticket's position.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
+    expected_last_position: ExpectedPosition = None
     title: str | None = Field(default=None, min_length=1, max_length=tickets.TITLE_MAX_CHARS)
     description: str | None = Field(default=None, max_length=tickets.DESCRIPTION_MAX_CHARS)
     stage_id: Id | None = None
@@ -205,10 +223,11 @@ class TicketSignOff(BaseModel):
 
 
 class CommentCreate(BaseModel):
-    """A comment on a ticket."""
+    """A comment on a ticket; expected_last_position has the same limits as TicketEdit."""
 
     model_config = ConfigDict(extra="forbid")
 
+    expected_last_position: ExpectedPosition = None
     text: str = Field(min_length=1, max_length=tickets.COMMENT_MAX_CHARS)
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)
