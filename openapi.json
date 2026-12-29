@@ -9774,6 +9774,10 @@
             "title": "Ticket Activity Push",
             "type": "boolean"
           },
+          "user_directory_available": {
+            "title": "User Directory Available",
+            "type": "boolean"
+          },
           "workflow_sharing": {
             "default": false,
             "title": "Workflow Sharing",
@@ -9792,6 +9796,7 @@
           "needs_setup",
           "databricks_features",
           "managed_sandboxes_enabled",
+          "user_directory_available",
           "sandbox_provider",
           "sandbox_providers",
           "enabled_connections",

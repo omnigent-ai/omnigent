@@ -2290,7 +2290,12 @@ async def test_a_launch_skips_grantees_who_can_no_longer_see_its_source(
 
 def _answer_workspace_and_launch(connection, payload):
     """Answer a host's workspace check and runner launch as an online host does."""
-    from omnigent.host.frames import HostLaunchRunnerFrame, HostStatFrame, decode_host_frame
+    from omnigent.host.frames import (
+        HostLaunchRunnerFrame,
+        HostModelOptionsFrame,
+        HostStatFrame,
+        decode_host_frame,
+    )
 
     frame = decode_host_frame(payload)
     if isinstance(frame, HostStatFrame):
@@ -2299,6 +2304,10 @@ def _answer_workspace_and_launch(connection, payload):
         )
     elif isinstance(frame, HostLaunchRunnerFrame):
         connection.pending_launches[frame.request_id].set_result({"status": "launched"})
+    elif isinstance(frame, HostModelOptionsFrame):
+        connection.pending_model_options[frame.request_id].set_result(
+            {"status": "ok", "models": []}
+        )
     else:
         pytest.fail(f"Unexpected host frame: {frame}")
 
