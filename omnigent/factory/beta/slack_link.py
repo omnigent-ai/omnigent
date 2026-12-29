@@ -876,11 +876,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         """Remove a link, so any project can link its channel."""
         from omnigent.factory.beta.slack_forwarding import drop_queued_forwards
-        from omnigent.factory.beta.slack_manager import (
-            _require_owner,
-            cleanup_pending_manager,
-            retire_watcher,
-        )
+        from omnigent.factory.beta.slack_manager import retire_and_delete
 
         key = parse_id(binding_id)
         store = beta(request)
@@ -895,63 +891,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise OmnigentError(
                     "This project has no such Slack link", code=ErrorCode.NOT_FOUND
                 )
-            target = WatcherTarget(caller.project.id, key, BINDING_KIND)
-            with manager_operation(store, target, deleting=True) as payload:
-                task_id = payload.get("manager_task_id")
-                tasks = request.app.state.factory.slack_manager_tasks()
-                if task_id and tasks is None:
-                    raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-                previous = tasks.get(task_id) if task_id else None
-                if previous is not None:
-                    _require_owner(previous, caller.user_id, SLACK)
-
-                def require_current_binding() -> None:
-                    current = store.get_doc(caller.project.id, BINDING_KIND, key)
-                    if (
-                        current is None
-                        or current.payload.get("manager_task_id") != task_id
-                        or current.payload.get("manager_operation")
-                        != payload.get("manager_operation")
-                        or manager_operation_expired(payload.get("manager_operation"), store.now())
-                    ):
-                        raise OmnigentError(
-                            "The Slack link changed; retry", code=ErrorCode.CONFLICT
-                        )
-
-                require_current_binding()
-                cleanup_pending_manager(
-                    request.app.state.factory, target, payload, actor=caller.user_id
-                )
-                retired = "manager_removed"
-                if task_id:
-                    # Keep the claim and polling hold until retirement succeeds, so failures retry.
-                    retired = retire_watcher(
-                        request.app.state.factory,
-                        tasks,
-                        target,
-                        payload,
-                        owner=caller.user_id,
-                        actor=caller.user_id,
-                        snapshot=previous,
-                        sandbox=previous,
-                        retry="Unlink",
-                    )
-                # Slow retirement can outlive the hold; never release a newer association.
-                require_current_binding()
-                if not unlink(
-                    store,
-                    caller.project.id,
-                    key,
-                    actor=caller.user_id,
-                    expected_metadata={
-                        "manager_task_id": task_id,
-                        "manager_operation": payload.get("manager_operation"),
-                    },
-                ):
-                    raise OmnigentError(
-                        "This project has no such Slack link", code=ErrorCode.NOT_FOUND
-                    )
-                return None if retired == "manager_reference_cleared" else task_id
+            return retire_and_delete(
+                request.app.state.factory,
+                WatcherTarget(caller.project.id, key, BINDING_KIND),
+                lambda expected: unlink(
+                    store, caller.project.id, key, actor=caller.user_id, expected_metadata=expected
+                ),
+                actor=caller.user_id,
+                retry="Unlink",
+            )
 
         removed_task = await asyncio.to_thread(remove)
         if removed_task:

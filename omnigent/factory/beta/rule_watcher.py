@@ -7,12 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.connection_rules import ConnectionRule, ConnectionRuleStore
-from omnigent.factory.beta.slack_link import manager_operation
-from omnigent.factory.beta.slack_manager import (
-    cleanup_pending_manager,
-    ensure_manager,
-    retire_watcher,
-)
+from omnigent.factory.beta.slack_manager import ensure_manager, retire_and_delete
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.managed_tasks import WatcherTarget
 
@@ -78,31 +73,10 @@ def save_rule(
 
 def retire_rule(factory: FactoryRuntime, rule: ConnectionRule, *, actor: str | None) -> str | None:
     """Retire the rule's watcher, then delete the rule; returns the deleted task's id."""
-    target = rule_target(rule)
-    tasks = factory.slack_manager_tasks()
-    with manager_operation(factory.beta, target, deleting=True) as payload:
-        task_id = payload.get("manager_task_id")
-        if task_id and tasks is None:
-            raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-        cleanup_pending_manager(factory, target, payload, actor=actor)
-        retired = None
-        if task_id and tasks is not None:
-            previous = tasks.get(task_id)
-            retired = retire_watcher(
-                factory,
-                tasks,
-                target,
-                payload,
-                owner=actor,
-                actor=actor,
-                snapshot=previous,
-                sandbox=previous,
-                retry="Delete",
-            )
-        # Slow retirement can outlive the operation; never delete a rule changed since.
-        expected = {"manager_task_id": task_id, "manager_operation": payload["manager_operation"]}
+
+    def delete(expected: dict[str, Any]) -> bool:
         try:
-            factory.beta.delete_with_claim(
+            removed = factory.beta.delete_with_claim(
                 rule.project_id,
                 "connection_rule",
                 rule.id,
@@ -111,4 +85,6 @@ def retire_rule(factory: FactoryRuntime, rule: ConnectionRule, *, actor: str | N
             )
         except BetaRevisionConflictError:
             raise _changed() from None
-    return None if retired == "manager_reference_cleared" else task_id
+        return removed is not None
+
+    return retire_and_delete(factory, rule_target(rule), delete, actor=actor, retry="Delete")

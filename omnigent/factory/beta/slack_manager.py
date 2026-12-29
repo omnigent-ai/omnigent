@@ -646,6 +646,69 @@ def retire_watcher(
     return action
 
 
+def retire_and_delete(
+    factory: FactoryRuntime,
+    target: WatcherTarget,
+    delete: Callable[[dict[str, Any]], bool],
+    *,
+    actor: str | None,
+    retry: str,
+) -> str | None:
+    """Retire a connection's watcher, then delete the connection under the same operation.
+
+    *delete* removes the connection only while it holds the metadata it is given, and
+    returns False once it is gone. Returns the deleted task's id, or None when only the
+    connection's reference was cleared.
+    """
+    provider = target_provider(target)
+    label = connection_label(provider)
+    key = (target.project_id, target.kind, target.connection_id)
+    with manager_operation(factory.beta, target, deleting=True) as payload:
+        task_id = payload.get("manager_task_id")
+        tasks = factory.slack_manager_tasks()
+        if task_id and tasks is None:
+            raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
+        previous = tasks.get(task_id) if tasks is not None and task_id else None
+        if previous is not None:
+            _require_owner(previous, actor, provider)
+
+        def require_current() -> None:
+            current = factory.beta.get_doc(*key)
+            if (
+                current is None
+                or current.payload.get("manager_task_id") != task_id
+                or current.payload.get("manager_operation") != payload.get("manager_operation")
+                or manager_operation_expired(payload.get("manager_operation"), factory.beta.now())
+            ):
+                raise OmnigentError(f"The {label} changed; retry", code=ErrorCode.CONFLICT)
+
+        require_current()
+        cleanup_pending_manager(factory, target, payload, actor=actor)
+        retired: RetirementAction = "manager_removed"
+        if task_id and tasks is not None:
+            # Keep the connection and its hold until retirement succeeds, so failures retry.
+            retired = retire_watcher(
+                factory,
+                tasks,
+                target,
+                payload,
+                owner=actor,
+                actor=actor,
+                snapshot=previous,
+                sandbox=previous,
+                retry=retry,
+            )
+        # Slow retirement can outlive the hold; never delete a connection changed since.
+        require_current()
+        expected = {
+            "manager_task_id": task_id,
+            "manager_operation": payload.get("manager_operation"),
+        }
+        if not delete(expected):
+            raise OmnigentError(f"This project has no such {label}", code=ErrorCode.NOT_FOUND)
+        return None if retired == "manager_reference_cleared" else task_id
+
+
 PENDING_MANAGER_RETIREMENT = "manager_pending_retirement"
 
 
