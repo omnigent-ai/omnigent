@@ -579,6 +579,7 @@ class MainActivityTest {
 
         assertEquals(View.GONE, activity.switchButton().visibility)
         val script = shadowOf(webView).lastEvaluatedJavascript.orEmpty()
+
         fun pickedServer() =
             JSONObject(
                 shadowOf(webView)

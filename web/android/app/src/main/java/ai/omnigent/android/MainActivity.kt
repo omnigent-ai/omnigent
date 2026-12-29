@@ -811,8 +811,8 @@ class MainActivity : AppCompatActivity() {
      */
     private fun onServerPickerRequested(rendersShellActions: Boolean) {
         switchButton.removeCallbacks(revealSwitcherFallback)
-        // An older page's picker lacks Reload and the debug faults, so the pill keeps
-        // them reachable where it did before.
+        // A picker that doesn't render Reload and the debug faults leaves the pill up
+        // for sessions whose native menu offers them.
         val nativeMenu =
             workspaceSession != null ||
                 (OidcAuthDebugMenu.ACTIONS.isNotEmpty() && oidcSession?.canSignOut == true)
