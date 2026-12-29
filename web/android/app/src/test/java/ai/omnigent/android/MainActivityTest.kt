@@ -544,13 +544,17 @@ class MainActivityTest {
 
     @Test
     fun `the pill hides for a workspace only when its picker renders Reload in a release build`() {
-        fun keeps(workspace: Boolean, oidc: Boolean, reload: Boolean, debug: Boolean) =
-            keepsServerPill(
-                workspace = workspace,
-                shellOwnsOidcSignIn = oidc,
-                pickerRendersReload = reload,
-                debugBuild = debug,
-            )
+        fun keeps(
+            workspace: Boolean,
+            oidc: Boolean,
+            reload: Boolean,
+            debug: Boolean,
+        ) = keepsServerPill(
+            workspace = workspace,
+            shellOwnsOidcSignIn = oidc,
+            pickerRendersReload = reload,
+            debugBuild = debug,
+        )
         // Release builds: a workspace's picker with Reload replaces the pill.
         assertTrue(keeps(workspace = true, oidc = false, reload = false, debug = false))
         assertFalse(keeps(workspace = true, oidc = false, reload = true, debug = false))
