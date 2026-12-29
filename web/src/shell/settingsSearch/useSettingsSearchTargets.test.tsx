@@ -94,6 +94,15 @@ it.each([
   },
 );
 
+it("offers an admin no Members search until /v1/info answers", () => {
+  // Search follows the Settings nav, which waits for the server to say whether
+  // it has a user directory.
+  viewer.isAdmin = true;
+  const sections = new Set(searchTargets("loading").targets.map(({ entry }) => entry.section));
+  expect(sections.has("members")).toBe(false);
+  expect(sections.has("sharing")).toBe(true);
+});
+
 describe("useSettingsSearchTargets and harness curation", () => {
   it("offers every harness's rows when the deployment curates none out", () => {
     expect([...offeredHarnesses()].sort()).toEqual([...HARNESSES].sort());

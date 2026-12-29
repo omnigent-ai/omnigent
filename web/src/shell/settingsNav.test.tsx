@@ -8,9 +8,10 @@
 import { cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { SettingsIcon } from "lucide-react";
 import type { ReactNode } from "react";
-import { MemoryRouter, useNavigate } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 
 const mocks = vi.hoisted(() => ({
   accountsEnabled: false,
@@ -31,23 +32,27 @@ const mocks = vi.hoisted(() => ({
   advisor: false,
   memory: false as boolean | undefined,
   loading: false,
+  // The embed's stand-in while a slow /v1/info boot probe hasn't answered.
+  bootFallback: false,
 }));
 
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () =>
     mocks.loading
       ? "loading"
-      : {
-          accounts_enabled: mocks.accountsEnabled,
-          login_url: mocks.loginUrl,
-          single_user: mocks.singleUser,
-          user_directory_available: mocks.userDirectory,
-          agent_install: mocks.agentInstall,
-          enabled_connections: mocks.enabledConnections,
-          sibling_sessions: mocks.nestedAgents,
-          proactive_agent_available: mocks.advisor,
-          memory: mocks.memory,
-        },
+      : mocks.bootFallback
+        ? SERVER_INFO_OFFLINE_FALLBACK
+        : {
+            accounts_enabled: mocks.accountsEnabled,
+            login_url: mocks.loginUrl,
+            single_user: mocks.singleUser,
+            user_directory_available: mocks.userDirectory,
+            agent_install: mocks.agentInstall,
+            enabled_connections: mocks.enabledConnections,
+            sibling_sessions: mocks.nestedAgents,
+            proactive_agent_available: mocks.advisor,
+            memory: mocks.memory,
+          },
 }));
 // Admin gating is now mode-agnostic, sourced from `/v1/me` via useIsAdmin
 // (not the accounts-only `/auth/me` useMe hook), so the Admin group appears
@@ -88,6 +93,7 @@ beforeEach(() => {
   mocks.advisor = false;
   mocks.memory = false;
   mocks.loading = false;
+  mocks.bootFallback = false;
 });
 afterEach(cleanup);
 
@@ -483,18 +489,16 @@ describe("SettingsSidebarBody", () => {
   });
 
   it.each([
-    ["an older header-auth server", null, false],
-    ["an older accounts server", "/login", false],
-    ["a /v1/info probe that hasn't answered yet", null, true],
+    ["an older header-auth server", null],
+    ["an older accounts server", "/login"],
   ] as const)(
     "shows Members to an admin on %s, where user_directory_available is unset",
-    (_case, loginUrl, loading) => {
+    (_case, loginUrl) => {
       // Only an explicit false hides Members; without one, an admin on a server
       // that isn't single-user keeps it.
       mocks.loginUrl = loginUrl;
       mocks.singleUser = false;
       mocks.userDirectory = undefined;
-      mocks.loading = loading;
       mocks.isAdmin = true;
       renderBody();
       expect(screen.getByTestId("settings-nav-members")).toHaveAttribute(
@@ -505,6 +509,57 @@ describe("SettingsSidebarBody", () => {
         "href",
         "/settings/sharing",
       );
+    },
+  );
+
+  it.each([
+    ["while /v1/info loads", { loading: true, bootFallback: false }],
+    ["on the embed's offline fallback", { loading: false, bootFallback: true }],
+  ] as const)("keeps Members out of an admin's nav %s, but not Sharing", (_case, state) => {
+    // Until the server answers, the app can't tell whether it has a user
+    // directory. Listing Members then would drop it again on a server without one.
+    mocks.loading = state.loading;
+    mocks.bootFallback = state.bootFallback;
+    mocks.isAdmin = true;
+    renderBody();
+    expect(screen.queryByTestId("settings-nav-members")).toBeNull();
+    expect(screen.getByTestId("settings-nav-sharing")).toHaveAttribute("href", "/settings/sharing");
+  });
+
+  it.each([
+    ["a server without a user directory", false, "general"],
+    ["a server with a user directory", true, "members"],
+  ] as const)(
+    "opens /settings/members once /v1/info answers on %s, without leaving the URL",
+    (_case, available, answered) => {
+      // One mounted router: the nav and the page section follow the answer, and
+      // the address stays /settings/members throughout.
+      function Probe() {
+        const { pathname } = useLocation();
+        const { section } = useSettingsRoute();
+        return <output data-testid="route">{`${pathname} ${section}`}</output>;
+      }
+      mocks.loginUrl = null;
+      mocks.isAdmin = true;
+      mocks.loading = true;
+      // A fresh element each time, so the rerender reaches the hooks again.
+      const tree = () => (
+        <TooltipProvider>
+          <MemoryRouter initialEntries={["/settings/members"]}>
+            <SettingsSidebarBody onNavClick={vi.fn()} />
+            <Probe />
+          </MemoryRouter>
+        </TooltipProvider>
+      );
+      const view = render(tree());
+      expect(screen.queryByTestId("settings-nav-members")).toBeNull();
+      expect(screen.getByTestId("route")).toHaveTextContent("/settings/members members");
+
+      mocks.loading = false;
+      mocks.userDirectory = available;
+      view.rerender(tree());
+      expect(!!screen.queryByTestId("settings-nav-members")).toBe(available);
+      expect(screen.getByTestId("route")).toHaveTextContent(`/settings/members ${answered}`);
     },
   );
 

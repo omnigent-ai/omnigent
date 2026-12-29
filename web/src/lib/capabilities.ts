@@ -1148,9 +1148,10 @@ export function getCachedServerInfo(): ServerInfo | null {
 
 /**
  * Whether Members can load here. Only a server that reports false, because it
- * mounts no user directory, rules it out. While the probe loads, and on a
- * server that predates the field, Members follows the usual admin and
- * single-user rules.
+ * mounts no user directory, rules it out. On a server that predates the field,
+ * Members follows the usual admin and single-user rules. While the probe loads
+ * this is true, so a direct /settings/members link keeps Members, but the
+ * Settings nav waits for the answer before it lists Members.
  */
 export function userDirectoryAvailable(info: ServerInfo | "loading"): boolean {
   return info === "loading" || info.user_directory_available !== false;
