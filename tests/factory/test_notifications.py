@@ -11087,7 +11087,7 @@ async def _expiry_pass(
     worker = FactoryNotifications(
         board.factory,
         board.sent,
-        clock=lambda: events[0]["created_at"],
+        clock=lambda: events[-1]["created_at"],
         batch_writes_enabled=lambda: True,
         undelivered_notices_enabled=lambda: flag_reads.append(None) or flag,
         resolve_sessions=_Lookup(board) if lookup else None,
