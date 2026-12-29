@@ -177,7 +177,7 @@ def test_folded_tables_stay_reachable_inside_the_fold(
         message_item(
             "table-fold-narration",
             "assistant",
-            f"Progress so far:\n\n{_table_markdown(_WIDE_COLUMN_COUNT, 1)}",
+            _table_markdown(_WIDE_COLUMN_COUNT, 1),
             response_id=response_id,
         ),
         *tool_call_items(
