@@ -253,17 +253,18 @@ jobs:
           set -euo pipefail
           # Fork events leave pull_requests empty, and commit pull lists miss
           # fork heads. Resolve those PRs from the head ref or a sibling suite.
-          # Search is capped at 30 requests/minute and fails during CI bursts.
           payload_pr() {
             local json="${1:-}"
             if [[ -z "$json" || "$json" == "null" ]]; then
               return 0
             fi
-            jq -r '.[0].number // empty' <<<"$json"
+            jq -r --arg repo "$REPO" '
+              [.[] | select(.url == "https://api.github.com/repos/\($repo)/pulls/\(.number)") | .number][0] // empty
+            ' <<<"$json"
           }
           require_sha() {
             if ! [[ "$1" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "::error::Expected a head SHA"
+              echo "::error::Expected a head SHA" >&2
               exit 1
             fi
           }
@@ -273,12 +274,12 @@ jobs:
               return 0
             fi
             if ! [[ "$owner" =~ ^[A-Za-z0-9-]+$ ]]; then
-              echo "::error::Unexpected head repository owner"
+              echo "::error::Unexpected head repository owner" >&2
               exit 1
             fi
             if ! pulls=$(gh api --method GET "repos/$REPO/pulls" \
               -f state=open -f head="${owner}:${branch}" -f per_page=100); then
-              echo "::error::Failed to list open PRs for ${owner}:${branch}"
+              echo "::error::Failed to list open PRs for ${owner}:${branch}" >&2
               exit 1
             fi
             jq -r --arg sha "$sha" \
@@ -289,7 +290,7 @@ jobs:
             if ! response=$(gh api graphql \
               -f query='query($owner:String!, $name:String!, $branch:String!) { repository(owner:$owner, name:$name) { pullRequests(states:OPEN, headRefName:$branch, first:100) { nodes { number headRefOid } } } }' \
               -f owner="$owner" -f name="$name" -f branch="$branch"); then
-              echo "::error::Failed to list open PRs for branch ${branch}"
+              echo "::error::Failed to list open PRs for branch ${branch}" >&2
               exit 1
             fi
             jq -r --arg sha "$sha" \
@@ -301,7 +302,7 @@ jobs:
             local branches
             if ! branches=$(gh api --paginate "repos/$REPO/commits/$sha/check-suites?per_page=100" \
               --jq '.check_suites[] | .head_branch | select(type == "string" and length > 0)'); then
-              echo "::error::Failed to list check suites for ${sha}"
+              echo "::error::Failed to list check suites for ${sha}" >&2
               exit 1
             fi
             awk 'NF && !seen { print; seen=1 }' <<<"$branches"
@@ -313,14 +314,14 @@ jobs:
                 if ! response=$(gh api graphql \
                   -f query='query($owner:String!, $name:String!, $cursor:String!) { repository(owner:$owner, name:$name) { pullRequests(states:OPEN, first:100, after:$cursor) { nodes { number headRefOid } pageInfo { hasNextPage endCursor } } } }' \
                   -f owner="$owner" -f name="$name" -f cursor="$cursor"); then
-                  echo "::error::Failed to scan open PRs for ${sha}"
+                  echo "::error::Failed to scan open PRs for ${sha}" >&2
                   exit 1
                 fi
               else
                 if ! response=$(gh api graphql \
                   -f query='query($owner:String!, $name:String!) { repository(owner:$owner, name:$name) { pullRequests(states:OPEN, first:100) { nodes { number headRefOid } pageInfo { hasNextPage endCursor } } } }' \
                   -f owner="$owner" -f name="$name"); then
-                  echo "::error::Failed to scan open PRs for ${sha}"
+                  echo "::error::Failed to scan open PRs for ${sha}" >&2
                   exit 1
                 fi
               fi
@@ -379,7 +380,7 @@ jobs:
                   sleep "$delay"
                 fi
               done
-              if [[ -z "$PR" && -z "$branch" ]]; then
+              if [[ -z "$PR" ]]; then
                 PR=$(pr_from_open_heads "$SHA")
               fi
             fi
