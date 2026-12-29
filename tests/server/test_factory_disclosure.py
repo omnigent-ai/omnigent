@@ -129,7 +129,7 @@ def make_change(
         "paused": {"desired_state": "paused"},
     }
     if change == "repair":
-        # A watcher repair through the rule store gives it a new manager task.
+        # A watcher Repair gives the rule a new manager task, written without a revision.
         edits[change] = {"manager_task_id": _task(world.tasks).id}
     if change in edits:
         assert world.beta.update_claim_metadata(

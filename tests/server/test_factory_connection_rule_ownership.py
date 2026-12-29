@@ -206,6 +206,7 @@ def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     )
     changed = store.put_reply_settings(rule, settings)
     assert changed is not None and changed.revision == 2
+    assert tasks.get(task.id) == task
     document = beta.get_doc_after_gate(project, "connection_rule", rule.id)
     assert document is not None
     assert document.payload["manager_start_failure"] == failure
