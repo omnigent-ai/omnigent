@@ -221,6 +221,8 @@ def test_executor_factory_ignores_structured_auth_outside_direct_route(
         if name.startswith("HARNESS_CODEX_"):
             monkeypatch.delenv(name)
     monkeypatch.setenv("OMNIGENT_CODEX_PATH", "/bin/true")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", "/host/profile.ini")
+    monkeypatch.setenv("HARNESS_CODEX_GATEWAY_PROFILE_CONFIG_FILE", "/host/profile.ini")
     monkeypatch.setenv("HARNESS_CODEX_GATEWAY", "true")
     monkeypatch.setenv("HARNESS_CODEX_MODEL", "test-model")
     monkeypatch.setenv("HARNESS_CODEX_GATEWAY_HOST", "https://gateway.example.test")
@@ -241,6 +243,7 @@ def test_executor_factory_ignores_structured_auth_outside_direct_route(
     ]["auth"]
     assert auth["command"] == "sh"
     assert auth["args"] == ["-c", command]
+    assert "DATABRICKS_CONFIG_FILE" not in executor._env
 
 
 @pytest.mark.parametrize("configured", [True, False])
@@ -282,8 +285,6 @@ def test_executor_factory_builds_registered_ucode_signer_authority(
         "HARNESS_CODEX_OS_ENV",
         '{"type":"caller_process","sandbox":{"type":"linux_bwrap"}}',
     )
-    monkeypatch.setenv("HARNESS_CODEX_DIRECT_GATEWAY_AUTH", "true")
-    monkeypatch.setenv("HARNESS_CODEX_GATEWAY_AUTH_CONFIG", "not-json")
     captured: dict[str, Any] = {}
 
     def _fake_init(self: Any, **kwargs: Any) -> None:
@@ -300,7 +301,6 @@ def test_executor_factory_builds_registered_ucode_signer_authority(
     assert signer.routes[0].path == "/ai-gateway/codex/v1/responses"
     assert captured["gateway"] is False
     assert captured["gateway_auth_command"] is None
-    assert captured["gateway_auth_config"] is None
     assert captured["base_url_override"] is None
 
 

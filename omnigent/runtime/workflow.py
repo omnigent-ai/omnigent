@@ -1649,6 +1649,14 @@ def _configure_direct_databricks_codex(
             raise HarnessConfigurationError(
                 f"Direct Codex gateway conflicts with {name}; unset it and retry."
             )
+    selected_config_file = os.environ.get("DATABRICKS_CONFIG_FILE")
+    if selected_config_file:
+        try:
+            selected_config_file = str(Path(selected_config_file).absolute())
+        except OSError:
+            raise HarnessConfigurationError(
+                "The selected Databricks profile file cannot be resolved. Check it and retry."
+            ) from None
     try:
         host = _databricks_gateway_host(provider.profile)
     except (configparser.Error, UnicodeError):
@@ -1673,6 +1681,7 @@ def _configure_direct_databricks_codex(
         else "",
         HARNESS_CODEX_GATEWAY_AUTH_CONFIG=json.dumps(auth_config) if auth_config else "",
         HARNESS_CODEX_DIRECT_GATEWAY_AUTH="true",
+        HARNESS_CODEX_GATEWAY_PROFILE_CONFIG_FILE=selected_config_file or "",
     )
     if "HARNESS_CODEX_MODEL" not in env:
         try:
@@ -1717,7 +1726,11 @@ def _apply_codex_provider_env(
         env["HARNESS_CODEX_MODEL_PROVIDER"] = "openai"
     _bind_codex_gateway_credential(env, spec)
     if not direct_gateway:
-        for name in ("HARNESS_CODEX_DIRECT_GATEWAY_AUTH", "HARNESS_CODEX_GATEWAY_AUTH_CONFIG"):
+        for name in (
+            "HARNESS_CODEX_DIRECT_GATEWAY_AUTH",
+            "HARNESS_CODEX_GATEWAY_AUTH_CONFIG",
+            "HARNESS_CODEX_GATEWAY_PROFILE_CONFIG_FILE",
+        ):
             if name in env or name in os.environ:
                 env[name] = ""
 

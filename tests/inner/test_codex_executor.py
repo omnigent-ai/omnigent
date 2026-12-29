@@ -139,6 +139,7 @@ def test_brokered_gateway_removes_inherited_auth_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DATABRICKS_BEARER", "real-databricks-token")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", "/host/profile.ini")
     monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "real-client-secret")
     monkeypatch.setenv("OPENAI_ORG_ID", "ambient-org")
     monkeypatch.setenv("XDG_CONFIG_HOME", "/host/config")
@@ -217,6 +218,52 @@ def test_structured_gateway_auth_rejects_non_direct_routes(
             else "helper",
             signer_launch_config=signer if route == "signer" else None,
             gateway_auth_config=auth_config,
+        )
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "brokered",
+        "placeholder",
+        "signer",
+        "no-gateway",
+        "jailed",
+        "missing-host",
+        "empty-host",
+        "relative-file",
+    ],
+)
+def test_profile_file_forwarding_rejects_unsafe_context(route: str) -> None:
+    signer = SignerLaunchConfig(
+        binding_id="test-provider",
+        endpoint="https://model.example.test/v1",
+        routes=(FrozenModelRoute(method="POST", host="model.example.test", path="/v1/responses"),),
+    )
+    os_env = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(type="linux_bwrap" if route == "jailed" else "none")
+    )
+    with pytest.raises(ValueError, match="profile file forwarding requires an absolute path"):
+        CodexExecutor(
+            codex_path="/bin/echo",
+            os_env=os_env,
+            gateway=route != "no-gateway",
+            brokered_gateway=route == "brokered",
+            gateway_host=(
+                None
+                if route == "missing-host"
+                else ""
+                if route == "empty-host"
+                else "https://model.example.test"
+            ),
+            base_url_override="https://model.example.test/v1",
+            gateway_auth_command=BROKERED_CODEX_AUTH_COMMAND
+            if route in {"brokered", "placeholder"}
+            else "helper",
+            signer_launch_config=signer if route == "signer" else None,
+            gateway_profile_config_file="profile.ini"
+            if route == "relative-file"
+            else "/tmp/profile.ini",
         )
 
 

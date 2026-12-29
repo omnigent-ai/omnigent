@@ -5449,6 +5449,7 @@ class CodexExecutor(Executor):
         gateway_auth_command: str | None = None,
         gateway_auth_refresh_interval_ms: str | None = None,
         gateway_auth_config: Mapping[str, object] | None = None,
+        gateway_profile_config_file: str | None = None,
         enable_web_search: bool = True,
         disable_native_tools: bool = False,
         retry_policy: RetryPolicy | None = None,
@@ -5506,6 +5507,7 @@ class CodexExecutor(Executor):
             e.g. ``"900000"``. Set from
             ``HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS``.
         :param gateway_auth_config: Structured gateway auth command and timeout, when present.
+        :param gateway_profile_config_file: Selected profile file for direct gateway auth.
         :param enable_web_search: Leave Codex's built-in ``web_search`` tool
             enabled.  Set ``False`` to force the model to use only
             Omnigent-bridged tools.
@@ -5575,6 +5577,21 @@ class CodexExecutor(Executor):
             raise ValueError(
                 "structured Codex auth requires an unbrokered gateway with non-placeholder auth"
             )
+        if gateway_profile_config_file is not None and (
+            not gateway
+            or not gateway_host
+            or brokered_gateway
+            or signer_launch_config is not None
+            or gateway_auth_command == BROKERED_CODEX_AUTH_COMMAND
+            or os_env is None
+            or os_env.sandbox is None
+            or os_env.sandbox.type != "none"
+            or not Path(gateway_profile_config_file).is_absolute()
+        ):
+            raise ValueError(
+                "Codex profile file forwarding requires an absolute path "
+                "on an unsandboxed direct gateway"
+            )
         resolved_codex = codex_path or self._find_cli()
         if not resolved_codex:
             raise ImportError(self._cli_missing_message())
@@ -5587,6 +5604,8 @@ class CodexExecutor(Executor):
         self._env = _clean_codex_env(
             () if brokered_gateway else declared_passthrough(self._os_env_spec)
         )
+        if gateway_profile_config_file is not None:
+            self._env["DATABRICKS_CONFIG_FILE"] = gateway_profile_config_file
         if self._brokered_gateway:
             if os_env is None or os_env.sandbox is None or os_env.sandbox.type == "none":
                 raise ValueError("brokered Codex gateway requires an active sandbox")
