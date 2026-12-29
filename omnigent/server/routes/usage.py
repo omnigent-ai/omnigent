@@ -23,7 +23,6 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.schemas import DailyCost, SessionUsage, UsageReport
 from omnigent.server.session_sharing import (
-    factory_project_ids,
     factory_session_policy_enabled,
     project_policy_read_scope,
 )
@@ -141,9 +140,8 @@ def _without_project_hidden_rows(
 
     # One bounded read: the page's project rows serve the live check and the ACL.
     with project_policy_read_scope():
-        live = factory_project_ids(
-            permission_store.storage_location,
-            [conv.project_id for conv in conversations if conv.project_id],
+        live = permission_store.factory_projects(
+            [conv.project_id for conv in conversations if conv.project_id]
         )
         checked = [conv for conv in conversations if conv.project_id in live]
         # The project ACL never hides a session from an admin; ask only once a row needs it.
