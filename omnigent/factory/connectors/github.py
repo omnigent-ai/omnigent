@@ -3,7 +3,19 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .types import PageResult, SourceOccurrence, check_response, timestamp
+from .types import Item, PageResult, SourceOccurrence, check_response, timestamp
+
+
+def issue_item(item: dict[str, Any]) -> Item:
+    """An issue's or pull's display fields and opening attributes."""
+    return Item(
+        title=item["title"],
+        url=item["html_url"],
+        attributes={
+            "author_id": (str(item["user"]["id"]),) if item.get("user") else (),
+            "label": tuple(str(label["id"]) for label in item.get("labels", [])),
+        },
+    )
 
 
 def parse_page(
@@ -19,7 +31,11 @@ def parse_page(
     headers: Mapping[str, str] | None = None,
     error_body: Mapping[str, Any] | None = None,
 ) -> PageResult:
-    """Repository id and feed binding must be verified by the transport caller."""
+    """Repository id and feed binding must be verified by the transport caller.
+
+    Items are keyed by their repository-local number, which the item read takes;
+    *review_events* maps each pull's number to its issue events.
+    """
     interruption = check_response(error_body or {}, status, headers=headers)
     if interruption is not None:
         return interruption
@@ -27,26 +43,20 @@ def parse_page(
         raise ValueError("A numeric repository id is required")
     if outstanding_only and review_events is not None:
         raise ValueError("Choose review history or outstanding snapshot")
-    # Issue and pull representations have different database ids for the same number.
-    pull_numbers = {item["number"] for item in pulls}
+    # A pull in the issues feed shares its pull's number; only the pulls feed carries it.
     gap = None
-    items = []
-    for item in issues:
-        if "pull_request" in item:
-            if item["number"] not in pull_numbers:
-                gap = "missing_pull_representation"
-            continue
-        items.append((item, False))
+    items = [(item, False) for item in issues if "pull_request" not in item]
     items.extend((item, True) for item in pulls)
     occurrences = []
     for item, is_pull in items:
-        item_id = str(item["id"])
+        item_id = str(item["number"])
+        opened = issue_item(item)
         common = {
             "provider_instance": provider_instance,
             "source_id": str(repository_id),
             "item_id": item_id,
-            "title": item["title"],
-            "url": item["html_url"],
+            "title": opened.title,
+            "url": opened.url,
         }
         occurrences.append(
             SourceOccurrence(
@@ -55,10 +65,7 @@ def parse_page(
                 occurrence_id="opened",
                 event="pr_opened" if is_pull else "issue_opened",
                 occurred_at=timestamp(item["created_at"]),
-                attributes={
-                    "author_id": (str(item["user"]["id"]),) if item.get("user") else (),
-                    "label": tuple(str(label["id"]) for label in item.get("labels", [])),
-                },
+                attributes=opened.attributes,
             )
         )
         if not is_pull:
