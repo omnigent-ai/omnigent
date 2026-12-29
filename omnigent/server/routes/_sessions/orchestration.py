@@ -461,6 +461,7 @@ from omnigent.server.routes._sessions.helpers import (
     _rollback_fresh_managed_host,
     _routing_decision_item_from_sse,
     _runner_supports_side_chat_settings,
+    _RunnerAcknowledgement,
     _RunnerForwardResult,
     _scope_muted_label_seed,
     _seed_missing_title_from_user_message,
@@ -10074,6 +10075,7 @@ async def _forward_native_terminal_message(
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
     factory_capped_input: bool = False,
+    runner_ack: _RunnerAcknowledgement | None = None,
     factory: FactoryRuntime | None = None,
     waiting_inputs: Sequence[ConversationItem] = (),
     name_sender: bool = False,
@@ -10112,6 +10114,7 @@ async def _forward_native_terminal_message(
     :param user_authored: Trusted dispatch provenance, independent of the stored sender.
     :param native_stream_recovery_supported: Native streams with context receipts can recover.
     :param connection_delivery: The server-saved delivery a validated forward's notice names.
+    :param runner_ack: Filled with the runner's answer once it takes the message.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -10290,6 +10293,8 @@ async def _forward_native_terminal_message(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed: {failure}",
         )
+    if runner_ack is not None:
+        runner_ack.note(resp)
     # Native-terminal counterpart to the SDK path's turn_dispatched (same event
     # name so a session reads uniformly across harnesses); the message was
     # injected into the live terminal rather than dispatched as a discrete turn.
@@ -10872,6 +10877,7 @@ async def _forward_event_to_runner(
     factory_live: bool | None = None,
     actor_factory_live: bool | None = None,
     runs_genie: bool = False,
+    runner_ack: _RunnerAcknowledgement | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -10905,6 +10911,7 @@ async def _forward_event_to_runner(
         ``None`` reads as unknown, which counts as backed.
     :param agent_revision: The agent's effective bundle and selection revision; the
         runner rebuilds the session's spec when it changes.
+    :param runner_ack: Filled with the runner's answer once it takes the event.
     :returns: The store-assigned id of the persisted item.
     """
     import uuid
@@ -11460,6 +11467,8 @@ async def _forward_event_to_runner(
                 f"Runner rejected the message: {_reject_detail}",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
+        if runner_ack is not None:
+            runner_ack.note(_forward_resp)
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
         if factory_live and factory is not None:
@@ -12010,6 +12019,7 @@ async def _dispatch_session_event_to_runner_impl(
         side_result = await _forward_codex_side_chat_turn(conv, body, runner_client)
         if side_result is not None:
             return side_result
+    runner_ack = _RunnerAcknowledgement()
     if native_terminal is None:
         native_terminal = _NativeTerminalCheck()
     if body.type == "message" and await native_terminal(conv):
@@ -12348,6 +12358,7 @@ async def _dispatch_session_event_to_runner_impl(
                         conversation_store, session_id, conversation=conv
                     )
                 ),
+                runner_ack=runner_ack,
             )
             forwarded = True
             fresh_attempt = input_delivery.get("delivery_attempt_id")
@@ -12418,7 +12429,9 @@ async def _dispatch_session_event_to_runner_impl(
                     harness=_resolve_harness(conv),
                     decision_id=_native_decision_id,
                 )
-        return _SessionEventDispatchResult(item_id=None, pending_id=pending_id)
+        return _SessionEventDispatchResult(
+            item_id=None, pending_id=pending_id, held=runner_ack.held
+        )
     if startup_input is not None and not await startup_input.claim(
         conversation_store, session_id, conversation=conv
     ):
@@ -12444,8 +12457,9 @@ async def _dispatch_session_event_to_runner_impl(
         factory=factory,
         factory_live=factory_live,
         actor_factory_live=actor_factory_live,
+        runner_ack=runner_ack,
     )
-    return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
+    return _SessionEventDispatchResult(item_id=item_id, pending_id=None, held=runner_ack.held)
 
 
 # Test-only override. Production config files do not read this name, and an

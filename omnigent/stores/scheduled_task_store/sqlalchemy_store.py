@@ -2534,6 +2534,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.error = error
             row.error_code = error_code
             result = _run_to_entity(row)
+            if (
+                task is not None
+                and task.kind == _TIMER_KIND
+                and task.state == encode_scheduled_task_state("completed")
+            ):
+                # A one-shot timer whose held wake is now decided can never fire again.
+                task.state = encode_scheduled_task_state("deleted")
+                task.updated_at = finished_at
             _purge_finished_deleted_task(session, task, row)
             return result
 

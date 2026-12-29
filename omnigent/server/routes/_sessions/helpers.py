@@ -10681,12 +10681,30 @@ class _SessionEventDispatchResult:
         native terminal definitively cannot start: the message is consumed
         into a failed turn and nothing will deliver it. Told to the sender,
         which otherwise reads the reply as a send that went through.
+    :param held: The runner holds the message for later, behind a turn under way
+        or a pending prompt, so no turn has taken it yet.
     """
 
     item_id: str | None
     pending_id: str | None
     accepted: bool = True
     rejected: str | None = None
+    held: bool = False
+
+
+@dataclass
+class _RunnerAcknowledgement:
+    """What the runner answered when it took a forwarded message."""
+
+    held: bool = False
+
+    def note(self, response: httpx.Response) -> None:
+        """Record whether the runner's 2xx reply says it held the message for later."""
+        try:
+            body = response.json()
+        except ValueError:
+            return
+        self.held = isinstance(body, dict) and body.get("status") == "buffered"
 
 
 async def _relay_persist_error_once(
