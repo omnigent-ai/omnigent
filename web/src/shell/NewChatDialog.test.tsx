@@ -7192,6 +7192,17 @@ describe("NewChatLandingScreen", () => {
     );
   });
 
+  it("shows a host-configured connect command as is, in place of `omni host --server`", () => {
+    setOmnigentHostConfig({ connectHostCommand: "mycli omni" });
+    renderLanding();
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-connect-host"));
+
+    expect(screen.getByTestId("connect-host-dialog")).toBeTruthy();
+    expect(screen.getByTestId("connect-host-command")).toHaveTextContent(/^mycli omni$/);
+    expect(screen.getByTestId("connect-host-command")).not.toHaveTextContent("omni host --server");
+  });
+
   const sshDesktop = { kind: "electron", connectSshHost: vi.fn() };
   it.each([
     ["the browser", undefined, null, false],
