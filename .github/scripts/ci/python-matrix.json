@@ -34,23 +34,27 @@
     "group": "server-integration-core",
     "paths": "tests/server/integration/test_host_session_binding.py tests/server/integration/test_sandbox_profile_launch.py tests/server/integration/test_scheduled_tasks_routes.py tests/server/integration/test_session_host_launch.py tests/server/integration/test_session_orchestration.py tests/server/integration/test_sessions_endpoints.py tests/server/integration/test_sessions_permissions.py tests/server/integration/test_sessions_tunnel_three_layer.py",
     "workers": "4",
-    "dist": "worksteal"
+    "dist": "worksteal",
+    "shards": 2
   },
   {
     "group": "server-integration",
     "paths": "tests/server/integration --ignore=tests/server/integration/test_sessions_permission_request_hook.py --ignore=tests/server/integration/test_sessions_elicitation_resolve_url.py --ignore=tests/server/integration/test_sessions_policy_evaluate.py --ignore=tests/server/integration/test_host_session_binding.py --ignore=tests/server/integration/test_sandbox_profile_launch.py --ignore=tests/server/integration/test_scheduled_tasks_routes.py --ignore=tests/server/integration/test_session_host_launch.py --ignore=tests/server/integration/test_session_orchestration.py --ignore=tests/server/integration/test_sessions_endpoints.py --ignore=tests/server/integration/test_sessions_permissions.py --ignore=tests/server/integration/test_sessions_tunnel_three_layer.py",
     "workers": "4",
-    "dist": "worksteal"
+    "dist": "worksteal",
+    "shards": 2
   },
   {
     "group": "server-rest",
     "paths": "tests/server --ignore=tests/server/integration tests/onboarding --ignore=tests/server/routes/test_factory_board_reads.py --ignore=tests/server/routes/test_factory_identity_sessions.py --ignore=tests/server/routes/test_factory_routes.py --ignore=tests/server/routes/test_native_smart_routing_create.py --ignore=tests/server/routes/test_session_resources.py --ignore=tests/server/routes/test_sessions_crud.py --ignore=tests/server/routes/test_spaces_routes.py --ignore=tests/server/test_account_revocation.py --ignore=tests/server/test_accounts.py --ignore=tests/server/test_app.py --ignore=tests/server/test_device_auth.py --ignore=tests/server/test_factory_beta_slack_forwarding.py --ignore=tests/server/test_factory_beta_slack_link.py --ignore=tests/server/test_factory_tools.py --ignore=tests/server/test_manager_first_start.py --ignore=tests/server/test_plane_processes.py --ignore=tests/server/test_runner_query_budget.py --ignore=tests/server/test_sandbox_inference_routes.py --ignore=tests/server/test_session_turn_delivery.py",
-    "workers": "4"
+    "workers": "4",
+    "shards": 2
   },
   {
     "group": "server-rest-core",
     "paths": "tests/server/routes/test_factory_board_reads.py tests/server/routes/test_factory_identity_sessions.py tests/server/routes/test_factory_routes.py tests/server/routes/test_native_smart_routing_create.py tests/server/routes/test_session_resources.py tests/server/routes/test_sessions_crud.py tests/server/routes/test_spaces_routes.py tests/server/test_account_revocation.py tests/server/test_accounts.py tests/server/test_app.py tests/server/test_device_auth.py tests/server/test_factory_beta_slack_forwarding.py tests/server/test_factory_beta_slack_link.py tests/server/test_factory_tools.py tests/server/test_manager_first_start.py tests/server/test_plane_processes.py tests/server/test_runner_query_budget.py tests/server/test_sandbox_inference_routes.py tests/server/test_session_turn_delivery.py",
-    "workers": "4"
+    "workers": "4",
+    "shards": 2
   },
   {
     "group": "spec-llms",

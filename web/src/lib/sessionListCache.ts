@@ -13,6 +13,7 @@ import type { InfiniteData, QueryClient, QueryFilters } from "@tanstack/react-qu
 import { scopeBoundaryRow } from "@/lib/sidebarData";
 import type { Conversation, ConversationsPage, SessionSortBy } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
+import { getOmnigentSidebarCacheTtlSeconds } from "@/lib/host";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 
 /** Cache value shape for a `useConversations` infinite query. */
@@ -417,31 +418,81 @@ export function mergeItemsIntoPages(
 // optimistic-create writer) can reach it without an import cycle.
 export const recentlyCreatedSessions = new Map<string, Conversation>();
 
-/** Grace window for the server's async create reindex. */
-const CREATED_KEEPALIVE_MS = 60_000;
+/** Grace window for the server's async create reindex when the host sets none. */
+const DEFAULT_KEEPALIVE_MS = 60_000;
+/** Upper bound, so a mis-set host window can't pin rows for hours. */
+const MAX_KEEPALIVE_MS = 3_600_000;
 
-/** Keep a just-created session in the first-page list fetch until it's indexed. */
-export function markRecentlyCreated(conv: Conversation): void {
-  recentlyCreatedSessions.set(conv.id, conv);
-  setTimeout(() => recentlyCreatedSessions.delete(conv.id), CREATED_KEEPALIVE_MS);
-}
-
-/** Clear the keep-alive map — exported for test cleanup (mirrors `unmarkSessionsDeleting`). */
-export function clearRecentlyCreated(): void {
-  recentlyCreatedSessions.clear();
+/**
+ * The keep-alive window (ms), read on each mark: a new host value applies
+ * without a reload, and rows already kept keep the expiry they were marked with.
+ */
+function keepAliveMs(): number {
+  const secs = getOmnigentSidebarCacheTtlSeconds();
+  if (typeof secs !== "number" || !Number.isFinite(secs) || secs < 0) return DEFAULT_KEEPALIVE_MS;
+  return Math.min(secs * 1000, MAX_KEEPALIVE_MS);
 }
 
 /**
- * Drop one row from the keep-alive map — e.g. an optimistic unarchive whose
+ * Ids this tab marked as created, for ordering only, each with the time its
+ * mark ends. A mark lasts as long as the keep-alive, or the default window
+ * while it's off, so an off window still orders a new row as new. Marking an
+ * id again never ends its mark sooner, and an older mark's timer can't end a
+ * newer one, so a kept row always counts as new.
+ */
+const markedNew = new Map<string, number>();
+
+function markNew(id: string, ms: number): void {
+  const until = Date.now() + ms;
+  if ((markedNew.get(id) ?? -Infinity) >= until) return;
+  markedNew.set(id, until);
+  setTimeout(() => {
+    if (markedNew.get(id) === until) markedNew.delete(id);
+  }, ms);
+}
+
+/** Whether this tab marked the session as just created, even with the keep-alive off. */
+export function isMarkedNew(id: string): boolean {
+  return markedNew.has(id);
+}
+
+/**
+ * Keep a just-created session in the first-page list fetch until it's indexed,
+ * for the {@link keepAliveMs} window. With the window off, the row isn't kept.
+ */
+export function markRecentlyCreated(conv: Conversation): void {
+  const ttlMs = keepAliveMs();
+  markNew(conv.id, ttlMs > 0 ? ttlMs : DEFAULT_KEEPALIVE_MS);
+  if (ttlMs <= 0) return;
+  recentlyCreatedSessions.set(conv.id, conv);
+  setTimeout(() => recentlyCreatedSessions.delete(conv.id), ttlMs);
+}
+
+/** Clear the keep-alive state — exported for test cleanup (mirrors `unmarkSessionsDeleting`). */
+export function clearRecentlyCreated(): void {
+  recentlyCreatedSessions.clear();
+  markedNew.clear();
+}
+
+/**
+ * Drop one row's keep-alive and new mark — e.g. an optimistic unarchive whose
  * PATCH failed, so the row must stop being re-injected and fall back to
  * archived. Safe to call for an id that isn't tracked.
  */
 export function unmarkRecentlyCreated(id: string): void {
   recentlyCreatedSessions.delete(id);
+  markedNew.delete(id);
+}
+
+/** Overlay a streamed copy onto a kept-alive row, keeping its original expiry. */
+export function refreshRecentlyCreated(item: SessionListWireItem): void {
+  const row = recentlyCreatedSessions.get(item.id);
+  if (row) recentlyCreatedSessions.set(item.id, { ...row, ...item });
 }
 
 /**
- * Sidebar row from a session snapshot; snapshots carry no `owner`, so it reads as viewer-owned.
+ * Sidebar row from a session snapshot. Snapshots carry no `owner`, so ownership falls back to
+ * the snapshot's permission level (see `isOwnedByViewer`).
  */
 export function conversationRowFromSession(session: Session): Conversation {
   return {
@@ -491,7 +542,11 @@ export function insertCreatedRowIntoCaches(queryClient: QueryClient, row: Conver
  * is its home. Skips: search lists (membership unknown), archived/wrong-project
  * rows, sub-agent children (`parent_session_id` — they live off the sidebar),
  * and ids the caller excludes via `skip` (e.g. an optimistic delete in flight).
- * `candidates` should already exclude rows the list holds.
+ * `candidates` should already exclude rows the list holds. With `compare`, the
+ * list's sort order, rows go to their sort positions on page 0 instead (see
+ * {@link placeRowsInOrder}), for lists whose new members aren't all new sessions.
+ * The fetch keep-alive holds only page 0, so a row sorting below it is left out
+ * for the list's refetch to bring.
  */
 export function insertNewRowsIntoPages(
   data: ConversationsInfiniteData | undefined,
@@ -499,6 +554,7 @@ export function insertNewRowsIntoPages(
   filters: ConversationListFilters,
   skip?: (id: string) => boolean,
   viewerId?: string | null,
+  compare?: (a: Conversation, b: Conversation) => number,
 ): { data: ConversationsInfiniteData | undefined; inserted: Conversation[] } {
   // Archived caches hold only archived rows; new sessions are never archived.
   if (!data || candidates.size === 0 || filters.searchQuery) return { data, inserted: [] };
@@ -527,9 +583,44 @@ export function insertNewRowsIntoPages(
     rows.push(conv);
   }
   if (rows.length === 0) return { data, inserted: [] };
+  if (compare) {
+    const { pages, placed } = placeRowsInOrder(data.pages.slice(0, 1), rows, compare);
+    return placed.length > 0
+      ? { data: { ...data, pages: [...pages, ...data.pages.slice(1)] }, inserted: placed }
+      : { data, inserted: [] };
+  }
   const [first, ...rest] = data.pages;
   const nextFirst = { ...first, data: [...rows, ...first.data], first_id: rows[0].id };
   return { data: { ...data, pages: [nextFirst, ...rest] }, inserted: rows };
+}
+
+/**
+ * Splice rows into a sorted list's pages, each before the first loaded row that
+ * sorts after it. A row sorting below every loaded row while more pages remain
+ * belongs to a page not loaded yet, so it is left out.
+ */
+export function placeRowsInOrder(
+  pages: ConversationsPage[],
+  rows: Conversation[],
+  compare: (a: Conversation, b: Conversation) => number,
+): { pages: ConversationsPage[]; placed: Conversation[] } {
+  let next = pages;
+  const placed: Conversation[] = [];
+  for (const row of rows) {
+    const sortsBefore = (other: Conversation) => compare(row, other) < 0;
+    let index = next.findIndex((page) => page.data.some(sortsBefore));
+    let at = index < 0 ? -1 : next[index].data.findIndex(sortsBefore);
+    if (index < 0) {
+      index = next.length - 1;
+      if (index < 0 || next[index].has_more) continue;
+      at = next[index].data.length;
+    }
+    const page = next[index];
+    const data = [...page.data.slice(0, at), row, ...page.data.slice(at)];
+    next = next.map((p, i) => (i === index ? { ...page, data, first_id: data[0].id } : p));
+    placed.push(row);
+  }
+  return { pages: next, placed };
 }
 
 // Only known legacy row-ID cursors can be repaired after removing their anchor.

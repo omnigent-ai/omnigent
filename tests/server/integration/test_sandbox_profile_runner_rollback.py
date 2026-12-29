@@ -66,7 +66,9 @@ async def test_failed_runner_preserves_only_persistent_host_affinity(
         rollback_sql.extend(statements)
         return result
 
-    async def launch_runner(conv: Conversation, *_args: object) -> object:
+    async def launch_runner(
+        conv: Conversation, *_args: object, expected_host_id: str | None = None
+    ) -> object:
         runner_id = uuid.uuid4().hex
         env.conversations.replace_runner_id(conv.id, runner_id)
         return sessions_routes._HostLaunchAttempt(
@@ -115,6 +117,14 @@ async def test_failed_runner_preserves_only_persistent_host_affinity(
                 await asyncio.wait_for(task, timeout=10)
 
     assert launch.settled.is_set() and launch.error is not None
+    assert (
+        launch.error
+        == {
+            "profile": "failed to bind managed host",
+            "runner": "harness is unavailable",
+            "tunnel": "managed runner did not connect after launch",
+        }[failure]
+    )
     assert env.catalog.get_session_snapshot(session_id) == snapshot
     session = env.conversations.get_conversation(session_id)
     assert session is not None

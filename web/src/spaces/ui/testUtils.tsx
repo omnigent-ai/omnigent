@@ -52,6 +52,7 @@ export function renderWithSpaces(
     info = SPACES_INFO,
     path = "/",
     route,
+    strictMode = false,
     queryClient = new QueryClient({
       // Queries that retry on their own do it at once here.
       defaultOptions: { queries: { retry: false, retryDelay: 0 }, mutations: { retry: false } },
@@ -61,6 +62,7 @@ export function renderWithSpaces(
     path?: InitialEntry;
     /** A route pattern for `element`, so it can read its params. */
     route?: string;
+    strictMode?: boolean;
     queryClient?: QueryClient;
   } = {},
 ) {
@@ -83,6 +85,6 @@ export function renderWithSpaces(
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const result = render(wrap(element));
+  const result = render(wrap(element), { reactStrictMode: strictMode });
   return { ...result, queryClient, rerender: (next: ReactElement) => result.rerender(wrap(next)) };
 }
