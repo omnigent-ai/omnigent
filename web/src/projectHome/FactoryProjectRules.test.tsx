@@ -1,6 +1,13 @@
 // Guards Rules navigation, settings writes, clipboard feedback, Markdown and board reader discovery.
+import userEvent from "@testing-library/user-event";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  defaultScheduler,
+  notifyManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
+import { flushSync } from "react-dom";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { Toaster, toast } from "sonner";
 import { afterEach, expect, it, vi } from "vitest";
@@ -345,6 +352,7 @@ it.each([false, true])("caps shared pages and counts offered choices (none %s)",
 it.each([false, true])(
   "keeps Retry focused and owned choices usable after shared load fails (cached %s)",
   async (cached) => {
+    const user = userEvent.setup();
     let requests = 0;
     let finishRetry!: (response: unknown) => void;
     const retryResponse = new Promise((resolve) => {
@@ -380,13 +388,17 @@ it.each([false, true])(
       pointerType: "mouse",
     });
     fireEvent.click(await screen.findByRole("option", { name: "Gamma Board" }));
+    expect(screen.getByRole("combobox", { name: "Could not load more projects" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Save board readers" }));
     await screen.findByRole("button", { name: "Edit board readers" });
     expect(writes).toEqual([{ board_readers: ["missing", "owned"] }]);
     expect(requests).toBe(cached ? 2 : 1);
     fireEvent.click(screen.getByRole("button", { name: "Edit board readers" }));
     const retry = screen.getByRole("button", { name: "Retry loading projects" });
-    retry.focus();
+    await user.click(screen.getByRole("combobox", { name: "Add a project" }));
+    await user.keyboard("{Escape}");
+    await user.tab();
+    expect(retry).toHaveFocus();
     fireEvent.click(retry);
     expect(await screen.findByRole("combobox", { name: "Loading projects…" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Retry loading projects" })).toBe(retry);
@@ -398,17 +410,60 @@ it.each([false, true])(
     });
     expect(requests).toBe(cached ? 3 : 2);
     expect(retry).toHaveFocus();
-    finishRetry({ data: [], next_cursor: null });
-    await waitFor(() =>
-      expect(screen.getByRole("combobox", { name: "Add a project" })).toBeEnabled(),
-    );
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Loading shared projects…");
+    const messages: string[] = [];
+    const observer = new MutationObserver(() => messages.push(alert.textContent ?? ""));
+    observer.observe(alert, { childList: true, characterData: true, subtree: true });
+    const readerLabels: string[] = [];
+    // The scheduler exposes the query-success render before Retry’s finally; deferred fetches alone batch it away.
+    notifyManager.setScheduler((notify) => {
+      flushSync(notify);
+      readerLabels.push(screen.getByRole("list", { name: "Board readers" }).textContent ?? "");
+    });
+    try {
+      finishRetry({ data: [], next_cursor: null });
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+      expect(screen.queryByRole("button", { name: "Retry loading projects" })).toBeNull();
+      expect(screen.getByRole("combobox", { name: "Add a project" })).toBeEnabled();
+      expect(messages.join("\n")).not.toContain("Could not load shared projects");
+      expect(readerLabels.join("\n")).not.toContain("(name not loaded)");
+      expect(readerLabels.some((label) => label.includes("Loading project name…"))).toBe(true);
+      expect(screen.getByText("Unavailable project")).toBeVisible();
+    } finally {
+      notifyManager.setScheduler(defaultScheduler);
+      observer.disconnect();
+    }
     expect(requests).toBe(cached ? 3 : 2);
   },
 );
 
-it.each(["loading", "failed", "truncated"] as const)(
-  "keeps unresolved readers identifiable while the scan is %s in read and edit mode",
-  async (state) => {
+it.each([
+  [
+    "is loading",
+    "loading",
+    "Loading project name…",
+    "Remove Loading project name… (project)",
+    false,
+  ],
+  ["fails", "failed", "project (name not loaded)", "Remove project (name not loaded)", false],
+  [
+    "is truncated",
+    "truncated",
+    "project (name not loaded)",
+    "Remove project (name not loaded)",
+    false,
+  ],
+  [
+    "succeeds without that project",
+    "unavailable",
+    "Unavailable project",
+    "Remove Unavailable project (project)",
+    true,
+  ],
+] as const)(
+  "keeps unresolved readers identifiable while the scan %s in read and edit mode",
+  async (_scan, state, label, removeLabel, expectUnavailable) => {
     let requests = 0;
     let finishScan!: () => void;
     const pending = new Promise<void>((resolve) => {
@@ -422,19 +477,24 @@ it.each(["loading", "failed", "truncated"] as const)(
         return Response.json({ error: { message: "Unavailable" } }, { status: 500 });
       return { data: [], next_cursor: state === "truncated" ? `page-${requests + 1}` : null };
     });
-    const id = "saved-reader";
+    const id = "project";
     renderRules("rules_section=people", LEVEL_MANAGE, { board_readers: [id] }, true);
-    const label = state === "loading" ? "Loading project name…" : `${id} (name not loaded)`;
     await screen.findByText(label);
     for (const edit of [false, true]) {
       if (edit) fireEvent.click(screen.getByRole("button", { name: "Edit board readers" }));
       const list = screen.getByRole("list", { name: "Board readers" });
-      expect(within(list).getByText(label)).toBeVisible();
-      expect(within(list).queryByText("Unavailable project")).toBeNull();
+      const readerLabel = within(list).getByText(label);
+      expect(readerLabel).toBeVisible();
+      expect(readerLabel).toHaveClass("break-words", "whitespace-normal");
+      expect(readerLabel).not.toHaveClass("truncate");
+      expect(within(list).queryByText("Unavailable project") !== null).toBe(expectUnavailable);
       expect(within(list).getByText(id)).not.toBeVisible();
       fireEvent.click(within(list).getByText("Project ID"));
       expect(within(list).getByText(id)).toBeVisible();
-      if (edit) expect(within(list).getByRole("button", { name: new RegExp(id) })).toBeEnabled();
+      expect(list.querySelector("[title]")).toBeNull();
+      if (edit) {
+        expect(within(list).getByRole("button", { name: removeLabel })).toBeEnabled();
+      }
     }
     expect(requests).toBe(state === "truncated" ? 5 : 1);
     if (state === "loading") await act(async () => finishScan());
@@ -484,22 +544,17 @@ it("keeps unavailable reader labels stable and the picker usable during a backgr
   ]);
   fireEvent.click(screen.getByRole("option", { name: "Shared Team (Shared)" }));
   expect(screen.getByRole("button", { name: "Remove Shared Team" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await screen.findByRole("button", { name: "Edit board readers" });
+  expect(
+    within(screen.getByRole("list", { name: "Board readers" })).getByText("Unavailable project"),
+  ).toBeVisible();
+  expect(screen.queryByText("Loading project name…")).toBeNull();
   await act(async () => {
     finishScan();
     await refresh;
   });
   expect(requests).toBe(2);
-});
-
-it("keeps the full ID title on People with access rows", async () => {
-  const id = "reader@example.com";
-  serveSettings(false, undefined, (url) => {
-    if (!url.pathname.endsWith("/shares")) return;
-    return { data: [{ user_id: id, level: "viewer", factory_enabled: true }], next_cursor: null };
-  });
-  renderRules("rules_section=people", LEVEL_MANAGE);
-  const people = await screen.findByRole("list", { name: "People with access" });
-  expect(within(people).getByText(id)).toHaveAttribute("title", id);
 });
 
 it("passes the query signal to the shared request and aborts it on unmount", async () => {
@@ -542,7 +597,13 @@ it.each(["owned", "shared", "unavailable"] as const)(
       factory_enabled: true,
     };
     const sharedReads: string[] = [];
+    const personId = "reader@example.com";
     serveSettings(false, undefined, (url) => {
+      if (ownership === "owned" && url.pathname.endsWith("/shares"))
+        return {
+          data: [{ user_id: personId, level: "viewer", factory_enabled: true }],
+          next_cursor: null,
+        };
       if (url.pathname !== "/v1/factory/shared-projects") return;
       sharedReads.push(url.search);
       return { data: ownership === "unavailable" ? [] : [reader], next_cursor: null };
@@ -567,6 +628,10 @@ it.each(["owned", "shared", "unavailable"] as const)(
     const list = await screen.findByRole("list", { name: "Board readers" });
     expect(await within(list).findByText(reader.name)).toBeVisible();
     expect(list.querySelector("[title]")).toBeNull();
+    if (ownership === "owned") {
+      const people = await screen.findByRole("list", { name: "People with access" });
+      expect(within(people).getByText(personId)).toHaveAttribute("title", personId);
+    }
     if (ownership === "unavailable") {
       expect(within(list).getByText(reader.id)).not.toBeVisible();
       fireEvent.click(within(list).getByText("Project ID"));
