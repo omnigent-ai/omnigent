@@ -124,8 +124,10 @@ be able to write resources without a separate Omnigent account.
 local server, `--background`, `--no-open`, `--open-in-desktop` (or
 `OMNIGENT_HOST_OPEN_IN_DESKTOP=1`), `--non-interactive`, `--chrome-browser`
 (a host-owned Chrome for the Chrome browser tab; foreground only), and the
-management commands `status`, `stop`, `stop-session`, `reset-id`, `enable`,
-and `disable`. With `--open-in-desktop`, a supported desktop app accepts
+management commands `status`, `stop`, `stop-session`, `attach`, `reset-id`,
+`enable`, and `disable`. `attach <session-id> --workspace <dir> [--host <id>]`
+launches a runner for a session that has none on an online host (this machine's
+by default): the command-line form of the web UI's resume picker. With `--open-in-desktop`, a supported desktop app accepts
 the request before navigating or asking for consent. If it cannot accept within
 five seconds, the browser opens instead. URLs with base paths or selectors keep
 their original destination in the browser. `--no-open` suppresses both.
@@ -155,7 +157,9 @@ menu, and **Sign out of <server>** in the sidebar server picker.
 the native server menu or the sidebar server picker; relaunching the app and
 notification taps on a signed-in server; **Sign In** on the "Sign in to <host>"
 prompt; and sign-out from the app's settings, **Sign Out** in the native server
-menu, and **Sign out of <server>** in the sidebar server picker.
+menu, and **Sign out of <server>** in the sidebar server picker. The sidebar
+server picker also offers **Reload**. On a Databricks workspace in a release
+build, a picker with **Reload** replaces the floating server pill.
 
 **Embedded API:** construct `create_app(auth_provider=...)` with the embedding
 application's provider and stores, then use its authenticated REST client to

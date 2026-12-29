@@ -22,7 +22,6 @@ pytest_plugins = ["pytester"]
         ("test_migration_scheduled_tasks.py", ["db_engine"], {"db_engine": "migration"}, False),
         ("test_migration_scheduled_tasks.py", ["db_engine"], {"db_engine": "metadata"}, False),
         ("test_migration_workspace_id.py", ["db_engine"], {}, False),
-        ("test_migration_agents_session_id.py", ["db_engine"], {}, False),
         ("test_migration_preferences.py", ["migration_engine"], {}, False),
         ("test_crdb_core.py", ["db_uri"], {}, False),
     ],

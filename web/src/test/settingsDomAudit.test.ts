@@ -580,11 +580,25 @@ describe("an overlay of runtime choices", () => {
     ).toEqual([
       'div[role=option] "Monthly": is a choice of fixture.keep:days that its part doesn\'t list',
     ]);
+
+    // A native select is its own list, so its options answer to the part the same way.
+    document.body.innerHTML = `<main><div data-settings-item="fixture.keep"><span>Keep</span><select aria-label="Keep for" data-settings-control="fixture.keep:days"><option>7 days</option><option>Monthly</option></select></div></main>`;
+    expect(
+      auditSettingsDom({
+        roots: [document.querySelector("main")!],
+        entries: new Map([[KEEP.id, KEEP]]),
+        expected: [],
+      }),
+    ).toEqual(['option "Monthly": is a choice of fixture.keep:days that its part doesn\'t list']);
   });
 
   it("keeps a finite select's choices to its entry, beside the runtime list", () => {
     expect(auditApps(APPS_ROW, overlay("fixture.apps", option("Omnigent")))).toEqual([
       'div[role=option] "Omnigent": is a choice of fixture.apps that its entry doesn\'t list',
+    ]);
+    const nativeRow = `<div data-settings-item="fixture.apps"><span id="settings-fixture.apps-label">Apps</span><select aria-labelledby="settings-fixture.apps-label" data-settings-control="fixture.apps"><option>Automatic</option><option>Omnigent</option></select></div>`;
+    expect(auditApps(nativeRow, "")).toEqual([
+      'option "Omnigent": is a choice of fixture.apps that its entry doesn\'t list',
     ]);
   });
 
@@ -613,6 +627,35 @@ describe("an overlay of runtime choices", () => {
       'div[role=option] "Omnigent": is a runtime choice of fixture.apps:app, but sits in an overlay of fixture.sync:reset',
       "div[role=option] \"Fast\": is a runtime choice, but fixture.sync:reset's overlay doesn't declare runtime choices",
       'button "Omnigent": carries a runtime-choice marker, but isn\'t an option',
+    ]);
+  });
+
+  it("holds a part's native select of runtime choices to the same contract", () => {
+    // A native select is the list its part opens, so its options answer to that part.
+    const nativeRow = (options: string) =>
+      APPS_ROW.replace(
+        '<button role="combobox" aria-label="Default app" data-settings-control="fixture.apps:app"></button>',
+        `<select aria-label="Default app" data-settings-control="fixture.apps:app">${options}</select>`,
+      );
+    const nativeOption = (name: string, marker?: string) =>
+      `<option${marker === undefined ? "" : ` data-settings-runtime-choice="${marker}"`}>${name}</option>`;
+    expect(
+      auditApps(
+        nativeRow(`${nativeOption("None")}${nativeOption("Omnigent Canary", "fixture.apps:app")}`),
+        "",
+      ),
+    ).toEqual([]);
+    expect(
+      auditApps(
+        nativeRow(
+          `${nativeOption("Omnigent")}${nativeOption("Other app", "fixture.apps")}${nativeOption(" ", "fixture.apps:app")}`,
+        ),
+        "",
+      ),
+    ).toEqual([
+      'option "Omnigent": is an option of fixture.apps:app that isn\'t marked as a runtime choice or listed as fixed',
+      'option "Other app": is a runtime choice of fixture.apps, but sits in an overlay of fixture.apps:app',
+      'option "": is a runtime choice with no name',
     ]);
   });
 

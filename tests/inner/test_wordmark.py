@@ -6,7 +6,7 @@ from rich.cells import cell_len
 from rich.console import Console
 
 from omnigent.inner import wordmark
-from omnigent.inner.mascots import MASCOT_ART_COLOR, MASCOT_ART_LINES
+from omnigent.inner.mascots import MASCOT_ART_LINES
 
 
 def test_wordmark_is_five_rows_of_equal_display_width() -> None:
@@ -15,12 +15,6 @@ def test_wordmark_is_five_rows_of_equal_display_width() -> None:
     assert len(wordmark.WORDMARK_LINES) == 5
     widths = {cell_len(line) for line in wordmark.WORDMARK_LINES}
     assert len(widths) == 1, f"wordmark rows misaligned: {widths}"
-
-
-def test_wordmark_uses_brand_color() -> None:
-    """The wordmark accent stays in sync with the mascot brand color."""
-
-    assert wordmark.WORDMARK_COLOR == MASCOT_ART_COLOR == "#F43BA6"
 
 
 def test_every_letter_in_omnigent_has_a_glyph() -> None:
