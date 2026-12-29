@@ -209,14 +209,31 @@ describe.each<FrameFocusReport>(["focusin", "window blur"])("space gesture gate 
     }
   });
 
+  it("doesn't keep checking returned focus where the browser can't report activation", () => {
+    const interval = vi.spyOn(globalThis, "setInterval");
+    try {
+      const { gate, gestureInFrame } = setUp({ active: null });
+      gate.ignoreFrameFocusFor(500);
+      gestureInFrame();
+
+      expect(interval).not.toHaveBeenCalled();
+      expect(gate.claim()).toBe(false);
+      gate.dispose();
+    } finally {
+      interval.mockRestore();
+    }
+  });
+
   it("refuses returned focus when the new activation came from Omnigent's own page", () => {
     vi.useFakeTimers();
     try {
-      const { gate, gestureInFrame, hostButton, state } = setUp({ active: false });
+      const { gate, gestureInFrame, hostButton, state } = setUp();
       gate.ignoreFrameFocusFor(500);
       gestureInFrame();
-      // A host control that keeps focus where it was.
+      // While the gate still waits, a host control is pressed that keeps focus where it was.
       hostButton.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      state.active = false;
+      vi.advanceTimersByTime(200);
       state.active = true;
 
       expect(gate.claim()).toBe(false);

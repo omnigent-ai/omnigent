@@ -70,6 +70,11 @@ export function createSpaceGestureGate({
     sequence += 1;
     if (now() < ignoreUntil) {
       focusedAt = null;
+      if (hasActivation() === null) {
+        // This browser can't show an activation ending, so only focus arriving again counts.
+        stopWaiting();
+        return;
+      }
       returnedAt = sequence;
       poll ??= setInterval(countReturnedFocus, ACTIVATION_POLL_MS);
       countReturnedFocus();

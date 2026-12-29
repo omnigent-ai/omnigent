@@ -1714,13 +1714,10 @@ describe("SpaceFrame", () => {
       fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
       await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
 
-      // The page still has the first click's activation when the space puts focus back on its
-      // Answer trigger, without a click.
+      // Closing the sheet put focus back in the frame, and the page still has the first click's
+      // activation.
+      expect(document.activeElement).toBe(frame);
       expect(navigator.userActivation.isActive).toBe(true);
-      act(() => {
-        (document.activeElement as HTMLElement | null)?.blur();
-        frame.focus();
-      });
       call("s2", "sessions.v1.showPendingInput", {
         sessionId: "sess_1",
         rect: { x: 10, y: 10, width: 40, height: 20 },
