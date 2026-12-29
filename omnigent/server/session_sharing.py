@@ -77,7 +77,7 @@ class FactorySessionPolicy(Protocol):
 
 
 @dataclass
-class _ProjectPolicyReads:
+class ProjectPolicyReads:
     projects: dict[tuple[str, int, str], Project | None] = field(default_factory=dict)
     lock: Any = field(default_factory=threading.RLock)
 
@@ -85,7 +85,7 @@ class _ProjectPolicyReads:
 _factory_policy: ContextVar[FactorySessionPolicy | None] = ContextVar(
     "factory_session_policy", default=None
 )
-_project_policy_reads: ContextVar[_ProjectPolicyReads | None] = ContextVar(
+_project_policy_reads: ContextVar[ProjectPolicyReads | None] = ContextVar(
     "project_policy_reads", default=None
 )
 
@@ -101,14 +101,16 @@ def factory_session_policy_scope(factory: FactorySessionPolicy | None) -> Iterat
 
 
 @contextmanager
-def project_policy_read_scope(*, fresh: bool = False) -> Iterator[None]:
-    """Share the policy's project reads within one authorization; none while Factory is off."""
-    if (not fresh and _project_policy_reads.get() is not None) or not (
+def project_policy_read_scope(
+    *, fresh: bool = False, reads: ProjectPolicyReads | None = None
+) -> Iterator[None]:
+    """Share the policy's project reads in one authorization, or all given *reads*; none if off."""
+    if (not fresh and reads is None and _project_policy_reads.get() is not None) or not (
         factory_session_policy_enabled()
     ):
         yield
         return
-    token = _project_policy_reads.set(_ProjectPolicyReads())
+    token = _project_policy_reads.set(ProjectPolicyReads() if reads is None else reads)
     try:
         yield
     finally:

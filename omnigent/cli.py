@@ -759,6 +759,8 @@ _USER_LEVEL_ONLY_CONFIG_KEYS: frozenset[str] = frozenset(
     {"server", "default_agent", "session_title_instructions"}
 )
 _BOOLEAN_CONFIG_KEYS: frozenset[str] = frozenset({_AUTO_OPEN_CONVERSATION_CONFIG_KEY})
+# A non-empty value overrides the ``server`` config key (see :func:`_load_effective_config`).
+_SERVER_ENV_VAR = "OMNIGENT_SERVER"
 _CONFIG_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _CONFIG_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _ConfigValue: TypeAlias = (
@@ -938,9 +940,18 @@ def _load_effective_config() -> dict[str, Any]:  # type: ignore[explicit-any]
     arguments, which remain user-owned. Projects may select the default harness.
     :func:`omnigent.config._merge_effective_config` applies this boundary.
 
+    The ``OMNIGENT_SERVER`` env var overrides the ``server`` key, so a wrapper
+    can point every subcommand at one server by exporting a single env var
+    instead of adding ``--server`` to each command. Callers check an explicit
+    ``--server`` before falling back to this config, so it wins over the env var.
+
     :returns: Merged config dict.
     """
-    return resolve_effective_config(_load_global_config(), _load_local_config()).config
+    cfg = resolve_effective_config(_load_global_config(), _load_local_config()).config
+    server_env = os.environ.get(_SERVER_ENV_VAR)
+    if server_env:
+        cfg["server"] = server_env
+    return cfg
 
 
 def _peek_default_agent_harness(target: str) -> str | None:

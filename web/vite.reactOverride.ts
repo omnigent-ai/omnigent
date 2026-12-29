@@ -170,7 +170,7 @@ export function replaceAppEntryScript(
   const count = occurrences.length - 1;
   if (count !== 1) throw new Error(`Expected one app entry URL, found ${count}`);
   // Vite appends an HMR timestamp to the entry URL after a source edit.
-  const timestamp = command === "serve" ? occurrences[1]?.match(/^\?t=\d+/)?.[0] : "";
+  const timestamp = command === "serve" ? occurrences[1].match(/^\?t=\d+/)?.[0] : "";
   const entryUrl = appUrl + (timestamp ?? "");
   const crossorigin = command === "build" ? " crossorigin" : "";
   const entry = `<script type="module"${crossorigin} src="${entryUrl}"></script>`;

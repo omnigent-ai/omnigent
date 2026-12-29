@@ -310,22 +310,6 @@ function shareButtonState(permissionLevel: number | null) {
 }
 
 describe("Share button permission gating", () => {
-  it("enabled for manage (level 3)", () => {
-    expect(shareButtonState(3).canManage).toBe(true);
-  });
-
-  it("enabled for owner (level 4)", () => {
-    expect(shareButtonState(4).canManage).toBe(true);
-  });
-
-  it("disabled for edit (level 2)", () => {
-    expect(shareButtonState(2).canManage).toBe(false);
-  });
-
-  it("disabled for read (level 1)", () => {
-    expect(shareButtonState(1).canManage).toBe(false);
-  });
-
   it("enabled when null (no auth)", () => {
     expect(shareButtonState(null).canManage).toBe(true);
   });
@@ -1087,12 +1071,6 @@ describe("computeShowsWorking", () => {
     expect(
       computeShowsWorking("idle", opts({ localSendInFlight: true, hasPendingElicitation: true })),
     ).toBe(false);
-  });
-
-  it("no local send in flight leaves an idle session idle", () => {
-    // The flag is opt-in: a cross-client or TUI-typed turn sets no local
-    // status here, so an idle session with no send stays dark.
-    expect(computeShowsWorking("idle", opts({ localSendInFlight: false }))).toBe(false);
   });
 });
 

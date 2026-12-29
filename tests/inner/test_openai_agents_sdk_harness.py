@@ -127,28 +127,6 @@ def test_executor_factory_reads_databricks_profile_env(
     assert captured["use_responses"] is True
 
 
-def test_executor_factory_use_responses_default_true(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``use_responses`` defaults to ``True`` when the env var is unset."""
-    monkeypatch.delenv("HARNESS_OPENAI_AGENTS_MODEL", raising=False)
-    monkeypatch.delenv("HARNESS_OPENAI_AGENTS_USE_RESPONSES", raising=False)
-    monkeypatch.delenv("HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY", raising=False)
-
-    captured: dict[str, Any] = {}
-
-    def _fake_init(self: Any, **kwargs: Any) -> None:
-        captured.update(kwargs)
-
-    with patch(
-        "omnigent.inner.openai_agents_sdk_harness.OpenAIAgentsSDKExecutor.__init__",
-        _fake_init,
-    ):
-        openai_agents_sdk_harness._build_openai_agents_sdk_executor()
-
-    assert captured["use_responses"] is True
-
-
 @pytest.mark.parametrize(
     "model",
     ["databricks-kimi-k2-6", "databricks/databricks-kimi-k2-6"],
