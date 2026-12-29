@@ -381,9 +381,11 @@ def test_detect_sign_in_prompt_takes_a_manual_open_prompt_printed_again() -> Non
     assert prompt.url == _AUTHORIZE_URL.replace("state=abc123", "state=second")
 
 
-def test_detect_sign_in_prompt_ignores_a_manual_open_link_the_launcher_moved_past() -> None:
-    """The manual-open wording revives nothing once agent output follows the link."""
-    screen = _manual_open_prompt("first") + "Credentials written\n╭── Agent v1.0 ──╮\n❯ \n"
+def test_detect_sign_in_prompt_ignores_a_reprinted_link_the_launcher_moved_past() -> None:
+    """Retry wording between two links keeps the prompt live only until other output follows."""
+    reprinted = _manual_open_prompt("first") + _manual_open_prompt("second")
+    assert detect_sign_in_prompt(reprinted) is not None
+    screen = reprinted + "Credentials written\n╭── Agent v1.0 ──╮\n❯ \n"
     assert detect_sign_in_prompt(screen) is None
 
 
