@@ -181,19 +181,29 @@ jobs:
         with:
           python-version-file: ".python-version"
 
-      - name: Set up pnpm
-        uses: ./.github/actions/setup-pnpm
+      # pnpm, uv, and the two cache restores write different directories.
+      - parallel:
+          - name: Set up pnpm
+            uses: ./.github/actions/setup-pnpm
 
-      - name: Install uv
-        uses: ./.github/actions/setup-uv
-        with:
-          enable-cache: true
+          - name: Install uv
+            uses: ./.github/actions/setup-uv
+            with:
+              enable-cache: true
 
-      - name: Cache virtualenv
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .venv
-          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
+          - name: Cache virtualenv
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            with:
+              path: .venv
+              key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
+
+          - name: Cache Playwright browsers
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            with:
+              path: ~/.cache/ms-playwright
+              key: ${{ runner.os }}-playwright-${{ hashFiles('uv.lock') }}
+              restore-keys: |
+                ${{ runner.os }}-playwright-
 
       - name: Install project + test dependencies
         run: uv sync --locked --extra all --extra openshell --extra kubernetes --group test
@@ -204,23 +214,18 @@ jobs:
         if: matrix.shard_id == 0
         run: uv run pytest tests/dev/test_verify_omnigent_feature_map.py -q
 
-      - name: Cache Playwright browsers
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-playwright-
+      # Playwright --with-deps uses apt; the SPA build uses pnpm. Neither
+      # writes the other's output, and tests wait for both.
+      - parallel:
+          - name: Install Playwright Chromium
+            run: uv run playwright install --with-deps chromium
 
-      - name: Install Playwright Chromium
-        run: uv run playwright install --with-deps chromium
-
-      - name: Build web SPA
-        env:
-          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
-        run: |
-          pnpm install --frozen-lockfile --filter web
-          pnpm --filter web run build
+          - name: Build web SPA
+            env:
+              NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+            run: |
+              pnpm install --frozen-lockfile --filter web
+              pnpm --filter web run build
 
       - name: Run browser-contract tests
         env:
@@ -295,69 +300,92 @@ jobs:
         with:
           python-version-file: ".python-version"
 
-      - name: Set up pnpm
-        uses: ./.github/actions/setup-pnpm
+      # These installs write different directories. apt stays in this group
+      # so it finishes before Playwright's later `install --with-deps`.
+      - parallel:
+          - name: Set up pnpm
+            uses: ./.github/actions/setup-pnpm
 
-      - name: Install uv
-        uses: ./.github/actions/setup-uv
-        with:
-          enable-cache: true
+          - name: Install uv
+            uses: ./.github/actions/setup-uv
+            with:
+              enable-cache: true
 
-      - name: Cache virtualenv
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .venv
-          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
-      - name: Install project + test dependencies
-        run: uv sync --locked --extra all --extra openshell --extra kubernetes --group test
+          - name: Cache virtualenv
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            with:
+              path: .venv
+              key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
 
-      - name: Install bubblewrap, ripgrep and tmux
-        # bubblewrap: the UI tests open terminals under os_env, whose
-        # linux_bwrap backend fails loud if `bwrap` is missing. The apparmor
-        # sysctl mirrors ci.yml (Ubuntu 24.04 blocks unprivileged user
-        # namespaces, which bwrap's unshare(CLONE_NEWUSER) needs).
-        # tmux: the claude-native render-parity test drives Claude Code
-        # through a tmux pane, so `tmux` must be on PATH.
-        # ripgrep: the runner's content search, which Go to File's Text tab journeys use.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap ripgrep tmux
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          - name: Install bubblewrap, ripgrep and tmux
+            # bubblewrap: the UI tests open terminals under os_env, whose
+            # linux_bwrap backend fails loud if `bwrap` is missing. The apparmor
+            # sysctl mirrors ci.yml (Ubuntu 24.04 blocks unprivileged user
+            # namespaces, which bwrap's unshare(CLONE_NEWUSER) needs).
+            # tmux: the claude-native render-parity test drives Claude Code
+            # through a tmux pane, so `tmux` must be on PATH.
+            # ripgrep: the runner's content search, which Go to File's Text tab journeys use.
+            run: |
+              sudo apt-get update
+              sudo apt-get install -y bubblewrap ripgrep tmux
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      # Fetch the prebuilt Codex-parity sidecar from the build-sidecar job
-      # instead of compiling it here: no per-shard Rust toolchain or cargo
-      # build. The mocked_native_codex_goal_session fixture uses this binary
-      # via CODEX_PARITY_SIDECAR_BIN (set on the pytest step below).
-      - name: Download codex-parity sidecar binary
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: codex-parity-sidecar
-          path: .tmp-codex-parity-target/debug
+          # Fetch the prebuilt Codex-parity sidecar from the build-sidecar job
+          # instead of compiling it here: no per-shard Rust toolchain or cargo
+          # build. The mocked_native_codex_goal_session fixture uses this binary
+          # via CODEX_PARITY_SIDECAR_BIN (set on the pytest step below).
+          - name: Download codex-parity sidecar binary
+            uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+            with:
+              name: codex-parity-sidecar
+              path: .tmp-codex-parity-target/debug
+
+          - name: Cache Playwright browsers
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            with:
+              path: ~/.cache/ms-playwright
+              key: ${{ runner.os }}-playwright-${{ hashFiles('uv.lock') }}
+              restore-keys: |
+                ${{ runner.os }}-playwright-
+
       - name: Make sidecar binary executable
         # upload-artifact does not preserve the +x bit; restore it so the
         # fixture can exec the binary.
         run: chmod +x .tmp-codex-parity-target/debug/codex-parity-sidecar
+      - name: Install project + test dependencies
+        run: uv sync --locked --extra all --extra openshell --extra kubernetes --group test
 
-      - name: Cache Playwright browsers
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-playwright-
+      # Playwright --with-deps uses apt, which already finished above. The SPA
+      # build and the harness CLIs write different trees. Build BEFORE pytest:
+      # Vite's emptyOutDir clobbers the static dir, so never run it under
+      # xdist or alongside the live server.
+      - parallel:
+          - name: Install Playwright Chromium
+            run: |
+              uv run playwright install --with-deps chromium
 
-      - name: Install Playwright Chromium
-        run: |
-          uv run playwright install --with-deps chromium
+          - name: Build web SPA
+            env:
+              NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+            run: |
+              pnpm install --frozen-lockfile --filter web
+              pnpm --filter web run build
 
-      - name: Build web SPA
-        # Build BEFORE pytest: Vite's emptyOutDir clobbers the static dir,
-        # so never run it under xdist or alongside the live server.
-        env:
-          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
-        run: |
-          pnpm install --frozen-lockfile --filter web
-          pnpm --filter web run build
+          # Native coding-agent harness enablement: the next steps let the
+          # native render-parity tests boot a real Claude Code / Codex CLI. The
+          # rest of the e2e-ui suite (openai-agents) ignores them.
+          - name: Install Claude Code CLI
+            uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+            with:
+              harness: claude
+
+          - name: Install Codex CLI
+            uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+            with:
+              harness: codex
+
+          - name: Install Antigravity CLI
+            uses: ./.github/actions/setup-agy
 
       - name: Run desktop SSH preview regression
         if: matrix.shard_id == 0 && needs.setup.outputs.ui == 'full'
@@ -381,21 +409,6 @@ jobs:
           retention-days: 3
           if-no-files-found: ignore
 
-      # Native coding-agent harness enablement: the next steps let the
-      # native render-parity tests boot a real Claude Code / Codex CLI. The
-      # rest of the e2e-ui suite (openai-agents) ignores them.
-      - name: Install Claude Code CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
-        with:
-          harness: claude
-
-      - name: Install Codex CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
-        with:
-          harness: codex
-
-      - name: Install Antigravity CLI
-        uses: ./.github/actions/setup-agy
 
       - name: Run UI e2e tests
         # --ui-skip-build: the SPA was built in the previous step.
