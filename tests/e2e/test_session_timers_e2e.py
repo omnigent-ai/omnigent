@@ -1,12 +1,14 @@
 """Agent timers wake their session, durably when they are long enough.
 
-A ``sys_timer_set`` timer of 2 minutes or more in a top-level session is one
+A ``sys_timer_set`` timer at least as long as the server's durable minimum is one
 ``kind="timer"`` scheduled task on the server, whose scheduler delivers each firing
 into the same session as a hidden ``[System: timer <id> fired]`` message, across
 runner and server restarts. A shorter timer stays in the runner's memory, and
 the tool's result says so. A mock model calls
 the real tools; the server, runner, scheduler and tunnel are real processes,
-restarted mid-flight, and the server keeps its default 15 s poll.
+restarted mid-flight. The durable tests lower the 120 s minimum and the 15 s
+scheduler poll through test-only env and the existing scheduler config, so the
+same restart and cancel checks finish without waiting out production clocks.
 
 Excluded from default ``pytest`` runs via ``--ignore=tests/e2e``. Invoke with::
 
@@ -41,24 +43,47 @@ from tests.e2e.conftest import (
 
 pytestmark = pytest.mark.timeout(900, method="signal")
 
-# Seconds a durable firing may trail its due time: up to one 15 s poll, then waking
-# the runner and persisting the message.
-_FIRING_SLACK_S = 25.0
-# The shortest timer the server saves; shorter ones stay in the runner.
-_DURABLE_SECONDS = 120
+# Seconds a durable firing may trail its due time: up to one scheduler poll, then
+# waking the runner and persisting the message.
+_FIRING_SLACK_S = 15.0
+# Long enough for a runner restart and a server restart to finish before the first tick.
+_DURABLE_SECONDS = 30
+_SCHEDULER_POLL_S = 1
 _REPLY = "Noted the timer."
 # Stopping a runner mid-turn would cut that turn off, so these tests stop runners
 # between turns, with at least this long before the next tick.
 _STOP_MARGIN_S = 4.0
 # Timers are off until a server enables their release feature.
-_TIMERS_FEATURE = {"OMNIGENT_FEATURES": "session_timers"}
+_TIMERS_FEATURE = "session_timers"
+_DURABLE_MIN_ENV = "OMNIGENT_TEST_DURABLE_TIMER_MIN_SECONDS"
+
+
+def _durable_timer_env(tmp_path: Path) -> dict[str, str]:
+    """Server and runner env that keeps durable timers, on a short test clock."""
+    config_path = tmp_path / "server.yaml"
+    config_path.write_text(
+        yaml.safe_dump({"scheduled_task_scheduler": {"poll_seconds": _SCHEDULER_POLL_S}})
+    )
+    return {
+        "OMNIGENT_FEATURES": _TIMERS_FEATURE,
+        "OMNIGENT_CONFIG": str(config_path),
+        _DURABLE_MIN_ENV: str(_DURABLE_SECONDS),
+    }
 
 
 @contextmanager
-def _timer_stack(tmp_path: Path) -> Iterator[tuple[ServerRunner, httpx.Client]]:
+def _timer_stack(
+    tmp_path: Path,
+    *,
+    server_env: dict[str, str] | None = None,
+    runner_env: dict[str, str] | None = None,
+) -> Iterator[tuple[ServerRunner, httpx.Client]]:
     """A server and runner with a client that keeps background titles off the mock."""
     with (
-        server_runner(tmp_path / "stack", server_env=_TIMERS_FEATURE) as stack,
+        server_runner(
+            tmp_path / "stack",
+            server_env=server_env or {"OMNIGENT_FEATURES": _TIMERS_FEATURE},
+        ) as stack,
         httpx.Client(
             base_url=stack.base_url,
             trust_env=False,
@@ -66,7 +91,7 @@ def _timer_stack(tmp_path: Path) -> Iterator[tuple[ServerRunner, httpx.Client]]:
             headers={"x-omnigent-background-session-titles": "off"},
         ) as client,
     ):
-        stack.start_runner()
+        stack.start_runner(env=runner_env)
         yield stack, client
 
 
@@ -130,7 +155,9 @@ def _firings(client: httpx.Client, session_id: str, timer_id: str) -> list[dict[
     ]
 
 
-def _restart_runner(stack: ServerRunner, client: httpx.Client) -> None:
+def _restart_runner(
+    stack: ServerRunner, client: httpx.Client, runner_env: dict[str, str] | None = None
+) -> None:
     """Stop the runner process and start a new one with the same identity."""
     terminate_process(stack.runner)
     poll_until(
@@ -138,7 +165,7 @@ def _restart_runner(stack: ServerRunner, client: httpx.Client) -> None:
         timeout_s=60,
     )
     stack.runner = None
-    stack.start_runner()
+    stack.start_runner(env=runner_env)
 
 
 def _set_timer(
@@ -188,6 +215,10 @@ def _model_saw(mock_url: str, model: str, text: str) -> bool:
     return any(text in json.dumps(request) for request in get_mock_requests(mock_url, key=model))
 
 
+# The short clock is a test-only env the 0.28 server and runner read. Older
+# builds keep the 120 s minimum, so a 30 s timer would not be saved.
+@pytest.mark.min_server_version("0.28.0")
+@pytest.mark.min_runner_version("0.28.0")
 def test_one_shot_timer_fires_once_after_runner_and_server_restarts(
     tmp_path: Path, isolated_mock_llm_server_url: str
 ) -> None:
@@ -195,7 +226,8 @@ def test_one_shot_timer_fires_once_after_runner_and_server_restarts(
     mock_url = isolated_mock_llm_server_url
     model = f"mock-timer-once-{uuid.uuid4().hex[:6]}"
     set_fallback_mock_llm(mock_url, model, _REPLY)
-    with _timer_stack(tmp_path) as (stack, client):
+    timer_env = _durable_timer_env(tmp_path)
+    with _timer_stack(tmp_path, server_env=timer_env, runner_env=timer_env) as (stack, client):
         session_id = _timer_session(client, stack, mock_url, model)
         timer = _set_timer(
             client,
@@ -218,7 +250,7 @@ def test_one_shot_timer_fires_once_after_runner_and_server_restarts(
         assert timer_id not in {listed_task["id"] for listed_task in listed}
 
         _wait_until_idle_before(client, session_id, fire_at)
-        _restart_runner(stack, client)
+        _restart_runner(stack, client, timer_env)
         stack.restart_server()
         assert time.time() < fire_at, "the restarts outlasted the timer; lengthen it"
         assert _firings(client, session_id, timer_id) == []
@@ -261,6 +293,8 @@ def test_one_shot_timer_fires_once_after_runner_and_server_restarts(
         assert len(_firings(client, session_id, timer_id)) == 1
 
 
+@pytest.mark.min_server_version("0.28.0")
+@pytest.mark.min_runner_version("0.28.0")
 def test_repeating_timer_keeps_its_id_and_stays_cancelled_across_restarts(
     tmp_path: Path, isolated_mock_llm_server_url: str
 ) -> None:
@@ -269,7 +303,8 @@ def test_repeating_timer_keeps_its_id_and_stays_cancelled_across_restarts(
     model = f"mock-timer-repeat-{uuid.uuid4().hex[:6]}"
     interval = _DURABLE_SECONDS
     set_fallback_mock_llm(mock_url, model, _REPLY)
-    with _timer_stack(tmp_path) as (stack, client):
+    timer_env = _durable_timer_env(tmp_path)
+    with _timer_stack(tmp_path, server_env=timer_env, runner_env=timer_env) as (stack, client):
         session_id = _timer_session(client, stack, mock_url, model)
         timer = _set_timer(
             client,
@@ -285,7 +320,7 @@ def test_repeating_timer_keeps_its_id_and_stays_cancelled_across_restarts(
 
         # The timer outlives a runner restart that begins before its first tick.
         _wait_until_idle_before(client, session_id, first_tick_at)
-        _restart_runner(stack, client)
+        _restart_runner(stack, client, timer_env)
         poll_until(
             lambda: len(_firings(client, session_id, timer_id)) >= 2,
             timeout_s=first_tick_at + interval - time.time() + _FIRING_SLACK_S,
@@ -304,10 +339,22 @@ def test_repeating_timer_keeps_its_id_and_stays_cancelled_across_restarts(
         assert client.get(f"/v1/scheduled-tasks/{timer_id}").status_code == 404
         cancelled_count = len(_firings(client, session_id, timer_id))
 
-        _restart_runner(stack, client)
+        _restart_runner(stack, client, timer_env)
         stack.restart_server()
-        # A full interval across both restarts: a cancelled timer never ticks again.
-        time.sleep(interval + _FIRING_SLACK_S)
+        # Observe past the cancelled timer's next due time. If the restarts
+        # already consumed that instant, still watch a full interval so the
+        # restarted scheduler has a chance to fire a timer that came back.
+        restarted_at = time.time()
+        next_tick_at = first_tick_at + cancelled_count * interval
+        observe_until = max(
+            next_tick_at + _FIRING_SLACK_S,
+            restarted_at + interval + _FIRING_SLACK_S,
+        )
+        poll_until(
+            lambda: time.time() >= observe_until,
+            timeout_s=observe_until - time.time() + 5,
+            interval_s=0.2,
+        )
         assert len(_firings(client, session_id, timer_id)) == cancelled_count
         assert client.get(f"/v1/scheduled-tasks/{timer_id}").status_code == 404
 

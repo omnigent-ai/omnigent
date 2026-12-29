@@ -125,6 +125,14 @@ class AutomationFailure:
     error_code: str | None
 
 
+@dataclass(frozen=True)
+class LatestRunSummary:
+    """A task's latest run, as the task list shows it."""
+
+    status: str
+    error_code: str | None
+
+
 class ScheduledTaskFirstRunMismatchError(ValueError):
     """A new task's first run would not fall at the time its creator required.
 
@@ -891,16 +899,29 @@ class ScheduledTaskStore(ABC):
         """
         ...
 
-    @abstractmethod
     def list_latest_run_status_for_tasks(
         self,
         scheduled_task_ids: builtins.list[str],
     ) -> dict[str, str]:
+        """Return ``{task_id: status}`` for each task's latest run.
+
+        See :meth:`list_latest_runs_for_tasks`.
         """
-        Return each task's MOST RECENT run status, reading one run per task.
+        return {
+            task_id: run.status
+            for task_id, run in self.list_latest_runs_for_tasks(scheduled_task_ids).items()
+        }
+
+    @abstractmethod
+    def list_latest_runs_for_tasks(
+        self,
+        scheduled_task_ids: builtins.list[str],
+    ) -> dict[str, LatestRunSummary]:
+        """
+        Return each task's MOST RECENT run status and error code, reading one run per task.
 
         Powers the Tasks-list completion badge: the route resolves the owner's
-        tasks, then this returns ``{task_id: status}`` for the single latest run
+        tasks, then this returns ``{task_id: summary}`` for the single latest run
         per task, so a page of N tasks costs one query per 500 tasks instead of N
         per-row ``/runs`` fetches. A task with no runs is simply absent from the map (the
         caller renders "never run").
@@ -913,13 +934,13 @@ class ScheduledTaskStore(ABC):
         stale ``running`` runs BEFORE calling this so a dead orphan reports
         ``failed`` rather than a stuck ``running``. A retry that never started
         (``skipped``) is passed over, however many there are: the task reports its
-        newest run that is not one.
+        newest run that is not one. A retry skipped because its host was offline is
+        not passed over; it is the latest run.
 
         Workspace-scoped (filters on ``current_workspace_id()``) like every other
         read; an empty id list returns an empty map without a query.
 
         :param scheduled_task_ids: Task ids (already owner-scoped by the caller).
-        :returns: ``{scheduled_task_id: latest_run_status}`` for tasks that have
-            at least one run.
+        :returns: ``{scheduled_task_id: summary}`` for tasks that have at least one run.
         """
         ...

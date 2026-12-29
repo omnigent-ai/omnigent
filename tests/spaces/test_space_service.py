@@ -5224,3 +5224,86 @@ def test_data_list_rides_the_batch_reads_and_the_other_reads_do_not(
         "late",
     ]
     assert batched == []
+
+
+def test_space_state_heads_are_read_once_per_call(spaces: Fixture, monkeypatch) -> None:
+    """A space's metadata, publication and settings heads are each read once per call:
+    on a remote store every read is a round trip. ``data.v1.create`` reads the space and its
+    publication once, and listing one's spaces reads each space's settings head once, though
+    the listing needs it for both its share mode and its pending draft."""
+    app = publish_board(spaces.service())
+    read: list[str] = []
+    original = LocalSpaceFiles.read_json
+
+    def counting_read(self, path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        read.append(path)
+        return original(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting_read)
+
+    def heads(state: str) -> int:
+        # A head is read as one file per segment it spans; count the reads of its first.
+        return sum(path.endswith(f"code/state/{state}/current/00000001.json") for path in read)
+
+    rpc(spaces.service(), app, "create", value={"title": "Task"}, operation_id="create:one")
+    assert read.count("space.json") == 1
+    assert heads("publication") == 1
+
+    read.clear()
+    assert [item["id"] for item in spaces.service().list_owned()["items"]] == [app["id"]]
+    assert read.count("space.json") == 1
+    assert heads("publication") == 1
+    assert heads("settings") == 1
+
+
+def test_listing_reads_its_spaces_side_by_side_in_order(spaces: Fixture, monkeypatch) -> None:
+    """Listing one's spaces reads them a few at a time, never more than the bound, each in the
+    request's context, and answers in the store's order. One space failing fails the listing
+    with that space's error, as reading them one at a time does."""
+    import contextvars
+    import threading
+
+    monkeypatch.setattr(service_module, "_LIST_CONCURRENCY", 3)
+    made = [spaces.service().create(f"Board {number}")["id"] for number in range(7)]
+    expected = [item["id"] for item in spaces.service().list_owned()["items"]]
+    assert sorted(expected) == sorted(made)
+
+    request: contextvars.ContextVar[str] = contextvars.ContextVar("request", default="none")
+    request.set("this request")
+    original = SpaceService._app
+    # Three loads must be inside at once to pass: one at a time, the first would wait alone.
+    together = threading.Barrier(3)
+    met = threading.Event()
+    lock = threading.Lock()
+    inside = 0
+    most = 0
+    seen: list[str] = []
+    failing: set[str] = set()
+
+    def loading(self, space, permissions):  # type: ignore[no-untyped-def]
+        nonlocal inside, most
+        with lock:
+            inside += 1
+            most = max(most, inside)
+            seen.append(request.get())
+        try:
+            if not met.is_set():
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    together.wait(timeout=5)
+                met.set()
+            if space.id in failing:
+                raise CorruptData(f"cannot read {space.id}")
+            return original(self, space, permissions)
+        finally:
+            with lock:
+                inside -= 1
+
+    monkeypatch.setattr(SpaceService, "_app", loading)
+    assert [item["id"] for item in spaces.service().list_owned()["items"]] == expected
+    assert most == 3
+    assert seen == ["this request"] * 7
+
+    # The earliest failing space in the listing's order is the error, whichever fails first.
+    failing.update(expected[2:4])
+    with pytest.raises(CorruptData, match=f"cannot read {expected[2]}"):
+        spaces.service().list_owned()
