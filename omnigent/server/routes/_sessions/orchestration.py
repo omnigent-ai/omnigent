@@ -187,7 +187,6 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
-    level_rank,
     local_single_user_enabled,
 )
 from omnigent.server.background_session_titles import (
@@ -204,7 +203,10 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
-from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
+from omnigent.server.failed_status_diagnostics import (
+    bound_runner_connection,
+    failed_status_intake_attributes,
+)
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.launch_resolver import (
@@ -420,7 +422,6 @@ from omnigent.server.routes._sessions.helpers import (
     _parse_background_tasks,
     _parse_external_conversation_item,
     _pending_elicitation_snapshot_for_session,
-    _permission_level_from_grants,
     _persist_managed_binding,
     _persist_native_policy_notice,
     _persist_session_for_uploaded_agent,
@@ -464,6 +465,7 @@ from omnigent.server.routes._sessions.helpers import (
     _RunnerForwardResult,
     _scope_muted_label_seed,
     _seed_missing_title_from_user_message,
+    _session_list_permission_level,
     _session_model_and_context_window,
     _session_status_from_cache,
     _session_status_with_child_rollup,
@@ -1760,9 +1762,9 @@ def _build_session_list_item(
     # ``conv.agent_id`` is guaranteed non-None by the caller (sessions
     # only); assert for the type checker without a runtime branch.
     assert conv.agent_id is not None
-    level = _permission_level_from_grants(user_id, grants, user_is_admin)
-    if project_level is not None:
-        level = project_level if level is None else max(level, project_level, key=level_rank)
+    level = _session_list_permission_level(
+        user_id, grants, user_is_admin, project_level=project_level
+    )
     owner = _owner_from_grants(grants) if permissions_enabled else None
     # Owner-only, and the public link doesn't count: deployments can make every
     # new session public by default, which would mark every row.
@@ -2154,7 +2156,10 @@ def _build_session_response(
     display_usage = subtree_usage if subtree_usage is not None else (conv.session_usage or {})
     if isinstance(harness, _UnresolvedHarness):
         harness = _resolve_harness(
-            conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+            conv,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            agent=agent,
         )
     from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
     from omnigent.server.scheduled.harness_settings import session_permission_mode
@@ -19680,6 +19685,163 @@ async def _run_runner_status_probe(
         _runner_status_probe_inflight.pop(session_id, None)
 
 
+_SESSION_SUMMARY_CONCURRENCY = 8
+_SESSION_SUMMARY_TIMEOUT_S = 2.0
+
+
+@dataclass(frozen=True)
+class _SessionSnapshotBatch:
+    """Database overlays shared by a page of already-authorized snapshots."""
+
+    liveness: dict[str, SessionLiveness] | None
+    hosts: dict[str, Host]
+    families: dict[str, SessionFamily]
+    pending: dict[str, list[dict[str, Any]]]
+    agents: dict[str, Agent]
+    saved_inputs: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]]
+
+
+async def get_session_summaries(
+    request: Request,
+    conversations: list[Conversation],
+    levels: Mapping[str, int | None],
+    owners: set[str],
+    viewer_id: str | None,
+    *,
+    conversation_store: ConversationStore,
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None,
+    liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
+    runner_exit_reports: RunnerExitReports | None,
+) -> dict[str, SessionResponse]:
+    """Build the detail endpoint's lightweight projection with batched database inputs."""
+    from omnigent.server.session_families import project_families
+
+    if not conversations:
+        return {}
+    host_store = getattr(request.app.state, "host_store", None)
+    sandbox_config = getattr(request.app.state, "sandbox_config", None)
+
+    def read_batch() -> tuple[dict[str, Agent], _SessionSnapshotBatch]:
+        agents = agent_store.get_many(list({c.agent_id for c in conversations if c.agent_id}))
+        liveness = liveness_lookup([c.id for c in conversations]) if liveness_lookup else None
+        hosts = (
+            host_store.get_hosts({c.host_id for c in conversations if c.host_id})
+            if host_store is not None and sandbox_config is not None
+            else {}
+        )
+        _, families = project_families(
+            conversation_store,
+            getattr(request.app.state, "permission_store", None),
+            conversations,
+            viewer_id,
+        )
+        # Resolve pending prompts' shared ancestor paths once for the whole page.
+        ancestry: dict[str, Conversation | None] = {c.id: c for c in conversations}
+        roots = {c.root_conversation_id for c in conversations}
+        pending_ids = pending_elicitations.pending_session_ids()
+        pending_roots = pending_elicitations.roots_for(pending_ids)
+        frontier = [
+            sid for sid in pending_ids if sid not in pending_roots or pending_roots[sid] in roots
+        ]
+        while frontier:
+            missing = [sid for sid in frontier if sid not in ancestry]
+            fetched = conversation_store.get_conversations(missing) if missing else {}
+            ancestry.update({sid: fetched.get(sid) for sid in missing})
+            frontier = list(
+                {
+                    c.parent_conversation_id
+                    for c in fetched.values()
+                    if c.parent_conversation_id
+                    and c.parent_conversation_id not in ancestry
+                    and c.root_conversation_id in roots
+                    and not c.archived
+                }
+            )
+        factory = getattr(request.app.state, "factory", None)
+        pending = {
+            c.id: _pending_elicitation_snapshot_for_session(
+                conversation_store,
+                c,
+                include_generation=factory is not None
+                and c.project_id is not None
+                and factory.may_be_enabled(),
+                ancestry=ancestry,
+            )
+            for c in conversations
+        }
+        return agents, _SessionSnapshotBatch(liveness, hosts, families, pending, agents, {})
+
+    snapshots: dict[str, SessionResponse] = {}
+    try:
+        # Unfinished cards retain their detail GET instead of waiting for the slowest runner.
+        async with asyncio.timeout(_SESSION_SUMMARY_TIMEOUT_S):
+            agents, batch = await asyncio.to_thread(read_batch)
+            startup = session_inputs(request.app)
+            queued_sessions = [conv for conv in conversations if STARTUP_LABEL in conv.labels]
+            if startup is not None and queued_sessions:
+                batch = replace(batch, saved_inputs=await startup.snapshot_many(queued_sessions))
+
+            # Runner probes and bundle reads can wait on I/O; keep a page from flooding them.
+            semaphore = asyncio.Semaphore(_SESSION_SUMMARY_CONCURRENCY)
+
+            async def snapshot_for(conv: Conversation) -> None:
+                async with semaphore:
+                    agent = agents.get(conv.agent_id) if conv.agent_id else None
+                    snapshot = await _get_session_snapshot(
+                        conversation_store,
+                        conv.id,
+                        levels.get(conv.id),
+                        agent_store=agent_store if agent is not None else None,
+                        agent_cache=agent_cache,
+                        agent=agent,
+                        conversation=conv,
+                        include_items=False,
+                        include_usage=False,
+                        runner_exit_reports=runner_exit_reports,
+                        host_store=host_store,
+                        sandbox_config=sandbox_config,
+                        viewer_id=viewer_id,
+                        request=request,
+                        batch=batch,
+                    )
+                    finalize_session_snapshot(
+                        request, snapshot, conv, side_chat_ok=conv.id in owners
+                    )
+                    snapshots[conv.id] = snapshot
+
+            await asyncio.gather(*(snapshot_for(conv) for conv in conversations))
+    except TimeoutError:
+        pass
+    return snapshots
+
+
+def finalize_session_snapshot(
+    request: Request,
+    snapshot: SessionResponse,
+    conv: Conversation,
+    *,
+    side_chat_ok: bool,
+) -> None:
+    """Apply the authorized detail read's access metadata and pending reconciliation."""
+    from omnigent.factory.role_launch import (
+        ROLE_CONTINUATION_SOURCE_LABEL_KEY,
+        role_requires_approval,
+    )
+    from omnigent.server.session_level_cap import has_level_cap
+
+    snapshot.side_chat_allowed = side_chat_ok
+    if role_requires_approval(conv.labels) or has_level_cap(conv.labels):
+        snapshot.labels[ROLE_CONTINUATION_SOURCE_LABEL_KEY] = conv.id
+    tunnel_registry = getattr(request.app.state, "tunnel_registry", None)
+    if bound_runner_connection(tunnel_registry, conv.runner_id) is not None and (
+        pending_elicitations.count_for(conv.id) != (conv.pending_elicitation_count or 0)
+    ):
+        session_live_state.reconcile_pending_count(
+            conv.id, conv.pending_elicitation_count, runner_id=conv.runner_id
+        )
+
+
 async def _get_session_snapshot(
     conv_store: ConversationStore,
     session_id: str,
@@ -19698,6 +19860,7 @@ async def _get_session_snapshot(
     request: Request | None = None,
     include_usage: bool = True,
     agent: Agent | None = None,
+    batch: _SessionSnapshotBatch | None = None,
 ) -> SessionResponse:
     """
     Read a full session snapshot from the store.
@@ -19746,6 +19909,7 @@ async def _get_session_snapshot(
     :param agent: The already-fetched bound agent row to reuse, skipping the
         ``agent_store.get`` read here and in the harness resolutions below.
         ``None`` reads it here as before.
+    :param batch: Preloaded database overlays for a page of lightweight snapshots.
     :returns: The fully populated :class:`SessionResponse`.
     :raises OmnigentError: 404 if no session exists, 500 if the
         underlying conversation has no agent binding
@@ -19794,7 +19958,11 @@ async def _get_session_snapshot(
                     "client_for_session_snapshot",
                     runner_router.client_for_session_resources,
                 )
-                routed_client = resolve(session_id, conversation=conv).client
+                routed_client = resolve(
+                    session_id,
+                    conversation=conv,
+                    **({"agents_by_id": batch.agents} if batch is not None else {}),
+                ).client
             except (LookupError, httpx.HTTPError, OmnigentError):
                 _logger.debug(
                     "No runner bound for session=%s on snapshot build",
@@ -19928,7 +20096,11 @@ async def _get_session_snapshot(
         # Resolved once: the model picker and the response both need it, and
         # resolving reads the agent row and its bundle.
         resolved_harness = _resolve_harness(
-            conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+            conv,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            agent=agent,
+            **({"agents_by_id": batch.agents} if batch is not None else {}),
         )
         return agent, agent_name, model, window, resolved_harness
 
@@ -19985,6 +20157,14 @@ async def _get_session_snapshot(
         # default executor's queue, which dominates latency on a busy replica.
         # Liveness hits the conversations + hosts tables; left None when no
         # lookup is wired (focused tests).
+        if batch is not None:
+            return (
+                batch.liveness,
+                {},
+                batch.hosts.get(conv.host_id),
+                batch.pending[conv.id],
+                batch.families,
+            )
         liveness = liveness_lookup([session_id]) if liveness_lookup is not None else None
         # Display costs include descendants. Empty usage marks a skipped aggregate;
         # None would fall back to the parent's own spend and under-report it.
@@ -20108,7 +20288,11 @@ async def _get_session_snapshot(
     response.usage_included = include_usage
     startup = session_inputs(request.app) if request is not None else None
     if startup is not None and STARTUP_LABEL in conv.labels:
-        queued, response.failed_inputs = await startup.snapshot(session_id)
+        queued, response.failed_inputs = (
+            batch.saved_inputs.get(session_id, ([], []))
+            if batch is not None
+            else await startup.snapshot(session_id)
+        )
         known = {item["pending_id"] for item in response.pending_inputs}
         response.pending_inputs.extend(item for item in queued if item["pending_id"] not in known)
     return response

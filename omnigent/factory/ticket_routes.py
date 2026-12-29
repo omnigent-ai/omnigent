@@ -22,7 +22,11 @@ from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import TicketActivityChange, collect_ticket_writes
-from omnigent.factory.ticket_card_status import enrich_ticket_page, name_linked_sessions
+from omnigent.factory.ticket_card_status import (
+    enrich_ticket_page,
+    name_linked_sessions,
+    summarize_linked_sessions,
+)
 from omnigent.factory.ticket_outputs import OUTPUT_URL_MAX_CHARS, OUTPUTS_MAX
 from omnigent.factory.ticket_store import (
     DELETE_BATCH,
@@ -763,15 +767,26 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         after: Cursor = None,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
         names: bool = False,
+        summaries: bool = False,
     ) -> dict[str, Any]:
         """The sessions linked to a ticket. *names* adds each one's card name and role id,
-        both null and ``redacted`` true for a session the caller can't read."""
+        both null and ``redacted`` true for a session the caller can't read.
+        With *names*, *summaries* also adds the lightweight session detail snapshot
+        (items and usage disabled), or null if unreadable or enrichment is unfinished.
+        Unfinished readable sessions keep ``redacted`` false and load individually."""
         page = await run(
             request, caller, tickets.list_sessions, ticket_id, after=after, limit=limit
         )
         if names:
             factory = factory_for(request, caller.project.user_id)
-            page = await asyncio.to_thread(name_linked_sessions, factory, caller, access, page)
+            if (
+                summaries
+                and access.session_access is not None
+                and access.session_summaries is not None
+            ):
+                page = await summarize_linked_sessions(request, factory, caller, access, page)
+            else:
+                page = await asyncio.to_thread(name_linked_sessions, factory, caller, access, page)
         return _listing(page)
 
     @router.put(ticket_path + "/sessions/{session_id}")

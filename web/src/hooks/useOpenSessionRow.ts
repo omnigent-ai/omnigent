@@ -13,6 +13,13 @@ import {
   sessionReadPatches,
 } from "@/lib/sessionListCache";
 
+/** Lightweight detail snapshot before its conversion to a cached sidebar row. */
+export type SessionRowSnapshot = Omit<Partial<Conversation>, "object"> & {
+  id: string;
+  created_at: number;
+  pending_elicitations?: unknown[];
+};
+
 // Only GET outcomes establish readability; optimistic row writes cannot change it.
 const sessionReadOutcomes = new WeakMap<object, boolean>();
 const sessionReadGenerations = new WeakMap<object, number>();
@@ -70,6 +77,15 @@ export async function fetchConversationById(
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const wire = await res.json();
   recordOutcome(true);
+  return sessionRowFromWire(wire, queryClient, readMarker, streamed);
+}
+
+function sessionRowFromWire(
+  wire: SessionRowSnapshot,
+  queryClient: QueryClient | undefined,
+  readMarker: ReturnType<typeof muteReadMarker>,
+  streamed?: Partial<Conversation>,
+): Conversation {
   // This row can be the only way the session enters client state, and
   // session-scoped requests key their replica off the host map.
   setSessionHost(wire.id, sessionRoutingHostId(wire.host_id, wire.labels));
@@ -86,7 +102,7 @@ export async function fetchConversationById(
       family: wire.family,
       owner:
         wire.owner ??
-        queryClient?.getQueryData<Conversation | null>(["conversation-backfill", id])?.owner ??
+        queryClient?.getQueryData<Conversation | null>(["conversation-backfill", wire.id])?.owner ??
         null,
       runner_id: wire.runner_id ?? null,
       host_id: wire.host_id ?? null,
@@ -111,6 +127,26 @@ export async function fetchConversationById(
     },
     readMarker,
   );
+}
+
+/** Seed an authorized roster snapshot with the same row and readability as a detail GET. */
+export function seedSessionRow(
+  queryClient: QueryClient,
+  wire: SessionRowSnapshot,
+  receivedAt: number,
+  readMarker: ReturnType<typeof muteReadMarker>,
+  startedAt: number,
+): void {
+  const key = ["conversation-backfill", wire.id];
+  const existing = queryClient.getQueryState(key);
+  // A stream frame or detail read that landed during the roster request is newer.
+  if (existing && (existing.dataUpdatedAt > startedAt || existing.fetchStatus === "fetching"))
+    return;
+  queryClient.setQueryData(key, sessionRowFromWire(wire, queryClient, readMarker), {
+    updatedAt: receivedAt,
+  });
+  const query = queryClient.getQueryCache().find({ queryKey: key, exact: true });
+  if (query) sessionReadOutcomes.set(query, true);
 }
 
 /**

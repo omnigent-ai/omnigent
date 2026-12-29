@@ -285,11 +285,18 @@ class RunnerRouter:
         )
 
     def client_for_session_snapshot(
-        self, conversation_id: str, *, conversation: Conversation
+        self,
+        conversation_id: str,
+        *,
+        conversation: Conversation,
+        agents_by_id: Mapping[str, Agent] | None = None,
     ) -> RoutedRunner:
         """Probe the local runner without looking up a retry address on a miss."""
         return self._client_for_session(
-            conversation_id, conversation=conversation, purpose="snapshot"
+            conversation_id,
+            conversation=conversation,
+            purpose="snapshot",
+            agents_by_id=agents_by_id,
         )
 
     def client_for_session_control(

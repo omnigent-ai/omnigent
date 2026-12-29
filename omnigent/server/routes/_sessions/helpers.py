@@ -167,6 +167,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
     effective_admin,
     env_var_is_truthy,
+    level_rank,
 )
 from omnigent.server.background_session_titles import saved_workflow_run_title
 from omnigent.server.child_questions import child_questions_turn_flag
@@ -1652,6 +1653,20 @@ def _permission_level_from_grants(
     return None
 
 
+def _session_list_permission_level(
+    user_id: str | None,
+    grants: list[SessionPermission],
+    is_admin: bool,
+    *,
+    project_level: int | None = None,
+) -> int | None:
+    """Project the same effective level for a list row and a roster snapshot."""
+    level = _permission_level_from_grants(user_id, grants, is_admin)
+    if project_level is not None:
+        level = project_level if level is None else max(level, project_level, key=level_rank)
+    return level
+
+
 def _owner_from_grants(grants: list[SessionPermission]) -> str | None:
     """
     Find the session owner from a pre-fetched list of grants.
@@ -2366,6 +2381,7 @@ def _pending_elicitation_snapshot_for_session(
     conv: Conversation,
     *,
     include_generation: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Return pending elicitation events visible from a session snapshot.
@@ -2408,7 +2424,9 @@ def _pending_elicitation_snapshot_for_session(
         for event in events
         if isinstance(event.get("elicitation_id"), str)
     }
-    for child_id in _pending_descendant_session_ids(conv_store, conv, other_pending):
+    for child_id in _pending_descendant_session_ids(
+        conv_store, conv, other_pending, ancestry=ancestry
+    ):
         for event in pending_elicitations.snapshot_for(
             child_id, include_generation=include_generation
         ):
@@ -2425,6 +2443,8 @@ def _pending_descendant_session_ids(
     conv_store: ConversationStore,
     conv: Conversation,
     candidate_ids: list[str],
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> list[str]:
     """
     Return the candidates that are visible sub-agent descendants of ``conv``.
@@ -2450,11 +2470,12 @@ def _pending_descendant_session_ids(
             and node.root_conversation_id == conv.root_conversation_id
         )
 
-    known: dict[str, Conversation | None] = {}
+    known: dict[str, Conversation | None] = {} if ancestry is None else ancestry
     frontier = list(dict.fromkeys(candidate_ids))
     while frontier:
-        fetched = conv_store.get_conversations(frontier)
-        known.update({session_id: fetched.get(session_id) for session_id in frontier})
+        missing = [sid for sid in frontier if sid not in known]
+        fetched = conv_store.get_conversations(missing) if missing else {}
+        known.update({session_id: fetched.get(session_id) for session_id in missing})
         next_ids: list[str] = []
         for session_id in frontier:
             node = known[session_id]

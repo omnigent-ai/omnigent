@@ -134,6 +134,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
     AuthProvider,
+    effective_admin,
     level_rank,
     level_satisfies,
 )
@@ -257,6 +258,7 @@ from omnigent.server.routes._sessions.helpers import (
     _native_coding_agent_for_session,
     _note_settings_write,
     _notify_runner_of_bundled_child,
+    _owner_from_grants,
     _owns_host_runner,
     _parse_session_create_metadata,
     _permission_level_from_grants,
@@ -283,6 +285,7 @@ from omnigent.server.routes._sessions.helpers import (
     _same_provider_family,
     _scope_muted_label_seed,
     _session_change_runner_resolvable,
+    _session_list_permission_level,
     _session_status_cache,
     _session_status_from_cache,
     _set_read_state,
@@ -327,6 +330,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _validate_session_model_selection,
     agent_home_factory_active,
     ensure_runner_connected,
+    finalize_session_snapshot,
 )
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.runner_session_init import complete_session_init
@@ -714,6 +718,43 @@ def _project_acl_levels(
         if level is not None:
             levels[conv.id] = level
     return set(governed), levels
+
+
+def session_list_access(
+    user_id: str | None,
+    conversations: Sequence[Conversation],
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+) -> tuple[dict[str, int | None], set[str]]:
+    """Resolve a page's snapshot levels and actual owners through the list's ACL path."""
+    if permission_store is None:
+        return {conv.id: None for conv in conversations}, {conv.id for conv in conversations}
+    if user_id is None or not conversations:
+        return {}, set()
+    user_is_admin = effective_admin(permission_store.is_admin(user_id))
+    grants = permission_store.list_for_sessions([conv.id for conv in conversations])
+    owners = {
+        conv.id for conv in conversations if _owner_from_grants(grants.get(conv.id, [])) == user_id
+    }
+    with project_policy_read_scope():
+        _, project_levels = _project_acl_levels(
+            user_id,
+            conversations,
+            grants,
+            user_is_admin,
+            permission_store,
+            conversation_store,
+            follow_project_acl=factory_session_policy_enabled_for(user_id),
+        )
+    return {
+        conv.id: _session_list_permission_level(
+            user_id,
+            grants.get(conv.id, []),
+            user_is_admin,
+            project_level=project_levels.get(conv.id),
+        )
+        for conv in conversations
+    }, owners
 
 
 def _update_skips_approval(body: UpdateSessionRequest, *, harness: str | None = None) -> bool:
@@ -4053,24 +4094,7 @@ def register_core_routes(
             viewer_id=user_id,
             request=request,
         )
-        snapshot.side_chat_allowed = side_chat_ok
-        from omnigent.factory.role_launch import (
-            ROLE_CONTINUATION_SOURCE_LABEL_KEY,
-            role_requires_approval,
-        )
-
-        if role_requires_approval(conv.labels) or has_level_cap(conv.labels):
-            # Installed native clients copy snapshot labels when rotating on /clear.
-            snapshot.labels[ROLE_CONTINUATION_SOURCE_LABEL_KEY] = conv.id
-        # The session list also reads the stored pending count, which stays stale
-        # when a prompt is resolved on a replica that never recorded it.
-        tunnel_registry = getattr(request.app.state, "tunnel_registry", None)
-        if bound_runner_connection(tunnel_registry, conv.runner_id) is not None and (
-            pending_elicitations.count_for(conv.id) != (conv.pending_elicitation_count or 0)
-        ):
-            session_live_state.reconcile_pending_count(
-                conv.id, conv.pending_elicitation_count, runner_id=conv.runner_id
-            )
+        finalize_session_snapshot(request, snapshot, conv, side_chat_ok=side_chat_ok)
         return snapshot
 
     @router.get(

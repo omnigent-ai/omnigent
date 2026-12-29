@@ -1030,6 +1030,12 @@ class ConversationStore(ABC):
         """Read waiting inputs and recent failures with bounded transcript neighbors."""
         raise NotImplementedError
 
+    def pending_input_snapshots(
+        self, startup_states: Mapping[str, str | None]
+    ) -> dict[str, tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]]:
+        """Batch the saved-input rows and transcript neighbors for a page of snapshots."""
+        raise NotImplementedError
+
     def retry_pending_inputs(self, conversation_id: str) -> int:
         """Re-admit the oldest failed inputs atomically, up to the waiting capacity."""
         raise NotImplementedError

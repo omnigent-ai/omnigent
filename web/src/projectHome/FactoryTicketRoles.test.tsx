@@ -978,3 +978,165 @@ it.each([
     client.clear();
   },
 );
+
+async function renderSummaryRoster(
+  summaries: boolean,
+  reducedPolling: boolean,
+  denied = false,
+  { deferred = false }: { deferred?: boolean } = {},
+) {
+  vi.useFakeTimers();
+  vi.stubGlobal("WebSocket", CardSocket);
+  const requests: URL[] = [];
+  const rows = Array.from({ length: 10 }, (_, index) => ({
+    ...conversation(`summary-${index}`, { title: `Session ${index}`, runner_online: true }),
+    agent_id: "agent",
+    pending_elicitations: [],
+  }));
+  vi.stubGlobal("fetch", async (input: string | Request) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    requests.push(url);
+    if (url.pathname.startsWith("/v1/sessions/")) {
+      const row = rows.find((item) => url.pathname === `/v1/sessions/${item.id}`);
+      return denied && row === rows[0]
+        ? new Response("{}", { status: 403 })
+        : new Response(
+            JSON.stringify(
+              deferred && row === rows[0]
+                ? { ...row, status: "running", title: "Current detail state" }
+                : row,
+            ),
+          );
+    }
+    if (url.pathname.endsWith("/tickets/ticket/sessions")) {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    }
+    return new Response(
+      JSON.stringify(
+        url.pathname.endsWith("/identities")
+          ? {
+              data: [{ id: "lead", name: "Lead", is_lead: true, active_session_id: rows[0].id }],
+              next_cursor: null,
+            }
+          : url.pathname.endsWith("/sessions")
+            ? {
+                data: rows.map((row, index) => ({
+                  session_id: row.id,
+                  involvement: "Linked work",
+                  redacted: denied && index === 0,
+                  ...(summaries
+                    ? { session: (denied || deferred) && index === 0 ? null : row }
+                    : {}),
+                })),
+                next_cursor: null,
+              }
+            : {},
+      ),
+    );
+  });
+  await pollingPolicy(reducedPolling);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <SessionUpdatesProvider>
+          <TooltipProvider>
+            <FactoryTicketRoles
+              projectId="demo"
+              ticketId="ticket"
+              labels={[]}
+              ask={null}
+              viewerId="viewer"
+            />
+          </TooltipProvider>
+        </SessionUpdatesProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300);
+  });
+  expect(screen.getAllByTestId("factory-role-card")).toHaveLength(10);
+  const detailRequests = () => requests.filter((url) => url.pathname.startsWith("/v1/sessions/"));
+  return { ...view, client, requests, detailRequests, rows };
+}
+
+it.each([false, true])(
+  "seeds ten roster cards without mount reads (reduced polling: %s)",
+  async (reduced) => {
+    /** Authorized summaries eliminate mount requests while keeping fallback polling. */
+    const { client, unmount, detailRequests, requests } = await renderSummaryRoster(true, reduced);
+    expect(detailRequests()).toHaveLength(0);
+    const rosterRequests = requests.filter((url) =>
+      url.pathname.endsWith("/tickets/ticket/sessions"),
+    );
+    expect(rosterRequests).toHaveLength(1);
+    expect(rosterRequests[0].searchParams.get("names")).toBe("true");
+    expect(rosterRequests[0].searchParams.get("summaries")).toBe("true");
+    expect(screen.getByRole("link", { name: /Session 9/ })).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_010);
+    });
+    expect(detailRequests()).toHaveLength(10);
+    unmount();
+    client.clear();
+  },
+);
+
+it("keeps a null roster summary unavailable through the existing denied read", async () => {
+  /** Null summaries retain the card's denied request and unavailable presentation. */
+  const { client, unmount, detailRequests } = await renderSummaryRoster(true, true, true);
+  expect(detailRequests().map((url) => url.pathname)).toEqual(["/v1/sessions/summary-0"]);
+  expect(screen.getAllByTestId("factory-role-status")[0]).toHaveTextContent("Unavailable");
+  unmount();
+  client.clear();
+});
+
+it("fetches every card when an older roster omits summaries", async () => {
+  /** Missing summary fields keep the per-card mount fetch used with older servers. */
+  const { client, unmount, detailRequests } = await renderSummaryRoster(false, true);
+  expect(detailRequests()).toHaveLength(10);
+  expect(screen.getByRole("link", { name: /Session 9/ })).toBeInTheDocument();
+  unmount();
+  client.clear();
+});
+
+it("applies stream updates to seeded cards and suppresses only their fallback polls", async () => {
+  /** Seeded reads establish readability so watched cards retain reduced polling. */
+  const { client, unmount, detailRequests, rows } = await renderSummaryRoster(true, true);
+  expect(detailRequests()).toHaveLength(0);
+  const socket = CardSocket.instances.at(-1)!;
+  await act(async () => {
+    socket.open();
+    socket.emit({ type: "snapshot", items: [{ ...rows[1], title: "Streamed session" }] });
+    await vi.advanceTimersByTimeAsync(300);
+  });
+  expect(screen.getByRole("link", { name: /Streamed session/ })).toBeInTheDocument();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_010);
+  });
+  expect(detailRequests()).toHaveLength(9);
+  expect(detailRequests().some((url) => url.pathname === "/v1/sessions/summary-1")).toBe(false);
+  unmount();
+  client.clear();
+});
+
+it("loads a readable null summary from the card's current detail read", async () => {
+  /** A deferred readable snapshot falls back to detail without becoming unavailable. */
+  const { client, unmount, detailRequests } = await renderSummaryRoster(true, true, false, {
+    deferred: true,
+  });
+  expect(detailRequests().map((url) => url.pathname)).toEqual(["/v1/sessions/summary-0"]);
+  expect(client.getQueryData(["conversation-backfill", "summary-0"])).toMatchObject({
+    id: "summary-0",
+    title: "Current detail state",
+    status: "running",
+  });
+  expect(
+    within(screen.getByRole("link", { name: /Lead/ })).getByTestId("factory-role-status"),
+  ).not.toHaveTextContent(/Unavailable|Loading/);
+  unmount();
+  client.clear();
+});
