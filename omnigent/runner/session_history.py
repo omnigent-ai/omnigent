@@ -40,6 +40,7 @@ class SessionHistory:
     extract_last_assistant_text: Callable[[str], str]
     handle_harness_compaction: Callable[[str, _JsonObject], Coroutine[Any, Any, bool]]
     load_history_as_input: _LoadHistoryAsInputFn
+    resolve_file_blocks: Callable[[list[_JsonObject], str], Coroutine[Any, Any, None]]
     seed_last_server_item_id: Callable[[str], Coroutine[Any, Any, None]]
 
 
@@ -173,10 +174,14 @@ def build_session_history(
             all_items = [it for it in all_items if it.get("id") != drop_item_id]
 
         converted = _convert_raw_items_to_input(all_items)
+        await _resolve_file_blocks(converted, session_id)
+        return converted
+
+    async def _resolve_file_blocks(items: list[_JsonObject], session_id: str) -> None:
         # Items are persisted pre-resolution, so reloaded history can still
         # carry raw file_id blocks (the runner has no file/artifact stores).
         # Resolve them the same way current-turn intake does.
-        for item in converted:
+        for item in items:
             content = item.get("content")
             if item.get("type") == "message" and isinstance(content, list):
                 item["content"] = await _resolve_forwarded_message_content(
@@ -184,7 +189,6 @@ def build_session_history(
                     session_id=session_id,
                     server_client=server_client,
                 )
-        return converted
 
     def _convert_raw_items_to_input(
         items: list[_JsonObject],
@@ -454,5 +458,6 @@ def build_session_history(
         extract_last_assistant_text=_extract_last_assistant_text,
         handle_harness_compaction=_handle_harness_compaction,
         load_history_as_input=_load_history_as_input,
+        resolve_file_blocks=_resolve_file_blocks,
         seed_last_server_item_id=_seed_last_server_item_id,
     )

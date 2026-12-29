@@ -5796,6 +5796,7 @@ def create_runner_app(
     _extract_last_assistant_text = _session_history.extract_last_assistant_text
     _handle_harness_compaction = _session_history.handle_harness_compaction
     _load_history_as_input = _session_history.load_history_as_input
+    _resolve_file_blocks = _session_history.resolve_file_blocks
     _seed_last_server_item_id = _session_history.seed_last_server_item_id
 
     _sign_in_watch = build_sign_in_watch(
@@ -11986,9 +11987,10 @@ def create_runner_app(
                 if not all_new:
                     continue
                 new_items = _convert_raw_items_to_input(all_new)
-                _session_histories.setdefault(session_id, []).extend(
-                    new_items,
-                )
+                # Items appended while files are fetched must stay after these.
+                insert_at = len(_session_histories.get(session_id, []))
+                await _resolve_file_blocks(new_items, session_id)
+                _session_histories.setdefault(session_id, [])[insert_at:insert_at] = new_items
                 if (
                     session_id not in _active_turns
                     and new_items
