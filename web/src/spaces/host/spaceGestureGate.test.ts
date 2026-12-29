@@ -137,6 +137,18 @@ describe.each<FrameFocusReport>(["focusin", "window blur"])("space gesture gate 
     gestureInFrame();
     advance(60_000);
     expect(gate.claim()).toBe(false);
+
+    // Focus the host puts back never counts here, so the gate doesn't keep checking it.
+    const interval = vi.spyOn(globalThis, "setInterval");
+    gate.ignoreFrameFocusFor(500);
+    gestureInFrame();
+    expect(interval).not.toHaveBeenCalled();
+    interval.mockRestore();
+    expect(gate.claim()).toBe(false);
+
+    advance(1_000);
+    gestureInFrame();
+    expect(gate.claim()).toBe(true);
     gate.dispose();
   });
 
@@ -206,21 +218,6 @@ describe.each<FrameFocusReport>(["focusin", "window blur"])("space gesture gate 
       gate.dispose();
     } finally {
       vi.useRealTimers();
-    }
-  });
-
-  it("doesn't keep checking returned focus where the browser can't report activation", () => {
-    const interval = vi.spyOn(globalThis, "setInterval");
-    try {
-      const { gate, gestureInFrame } = setUp({ active: null });
-      gate.ignoreFrameFocusFor(500);
-      gestureInFrame();
-
-      expect(interval).not.toHaveBeenCalled();
-      expect(gate.claim()).toBe(false);
-      gate.dispose();
-    } finally {
-      interval.mockRestore();
     }
   });
 

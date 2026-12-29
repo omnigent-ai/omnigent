@@ -1724,7 +1724,10 @@ describe("SpaceFrame", () => {
       });
 
       await waitFor(() => expect(responseFor("s2")).toBeDefined());
-      expect(responseFor("s2")).toMatchObject({ ok: false });
+      expect(responseFor("s2")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      });
     });
 
     it("doesn't ask for focus back when focus moves out of the space during the settling delay", async () => {

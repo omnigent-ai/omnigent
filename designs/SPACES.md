@@ -298,7 +298,9 @@ the popover closing, the gate waits until it has seen the page without transient
 the click that opened or closed the popover can't pay for the next call. After that, a click or
 key press inside the frame counts, even though focus never left it. One made before the old
 activation ends (about five seconds) is refused, and the viewer clicks again. A browser without
-the activation API always needs that second click.
+the activation API always needs that second click. This covers only the focus the host put back:
+focus that enters the frame again later is judged by the rules above, including a frame that
+refocuses itself with its own activation.
 
 A gesture lets space code open a page or queue one of its declared actions. A queued action
 is sent to the viewer's own space session as a message saying which space asked and with what
