@@ -2518,14 +2518,21 @@ describe("Board priority sorting", () => {
       ).toEqual([`${stage.name} urgent`, `${stage.name} high`]);
   });
 
-  it.each(["another attempt", "another viewer"])("re-arms recovery for %s", async (change) => {
+  it.each(["a retry", "a viewer round trip"])("re-arms recovery after %s", async (change) => {
     const server = serve();
     const replica = servePriorityReplicas(server);
     function ViewerBoard() {
       const [viewer, setViewer] = useState("first@example.com");
       return (
         <>
-          <button type="button" onClick={() => setViewer("second@example.com")}>
+          <button
+            type="button"
+            onClick={() =>
+              setViewer((current) =>
+                current === "first@example.com" ? "second@example.com" : "first@example.com",
+              )
+            }
+          >
             Change viewer
           </button>
           <PriorityBoard viewerId={viewer} />
@@ -2545,10 +2552,15 @@ describe("Board priority sorting", () => {
       await screen.findByRole("button", { name: "Sort tickets" });
       await waitForBoardReads(view.client);
       expectDefaultReset(server, tickets, reads);
+      expect(screen.queryByRole("alert")).toBeNull();
     }
     await recover();
     replica.legacy = false;
-    if (change === "another viewer") {
+    if (change === "a viewer round trip") {
+      fireEvent.click(screen.getByRole("button", { name: "Change viewer" }));
+      await waitForBoardReads(view.client);
+      await chooseTicketSort("Priority");
+      await waitForBoardReads(view.client);
       fireEvent.click(screen.getByRole("button", { name: "Change viewer" }));
       await waitForBoardReads(view.client);
     }

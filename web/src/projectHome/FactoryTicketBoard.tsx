@@ -2117,7 +2117,7 @@ export function FactoryTicketBoard({
               onChange={(value) =>
                 setChosenSort((current) => ({
                   scope: sortScope,
-                  attempt: current.scope === sortScope ? current.attempt + 1 : 1,
+                  attempt: current.attempt + 1,
                   value,
                 }))
               }
