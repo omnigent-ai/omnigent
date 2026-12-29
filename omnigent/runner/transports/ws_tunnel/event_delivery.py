@@ -34,6 +34,10 @@ _USAGE_TYPE = "external_session_usage"
 _USAGE_TUNNEL_TIMEOUT_S = 2.0
 # Acknowledgement error telling the runner to post this session's usage over HTTP.
 USAGE_USE_HTTP_ERROR = "use_http"
+# How long a session stays on HTTP after a ``use_http`` answer. Bounded, so a
+# server that turns usage-over-tunnel off and on again gets the session back
+# without a runner restart, while asking it at most once per period.
+_USAGE_HTTP_PIN_S = 300.0
 
 
 class TunnelIngestUnsupported(Exception):
@@ -344,7 +348,8 @@ class TunnelEventClient(httpx.AsyncClient):
         self._usage_count = 0
         self._usage_seq_enabled = False
         self._usage_degraded_generation: int | None = None
-        self._usage_http_sessions: set[str] = set()
+        # Session id -> loop time until which its usage reports go over HTTP.
+        self._usage_http_until: dict[str, float] = {}
         self.usage_http_pins = 0
 
     def set_usage_report_session(self, session_id: str | None) -> None:
@@ -464,8 +469,11 @@ class TunnelEventClient(httpx.AsyncClient):
         }
         kwargs = {**kwargs, "json": event}
         generation = dispatcher.generation
+        now = asyncio.get_running_loop().time()
+        if self._usage_http_until.get(session_id, now) <= now:
+            self._usage_http_until.pop(session_id, None)
         if (
-            session_id in self._usage_http_sessions
+            session_id in self._usage_http_until
             or not dispatcher.supports(EVENT_USAGE_SEQ_CAPABILITY)
             or self._usage_degraded_generation == generation
         ):
@@ -494,7 +502,7 @@ class TunnelEventClient(httpx.AsyncClient):
                 202, request=self.build_request("POST", url), json={"queued": False}
             )
         if ack.error == USAGE_USE_HTTP_ERROR:
-            self._usage_http_sessions.add(session_id)
+            self._usage_http_until[session_id] = now + _USAGE_HTTP_PIN_S
             self.usage_http_pins += 1
             _logger.info(
                 "Server asked for this session's usage over HTTP; pins=%d",

@@ -304,6 +304,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _TURN_LEVEL_CAP_LABEL,
     _UI_ADDED_AGENT_TITLE_PREFIX,
     _UPLOAD_READ_CHUNK_BYTES,
+    _USAGE_SEQ_LABEL_KEY,
     COST_CONTROL_OVERRIDE_VALUES,
     SUBAGENT_ROUTING_OVERRIDE_VALUES,
     _catalog_prefetch_tasks,
@@ -12792,6 +12793,14 @@ def _reject_server_reserved_label_seed(
                     code=ErrorCode.INVALID_INPUT,
                 )
             # A /clear copies the source's labels; the server sets these on a new session.
+            del labels[key]
+        elif normalized_key == _USAGE_SEQ_LABEL_KEY:
+            # Usage report ordering: a forged value could freeze the session's usage.
+            if not at_creation:
+                raise OmnigentError(
+                    "Usage report ordering is server-owned", code=ErrorCode.INVALID_INPUT
+                )
+            # A /clear copies the source's labels; the new session starts unordered.
             del labels[key]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(

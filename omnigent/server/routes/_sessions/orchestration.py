@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import functools
 import hashlib
 import json
@@ -289,6 +290,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
     _TURN_LEVEL_CAP_LABEL,
+    _USAGE_SEQ_LABEL_KEY,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -2688,9 +2690,28 @@ def _persist_native_cumulative_usage(
     session_id: str,
     data: dict[str, Any],
     conversation_store: ConversationStore,
-    *,
-    apply_set_fields: bool = True,
 ) -> float | None:
+    """
+    Persist cumulative cost / token usage reported by a native harness.
+
+    See :func:`_apply_native_cumulative_usage`, which this calls for a report
+    in order.
+
+    :returns: The session's cumulative priced cost in USD after this update,
+        or ``None`` when the session is unpriced or no cumulative field was
+        present.
+    """
+    return _apply_native_cumulative_usage(session_id, data, conversation_store)[0]
+
+
+def _apply_native_cumulative_usage(
+    session_id: str,
+    data: dict[str, Any],
+    conversation_store: ConversationStore,
+    *,
+    late_report: bool = False,
+    late_policy_report: bool = False,
+) -> tuple[float | None, bool]:
     """
     Persist cumulative cost / token usage reported by a native harness.
 
@@ -2750,14 +2771,18 @@ def _persist_native_cumulative_usage(
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     :param data: The ``external_session_usage`` event ``data`` dict.
     :param conversation_store: Store for reading and writing ``session_usage``.
-    :param apply_set_fields: ``False`` for a report older than one already
-        applied (see :func:`_persist_external_session_usage`): its token totals
-        and ``cost_complete`` are skipped, while its costs still apply through
-        the monotonic clamps below.
+    :param late_report: The report is older than one already applied (see
+        :func:`_persist_external_session_usage`). Its ``cost_complete`` is
+        skipped and its token totals apply only when none of them lowers a
+        stored total; its costs still apply through the monotonic clamps below.
+    :param late_policy_report: The report is older than the last applied
+        ``policy_cost_usd``. Its enforcement cost may still raise the stored
+        one, leaving the growth marker as it is, and is dropped when lower.
     :returns: The session's cumulative priced cost in USD after this
         update (for the caller to broadcast on a ``session.usage``
         event), or ``None`` when the session is unpriced or no
-        cumulative field was present.
+        cumulative field was present; and whether the stored usage changed
+        (always ``True`` for a report in order that carried a field).
     :raises OmnigentError: When a cumulative field is the wrong type.
     """
     cost = _coerce_cumulative_field(data, "cumulative_cost_usd", numeric=True)
@@ -2765,11 +2790,9 @@ def _persist_native_cumulative_usage(
     cin = _coerce_cumulative_field(data, "cumulative_input_tokens", numeric=False)
     cout = _coerce_cumulative_field(data, "cumulative_output_tokens", numeric=False)
     ccache = _coerce_cumulative_field(data, "cumulative_cache_read_input_tokens", numeric=False)
-    if not apply_set_fields:
-        cin = cout = ccache = None
     subagent_costs = _subagent_costs_from_report(data)
     if cost is None and policy_cost is None and cin is None and cout is None:
-        return None
+        return None, False
 
     # Deliberately a FRESH read — never a caller-supplied row. This row is the
     # baseline for the monotonic clamps and the daily-rollup delta below, and
@@ -2778,6 +2801,17 @@ def _persist_native_cumulative_usage(
     # overwrite a concurrent report's growth with stale state.
     conv = conversation_store.get_conversation(session_id)
     current: dict[str, Any] = dict(conv.session_usage) if conv and conv.session_usage else {}
+    before = copy.deepcopy(current) if late_report or late_policy_report else None
+    if late_report and (
+        (cin is not None and cin < _stored_input_total(current))
+        or (cout is not None and cout < int(current.get("output_tokens", 0) or 0))
+        or (ccache is not None and ccache < int(current.get("cache_read_input_tokens", 0) or 0))
+    ):
+        # A late copy's totals are older than the stored ones. Totals that don't
+        # lower any stored one still apply, so a report numbered too high (the
+        # session's own token can post any number) can't freeze the token-priced
+        # cost; the next report in order SETs the totals again.
+        cin = cout = ccache = None
     # Native usage is cumulative (SET semantics), so the per-turn delta
     # for the daily rollup is new_total - old_total. Capture the old
     # cumulative + enforcement costs before the fields below overwrite them.
@@ -2790,7 +2824,7 @@ def _persist_native_cumulative_usage(
     # downward report a no-op, so the worst a forged post can do is leave the
     # figure unchanged. (See also the runner-token guard on cost_control.*
     # label writes — usage was the missing half.)
-    if not apply_set_fields:
+    if late_report:
         pass
     elif "cost_complete" in data:
         if type(data["cost_complete"]) is not bool:
@@ -2915,6 +2949,15 @@ def _persist_native_cumulative_usage(
     # can't reset it. While the reporter's own figure lags it (e.g. after a Claude
     # restart), display growth advances it, including on display-only reports.
     policy_report = current.get("native_policy_report")
+    if late_policy_report and policy_cost is not None:
+        # A newer enforcement report was applied, so this one never moves the
+        # marker. It can still raise the gate, so a report numbered too high can't
+        # hold the gate at an old figure while real costs grow; a lower one is
+        # dropped and the report counts as display-only.
+        if float(policy_cost) > old_policy_cost:
+            current["policy_cost_usd"] = float(policy_cost)
+            policy_report = None
+        policy_cost = None
     reported_policy_cost: float | None = None
     # A marker is stale once another writer (e.g. an older server) moved enforcement.
     if isinstance(policy_report, dict) and policy_report.get("enforced_usd") == current.get(
@@ -2950,16 +2993,19 @@ def _persist_native_cumulative_usage(
     # Non-negative by the monotonic clamp above; ``max(0.0, ...)`` keeps the
     # daily rollup from ever being clawed back even if that invariant changes.
     # One transaction for the usage and the daily rollup: one commit per report.
+    if before is not None and current == before:
+        return _priced_cost_for_display(current), False
     _set_usage_and_record_daily_cost(
         session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
     )
-    return _priced_cost_for_display(current)
+    return _priced_cost_for_display(current), True
 
 
-# Highest ``usage_seq`` applied from the current reporter, as compact JSON:
-# ``{"epoch": "<id>", "n": 7, "policy_n": 6}``. ``policy_n`` is the newest
-# report that carried ``policy_cost_usd``.
-_USAGE_SEQ_LABEL_KEY = "omnigent.usage_seq"
+def _stored_input_total(usage: Mapping[str, Any]) -> int:
+    """The stored cumulative input total, which includes cache reads."""
+    return int(usage.get("input_tokens", 0) or 0) + int(
+        usage.get("cache_read_input_tokens", 0) or 0
+    )
 
 
 @dataclass(frozen=True)
@@ -3088,13 +3134,16 @@ async def _persist_external_session_usage(
             code=ErrorCode.INVALID_INPUT,
         )
     # Reports are absolute snapshots, and a late copy (e.g. one retried on
-    # another transport) can arrive after a newer report. Its SET fields, the
-    # context labels and token totals, would regress the session, so they apply
-    # only from a newer report. Costs always apply: they are clamped monotonic,
-    # and the cost and context reports advance independently. A stale enforcement
-    # cost is dropped so it can't reset the policy-growth marker.
+    # another transport) can arrive after a newer report. Its context labels
+    # would regress the session, so they apply only from a newer report. Costs
+    # always apply: they are clamped monotonic, and the cost and context reports
+    # advance independently. Its enforcement cost and token totals apply only
+    # when they don't lower the stored ones (see
+    # :func:`_apply_native_cumulative_usage`): the session's own token can post
+    # any number, so a number too high must not freeze the budget gate.
     data: dict[str, Any] = body.data
     apply_set_fields = True
+    late_policy_report = False
     seq_label: str | None = None
     usage_seq = _usage_seq_from_report(data)
     if usage_seq is not None:
@@ -3110,15 +3159,17 @@ async def _persist_external_session_usage(
         policy_n = applied.policy_n if applied is not None else None
         if data.get("policy_cost_usd") is not None:
             if policy_n is not None and n <= policy_n:
-                data = {key: value for key, value in data.items() if key != "policy_cost_usd"}
+                late_policy_report = True
             else:
                 policy_n = n
         if not apply_set_fields:
+            # After a number posted too high, context tokens, context window and
+            # native_cost_complete hold until the reporter's next epoch. They are
+            # display-only: no policy reads them.
             raw_tokens = raw_window = None
-            # Only its costs still apply, so a late copy without one moves no total.
-            has_cumulative = any(
-                data.get(k) is not None for k in ("cumulative_cost_usd", "policy_cost_usd")
-            )
+        # Not compare-and-set: two of one reporter's reports in flight at once (one
+        # on HTTP, one on the tunnel) can write the older ``n`` last. That only
+        # lets one late copy apply as newer; the reporter's next report fixes it.
         next_label = json.dumps(
             {
                 "epoch": epoch,
@@ -3134,16 +3185,20 @@ async def _persist_external_session_usage(
     # from the Omnigent relay's per-response accumulation. Persist this session's
     # own cumulative usage (its priced own-cost return is unused — the badge shows
     # the subtree total computed below, not own cost).
-    await asyncio.to_thread(
+    _, usage_changed = await asyncio.to_thread(
         functools.partial(
-            _persist_native_cumulative_usage,
+            _apply_native_cumulative_usage,
             session_id,
             data,
             conversation_store,
-            apply_set_fields=apply_set_fields,
+            late_report=not apply_set_fields,
+            late_policy_report=late_policy_report,
         )
     )
-    # A late copy's token totals were not applied, so they are not reported again.
+    if not apply_set_fields:
+        # A late copy changed no context, so it publishes only if its usage moved.
+        has_cumulative = usage_changed
+    # Usage telemetry takes token totals only from reports in order.
     _n_in = body.data.get("cumulative_input_tokens") if apply_set_fields else None
     _n_out = body.data.get("cumulative_output_tokens") if apply_set_fields else None
     _n_cost = body.data.get("cumulative_cost_usd")
@@ -20197,6 +20252,7 @@ def _read_session_snapshot_inputs(
 
 __all__ = [
     "_accumulate_session_usage",
+    "_apply_native_cumulative_usage",
     "_archive_stop",
     "_best_effort_stop",
     "_bind_and_launch_managed_runner",

@@ -25,7 +25,10 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 )
 from omnigent.runtime import telemetry
 from omnigent.server.routes import runner_tunnel
+from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.telemetry.events import NativeSessionUsageEvent
+from omnigent.telemetry.request_headers import INSTALLATION_ID_HEADER
 from tests.budgets import budget
 from tests.server.helpers import create_test_agent
 
@@ -174,6 +177,116 @@ async def test_late_policy_cost_is_dropped(client: httpx.AsyncClient, db_uri: st
     assert _seq_label(db_uri, session_id) == {"epoch": _EPOCH, "n": 3, "policy_n": 2}
 
 
+async def test_late_policy_cost_still_raises_the_gate(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A late enforcement cost below the stored one is dropped; one above it applies."""
+    session_id = await _session(client)
+    await _post(client, session_id, _usage({"policy_cost_usd": 0.5}, n=2))
+
+    await _post(client, session_id, _usage({"policy_cost_usd": 0.8}, n=1))
+
+    assert _usage_of(db_uri, session_id)["policy_cost_usd"] == 0.8
+    assert _seq_label(db_uri, session_id) == {"epoch": _EPOCH, "n": 2, "policy_n": 2}
+
+
+async def test_report_numbered_too_high_cannot_freeze_the_budget_gate(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The session's own token can post any number; real costs after it still count."""
+    session_id = await _session(client)
+    await _post(client, session_id, _usage({"policy_cost_usd": 0.5}, n=1))
+    await _post(client, session_id, _usage({"policy_cost_usd": 0.5}, n=10**15))
+
+    await _post(client, session_id, _usage({"policy_cost_usd": 2.0}, n=2))
+    assert _usage_of(db_uri, session_id)["policy_cost_usd"] == 2.0
+    await _post(client, session_id, _usage({"policy_cost_usd": 3.0}, n=3))
+
+    assert _usage_of(db_uri, session_id)["policy_cost_usd"] == 3.0
+
+
+async def test_report_numbered_too_high_cannot_freeze_token_totals(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A token-priced harness's totals keep rising behind a forged number."""
+    session_id = await _session(client)
+    await _post(
+        client,
+        session_id,
+        _usage({"cumulative_input_tokens": 100, "cumulative_output_tokens": 10}, n=10**15),
+    )
+
+    await _post(
+        client,
+        session_id,
+        _usage({"cumulative_input_tokens": 300, "cumulative_output_tokens": 50}, n=2),
+    )
+    usage = _usage_of(db_uri, session_id)
+    assert (usage["input_tokens"], usage["output_tokens"]) == (300, 50)
+    # Late totals below the stored ones are still dropped.
+    await _post(
+        client,
+        session_id,
+        _usage({"cumulative_input_tokens": 400, "cumulative_output_tokens": 20}, n=3),
+    )
+
+    usage = _usage_of(db_uri, session_id)
+    assert (usage["input_tokens"], usage["output_tokens"]) == (300, 50)
+
+
+async def test_policy_cost_after_a_newer_token_report_still_applies(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Only a report carrying ``policy_cost_usd`` sets the enforcement position."""
+    session_id = await _session(client)
+    await _post(
+        client,
+        session_id,
+        _usage({"cumulative_input_tokens": 100, "cumulative_output_tokens": 10}, n=2),
+    )
+
+    await _post(client, session_id, _usage({"policy_cost_usd": 0.4}, n=1))
+
+    assert _usage_of(db_uri, session_id)["policy_cost_usd"] == 0.4
+    assert _seq_label(db_uri, session_id) == {"epoch": _EPOCH, "n": 2, "policy_n": 1}
+
+
+@pytest.mark.parametrize("key", ["omnigent.usage_seq", "OMNIGENT.Usage_Seq"])
+async def test_clients_cannot_write_the_usage_order_label(
+    client: httpx.AsyncClient, db_uri: str, key: str
+) -> None:
+    session_id = await _session(client)
+    await _post(client, session_id, _usage({"context_tokens": 500}, n=2))
+
+    resp = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {key: json.dumps({"epoch": _EPOCH, "n": 10**15, "policy_n": None})}},
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert _seq_label(db_uri, session_id) == {"epoch": _EPOCH, "n": 2, "policy_n": None}
+
+
+async def test_usage_order_label_is_dropped_on_create(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A /clear copies its source's labels; the new session starts unordered."""
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "labels": {"omnigent.usage_seq": '{"epoch":"e1","n":9,"policy_n":9}'},
+        },
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+
+    assert "omnigent.usage_seq" not in _conversation(db_uri, session_id).labels
+    await _post(client, session_id, _usage({"policy_cost_usd": 0.2}, n=1))
+    assert _usage_of(db_uri, session_id)["policy_cost_usd"] == 0.2
+
+
 async def test_new_reporter_epoch_starts_fresh(client: httpx.AsyncClient, db_uri: str) -> None:
     """A restarted runner numbers from 1 again under a new epoch."""
     session_id = await _session(client)
@@ -213,7 +326,9 @@ async def test_malformed_usage_seq_is_rejected(
     assert _context_tokens(db_uri, session_id) is None
 
 
-async def _connect(app: FastAPI) -> tuple[ApplicationCommunicator, EventReadyFrame]:
+async def _connect(
+    app: FastAPI, headers: list[tuple[bytes, bytes]] | None = None
+) -> tuple[ApplicationCommunicator, EventReadyFrame]:
     path = f"/v1/runners/{_RUNNER_ID}/tunnel"
     comm = ApplicationCommunicator(
         app,
@@ -224,7 +339,7 @@ async def _connect(app: FastAPI) -> tuple[ApplicationCommunicator, EventReadyFra
             "path": path,
             "raw_path": path.encode(),
             "query_string": b"",
-            "headers": [],
+            "headers": headers or [],
             "client": ("127.0.0.1", 50000),
             "server": ("testserver", 80),
             "subprotocols": [],
@@ -294,6 +409,34 @@ async def test_tunnel_usage_report_applies_like_http(
     assert _usage_of(db_uri, session_id).get("total_cost_usd") == expect_cost
     assert _context_tokens(db_uri, session_id) == expect_context
     assert _seq_label(db_uri, session_id)["n"] == 1
+
+
+async def test_tunnel_usage_telemetry_names_the_runner_machine(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tunnel handshake carries the installation header an HTTP post would."""
+    events: list[Any] = []
+    monkeypatch.setattr(orchestration, "_tel_emit", events.append)
+    installation_id = "6f1c1a52-3a4e-4c55-9d43-0b6f1e2a7c10"
+    session_id = await _session(client)
+    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, _RUNNER_ID)
+    comm, _ = await _connect(
+        app, [(INSTALLATION_ID_HEADER.lower().encode(), installation_id.encode())]
+    )
+    try:
+        ack = await _send_batch(
+            comm,
+            EventBatchFrame("b1", session_id, [_usage({"cumulative_cost_usd": 0.1}, n=1)]),
+        )
+    finally:
+        await _close(comm)
+
+    assert ack == EventAckFrame("b1", 1)
+    [event] = [e for e in events if isinstance(e, NativeSessionUsageEvent)]
+    assert event.host_installation_id == installation_id
 
 
 async def test_tunnel_report_for_a_session_moved_off_the_runner_is_refused(

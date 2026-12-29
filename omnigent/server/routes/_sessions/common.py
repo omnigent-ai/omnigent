@@ -335,6 +335,12 @@ _LAST_CONTEXT_TOKENS_LABEL_KEY: str = "omnigent.last_context_tokens"
 _LAST_CONTEXT_WINDOW_LABEL_KEY: str = "omnigent.last_context_window"
 
 
+# Highest ``usage_seq`` applied from the current usage reporter, as compact JSON:
+# ``{"epoch": "<id>", "n": 7, "policy_n": 6}``. ``policy_n`` is the newest
+# report that carried ``policy_cost_usd``. Server-owned: clients can't set it.
+_USAGE_SEQ_LABEL_KEY: str = "omnigent.usage_seq"
+
+
 _LAST_TASK_ERROR_AT_LABEL_KEY: str = "omnigent.last_task_error_at"
 
 

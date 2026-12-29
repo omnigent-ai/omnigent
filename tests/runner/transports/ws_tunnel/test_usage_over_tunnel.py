@@ -219,6 +219,25 @@ async def test_use_http_pins_the_session_and_never_surfaces_as_an_error() -> Non
     assert pins == 1
 
 
+async def test_use_http_pin_expires_so_a_live_gate_change_takes_effect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A gate turned off and on again gets the session back without a restart."""
+    monkeypatch.setattr(event_delivery, "_USAGE_HTTP_PIN_S", 0.05)
+    tunnel = _Tunnel()
+    tunnel.reply = lambda frame: EventAckFrame(frame.id, 0, USAGE_USE_HTTP_ERROR)
+    tunnel.ready()
+    async with tunnel.client() as client:
+        await _post(client, _REPORTS["cost"])
+        await asyncio.sleep(0.1)
+        tunnel.reply = lambda frame: EventAckFrame(frame.id, 1)
+        await _post(client, _REPORTS["context"])
+
+    assert len(tunnel.frames) == 2
+    assert len(tunnel.http_posts) == 1
+    assert client.usage_http_pins == 1
+
+
 async def test_unacknowledged_frame_falls_back_within_the_bound_then_stays_degraded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
