@@ -133,6 +133,7 @@ _ENV_AGENT_NAME = "HARNESS_CODEX_AGENT_NAME"
 _ENV_GATEWAY_BASE_URL = "HARNESS_CODEX_GATEWAY_BASE_URL"
 _ENV_GATEWAY_AUTH_COMMAND = "HARNESS_CODEX_GATEWAY_AUTH_COMMAND"
 _ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS = "HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS"
+_ENV_GATEWAY_AUTH_CONFIG = "HARNESS_CODEX_GATEWAY_AUTH_CONFIG"
 _ENV_SIGNER_PROVIDER = "HARNESS_CODEX_SIGNER_PROVIDER"
 _ENV_SIGNER_ENDPOINT = "HARNESS_CODEX_SIGNER_ENDPOINT"
 _ENV_MODEL_EGRESS = "HARNESS_CODEX_MODEL_EGRESS"
@@ -353,6 +354,11 @@ def _build_codex_executor() -> Executor:
     agent_name = agent_name_raw or None
     signer_launch_config = _resolve_signer_launch_config()
     route = _codex_route(os.environ)
+    auth_config = None
+    if route.gateway and (raw_auth_config := os.environ.get(_ENV_GATEWAY_AUTH_CONFIG)):
+        auth_config = json.loads(raw_auth_config)
+        if not isinstance(auth_config, dict):
+            raise ValueError("Codex gateway auth config must be a JSON object")
     return CodexExecutor(
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
         cwd=os.environ.get(_ENV_CWD) or os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or None,
@@ -385,6 +391,7 @@ def _build_codex_executor() -> Executor:
         gateway_auth_refresh_interval_ms=None
         if signer_launch_config is not None
         else os.environ.get(_ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS) or None,
+        gateway_auth_config=auth_config,
         retry_policy=_resolve_retry_policy(),
         bundle_dir=bundle_dir,
         agent_name=agent_name,

@@ -372,7 +372,7 @@ def _configure_brokered_codex_with_ucode(
 ) -> None:
     """Bind the supported Databricks Codex route to signer-only authority.
 
-    A spec without an active sandbox runs on the platform sandbox, and one
+    A spec without a sandbox setting runs on the platform sandbox, and one
     without a ``model_egress`` grant gets the provider's single model route.
     """
     import dataclasses
@@ -384,13 +384,8 @@ def _configure_brokered_codex_with_ucode(
     if os.environ.get("HARNESS_CODEX_GATEWAY_AUTH_COMMAND"):
         raise CodexSignerConfigurationError("auth_command")
     sandbox = spec.os_env.sandbox if spec.os_env is not None else None
-    if sandbox is None or sandbox.type == "none":
-        platform_sandbox = _default_sandbox_for_platform()
-        sandbox = (
-            dataclasses.replace(sandbox, type=platform_sandbox.type)
-            if sandbox is not None
-            else platform_sandbox
-        )
+    if sandbox is None:
+        sandbox = _default_sandbox_for_platform()
         if spec.os_env is None:
             # Worker only: a spec without os_env has no OS tools to contain.
             worker_os_env = OSEnvSpec(sandbox=sandbox)
@@ -407,6 +402,8 @@ def _configure_brokered_codex_with_ucode(
         else:
             # In place, so the session's OS tools share the worker's sandbox.
             spec.os_env.sandbox = sandbox
+    elif sandbox.type == "none":
+        raise HarnessConfigurationError("Signer-backed Codex requires an active sandbox.")
     if sandbox.egress_rules or sandbox.tcp_egress:
         raise CodexSignerConfigurationError("worker_egress")
     if not profile:
@@ -1607,6 +1604,76 @@ def _apply_harness_path_override(
         env[_harness_path_env_var(canonicalize_harness(harness) or harness)] = path
 
 
+def _configure_direct_databricks_codex(
+    env: dict[str, str], spec: AgentSpec, provider: ProviderEntry
+) -> None:
+    """Use the native Codex gateway route without a worker jail."""
+    if spec.model_egress is not None:
+        raise HarnessConfigurationError(
+            "model_egress requires a sandbox; remove it or choose an active sandbox."
+        )
+    if _codex_broker_gateway_enabled(spec):
+        raise HarnessConfigurationError(
+            "executor.config.broker_gateway requires an active sandbox."
+        )
+
+    from omnigent.harnesses.codex_native.app_server import _databricks_codex_gateway
+    from omnigent.inner.databricks_executor import _databricks_gateway_host
+
+    # The harness inherits the runner environment; stale broker settings must not
+    # turn an explicitly unjailed worker back into a signer-backed one.
+    for name in (
+        "HARNESS_CODEX_SIGNER_PROVIDER",
+        "HARNESS_CODEX_SIGNER_ENDPOINT",
+        "HARNESS_CODEX_MODEL_EGRESS",
+        "HARNESS_CODEX_BROKERED_GATEWAY",
+        "HARNESS_CODEX_MODEL_PROVIDER",
+        "HARNESS_CODEX_DATABRICKS_PROFILE",
+        "HARNESS_CODEX_GATEWAY_HOST",
+        "HARNESS_CODEX_GATEWAY_BASE_URL",
+        "HARNESS_CODEX_GATEWAY_AUTH_COMMAND",
+        "HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS",
+        "HARNESS_CODEX_GATEWAY_AUTH_CONFIG",
+    ):
+        if name in os.environ or name in env:
+            env[name] = ""
+    try:
+        configure_agent_harness_with_provider(env, provider, harness_type="codex")
+    except (OSError, ValueError):
+        env["HARNESS_CODEX_GATEWAY"] = "true"
+        if provider.profile:
+            env["HARNESS_CODEX_DATABRICKS_PROFILE"] = provider.profile
+    host = _databricks_gateway_host(provider.profile)
+    if not host:
+        for name in (
+            "HARNESS_CODEX_GATEWAY_HOST",
+            "HARNESS_CODEX_GATEWAY_BASE_URL",
+            "HARNESS_CODEX_GATEWAY_AUTH_COMMAND",
+            "HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS",
+        ):
+            if name in env:
+                env[name] = ""
+        return  # The executor reports a missing profile host.
+    host = host.rstrip("/")
+    base_url, auth_command, refresh_ms, auth_config = _databricks_codex_gateway(
+        host, provider.profile
+    )
+    env["HARNESS_CODEX_GATEWAY_HOST"] = host
+    env["HARNESS_CODEX_GATEWAY_BASE_URL"] = base_url
+    env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] = auth_command
+    refresh_key = "HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS"
+    if refresh_ms is not None:
+        env[refresh_key] = str(refresh_ms)
+    elif refresh_key in env:
+        env[refresh_key] = ""
+    if auth_config:
+        env["HARNESS_CODEX_GATEWAY_AUTH_CONFIG"] = json.dumps(auth_config)
+    if "HARNESS_CODEX_MODEL" not in env:
+        env["HARNESS_CODEX_MODEL"] = _resolve_catalog_default_model(
+            "databricks", "openai", context="Codex Databricks gateway"
+        )
+
+
 def _apply_codex_provider_env(
     env: dict[str, str],
     spec: AgentSpec,
@@ -1619,7 +1686,10 @@ def _apply_codex_provider_env(
     :param provider: The launch's resolved provider, or ``None`` when none resolved.
     """
     if provider is not None:
-        if provider.kind == DATABRICKS_KIND:
+        sandbox = spec.os_env.sandbox if spec.os_env is not None else None
+        if provider.kind == DATABRICKS_KIND and sandbox is not None and sandbox.type == "none":
+            _configure_direct_databricks_codex(env, spec, provider)
+        elif provider.kind == DATABRICKS_KIND:
             _configure_brokered_codex_with_ucode(env, spec, provider)
         else:
             configure_agent_harness_with_provider(env, provider, harness_type="codex")

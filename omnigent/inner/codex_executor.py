@@ -5448,6 +5448,7 @@ class CodexExecutor(Executor):
         base_url_override: str | None = None,
         gateway_auth_command: str | None = None,
         gateway_auth_refresh_interval_ms: str | None = None,
+        gateway_auth_config: Mapping[str, object] | None = None,
         enable_web_search: bool = True,
         disable_native_tools: bool = False,
         retry_policy: RetryPolicy | None = None,
@@ -5504,6 +5505,7 @@ class CodexExecutor(Executor):
         :param gateway_auth_refresh_interval_ms: Refresh cadence as a string,
             e.g. ``"900000"``. Set from
             ``HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS``.
+        :param gateway_auth_config: Structured gateway auth command and timeout, when present.
         :param enable_web_search: Leave Codex's built-in ``web_search`` tool
             enabled.  Set ``False`` to force the model to use only
             Omnigent-bridged tools.
@@ -5722,6 +5724,7 @@ class CodexExecutor(Executor):
                     base_url=base_url,
                     auth_command=auth_command,
                     auth_refresh_interval_ms=self._gateway_auth_refresh_interval_ms,
+                    auth_config=gateway_auth_config,
                 )
             )
         if not enable_web_search and signer_launch_config is None:
