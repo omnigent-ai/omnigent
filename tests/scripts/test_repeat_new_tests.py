@@ -1,3 +1,5 @@
+"""The check that repeats new and changed tests in a pull request."""
+
 from __future__ import annotations
 
 import importlib
@@ -8,21 +10,29 @@ import pytest
 
 _SCRIPTS = Path(__file__).resolve().parents[2] / ".github/scripts/ci"
 
-_BEFORE = """
+_BEFORE = """import pytest
+
 def test_untouched():
     assert False
+
+@pytest.mark.parametrize("value", [1])
+def test_new_case(value):
+    assert value == 1
+
+def test_removed_setup():
+    value = 1
+    value = 2
+    assert value == 1
 """
 _AFTER = (
-    _BEFORE
+    _BEFORE.replace("[1]", "[1, 2]").replace("    value = 2\n", "")
     + """
-def test_broken():
-    assert False
-
 class Helper:
     def test_connection(self):
         pass
 
 class TestAdded:
+    @pytest.mark.flaky(reruns=2)
     def test_flaky(self):
         from pathlib import Path
         marker = Path("marker")
@@ -53,11 +63,12 @@ def test_warns_about_new_tests_that_fail_when_repeated(
 
     script.main()
 
-    warnings = [line for line in capsys.readouterr().out.splitlines() if "::warning" in line]
+    output = capsys.readouterr().out.splitlines()
     path = "tests/unit/test_sample.py"
-    assert warnings == [
-        f"::warning file={path},line=13,title=Possibly flaky test::"
+    assert output == [
+        "Repeated 3 tests 3-3 times.",
+        f"::warning file={path},line=20,title=Possibly flaky test::"
         f"{path}::TestAdded::test_flaky failed 2 of 3 repeats: AssertionError: second run",
-        f"::warning file={path},line=5,title=Possibly flaky test::"
-        f"{path}::test_broken failed 3 of 3 repeats: assert False",
+        f"::warning file={path},line=7,title=Possibly flaky test::"
+        f"{path}::test_new_case[2] failed 3 of 3 repeats: assert 2 == 1",
     ]

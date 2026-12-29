@@ -115,6 +115,7 @@
     "reopen-notice.yml",
     "reopen-pr-test.yml",
     "reopen-pr.yml",
+    "repeat-new-tests.yml",
     "rerun-ci.yml",
     "rerun-security-gate-run.yml",
     "rerun-security-gate.yml",

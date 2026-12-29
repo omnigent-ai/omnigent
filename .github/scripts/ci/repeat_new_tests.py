@@ -21,43 +21,35 @@ BUDGET_SECONDS = 300
 OTHER_SUITES = ("e2e", "e2e_ui", "browser_ui", "e2e_live", "integration", "codex_parity")
 
 
+def git(*arguments: str) -> str:
+    return subprocess.run(["git", *arguments], check=True, capture_output=True, text=True).stdout
+
+
+def find_tests(scope: ast.Module | ast.ClassDef, prefix: str) -> dict[str, tuple[int, str]]:
+    """Map each test's node ID to its line number and source."""
+    tests = {}
+    for node in scope.body:
+        name = getattr(node, "name", "")
+        if isinstance(node, ast.ClassDef):
+            if name.startswith("Test") or "TestCase" in " ".join(map(ast.unparse, node.bases)):
+                tests |= find_tests(node, f"{prefix}::{name}")
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and name.startswith("test"):
+            tests[f"{prefix}::{name}"] = (node.lineno, ast.unparse(node))
+    return tests
+
+
 def changed_tests(base: str) -> dict[str, int]:
     """Map the node ID of each added or edited test to its line number."""
-    diff = subprocess.run(
-        ["git", "diff", "-U0", "--no-ext-diff", base, "HEAD", "--", ":(glob)tests/**/test_*.py"]
-        + [f":!tests/{suite}" for suite in OTHER_SUITES],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
+    suites = [f":!tests/{suite}" for suite in OTHER_SUITES]
+    changed = ["diff", "--name-status", "--no-renames", "--diff-filter=AM", base, "HEAD", "--"]
     tests = {}
-    for section in diff.split("\ndiff --git "):
-        path = re.search(r"^\+\+\+ b/(.+?)\t?$", section, re.M)
-        if path is None:
-            continue
-        changed = set()
-        for start, count in re.findall(r"^@@ \S+ \+(\d+),?(\d*) @@", section, re.M):
-            changed.update(range(int(start), int(start) + int(count or 1)))
-        module = ast.parse(Path(path[1]).read_text())
-        classes = [
-            node
-            for node in module.body
-            if isinstance(node, ast.ClassDef)
-            and (
-                node.name.startswith("Test")
-                or "TestCase" in " ".join(map(ast.unparse, node.bases))
-            )
-        ]
-        for scope in [module, *classes]:
-            prefix = f"{path[1]}::" + (f"{scope.name}::" if scope in classes else "")
-            for node in scope.body:
-                if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                    continue
-                first = min(part.lineno for part in [node, *node.decorator_list])
-                if node.name.startswith("test") and changed.intersection(
-                    range(first, node.end_lineno + 1)
-                ):
-                    tests[prefix + node.name] = node.lineno
+    for entry in git(*changed, ":(glob)tests/**/test_*.py", *suites).splitlines():
+        status, path = entry.split("\t")
+        source = git("show", f"{base}:{path}") if status == "M" else ""
+        before = find_tests(ast.parse(source), path)
+        for test, (line, body) in find_tests(ast.parse(Path(path).read_text()), path).items():
+            if test not in before or before[test][1] != body:
+                tests[test] = line
     return tests
 
 
@@ -66,7 +58,14 @@ def run_once(tests: list[str], log: Path, deadline: float) -> None:
     if remaining <= 0:
         return
     command = [sys.executable, "-m", "pytest", *tests, "-v", "--tb=no", "-rfE"]
-    command += ["-m", "not databricks", "--reruns=0", "--timeout=120", "--timeout-method=signal"]
+    command += [
+        "-m",
+        "not databricks",
+        "-p",
+        "no:rerunfailures",
+        "--timeout=120",
+        "--timeout-method=signal",
+    ]
     with log.open("w") as output, contextlib.suppress(subprocess.TimeoutExpired):
         subprocess.run(
             command,
@@ -100,6 +99,8 @@ def main() -> None:
             ran.update({case for case, _ in results})
             failed.update({case for case, result in results if result != "PASSED"})
             reasons.update(re.findall(r"^(?:FAILED|ERROR) (tests/.+?) - (.+)$", text, re.M))
+        if not ran:
+            print(logs[0].read_text(errors="replace"))
     counts = ran.values()
     print(f"Repeated {len(tests)} tests {min(counts, default=0)}-{max(counts, default=0)} times.")
     for case, count in sorted(failed.items()):
