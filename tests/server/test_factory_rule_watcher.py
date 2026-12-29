@@ -22,13 +22,14 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionAccountRef,
     ConnectionRule,
     ConnectionRuleStore,
+    connection_owner,
 )
 from omnigent.factory.beta.rule_watcher import rule_id, rule_payload, rule_target, save_rule
 from omnigent.factory.beta.slack_manager import watcher_configuration
 from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS, watcher_target
 from omnigent.factory.session_messaging import forwarding_destination
 from omnigent.factory.slack_trigger import ManagerPlacement
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -198,6 +199,20 @@ async def test_a_client_sent_site_url_is_never_stored(make: Any, provider: str) 
         refusal = f"This server can't run this {definition.name} watcher."
         assert (response.status_code, response.json()["error"]["message"]) == (409, refusal)
         assert (rules, app.state.scheduled_task_store.list()) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_a_single_user_servers_rule_is_saved_under_its_local_owner(make: Any) -> None:
+    """An ownerless project's rule belongs to the local user, the owner disclosure reads."""
+    app, client, project, _ = await make(
+        "factory", opted_in=True, executor={"config": {"harness": "claude-native"}}
+    )
+    response = await client.post(_rules(project), json=_body())
+    assert response.status_code == 200, response.text
+    record = app.state.factory.project(project)
+    rule = ConnectionRuleStore(app.state.factory.beta).get(project, response.json()["id"])
+    assert record.user_id is None and connection_owner(record) == RESERVED_USER_LOCAL
+    assert (rule.account_ref.principal_user_id, rule.created_by) == (RESERVED_USER_LOCAL,) * 2
 
 
 @pytest.mark.asyncio

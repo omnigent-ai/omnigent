@@ -19,6 +19,7 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRule,
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
+    connection_owner,
     source_scope_key,
 )
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
@@ -62,7 +63,6 @@ from omnigent.factory.managed_tasks import LIVE_RULE_PROVIDERS, PROVIDERS, Conne
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
-from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
 from omnigent.server.scheduled.fire import check_continued_session
 from omnigent.stores.permission_store import PermissionStore
@@ -245,8 +245,11 @@ def _new_rule(caller: BetaCaller, body: RuleBody, now: int) -> ConnectionRule:
             "Give the source's instance and stable id", code=ErrorCode.INVALID_INPUT
         )
     settings = {"allow_lead_reply": body.allow_lead_reply, "ask_ticket_link": body.ask_ticket_link}
-    # A single-user server's project has no owner; its local principal owns the watcher.
-    owner = caller.project.user_id or RESERVED_USER_LOCAL
+    # The owner disclosure checks the rule's principal against.
+    owner = connection_owner(caller.project)
+    if owner is None:
+        # An ownerless project on a multi-user server, which the owner gate already refuses.
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     return ConnectionRule(
         id=rule_id(caller.project.id, body.provider_instance, scope_key),
         project_id=caller.project.id,
