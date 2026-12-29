@@ -2222,11 +2222,12 @@ async def forward_claude_transcript_to_session(
                     )
                 loop_failures = 0
             try:
+                loop_delay_s = _loop_retry_delay_s(poll_interval_s, loop_failures)
                 if loop_failures or item_retries.draining or rate_limit_gate.remaining_s():
-                    await asyncio.sleep(_loop_retry_delay_s(poll_interval_s, loop_failures))
+                    await asyncio.sleep(loop_delay_s)
                 else:
                     await _sleep_until_changed(
-                        bridge_dir, transcript_path, watched_signature, poll_interval_s
+                        bridge_dir, transcript_path, watched_signature, loop_delay_s
                     )
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
