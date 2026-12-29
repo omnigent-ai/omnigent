@@ -4424,7 +4424,7 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
     source_uuid = "11111111-1111-1111-1111-111111111111"
     # The runner verifies the fork source with the server before cloning, and looks the
-    # transcript up only in the source workspace's project dir (SEC-42537).
+    # transcript up only in the source workspace's project dir.
     source_id = "0123456789abcdef0123456789abcdef"
     source_workspace = (tmp_path / "old-workspace").resolve()
     workspace = tmp_path / "chosen-workspace"

@@ -13013,12 +13013,6 @@ def _reject_server_reserved_label_seed(
             f"{MANAGED_SANDBOX_LABEL_NAMESPACE}* namespace and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
-    # The codex side-chat child's thread id is what the follow-up path drives
-    # ``turn/start`` on (via the parent's bridge). It is written by the server at
-    # sub-agent registration; a client seed would let a caller repoint a child at
-    # an arbitrary Codex thread on the parent's app-server (the parent's own main
-    # thread, a sibling fork) and inject a turn into it — a turn-injection escape
-    # of the per-conversation boundary. Reserve it so only server internals set it.
     fork_label_keys = [
         key for key in labels if key == "omnigent.fork" or key.startswith("omnigent.fork.")
     ]
@@ -13027,15 +13021,19 @@ def _reject_server_reserved_label_seed(
             "Fork provenance labels (omnigent.fork.*) are server-owned",
             code=ErrorCode.INVALID_INPUT,
         )
-    # A fork keeps these labels and its GET returns them, so native /clear and
-    # `omnigent session import` (from hosts of any version) send them on create.
-    # Dropping them there keeps provenance server-owned without breaking those
-    # creates. carry_history is kept only when the create seeds initial_items,
-    # where it rebuilds from the session's own items.
+    # Native /clear and `omnigent session import` send a fork's labels on create,
+    # so drop them there instead of rejecting. carry_history stays only when the
+    # create seeds initial_items, which rebuilds from the session's own items.
     for key in fork_label_keys:
         if key == "omnigent.fork.carry_history" and seeds_initial_items:
             continue
         del labels[key]
+    # The codex side-chat child's thread id is what the follow-up path drives
+    # ``turn/start`` on (via the parent's bridge). It is written by the server at
+    # sub-agent registration; a client seed would let a caller repoint a child at
+    # an arbitrary Codex thread on the parent's app-server (the parent's own main
+    # thread, a sibling fork) and inject a turn into it — a turn-injection escape
+    # of the per-conversation boundary. Reserve it so only server internals set it.
     if _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY in labels:
         raise OmnigentError(
             f"label {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY!r} is server-internal "

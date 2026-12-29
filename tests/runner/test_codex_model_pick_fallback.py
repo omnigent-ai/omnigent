@@ -222,7 +222,7 @@ async def codex_launch_harness(
 
     def request(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
-            # The runner verifies a fork source before cloning it (SEC-42537).
+            # The runner verifies a fork source before cloning it.
             labels = snapshot.get("labels") or {}
             source_id = labels.get("omnigent.fork.source_id")
             if source_id and request.url.path == f"/v1/sessions/{source_id}":

@@ -1231,7 +1231,7 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
             :returns: HTTP 200 response with fork labels.
             """
             del timeout
-            # The runner verifies the fork source before cloning (SEC-42537).
+            # The runner verifies the fork source before cloning.
             if url == f"/v1/sessions/{source_id}":
                 return httpx.Response(
                     200,
@@ -1551,7 +1551,7 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
                     },
                     request=httpx.Request("GET", url),
                 )
-            # The runner verifies the fork source before cloning (SEC-42537).
+            # The runner verifies the fork source before cloning.
             if url == f"/v1/sessions/{source_id}":
                 return httpx.Response(
                     200,

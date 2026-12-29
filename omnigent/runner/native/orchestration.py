@@ -2061,8 +2061,6 @@ async def _verify_fork_provenance(
 ) -> tuple[bool, str | None]:
     """Confirm with the server that *fork_source_id* owns *fork_source_external_id*.
 
-    Hardening for SEC-42537.
-
     Returns ``(ok, source_workspace)``. Fails closed: without a server client, a source
     id, or a matching server-side source, callers must not clone local state. Transient
     server failures are retried; a source still bound to the id its import supplied
@@ -2130,10 +2128,8 @@ async def _verify_fork_provenance(
     if payload.get("external_session_id") != fork_source_external_id:
         return _refuse(f"source {fork_source_id} external_session_id mismatch")
     labels = payload.get("labels")
-    # An import through /v1/imports binds the client's own id (recorded in
-    # IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY), and the binding is write-once, so
-    # it never changes. An import without that label was bound later by its
-    # first native launch, as any other session is.
+    # Only a source bound by its own native launch is accepted; an import's id is
+    # recorded in IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY.
     if isinstance(labels, dict) and IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY in labels:
         return _refuse(f"source {fork_source_id} is bound to a client-written import id")
     raw_ws = payload.get("workspace")
@@ -4622,7 +4618,7 @@ async def _auto_create_hermes_terminal(
     _hermes_home_path = read_hermes_home(bridge_dir)
     # Fork with history: clone the source Hermes session's state.db into the
     # new session's HERMES_HOME once while external_session_id is unset and
-    # server provenance is confirmed (SEC-42537 / SEC-38823).
+    # the server has confirmed the fork source.
     if (
         launch_config.external_session_id is None
         and launch_config.fork_carry_history
@@ -4705,11 +4701,8 @@ async def _auto_create_hermes_terminal(
         and launch_config.fork_carry_history
         and launch_config.fork_source_external_id
     ):
-        # A relaunch of a fork resumes the clone already in this HERMES_HOME;
-        # without --resume the session would start empty. The resumed session
-        # started before this launch, so the forwarder's discovery would never
-        # bind it: seed the cursor with its id, as the clone path does. Resume
-        # only when this HERMES_HOME still has the session (a wiped temp dir does not).
+        # A fork relaunch resumes the clone still in this HERMES_HOME, if any, and
+        # seeds the cursor with its id: discovery skips a session started earlier.
         _resume_db = _hermes_home_path / "state.db" if _hermes_home_path else None
         # An unreadable store raises here rather than reading as "missing", so a
         # transient SQLite error cannot relaunch the fork as a fresh session.
@@ -11262,9 +11255,8 @@ async def _auto_create_claude_terminal(
                 exc_info=True,
             )
     elif session_external_id is None and fork_source_external_id is not None:
-        # Forked clone with no native session yet: confirm server provenance
-        # before cloning the source's local Claude transcript, and scope lookup
-        # to the source session's workspace project dir (SEC-42537).
+        # Forked clone with no native session yet: confirm the fork source with the
+        # server before cloning its Claude transcript from its workspace project dir.
         from omnigent.harnesses.claude_native.main import (
             _clone_claude_transcript,
             _SideChatCloneBoundary,
