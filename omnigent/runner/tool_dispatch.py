@@ -2289,8 +2289,9 @@ async def _execute_session_message(
             result = json.loads(output)
         except ValueError:
             result = None
-        # Only an acknowledged message tracks a turn: an unconfirmed one may start none.
-        if isinstance(result, dict) and "delivery" not in result:
+        # Only an acknowledged message tracks a turn: an unconfirmed one may start none, and
+        # a rejected one was taken by a launch that failed.
+        if isinstance(result, dict) and "delivery" not in result and not result.get("rejected"):
             await _track_message_turn(
                 child_id, hold, server_client=server_client, conversation_id=conversation_id
             )

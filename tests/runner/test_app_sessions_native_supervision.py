@@ -1582,8 +1582,8 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         self.sessions: dict[str, dict[str, Any]] = {}
         # When set, the next message is rate limited once before it is queued.
         self.throttle_next = False
-        # When set, the next message gets an answer that confirms nothing.
-        self.unconfirm_next = False
+        # When set, the next message gets this answer instead of a plain queued one.
+        self.next_answer: dict[str, Any] | None = None
 
     async def get(self, url: str, **kwargs: Any) -> Any:
         """Serve a known session's snapshot, else answer like the base.
@@ -1609,9 +1609,9 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
                 self.throttle_next = False
                 request = httpx.Request("POST", f"http://server{url}")
                 return httpx.Response(429, headers={"Retry-After": "1"}, request=request)
-            if self.unconfirm_next:
-                self.unconfirm_next = False
-                return httpx.Response(202, json={})
+            if self.next_answer is not None:
+                answer, self.next_answer = self.next_answer, None
+                return httpx.Response(202, json=answer)
             release, refused = self.refuse_after or self.accept_after, self.refuse_after
             self.refuse_after = self.accept_after = None
             if release is not None:
@@ -1676,11 +1676,14 @@ class _ChildTurnHarnessClient(_BlockingHarnessClient):
         "message-turn-ends-before-registering",
         "repeat-report-during-message",
         "running-before-repeat-report",
+        "repeated-report-two-messages",
+        "repeated-report-live-dispatch",
         "message-turn-ends-unidentified",
         "message-beside-refused-message",
         "send-beside-refused-message",
         "refused-message",
         "unconfirmed-message",
+        "rejected-message",
     ],
 )
 async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
@@ -1702,11 +1705,13 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     live dispatch joins it. A turn that ends before the accepted message registers
     reaches the parent once, as the message's reply, and leaves no running dispatch;
     a repeat of the delivered turn's report during the send is never taken as that
-    reply. A message during which a report arrives that it doesn't keep is not tracked,
-    as on main: the running turn ending, which may have taken the message, or a native
-    report naming no response id, which can't be told from a repeat. A refused message
-    changes nothing, beside another message or ``sys_session_send`` or alone, and a
-    report it held stays dropped; an unconfirmed one tracks no turn.
+    reply, nor is a repeat of the new turn's own report, beside a second message or once
+    delivered to a live dispatch. A message during which a report arrives that it doesn't
+    keep is not tracked, as on main: the running turn ending, which may have taken the
+    message, or a native report naming no response id, which can't be told from a repeat.
+    A refused message changes nothing, beside another message or ``sys_session_send`` or
+    alone, and a report it held stays dropped; an unconfirmed or rejected one tracks no
+    turn.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
@@ -1879,18 +1884,35 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     held_release.set()
                     assert (await held_send)["delivery"] == "refused"
                     assert server_client.patched == []
-                if followup == "unconfirmed-message":
-                    # A message whose delivery is unconfirmed may start no turn: none is tracked.
-                    server_client.unconfirm_next = True
-                    assert (await send_message(first_child_id, "Maybe."))["delivery"] == (
-                        "unconfirmed"
-                    )
+                if followup in ("unconfirmed-message", "rejected-message"):
+                    # A message whose delivery is unconfirmed may start no turn, and a rejected
+                    # one went to a launch that failed, its failure report lost: neither is
+                    # tracked.
+                    rejected = {"queued": True, "item_id": "item_1", "rejected": True}
+                    first = subagent_work.get_subagent_work(first_child_id)
+                    server_client.next_answer = rejected if followup == "rejected-message" else {}
+                    answer = await send_message(first_child_id, "Maybe.")
+                    assert answer.get("delivery", answer.get("rejected")) in ("unconfirmed", True)
+                    assert subagent_work.get_subagent_work(first_child_id) is first
                     assert server_client.patched == []
-                repeats = ("repeat-report-during-message", "running-before-repeat-report")
+                twice = ("repeated-report-two-messages", "repeated-report-live-dispatch")
+                repeats = ("repeat-report-during-message", "running-before-repeat-report", *twice)
                 unnamed = "message-turn-ends-unidentified"
                 if followup in ("message-turn-ends-before-registering", unnamed, *repeats):
+                    if followup == "repeated-report-live-dispatch":
+                        # As a sys_session_send leaves a dispatch, which the message joins.
+                        subagent_work.register_subagent_work(
+                            parent_session_id=parent_id,
+                            child_session_id=first_child_id,
+                            agent="codex",
+                            title="initial",
+                        ).status = "running"
                     # The message's turn runs and ends before the message is accepted.
                     held_send = await hold_next_message(refuse=False)
+                    if followup == "repeated-report-two-messages":
+                        # A second message to the child waits beside the first.
+                        server_client.message_held.clear()
+                        beside_send = await hold_next_message(refuse=False)
                     if followup in repeats:
                         # The delivered turn's report is repeated, as a retry would, before
                         # or after the message's native turn starts.
@@ -1901,9 +1923,11 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         await post_child_status({"status": "running", **turn})
                         if followup == "running-before-repeat-report":
                             await post_child_status({**previous, "response_id": "codex_turn_1"})
-                        await post_child_status(
-                            {"status": "idle", "output": "SECOND_DONE", **turn}
-                        )
+                        done = {"status": "idle", "output": "SECOND_DONE", **turn}
+                        await post_child_status(done)
+                        if followup in twice:
+                            # The new turn's own report is repeated, as a retry would.
+                            await post_child_status(done)
                     elif followup == unnamed:
                         # The message's native turn names no response id, so its dropped
                         # report can't be told from a repeat: the message tracks nothing.
@@ -1932,9 +1956,12 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                             return {"type": "session.status", "status": "idle"} in child_events
 
                         await poll_until_async(child_turn_ended, timeout_s=5.0)
-                    assert not server_client.wake_seen.is_set()
+                    if followup != "repeated-report-live-dispatch":
+                        assert not server_client.wake_seen.is_set()
                     held_release.set()
                     assert await held_send == {"queued": True}
+                    if followup == "repeated-report-two-messages":
+                        assert await beside_send == {"queued": True}
                     targets.remove(first_child_id)
                 for target in targets:
                     assert await send_message(target, "Continue.") == {"queued": True}
@@ -1958,6 +1985,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                 "message-turn-ends-before-registering",
                 "repeat-report-during-message",
                 "running-before-repeat-report",
+                "repeated-report-two-messages",
+                "repeated-report-live-dispatch",
                 "message-turn-ends-unidentified",
             ):
                 second_resp = await client.post(
@@ -2010,6 +2039,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
         "message-to-undelivered-child",
         "message-to-waiting-child",
         "running-turn-ends-during-message",
+        "repeated-report-live-dispatch",
         "message-turn-ends-unidentified",
     )
     params = None if followup == "send-beside-refused-message" else {"include_usage": "false"}

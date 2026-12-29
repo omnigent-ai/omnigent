@@ -444,25 +444,32 @@ def hold_turn_report(
     Keep a report the registry dropped for the first message send that saw its turn begin.
 
     A report of any other turn stays dropped, as a repeat of one already delivered is, and
-    a delivered one stays delivered. Each send that doesn't keep the report is marked.
+    a delivered one stays delivered. Each send that doesn't keep the report is marked, and
+    a turn kept or delivered leaves every other send, so its repeat stays dropped.
     """
-    kept = False
+    holds = _message_send_holds.get(child_session_id, ())
     dropped = not ack.delivered_now and ack.reason in (
         _SUBAGENT_DELIVERY_UNTRACKED,
         _SUBAGENT_DELIVERY_ALREADY_DELIVERED,
     )
-    for hold in _message_send_holds.get(child_session_id, ()):
-        # ``failed`` outranks a held ``completed``, as on a live entry.
-        if (
-            dropped
-            and not kept
+    # ``failed`` outranks a held ``completed``, as on a live entry.
+    keeper = next(
+        (
+            hold
+            for hold in holds
+            if dropped
             and turn in hold.turns
             and (hold.replay is None or (hold.status == "completed" and status == "failed"))
-        ):
-            hold.status, hold.replay = status, replay
-            kept = True
-        else:
+        ),
+        None,
+    )
+    if keeper is not None:
+        keeper.status, keeper.replay = status, replay
+    for hold in holds:
+        if hold is not keeper:
             hold.unkept_report = True
+            if turn is not None and (keeper is not None or ack.delivered_now):
+                hold.turns.discard(turn)
 
 
 def register_subagent_work(
