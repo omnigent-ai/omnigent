@@ -13,6 +13,7 @@ import pytest
 
 from omnigent.runner.transports.ws_tunnel.frames import (
     EVENT_INGEST_CAPABILITY,
+    EVENT_USAGE_SEQ_CAPABILITY,
     EventAckFrame,
     EventBatchFrame,
     EventReadyFrame,
@@ -60,6 +61,37 @@ def test_event_ingest_frames_round_trip() -> None:
     ack = EventAckFrame(id="batch-1", applied=0, error="busy", retryable=True)
     for frame in (ready, batch, ack, EventAckFrame(id="batch-1", applied=1)):
         assert decode_frame(encode_frame(frame)) == frame
+
+
+def test_ready_capabilities_and_batch_trace_context_round_trip() -> None:
+    ready = EventReadyFrame(capabilities=(EVENT_USAGE_SEQ_CAPABILITY,))
+    batch = EventBatchFrame(
+        id="batch-1",
+        session_id="session-1",
+        events=[{"type": "external_session_usage", "data": {"context_tokens": 1}}],
+        trace_context={"traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"},
+    )
+    for frame in (ready, batch):
+        assert decode_frame(encode_frame(frame)) == frame
+
+
+def test_optional_event_fields_are_omitted_when_unset() -> None:
+    """Frames without the new fields encode exactly as before."""
+    assert json.loads(encode_frame(EventReadyFrame())) == {"kind": "event.ready"}
+    encoded = json.loads(
+        encode_frame(EventBatchFrame(id="b", session_id="s", events=[{"type": "x"}]))
+    )
+    assert set(encoded) == {"kind", "id", "session_id", "events"}
+
+
+@pytest.mark.parametrize(
+    "capabilities", ["session-usage-seq-v1", {"a": 1}, None, 7, ["ok", 3, None]]
+)
+def test_malformed_ready_capabilities_decode_as_no_features(capabilities: object) -> None:
+    """An advisory list never drops the tunnel's event ingestion."""
+    frame = decode_frame(json.dumps({"kind": "event.ready", "capabilities": capabilities}))
+    assert isinstance(frame, EventReadyFrame)
+    assert frame.capabilities == (("ok",) if isinstance(capabilities, list) else ())
 
 
 @pytest.mark.parametrize(

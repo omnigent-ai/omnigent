@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import unquote, urlsplit
@@ -17,6 +17,7 @@ from websockets.exceptions import ConnectionClosed
 
 from omnigent.errors import ErrorCode
 from omnigent.runner.transports.ws_tunnel.frames import (
+    EVENT_USAGE_SEQ_CAPABILITY,
     EventAckFrame,
     EventBatchFrame,
     encode_frame,
@@ -27,6 +28,12 @@ _EVENTS_PATH = re.compile(r"/v1/sessions/([^/]+)/events$")
 _MAX_EVENTS = 32
 _MAX_BATCH_BYTES = 256 * 1024
 _MAX_PENDING_BATCHES = 34  # Two active workers plus 32 queued batches.
+_USAGE_TYPE = "external_session_usage"
+# A usage report not acknowledged within this bound goes over HTTP instead, so
+# the cost a budget check reads lags HTTP delivery by at most this much.
+_USAGE_TUNNEL_TIMEOUT_S = 2.0
+# Acknowledgement error telling the runner to post this session's usage over HTTP.
+USAGE_USE_HTTP_ERROR = "use_http"
 
 
 class TunnelIngestUnsupported(Exception):
@@ -42,6 +49,8 @@ class _QueuedEvents:
     result: asyncio.Future[EventAckFrame]
     lock: asyncio.Lock
     applied: int = 0
+    pass_through: bool = False
+    trace_context: dict[str, str] | None = None
 
 
 class RunnerEventDispatcher:
@@ -56,6 +65,8 @@ class RunnerEventDispatcher:
         self._state = "disconnected"
         self._state_changed = asyncio.Event()
         self._ever_ready = False
+        self._capabilities: frozenset[str] = frozenset()
+        self._generation = 0
         self._send: Callable[[str], Awaitable[None]] | None = None
         self._pending: dict[str, asyncio.Future[EventAckFrame]] = {}
         self._queue: asyncio.Queue[_QueuedEvents] = asyncio.Queue(maxsize=_MAX_PENDING_BATCHES)
@@ -71,6 +82,20 @@ class RunnerEventDispatcher:
     def has_pending(self) -> bool:
         """Keep the runner alive while durable source events await an ACK."""
         return self._outstanding > 0
+
+    @property
+    def is_ready(self) -> bool:
+        """Whether the current tunnel generation accepts events right now."""
+        return self._state == "ready"
+
+    @property
+    def generation(self) -> int:
+        """Count of ready tunnel generations, which changes on each event.ready."""
+        return self._generation
+
+    def supports(self, capability: str) -> bool:
+        """Whether the ready tunnel generation advertised *capability*."""
+        return self._state == "ready" and capability in self._capabilities
 
     @property
     def last_dispatch_at(self) -> float | None:
@@ -124,10 +149,14 @@ class RunnerEventDispatcher:
             return True
         return await self._mode(initial_fallback=True)
 
-    def ready(self, send: Callable[[str], Awaitable[None]]) -> None:
+    def ready(
+        self, send: Callable[[str], Awaitable[None]], capabilities: Iterable[str] = ()
+    ) -> None:
         """Enable delivery only after the current tunnel receives event.ready."""
         self._send = send
         self._ever_ready = True
+        self._capabilities = frozenset(capabilities)
+        self._generation += 1
         self._set_state("ready")
 
     def disconnected(self) -> None:
@@ -145,8 +174,20 @@ class RunnerEventDispatcher:
         if future is not None and not future.done():
             future.set_result(ack)
 
-    async def submit(self, session_id: str, events: list[dict[str, Any]]) -> EventAckFrame:
-        """Backpressure the producer until its ordered batch is acknowledged."""
+    async def submit(
+        self,
+        session_id: str,
+        events: list[dict[str, Any]],
+        *,
+        pass_through: bool = False,
+        trace_context: dict[str, str] | None = None,
+    ) -> EventAckFrame:
+        """Backpressure the producer until its ordered batch is acknowledged.
+
+        With *pass_through*, the first acknowledgement is returned as is and a
+        tunnel that is not ready or drops raises, so the caller can use HTTP
+        instead of waiting for a retry.
+        """
         if not self._workers:
             self._workers = [
                 asyncio.create_task(self._worker(), name=f"runner-event-worker-{i}")
@@ -164,7 +205,16 @@ class RunnerEventDispatcher:
             owns_lock = True
             await self._capacity.acquire()
             owns_capacity = True
-            self._queue.put_nowait(_QueuedEvents(session_id, events, result, lock))
+            self._queue.put_nowait(
+                _QueuedEvents(
+                    session_id,
+                    events,
+                    result,
+                    lock,
+                    pass_through=pass_through,
+                    trace_context=trace_context,
+                )
+            )
             owns_lock = False
             owns_capacity = False
             return await result
@@ -186,7 +236,12 @@ class RunnerEventDispatcher:
                 if result.cancelled():
                     continue
                 delivery = asyncio.create_task(
-                    self._deliver(batch.session_id, batch.events[batch.applied :])
+                    self._deliver(
+                        batch.session_id,
+                        batch.events[batch.applied :],
+                        pass_through=batch.pass_through,
+                        trace_context=batch.trace_context,
+                    )
                 )
 
                 def stop_abandoned(
@@ -206,8 +261,10 @@ class RunnerEventDispatcher:
                 batch.applied += ack.applied
                 if batch.applied == len(batch.events):
                     result.set_result(EventAckFrame(ack.id, batch.applied))
-                elif not ack.retryable:
-                    result.set_result(EventAckFrame(ack.id, batch.applied, ack.error))
+                elif batch.pass_through or not ack.retryable:
+                    result.set_result(
+                        EventAckFrame(ack.id, batch.applied, ack.error, retryable=ack.retryable)
+                    )
                 elif all(event["type"] == "external_output_text_delta" for event in batch.events):
                     raise ConnectionError("preview backpressure")
                 else:
@@ -228,9 +285,18 @@ class RunnerEventDispatcher:
                     self._capacity.release()
                 self._queue.task_done()
 
-    async def _deliver(self, session_id: str, events: list[dict[str, Any]]) -> EventAckFrame:
+    async def _deliver(
+        self,
+        session_id: str,
+        events: list[dict[str, Any]],
+        *,
+        pass_through: bool = False,
+        trace_context: dict[str, str] | None = None,
+    ) -> EventAckFrame:
         preview = all(event["type"] == "external_output_text_delta" for event in events)
         while True:
+            if pass_through and self._state != "ready":
+                raise ConnectionError("runner tunnel is not ready")
             if not await self._mode(initial_fallback=False, preview=preview):
                 raise TunnelIngestUnsupported
             send = self._send
@@ -240,12 +306,14 @@ class RunnerEventDispatcher:
             future: asyncio.Future[EventAckFrame] = asyncio.get_running_loop().create_future()
             self._pending[batch_id] = future
             try:
-                await send(encode_frame(EventBatchFrame(batch_id, session_id, events)))
+                await send(
+                    encode_frame(EventBatchFrame(batch_id, session_id, events, trace_context))
+                )
                 ack = await asyncio.wait_for(future, timeout=30.0)
             except (ConnectionError, ConnectionClosed, OSError, TimeoutError):
                 # An ACK can disappear after the server committed the item.
                 # All durable events admitted here carry a stable source_id.
-                if preview:
+                if preview or pass_through:
                     raise
                 return EventAckFrame(batch_id, 0, retryable=True)
             finally:
@@ -267,6 +335,25 @@ class TunnelEventClient(httpx.AsyncClient):
     def __init__(self, *, event_dispatcher: RunnerEventDispatcher, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._event_dispatcher = event_dispatcher
+        # Usage reports are absolute snapshots without a source_id. Once the
+        # server orders them, every report from this client carries
+        # ``[epoch, n]`` on either transport so a late copy cannot regress a
+        # newer one.
+        self._usage_session_id: str | None = None
+        self._usage_epoch = uuid.uuid4().hex
+        self._usage_count = 0
+        self._usage_seq_enabled = False
+        self._usage_degraded_generation: int | None = None
+        self._usage_http_sessions: set[str] = set()
+        self.usage_http_pins = 0
+
+    def set_usage_report_session(self, session_id: str | None) -> None:
+        """Allow *session_id*'s own usage reports on the tunnel; ``None`` allows none.
+
+        Only the forwarder of a top-level session names one, so a child
+        session's usage always takes the HTTP route and its checks.
+        """
+        self._usage_session_id = session_id
 
     async def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
         url = args[0] if args else kwargs.get("url")
@@ -281,6 +368,14 @@ class TunnelEventClient(httpx.AsyncClient):
                 value = json.loads(kwargs["content"])
             except ValueError:
                 return await super().post(*args, **kwargs)
+        if (
+            isinstance(value, dict)
+            and value.get("type") == _USAGE_TYPE
+            and isinstance(value.get("data"), dict)
+            and kwargs.get("json") is value
+            and unquote(match.group(1)) == self._usage_session_id
+        ):
+            return await self._post_usage(unquote(match.group(1)), value, args, kwargs)
         if isinstance(value, dict):
             events = [value]
         elif isinstance(value, list) and value and all(isinstance(e, dict) for e in value):
@@ -344,6 +439,70 @@ class TunnelEventClient(httpx.AsyncClient):
             request=request,
         )
 
+    async def _post_usage(
+        self,
+        session_id: str,
+        event: dict[str, Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> httpx.Response:
+        """Deliver one usage report on the ready tunnel, else over HTTP at once.
+
+        Anything short of an applied acknowledgement within
+        :data:`_USAGE_TUNNEL_TIMEOUT_S` posts the same report over HTTP, so the
+        caller only sees the HTTP outcome and never a tunnel retry or backoff.
+        """
+        dispatcher = self._event_dispatcher
+        if dispatcher.supports(EVENT_USAGE_SEQ_CAPABILITY):
+            self._usage_seq_enabled = True
+        if not self._usage_seq_enabled:
+            return await super().post(*args, **kwargs)
+        self._usage_count += 1
+        event = {
+            **event,
+            "data": {**event["data"], "usage_seq": [self._usage_epoch, self._usage_count]},
+        }
+        kwargs = {**kwargs, "json": event}
+        generation = dispatcher.generation
+        if (
+            session_id in self._usage_http_sessions
+            or not dispatcher.supports(EVENT_USAGE_SEQ_CAPABILITY)
+            or self._usage_degraded_generation == generation
+        ):
+            return await super().post(*args, **kwargs)
+        url = args[0] if args else kwargs["url"]
+        try:
+            ack = await asyncio.wait_for(
+                dispatcher.submit(
+                    session_id, [event], pass_through=True, trace_context=_trace_context()
+                ),
+                timeout=_USAGE_TUNNEL_TIMEOUT_S,
+            )
+        except TimeoutError:
+            # A stalled tunnel can take far longer to close than a budget
+            # check can wait, so later reports skip it until the next ready.
+            self._usage_degraded_generation = generation
+            _logger.info(
+                "Usage report was not acknowledged on the runner tunnel; using HTTP",
+                extra={"session_id": session_id},
+            )
+            return await super().post(*args, **kwargs)
+        except (TunnelIngestUnsupported, ConnectionError, ConnectionClosed, OSError, ValueError):
+            return await super().post(*args, **kwargs)
+        if ack.applied == 1:
+            return await self._synthetic_response(
+                202, request=self.build_request("POST", url), json={"queued": False}
+            )
+        if ack.error == USAGE_USE_HTTP_ERROR:
+            self._usage_http_sessions.add(session_id)
+            self.usage_http_pins += 1
+            _logger.info(
+                "Server asked for this session's usage over HTTP; pins=%d",
+                self.usage_http_pins,
+                extra={"session_id": session_id},
+            )
+        return await super().post(*args, **kwargs)
+
     async def _synthetic_response(
         self, status: int, *, request: httpx.Request, json: object | None = None
     ) -> httpx.Response:
@@ -352,3 +511,12 @@ class TunnelEventClient(httpx.AsyncClient):
         for hook in self.event_hooks.get("response", []):
             await hook(response)
         return response
+
+
+def _trace_context() -> dict[str, str] | None:
+    """Return the active span's W3C context for a tunnel frame, if any."""
+    from omnigent.runtime import telemetry
+
+    if not telemetry.telemetry_enabled():
+        return None
+    return telemetry.inject_trace_context({}) or None

@@ -1703,6 +1703,15 @@ def register_events_routes(
                     request, batch.session_id, body, delta_authorization=delta_authorization
                 )
             except _RunnerNotBoundError:
+                if (
+                    event_type == _EXTERNAL_SESSION_USAGE_TYPE
+                    and isinstance(payload.get("data"), dict)
+                    and payload["data"].get("usage_seq") is not None
+                ):
+                    # Only a runner that falls back to HTTP sends a sequenced
+                    # usage report here, and over HTTP the report applies as it
+                    # does today, so refuse it rather than drop it.
+                    return EventAckFrame(batch.id, index, ErrorCode.FORBIDDEN)
                 # The session moved to another runner, which mirrors its own
                 # transcript. Acknowledge this runner's late events as handled:
                 # older runners turn any rejection into a session failure.

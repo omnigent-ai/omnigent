@@ -12054,6 +12054,8 @@ async def _auto_create_claude_terminal(
                 start_at_offset=resume_prefix_bytes,
                 auth=_runner_auth,
                 event_dispatcher=event_dispatcher,
+                # A child's usage stays on HTTP, where its parent's checks run.
+                usage_over_tunnel=not launch_metadata.has_parent,
             )
         finally:
             if hook_auth_task is not None:

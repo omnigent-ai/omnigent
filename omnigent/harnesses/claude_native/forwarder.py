@@ -107,7 +107,10 @@ from omnigent.native.failure_telemetry import (
 )
 from omnigent.native.input_completion import armed, observe
 from omnigent.process_logging import harness_stderr_capture_enabled
-from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.runner.transports.ws_tunnel.event_delivery import (
+    RunnerEventDispatcher,
+    TunnelEventClient,
+)
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
@@ -1573,6 +1576,7 @@ async def forward_claude_transcript_to_session(
     skip_user_messages: bool = False,
     start_at_offset: int | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    usage_over_tunnel: bool = False,
 ) -> None:
     """
     Tail Claude's JSONL transcript and mirror semantic items into AP.
@@ -1607,6 +1611,9 @@ async def forward_claude_transcript_to_session(
         auth. Required for long-lived remote sessions — Databricks
         OAuth tokens expire after ~1 hour and a static header captured
         at startup would stop authenticating mid-session.
+    :param usage_over_tunnel: Let this session's own usage reports use the
+        runner tunnel when the server supports it. ``False`` for a child
+        session, whose usage stays on HTTP.
     :returns: Never normally returns; cancel the task to stop it.
     """
     state = _read_forward_state(bridge_dir)
@@ -1705,6 +1712,8 @@ async def forward_claude_transcript_to_session(
                     subagent_task = None
                 async with _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S):
                     current_session_id = read_active_session_id(bridge_dir) or session_id
+                    if usage_over_tunnel and isinstance(client, TunnelEventClient):
+                        client.set_usage_report_session(current_session_id)
                     observer_stderr_offset = await asyncio.to_thread(
                         _log_new_observer_hook_stderr,
                         bridge_dir=bridge_dir,
@@ -4241,6 +4250,7 @@ async def supervise_forwarder(
     skip_user_messages: bool = False,
     start_at_offset: int | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    usage_over_tunnel: bool = False,
 ) -> None:
     """
     Run :func:`forward_claude_transcript_to_session` under a restart supervisor.
@@ -4285,6 +4295,8 @@ async def supervise_forwarder(
     :param auth: Optional httpx Auth that mints a fresh bearer token
         per request, e.g. ``_server_auth(profile)``. Forwarded verbatim
         to :func:`forward_claude_transcript_to_session`.
+    :param usage_over_tunnel: Forwarded verbatim; see
+        :func:`forward_claude_transcript_to_session`.
     :returns: Never normally returns; cancel the task to stop it.
     """
     backoff_s = _SUPERVISOR_INITIAL_BACKOFF_S
@@ -4304,6 +4316,7 @@ async def supervise_forwarder(
                 skip_user_messages=skip_user_messages,
                 start_at_offset=start_at_offset,
                 event_dispatcher=event_dispatcher,
+                usage_over_tunnel=usage_over_tunnel,
             )
             # The forwarder loop is ``while True`` and is not expected
             # to return normally. Treat any normal return as a crash

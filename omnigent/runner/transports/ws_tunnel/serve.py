@@ -2009,7 +2009,7 @@ async def _handle_tunnel_frame(
         return
     if isinstance(frame, EventReadyFrame):
         if event_dispatcher is not None:
-            event_dispatcher.ready(send_text)
+            event_dispatcher.ready(send_text, capabilities=frame.capabilities)
     elif isinstance(frame, EventAckFrame):
         if event_dispatcher is not None:
             event_dispatcher.acknowledge(frame)

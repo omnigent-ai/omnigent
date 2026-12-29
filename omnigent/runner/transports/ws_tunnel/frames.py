@@ -226,6 +226,9 @@ class WSCloseFrame:
 # Additive extension of the runner tunnel, negotiated after hello. These are
 # not tunneled HTTP responses or terminal WebSocket channel frames.
 EVENT_INGEST_CAPABILITY = "session-event-ingest-v1"
+# Advertised on event.ready by a server that orders usage reports by
+# ``data.usage_seq``, so the runner may send ``external_session_usage`` here.
+EVENT_USAGE_SEQ_CAPABILITY = "session-usage-seq-v1"
 
 # Close reason (with code 1000) a runner sends when its idle watchdog found no
 # active work, so the server settles the runner's sessions instead of failing them.
@@ -236,6 +239,10 @@ RUNNER_IDLE_SHUTDOWN_CLOSE_REASON = "runner idle shutdown"
 class EventReadyFrame:
     """Server → runner: event ingestion is available on this tunnel generation."""
 
+    # Optional ingest features, e.g. EVENT_USAGE_SEQ_CAPABILITY. Omitted from the
+    # wire when empty, and older runners ignore the key.
+    capabilities: tuple[str, ...] = ()
+
 
 @dataclass
 class EventBatchFrame:
@@ -244,6 +251,8 @@ class EventBatchFrame:
     id: str
     session_id: str
     events: list[dict[str, object]]
+    # W3C ``traceparent`` / ``tracestate`` of the sending span, when one is active.
+    trace_context: dict[str, str] | None = None
 
 
 @dataclass
@@ -386,16 +395,22 @@ def encode_frame(frame: Frame) -> str:
             }
         )
     if isinstance(frame, EventReadyFrame):
-        return json.dumps({"kind": FrameKind.EVENT_READY.value})
+        ready: dict[str, object] = {"kind": FrameKind.EVENT_READY.value}
+        if frame.capabilities:
+            ready["capabilities"] = list(frame.capabilities)
+        return json.dumps(ready)
     if isinstance(frame, EventBatchFrame):
-        return json.dumps(
-            {
-                "kind": FrameKind.EVENT_BATCH.value,
-                "id": frame.id,
-                "session_id": frame.session_id,
-                "events": _validated_batch_events(frame.events),
-            }
-        )
+        batch: dict[str, object] = {
+            "kind": FrameKind.EVENT_BATCH.value,
+            "id": frame.id,
+            "session_id": frame.session_id,
+            "events": _validated_batch_events(frame.events),
+        }
+        for key in _TRACE_CONTEXT_KEYS:
+            value = (frame.trace_context or {}).get(key)
+            if value:
+                batch[key] = value
+        return json.dumps(batch)
     if isinstance(frame, EventAckFrame):
         return json.dumps(
             {
@@ -493,12 +508,25 @@ def _decode_known_frame(kind: FrameKind, msg: _JsonObject) -> Frame:
         case FrameKind.WS_CLOSE:
             return _decode_ws_close(msg)
         case FrameKind.EVENT_READY:
-            return EventReadyFrame()
+            # Optional and advisory: a malformed list decodes as no features
+            # rather than dropping the tunnel's event ingestion.
+            raw_capabilities = msg.get("capabilities")
+            return EventReadyFrame(
+                capabilities=tuple(item for item in raw_capabilities if isinstance(item, str))
+                if isinstance(raw_capabilities, list)
+                else ()
+            )
         case FrameKind.EVENT_BATCH:
+            trace_context = {
+                key: value
+                for key in _TRACE_CONTEXT_KEYS
+                if isinstance(value := msg.get(key), str) and value
+            }
             return EventBatchFrame(
                 id=_required_str(msg, "id"),
                 session_id=_required_str(msg, "session_id"),
                 events=_validated_batch_events(msg.get("events")),
+                trace_context=trace_context or None,
             )
         case FrameKind.EVENT_ACK:
             applied = _required_int(msg, "applied")
@@ -512,6 +540,9 @@ def _decode_known_frame(kind: FrameKind, msg: _JsonObject) -> Frame:
             )
     # Unreachable — all enum members handled above.
     raise ValueError(f"unhandled frame kind: {kind.value!r}")  # pragma: no cover
+
+
+_TRACE_CONTEXT_KEYS = ("traceparent", "tracestate")
 
 
 def _validated_batch_events(events: object) -> list[dict[str, object]]:

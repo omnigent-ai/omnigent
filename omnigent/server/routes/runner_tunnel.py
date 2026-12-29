@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
+import os
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
@@ -37,6 +39,7 @@ from omnigent.runner.transports.ws_tunnel.diagnostics import (
 )
 from omnigent.runner.transports.ws_tunnel.frames import (
     EVENT_INGEST_CAPABILITY,
+    EVENT_USAGE_SEQ_CAPABILITY,
     EventAckFrame,
     EventBatchFrame,
     EventReadyFrame,
@@ -57,6 +60,7 @@ from omnigent.runner.transports.ws_tunnel.registry import (
     runner_workspace_scope_enforced,
     warn_workspace_mismatch,
 )
+from omnigent.runtime import telemetry
 from omnigent.server import managed_host_keepalive, session_live_state, shutdown_state
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.host_registry import RunnerExitReports
@@ -78,6 +82,9 @@ _CLEAN_CLOSE_CODES = frozenset({1000, 1001})
 # via its token factory, so a compromised sandbox's credential is usable
 # only briefly, while a live session refreshes indefinitely with no cap.
 _MANAGED_RUNNER_TOKEN_TTL_S = 1800
+
+# Set to ``1`` to let runners send session usage reports on the tunnel.
+RUNNER_USAGE_OVER_TUNNEL_ENV_VAR = "OMNIGENT_RUNNER_USAGE_OVER_TUNNEL"
 
 
 class _TunnelConnectionAttrs(TunnelDiagnosticAttrs):
@@ -131,6 +138,30 @@ def _tunnel_helper_outcomes(
                 if type(code) is int and 1000 <= code <= 4999:
                     receive_close_code = code
     return (json.dumps(outcomes, sort_keys=True) if outcomes else None, receive_close_code)
+
+
+async def _runner_usage_over_tunnel(ws: WebSocket) -> bool:
+    """Return whether this tunnel generation may carry usage reports.
+
+    An embedding app decides per connection through an optional
+    ``app.state.runner_usage_over_tunnel(ws)`` callable, sync or async;
+    otherwise the :data:`RUNNER_USAGE_OVER_TUNNEL_ENV_VAR` setting applies. Off
+    by default, and a failing decision counts as off, so usage stays on HTTP.
+
+    :param ws: The runner's tunnel WebSocket.
+    :returns: ``True`` to advertise :data:`EVENT_USAGE_SEQ_CAPABILITY`.
+    """
+    decide = getattr(ws.app.state, "runner_usage_over_tunnel", None)
+    if callable(decide):
+        try:
+            decision = decide(ws)
+            if inspect.isawaitable(decision):
+                decision = await decision
+            return bool(decision)
+        except Exception:
+            _logger.warning("Runner usage-over-tunnel decision failed", exc_info=True)
+            return False
+    return os.environ.get(RUNNER_USAGE_OVER_TUNNEL_ENV_VAR, "").strip() == "1"
 
 
 def _is_loopback_websocket_client(ws: WebSocket) -> bool:
@@ -696,7 +727,16 @@ def create_runner_tunnel_router(
                 if EVENT_INGEST_CAPABILITY in frame.capabilities and callable(
                     getattr(ws.app.state, "runner_event_ingest", None)
                 ):
-                    await registry.send_text(session, encode_frame(EventReadyFrame()))
+                    await registry.send_text(
+                        session,
+                        encode_frame(
+                            EventReadyFrame(
+                                capabilities=(EVENT_USAGE_SEQ_CAPABILITY,)
+                                if await _runner_usage_over_tunnel(ws)
+                                else ()
+                            )
+                        ),
+                    )
 
                 if on_runner_connect is not None:
                     owned.append(
@@ -981,13 +1021,20 @@ async def _receive_loop(
             async with session_locks.setdefault(batch.session_id, asyncio.Lock()):
                 if registry.get(runner_id) is not session:
                     return
-                ack = await ingest(
-                    app=ws.app,
-                    headers=ws.headers,
-                    owner=session.owner,
-                    runner_id=runner_id,
-                    batch=batch,
-                )
+                # A frame sent under a runner span continues its trace, as the
+                # HTTP instrumentation does for the same event posted over HTTP.
+                with (
+                    telemetry.consume_frame_span("runner.event_batch", batch.trace_context)
+                    if batch.trace_context
+                    else contextlib.nullcontext()
+                ):
+                    ack = await ingest(
+                        app=ws.app,
+                        headers=ws.headers,
+                        owner=session.owner,
+                        runner_id=runner_id,
+                        batch=batch,
+                    )
         except Exception as exc:
             _logger.exception(
                 "Runner %s event ingestion failed",
