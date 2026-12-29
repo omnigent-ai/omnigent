@@ -223,21 +223,33 @@ async def test_a_client_sent_site_url_is_never_stored(make: Any, provider: str) 
         assert (rules, app.state.scheduled_task_store.list()) == ([], [])
 
 
+#: Scopes that only name their source, then GitHub repository ids that aren't positive numbers.
+_UNKEYED = [
+    *((provider, None, 400) for provider in RULE_PROVIDERS),
+    *(("github", source_id, 400) for source_id in (str(REPOSITORY_ID), 0, -1)),
+    # The body's schema refuses a bool before the save reads it.
+    ("github", True, 422),
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", RULE_PROVIDERS)
+@pytest.mark.parametrize(("provider", "source_id", "status"), _UNKEYED)
 async def test_a_save_without_its_sources_stable_id_stores_nothing(
-    make: Any, provider: str
+    make: Any, provider: str, source_id: object, status: int
 ) -> None:
-    """A rule is keyed by its source's stable id, so a scope that only names the source is
-    refused, before the live check, and nothing is stored."""
+    """A rule is keyed by its source's stable id, so a scope that only names the source, or a
+    GitHub repository id that isn't a positive number, is refused before the live check, and
+    nothing is stored."""
     app, client, project = await rule_project(make)
     instance, scope, event = SOURCES[provider]
     name = PROVIDERS[provider].source_name
-    named = {name: scope[name]}
-    body = _body(provider=provider, provider_instance=instance, source_scope=named, events=[event])
+    sent = {name: scope[name]} if source_id is None else {**scope, "repository_id": source_id}
+    body = _body(provider=provider, provider_instance=instance, source_scope=sent, events=[event])
     response = await save(client, project, body)
-    message = "Give the source's instance and stable id"
-    assert (response.status_code, response.json()["error"]["message"]) == (400, message)
+    assert response.status_code == status, response.text
+    if status == 400:
+        message = "Give the source's instance and stable id"
+        assert response.json()["error"]["message"] == message
     assert ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items == []
     assert app.state.scheduled_task_store.list() == []
 

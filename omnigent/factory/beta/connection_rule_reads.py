@@ -13,6 +13,7 @@ from pydantic import ConfigDict, Field, StrictBool, StrictInt, StrictStr
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.connection_rules import (
+    NUMERIC_SOURCE_IDS,
     SOURCE_ID_FIELDS,
     ConnectionAccountRef,
     ConnectionRule,
@@ -238,10 +239,15 @@ class RuleBody(ReplySettingsBody):
 def _new_rule(caller: BetaCaller, body: RuleBody, now: int) -> ConnectionRule:
     """The rule *body* asks for on one source, keyed by that source's stable id alone."""
     provider = PROVIDERS[body.provider]
-    names = (SOURCE_ID_FIELDS[body.provider], provider.source_name)
+    id_field = SOURCE_ID_FIELDS[body.provider]
+    names = (id_field, provider.source_name)
     scope = {name: body.source_scope[name] for name in names if name in body.source_scope}
     scope_key = source_scope_key(body.provider, scope)
-    if scope_key is None or not supported_instance(body.provider, body.provider_instance):
+    if (
+        scope_key is None
+        or (body.provider in NUMERIC_SOURCE_IDS and type(scope[id_field]) is not int)
+        or not supported_instance(body.provider, body.provider_instance)
+    ):
         raise OmnigentError(
             "Give the source's instance and stable id", code=ErrorCode.INVALID_INPUT
         )

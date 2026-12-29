@@ -105,6 +105,8 @@ SOURCE_ID_FIELDS = {
     "github": "repository_id",
     "pagerduty": "service_id",
 }
+#: Providers whose stable source id is a number, which a save never takes as a string.
+NUMERIC_SOURCE_IDS = frozenset({"github"})
 
 
 def source_scope_key(provider: str, source_scope: dict[str, Any]) -> str | None:

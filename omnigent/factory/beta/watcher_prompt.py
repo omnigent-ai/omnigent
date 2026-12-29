@@ -94,10 +94,10 @@ def rule_watcher_configuration(
     rule_id: str,
     source: str,
     events: Sequence[str],
-    scope: Mapping[str, Any],
+    source_scope: Mapping[str, Any],
 ) -> dict[str, Any]:
     """A rule's watcher, built like a Slack link's from its provider's definition, whose own
-    text reads its stored *scope*. Its body doesn't open like a trigger template's, so the
+    text reads its stored *source_scope*. Its body doesn't open like a trigger template's, so the
     scheduler staggers it and its overlap mode applies."""
     name = provider.name
     lines = " or ".join(
@@ -105,7 +105,7 @@ def rule_watcher_configuration(
     )
     account = f"{provider.account_instructions}\n\n" if provider.account_instructions else ""
     polls = "\n\n".join(
-        provider.poll_instructions[event].format(**scope, source=source) for event in events
+        provider.poll_instructions[event].format(**source_scope, source=source) for event in events
     )
     body = (
         f"Factory watches the {name} {provider.source_name} {source} with this private manager, "

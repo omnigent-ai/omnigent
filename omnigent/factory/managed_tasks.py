@@ -164,10 +164,10 @@ PROVIDERS = {
             poll_instructions={
                 "issue_opened": (
                     "Read the repository only by its id, {repository_id}: its name {source} is "
-                    "only a label. Look it up with gh api repositories/{repository_id}, and list "
-                    "the issues opened since your check time with gh api "
-                    "repositories/{repository_id}/issues, oldest first, reading every result "
-                    "page. Pull requests are not issues: leave them out."
+                    "only a label. On the first run, look it up by that id with gh api "
+                    "repositories/{repository_id}. Each run, list the issues opened since your "
+                    "check time with gh api repositories/{repository_id}/issues, oldest first, "
+                    "reading every result page. Pull requests are not issues: leave them out."
                 )
             },
             live=True,
