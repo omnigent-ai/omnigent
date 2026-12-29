@@ -253,6 +253,18 @@ def test_a_link_s_slack_ids_are_tidied_and_checked() -> None:
             slack_link._cleaned(SlackLinkBody(**bad))
 
 
+def _reply(app: FastAPI, session_id: str, text: str) -> None:
+    """Add a watcher's completed reply to its session."""
+    from omnigent.entities import MessageData, NewConversationItem
+
+    reply = MessageData(
+        role="assistant", agent="manager", content=[{"type": "output_text", "text": text}]
+    )
+    app.state.factory.conversation_store.append(
+        session_id, [NewConversationItem(type="message", response_id="t", data=reply)]
+    )
+
+
 async def _manager(make: Any, **kwargs: Any) -> tuple[Any, Any, str, dict[str, Any], Any]:
     app, client, project, _ = await make("factory", opted_in=True, people=True, **kwargs)
     _mount_automations(app)
@@ -1659,7 +1671,6 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
     """Start and both Repairs read the live check the fire reads before writing anything: a
     Jira rule's are refused and Resume leaves its watcher paused, while a GitHub rule's
     sandbox Repair replaces its watcher from the rule and reads or saves no Slack record."""
-    from omnigent.entities import MessageData, NewConversationItem
     from omnigent.factory.beta.slack_manager import (
         ensure_manager,
         repair_sandbox_manager,
@@ -1707,12 +1718,7 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
         "https://github.com/example/widgets/issues/1",
     )
     text = f"Forwarded {line}\n\nCHECKED_THROUGH: 2026-01-01T00:00:00Z\nAccepted: {line}"
-    reply = MessageData(
-        role="assistant", agent="manager", content=[{"type": "output_text", "text": text}]
-    )
-    factory.conversation_store.append(
-        session.id, [NewConversationItem(type="message", response_id="t", data=reply)]
-    )
+    _reply(app, session.id, text)
     repaired = await asyncio.to_thread(
         repair_sandbox_manager,
         factory,
@@ -1766,7 +1772,7 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
 @pytest.mark.asyncio
 @pytest.mark.parametrize("connection", ["slack_link", "github_rule"])
 async def test_repair_refuses_a_watcher_another_owner_holds(make: Any, connection: str) -> None:
-    """Repair checks a saved watcher's host only for a watcher the project's owner holds."""
+    """Repair refuses a saved watcher another owner holds and leaves its connection as it was."""
     app, client, project, binding, task = await _manager(make)
     factory = app.state.factory
     with app.state.factory_owner_scope(BOB):
@@ -2242,18 +2248,9 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
 async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
     make: Any,
 ) -> None:
-    from omnigent.entities import MessageData, NewConversationItem
-
     app, client, project, binding, original = await _manager(make)
     checked = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    reply = MessageData(
-        role="assistant",
-        agent="manager",
-        content=[{"type": "output_text", "text": f"Done.\n\nCHECKED_THROUGH: {checked}"}],
-    )
-    app.state.factory.conversation_store.append(
-        original.session_id, [NewConversationItem(type="message", response_id="t", data=reply)]
-    )
+    _reply(app, original.session_id, f"Done.\n\nCHECKED_THROUGH: {checked}")
 
     def stored() -> Any:
         doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])

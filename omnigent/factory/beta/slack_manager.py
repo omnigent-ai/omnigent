@@ -1126,7 +1126,7 @@ def repair_sandbox_manager(
     placement: ManagerPlacement,
     interrupt: Callable[[str], None],
 ) -> dict[str, Any]:
-    """Repair a sandbox Lead's manager: save its record, delete it, then start one watcher.
+    """Repair a sandbox Lead's watcher: save a Slack watcher's record, then replace the watcher.
 
     Each step repeats safely, so a Repair interrupted anywhere is finished by the next one.
     """

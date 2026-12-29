@@ -16,7 +16,6 @@ from fastapi import FastAPI
 
 from omnigent.db.db_models import SqlScheduledTask
 from omnigent.db.utils import get_or_create_engine
-from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import connection_rule_reads
 from omnigent.factory.beta.connection_rules import (
@@ -40,6 +39,7 @@ from tests.server.test_factory_beta_slack_link import (
     BOUND_CONNECTED_POLL_STATEMENTS,
     _fire,
     _manager,
+    _reply,
 )
 from tests.server.test_factory_beta_slack_link import make as make
 
@@ -274,16 +274,7 @@ async def test_pause_resume_repair_and_delete_change_the_watcher_through_its_rul
     tasks.update(task.id, rrule="FREQ=MINUTELY;INTERVAL=5")
     assert (await client.get(url)).json()["health"]["state"] == "needs_repair"
     # Its last reply names a checkpoint, which only a Slack watcher's Repair carries over.
-    reply = MessageData(
-        role="assistant",
-        agent="manager",
-        content=[
-            {"type": "output_text", "text": "Done.\n\nCHECKED_THROUGH: 2026-01-01T00:00:00Z"}
-        ],
-    )
-    app.state.factory.conversation_store.append(
-        task.session_id, [NewConversationItem(type="message", response_id="t", data=reply)]
-    )
+    _reply(app, task.session_id, "Done.\n\nCHECKED_THROUGH: 2026-01-01T00:00:00Z")
     repaired = await client.post(url + "/repair")
     assert repaired.json()["health"]["state"] == "healthy", repaired.text
     [current] = watchers(app)
