@@ -16,7 +16,7 @@ import re
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.browser_ui.chat._geometry_helpers import PHONE, WIDE, open_live
+from tests.browser_ui.chat._geometry_helpers import PHONE, WIDE, box, open_live
 from tests.browser_ui.chat.session_contract import (
     ChatSessionContract,
     message_item,
@@ -177,7 +177,7 @@ def test_folded_tables_stay_reachable_inside_the_fold(
         message_item(
             "table-fold-narration",
             "assistant",
-            f"Progress so far:\n\n{_table_markdown(_WIDE_COLUMN_COUNT, 4)}",
+            f"Progress so far:\n\n{_table_markdown(_WIDE_COLUMN_COUNT, 1)}",
             response_id=response_id,
         ),
         *tool_call_items(
@@ -223,3 +223,18 @@ def test_folded_tables_stay_reachable_inside_the_fold(
     assert geometry["controlsRight"] <= geometry["foldRight"] + 1
     assert geometry["controlsTop"] >= geometry["tableBottom"] - 1
     assert geometry["innerOverflow"] > 50
+
+    toolbar = fold_content.locator(".chat-table-actions")
+    for action, formats in (
+        ("Copy table", ("Markdown", "CSV", "TSV")),
+        ("Download table", ("CSV", "Markdown")),
+    ):
+        trigger = toolbar.get_by_role("button", name=action, exact=True)
+        trigger.click()
+        for name in formats:
+            option = toolbar.get_by_role("button", name=name, exact=True)
+            expect(option).to_be_in_viewport(ratio=1)
+            bounds = box(option)
+            assert bounds["y"] + bounds["height"] <= box(trigger)["y"] + 1
+            option.click(trial=True)
+        trigger.click()
