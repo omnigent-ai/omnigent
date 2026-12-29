@@ -1,7 +1,7 @@
 // The "Add filter…" menu: its search finds values in every category, Enter and the arrow keys
 // check them without closing it, and its submenus and chips change the same values in place.
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -26,7 +26,7 @@ const CATEGORIES: FilterMenuCategory[] = [
   },
   {
     id: "exclude",
-    label: "Exclude Repository",
+    label: "Exclude repository",
     options: [{ id: "example/noise", label: "example/noise", count: 9, checked: true }],
   },
 ];
@@ -49,10 +49,14 @@ function Harness({
   onToggle = vi.fn(),
   initial = CATEGORIES,
   only,
+  clearable = false,
+  inline = false,
 }: {
   onToggle?: (category: string, option: string) => void;
   initial?: FilterMenuCategory[];
   only?: string;
+  clearable?: boolean;
+  inline?: boolean;
 }) {
   const [categories, setCategories] = useState(initial);
   const toggle = (categoryId: string, optionId: string) => {
@@ -79,12 +83,24 @@ function Harness({
       // As a command opens one category, the caller holds the menu open.
       open={only ? true : undefined}
       trigger={<FilterMenuButton />}
+      inline={inline}
+      onClear={
+        clearable
+          ? () =>
+              setCategories((current) =>
+                current.map((category) => ({
+                  ...category,
+                  options: category.options.map((option) => ({ ...option, checked: false })),
+                })),
+              )
+          : undefined
+      }
     />
   );
 }
 
 const openMenu = async (user: ReturnType<typeof userEvent.setup>) => {
-  await user.click(screen.getByRole("button", { name: "Add Filter" }));
+  await user.click(screen.getByRole("button", { name: "Add filter" }));
   const search = await screen.findByRole("searchbox", { name: "Filter by" });
   await waitFor(() => expect(search).toHaveFocus());
   return search;
@@ -94,18 +110,18 @@ describe("FilterMenu", () => {
   it("opens with its search focused and lists a submenu per category", async () => {
     const user = userEvent.setup();
     render(<Harness />);
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     const search = await screen.findByRole("searchbox", { name: "Filter by" });
     await waitFor(() => expect(search).toHaveFocus());
     expect(screen.getByRole("menuitem", { name: /^Repository/ })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: /^Exclude Repository/ })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /^Exclude repository/ })).toBeInTheDocument();
   });
 
   it("finds values in every category as it's typed in, and checks one with the keyboard", async () => {
     const user = userEvent.setup();
     const onToggle = vi.fn();
     render(<Harness onToggle={onToggle} />);
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     const search = await screen.findByRole("searchbox", { name: "Filter by" });
     await user.type(search, "docs");
     expect(search).toHaveValue("docs");
@@ -126,7 +142,7 @@ describe("FilterMenu", () => {
   it("matches a category's name too, and says when nothing does", async () => {
     const user = userEvent.setup();
     render(<Harness />);
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     const search = await screen.findByRole("searchbox", { name: "Filter by" });
     await user.type(search, "exclude");
     expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(1);
@@ -140,7 +156,7 @@ describe("FilterMenu", () => {
     const user = userEvent.setup();
     const onToggle = vi.fn();
     render(<Harness onToggle={onToggle} />);
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     await screen.findByRole("searchbox", { name: "Filter by" });
     await user.keyboard("{ArrowDown}{ArrowDown}{ArrowRight}");
     const noise = await screen.findByRole("menuitemcheckbox", { name: /example\/noise/ });
@@ -149,13 +165,41 @@ describe("FilterMenu", () => {
     expect(onToggle).toHaveBeenCalledWith("exclude", "example/noise");
     expect(noise).toHaveAttribute("aria-checked", "false");
   });
+
+  it("ends with Clear filters while a value is checked, which unchecks them all and closes", async () => {
+    const user = userEvent.setup();
+    render(<Harness clearable />);
+    await openMenu(user);
+    await user.click(screen.getByRole("menuitem", { name: "Clear filters" }));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(screen.getByRole("button", { name: "Add filter" })).toHaveFocus();
+    // With nothing left checked, there is nothing to clear.
+    await openMenu(user);
+    expect(screen.queryByRole("menuitem", { name: "Clear filters" })).toBeNull();
+  });
+
+  it("lists each category's values under its name when inline, and checks them in place", async () => {
+    const user = userEvent.setup();
+    const onToggle = vi.fn();
+    render(<Harness onToggle={onToggle} inline />);
+    await openMenu(user);
+    expect(screen.queryByRole("menuitem", { name: /^Repository/ })).toBeNull();
+    const repository = within(screen.getByRole("group", { name: "Repository" }));
+    await user.click(repository.getByRole("menuitemcheckbox", { name: "example/app" }));
+    expect(onToggle).toHaveBeenCalledWith("repository", "example/app");
+    expect(repository.getByRole("menuitemcheckbox", { name: "example/app" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+  });
 });
 
 describe("FilterMenu's keyboard", () => {
   it("opens from the keyboard with its search focused", async () => {
     const user = userEvent.setup();
     render(<Harness />);
-    screen.getByRole("button", { name: "Add Filter" }).focus();
+    screen.getByRole("button", { name: "Add filter" }).focus();
     await user.keyboard("{Enter}");
     await waitFor(() => expect(screen.getByRole("searchbox", { name: "Filter by" })).toHaveFocus());
   });
@@ -194,7 +238,7 @@ describe("FilterMenu's keyboard", () => {
     await user.type(search, "docs");
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    expect(screen.getByRole("button", { name: "Add Filter" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Add filter" })).toHaveFocus();
     // The next opening starts from an empty search.
     expect(await openMenu(user)).toHaveValue("");
   });
@@ -406,7 +450,7 @@ describe("FilterMenu's category options", () => {
     render(
       <FilterMenu categories={categories} onToggle={vi.fn()} trigger={<FilterMenuButton />} />,
     );
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     const assignee = await screen.findByRole("menuitem", { name: /Assignee/ });
     expect(assignee).toHaveAttribute("aria-disabled", "true");
     expect(assignee).toHaveTextContent("Update the desktop app to filter by this");
@@ -419,7 +463,7 @@ describe("FilterMenu's category options", () => {
     render(
       <FilterMenu categories={categories} onToggle={vi.fn()} trigger={<FilterMenuButton />} />,
     );
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     await user.type(await screen.findByRole("searchbox", { name: "Filter by" }), "bug");
     expect(
       screen.getAllByRole("menuitemcheckbox").map((item) => item.getAttribute("aria-label")),

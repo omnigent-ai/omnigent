@@ -8,6 +8,7 @@ viewers need an explicit notice and redirect.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import urllib.parse
 from collections.abc import Mapping
@@ -19,6 +20,15 @@ from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS
 _logger = logging.getLogger(__name__)
 
 _PROJECT_CREATE_FIELDS = ("project_id", "workspace", "git")
+
+# What a session that moved on a ``/rewind`` tells its readers, whether the rewind came
+# from the web composer or the native terminal.
+REWIND_OUTCOME = "This conversation was rewound with `/rewind`."
+REWIND_LINK_TEXT = "the rewound chat"
+
+# A few tries ride out transient server errors while reporting the completed move.
+_REDIRECT_POST_ATTEMPTS = 3
+_REDIRECT_RETRY_SECONDS = 1.0
 
 
 def clear_replacement_create_body(
@@ -33,17 +43,30 @@ def clear_replacement_create_body(
     ``/clear`` resets only the conversation, so the replacement inherits the
     old session's title and first-class project. Explicit ``workspace`` and
     ``git`` nulls stop project defaults from starting a new workspace or
-    worktree for the terminal that is being transferred.
+    worktree for the terminal that is being transferred. A sub-agent's
+    replacement keeps its parent and sub-agent name, so it stays in the spawn
+    tree and keeps inheriting the root session's policies; as a new root it
+    would run with none of them. It does not take the old title: a child's
+    title is its uniqueness key under the parent and the old child keeps it,
+    so the store gives the replacement its placeholder title instead.
 
     :param old_session: ``GET /v1/sessions/{id}`` snapshot of the session
-        being cleared, e.g. ``{"title": "Fix login", "project_id": "proj_1"}``.
+        being cleared, e.g. ``{"title": "Fix login", "project_id": "proj_1"}``
+        or, for a sub-agent, ``{"parent_session_id": "conv_1", ...}``.
     :param agent_id: Agent for the replacement, e.g. ``"agent_claude"``.
     :param labels: Labels for the replacement, including its bridge id.
     :returns: JSON body for the create request.
     """
     body: dict[str, object] = {"agent_id": agent_id, "labels": labels}
+    parent_session_id = old_session.get("parent_session_id")
+    is_sub_agent = isinstance(parent_session_id, str) and bool(parent_session_id)
+    if is_sub_agent:
+        body["parent_session_id"] = parent_session_id
+        sub_agent_name = old_session.get("sub_agent_name")
+        if isinstance(sub_agent_name, str) and sub_agent_name:
+            body["sub_agent_name"] = sub_agent_name
     title = old_session.get("title")
-    if isinstance(title, str) and title:
+    if not is_sub_agent and isinstance(title, str) and title:
         body["title"] = title[:USER_SESSION_TITLE_MAX_CHARS]
     project_id = old_session.get("project_id")
     if isinstance(project_id, str) and project_id:
@@ -102,9 +125,12 @@ async def post_clear_supersession(
     old_session_id: str,
     new_session_id: str,
     agent_name: str,
+    outcome: str | None = None,
+    link_text: str | None = None,
+    reason: str | None = None,
 ) -> None:
     """
-    Notify the superseded session that a ``/clear`` rotated it away.
+    Notify the superseded session that a ``/clear`` or ``/rewind`` rotated it away.
 
     Posts three best-effort events to the OLD conversation, in order:
 
@@ -118,7 +144,10 @@ async def post_clear_supersession(
        the durable record — it survives reconnects.
     3. A transient ``external_session_superseded`` event the server
        republishes as ``session.superseded``, so a client *actively*
-       viewing the old conversation auto-redirects to the new one.
+       viewing the old conversation auto-redirects to the new one. It
+       also attempts to end the old session's ``/loop`` timers. A server error
+       (a 5xx reply) is retried up to ``_REDIRECT_POST_ATTEMPTS`` times;
+       loop cleanup failures are logged server-side and do not refuse the redirect.
 
     Each failure is logged and swallowed: the rotation has already
     completed and reset forwarder state, and a notification error must
@@ -129,6 +158,12 @@ async def post_clear_supersession(
     :param new_session_id: Rotated-to conversation id, e.g. ``"conv_new"``.
     :param agent_name: Agent name to stamp on the notice message — an
         assistant ``message`` item requires one.
+    :param outcome: Sentence saying what happened, e.g. :data:`REWIND_OUTCOME`;
+        ``None`` reports a ``/clear``.
+    :param link_text: Text of the link to the new session; ``None`` takes the
+        notice's default.
+    :param reason: Why the session moved, e.g. ``"rewind"``; ``None`` reports
+        a ``/clear``. A server that predates it redirects all the same.
     :returns: None.
     """
     if old_session_id == new_session_id:
@@ -155,7 +190,12 @@ async def post_clear_supersession(
             exc_info=True,
             extra={"session_id": old_session_id},
         )
-    notice = supersession_notice_text(new_session_id)
+    notice_options = {
+        key: value
+        for key, value in (("outcome", outcome), ("link_text", link_text))
+        if value is not None
+    }
+    notice = supersession_notice_text(new_session_id, **notice_options)
     try:
         item_resp = await client.post(
             events_path,
@@ -180,20 +220,33 @@ async def post_clear_supersession(
             exc_info=True,
             extra={"session_id": old_session_id},
         )
-    try:
-        event_resp = await client.post(
-            events_path,
-            json={
-                "type": "external_session_superseded",
-                "data": {"target_conversation_id": new_session_id},
-            },
-        )
-        event_resp.raise_for_status()
-    except httpx.HTTPError:
-        _logger.warning(
-            "Failed to post /clear supersession redirect event; old_session=%s new_session=%s",
-            old_session_id,
-            new_session_id,
-            exc_info=True,
-            extra={"session_id": old_session_id},
-        )
+    for attempt in range(1, _REDIRECT_POST_ATTEMPTS + 1):
+        try:
+            event_resp = await client.post(
+                events_path,
+                json={
+                    "type": "external_session_superseded",
+                    "data": {
+                        "target_conversation_id": new_session_id,
+                        **({"reason": reason} if reason is not None else {}),
+                    },
+                },
+            )
+            event_resp.raise_for_status()
+            return
+        except httpx.HTTPError as exc:
+            _logger.warning(
+                "Failed to post /clear supersession redirect event; old_session=%s new_session=%s",
+                old_session_id,
+                new_session_id,
+                exc_info=True,
+                extra={"session_id": old_session_id},
+            )
+            # Only a server error may clear up: a refusal won't, and an unreachable
+            # server would hold the bridge's poll loop for a timeout on every try.
+            server_error = (
+                isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500
+            )
+            if not server_error or attempt == _REDIRECT_POST_ATTEMPTS:
+                return
+        await asyncio.sleep(_REDIRECT_RETRY_SECONDS)

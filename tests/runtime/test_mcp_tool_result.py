@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 
 import pytest
@@ -20,10 +21,65 @@ from omnigent.inner.claude_sdk_executor import _build_mcp_tools
 from omnigent.inner.codex_executor import _dynamic_tool_result_payload
 from omnigent.inner.executor import ToolCallStatus, classify_tool_result
 from omnigent.runtime.harnesses._executor_adapter import _bridge_one_dispatch
-from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
+from omnigent.runtime.mcp_tool_result import (
+    decode_mcp_image_result,
+    encode_mcp_image_bytes_result,
+    encode_mcp_image_result,
+    valid_native_image_bytes,
+)
 from omnigent.runtime.tool_result_replay import tool_result_content_blocks
 from omnigent.tools.mcp import _format_call_result
-from tests._image_fixtures import _TINY_PNG_BASE64
+from tests._image_fixtures import (
+    _TINY_GIF_BASE64,
+    _TINY_JPEG_BASE64,
+    _TINY_PNG_BASE64,
+    _TINY_WEBP_BASE64,
+)
+
+
+@pytest.mark.parametrize(
+    ("content", "media_type", "valid"),
+    [
+        (base64.b64decode(_TINY_PNG_BASE64), "image/png", True),
+        (base64.b64decode(_TINY_JPEG_BASE64), "image/jpeg", True),
+        (base64.b64decode(_TINY_GIF_BASE64), "image/gif", True),
+        (base64.b64decode(_TINY_WEBP_BASE64), "image/webp", True),
+        (base64.b64decode(_TINY_PNG_BASE64), "image/jpeg", False),
+        (b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "image/png", False),
+        (b"RIFF" + b"\x00" * 36, "image/webp", False),
+        (b"<svg/>" + b"\x00" * 32, "image/svg+xml", False),
+    ],
+)
+def test_valid_native_image_bytes(content: bytes, media_type: str, valid: bool) -> None:
+    assert valid_native_image_bytes(content, media_type) is valid
+
+
+def test_valid_native_image_bytes_rejects_over_byte_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.runtime import content_resolver
+
+    content = base64.b64decode(_TINY_PNG_BASE64)
+    monkeypatch.setattr(content_resolver, "MAX_IMAGE_UPLOAD_BYTES", len(content) - 1)
+    assert not valid_native_image_bytes(content, "image/png")
+
+
+@pytest.mark.parametrize("is_error", [False, True])
+def test_image_bytes_encoding_preserves_the_envelope(is_error: bool) -> None:
+    text = 'Metadata: "quoted" \\ \n café 😀'
+    media_type = 'image/png"\\\n'
+    content = bytes(range(256))
+    assert encode_mcp_image_bytes_result(text, content, media_type, is_error=is_error) == (
+        encode_mcp_image_result(
+            [
+                {"type": "text", "text": text},
+                {
+                    "type": "image",
+                    "mimeType": media_type,
+                    "data": base64.b64encode(content).decode("ascii"),
+                },
+            ],
+            is_error=is_error,
+        )
+    )
 
 
 def _image_output(*, is_error: bool = False) -> str:
@@ -326,4 +382,5 @@ def test_native_image_payload_rejects_oversized_declared_dimensions() -> None:
     buffer = io.BytesIO()
     Image.new("1", (7000, 7000)).save(buffer, format="PNG")  # 49 MP, a few KB
     oversized = base64.b64encode(buffer.getvalue()).decode()
+    assert not valid_native_image_bytes(buffer.getvalue(), "image/png")
     assert native_image_payload(oversized, "image/png") is None

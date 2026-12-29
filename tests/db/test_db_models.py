@@ -33,6 +33,7 @@ from omnigent.db.db_models import (
     SqlUser,
     SqlUserDailyCost,
     SqlWorkflow,
+    Uuid16,
 )
 from omnigent.db.enum_codecs import (
     encode_account_token_kind,
@@ -125,6 +126,24 @@ def _make_item(
     )
 
 
+# ── Uuid16 ──────────────────────────────────────────
+
+
+def test_uuid16_result_processor_returns_bare_hex_for_every_driver_shape() -> None:
+    """Rows are converted by the processor SQLAlchemy calls per value, not by
+    process_result_value, so it must accept every shape a driver returns."""
+    column = Uuid16()
+    convert = column.result_processor(mysql.dialect(), None)
+    raw = bytes(range(16))
+
+    assert convert(raw) == "000102030405060708090a0b0c0d0e0f"
+    assert convert(memoryview(raw)) == "000102030405060708090a0b0c0d0e0f"
+    assert convert("000102030405060708090a0b0c0d0e0f") == "000102030405060708090a0b0c0d0e0f"
+    assert convert(None) is None
+    for stored in (raw, memoryview(raw), raw.hex(), None):
+        assert convert(stored) == column.process_result_value(stored, None)
+
+
 # ── SqlAgent ──────────────────────────────────────────
 
 
@@ -161,6 +180,31 @@ class TestSqlAgent:
             assert loaded is not None
             assert loaded.description == "A test agent"
             assert loaded.updated_at is not None
+
+    def test_description_caps_stored_size_only_on_mysql(self, db_uri: str) -> None:
+        """A description compressing past MySQL's 65,535-byte BLOB is refused before the write."""
+        column_type = SqlAgent.__table__.c.description.type
+        assert column_type.compile(dialect=mysql.dialect()) == "BLOB"
+        value = _incompressible_text(100_000)
+        with pytest.raises(ValueError, match="size limit"):
+            column_type.dialect_impl(mysql.dialect()).process_bind_param(value, None)
+
+        managed = make_managed_session_maker(get_or_create_engine(db_uri))
+        agent = _make_agent()
+        agent.description = value
+        if make_url(db_uri).get_backend_name() == "mysql":
+            # Rejected while binding parameters, before MySQL sees the statement.
+            with pytest.raises(StatementError) as raised, managed() as session:
+                session.add(agent)
+            assert isinstance(raised.value.orig, ValueError)
+            return
+
+        with managed() as session:
+            session.add(agent)
+        with managed() as session:
+            loaded = session.get(SqlAgent, (0, "0ecf75a6ff1ff86bcc1902eb0951ef45"))
+            assert loaded is not None
+            assert loaded.description == value
 
     def test_session_scoped_agent_kind(self, db_uri: str) -> None:
         """A session-scoped agent is stored with kind='session'."""

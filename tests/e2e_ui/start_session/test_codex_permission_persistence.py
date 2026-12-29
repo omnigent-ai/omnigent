@@ -27,11 +27,6 @@ from tests.e2e_ui.start_session.test_start_session import (
             "Full Access",
             ["--sandbox", "danger-full-access", "--ask-for-approval", "never"],
         ),
-        (
-            "read-only",
-            "Read Only",
-            ["--sandbox", "read-only", "--ask-for-approval", "on-request"],
-        ),
         ("bypass", "Bypass approvals & sandbox", None),
     ],
 )

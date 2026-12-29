@@ -14,10 +14,18 @@ from typing import Any
 import httpcore
 import httpx
 
-from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
+from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
+
+# A 429 means the server did not evaluate the request, so the check is sent again once the
+# limit allows, for up to this long before the phase's default verdict applies. That is well
+# under the harness's shortest wait for a verdict (120 s, for the phases no person gates).
+_RATE_LIMIT_BUDGET_S = 60.0
 
 # Read budget for runner→server POSTs that can PARK behind a human-approval
 # ASK gate: policy evaluation (``_evaluate_policy_via_omnigent``) and sub-agent
@@ -57,6 +65,7 @@ async def _evaluate_policy_via_omnigent(
     evaluation_id: str,
     phase: str,
     data: dict[str, Any],
+    factory_role_automation: bool = False,
     on_delivery_failure: Callable[[str], Awaitable[None]] | None = None,
 ) -> None:
     """
@@ -84,6 +93,11 @@ async def _evaluate_policy_via_omnigent(
       already executed, so denying would only block an already-incurred
       side effect.
 
+    A 429 is not such a failure: the server did not evaluate the request, so
+    the check is sent again once the limit allows. The phase default applies
+    only when the limit outlasts :data:`_RATE_LIMIT_BUDGET_S`, and is logged as
+    a rate-limit fallback rather than an evaluation failure.
+
     :param server_client: HTTP client pointed at the Omnigent server.
     :param harness_client: HTTP client pointed at the harness subprocess.
     :param conversation_id: Session/conversation identifier,
@@ -93,6 +107,7 @@ async def _evaluate_policy_via_omnigent(
     :param phase: Proto-style phase string, e.g.
         ``"PHASE_LLM_REQUEST"``.
     :param data: Event data dict for the policy engine.
+    :param factory_role_automation: Bind reviewed automation tool calls to their source session.
     :param on_delivery_failure: Called with *conversation_id* when the verdict
         cannot be delivered after retry; wired by callers to cancel the wedged turn.
     """
@@ -101,7 +116,7 @@ async def _evaluate_policy_via_omnigent(
     # connector-native tools), while advisory LLM phases and TOOL_RESULT
     # (the tool already ran) fail OPEN so a transient outage never hangs
     # the turn.
-    _fail_closed = phase in FAIL_CLOSED_PHASES
+    _fail_closed = fails_closed(phase, data, FAIL_CLOSED_PHASES)
     _default_action = "POLICY_ACTION_DENY" if _fail_closed else "POLICY_ACTION_ALLOW"
     verdict_action = _default_action
     verdict_reason: str | None = (
@@ -110,16 +125,27 @@ async def _evaluate_policy_via_omnigent(
         else None
     )
     verdict_data: _JsonObject | None = None
+    headers = (
+        {ORCHESTRATION_SOURCE_HEADER: conversation_id}
+        if factory_role_automation
+        and phase == "PHASE_TOOL_CALL"
+        and data.get("name") in POLICY_REVIEWED_AUTOMATION_TOOLS
+        else None
+    )
 
-    try:
-        ap_resp = await server_client.post(
+    event: dict[str, Any] = {"type": phase, "data": data}
+    if phase == "PHASE_TOOL_RESULT" and isinstance(data.get("request_data"), dict):
+        # The result phase names its tool on the event, beside the output.
+        event["request_data"] = data["request_data"]
+        event["data"] = {key: value for key, value in data.items() if key != "request_data"}
+
+    def _send() -> Awaitable[httpx.Response]:
+        # Omit headers when unset so clients without that keyword keep working.
+        header_kwargs: dict[str, Any] = {} if headers is None else {"headers": headers}
+        return server_client.post(
             f"/v1/sessions/{conversation_id}/policies/evaluate",
-            json={
-                "event": {
-                    "type": phase,
-                    "data": data,
-                },
-            },
+            json={"event": event},
+            **header_kwargs,
             # A TOOL_CALL/LLM_REQUEST/REQUEST ASK parks server-side in
             # ``_hold_native_ask_gate`` until a human resolves it (up to the
             # deciding policy's ``ask_timeout``, default one day). A 30s read
@@ -133,7 +159,25 @@ async def _evaluate_policy_via_omnigent(
             # server still fails out promptly into the fail-open path below.
             timeout=_ASK_GATE_DELIVERY_TIMEOUT,
         )
-        if ap_resp.status_code == 200:
+
+    try:
+        ap_resp = await wait_out_rate_limits(_send, budget_s=_RATE_LIMIT_BUDGET_S)
+        if ap_resp.status_code == 429:
+            # Still rate limited when the budget ran out: the server never evaluated
+            # the request, so report a rate limit rather than an evaluation failure.
+            if _fail_closed:
+                verdict_reason = (
+                    f"Omnigent policy evaluation was rate limited; failing closed for {phase}."
+                )
+            _logger.warning(
+                "AP policy evaluate for %s still rate limited within its %.0fs budget; "
+                "defaulting to %s",
+                evaluation_id,
+                _RATE_LIMIT_BUDGET_S,
+                _default_action,
+                extra={"session_id": conversation_id, "policy_fallback_reason": "rate_limited"},
+            )
+        elif ap_resp.status_code == 200:
             result = ap_resp.json()
             # A well-formed 200 carries "result"; a malformed body that
             # omits it falls back to _default_action — i.e. DENY on a

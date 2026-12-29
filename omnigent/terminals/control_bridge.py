@@ -819,16 +819,21 @@ async def bridge_tmux_control_to_websocket(
         after any bytes the window-name filter still holds, so the forwarder
         terminates.
         """
-        buffer = b""
+        partial_line: list[bytes] = []
         try:
             while True:
                 data = await stdout.read(_CONTROL_READ_CHUNK)
                 if not data:
                     # tmux control client closed its stdout — server/session gone.
                     return
-                buffer += data
-                # Parse all COMPLETE lines; keep any trailing partial for next read.
-                *lines, buffer = buffer.split(b"\n")
+                *lines, tail = data.split(b"\n")
+                if lines and partial_line:
+                    # Join a fragmented line once, without rescanning its prefix on every read.
+                    partial_line.append(lines[0])
+                    lines[0] = b"".join(partial_line)
+                    partial_line.clear()
+                if tail:
+                    partial_line.append(tail)
                 for raw_line in lines:
                     if not _handle_control_line(raw_line.rstrip(b"\r")):
                         return

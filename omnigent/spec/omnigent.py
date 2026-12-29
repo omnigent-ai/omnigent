@@ -408,6 +408,7 @@ def _mcp_server_to_mcp_tool(config: MCPServerConfig) -> MCPTool:
             args=list(config.args) if config.args else None,
             env=dict(config.env) if config.env else None,
             tools=list(config.tools) if config.tools else None,
+            cwd=config.cwd,
         )
     if config.url is None:
         raise OmnigentError(
@@ -1701,7 +1702,8 @@ def _translate_executor_from_def(
     :param raw_executor: Optional raw YAML ``executor:`` mapping.
         When present, OpenAI Agents SDK wire settings are forwarded
         into ``executor.config`` so the harness subprocess reads the
-        correct API surface and reasoning replay policy. The omnigent
+        correct API surface and reasoning replay policy, and ``variant``
+        lands on ``executor.variant``. The omnigent
         loader silently drops unknown fields on its own
         :class:`~omnigent.inner.datamodel.ExecutorSpec`, so we
         have to recover this field from the raw dict here.
@@ -1788,6 +1790,7 @@ def _translate_executor_from_def(
     # ``HARNESS_OPENAI_AGENTS_USE_RESPONSES``, which controls
     # whether the inner executor uses /responses or /chat/completions.
     # ``use_responses`` is carried via raw_executor when present
+    variant: str | None = None
     if raw_executor is not None:
         use_responses_raw = raw_executor.get("use_responses")
         if use_responses_raw is not None:
@@ -1796,6 +1799,8 @@ def _translate_executor_from_def(
             config["reasoning_item_id_policy"] = raw_executor["reasoning_item_id_policy"]
         if "acp_agent" in raw_executor:
             config["acp_agent"] = raw_executor["acp_agent"]
+        raw_variant = raw_executor.get("variant")
+        variant = str(raw_variant) if raw_variant is not None else None
     # ``auth`` is now parsed by the loader into OmniExecutorSpec.auth;
     # fall back to raw_executor for the top-level agent path that still
     # goes through _translate_executor_from_def(raw_executor=...).
@@ -1825,6 +1830,7 @@ def _translate_executor_from_def(
         model=model or None,
         profile=profile or None,
         auth=auth,
+        variant=variant,
     )
 
 
@@ -1893,6 +1899,7 @@ def _translate_mcp_tool_from_def(
             args=list(tool.args) if tool.args else [],
             env=dict(tool.env) if tool.env else {},
             tools=list(tool.tools) if tool.tools else None,
+            cwd=tool.cwd,
         )
     raise OmnigentError(
         f"omnigent MCP tool {tool_name!r} has neither 'url' nor "

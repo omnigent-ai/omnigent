@@ -1,24 +1,4 @@
-"""
-Unit tests for :mod:`omnigent.runtime.pending_elicitations`.
-
-The pending-elicitations index is a per-conversation set of
-outstanding elicitation ids that powers the sidebar's "needs
-attention" badge. Tests here pin its core invariants directly:
-
-* :func:`record_publish` only acts on
-  ``response.elicitation_request`` events and silently ignores
-  every other type — it sits on the hot SSE publish path.
-* :func:`resolve` removes ids, is idempotent, and cleans up
-  empty conversation sets so :func:`count_for` returns ``0``
-  cleanly.
-* :func:`counts_for` is a one-pass batch lookup that includes
-  every requested id (0 for untracked).
-
-The wire-up between :func:`omnigent.runtime.session_stream.publish`
-and the index lives in
-:file:`tests/runtime/test_session_stream.py`; this file tests the
-module in isolation.
-"""
+"""Guard pending prompt indexing, bounded publication and opening identity."""
 
 from __future__ import annotations
 
@@ -26,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from omnigent.errors import OmnigentError
 from omnigent.runtime import pending_elicitations
 
 
@@ -387,6 +368,75 @@ def test_pending_session_ids_tracks_publish_and_resolve() -> None:
     assert pending_elicitations.pending_session_ids() == ["conv_b"]
 
 
+@pytest.mark.parametrize("resolution", ["resolve", "resolved_event"])
+def test_recorded_root_lasts_as_long_as_the_pending_entry(resolution: str) -> None:
+    """
+    A session's recorded root is dropped with its last outstanding prompt.
+
+    Snapshots skip pending sessions recorded under another root without
+    reading them, so a root must not outlive the entry it describes: a later
+    prompt on the session starts unrecorded until its mirror records again.
+    """
+
+    def resolve(elicitation_id: str) -> None:
+        if resolution == "resolve":
+            pending_elicitations.resolve("conv_a", elicitation_id)
+        else:
+            pending_elicitations.record_publish(
+                "conv_a",
+                {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},
+            )
+
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_1"))
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_2"))
+    pending_elicitations.record_root("conv_a", "conv_root")
+    assert pending_elicitations.roots_for(["conv_a", "conv_untracked"]) == {"conv_a": "conv_root"}
+
+    resolve("elicit_1")
+    assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root"}
+
+    resolve("elicit_2")
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_3"))
+    assert pending_elicitations.roots_for(["conv_a"]) == {}
+
+
+def test_record_root_without_a_pending_entry_leaves_nothing() -> None:
+    """
+    Recording a root for a session with nothing pending is a no-op.
+
+    The ancestor mirror records after the publish, on a worker thread, so the
+    prompt may already be resolved by then. A later prompt on the session must
+    not inherit what that late mirror recorded.
+    """
+    pending_elicitations.record_root("conv_a", "conv_root")
+    assert pending_elicitations.roots_for(["conv_a"]) == {}
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_1"))
+    assert pending_elicitations.roots_for(["conv_a"]) == {}
+
+
+def test_recorded_roots_are_workspace_scoped() -> None:
+    """Session ids collide across workspaces, so each workspace keeps its own roots."""
+    from omnigent.db.db_models import workspace_scope
+
+    with workspace_scope(1):
+        pending_elicitations.record_publish("conv_a", _elicit_event("elicit_1"))
+        pending_elicitations.record_root("conv_a", "conv_root_1")
+    with workspace_scope(2):
+        # Nothing is pending for conv_a in this workspace, so nothing records.
+        pending_elicitations.record_root("conv_a", "conv_root_2")
+        assert pending_elicitations.roots_for(["conv_a"]) == {}
+        pending_elicitations.record_publish("conv_a", _elicit_event("elicit_2"))
+        pending_elicitations.record_root("conv_a", "conv_root_2")
+    with workspace_scope(1):
+        assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root_1"}
+        pending_elicitations.resolve("conv_a", "elicit_1")
+        assert pending_elicitations.roots_for(["conv_a"]) == {}
+    with workspace_scope(2):
+        assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root_2"}
+        pending_elicitations.reset_for_tests()
+        assert pending_elicitations.roots_for(["conv_a"]) == {}
+
+
 def test_record_publish_ignores_tool_observations_for_pending_prompt() -> None:
     """
     Forwarded tool transcript events do not resolve pending prompts.
@@ -534,15 +584,15 @@ def test_set_elicitation_observer_runs_for_request_and_resolved() -> None:
         pending_elicitations.record_publish(
             "conv_a", {"type": "response.output_text.delta", "delta": "hi"}
         )
+        pending_elicitations.record_publish("conv_a", _elicit_event("elicit_direct"))
+        pending_elicitations.resolve("conv_a", "elicit_direct")
     finally:
         pending_elicitations.set_elicitation_observer(None)
 
-    # 2 == one request + one resolved. If 3, the type filter let a
-    # text delta through and the wake notifier would fire on every
-    # streamed token. If 1, the resolved-event branch is skipping the
-    # observer (observer is request-only) and the notifier would never
-    # re-arm.
+    # Both streamed and direct resolution notify; unrelated deltas do not.
     assert seen == [
+        ("conv_a", "response.elicitation_request"),
+        ("conv_a", "response.elicitation_resolved"),
         ("conv_a", "response.elicitation_request"),
         ("conv_a", "response.elicitation_resolved"),
     ]
@@ -621,6 +671,45 @@ def test_lookup_returns_none_for_unknown_id() -> None:
     of the standalone approval page.
     """
     assert pending_elicitations.lookup("elicit_never") is None
+
+
+@pytest.mark.parametrize("limit", ["nodes", "depth", "text", "envelope"])
+def test_answer_lookup_refuses_before_copying_unbounded_events(limit: str) -> None:
+    """The pre-copy guard bounds nesting and width as well as text outside params."""
+    copied = []
+
+    class MarkedText(str):
+        def __deepcopy__(self, memo):
+            copied.append(self)
+            return self
+
+    event = _elicit_event("bounded-read")
+    params: Any = MarkedText("value")
+    if limit == "nodes":
+        params = [params] * 2049
+    elif limit == "depth":
+        for _ in range(17):
+            params = [params]
+    else:
+        params = MarkedText("x" * 65537)
+    event["extra" if limit == "envelope" else "params"] = params
+    # Index-only validation has no server-side pending-count persistence.
+    previous_sink = pending_elicitations._count_persist_hook
+    pending_elicitations.set_count_persist_hook(None)
+    try:
+        pending_elicitations.record_publish("conv_a", event)
+        with pytest.raises(
+            OmnigentError, match="exceeds the router validation budget; answer it in person"
+        ):
+            pending_elicitations.lookup(
+                "bounded-read",
+                conversation_id="conv_a",
+                condition=pending_elicitations.require_bounded_answer_event,
+            )
+    finally:
+        pending_elicitations.set_count_persist_hook(previous_sink)
+    assert copied == []
+    assert pending_elicitations.count_for("conv_a") == 1
 
 
 def test_lookup_returns_none_after_resolve() -> None:
@@ -754,3 +843,161 @@ def test_native_resolution_evidence_is_bounded_and_eviction_is_unknown(
         )
     assert pending_elicitations.native_resolution_for("session", "old") is None
     assert pending_elicitations.native_resolution_for("session", "new") == "confirmed"
+
+
+def test_revision_changes_on_park_and_resolve_even_when_count_reads_the_same() -> None:
+    """
+    A prompt answered and re-asked with no read in between keeps the count at 1,
+    but the revision moves on each park and each resolve, so a client keyed on it
+    refetches the re-asked prompt instead of keeping the answered one.
+    """
+    pending_elicitations.record_publish("conv_r", _elicit_event("elicit_q1"))
+    first = pending_elicitations.revision_for("conv_r")
+    pending_elicitations.record_publish(
+        "conv_r", {"type": "response.elicitation_resolved", "elicitation_id": "elicit_q1"}
+    )
+    drained = pending_elicitations.revision_for("conv_r")
+    pending_elicitations.record_publish("conv_r", _elicit_event("elicit_q2"))
+    reasked = pending_elicitations.revision_for("conv_r")
+
+    assert pending_elicitations.count_for("conv_r") == 1
+    assert 0 < first < drained < reasked
+
+
+def test_revision_is_kept_after_the_last_prompt_resolves() -> None:
+    """
+    A drop to zero is itself a change, so the revision survives the count reaching zero.
+    """
+    pending_elicitations.record_publish("conv_k", _elicit_event("elicit_k"))
+    parked = pending_elicitations.revision_for("conv_k")
+    pending_elicitations.resolve("conv_k", "elicit_k")
+
+    assert pending_elicitations.count_for("conv_k") == 0
+    assert pending_elicitations.revision_for("conv_k") > parked
+    assert pending_elicitations.revisions_for(["conv_k", "conv_untracked"]) == {
+        "conv_k": pending_elicitations.revision_for("conv_k"),
+        "conv_untracked": 0,
+    }
+
+
+def test_revision_does_not_move_for_an_unknown_resolve() -> None:
+    """
+    Resolving an id the index never tracked changes nothing a client could see.
+    """
+    pending_elicitations.record_publish("conv_u", _elicit_event("elicit_u"))
+    before = pending_elicitations.revision_for("conv_u")
+    pending_elicitations.resolve("conv_u", "elicit_other")
+    assert pending_elicitations.revision_for("conv_u") == before
+
+
+def test_counts_and_revisions_come_from_one_read() -> None:
+    pending_elicitations.record_publish("conv_x", _elicit_event("elicit_x1"))
+    pending_elicitations.record_publish("conv_x", _elicit_event("elicit_x2"))
+    counts, revisions = pending_elicitations.counts_and_revisions_for(["conv_x", "conv_none"])
+    assert counts == {"conv_x": 2, "conv_none": 0}
+    assert revisions == {
+        "conv_x": pending_elicitations.revision_for("conv_x"),
+        "conv_none": 0,
+    }
+
+
+def test_count_callback_revision_is_scoped_and_monotonic_across_sessions() -> None:
+    seen: list[tuple[str, int, int]] = []
+
+    def capture(conversation_id: str, count: int) -> None:
+        seen.append((conversation_id, count, pending_elicitations.count_notification_revision()))
+        if conversation_id == "failing":
+            raise RuntimeError("callback failed")
+
+    pending_elicitations.set_count_persist_hook(capture)
+    try:
+        pending_elicitations.record_publish("first", _elicit_event("a"))
+        pending_elicitations.record_publish("second", _elicit_event("b"))
+        with pytest.raises(RuntimeError, match="callback failed"):
+            pending_elicitations.record_publish("failing", _elicit_event("c"))
+        assert [entry[:2] for entry in seen] == [("first", 1), ("second", 1), ("failing", 1)]
+        assert 0 < seen[0][2] < seen[1][2] < seen[2][2]
+        assert pending_elicitations.count_notification_revision() == 0
+    finally:
+        pending_elicitations.set_count_persist_hook(None)
+
+
+@pytest.mark.parametrize("size", [128, 20000], ids=["bounded-schema", "large-schema"])
+@pytest.mark.parametrize("tracked", [False, True], ids=["factory-off", "tracked"])
+def test_publication_compares_only_bounded_tracked_params(tracked, size, record_property) -> None:
+    """Measure payload equality work without replacing the real index or publication path."""
+    import time
+
+    from omnigent.runtime import session_stream
+
+    comparisons = []
+
+    class MeasuredText(str):
+        def __eq__(self, other):
+            comparisons.append(pending_elicitations._lock.locked())
+            return super().__eq__(other)
+
+        def __ne__(self, other):
+            comparisons.append(pending_elicitations._lock.locked())
+            return super().__ne__(other)
+
+    def request():
+        return {
+            "type": "response.elicitation_request",
+            "elicitation_id": "elicit_large",
+            "params": {
+                "mode": "form",
+                "requestedSchema": {"enum": [MeasuredText(str(i)) for i in range(size)]},
+            },
+        }
+
+    original = request()
+    start = time.perf_counter()
+    session_stream.publish("conv_large", original)
+    record_property("first_publication_seconds", time.perf_counter() - start)
+    assert not comparisons
+    if tracked:
+        generation = pending_elicitations.snapshot_for("conv_large", include_generation=True)[0][
+            "generation"
+        ]
+    comparisons.clear()
+    replay = request()
+    start = time.perf_counter()
+    session_stream.publish("conv_large", replay)
+    elapsed = time.perf_counter() - start
+    record_property("publication_seconds", elapsed)
+    record_property("scalar_comparisons", len(comparisons))
+    assert not any(comparisons), "payload comparisons must run outside the registry lock"
+    assert len(comparisons) <= (512 if tracked else 0)
+    assert pending_elicitations.count_for("conv_large") == 1
+    if tracked:
+        assert pending_elicitations.generation_is_current(
+            "conv_large", "elicit_large", generation
+        ) is (size == 128)
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["same-opening", "changed-opening"])
+def test_republication_preserves_only_the_same_bounded_opening(changed) -> None:
+    """Replayed small prompts retain retry fences; changed prompts require a fresh generation."""
+    original = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_replayed",
+        "params": {"mode": "form", "message": "first"},
+    }
+    pending_elicitations.record_publish("conv_replayed", original)
+    generation = pending_elicitations.snapshot_for("conv_replayed", include_generation=True)[0][
+        "generation"
+    ]
+    assert pending_elicitations.begin_answer_attempt(
+        "conv_replayed", "elicit_replayed", generation
+    )
+    pending_elicitations.record_publish(
+        "conv_replayed",
+        {**original, "params": {"mode": "form", "message": "second" if changed else "first"}},
+    )
+    current = pending_elicitations.snapshot_for("conv_replayed", include_generation=True)[0][
+        "generation"
+    ]
+    assert (current != generation) is changed
+    with pending_elicitations.claim_answer("conv_replayed", "elicit_replayed", current) as claimed:
+        assert claimed is changed

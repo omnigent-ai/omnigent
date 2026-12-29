@@ -54,7 +54,8 @@ def _fork(
     ("mode", "expected"),
     [
         ("plan", ["--permission-mode", "plan"]),
-        ("auto", ["--permission-mode", "auto"]),
+        # A pane label alone never grants auto; only the saved args can carry it.
+        ("auto", []),
         # Not selectable in Omnigent, so another host doesn't inherit it.
         ("bypassPermissions", []),
         (None, []),
@@ -63,7 +64,7 @@ def _fork(
 def test_fork_bound_to_another_host_keeps_only_the_recorded_mode(
     db_uri: str, mode: str | None, expected: list[str]
 ) -> None:
-    """The launcher's args stay behind; the mode comes from the label, not the args."""
+    """The launcher's args stay behind; the pane's observed mode can only lower the mode."""
     store = SqlAlchemyConversationStore(db_uri)
     labels = {**_CLAUDE_WRAPPER, **({_MODE_LABEL: mode} if mode else {})}
     # A selector-looking prompt value must never become a flag on the fork.

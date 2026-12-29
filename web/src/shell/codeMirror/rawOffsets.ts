@@ -3,6 +3,9 @@
 
 import { type EditorState, StateEffect, StateField, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import { preferredLineBreak } from "@/lib/textEditing/lineEndings";
+
+export { documentTextOf, preferredLineBreak } from "@/lib/textEditing/lineEndings";
 
 /** Converts between raw file offsets and CodeMirror document positions. */
 export class RawOffsetMap {
@@ -72,11 +75,6 @@ export const rawDocument = StateField.define<RawDocument>({
   },
 });
 
-/** The document text for raw file content, with every line break as "\n". */
-export function documentTextOf(raw: string): string {
-  return raw.replace(/\r\n?/g, "\n");
-}
-
 /**
  * The selected text with the file's own line breaks: from the raw file while
  * the buffer still matches it, otherwise from the edited buffer.
@@ -120,22 +118,6 @@ export const copyRawSelection = EditorView.domEventHandlers({
     return true;
   },
 });
-
-/** The line break a saved file uses: "\r\n" when most of the file's breaks are, as Monaco picks. */
-export function preferredLineBreak(raw: string): "\n" | "\r\n" {
-  let crlf = 0;
-  let other = 0;
-  for (let index = 0; index < raw.length; index += 1) {
-    const code = raw.charCodeAt(index);
-    if (code === 13 && raw.charCodeAt(index + 1) === 10) {
-      crlf += 1;
-      index += 1;
-    } else if (code === 10 || code === 13) {
-      other += 1;
-    }
-  }
-  return crlf > other ? "\r\n" : "\n";
-}
 
 /** The file text to save for `doc`, with every line break as `lineBreak`. */
 export function savedTextOf(doc: Text, lineBreak: "\n" | "\r\n"): string {

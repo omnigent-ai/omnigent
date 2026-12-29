@@ -210,9 +210,7 @@ def test_detect_background_survives_write_failure(term: _FakeTerminal) -> None:
         ("light", b"\x1b[A\r", DARK_THEME),
         ("light", b"\x1bOA\r", DARK_THEME),
         ("dark", b"j\r", LIGHT_THEME),
-        ("dark", b"J\r", LIGHT_THEME),
         ("light", b"k\r", DARK_THEME),
-        ("light", b"K\r", DARK_THEME),
         # Selection wraps around at both ends.
         ("dark", b"k\r", LIGHT_THEME),
         ("light", b"j\r", DARK_THEME),

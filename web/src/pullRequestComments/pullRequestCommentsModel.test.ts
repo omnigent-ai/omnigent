@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import type { PullRequestComment } from "@/newPullRequestPage/hooks/usePullRequests";
@@ -200,7 +201,7 @@ describe("filters", () => {
 });
 
 describe("sortItems", () => {
-  it("reverses for newest first and orders by file, then line, for By File", () => {
+  it("reverses for newest first and orders by file, then line, for By file", () => {
     const items = listed(
       [comment("bob", "x", "2026-10-05T00:00:00Z")],
       [
@@ -230,7 +231,7 @@ describe("sortItems", () => {
     thread(id, { comments: { data: comments, has_more: false, next_cursor: null } });
   const keys = (items: readonly { key: string }[]) => items.map((item) => item.key);
 
-  it("puts drafts first in Newest First and last in Oldest First, undated after dated", () => {
+  it("puts drafts first in Newest first and last in Oldest first, undated after dated", () => {
     const items = listed(
       [
         {
@@ -305,7 +306,7 @@ describe("sortItems", () => {
     ]);
   });
 
-  it("sorts drafts by file and line like any thread under By File", () => {
+  it("sorts drafts by file and line like any thread under By file", () => {
     const items = listed(
       [],
       [

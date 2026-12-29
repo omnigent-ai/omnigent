@@ -475,7 +475,7 @@ _PERMISSIONS_RULE_FIELD = """\
    ╰───────────────────────────────────────────────╯
    Enter to submit · Esc to cancel
 """
-_PERMISSIONS_ALLOW_LIST = """\
+_PERMISSIONS_UNFRAMED_ALLOW_LIST = """\
    Permissions  Recently denied   Allow   Ask   Deny   Workspace
    Claude Code won't ask before using allowed tools.
    ❯ 1. Bash(echo:*)
@@ -534,7 +534,7 @@ _PERMISSIONS_SAVE_LOCATION = """\
     "pane",
     [
         _PERMISSIONS_RULE_FIELD,
-        _PERMISSIONS_ALLOW_LIST,
+        _PERMISSIONS_UNFRAMED_ALLOW_LIST,
         _PERMISSIONS_LIST_HEADER_FOCUSED,
         _PERMISSIONS_LIST_ROW_FOCUSED,
         _PERMISSIONS_WORKSPACE_TAB,
@@ -614,7 +614,7 @@ def test_a_permissions_dialog_that_never_closes_is_named_and_nothing_is_typed(
 ) -> None:
     """Only Escapes reach a dialog that outlives the dismissal window; the refusal names it."""
     sent: list[tuple[str, ...]] = []
-    monkeypatch.setattr(bridge, "_capture_pane", lambda *_: _PERMISSIONS_ALLOW_LIST)
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *_: _PERMISSIONS_UNFRAMED_ALLOW_LIST)
     monkeypatch.setattr(bridge, "_run_tmux", lambda *args: sent.append(args))
     monkeypatch.setattr(bridge, "_CLAUDE_READY_POLL_INTERVAL_S", 0.001)
     monkeypatch.setattr(bridge, "_OCCUPIED_INPUT_DISMISS_RETRY_INTERVAL_S", 0.01)
@@ -662,3 +662,52 @@ def test_a_decision_prompt_under_permissions_talk_stays_pending(
     with pytest.raises(bridge.ClaudeUserPromptPending):
         bridge.inject_user_message(native_bridge, content="Status check. This is not an answer.")
     assert sent == []
+
+
+_PERMISSIONS_ALLOW_LIST = """\
+❯ /permissions
+
+────────────────────────────────────────────────────────────────────────────
+  Permissions  Recently denied   Allow   Ask   Deny   Auto mode
+   Workspace
+
+  Claude Code won't ask before using allowed tools.
+  ╭───────────────────────────────────────────────╮
+  │ ⌕ Search…                                     │
+  ╰───────────────────────────────────────────────╯
+
+    1.  Add a new rule…
+  ❯ 2.  Bash(echo:*)
+
+  ↑/↓ to navigate · Enter to select · ←/→ to switch · Esc to cancel
+"""
+_PERMISSIONS_RULE_EDITOR = """\
+❯ /permissions
+
+────────────────────────────────────────────────────────────────────────────
+  Add allow permission rule
+
+  Permission rules are a tool name, optionally followed by a specifier in
+  parentheses.
+  e.g., WebFetch or Bash(ls *)
+
+  ╭──────────────────────────────────────────────────────────────────────╮
+  │ Bash(echo:*)                                                         │
+  ╰──────────────────────────────────────────────────────────────────────╯
+
+
+  Enter to submit · Esc to cancel
+"""
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [_PERMISSIONS_ALLOW_LIST, _PERMISSIONS_RULE_EDITOR],
+    ids=["allow-list", "rule-editor"],
+)
+def test_an_open_permissions_dialog_is_not_a_pending_prompt(
+    native_bridge: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    """A settings dialog the user opened is not a decision Claude is waiting on."""
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *_: pane)
+    assert not bridge.has_pending_user_prompt(native_bridge)

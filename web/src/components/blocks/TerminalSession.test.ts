@@ -6,6 +6,7 @@
 // terminal link provider delegates to — the piece that makes terminal URLs
 // open the right way — so we pin it here.
 
+import { toast } from "sonner";
 import { Terminal } from "@xterm/xterm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -13,6 +14,7 @@ import {
   TerminalSession,
   WHEEL_REPORTS_MAX_PER_EVENT,
   applyTerminalCopy,
+  ctrlChord,
   decodeTerminalClipboardBase64,
   hadRecentTerminalInput,
   isUnexpectedTerminalClose,
@@ -24,12 +26,17 @@ import {
   terminalFitReserveWidth,
   terminalTheme,
   terminalKeyEventPayload,
+  terminalTouchKeyBytes,
   touchScrollPayload,
   type ConnectionState,
   wheelReportPayload,
   type WheelMouseState,
   type WheelScreenMetrics,
 } from "./TerminalSession";
+import { terminalSurfaceColors } from "@/lib/terminalPalette";
+import { PALETTES } from "@/lib/themePalette";
+import { DEFAULT_FIND_OPTIONS } from "@/components/FindBar";
+import { terminalFindColors, terminalSearchOptions } from "./terminalFind";
 
 describe("openTerminalLink", () => {
   afterEach(() => {
@@ -304,6 +311,65 @@ describe("terminalTheme", () => {
     expect(theme.foreground).toBe("#e4e4e7");
     expect(theme.brightBlack).toBe("#71717a");
   });
+
+  it("keeps the fixed colors whatever theme is on screen, and each selected cell's own color", () => {
+    document.documentElement.setAttribute("data-theme", "nord");
+    try {
+      expect(terminalTheme(false)).toMatchObject({
+        background: "#ffffff",
+        foreground: "#18181b",
+        cursor: "#0891b2",
+        cursorAccent: "#ffffff",
+        selectionBackground: "#0891b233",
+      });
+      expect(terminalTheme(true)).toMatchObject({
+        background: "#0a0a0a",
+        foreground: "#e4e4e7",
+        cursor: "#22d3ee",
+        cursorAccent: "#0a0a0a",
+        selectionBackground: "#22d3ee33",
+      });
+      for (const isDark of [false, true]) {
+        expect(terminalTheme(isDark)).not.toHaveProperty("selectionForeground");
+      }
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
+  });
+
+  it("draws selected text as the app's own selection does, given the theme's colors", () => {
+    document.documentElement.setAttribute("data-theme", "solarized");
+    try {
+      const solarized = PALETTES.find((palette) => palette.id === "solarized")!;
+      for (const isDark of [false, true]) {
+        const tokens = solarized.tokens[isDark ? "dark" : "light"];
+        expect(terminalTheme(isDark, terminalSurfaceColors(isDark))).toMatchObject({
+          selectionBackground: tokens.selectionBackground,
+          selectionForeground: tokens.selectionForeground,
+        });
+      }
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
+  });
+
+  it("takes its background and text from the theme's colors it's given", () => {
+    document.documentElement.setAttribute("data-theme", "nord");
+    try {
+      const nord = PALETTES.find((palette) => palette.id === "nord")!;
+      expect(terminalTheme(false, terminalSurfaceColors(false))).toMatchObject({
+        background: nord.tokens.light.background,
+        foreground: nord.tokens.light.foreground,
+        cursorAccent: nord.tokens.light.background,
+        selectionBackground: nord.tokens.light.selectionBackground,
+      });
+      expect(terminalTheme(true, terminalSurfaceColors(true)).background).toBe(
+        nord.tokens.dark.background,
+      );
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
+  });
 });
 
 describe("terminalKeyEventPayload", () => {
@@ -322,12 +388,40 @@ describe("terminalKeyEventPayload", () => {
   });
 
   it("maps macOS Cmd line shortcuts to their readline control bytes", () => {
-    // WHY: Option+key works because xterm encodes Alt as ESC-prefixes, but
-    // Cmd (metaKey) combos reach neither xterm nor the PTY — native-terminal
+    // WHY: Cmd (metaKey) combos reach neither xterm nor the PTY — native-terminal
     // line editing (delete to start / home / end) silently did nothing.
     expect(terminalKeyEventPayload(keyEvent({ key: "Backspace", metaKey: true }))).toBe("\x15");
     expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", metaKey: true }))).toBe("\x01");
     expect(terminalKeyEventPayload(keyEvent({ key: "ArrowRight", metaKey: true }))).toBe("\x05");
+  });
+
+  it("moves a word on macOS Option+Left/Right, as Ghostty and iTerm send ESC b and ESC f", () => {
+    // xterm.js encodes Option+Left as ESC [1;3D, which a default zsh or bash prompt doesn't bind.
+    const mac = true;
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", altKey: true }), mac)).toBe(
+      "\x1bb",
+    );
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowRight", altKey: true }), mac)).toBe(
+      "\x1bf",
+    );
+  });
+
+  it("leaves Option+arrows with another modifier, and Alt+arrows off macOS, to xterm", () => {
+    const mac = true;
+    // Option+Shift+Left/Right move a workspace tab; Option+Up/Down have no word meaning.
+    for (const init of [
+      { key: "ArrowLeft", altKey: true, shiftKey: true },
+      { key: "ArrowRight", altKey: true, ctrlKey: true },
+      { key: "ArrowUp", altKey: true },
+      { key: "ArrowDown", altKey: true },
+    ]) {
+      expect(terminalKeyEventPayload(keyEvent(init), mac)).toBeNull();
+    }
+    // Linux and Windows terminals send the modified cursor key, as xterm.js does.
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", altKey: true }), false)).toBeNull();
+    expect(
+      terminalKeyEventPayload(keyEvent({ key: "ArrowRight", altKey: true }), false),
+    ).toBeNull();
   });
 
   it("keeps browser-owned Cmd combos off the mapping", () => {
@@ -384,6 +478,28 @@ describe("terminalKeyEventPayload", () => {
     expect(
       terminalKeyEventPayload(keyEvent({ key: "Enter", shiftKey: true, altKey: true })),
     ).toBeNull();
+  });
+});
+
+describe("touch key bytes", () => {
+  it("sends what a keyboard sends for each key bar key", () => {
+    expect(terminalTouchKeyBytes("escape", false)).toBe("\x1b");
+    expect(terminalTouchKeyBytes("tab", false)).toBe("\t");
+    expect(
+      (["up", "down", "right", "left"] as const).map((key) => terminalTouchKeyBytes(key, false)),
+    ).toEqual(["\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"]);
+    expect(terminalTouchKeyBytes("up", true)).toBe("\x1bOA");
+  });
+
+  it("turns a character into its Ctrl chord, or null when it has none", () => {
+    expect(ctrlChord("b")).toBe("\x02");
+    expect(ctrlChord("B")).toBe("\x02");
+    expect(ctrlChord("c")).toBe("\x03");
+    expect(ctrlChord("[")).toBe("\x1b");
+    expect(ctrlChord(" ")).toBe("\x00");
+    expect(ctrlChord("?")).toBe("\x7f");
+    expect(ctrlChord("1")).toBeNull();
+    expect(ctrlChord("é")).toBeNull();
   });
 });
 
@@ -667,8 +783,10 @@ class FakeWebSocket {
     FakeWebSocket.instances.push(this);
   }
 
-  addEventListener(type: string, fn: (ev: unknown) => void) {
-    (this.listeners[type] ??= []).push(fn);
+  addEventListener(type: string, fn: (ev: unknown) => void, options?: { signal?: AbortSignal }) {
+    const listeners = (this.listeners[type] ??= []);
+    listeners.push(fn);
+    options?.signal?.addEventListener("abort", () => listeners.splice(listeners.indexOf(fn), 1));
   }
 
   send(data: string | Uint8Array) {
@@ -758,6 +876,154 @@ describe("TerminalSession", () => {
     return { session, states, container, socket: FakeWebSocket.instances.at(-1)! };
   }
 
+  /** The binary (typed input) frames the session has sent. */
+  function binaryFrames(socket: FakeWebSocket) {
+    return socket.sent.filter((frame) => typeof frame !== "string");
+  }
+
+  it("visibly refuses disconnected typing and pasting, and never replays them on open", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("disconnected");
+    const { session, socket } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    term.paste("pasted text");
+    expect(notice).toHaveBeenCalledOnce();
+    term.input("dangerous command");
+    term.input("\r");
+    expect(notice).toHaveBeenCalledOnce();
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining("input was not sent"), {
+      id: "terminal-input-refused",
+    });
+    expect(socket.sent).toEqual([]);
+    socket.open();
+    expect(binaryFrames(socket)).toEqual([]);
+    term.input("pwd");
+    expect(binaryFrames(socket)).toEqual([new TextEncoder().encode("pwd")]);
+    socket.close();
+    socket.emit("close", { code: 1006, reason: "connection lost" });
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining("Delivery may be incomplete"), {
+      id: "terminal-input-uncertain",
+    });
+    term.input("new command");
+    expect(notice).toHaveBeenCalledTimes(3);
+    session.dispose();
+    // Another terminal's attempt shows it under the same toast id.
+    const next = makeSession();
+    (next.session as unknown as { term: Terminal }).term.input("other");
+    expect(notice).toHaveBeenCalledTimes(4);
+    expect(notice).toHaveBeenLastCalledWith(expect.stringContaining("input was not sent"), {
+      id: "terminal-input-refused",
+    });
+    next.session.dispose();
+    notice.mockRestore();
+  });
+
+  it("warns again after a connection that accepted no typing closes", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("disconnected");
+    const { session, socket } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    term.input("before open");
+    expect(notice).toHaveBeenCalledOnce();
+    socket.open();
+    socket.close();
+    socket.emit("close", { code: 1006, reason: "connection lost" });
+    term.input("after close");
+    expect(notice).toHaveBeenCalledTimes(2);
+    expect(binaryFrames(socket)).toEqual([]);
+    session.dispose();
+    notice.mockRestore();
+  });
+
+  it("refuses a Shift+Enter typed while disconnected and sends it once open", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("disconnected");
+    const { session, container, socket } = makeSession();
+    const shiftEnter = () =>
+      container.querySelector("textarea")!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    shiftEnter();
+    expect(notice).toHaveBeenCalledOnce();
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining("input was not sent"), {
+      id: "terminal-input-refused",
+    });
+    expect(socket.sent).toEqual([]);
+    socket.open();
+    shiftEnter();
+    expect(binaryFrames(socket)).toEqual([new TextEncoder().encode(SHIFT_ENTER_CSI_U)]);
+    session.dispose();
+    notice.mockRestore();
+  });
+
+  it("warns about a write racing disconnect without replaying it", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("uncertain");
+    const { session, socket } = makeSession();
+    socket.open();
+    const send = vi.spyOn(socket, "send").mockImplementation(() => {
+      socket.readyState = FakeWebSocket.CLOSED;
+      throw new Error("socket closed during write");
+    });
+    const term = (session as unknown as { term: Terminal }).term;
+    expect(() => term.input("command\r")).not.toThrow();
+    expect(send).toHaveBeenCalledOnce();
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining("Delivery may be incomplete"), {
+      id: "terminal-input-uncertain",
+    });
+    // The socket's own close follows; it neither warns again nor resends.
+    socket.emit("close", { code: 1006, reason: "connection lost" });
+    expect(notice).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+    send.mockRestore();
+    session.dispose();
+    notice.mockRestore();
+  });
+
+  it("does not flag typed input when the terminal ends deliberately", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("ended");
+    const { session, socket } = makeSession();
+    socket.open();
+    const term = (session as unknown as { term: Terminal }).term;
+    term.input("exit\r");
+    expect(binaryFrames(socket)).toEqual([new TextEncoder().encode("exit\r")]);
+    socket.close();
+    socket.emit("close", { code: 1000, reason: "" });
+    expect(notice).not.toHaveBeenCalled();
+    session.dispose();
+    notice.mockRestore();
+  });
+
+  it("does not flag typed input when the view disposes the terminal", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("disposed");
+    const { session, socket } = makeSession();
+    socket.open();
+    (session as unknown as { term: Terminal }).term.input("ls\r");
+    session.dispose();
+    // The browser still fires close after dispose's ws.close(); nothing hears it.
+    socket.emit("close", { code: 1005, reason: "" });
+    expect(notice).not.toHaveBeenCalled();
+    notice.mockRestore();
+  });
+
+  it("does not flag input once output has come back after it", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("echoed");
+    const { session, socket } = makeSession();
+    socket.open();
+    const term = (session as unknown as { term: Terminal }).term;
+    term.input("pwd\r");
+    const bytes = new TextEncoder().encode("pwd\r\n/home\r\n");
+    const data = new ArrayBuffer(bytes.length);
+    new Uint8Array(data).set(bytes);
+    socket.emit("message", { data });
+    socket.close();
+    socket.emit("close", { code: 1006, reason: "connection lost" });
+    expect(notice).not.toHaveBeenCalled();
+    session.dispose();
+    notice.mockRestore();
+  });
+
   it("reports 'connected' and sends an initial resize on socket open", () => {
     // WHY: the open handler must push a resize frame before the user sees the
     // default 80x24, then surface kind:"connected" to React. readyState is
@@ -820,6 +1086,141 @@ describe("TerminalSession", () => {
     session.dispose();
   });
 
+  it("reads screen rows with faint text blanked and stamps input and output", async () => {
+    const { socket, session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    socket.open();
+    await new Promise<void>((resolve) => {
+      term.write("❯ 漢字 typed \x1b[2mhint\x1b[22m", resolve);
+    });
+
+    const { rows, typedRows } = session.readScreen();
+    expect(rows[0].trimEnd()).toBe("❯ 漢字 typed hint");
+    expect(typedRows[0].trimEnd()).toBe("❯ 漢字 typed");
+    const { inputAt, outputAt } = session.lastActivity();
+    expect(inputAt).toBe(0);
+    expect(outputAt).toBeGreaterThan(0);
+    term.input("x");
+    expect(session.lastActivity().inputAt).toBeGreaterThanOrEqual(outputAt);
+    session.dispose();
+  });
+
+  describe("touch keys", () => {
+    function sentInput(socket: FakeWebSocket) {
+      return socket.sent.flatMap((frame) =>
+        typeof frame === "string" ? [] : [new TextDecoder().decode(frame)],
+      );
+    }
+
+    it("applies an armed Ctrl to the next typed character only", () => {
+      const onInput = vi.fn();
+      const { socket, session } = makeSession(undefined, onInput);
+      const term = (session as unknown as { term: Terminal }).term;
+      socket.open();
+      const onUsed = vi.fn();
+      session.armCtrl(onUsed);
+      // Longer input, such as an escape sequence, is not the chord's letter.
+      term.input("ls", true);
+      expect(onUsed).not.toHaveBeenCalled();
+      term.input("b", true);
+      term.input("b", true);
+      expect(sentInput(socket)).toEqual(["ls", "\x02", "b"]);
+      expect(onUsed).toHaveBeenCalledOnce();
+      expect(onInput).toHaveBeenCalledTimes(3);
+      session.armCtrl(vi.fn());
+      session.armCtrl(null);
+      term.input("c", true);
+      expect(sentInput(socket).at(-1)).toBe("c");
+      session.dispose();
+    });
+
+    it("passes a one-character paste through and keeps Ctrl for the next typed character", async () => {
+      const { socket, session } = makeSession();
+      const term = (session as unknown as { term: Terminal }).term;
+      const pasteEvent = (text: string) => {
+        const event = new Event("paste", { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "clipboardData", { value: { getData: () => text } });
+        return event;
+      };
+      socket.open();
+      const onUsed = vi.fn();
+      session.armCtrl(onUsed);
+      term.textarea!.dispatchEvent(pasteEvent("c"));
+      term.element!.dispatchEvent(pasteEvent("c"));
+      session.pasteCommand("c", vi.fn(), { submit: true });
+      await new Promise<void>((resolve) => {
+        term.write("\x1b[?2004h", resolve);
+      });
+      term.textarea!.dispatchEvent(pasteEvent("c"));
+      expect(onUsed).not.toHaveBeenCalled();
+      term.input("b", true);
+      expect(sentInput(socket)).toEqual(["c", "c", "c", "\r", "\x1b[200~c\x1b[201~", "\x02"]);
+      expect(onUsed).toHaveBeenCalledOnce();
+      session.dispose();
+    });
+
+    it("sends key bar keys as input, in the program's cursor key mode, disarming Ctrl", async () => {
+      const onInput = vi.fn();
+      const { socket, session } = makeSession(undefined, onInput);
+      const term = (session as unknown as { term: Terminal }).term;
+      socket.open();
+      const onUsed = vi.fn();
+      session.armCtrl(onUsed);
+      session.sendTouchKey("escape");
+      session.sendTouchKey("up");
+      term.input("b", true);
+      await new Promise<void>((resolve) => {
+        term.write("\x1b[?1h", resolve);
+      });
+      session.sendTouchKey("up");
+      expect(sentInput(socket)).toEqual(["\x1b", "\x1b[A", "b", "\x1bOA"]);
+      expect(onUsed).not.toHaveBeenCalled();
+      expect(onInput).toHaveBeenCalledTimes(4);
+      session.dispose();
+      session.sendTouchKey("tab");
+      expect(sentInput(socket)).toHaveLength(4);
+    });
+  });
+
+  it("gives emoji the two columns tmux and the TUIs give them, so redraws line up", async () => {
+    // tmux holds the pane at these widths and the TUI positions its redraws by them.
+    const { socket, session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    const widths = (texts: string[]) =>
+      Promise.all(
+        texts.map(
+          (text) =>
+            new Promise<[string, number]>((resolve) => {
+              term.write(`\x1b[H\x1b[2K${text}`, () => resolve([text, term.buffer.active.cursorX]));
+            }),
+        ),
+      );
+    // Widths tmux 3.6a reports through #{cursor_x}, including VS16, skin tone, flag and ZWJ.
+    const wide = ["😀", "✅", "⚡", "⚠️", "❤️", "👍🏽", "🇮🇳", "👨‍👩‍👧", "中"];
+    expect(await widths(wide)).toEqual(wide.map((text) => [text, 2]));
+    const narrow = ["a", "é", "─", "❯", "⏺"];
+    expect(await widths(narrow)).toEqual(narrow.map((text) => [text, 1]));
+
+    // A status update that moves to its column and rewrites the value in place.
+    await new Promise<void>((resolve) => {
+      term.write("\x1b[H\x1b[2K😀✅⚡ status: idle\x1b[1;16Hbusy", resolve);
+    });
+    expect(session.readScreen().rows[0].trimEnd()).toBe("😀✅⚡ status: busy");
+
+    // Pane output frames can end inside a cluster, so send one code point per frame.
+    for (const codePoint of "\x1b[H\x1b[2K⚠️❤️👍🏽🇮🇳👨‍👩‍👧 status: idle\x1b[1;20Hbusy") {
+      const bytes = new TextEncoder().encode(codePoint);
+      const data = new ArrayBuffer(bytes.length);
+      new Uint8Array(data).set(bytes);
+      socket.emit("message", { data });
+    }
+    await new Promise<void>((resolve) => {
+      term.write("", resolve);
+    });
+    expect(session.readScreen().rows[0].trimEnd()).toBe("⚠️❤️👍🏽🇮🇳👨‍👩‍👧 status: busy");
+    session.dispose();
+  });
+
   describe("pasteCommand", () => {
     function inputFrames(socket: FakeWebSocket) {
       return socket.sent.flatMap((frame) =>
@@ -844,6 +1245,22 @@ describe("TerminalSession", () => {
       socket.close();
       session.pasteCommand("pwd", onResult);
       expect(inputFrames(socket)).toHaveLength(1);
+      session.dispose();
+    });
+
+    it("presses Enter after the paste when submitting", async () => {
+      const { socket, session } = makeSession();
+      const term = (session as unknown as { term: Terminal }).term;
+      const onResult = vi.fn();
+      socket.open();
+      session.pasteCommand("pwd\n", onResult, { submit: true });
+      expect(inputFrames(socket)).toEqual(["pwd", "\r"]);
+      session.pasteCommand("printf hello\npwd", onResult, { submit: true });
+      await new Promise<void>((resolve) => {
+        term.write("\x1b[?2004h", resolve);
+      });
+      expect(inputFrames(socket).slice(2)).toEqual(["\x1b[200~printf hello\rpwd\x1b[201~", "\r"]);
+      expect(onResult).toHaveBeenCalledTimes(2);
       session.dispose();
     });
 
@@ -1199,6 +1616,121 @@ describe("TerminalSession", () => {
     session.dispose();
   });
 
+  it("finds text in the scrollback, newest match first, and steps through the matches", async () => {
+    // Terminal output is drawn on a canvas, so the page's own find can't see it.
+    const { session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    await new Promise<void>((resolve) => {
+      term.write("build one\r\nnothing here\r\nbuild two\r\nbuild three\r\n", resolve);
+    });
+    const results: { index: number; count: number }[] = [];
+    const stop = session.onFindResults((result) => results.push(result));
+    const options = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 2, count: 3 });
+    expect(term.getSelection()).toBe("build");
+    expect(term.getSelectionPosition()?.start.y).toBe(3);
+
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+    session.find("build", options, "next");
+    session.find("build", options, "next");
+    // Past the last match it wraps to the first.
+    expect(results.at(-1)).toEqual({ index: 0, count: 3 });
+
+    // Typing on keeps the selected match while it still matches.
+    session.find("build o", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 0, count: 1 });
+    expect(term.getSelectionPosition()?.start.y).toBe(0);
+
+    session.find("missing", options, "previous");
+    expect(results.at(-1)).toEqual({ index: -1, count: 0 });
+
+    stop();
+    session.clearFind();
+    session.dispose();
+    // A disposed session ignores find.
+    expect(() => session.find("build", options, "next")).not.toThrow();
+  });
+
+  it("re-searches in place: the selected match stays as the view's find searches again", async () => {
+    // The view re-searches on a changed query, option or theme, clearing first.
+    const { session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    await new Promise<void>((resolve) => {
+      term.write("build one\r\nbuild two\r\nbuild three\r\n", resolve);
+    });
+    const results: { index: number; count: number }[] = [];
+    session.onFindResults((result) => results.push(result));
+    const options = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+    session.find("build", options, "previous");
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+
+    // The same search again, a toggled option, and a theme's new match colors.
+    const caseSensitive = terminalSearchOptions(
+      { ...DEFAULT_FIND_OPTIONS, caseSensitive: true },
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+    const darkColors = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#0a0a0a", "#d4972a"),
+    );
+    for (const searchAgain of [options, caseSensitive, darkColors]) {
+      session.clearFind();
+      session.find("build", { ...searchAgain, incremental: true }, "previous");
+      expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+    }
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+    expect(term.getSelectionPosition()?.start.y).toBe(1);
+    session.dispose();
+  });
+
+  it("counts output that arrives during a search, and scrolls to a match above the screen", async () => {
+    const { session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    const write = (data: string) =>
+      new Promise<void>((resolve) => {
+        term.write(data, resolve);
+      });
+    // The first match scrolls off into the scrollback.
+    await write(`build first\r\n${"filler\r\n".repeat(term.rows * 2)}build second\r\n`);
+    const results: { index: number; count: number }[] = [];
+    session.onFindResults((result) => results.push(result));
+    const options = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 1, count: 2 });
+
+    // New matching output updates the count once it settles, keeping the selected match.
+    await write("build third\r\n");
+    // The addon re-counts 200 ms after output settles.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 300);
+    });
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+
+    // The first match is above the screen, so stepping to it scrolls up. jsdom has no layout
+    // for xterm to scroll, so the scroll it asks for is what's checked.
+    expect(term.buffer.active.viewportY).toBeGreaterThan(0);
+    const scrollLines = vi.spyOn(term, "scrollLines");
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 0, count: 3 });
+    expect(term.getSelectionPosition()?.start.y).toBe(0);
+    expect(scrollLines).toHaveBeenCalledTimes(1);
+    expect(scrollLines.mock.calls[0]![0]).toBeLessThan(-term.rows);
+    session.dispose();
+  });
+
   it("does not trust raw pane OSC 52 clipboard writes", async () => {
     vi.spyOn(performance, "now").mockReturnValue(10_000);
     const onClipboardRequest = vi.fn();
@@ -1346,6 +1878,22 @@ describe("TerminalSession", () => {
     session.setTheme(true);
     expect(socket).toBe(before);
     expect(socket.closed).toBe(false);
+    session.dispose();
+  });
+
+  it("draws in the colors it's given, and in the fixed colors without them", () => {
+    const { session } = makeSession();
+    const { term } = session as unknown as { term: Terminal };
+    expect(term.options.theme).toEqual(terminalTheme(false));
+    // The default palette's dark colors, which differ from the fixed ones.
+    const colors = terminalSurfaceColors(true);
+    session.setTheme(true, colors);
+    expect(term.options.theme).toMatchObject({
+      background: "#0e0b19",
+      selectionForeground: colors.selectionForeground,
+    });
+    session.setTheme(true);
+    expect(term.options.theme).toEqual(terminalTheme(true));
     session.dispose();
   });
 

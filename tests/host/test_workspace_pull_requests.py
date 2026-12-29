@@ -8,8 +8,10 @@ A provider read past the scope check is a test failure unless the case allows it
 from __future__ import annotations
 
 import copy
+import json
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -37,6 +39,7 @@ from omnigent.runner import (
 )
 from omnigent.runner.github_images import ImageRefused, PullRequestImage
 from omnigent.runner.pull_request_errors import (
+    SANDBOX_ACCOUNT_MESSAGE,
     CommentChangedError,
     PullRequestChangedError,
     PullRequestError,
@@ -137,6 +140,21 @@ async def test_capabilities_list_pull_requests_only_for_a_call_with_a_session(
     assert not set(_PULL_REQUEST_METHODS) & _capabilities(without)
 
 
+async def test_capabilities_say_the_info_names_the_write_account_only_with_pull_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client offers changes as the account the info names only where the host lists this."""
+    monkeypatch.setattr("shutil.which", lambda tool: f"/usr/bin/{tool}")
+    with_session, _, _ = await _answer(_frame(tmp_path, "GetCapabilities"))
+    without, _, _ = await _answer(_frame(tmp_path, "GetCapabilities", session_id=None))
+    monkeypatch.setattr("shutil.which", lambda _tool: None)
+    without_gh, _, _ = await _answer(_frame(tmp_path, "GetCapabilities"))
+
+    assert "pull_request_account.write_account" in _capabilities(with_session)
+    assert "pull_request_account.write_account" not in _capabilities(without)
+    assert "pull_request_account.write_account" not in _capabilities(without_gh)
+
+
 async def test_the_host_refuses_a_pr_another_session_recorded(
     tmp_path: Path, provider_reads: list[str | None]
 ) -> None:
@@ -170,6 +188,58 @@ async def test_the_servers_vouch_reaches_the_read_on_its_worker_thread(
 
     assert code is None
     assert provider_reads == [_PR]
+
+
+@pytest.fixture
+def gh_stamps(monkeypatch: pytest.MonkeyPatch) -> list[tuple[bool, bool]]:
+    """Each gh process the provider's real read starts: the read-budget and ETag-reads flags it
+    ran under. Only gh itself is faked, answering every call with an empty list."""
+    from omnigent.runner import github_etag_reads
+
+    seen: list[tuple[bool, bool]] = []
+
+    def run(argv: list[str], **_kwargs: Any) -> tuple[int | None, str, str]:
+        seen.append((pr_resource.github_read_budget_on(), github_etag_reads.enabled()))
+        return 0, "[]", ""
+
+    monkeypatch.setattr(github_resource, "_run", run)
+    return seen
+
+
+async def _read_files_stamped(
+    root: Path, *, read_budget: bool | None = None, etag_reads: bool | None = None
+) -> None:
+    frame = _frame(root, "ListPullRequestFiles", _files_request(), vouch=_VOUCHED)
+    frame.github_read_budget, frame.github_etag_reads = read_budget, etag_reads
+    _messages, code, message = await _answer(frame)
+    assert code is None, message
+
+
+@pytest.mark.parametrize(
+    ("stamp", "on"),
+    [(None, True), (True, True), (False, False)],
+    ids=["older-server", "on", "off"],
+)
+async def test_the_servers_read_budget_reaches_the_read_on_its_worker_thread(
+    tmp_path: Path, gh_stamps: list[tuple[bool, bool]], stamp: bool | None, on: bool
+) -> None:
+    await _read_files_stamped(tmp_path, read_budget=stamp)
+
+    # The provider's own gh calls, on the worker thread, ran under the server's stamp.
+    assert gh_stamps and {budget for budget, _ in gh_stamps} == {on}
+
+
+@pytest.mark.parametrize(
+    ("stamp", "on"),
+    [(None, False), (True, True), (False, False)],
+    ids=["older-server", "on", "off"],
+)
+async def test_the_servers_etag_reads_stamp_reaches_the_read_on_its_worker_thread(
+    tmp_path: Path, gh_stamps: list[tuple[bool, bool]], stamp: bool | None, on: bool
+) -> None:
+    await _read_files_stamped(tmp_path, read_budget=True, etag_reads=stamp)
+
+    assert gh_stamps and {etag_reads for _, etag_reads in gh_stamps} == {on}
 
 
 async def test_the_servers_default_pr_is_read_when_a_call_names_none(
@@ -1487,14 +1557,65 @@ async def test_a_pull_requests_account_is_saved_for_its_repository_alone(
     assert account_store == []
 
 
-async def test_an_empty_account_keeps_the_saved_one(
-    tmp_path: Path, account_store: list[list[str]]
+async def test_a_sandbox_refuses_an_account_switch_before_anything_is_saved(
+    tmp_path: Path, account_store: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Its writes run as its own identity, so a saved login would never be the one used."""
+    monkeypatch.setattr(pr_resource, "in_managed_sandbox", lambda: True)
+    selected: list[object] = []
+    monkeypatch.setattr(pr_resource, "_selected_pr", lambda *args: selected.append(args))
+
+    code, message = await _set_account(tmp_path, pr_url=_PR, account="octocat")
+
+    # A definite refusal a client may show and retry past, never UNKNOWN.
+    assert code == Code.FAILED_PRECONDITION.value
+    assert message == SANDBOX_ACCOUNT_MESSAGE
+    assert _saved_accounts() == {}
+    assert account_store == []
+    assert selected == []
+
+
+@pytest.mark.parametrize("sandbox", [False, True], ids=["host", "sandbox"])
+async def test_an_empty_account_keeps_the_saved_one(
+    tmp_path: Path, account_store: list[list[str]], monkeypatch: pytest.MonkeyPatch, sandbox: bool
+) -> None:
+    """An empty choice changes nothing, so a sandbox answers it as any host does."""
     await _set_account(tmp_path, pr_url=_PR, account="octocat")
+    monkeypatch.setattr(pr_resource, "in_managed_sandbox", lambda: sandbox)
     code, _ = await _set_account(tmp_path, pr_url=_PR, account="")
 
     assert code is None
     assert _saved_accounts() == {"github.com/example/app": "octocat"}
+
+
+def test_a_sandbox_still_clears_a_saved_account_on_the_direct_route(
+    tmp_path: Path, account_store: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REST and the host's direct op send an empty account to clear the saved login."""
+    cleared: list[str | None] = []
+    monkeypatch.setattr(pr_resource, "in_managed_sandbox", lambda: True)
+    monkeypatch.setattr(
+        pr_resource,
+        "_selected_pr",
+        lambda *_args: pytest.fail("a clear reads nothing it doesn't need"),
+    )
+
+    class _Facet:
+        def set_preference(
+            self, _root: str, _reference: object, *, account: str | None, remote: str | None
+        ) -> None:
+            cleared.append(account)
+
+    monkeypatch.setattr(pr_resource, "_facet", lambda _provider: _Facet())
+    monkeypatch.setattr(
+        pr_resource,
+        "offered_capabilities",
+        lambda _facet, _host: SimpleNamespace(account_switching=True, base_remote_selection=False),
+    )
+
+    pr_resource.set_pr_preference(str(tmp_path), account="")
+
+    assert cleared == [""]
 
 
 @pytest.mark.parametrize(
@@ -1764,3 +1885,91 @@ async def test_the_servers_account_rights_reach_the_overview_an_account_change_a
 
     assert code is None, message
     assert owner_calls == [(function, str(tmp_path.resolve()), {**kwargs, "account_rights": True})]
+
+
+async def test_a_hosts_change_isnt_hidden_by_a_kept_etag_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GetPullRequest → EnableAutoMerge → GetPullRequest on the host, with github_etag_reads on:
+    auto-merge moves no ETag GitHub's REST API offers, so the host's own change must show."""
+    from omnigent.runner import github_etag_reads
+
+    github_etag_reads.forget_all()
+    auto_merge: list[dict[str, Any] | None] = [None]
+    pr_reads: list[int] = []
+
+    def gh(argv: list[str], **_kwargs: Any) -> tuple[int | None, str, str]:
+        if argv[1:3] == ["pr", "view"]:
+            pr_reads.append(1)
+            pr = {
+                "number": 7,
+                "url": _PR,
+                "title": "Ship it",
+                "state": "OPEN",
+                "headRefOid": _HEAD,
+                "mergeStateStatus": "BLOCKED",
+                "statusCheckRollup": [],
+                "autoMergeRequest": auto_merge[0],
+            }
+            return 0, json.dumps(pr), ""
+        if argv[1:3] == ["auth", "token"]:
+            return 0, "active-token\n", ""
+        if argv[1] == "api" and "--include" in argv:
+            # Nothing a probe sees ever changes, as when only auto-merge does.
+            etag = '"unchanged"'
+            if f"If-None-Match: {etag}" in argv:
+                return 1, f"HTTP/1.1 304 Not Modified\r\nEtag: {etag}\r\n\r\n", "gh: HTTP 304"
+            return 0, f"HTTP/2.0 200 OK\r\nEtag: {etag}\r\n\r\n3\n", ""
+        return 1, "", "not faked"
+
+    def enable(_root: str, items: list[github_lifecycle.AutoMergeItem]) -> dict[str, Any]:
+        auto_merge[0] = {"mergeMethod": "SQUASH", "enabledBy": {"login": "o"}, "enabledAt": "now"}
+        return {"object": "test"}
+
+    monkeypatch.setattr(github_resource, "_run", gh)
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
+    monkeypatch.setattr(github_lifecycle, "enable_auto_merge", enable)
+    _record(_SESSION, _PR)
+
+    def stamped(method: str, request: bytes) -> HostWorkspaceCallFrame:
+        frame = _frame(tmp_path, method, request, vouch=_VOUCHED)
+        frame.github_read_budget = frame.github_etag_reads = True
+        return frame
+
+    async def auto_merge_shown() -> object:
+        read = pb.GetPullRequestRequest(pr_url=_PR).SerializeToString()
+        messages, code, message = await _answer(stamped("GetPullRequest", read))
+        assert code is None, message
+        payload = payload_dict(pb.GetPullRequestResponse.FromString(messages[0]).payload)
+        return (payload.get("pr") or {}).get("auto_merge")
+
+    # Warm: the first read learns the head, the second the check ETags; the third is reused.
+    for _ in range(3):
+        assert await auto_merge_shown() is None
+    warm_reads = len(pr_reads)
+    assert warm_reads == 2
+    request = pb.EnableAutoMergeRequest(
+        pull_requests=[
+            pb.PullRequestAutoMerge(pr_url=_PR, merge_method="squash", expected_head_oid=_HEAD)
+        ]
+    )
+    _messages, code, message = await _answer(
+        stamped("EnableAutoMerge", request.SerializeToString())
+    )
+    assert code is None, message
+
+    # Well inside the 120 s backstop, and with every probe still answering 304.
+    shown = await auto_merge_shown()
+    assert isinstance(shown, dict) and shown.get("merge_method") == "SQUASH"
+    assert len(pr_reads) == warm_reads + 1
+
+
+def test_the_read_only_methods_are_methods_the_host_serves() -> None:
+    from omnigent.host import workspace_pull_requests
+
+    # A misspelt read would only forget too often, but a renamed one should be noticed.
+    assert (
+        workspace_pull_requests._READ_ONLY_METHODS <= workspace_pull_requests.PULL_REQUEST_METHODS
+    )
+    assert "EnableAutoMerge" not in workspace_pull_requests._READ_ONLY_METHODS

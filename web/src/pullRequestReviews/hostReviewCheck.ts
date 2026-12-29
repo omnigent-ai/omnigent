@@ -1,4 +1,4 @@
-// Check Again for a review sent through the session's host whose answer was lost. The host
+// Check again for a review sent through the session's host whose answer was lost. The host
 // doesn't say which review it made, so this reads the PR's reviewers through the host and settles
 // the review only when the account's latest state changed to the review's own since the send.
 
@@ -54,7 +54,7 @@ async function hostReviewerState(
 export type HostReviewCheck = "landed" | "unreadable" | "not_found" | "ambiguous" | "unidentified";
 
 /**
- * Check Again for the unconfirmed host review in `key`. It never sends the review again: it
+ * Check again for the unconfirmed host review in `key`. It never sends the review again: it
  * settles once the account's latest state is the review's and wasn't before the send, and
  * otherwise keeps it held, saying why.
  */

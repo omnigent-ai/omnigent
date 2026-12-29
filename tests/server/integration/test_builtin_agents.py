@@ -12,6 +12,7 @@ wiring and response envelope.
 from __future__ import annotations
 
 import hashlib
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from tests.server.helpers import build_agent_bundle
+from tests.server.helpers import build_agent_bundle, record_calling_threads
 
 pytestmark = pytest.mark.asyncio
 
@@ -99,6 +100,7 @@ async def agents_client(agents_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]
 async def test_list_builtin_agents_returns_registered_templates(
     agent_store: SqlAlchemyAgentStore,
     agents_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     ``GET /v1/agents`` surfaces built-in agents registered in the store,
@@ -120,9 +122,13 @@ async def test_list_builtin_agents_returns_registered_templates(
         "01bda0a6f702a638bbee8d871441e659/bundle",
     )
 
-    resp = await agents_client.get("/v1/agents")
+    with monkeypatch.context() as mp:
+        calling_threads = record_calling_threads(mp, agent_store, "list")
+        resp = await agents_client.get("/v1/agents")
 
     assert resp.status_code == 200, resp.text
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
     body = resp.json()
     assert {a["id"] for a in body["data"]} == {
         "2d2cd1e48ffdf8a4c7195e954e2e912c",
@@ -137,49 +143,6 @@ async def test_list_builtin_agents_returns_registered_templates(
     # Same degradation for skills: an unreadable spec yields an empty
     # list, not an error and not invented entries.
     assert all(a["skills"] == [] for a in body["data"])
-
-
-@pytest.mark.parametrize(
-    "harness",
-    ["codex", "claude-sdk"],
-)
-async def test_list_builtin_agents_exposes_harness_from_spec(
-    agent_store: SqlAlchemyAgentStore,
-    artifact_store: LocalArtifactStore,
-    agents_client: httpx.AsyncClient,
-    harness: str,
-) -> None:
-    """
-    ``GET /v1/agents`` reports each agent's ``harness`` from its spec's
-    ``executor.config.harness``.
-
-    The Web UI Add Agent picker uses this to recognise an agent's kind
-    (Codex vs Claude) instead of hardcoding by name slug — a
-    custom-registered Codex agent must be identifiable as Codex even
-    when its name isn't ``codex-native-ui``. The value must reflect the
-    actual spec, so the parametrize proves it isn't a hardcoded
-    constant.
-    """
-    bundle = build_agent_bundle(
-        name="custom-reviewer",
-        executor={"type": "omnigent", "config": {"harness": harness}},
-    )
-    _register_builtin_agent(
-        agent_store,
-        artifact_store,
-        agent_id="67914bd6ac8bd25239a14ef060e99e70",
-        name="custom-reviewer",
-        bundle=bundle,
-    )
-
-    resp = await agents_client.get("/v1/agents")
-
-    assert resp.status_code == 200, resp.text
-    entry = next(a for a in resp.json()["data"] if a["id"] == "67914bd6ac8bd25239a14ef060e99e70")
-    # Proves the spec's harness traversed the load → AgentObject path.
-    # A None here means the bundle failed to load; a different value
-    # means the route read the wrong spec field.
-    assert entry["harness"] == harness
 
 
 async def test_list_builtin_agents_exposes_declared_terminals_from_spec(

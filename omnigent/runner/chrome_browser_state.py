@@ -1,0 +1,179 @@
+"""Host-wide state file for the host-owned Chrome browser.
+
+The host writes ``<data_dir>/chrome-browser/state.json``; runners read it to
+learn the Chrome's port, profile and setup state, and record which session
+owns which tabs. Every change goes through :func:`update_state`, which holds a
+lock file so the host and several runners can each read, change and write the
+file without losing each other's changes. Readers never see a partial file:
+writes go to a temporary file that replaces the old one.
+
+A missing or unreadable file reads as the empty state, so a runner started
+before the host's first write, or against a file from a newer version, still
+works.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Final
+
+from filelock import FileLock
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+_logger = logging.getLogger(__name__)
+
+CHROME_BROWSER_STATE_FILE_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_STATE_FILE"
+
+CHROME_BROWSER_DIR_NAME: Final[str] = "chrome-browser"
+STATE_FILE_NAME: Final[str] = "state.json"
+# Beside the state file, present while host-owned Chrome is turned off. A file of its own, as
+# runners rewrite the state file and older ones drop unknown fields. Like the state file it is
+# the profile's, so hosts sharing a data folder share it; see docs/chrome-browser.md.
+TURNED_OFF_FILE_NAME: Final[str] = "turned-off"
+
+# Values of ChromeBrowserSetup.state. Kept as plain strings so an older reader
+# accepts a state a newer host adds.
+SETUP_IDLE: Final[str] = "idle"
+SETUP_RUNNING: Final[str] = "setting_up"
+SETUP_FAILED: Final[str] = "setup_failed"
+
+_LOCK_TIMEOUT_S: Final[float] = 10.0
+
+# What ChromeBrowserState.tab_owner returns for a tab being closed: no session can claim it.
+CLOSING_TAB_OWNER: Final[str] = "<closing>"
+
+
+class ChromeBrowserSetup(BaseModel):
+    """The host's profile-setup progress, as runners show it in the tab."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    state: str = SETUP_IDLE
+    # Session that started the running or last failed setup.
+    started_by_session: str | None = None
+    # Fixed, user-facing reason or progress text; never a page URL.
+    message: str | None = None
+    # The running setup finishes when its window closes, so the tab says to close it.
+    close_when_done: bool = False
+
+
+class ChromeBrowserState(BaseModel):
+    """Contents of ``state.json``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    # Loopback DevTools port, chosen once and reused on every launch.
+    port: int | None = None
+    # Chrome profile folder name inside the user-data folder, e.g. "Profile 1",
+    # recorded once setup has moved the account into it.
+    profile_directory: str | None = None
+    # ISO-8601 UTC time setup last finished.
+    setup_completed_at: str | None = None
+    setup: ChromeBrowserSetup = Field(default_factory=ChromeBrowserSetup)
+    # Why the host could not start Chrome, for the tab to show; None when running.
+    launch_error: str | None = None
+    # Session id -> ids of the Chrome tabs (DevTools target ids) it owns.
+    tabs: dict[str, list[str]] = Field(default_factory=dict)
+    # Tabs of ended sessions whose close Chrome hasn't confirmed yet.
+    closing_tabs: list[str] = Field(default_factory=list)
+    # Session id -> the runner that last showed its tabs, which may serve several sessions.
+    session_runners: dict[str, str] = Field(default_factory=dict)
+
+    def tab_owner(self, target_id: str) -> str | None:
+        """Return the session that owns *target_id*, :data:`CLOSING_TAB_OWNER`, or None."""
+        if target_id in self.closing_tabs:
+            return CLOSING_TAB_OWNER
+        for session_id, target_ids in self.tabs.items():
+            if target_id in target_ids:
+                return session_id
+        return None
+
+
+def chrome_browser_dir(data_dir: Path) -> Path:
+    """Return ``<data_dir>/chrome-browser``."""
+    return data_dir / CHROME_BROWSER_DIR_NAME
+
+
+def state_file_path(data_dir: Path) -> Path:
+    """Return ``<data_dir>/chrome-browser/state.json``."""
+    return chrome_browser_dir(data_dir) / STATE_FILE_NAME
+
+
+def read_state(path: Path) -> ChromeBrowserState:
+    """Read *path*; a missing, unreadable or invalid file reads as empty."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ChromeBrowserState()
+    except OSError as exc:
+        _logger.warning("Cannot read Chrome browser state file %s: %s", path, exc)
+        return ChromeBrowserState()
+    try:
+        return ChromeBrowserState.model_validate_json(raw)
+    except ValidationError:
+        _logger.warning("Ignoring invalid Chrome browser state file %s", path)
+        return ChromeBrowserState()
+
+
+def write_state(path: Path, state: ChromeBrowserState) -> None:
+    """Replace *path* with *state* atomically, readable only by its owner.
+
+    Callers that change existing state should use :func:`update_state`, which
+    also holds the lock.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(state.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_name)
+        raise
+
+
+def update_state(path: Path, change: Callable[[ChromeBrowserState], None]) -> ChromeBrowserState:
+    """Read *path*, apply *change* to the state in place, and write it back.
+
+    Holds ``<path>.lock`` for the whole read-change-write so concurrent writers
+    don't drop each other's changes. Returns the state as written.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock", timeout=_LOCK_TIMEOUT_S):
+        state = read_state(path)
+        change(state)
+        write_state(path, state)
+        return state
+
+
+def host_chrome_turned_off(state_file: Path | None) -> bool:
+    """Whether the host turned off the Chrome whose state file is *state_file*.
+
+    A runner checks this before each use of the host-owned Chrome, since the
+    address it was started with stays in its environment after Chrome stops.
+    """
+    return state_file is not None and (state_file.parent / TURNED_OFF_FILE_NAME).exists()
+
+
+def record_host_chrome_turned_off(state_file: Path, turned_off: bool) -> None:
+    """Record that the host turned its Chrome off, or is starting it again.
+
+    :raises OSError: The marker couldn't be written or removed.
+    """
+    marker = state_file.parent / TURNED_OFF_FILE_NAME
+    if turned_off:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    else:
+        marker.unlink(missing_ok=True)

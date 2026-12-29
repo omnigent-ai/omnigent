@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -29,6 +30,7 @@ import pytest
 from playwright.sync_api import Page, Route, expect
 
 from tests.e2e_ui.conftest import configure_mock_llm, fetch_with_retry, seed_committed_turn
+from tests.e2e_ui.sessions._sidebar_helpers import delete_forked_sessions
 
 # Unique marker so the copied-transcript assertion can't match
 # UI chrome or another test's message.
@@ -37,6 +39,11 @@ _MARKER = "kumquat-clone-marker"
 # Marker for the cross-family fork test, distinct from _MARKER so the two
 # tests' transcripts can't satisfy each other's assertions.
 _XFAM_MARKER = "loquat-xfam-marker"
+
+
+@pytest.fixture(autouse=True)
+def _delete_forks(pytestconfig: pytest.Config, page: Page, live_server: str) -> Iterator[None]:
+    yield from delete_forked_sessions(pytestconfig, page, live_server)
 
 
 def test_clone_session_copies_transcript_and_navigates(
@@ -351,7 +358,7 @@ def test_clone_worktree_source_prefills_repo_and_validates_directory(
         # Count fork creations (the real server handles them) so the
         # validation assertion can prove nothing was created.
         fork_calls.append(route.request.url)
-        route.continue_()
+        route.fallback()
 
     page.route("**/v1/hosts", handle_hosts)
     # Regex, not glob: the chat store hydrates via the slim snapshot
@@ -508,7 +515,7 @@ def test_clone_submit_spins_while_the_fork_is_in_flight(
     while not parked and time.monotonic() < deadline:
         time.sleep(0.05)
     assert parked, "fork request never reached the route handler"
-    parked[0].continue_()
+    parked[0].fallback()
 
     expect(page).to_have_url(
         re.compile(rf"/c/(?!{re.escape(session_id)})(conv_)?[0-9a-f]+"),

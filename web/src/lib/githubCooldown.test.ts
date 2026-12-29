@@ -1,3 +1,4 @@
+// @vitest-environment node
 // The page waits out GitHub's rate limit as one client: one cooldown per reader, opened once
 // for a burst of limited reads, doubled only by a limited read after it, and never shortened.
 

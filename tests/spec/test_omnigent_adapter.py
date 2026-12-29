@@ -2245,6 +2245,24 @@ def test_reasoning_item_id_policy_absent_omits_key_from_executor_config() -> Non
     assert "reasoning_item_id_policy" not in spec.executor.config
 
 
+def test_executor_variant_survives_single_file_load(tmp_path: Path) -> None:
+    yaml_path = tmp_path / "agent.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "name": "variant-agent",
+                "prompt": "hi",
+                "executor": {
+                    "harness": "opencode-native",
+                    "model": "opencode-go/muse",
+                    "variant": "max",
+                },
+            }
+        )
+    )
+    assert load(yaml_path).executor.variant == "max"
+
+
 def test_malformed_acp_agent_propagates_for_runtime_validation() -> None:
     agent_def, raw_yaml = _build_agent_def_with_raw_yaml()
     raw_yaml["executor"] = {
@@ -2633,6 +2651,21 @@ def test_compat_yaml_tool_groups_typo_fails_the_load(tmp_path: Path) -> None:
 
     with pytest.raises(OmnigentError, match=r"unknown group\(s\) \['scheduled-tasks'\]"):
         load(yaml_path)
+
+
+def test_compat_yaml_tool_groups_ignores_retired_gadgets_group(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A retired group key loads with a warning and never maps to its renamed group."""
+    from omnigent.spec._omnigent_compat import load_omnigent_yaml
+
+    yaml_path = _write_single_file_yaml(tmp_path, {"tool_groups": {"gadgets": False}})
+
+    with caplog.at_level("WARNING", logger="omnigent.spec.parser"):
+        spec = load_omnigent_yaml(yaml_path)
+
+    assert spec.tool_groups.spaces is True
+    assert "tool_groups.gadgets has been retired; ignoring it" in caplog.text
 
 
 def test_compat_yaml_tool_groups_discovery_needs_spawn_off(tmp_path: Path) -> None:

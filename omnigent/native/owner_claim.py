@@ -77,4 +77,7 @@ def owner_is_gone(claim: OwnerClaim, *, process_alive: Callable[[int], bool]) ->
     pid_ns = current_pid_namespace()
     if pid_ns is None or claim.pid_ns != pid_ns:
         return False
-    return not process_alive(claim.pid)
+    try:
+        return not process_alive(claim.pid)
+    except OverflowError:
+        return False
