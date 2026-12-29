@@ -104,6 +104,7 @@ export function useSessionCommandFacts(
       server: {
         singleUser: isSingleUserMode(serverInfo),
         sharingOff: serverInfo !== "loading" && serverInfo.sharing_mode === "off",
+        leaveOff: serverInfo === "loading" || serverInfo.session_leave_enabled !== true,
         siblingSessions: serverInfo !== "loading" && serverInfo.sibling_sessions === true,
         sessionMute: serverInfo !== "loading" && serverInfo.session_mute === true,
       },

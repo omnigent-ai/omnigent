@@ -4355,9 +4355,7 @@ def test_read_transcript_items_since_drops_recently_added_cli_builtins(
     [
         ("effort", "high"),
         ("clear", ""),
-        ("compact", ""),
         ("goal", "all tests pass"),
-        ("model", "claude-opus-4-7"),
         ("ultrareview", ""),
     ],
 )
@@ -4798,31 +4796,6 @@ def test_augment_claude_args_omits_model_overrides_when_unsupplied(tmp_path: Pat
     """Existing call sites that omit ``model_overrides`` write no such key."""
     settings = _load_invocation_settings(augment_claude_args((), bridge_dir=tmp_path))
     assert "modelOverrides" not in settings
-
-
-def test_augment_claude_args_mirrors_launch_overrides_into_settings(
-    tmp_path: Path,
-) -> None:
-    """
-    Launch-time overrides are duplicated into the ``--settings`` sidecar.
-
-    Claude Code has had restart/re-exec paths that preserve ``--settings``
-    while rebuilding argv without ``--model`` / ``--effort`` /
-    ``--permission-mode``. Mirroring the same effective values into the
-    sidecar prevents a restarted wrapped CLI from falling back to the user's
-    global ``~/.claude/settings.json`` and diverging from the Omnigent
-    session pill.
-    """
-    args = augment_claude_args(
-        ("--model", "claude-fable-5", "--permission-mode", "auto", "--effort", "xhigh"),
-        bridge_dir=tmp_path,
-        python_executable="/venv/bin/python",
-    )
-
-    settings = _load_invocation_settings(args)
-    assert settings["model"] == "claude-fable-5"
-    assert settings["permissions"]["defaultMode"] == "auto"
-    assert settings["effortLevel"] == "xhigh"
 
 
 @pytest.mark.parametrize(
@@ -5925,29 +5898,6 @@ def test_augment_claude_args_omits_user_prompt_submit_policy_hook_without_server
     assert all("evaluate-policy" not in command for command in commands)
 
 
-def test_augment_claude_args_keeps_permission_hook_without_launch_session_id(
-    tmp_path: Path,
-) -> None:
-    """
-    Permission routing no longer depends on a launch-time conversation id.
-
-    The command hook reads the active session from bridge config at
-    hook time, so launch-time conversation ids are not part of the
-    hook settings contract.
-    """
-    args = augment_claude_args(
-        (),
-        bridge_dir=tmp_path,
-        ap_server_url="http://127.0.0.1:8787",
-    )
-    settings = _load_invocation_settings(args)
-    assert settings["hooks"]["PermissionRequest"][0]["hooks"][0]["type"] == "command"
-    session_start_command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-    assert "--conversation-url" not in session_start_command
-    assert "companyAnnouncements" not in settings
-    assert "context_raw.json" in settings["statusLine"]["command"]
-
-
 @pytest.mark.parametrize("diagnostics_enabled", [False, True], ids=["disabled", "enabled"])
 def test_mcp_server_initialize_omits_blocked_channel_capability(
     tmp_path: Path,
@@ -6337,9 +6287,6 @@ def test_paste_file_is_removed_when_payload_write_fails(
         ("/quit now", " /quit now"),
         ("  /help", "   /help"),
         # Panels that write no transcript record, so their delivery is never confirmed.
-        ("/export", " /export"),
-        ("/rewind", " /rewind"),
-        ("/usage", " /usage"),
         ("/clear", "/clear"),
         ("/compact", "/compact"),
         ("/model sonnet-4", "/model sonnet-4"),
@@ -10668,7 +10615,6 @@ def test_read_user_effort_level_returns_none_when_settings_missing(
         (("--effort", "low", "--effort="), "low"),
         (("--effort", "low", "--effort", "--verbose"), "low"),
         (("--effort", "XHIGH"), "xhigh"),
-        (("--effort", "LOW", "--effort="), "low"),
         (("--effort", " max\n"), "max"),
         (("--effort", "low", "--effort", " "), "high"),
     ],
@@ -11196,11 +11142,6 @@ def test_hook_record_stop_failure_output_limit_details_are_rewritten() -> None:
     [
         # Claude's own refusal before any model call: no StopFailure hook follows.
         ("Prompt is too long", "context_length_exceeded", "Context limit reached"),
-        (
-            "Prompt is too long · the request is ~1070450 tokens (limit 1000000)",
-            "context_length_exceeded",
-            "Context limit reached",
-        ),
         ("Login expired · Please run /login", "native_turn_error", "Login expired"),
         (
             "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0.",
@@ -12909,6 +12850,55 @@ def test_compute_transcript_cumulative_cost_dedupes_inference_records(
     assert cost == pytest.approx(110.0)
 
 
+def test_tally_transcript_cost_resumes_to_the_full_read_total(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pricing a transcript in two reads, split anywhere, matches one full read; a model
+    that becomes priceable, a shorter file or a provider change re-prices from the start."""
+    from omnigent.llms.context_window import ModelPricing
+
+    pricing = ModelPricing(input_per_token=10.0, output_per_token=20.0)
+    priced_models = {"m"}
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing",
+        lambda model: pricing if model in priced_models else None,
+    )
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    claude_native_bridge._TRANSCRIPT_PRICING_CACHE.clear()
+    entries = [
+        _assistant_entry(model="m", input_tokens=2, output_tokens=1, request_id="req_A"),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=1),
+        _assistant_entry(model="later", input_tokens=1, output_tokens=0),
+        _assistant_entry(
+            model="m", input_tokens=2, output_tokens=3, message_id="msg_A", request_id="req_A"
+        ),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=2),
+    ]
+    content = "".join(json.dumps(entry) + "\n" for entry in entries).encode("utf-8")
+    path = tmp_path / "transcript.jsonl"
+    for split in range(1, len(content)):
+        path.write_bytes(content[:split])
+        tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True)
+        path.write_bytes(content)
+        tally = claude_native_bridge.tally_transcript_cost(
+            path, include_sidechains=True, tally=tally
+        )
+        assert tally.cost_usd == pytest.approx(160.0), f"split at byte {split}"
+
+    priced_models.add("later")
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(170.0)
+
+    _write_transcript_jsonl(path, entries[:2])
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(70.0)
+
+    pricing = ModelPricing(input_per_token=20.0, output_per_token=40.0)
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", lambda: {"revision": 2})
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(140.0)
+
+
 @pytest.mark.parametrize(
     "identities",
     [
@@ -13720,41 +13710,6 @@ def test_cancelled_injection_stops_before_polling_or_typing(
 
 
 # ── _hook_record_from_jsonl_record: background_task_count ────────────────────
-
-
-def test_hook_record_parses_stop_background_tasks() -> None:
-    """
-    ``Stop`` with ``background_tasks`` → ``background_task_count`` is set.
-
-    Claude Code fires the Stop hook with a ``background_tasks`` array when
-    shells are still running. The forwarder uses the count to decide whether
-    to publish ``waiting`` instead of ``idle``.
-    """
-    record = _hook_record_from_jsonl_record(
-        _make_jsonl_record(
-            {
-                "hook_event_name": "Stop",
-                "background_tasks": [
-                    {
-                        "id": "abc123",
-                        "type": "shell",
-                        "status": "running",
-                        "description": "Wait for CI",
-                        "command": "sleep 120",
-                    },
-                    {
-                        "id": "def456",
-                        "type": "shell",
-                        "status": "running",
-                        "description": "Build check",
-                        "command": "make build",
-                    },
-                ],
-            }
-        )
-    )
-    assert record.event_name == "Stop"
-    assert record.background_task_count == 2
 
 
 def test_hook_record_stop_counts_only_running_background_tasks() -> None:

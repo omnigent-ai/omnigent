@@ -5179,7 +5179,10 @@ def server(
             )
         port = _picked
 
-    if pair_lease is not None and listener is None:
+    # "localhost" is left to uvicorn, which binds both its IPv4 and IPv6 addresses.
+    if listener is None and (
+        pair_lease is not None or (_is_canonical_local_server and host == "127.0.0.1")
+    ):
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])
@@ -5471,12 +5474,13 @@ def server(
 
         account_store = SqlAlchemyAccountStore(db_uri, **schema_kwargs)
 
-    from omnigent.process_logging import configure_process_logging
+    from omnigent.process_logging import configure_process_logging, quiet_http_client_loggers
 
     server_log_path = configure_process_logging(
         "server",
         logger_names=("omnigent", "uvicorn", "uvicorn.error", "uvicorn.access"),
     )
+    quiet_http_client_loggers()
 
     app = create_app(
         plane=plane,

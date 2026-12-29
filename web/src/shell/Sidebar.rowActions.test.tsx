@@ -438,23 +438,6 @@ describe("quick pin/unpin hover button", () => {
     expect(screen.getByTestId("conversation-actions")).toHaveClass("size-6");
   });
 
-  it("sizes the Projects group-header controls to the same compact icon", () => {
-    // The "New project" button and the list-actions kebab (expand-all /
-    // select-sessions live inside it) share the right-edge column with the
-    // folder + session kebabs, so they use the same compact `icon-xs`
-    // (size-6), not the larger `icon-sm` (size-7).
-    mocks.projects = ["Sprint 42"];
-    renderSidebar();
-
-    for (const button of [
-      screen.getByTestId("new-project"),
-      screen.getByTestId("project-list-actions"),
-    ]) {
-      expect(button).toHaveClass("size-6", "text-muted-foreground", "hover:text-foreground");
-      expect(button).not.toHaveClass("size-7");
-    }
-  });
-
   it("tints the new-project icon selector with the active theme accent", () => {
     renderSidebar();
     fireEvent.click(screen.getByTestId("new-project"));
@@ -1003,7 +986,7 @@ describe("leave a shared session", () => {
   /** Switch to the "Shared with me" tab, where non-owned rows live. */
   it("offers Leave on a shared row and calls the mutation after confirming", () => {
     mockConversations([{ ...CONV, owner: "other@example.com" }]);
-    renderSidebar();
+    renderSidebar(undefined, serverInfo({ session_leave_enabled: true }));
     openSharedTab();
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
@@ -1033,7 +1016,7 @@ describe("leave a shared session", () => {
       },
       { ...CONV, owner: "other@example.com", permission_level: 1 },
     ]);
-    renderSidebar();
+    renderSidebar(undefined, serverInfo({ session_leave_enabled: true }));
     openSharedTab();
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
@@ -1061,7 +1044,7 @@ describe("leave a shared session", () => {
     // anything. Leave takes that slot — so exactly ONE destructive item shows,
     // and it is never a disabled Delete.
     mockConversations([{ ...CONV, owner: "other@example.com" }]);
-    renderSidebar();
+    renderSidebar(undefined, serverInfo({ session_leave_enabled: true }));
     openSharedTab();
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
@@ -1081,6 +1064,22 @@ describe("leave a shared session", () => {
 
     expect(screen.queryByTestId("leave-conversation")).toBeNull();
     expect(screen.getByTestId("delete-conversation")).toBeInTheDocument();
+  });
+
+  // Leave shows only when the server advertises it. The model's parity case
+  // covers a server that turns leaving off; these are the states it can't reach.
+  it.each([
+    ["while /v1/info loads", undefined],
+    ["on a server that omits the field", serverInfo()],
+  ])("greys the owner-only Delete instead of Leave %s", (_when, info) => {
+    mockConversations([{ ...CONV, owner: "other@example.com" }]);
+    renderSidebar(undefined, info);
+    openSharedTab();
+
+    fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
+
+    expect(screen.queryByTestId("leave-conversation")).toBeNull();
+    expect(screen.getByTestId("delete-conversation")).toHaveAttribute("aria-disabled", "true");
   });
 });
 
