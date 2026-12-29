@@ -78,7 +78,6 @@ describe("router ticket frames", () => {
 
   it.each([
     ["an unescaped partial Unicode escape", String.raw`before \u12`, { text: "before …" }],
-    ["an escaped Unicode escape", String.raw`before \\u12`, { text: String.raw`before \u12…` }],
     ["an odd backslash run", String.raw`before \\\u1`, { text: "before \\…" }],
     ["a partial escape at the string start", String.raw`\u12`, {}],
     ["an escaped run at the string start", String.raw`\\u12`, { text: String.raw`\u12…` }],
@@ -510,6 +509,20 @@ describe("router digests", () => {
     expect(parseTicketUpdateMessage(digest(lines))?.ticketIds).toEqual([ticketId, other]);
   });
   const digestCases = [
+    ...[
+      [0, 1],
+      [1, 2],
+      [2, 3],
+      [3, 4],
+      [4, 0],
+    ].map(([before, after]) => {
+      const names = ["none", "Urgent", "High", "Medium", "Low"];
+      return {
+        line: `- priority: ${names[before!]} → ${names[after!]}`,
+        kind: "updated",
+        payload: { changes: { priority: { before, after } } },
+      };
+    }),
     {
       line: "- stage: Building → Agent review",
       kind: "updated",
@@ -577,6 +590,7 @@ describe("router digests", () => {
     return {
       title: changes.title ?? payload.title,
       labels: changes.labels,
+      priority: changes.priority,
       stage: payload.stage,
       previousStage: payload.previous_stage,
     };

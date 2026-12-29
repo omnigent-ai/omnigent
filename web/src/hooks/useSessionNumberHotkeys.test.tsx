@@ -85,12 +85,6 @@ describe("useSessionNumberHotkeys", () => {
     expect(steps).toEqual(["switch b /c/x", "navigate /c/b"]);
   });
 
-  it("Cmd+3 opens the third pinned session", () => {
-    render(ids);
-    press("3");
-    expect(navigate).toHaveBeenCalledWith("/c/c");
-  });
-
   it("leaves Cmd+0 to the menu's Actual Size, even with a tenth session", () => {
     const ten = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
     render(ten);

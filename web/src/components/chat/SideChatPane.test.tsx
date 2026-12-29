@@ -74,7 +74,17 @@ vi.mock("@/store/chatStore", async (importOriginal) => ({
   ensureConversationStreamed: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock("@/components/composer/ComposerAddMenu", () => ({ ComposerAddMenu: () => null }));
+// The menu is stubbed to a bare trigger that calls its attach handler; the menu itself is not under test here.
+vi.mock("@/components/composer/ComposerAddMenu", () => ({
+  ComposerAddMenu: ({ testIdPrefix, onAttach }: { testIdPrefix: string; onAttach: () => void }) => (
+    <button
+      type="button"
+      aria-label="Add"
+      data-testid={`${testIdPrefix}-attach`}
+      onClick={onAttach}
+    />
+  ),
+}));
 const mic = vi.hoisted(() => ({ current: null as ComposerMicButtonProps | null }));
 vi.mock("@/components/ComposerMicButton", () => ({
   ComposerMicButton: (props: ComposerMicButtonProps) => {
@@ -829,6 +839,26 @@ describe("side chat opened from a + button", () => {
     expect(screen.getByTestId("side-chat-input")).not.toHaveFocus();
     expect(screen.getByTestId("main-composer")).toHaveFocus();
     expect(useChatStore.getState().sideChatComposers[childId]?.autoFocus).toBe(false);
+  });
+});
+
+describe("side chat attach picker", () => {
+  it("keeps the file input laid out inside the + trigger's wrapper, invisible and out of the way", () => {
+    const { container } = renderPane(<SideChatPane childId={childId} />);
+    const trigger = screen.getByTestId("side-chat-attach");
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(input).not.toHaveClass("hidden");
+    expect(input).not.toHaveAttribute("hidden");
+    expect(input).toHaveClass("absolute", "inset-0", "opacity-0", "pointer-events-none");
+    expect(input).toHaveAttribute("tabindex", "-1");
+    expect(input).toHaveAttribute("aria-hidden", "true");
+    expect(input.parentElement).toHaveClass("relative");
+    expect(input.parentElement).toContainElement(trigger);
+
+    const clicked = vi.fn();
+    input.addEventListener("click", clicked);
+    fireEvent.click(trigger);
+    expect(clicked).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -3065,6 +3095,27 @@ describe("side-chat slash commands", () => {
     fireEvent.change(input, { target: { value } });
     return input as HTMLTextAreaElement;
   }
+
+  it("keeps the first line of a long draft in view when Tab completes a skill", async () => {
+    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
+    skillsFixture.current = { skills: [review], skillsStatus: "ready" };
+    renderPane(<SideChatPane childId={childId} />);
+    const rest = "\nmore context".repeat(20);
+    const input = typeSlash(`/rev${rest}`);
+    await userEvent.click(input);
+    fireEvent.select(input, { target: { selectionStart: 4, selectionEnd: 4 } });
+    // jsdom has no layout. Give the draft a scrollable ten-row viewport.
+    input.style.lineHeight = "20px";
+    input.style.padding = "0px";
+    Object.defineProperties(input, {
+      scrollHeight: { value: 420 },
+      clientHeight: { value: 200 },
+    });
+    fireEvent.keyDown(input, { key: "Tab" });
+    expect(input).toHaveValue(`/review${rest}`);
+    expect(input.selectionStart).toBe(7);
+    expect(input.scrollTop).toBe(0);
+  });
 
   it("offers the child's skills when typing / in a live side chat", () => {
     conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });

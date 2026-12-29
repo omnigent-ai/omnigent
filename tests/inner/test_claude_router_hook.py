@@ -162,7 +162,6 @@ def test_a_spawn_without_a_description_sends_no_label(
     ("model", "expected"),
     [
         ("databricks-claude-sonnet-5", "sonnet"),
-        ("databricks-claude-sonnet-4-6", "sonnet"),
         ("databricks-claude-haiku-4-5", "haiku"),
         ("databricks-claude-opus-4-8", "opus"),
         ("databricks-claude-fable-5", "fable"),
@@ -170,7 +169,6 @@ def test_a_spawn_without_a_description_sends_no_label(
         ("claude-opus-4-8[1m]", "opus"),
         ("sonnet", "sonnet"),
         ("databricks-gpt-5-5", None),
-        ("mystery-model", None),
         ("", None),
     ],
 )

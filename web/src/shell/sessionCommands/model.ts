@@ -4,7 +4,7 @@
 
 import type { Conversation } from "@/hooks/useConversations";
 import { SHARING_OFF_REASON } from "@/lib/capabilities";
-import { LEVEL_OWNER } from "@/lib/permissionsApi";
+import { LEVEL_OWNER, grantCovers } from "@/lib/permissionsApi";
 import {
   AVAILABLE,
   type CommandAvailability,
@@ -59,6 +59,8 @@ export interface SessionCommandFacts {
     singleUser: boolean;
     /** The admin turned sharing off for this server. */
     sharingOff: boolean;
+    /** The server doesn't advertise Leave, or hasn't answered yet, so nobody leaves a session. */
+    leaveOff: boolean;
     /** The server creates nested agents. */
     siblingSessions: boolean;
     /** The server can mute a session for the viewer alone. */
@@ -105,6 +107,7 @@ export const OWNER_ONLY_REASONS = {
   stop: "Only the session owner can stop this session",
   archive: "Only the session owner can archive this session",
   unarchive: "Only the session owner can unarchive this session",
+  delete: "Only the session owner can delete this session",
 } as const;
 
 /** Why the owner's actions are greyed while no cached row says whose the session is. */
@@ -147,7 +150,8 @@ export function sessionOwnership(
 ): "mine" | "theirs" | "unknown" {
   if (singleUser) return "mine";
   if (row.owner != null) return row.owner === viewerId ? "mine" : "theirs";
-  if (row.permission_level != null && row.permission_level >= LEVEL_OWNER) return "mine";
+  // A Comment grant's raw level is above Owner's, so rank levels rather than compare them.
+  if (row.permission_level != null && grantCovers(row.permission_level, LEVEL_OWNER)) return "mine";
   // No viewer yet, or a header-auth server that names none: nothing shows the row is theirs.
   return "unknown";
 }
@@ -275,11 +279,14 @@ function availabilityOf(id: SessionCommandId, facts: SessionCommandFacts): Comma
         ownerOnly(facts, OWNER_ONLY_REASONS.unarchive),
       );
     // The owner deletes; anyone it's shared with leaves. One user only deletes.
-    // Neither is offered on a guess at whose session it is.
+    // Neither is offered on a guess at whose session it is. Where nobody can
+    // leave, the row menu greys the owner's Delete instead.
     case "delete":
       if (facts.ownerUnknown) return unavailableBecause(UNKNOWN_OWNER_REASON);
-      return when(owner || server.singleUser, AVAILABLE);
+      if (owner || server.singleUser) return AVAILABLE;
+      return when(server.leaveOff, unavailableBecause(OWNER_ONLY_REASONS.delete));
     case "leave":
+      if (server.leaveOff) return HIDDEN;
       if (facts.ownerUnknown) return unavailableBecause(UNKNOWN_OWNER_REASON);
       return when(!owner && !server.singleUser, AVAILABLE);
   }
