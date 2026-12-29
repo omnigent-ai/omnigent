@@ -216,7 +216,7 @@ class ScheduledTaskScheduler:
 
     def update(self, task: ScheduledTask) -> None:
         """Re-sync a task after a row change: drop then re-add (if active)."""
-        self.remove(task.id)
+        self._drop(task)
         self.add(task)
 
     def remove(self, task_id: str) -> None:
@@ -267,16 +267,24 @@ class ScheduledTaskScheduler:
 
     # ── internals ────────────────────────────────────────────────────────────
 
+    def _drop(self, task: ScheduledTask) -> None:
+        """Cancel and forget *task*'s timer by its key, as :meth:`remove` does by scanning."""
+        if self._startup_changes is not None:
+            self._startup_changes.add(task.id)
+        job = self._jobs.pop((task.workspace_id, task.id), None)
+        if job is not None and job.timer is not None:
+            self._cancel_call(job.timer)
+
     def _register(self, task: ScheduledTask) -> None:
         """Validate the task's rrule and arm its timer, replacing any existing.
 
         Event-triggered tasks and agent timers need the database scheduler and are skipped.
         """
         if task.kind == "timer" or task.trigger_config is not None:
-            self.remove(task.id)
+            self._drop(task)
             return
         trigger = validate_rrule(task.rrule)
-        self.remove(task.id)  # replace_existing semantics
+        self._drop(task)  # replace_existing semantics
         job = _Job(
             task_id=task.id,
             workspace_id=task.workspace_id,

@@ -46,6 +46,7 @@ from omnigent.entities import (
     StoredFile,
 )
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
+from omnigent.factory.slack_manager_fire import PREFLIGHT_SESSION, preflight_session_scope
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
@@ -4281,6 +4282,28 @@ async def test_only_a_sandbox_session_whose_launch_failed_unbound_is_replaced(
     assert store.released == ([(task.id, "conv_prev")] if released else [])
     assert continued.session_id == (None if released else "conv_prev")
     assert deps.conversation_store.deleted == (["conv_prev"] if released else [])
+
+
+@pytest.mark.asyncio
+async def test_a_preflight_session_read_for_another_session_is_not_reused() -> None:
+    """A fire reuses its preflight's session only if it is the task's, and drops it after."""
+    task = _continuing_task()
+    store = FakeScheduledTaskStore(rows={"task_1": task})
+    # The task's own session is gone, so only a reload finds that it must start a new one.
+    deps = _deps(store, conversation_store=_ExistingConversationStore())
+
+    with preflight_session_scope():
+        PREFLIGHT_SESSION.set(_continued_session(id="conv_other"))
+        continued = await fire_mod._release_replaceable_session(deps, task)
+
+    assert store.released == [(task.id, "conv_prev")]
+    assert continued.session_id is None
+    assert PREFLIGHT_SESSION.get() is None
+    # A fire that raises drops its session too.
+    with pytest.raises(RuntimeError), preflight_session_scope():
+        PREFLIGHT_SESSION.set(_continued_session(id="conv_other"))
+        raise RuntimeError("Synthetic fire failure")
+    assert PREFLIGHT_SESSION.get() is None
 
 
 @pytest.mark.asyncio

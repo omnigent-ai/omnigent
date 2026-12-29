@@ -91,11 +91,13 @@ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.managed_tasks import START_RETRY_ADVICE
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
+    PREFLIGHT_SESSION,
     clear_manager_checkpoint_after_send,
     initializing_first_start_retry,
     manager_factory,
     manager_fire_preflight,
     manager_poll_held,
+    preflight_session_scope,
     record_first_start_failure,
     skip_disabled_manager_fire,
 )
@@ -1046,6 +1048,7 @@ async def _run_fire(
             with (
                 account_authority_scope(task.user_id, task.account_generation),
                 host_owner_scope(task.user_id, task.account_generation),
+                preflight_session_scope(),
             ):
                 await _run_fire_for_task(
                     deps,
@@ -1546,7 +1549,9 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     session_id = task.session_id
     assert session_id is not None  # guarded by the caller
     start_fire_stage("session_validation", session_id=session_id)
-    conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
+    conv = PREFLIGHT_SESSION.get()
+    if conv is None or conv.id != session_id:
+        conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
     if (
         conv is not None
         and conv.host_id is None
@@ -5259,13 +5264,14 @@ class ClaimedRunExecutor:
             deps = self._deps
             if original_trigger_key(lease.run.trigger_key or "").startswith("manual:"):
                 deps = replace(deps, host_reconnect_grace_s=0)
-            await _run_fire_for_task(
-                deps,
-                task,
-                self._fire_dispatch,
-                recorder,
-                authorized_session_id=manual_session_id(lease.run.trigger_key),
-            )
+            with preflight_session_scope():
+                await _run_fire_for_task(
+                    deps,
+                    task,
+                    self._fire_dispatch,
+                    recorder,
+                    authorized_session_id=manual_session_id(lease.run.trigger_key),
+                )
 
     async def _fail_revoked_fire(self, task: ScheduledTask, recorder: _FireRecorder) -> None:
         # A deleted owner's identity is revoked too; disable the task as the

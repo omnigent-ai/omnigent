@@ -483,6 +483,20 @@ def _audit_json(event: Event) -> dict[str, Any]:
     }
 
 
+async def sync_manager(request: Request, task_id: str, *, removed: bool = False) -> None:
+    """Keep legacy timers in sync; durable dispatch reads the saved row itself."""
+    state = request.app.state
+    scheduler = getattr(state, "scheduled_task_scheduler", None)
+    if scheduler is None or getattr(state, "scheduled_task_dispatch_enabled", False):
+        return
+    if removed:
+        scheduler.remove(task_id)
+    else:
+        task = await asyncio.to_thread(state.scheduled_task_store.get, task_id)
+        if task is not None:
+            scheduler.update(task)
+
+
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
     """Slack link routes; writes under this path remain owner-only."""
     reader = Depends(gate.project())
@@ -491,19 +505,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     def beta(request: Request) -> SqlAlchemyBetaFactoryStore:
         return request.app.state.factory.beta
-
-    async def sync_manager(request: Request, task_id: str, *, removed: bool = False) -> None:
-        """Keep legacy timers in sync; durable dispatch reads the saved row itself."""
-        state = request.app.state
-        scheduler = getattr(state, "scheduled_task_scheduler", None)
-        if scheduler is None or getattr(state, "scheduled_task_dispatch_enabled", False):
-            return
-        if removed:
-            scheduler.remove(task_id)
-        else:
-            task = await asyncio.to_thread(state.scheduled_task_store.get, task_id)
-            if task is not None:
-                scheduler.update(task)
 
     async def check_manager_host(
         request: Request, caller: BetaCaller, binding: dict[str, Any] | None

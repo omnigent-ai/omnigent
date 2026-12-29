@@ -21,8 +21,8 @@ ALLOW_LEAD_REPLY_DEFAULT = True
 #: The stored key for "Post as @omni", Slack's existing one; a link that never saved it
 #: posts as the bot.
 _POST_AS_BOT_KEY = "reply_as_bot"
-#: What the Lead is told when "Allow Lead to reply" is off for a Slack link.
-REPLIES_OFF = "The project owner turned off Lead replies to this Slack channel; do not post."
+#: What the Lead is told when "Allow Lead to reply" is off for a connection.
+REPLIES_OFF = "The project owner turned off Lead replies through this connection; do not post."
 #: A saved body is three booleans, far under this cap.
 REPLY_SETTINGS_MAX_BYTES = 4 * 1024
 
@@ -79,12 +79,14 @@ class SlackReplySettingsBody(ReplySettingsBody):
 
 
 async def read_reply_settings_body[Body: ReplySettingsBody](
-    request: Request, model: type[Body]
+    request: Request,
+    model: type[Body],
+    *,
+    limit: int = REPLY_SETTINGS_MAX_BYTES,
+    action: str = "Reply settings",
 ) -> Body:
     """The capped body, read once the owner gate has passed; a bad one gets FastAPI's 422."""
-    payload = await read_preference_payload(
-        request, REPLY_SETTINGS_MAX_BYTES, action="Reply settings"
-    )
+    payload = await read_preference_payload(request, limit, action=action)
     try:
         return model.model_validate_json(payload)
     except ValidationError as exc:

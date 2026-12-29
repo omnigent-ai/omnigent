@@ -19,7 +19,11 @@ from contextvars import ContextVar
 from typing import Any
 
 from omnigent.entities import NON_CONTENT_ITEM_TYPES, Conversation, ScheduledTask
-from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE, factory_target
+from omnigent.factory.slack_trigger import (
+    MANAGER_SENDER_FACTS_NOTE,
+    factory_target,
+    is_rule_watcher,
+)
 from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
@@ -75,7 +79,8 @@ def run_prompt_text(task: ScheduledTask) -> str:
     text = task.prompt
     if task.source_session_id is not None:
         text = task.prompt.strip() or SOURCE_RUN_OPENER
-    if factory_target(task.prompt) is None:
+    # A rule's watcher reads GitHub, so it gets none of a Slack manager's notes.
+    if factory_target(task.prompt) is None or is_rule_watcher(task.prompt):
         return text
     checkpoint = MANAGER_CHECKPOINT.get()
     if checkpoint is not None:

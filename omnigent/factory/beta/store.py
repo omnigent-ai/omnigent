@@ -43,7 +43,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
 import zstandard
 from sqlalchemy import (
@@ -1968,6 +1968,104 @@ class SqlAlchemyBetaFactoryStore:
             return DocReservation(created=True, payload=reserved_payload)
 
         return self._write("reserve_doc", write)
+
+    def record_connection_forward(
+        self,
+        project_id: str,
+        key: str,
+        payload: dict[str, Any],
+        counters: Sequence[tuple[str, int]],
+    ) -> Literal["recorded", "duplicate", "limited"] | None:
+        """Insert a forward's record and add one to each hourly counter, in one transaction.
+
+        Writes nothing for an existing record or for a counter already at its limit, given
+        beside its key. Counters expire after a day. None when gated off.
+        """
+        project = _project(project_id)
+        spec = _doc_kind("connection_forward", project)
+        raw_key = _key(spec, key)
+        raw_counters = [(_key(spec, counter), most) for counter, most in counters]
+        _require_version(payload)
+        if not self._gate(project):
+            return None
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, "connection_forward", spec)
+
+        def write(session: Session) -> Literal["recorded", "duplicate", "limited"]:
+            self._lock_kind(session, workspace, project, spec, now)
+            if (
+                _locked_payload(session, _doc_pk(workspace, project, spec.code, raw_key))
+                is not None
+            ):
+                return "duplicate"
+            found = [
+                _locked_payload(session, _doc_pk(workspace, project, spec.code, raw_counter))
+                for raw_counter, _ in raw_counters
+            ]
+            counts = [(current or {}).get("n", 0) for current in found]
+            for count, (_, most) in zip(counts, raw_counters, strict=True):
+                if type(count) is not int or count >= most:
+                    return "limited"
+            self._upsert(session, workspace, project, spec, raw_key, now, payload, exists=False)
+            for (raw_counter, _), current, count in zip(raw_counters, found, counts, strict=True):
+                counted = {"v": 1, "n": count + 1}
+                self._upsert(
+                    session,
+                    workspace,
+                    project,
+                    spec,
+                    raw_counter,
+                    now,
+                    counted,
+                    exists=current is not None,
+                    ttl_days=1,
+                )
+            return "recorded"
+
+        return self._write("record_connection_forward", write)
+
+    def undo_connection_forward(self, project_id: str, key: str, counters: Sequence[str]) -> bool:
+        """Delete a forward's record and take one off each of its counters, in one transaction.
+
+        For a send that failed after :meth:`record_connection_forward`. Like other deletes,
+        it takes no write token. Returns whether the record was there; False when gated off.
+        """
+        project = _project(project_id)
+        spec = _doc_kind("connection_forward", project)
+        raw_key = _key(spec, key)
+        raw_counters = [_key(spec, counter) for counter in counters]
+        if not self._gate(project):
+            return False
+        workspace, now = current_workspace_id(), int(self._clock())
+
+        def write(session: Session) -> bool:
+            self._lock_kind(session, workspace, project, spec, now)
+            pk = _doc_pk(workspace, project, spec.code, raw_key)
+            if _locked_payload(session, pk) is None:
+                return False
+            session.execute(delete(SqlBetaFactoryDoc).where(*pk))
+            self._count(session, workspace, project, spec, -1, now)
+            for raw_counter in raw_counters:
+                current = _locked_payload(
+                    session, _doc_pk(workspace, project, spec.code, raw_counter)
+                )
+                count = (current or {}).get("n")
+                if type(count) is int and count > 0:
+                    lowered = {"v": 1, "n": count - 1}
+                    self._upsert(
+                        session,
+                        workspace,
+                        project,
+                        spec,
+                        raw_counter,
+                        now,
+                        lowered,
+                        exists=True,
+                        ttl_days=1,
+                    )
+            return True
+
+        return self._write("undo_connection_forward", write)
 
     def update_doc(
         self,

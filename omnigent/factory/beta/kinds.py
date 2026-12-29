@@ -310,9 +310,24 @@ DOC_KINDS: dict[str, DocKind] = {
         key=key_format(literal("backlog")),
         max_decoded_bytes=DELIVERY_BACKLOG_MAX_BYTES,
     ),
+    # Each forwarded connection event, then each hour's forward counts for the project and
+    # for each rule. The purge drops a document the day after its TTL ends, so at 60 forwards
+    # an hour, up to 8 days of records and 2 days of counters come to about 14,400, under half
+    # of the cap.
+    "connection_forward": DocKind(
+        code=129,
+        cap=32_000,
+        key=one_of(
+            key_format(external_id("digest", "[0-9a-f]{64}", "0" * 64)),
+            key_format(HOUR, literal("project")),
+            key_format(HOUR, ID),
+        ),
+        ttl_days=7,
+    ),
     # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
-    # Two documents per reply, enough for 20 replies an hour over 30 days.
+    # Two documents per reply, enough for 20 replies an hour over 30 days. Slack and GitHub
+    # replies share the kind and its hourly project limit; a GitHub item is its issue's hash.
     "slack_msg": DocKind(
         code=107,
         cap=30_000,
@@ -320,6 +335,7 @@ DOC_KINDS: dict[str, DocKind] = {
             key_format(literal("r"), REPLY_ID),
             key_format(HOUR, SLACK_ID, SLACK_TS, REPLY_ID),
             key_format(HOUR, SLACK_ID, literal(SLACK_TOP_LEVEL), REPLY_ID),
+            key_format(HOUR, literal("github"), HASH, REPLY_ID),
         ),
         ttl_days=30,
     ),

@@ -1,28 +1,37 @@
-"""Read connection rules with batched, side-effect-free health, and save reply settings."""
+"""Read connection rules with batched, side-effect-free health; save rules and reply settings."""
 
 from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
+import uuid
 from dataclasses import replace
-from typing import Any, TypeGuard
+from typing import Any, Literal, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.connection_rules import (
+    ConnectionAccountRef,
     ConnectionRule,
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
+    source_scope_key,
 )
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
 from omnigent.factory.beta.reply_settings import (
+    ALLOW_LEAD_REPLY_DEFAULT,
     ReplySettingsBody,
     read_reply_settings_body,
     reply_view,
     stored_reply_settings,
 )
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
+from omnigent.factory.beta.rule_watcher import ISSUE_OPENED, start_rule_watcher
+from omnigent.factory.beta.slack_link import manager_operation_expired, sync_manager
 from omnigent.factory.beta.slack_manager import manager_lead_started
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.beta.watcher_health import (
@@ -35,15 +44,26 @@ from omnigent.factory.connectors.types import RuleProvider
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
-from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
+from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.proactive_agent import reject_proactive_agent_id
+from omnigent.server.routes._session_create_validation import validate_session_agent
+from omnigent.server.routes.scheduled_task_permissions import (
+    scheduled_task_owner_id,
+    scheduled_tasks_with_grants,
+)
 from omnigent.server.scheduled.fire import check_continued_session, continued_session_label_keys
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.util.uuid import InvalidUuidError
 
+_logger = logging.getLogger(__name__)
+
 PAGE_SIZE = 50
+#: A rule id is derived from its project and source, so one source holds one rule.
+_RULE_ID_NAMESPACE = uuid.UUID("8f3b6a52-0c4e-4d7a-9b1e-5d2c7e9a4f61")
 
 
 def batch_session_permissions(
@@ -200,8 +220,115 @@ def _views(
             expected_agent=project_agent,
             can_manage=can_manage,
         )
+        operation = rule.manager_operation
+        if operation is not None and health.state == "needs_repair":
+            # A recent start is still in progress, or its same-key retry may finish it.
+            if not manager_operation_expired(operation, factory.beta.now()):
+                health = WatcherHealth("starting")
         result.append(rule_view(rule, health, can_manage=can_manage, factory=factory))
     return result
+
+
+#: A GitHub owner and repository name, as the watcher's prompt and first lines carry it.
+_GITHUB_REPOSITORY = r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$"
+
+
+class GitHubSourceScope(BaseModel):
+    """A repository by GitHub's stable numeric id, and its name for the watcher to read."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    repository_id: StrictInt = Field(gt=0)
+    repository: str = Field(pattern=_GITHUB_REPOSITORY)
+
+
+class RuleBody(ReplySettingsBody):
+    """A new rule. The Owner fields come from the caller, so any in the body are ignored."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    allow_lead_reply: StrictBool = ALLOW_LEAD_REPLY_DEFAULT
+    ask_ticket_link: StrictBool = False
+    request_key: str = Field(min_length=1, max_length=64)
+    provider: Literal["github"]
+    provider_instance: Literal["github.com"]
+    source_scope: GitHubSourceScope
+    #: The Owner's GitHub account for this source; the watcher verifies its access.
+    connection_ref: str = Field(min_length=1, max_length=255)
+    events: list[Literal["issue_opened"]] = Field(min_length=1, max_length=1)
+    filters: dict[str, str] = Field(default_factory=dict, max_length=0)
+
+
+def _new_rule(caller: BetaCaller, body: RuleBody, now: int) -> ConnectionRule:
+    """The rule *body* asks for, keyed by its source's stable id."""
+    source_scope = body.source_scope.model_dump()
+    scope_key = source_scope_key(body.provider, source_scope)
+    if scope_key is None:
+        raise OmnigentError("The source needs its stable id", code=ErrorCode.INVALID_INPUT)
+    settings = {"allow_lead_reply": body.allow_lead_reply, "ask_ticket_link": body.ask_ticket_link}
+    # A single-user server's caller is the local user, as its watchers' owner reads.
+    owner = caller.user_id or RESERVED_USER_LOCAL
+    source = f"{caller.project.id}/{body.provider_instance}/{scope_key}"
+    return ConnectionRule(
+        id=uuid.uuid5(_RULE_ID_NAMESPACE, source).hex,
+        project_id=caller.project.id,
+        provider=body.provider,
+        provider_instance=body.provider_instance,
+        source_scope=source_scope,
+        scope_key=scope_key,
+        account_ref=ConnectionAccountRef(body.connection_ref, owner),
+        events=[ISSUE_OPENED],
+        filters={},
+        desired_state="active",
+        revision=1,
+        created_by=owner,
+        created_at=now,
+        request_key=body.request_key,
+        extra=stored_reply_settings(PROVIDERS[body.provider], settings),
+    )
+
+
+async def _watcher_placement(factory: FactoryRuntime, caller: BetaCaller) -> ManagerPlacement:
+    """Beside the Lead's host, as a Slack link's manager is; refused before anything is saved."""
+    check = factory.slack_manager_check_host
+    if check is None:
+        raise OmnigentError("Watcher preparation is unavailable", code=ErrorCode.CONFLICT)
+    owner = scheduled_task_owner_id(caller.user_id)
+    placement = await check(owner, None, caller.project.id, "connected_host")
+    if placement is None:
+        raise OmnigentError("Start the Lead, then add the connection", code=ErrorCode.CONFLICT)
+    if placement.execution_target == "managed_sandbox":
+        raise OmnigentError(
+            "A GitHub watcher can't run beside a sandbox Lead yet", code=ErrorCode.CONFLICT
+        )
+    return placement
+
+
+def _save_rule(
+    factory: FactoryRuntime,
+    project: Project,
+    rule: ConnectionRule,
+    agent_id: str,
+    placement: ManagerPlacement,
+) -> ConnectionRule:
+    """Insert *rule* once per source and start its watcher; a retry gets the stored ones."""
+    rules = ConnectionRuleStore(factory.beta)
+    try:
+        if not rules.put(rule, expected_revision=None):
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+    except BetaRevisionConflictError:
+        stored = rules.get(rule.project_id, rule.id)
+        if stored is None:
+            raise OmnigentError(
+                "The connection rule changed; retry", code=ErrorCode.CONFLICT
+            ) from None
+        # The same source under another request key is a second rule, paused or not.
+        if stored.request_key != rule.request_key:
+            raise OmnigentError(
+                "This project already has a rule for that repository", code=ErrorCode.CONFLICT
+            ) from None
+        rule = stored
+    return start_rule_watcher(factory, project, rule, agent_id, placement)
 
 
 def _missing() -> OmnigentError:
@@ -221,7 +348,7 @@ def _read_rule(rules: ConnectionRuleStore, project_id: str, rule_id: str) -> Con
 
 
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
-    """Register the rule routes; they never provision, repair or change a watcher."""
+    """Register the rule routes; only saving a new rule starts a watcher."""
     reader = Depends(gate.project())
     owner = Depends(gate.project(owner_only=True))
     base = "/v1/projects/{project_id}/connections/rules"
@@ -263,6 +390,60 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         rules = ConnectionRuleStore(request.app.state.factory.beta)
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
         return (await views(request, caller, [rule]))[0]
+
+    @router.post(base)
+    async def save_connection_rule(request: Request, caller: BetaCaller = owner) -> dict[str, Any]:
+        """Save a GitHub rule once per repository and start its watcher beside the Lead."""
+        body = await read_reply_settings_body(
+            request, RuleBody, limit=CONNECTION_RULE_MAX_BYTES, action="Connection rule"
+        )
+        factory = request.app.state.factory
+        rule = _new_rule(caller, body, int(factory.beta.now()))
+        configured = caller.project.config.get("agent_id")
+        agent_id = parse_id(configured) if isinstance(configured, str) else None
+        if agent_id is None:
+            raise OmnigentError(
+                "Choose the project's agent before adding a connection",
+                code=ErrorCode.CONFLICT,
+            )
+        # Refuse an agent Slack's watcher would refuse, before the rule or its task is stored.
+        reject_proactive_agent_id(agent_id)
+        agent = await validate_session_agent(
+            user_id=caller.user_id,
+            agent_id=agent_id,
+            agent_store=request.app.state.agent_store,
+            permission_store=request.app.state.permission_store,
+            conversation_store=factory.conversation_store,
+        )
+        if agent.name in getattr(request.app.state, "suppressed_agent_names", ()):
+            raise OmnigentError(
+                "The project agent is disabled. Choose an enabled project agent.",
+                code=ErrorCode.CONFLICT,
+            )
+        placement = await _watcher_placement(factory, caller)
+
+        async def save_and_register() -> ConnectionRule:
+            saved = await factory.slack_manager_executor.run(
+                _save_rule, factory, caller.project, rule, agent_id, placement
+            )
+            if saved.manager_task_id is not None:
+                # A legacy scheduler loads tasks only at startup; register it as Slack's routes do.
+                await sync_manager(request, saved.manager_task_id)
+            return saved
+
+        # A request cancelled during the save waits for it, so its watcher is still registered.
+        work = asyncio.ensure_future(save_and_register())
+        try:
+            saved = await asyncio.shield(work)
+        except asyncio.CancelledError:
+            await asyncio.wait([work])
+            if not work.cancelled() and (error := work.exception()) is not None:
+                # No request is left to report the failure.
+                _logger.warning(
+                    "A rule save failed after its request was cancelled", exc_info=error
+                )
+            raise
+        return (await views(request, caller, [saved]))[0]
 
     @router.put(base + "/{rule_id}/reply-settings")
     async def put_connection_rule_reply_settings(

@@ -11,7 +11,7 @@ import json
 import secrets
 import time
 import weakref
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Never, cast, get_args
 
@@ -62,6 +62,7 @@ from omnigent.host.frames import (
 from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.inner.native_attachments import parse_data_uri
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.native.input_diagnostics import input_attributes
@@ -365,7 +366,9 @@ from omnigent.server.session_live_state import (
 from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import (
     peer_message_context,
+    preliminary_rule_reads,
     require_orchestration_source,
+    session_message_text,
 )
 from omnigent.server.session_wake import start_session_wake, wake_due, wake_start_failures
 from omnigent.server.startup_inputs import (
@@ -1580,6 +1583,10 @@ def register_events_routes(
             SESSION_MESSAGE_ROUTER_ALIASES,
         )
 
+        # Checked before the alias or a connection forward reads or rebuilds the message.
+        for event in body if isinstance(body, list) else (body,):
+            if event.type == "session_message":
+                session_message_text(event.data.get("message"))
         manager_alias = session_id in SESSION_MESSAGE_ROUTER_ALIASES
         if manager_alias:
             if isinstance(body, list) or body.type != "session_message":
@@ -2072,6 +2079,8 @@ def register_events_routes(
         peer_message = body.type == "session_message"
         factory_message_actor: str | None = None
         forwarding_source_id: str | None = None
+        # A connection forward, recorded once its input is saved so a failed send isn't refused.
+        forwarded: Any = None
         # The session a peer message comes from; its agent's input reaches this one.
         peer_source: Any = None
         factory_source_session_id: str | None = None
@@ -2107,6 +2116,8 @@ def register_events_routes(
                 raise OmnigentError(
                     "Session messages require a runner HTTP request", code=ErrorCode.FORBIDDEN
                 )
+            # These checks share one read of a connection rule; those after runner setup don't.
+            rule_reads = preliminary_rule_reads(request)
             source = await asyncio.to_thread(
                 require_orchestration_source,
                 request,
@@ -2115,6 +2126,7 @@ def register_events_routes(
                 permission_store,
                 target_id=session_id,
                 manager_alias=manager_alias,
+                rule_reads=rule_reads,
             )
             peer_source = source
             factory_message_actor = getattr(request.state, "factory_message_actor", None)
@@ -2132,12 +2144,19 @@ def register_events_routes(
                 orchestration_message,
             )
 
+            sent = body.data.get("message")
             destination = await asyncio.to_thread(
-                peer_message_context, request.app.state, source, session_id
+                peer_message_context,
+                request.app.state,
+                source,
+                session_id,
+                message=sent if isinstance(sent, str) else "",
+                rule_reads=rule_reads,
             )
             context = destination.context if destination is not None else None
             if destination is not None:
                 forwarding_source_id = source.id
+                forwarded = destination
                 if destination.delivery is not None:
                     connection_delivery = destination.delivery.saved()
             from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
@@ -2171,7 +2190,12 @@ def register_events_routes(
                     )
                 if forwarding_cap is not None and not caps_enabled:
                     raise cap_not_preserved()
-            body = orchestration_message(source.id, body.data.get("message"), context=context)
+            body = orchestration_message(
+                source.id,
+                body.data.get("message"),
+                context=context,
+                text=destination.text if destination is not None else None,
+            )
         native_shell_authorized = False
         if (
             body.type == "message"
@@ -2593,7 +2617,47 @@ def register_events_routes(
                     session_id,
                     input_available=False,
                 )
-                raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+                from omnigent.factory.session_messaging import FORWARDING_UNAVAILABLE
+
+                raise OmnigentError(FORWARDING_UNAVAILABLE, code=ErrorCode.FORBIDDEN)
+
+        async def send_forward[T](
+            send: Coroutine[Any, Any, T], *, sent: Callable[[T], bool] = lambda _: True
+        ) -> T:
+            """Record a connection forward, then run *send*; one that fails takes it back.
+
+            A forward whose record can't be written is refused before *send* starts. A send
+            cancelled once started keeps its record, since it may have reached the Lead.
+            """
+            if forwarded is None or forwarded.record is None:
+                return await send
+            from omnigent.factory.session_messaging import record_forward, undo_forward
+
+            runtime = getattr(request.app.state, "factory", None)
+            recording = asyncio.ensure_future(
+                asyncio.to_thread(record_forward, runtime, forwarded)
+            )
+            try:
+                await await_joined(recording)
+            except asyncio.CancelledError:
+                send.close()
+                # The write has finished; one that committed is taken back, as nothing was sent.
+                if not recording.cancelled() and recording.exception() is None:
+                    await to_thread_joined(undo_forward, runtime, forwarded)
+                raise
+            except BaseException:
+                send.close()
+                raise
+            try:
+                result = await send
+            except asyncio.CancelledError:
+                raise
+            except BaseException:
+                await to_thread_joined(undo_forward, runtime, forwarded)
+                raise
+            if not sent(result):
+                await to_thread_joined(undo_forward, runtime, forwarded)
+            return result
 
         async def unless_forward_unavailable[T](attempt: Awaitable[T]) -> T:
             """Ready the Lead for a forward, refusing the forward if that fails or stalls."""
@@ -5355,7 +5419,8 @@ def register_events_routes(
                 raise OmnigentError(
                     "The forwarded input's cap cannot be saved", code=ErrorCode.FORBIDDEN
                 )
-            saved = await startup.enqueue(
+            # The save starts only once a connection forward is recorded.
+            saving = startup.enqueue(
                 session_id,
                 body,
                 user_id=factory_message_actor if factory_message_actor is not None else user_id,
@@ -5366,6 +5431,7 @@ def register_events_routes(
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
             )
+            saved = await send_forward(saving)
             await startup.deliver_pending(request.app, session_id, conv)
             return {
                 "queued": True,
@@ -5386,7 +5452,8 @@ def register_events_routes(
             from omnigent.server.child_questions import require_child_question_wake
 
             require_child_question_wake(session_id, body.question_wake)
-        dispatch = await _dispatch_session_event_to_runner(
+        # The dispatch starts only once a connection forward is recorded.
+        dispatching = _dispatch_session_event_to_runner(
             session_id,
             conv,
             body,
@@ -5421,6 +5488,7 @@ def register_events_routes(
             sender_context=bool(factory_live),
             connection_delivery=connection_delivery,
         )
+        dispatch = await send_forward(dispatching, sent=lambda done: done.rejected is None)
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
         response: dict[str, Any] = {"queued": True}

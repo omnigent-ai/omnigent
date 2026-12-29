@@ -149,6 +149,12 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
     return WatcherTarget(project, connection, kind, provider)
 
 
+def watcher_header(config: Mapping[str, Any]) -> str:
+    """The header line :func:`watcher_target` reads, with markup characters escaped."""
+    text = json.dumps(config, separators=(",", ":"), ensure_ascii=False)
+    return _HEADER_PREFIX + text.replace("<", "\\u003c").replace(">", "\\u003e") + " -->\n"
+
+
 def is_connection_watcher(
     prompt: str, project_id: str, connection_id: str, kind: WatcherKind
 ) -> bool:

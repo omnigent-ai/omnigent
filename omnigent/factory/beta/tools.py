@@ -48,10 +48,10 @@ from omnigent.factory.beta.slack_threads import (
     ReplySlot,
 )
 from omnigent.factory.beta.slack_threads import (
-    record_tool as record_slack_reply,
+    record_tool as record_connection_reply,
 )
 from omnigent.factory.beta.slack_threads import (
-    slot_tool as reserve_slack_reply,
+    slot_tool as reserve_connection_reply,
 )
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
@@ -117,9 +117,11 @@ TOOLS: dict[str, BetaTool] = {
         "Reserve one Slack reply for a ticket's slack-thread label. Only the current "
         "router session may call. Give the ticket UUID and exact text to post. "
         "No slot, no post: post once to the returned channel_id and thread_ts only. "
+        "For a GitHub forward whose reply instructions name this tool, give its record_id "
+        "and exact text instead, then post the returned body once to the returned url. "
         "Duplicates and hourly limits are refused. Then call slack_thread_reply_record.",
         ReplySlot.model_json_schema(),
-        reserve_slack_reply,
+        reserve_connection_reply,
         min_level=LEVEL_EDIT,
     ),
     "slack_thread_reply_record": BetaTool(
@@ -128,9 +130,11 @@ TOOLS: dict[str, BetaTool] = {
         "Pass attempt back only if the slot returned one. "
         "For a 429 after_waiting refusal before send, pass ok=false, "
         "refused_before_send=true and retry_after seconds; reserve again after waiting. "
-        "Other failed or uncertain attempts are never retryable.",
+        "Other failed or uncertain attempts are never retryable. For a GitHub reply, pass "
+        "the reservation, ok, and the new comment's comment_url when it posted; it is never "
+        "retryable.",
         ReplyRecord.model_json_schema(),
-        record_slack_reply,
+        record_connection_reply,
         min_level=LEVEL_EDIT,
     ),
     "line_stats_record": BetaTool(

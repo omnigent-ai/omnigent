@@ -1,4 +1,7 @@
-"""Resolve ticket thread links through live channel claims, never through their hostname."""
+"""Resolve ticket thread links through live channel claims, never through their hostname.
+
+The Lead's reply slot and record tools here also reply on a GitHub forward's issue.
+"""
 
 from __future__ import annotations
 
@@ -12,10 +15,24 @@ from urllib.parse import parse_qs
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.connection_forwarding import (
+    GITHUB_COMMENT_MAX_CHARS,
+    GITHUB_RESERVATION_PREFIX,
+    ReplyTarget,
+    reply_target,
+)
 from omnigent.factory.beta.reply_settings import REPLIES_OFF, ReplySettings, reply_settings
 from omnigent.factory.beta.slack_forwarding import project_router
 from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
-from omnigent.factory.beta.slack_reply import record_reply_outcome, reserve_reply
+from omnigent.factory.beta.slack_reply import (
+    KIND,
+    PROJECT_HOURLY_LIMIT,
+    THREAD_HOURLY_LIMIT,
+    ReplyReservation,
+    record_reply_outcome,
+    reserve_github_reply,
+    reserve_reply,
+)
 from omnigent.factory.beta.store import CLAIM_HOLDER_KEY, WORKSPACE_SCOPE, BetaStoreError
 from omnigent.factory.managed_tasks import SLACK
 from omnigent.factory.ticket_store import parse_id
@@ -26,6 +43,9 @@ if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
 
 THREAD_LABEL = "slack-thread"
+#: The longest Slack reply text the slot reserves.
+SLACK_REPLY_MAX_CHARS = 4000
+_RESERVATION = rf"^(?:[0-9a-f]{{64}}|{GITHUB_RESERVATION_PREFIX}[0-9a-f]{{61}})$"
 _PERMALINK = re.compile(
     r"https://(?:[a-z0-9-]+\.)*slack\.com"
     r"/archives/([CG][A-Z0-9]{2,30})/p([0-9]{16})(?:\?([^#\s]*))?"
@@ -101,21 +121,33 @@ def resolve_thread(factory: FactoryRuntime, project: Project, value: str) -> Sla
 
 
 class ReplySlot(BaseModel):
+    """A Slack reply for a ticket's thread, or a GitHub reply for a forward's issue."""
+
     model_config = ConfigDict(extra="forbid")
 
-    ticket_id: str = Field(min_length=1, max_length=64)
-    text: str = Field(min_length=1, max_length=4000)
+    ticket_id: str | None = Field(default=None, min_length=1, max_length=64)
+    record_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    text: str = Field(min_length=1, max_length=GITHUB_COMMENT_MAX_CHARS)
+
+    @model_validator(mode="after")
+    def validate_destination(self) -> ReplySlot:
+        if (self.ticket_id is None) == (self.record_id is None):
+            raise ValueError("give either a ticket_id or a record_id")
+        if self.ticket_id is not None and len(self.text) > SLACK_REPLY_MAX_CHARS:
+            raise ValueError(f"a Slack reply has at most {SLACK_REPLY_MAX_CHARS} characters")
+        return self
 
 
 class ReplyRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reservation: str = Field(pattern=r"^[0-9a-f]{64}$")
+    reservation: str = Field(pattern=_RESERVATION)
     attempt: int = Field(default=0, strict=True, ge=0)
     ok: StrictBool
     slack_ts: str | None = Field(default=None, max_length=32)
     refused_before_send: StrictBool = False
     retry_after: int | None = Field(default=None, strict=True, ge=0)
+    comment_url: str | None = Field(default=None, max_length=2048)
 
     @model_validator(mode="after")
     def validate_refusal(self) -> ReplyRecord:
@@ -126,6 +158,13 @@ class ReplyRecord(BaseModel):
                 )
         elif self.retry_after is not None:
             raise ValueError("retry_after requires refused_before_send=true")
+        if self.reservation.startswith(GITHUB_RESERVATION_PREFIX):
+            if self.slack_ts is not None or self.refused_before_send:
+                raise ValueError("a GitHub reply has one outcome and no retry")
+            if self.ok != (self.comment_url is not None):
+                raise ValueError("a posted GitHub reply, and only one, gives its comment_url")
+        elif self.comment_url is not None:
+            raise ValueError("only a GitHub reply has a comment_url")
         return self
 
 
@@ -136,10 +175,34 @@ def _require_router(call: BetaToolCall) -> None:
         or call.runtime.session_identity(call.conversation.id, call.project.id) != router.id
     ):
         raise OmnigentError(
-            "Only this project's current router session can reserve or record Slack replies",
+            "Only this project's current router session can reserve or record connection replies",
             code=ErrorCode.FORBIDDEN,
         )
-    call.runtime.require_coordination(call.conversation.id, "Reporting to Slack threads")
+    call.runtime.require_coordination(call.conversation.id, "Replying through connections")
+
+
+def _require_reserved(
+    result: ReplyReservation | None, provider: str, bucket: str
+) -> ReplyReservation:
+    """A new reservation; refuse every other booking outcome, naming why and when to retry."""
+    if result is None:
+        raise BetaStoreError("Factory is off; do not post")
+    if result.status == "rate_limited":
+        raise BetaStoreError(
+            f"{provider} reply limit reached ({THREAD_HOURLY_LIMIT} per {bucket} and "
+            f"{PROJECT_HOURLY_LIMIT} per project each hour); "
+            f"do not post; try again after {result.retry_after}s"
+        )
+    if result.status == "refused_before_send":
+        raise BetaStoreError(
+            f"{provider} post refused before send; do not post; "
+            f"try again after {result.retry_after}s"
+        )
+    if result.status != "reserved":
+        raise BetaStoreError(
+            f"Duplicate {provider} reply or previously attempted post; do not post"
+        )
+    return result
 
 
 def slot_tool(call: BetaToolCall) -> str:
@@ -148,8 +211,15 @@ def slot_tool(call: BetaToolCall) -> str:
     try:
         body = ReplySlot.model_validate(call.arguments)
     except ValidationError as exc:
+        if "record_id" in call.arguments:
+            raise BetaStoreError(
+                "Give a GitHub forward's record_id and reply text of 1–65,536 valid Unicode "
+                "characters"
+            ) from exc
         raise BetaStoreError("Give a ticket_id and reply text of 1–4000 characters") from exc
-    ticket_id = parse_id(body.ticket_id)
+    if body.record_id is not None:
+        return _github_slot(call, body.record_id, body.text)
+    ticket_id = parse_id(body.ticket_id or "")
     ticket = call.runtime.tickets.get_ticket(call.project.id, ticket_id) if ticket_id else None
     if ticket is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
@@ -169,7 +239,7 @@ def slot_tool(call: BetaToolCall) -> str:
     reservation = hashlib.sha256(
         json.dumps([destination.channel_id, destination.thread_ts, digest]).encode()
     ).hexdigest()
-    result = reserve_reply(
+    booked = reserve_reply(
         call.runtime.beta,
         call.project.id,
         reservation,
@@ -177,19 +247,7 @@ def slot_tool(call: BetaToolCall) -> str:
         destination.channel_id,
         destination.thread_ts,
     )
-    if result is None:
-        raise BetaStoreError("Factory is off; do not post")
-    if result.status == "rate_limited":
-        raise BetaStoreError(
-            "Slack reply limit reached (10 per thread and 20 per project each hour); "
-            f"do not post; try again after {result.retry_after}s"
-        )
-    if result.status == "refused_before_send":
-        raise BetaStoreError(
-            f"Slack post refused before send; do not post; try again after {result.retry_after}s"
-        )
-    if result.status != "reserved":
-        raise BetaStoreError("Duplicate Slack reply or previously attempted post; do not post")
+    result = _require_reserved(booked, "Slack", "thread")
     output: dict[str, str | int] = {
         "channel_id": destination.channel_id,
         "thread_ts": destination.thread_ts,
@@ -202,17 +260,51 @@ def slot_tool(call: BetaToolCall) -> str:
     return json.dumps(output)
 
 
+def _github_slot(call: BetaToolCall, record_id: str, text: str) -> str:
+    """Reserve one reply on a forward's issue, keyed by the issue and the text's digest."""
+    target, reply = reply_target(call.runtime, call.project, record_id, text)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    item = target.item
+    reservation = (
+        GITHUB_RESERVATION_PREFIX
+        + hashlib.sha256(json.dumps([item, digest]).encode()).hexdigest()[:61]
+    )
+    result = reserve_github_reply(
+        call.runtime.beta, call.project.id, reservation, digest, item, target.saved()
+    )
+    _require_reserved(result, "GitHub", "issue")
+    output = {"target": target.name, "url": target.url, "body": reply, "reservation": reservation}
+    # Unicode stays as written, so the body is posted exactly as returned.
+    return json.dumps(output, ensure_ascii=False)
+
+
 def record_tool(call: BetaToolCall) -> str:
-    """Record an outcome; only an explicit refusal before send permits a later retry."""
+    """Record an outcome; only an explicit refusal before send of a Slack reply permits a retry."""
     _require_router(call)
     try:
         body = ReplyRecord.model_validate(call.arguments)
     except ValidationError as exc:
+        if str(call.arguments.get("reservation", "")).startswith(GITHUB_RESERVATION_PREFIX):
+            raise BetaStoreError(
+                "For a GitHub reply, give its reservation and ok, with the new comment's "
+                "comment_url when it posted; it has one outcome and no retry"
+            ) from exc
         raise BetaStoreError(
             "Give reservation, attempt only if the slot returned one, ok, and slack_ts for "
             "success; for a retryable refusal, give ok=false, refused_before_send=true and "
             "nonnegative retry_after seconds"
         ) from exc
+    if body.comment_url is not None:
+        pending = call.runtime.beta.get_doc_after_gate(
+            call.project.id, KIND, f"r:{body.reservation}"
+        )
+        target = ReplyTarget.from_saved(pending.payload) if pending is not None else None
+        if target is None:
+            return json.dumps({"recorded": False})
+        if not target.has_comment(body.comment_url):
+            raise BetaStoreError(
+                f"comment_url must be a comment on {target.url}, ending in #issuecomment-<id>"
+            )
     changed = record_reply_outcome(
         call.runtime.beta,
         call.project.id,
@@ -221,5 +313,6 @@ def record_tool(call: BetaToolCall) -> str:
         slack_ts=body.slack_ts,
         retry_after=body.retry_after,
         attempt=body.attempt,
+        comment_url=body.comment_url,
     )
     return json.dumps({"recorded": changed})

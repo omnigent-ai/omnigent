@@ -333,6 +333,26 @@ async def test_update_reschedules() -> None:
     assert scheduler.job_count == 1
 
 
+async def test_update_rearms_one_task_without_scanning_every_job() -> None:
+    scheduler, _clock, _seam, _fired = _make([_task("a"), _task("b")])
+    await scheduler.start()
+    first, other = scheduler._jobs[(0, "a")], scheduler._jobs[(0, "b")]
+
+    class Unscannable(dict):
+        def items(self):
+            raise AssertionError("scanned every job")
+
+        def values(self):
+            raise AssertionError("scanned every job")
+
+    scheduler._jobs = Unscannable(scheduler._jobs)
+    scheduler.update(_task("a", "FREQ=DAILY;BYHOUR=0"))
+    rearmed = dict.get(scheduler._jobs, (0, "a"))
+    assert first.timer.cancelled and rearmed.snapshot.rrule == "FREQ=DAILY;BYHOUR=0"
+    assert not rearmed.timer.cancelled
+    assert dict.get(scheduler._jobs, (0, "b")) is other and not other.timer.cancelled
+
+
 async def test_update_removes_when_paused() -> None:
     scheduler, _clock, _seam, _fired = _make([_task("a")])
     await scheduler.start()

@@ -8,21 +8,21 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.reply_settings import REPLIES_OFF, reply_settings
 from omnigent.factory.connection_deliveries import ConnectionDelivery
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, ProjectIdentity
-from omnigent.factory.managed_tasks import SLACK
+from omnigent.factory.managed_tasks import SLACK, watcher_target
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.session_messaging import (
+    FORWARDING_UNAVAILABLE,
     MANAGER_TARGET_LABEL,
     ForwardingDestination,
     link_context,
 )
-from omnigent.factory.slack_trigger import factory_target
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
@@ -32,6 +32,7 @@ from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.session_messaging import RuleReads
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
@@ -83,35 +84,43 @@ def forwarding_destination(
     source: Conversation,
     *,
     input_available: bool = True,
+    message: str | None = None,
+    rule_reads: RuleReads | None = None,
 ) -> ForwardingDestination | None:
     """Trusted context for a verified source, or None for an ordinary sender.
 
     The source is already authenticated by ordinary session orchestration. No
     scheduled-task label means no added read, even with Factory enabled.
+
+    :param message: The sender's text, which a connection rule's forward checks.
+    :param rule_reads: A connection rule read to share with the request's other checks.
     """
+    from omnigent.factory.beta.connection_forwarding import rule_forward, watched_rule
+    from omnigent.factory.beta.rule_watcher import ISSUE_OPENED, rule_watcher_configuration
     from omnigent.factory.beta.slack_link import claimed_binding, record
 
     task_id = source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
     if not task_id:
         if source.labels.get(MANAGER_TARGET_LABEL):
-            raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+            raise OmnigentError(FORWARDING_UNAVAILABLE, code=ErrorCode.FORBIDDEN)
         return None
     marked = source.labels.get(MANAGER_TARGET_LABEL)
     if marked and (factory is None or not factory.may_be_enabled() or not factory.beta_ready()):
-        raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+        raise OmnigentError(FORWARDING_UNAVAILABLE, code=ErrorCode.FORBIDDEN)
     # Read only the core task while the deployment gate is closed. Generic
     # scheduled sessions still use ordinary messaging in that case.
     task = tasks.get(task_id) if tasks is not None else None
-    target = factory_target(task.prompt) if task is not None else None
+    target = watcher_target(task.prompt) if task is not None else None
     if target is None and not marked:
         return None
 
-    def refuse() -> None:
-        raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+    def refuse() -> NoReturn:
+        raise OmnigentError(FORWARDING_UNAVAILABLE, code=ErrorCode.FORBIDDEN)
 
     if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
         refuse()
     assert factory is not None
+    label = f"{target.project_id}:{target.connection_id}" if target is not None else None
     if (
         task is None
         or target is None
@@ -121,12 +130,11 @@ def forwarding_destination(
         or task.project_id is not None
         or source.project_id is not None
         or task.session_id != source.id
-        or (marked is not None and marked != ":".join(target))
+        or (marked is not None and marked != label)
     ):
         refuse()
-    assert task is not None and target is not None
-    project_id, binding_id = target
-    project = factory.project(project_id, refresh_gate=False)
+    assert task is not None and target is not None and label is not None
+    project = factory.project(target.project_id, refresh_gate=False)
     if (
         project is None
         or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
@@ -135,21 +143,29 @@ def forwarding_destination(
     ):
         refuse()
     assert project is not None
-    # These are the only beta reads on a missing binding or stolen claim.
-    binding = claimed_binding(factory.beta, project.id, binding_id, task.id)
-    if binding is None:
-        refuse()
-    assert binding is not None
     from omnigent.factory.beta.slack_manager import manager_configuration
     from omnigent.factory.beta.watcher_health import watcher_matches
-    from omnigent.factory.managed_tasks import WatcherTarget
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
     from omnigent.server.session_orchestration import require_owned_session
 
-    canonical = manager_configuration(project.id, binding_id, binding["channel_id"])
-    watcher = WatcherTarget(project.id, binding_id, "slack_binding")
-    if not watcher_matches(task, watcher, canonical=canonical):
+    binding, rule = None, None
+    if target.kind == "slack_binding":
+        # These are the only beta reads on a missing binding or stolen claim.
+        binding = claimed_binding(factory.beta, project.id, target.connection_id, task.id)
+        if binding is None:
+            refuse()
+        canonical = manager_configuration(project.id, target.connection_id, binding["channel_id"])
+    elif target.kind == "connection_rule" and target.provider == "github":
+        rule = watched_rule(factory, project.id, target.connection_id, task.id, reads=rule_reads)
+        if rule is None:
+            refuse()
+        canonical = rule_watcher_configuration(
+            project.id, rule.id, rule.source_scope["repository"], ISSUE_OPENED
+        )
+    else:
+        refuse()
+    if not watcher_matches(task, target, canonical=canonical):
         refuse()
     conversations = factory.conversation_store
     if conversations is None:
@@ -172,29 +188,35 @@ def forwarding_destination(
     identity = project_router(factory, project)
     router = factory.live_identity_session(project, identity) if identity is not None else None
     if router is None or not input_available:
-        record(
-            factory.beta,
-            project.id,
-            "forwarding_refused",
-            code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
-        )
+        if binding is not None:
+            record(
+                factory.beta,
+                project.id,
+                "forwarding_refused",
+                code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
+            )
         raise OmnigentError(
             "The project router cannot take input now; retry on a later poll",
             code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
         )
+    destination = rule_forward(factory, project, rule, router, message) if rule else None
     if marked is None:
-        # The claimed binding above created this task, so its session may take the label.
-        conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: ":".join(target)})
-        record(
-            factory.beta,
-            project.id,
-            "manager_associated",
-            actor=task.user_id,
-            binding_id=binding_id,
-            manager_task_id=task.id,
-        )
+        # The connection read above names this task, so its session may take the label.
+        conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: label})
+        if binding is not None:
+            record(
+                factory.beta,
+                project.id,
+                "manager_associated",
+                actor=task.user_id,
+                binding_id=target.connection_id,
+                manager_task_id=task.id,
+            )
+    if destination is not None:
+        return destination
+    assert binding is not None
     # Only validated ids from the binding belong outside the untrusted fence.
-    context = link_context(project.id, binding_id, binding["channel_id"])
+    context = link_context(project.id, target.connection_id, binding["channel_id"])
     reply = reply_settings(SLACK, binding)
     if not reply.allow_lead_reply:
         context += "\n" + REPLIES_OFF
@@ -205,6 +227,10 @@ def forwarding_destination(
         if instructions:
             context += "\n" + instructions
     delivery = ConnectionDelivery(
-        SLACK.source, str(binding.get("team_id") or ""), binding_id, project.id, uuid.uuid4().hex
+        SLACK.source,
+        str(binding.get("team_id") or ""),
+        target.connection_id,
+        project.id,
+        uuid.uuid4().hex,
     )
     return ForwardingDestination(router.id, context, delivery)
