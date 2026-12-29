@@ -5643,6 +5643,30 @@ async def test_wake_that_loses_the_claim_leaves_a_host_that_registers_after_its_
     assert (reads, fake.resumed) == (3, [])
 
 
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_forced_wake_that_claims_after_another_replica_recovered_leaves_the_host(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host another replica recovers between this wake's read and its claim is not restarted."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "6e8a0c2e4b1d4f3a5c7e9a1c3e5b7d9f")
+    other_replica = HostStore(db_uri)
+    original_claim = host_store.claim_managed_recovery
+
+    def claim(claimed: Host, token: str, *, lease: str) -> bool:
+        # The other replica's wake registers the host and finishes before this claim lands.
+        other_replica.upsert_on_connect(host_id=claimed.host_id, name=host.name, user_id=_OWNER)
+        return original_claim(claimed, token, lease=lease)
+
+    monkeypatch.setattr(host_store, "claim_managed_recovery", claim)
+    fake = _StatusIsloFake(running=False, can_resume=True)
+
+    await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
+
+    assert fake.resumed == []
+    assert host_store.resolve_launch_token(host.host_id, "tok-" + host.host_id[:6]) is not None
+
+
 async def test_single_flight_is_read_at_each_resume_and_off_resumes_as_before(
     db_uri: str, resume_single_flight: set[Feature]
 ) -> None:

@@ -839,12 +839,16 @@ async def test_status_failure_during_revalidation_preserves_the_host(db_uri: str
 
 @pytest.mark.parametrize("single_flight", [False, True], ids=["legacy", "coordinated"])
 async def test_joining_an_automatic_resume_adds_no_sql(
-    db_uri: str, single_flight: bool, resume_features: None
+    db_uri: str, single_flight: bool, resume_features: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Fresh session-scoped progress closures must still share a compatible resume."""
     if not single_flight:
         serve_feature_flags(lambda: FeatureFlags())
     hosts, provider, deployment, launch = await _launch(db_uri, running=False)
+    # An older heartbeat than the first wake's, so the second wake can see the recovery.
+    _age_heartbeat(db_uri, launch.host_id)
+    lock = _QueuedWakeLock()
+    monkeypatch.setitem(managed._resume_locks, launch.host_id, lock)
     conversations = SqlAlchemyConversationStore(db_uri)
     conv = conversations.create_conversation(host_id=launch.host_id, workspace=launch.workspace)
 
@@ -883,7 +887,10 @@ async def test_joining_an_automatic_resume_adds_no_sql(
                     on_stage=observer(),
                 )
             )
-            await asyncio.sleep(0)
+            if single_flight:
+                await asyncio.sleep(0)
+            else:
+                await asyncio.wait_for(lock.queued.wait(), 5)
             provider.resume_gate.set()
             await second
     finally:
@@ -902,11 +909,11 @@ async def test_joining_an_automatic_resume_adds_no_sql(
 
     if single_flight:
         assert statements == []
-        assert provider.start_count == 2
     else:
         assert statements
         assert not any("preferences" in statement for statement in statements)
-        assert provider.start_count == 3
+    # The second wake leaves the host the first one recovered.
+    assert provider.start_count == 2
 
 
 @pytest.mark.usefixtures("resume_features")

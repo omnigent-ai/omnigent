@@ -5754,8 +5754,14 @@ async def _resume_managed_host(
         async with _held_lifecycle_lease(
             host_store, host_id, lease_token, lease=MANAGED_RESUME_LEASE
         ):
-            # Another replica may have woken the host before this claim.
-            if not force and await asyncio.to_thread(host_store.is_online, host_id):
+            # Another replica may have woken the host, and released its lease, after this
+            # wake read the row but before it claimed.
+            if force:
+                if seen_at is not None:
+                    current = await asyncio.to_thread(host_store.get_host, host_id)
+                    if current is not None and recovered(current):
+                        return
+            elif await asyncio.to_thread(host_store.is_online, host_id):
                 return
             if skip_if_running and launcher.reports_status(sandbox_id):
                 running = await _provider_reports_running(launcher, host_id, sandbox_id)
