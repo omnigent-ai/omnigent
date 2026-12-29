@@ -9,9 +9,10 @@ keeps reading snapshots doesn't send the runner a burst of requests every few se
 Once the pane is back, the picker must fill again.
 
 The test runs a real server and runner, the real ``codex`` CLI in tmux, and the mock LLM
-as codex's model provider. The runner reaps a pane 70 s after its 120 s output-busy
-window, checking every 60 s, so the test first waits about 4 min for the reap. It counts
-the server's own requests to the runner from the server log.
+as codex's model provider. Production reaps a pane after a 120 s output-busy window and
+a long idle timeout, checking every 60 s. This test shortens those three clocks through
+env the runner already reads or a test-only override, then counts the server's own
+requests to the runner from the server log.
 
 Run with::
 
@@ -35,11 +36,12 @@ from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 
 # Servers hold off a failed catalog fetch from 0.26.0 and log each runner answer
-# from 0.28.0; runners need 0.26.0. The compat CI pins older servers and runners.
+# from 0.28.0. Runners need 0.28.0 for the test-only busy-window and scan-interval
+# overrides; older runners keep the production clocks. Compat CI pins older builds.
 pytestmark = [
     pytest.mark.posix_only,
     pytest.mark.min_server_version("0.28.0"),
-    pytest.mark.min_runner_version("0.26.0"),
+    pytest.mark.min_runner_version("0.28.0"),
     pytest.mark.skipif(
         shutil.which("codex") is None or shutil.which("tmux") is None,
         reason="requires real Codex and tmux binaries",
@@ -133,7 +135,9 @@ def test_reaped_codex_pane_snapshots_hold_off_failed_model_list_fetches(
             cwd=_REPO_ROOT,
             env={
                 **native_env,
-                "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S": "70",
+                "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S": "5",
+                "OMNIGENT_TEST_NATIVE_PANE_OUTPUT_BUSY_WINDOW_S": "5",
+                "OMNIGENT_TEST_NATIVE_PANE_REAPER_INTERVAL_S": "1",
                 "OMNIGENT_PROCESS_LOG_FILE": str(runner_log),
                 "OMNIGENT_LOG_LEVEL": "INFO",
             },

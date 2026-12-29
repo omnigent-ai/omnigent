@@ -14764,8 +14764,8 @@ def _enable_factory_binding(store: SqlAlchemyConversationStore, *project_ids: st
     for project_id in project_ids:
         projects.create(project_id, f"Board {project_id[0]}", None)
         factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
-    store.runner_binding_project = lambda member: runner_binding_project(
-        factory, member, refuse_missing=True
+    store.runner_binding_project = lambda member, read_project: runner_binding_project(
+        factory, member, refuse_missing=True, read_project=read_project
     )
     return factory
 
@@ -14815,6 +14815,65 @@ def test_failed_move_on_split_stores_keeps_the_certified_session_guarded(
     assert store.set_conversation_project(members[0].id, elsewhere, fence_project=True)
     moved = store.get_conversation(members[0].id)
     assert moved is not None and store.set_runner_id(moved.id, "c" * 32, launch_binding=moved)
+    factory.close()
+
+
+@pytest.mark.parametrize("proof", ["withdrawal", "certificate", "owner"])
+@pytest.mark.parametrize("bind", ["set_runner_id", "replace_runner_id"])
+def test_bind_guard_reads_cleanup_labels_as_a_current_read(
+    conversation_store: SqlAlchemyConversationStore, bind: str, proof: str
+) -> None:
+    """The guard locks the labels it reads, so a MySQL snapshot can't hide cleanup's mark.
+    Compiled for MySQL only: SQLite runs no concurrent cleanup to race."""
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+        CleanupArchivedLaunchError,
+        project_cleanup_certificate,
+    )
+
+    store, project_id = conversation_store, "c" * 32
+    factory = _enable_factory_binding(store, project_id)
+    session_id = store.create_conversation(project_id=project_id).id
+    launch = store.get_conversation(session_id)
+    if proof == "withdrawal":
+        assert store.archive_conversation_if_project(session_id, expected_project_id=project_id)
+    else:
+        store.update_conversation(session_id, archived=True)
+        launch = store.get_conversation(session_id)
+    if proof == "certificate":
+        certificate = project_cleanup_certificate(project_id, "f")
+        store.set_labels(session_id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: certificate})
+    guarded_key = (
+        ROLE_LAUNCH_WITHDRAWN_LABEL_KEY
+        if proof == "withdrawal"
+        else PROJECT_CLEANUP_COMPLETED_LABEL_KEY
+    )
+    reads: list[str] = []
+
+    def record_guard_read(execution) -> None:
+        if execution.is_select and guarded_key in (execution.parameters or {}).get("keys", ()):
+            reads.append(str(execution.statement.compile(dialect=mysql.dialect())))
+
+    def run_bind() -> None:
+        if bind == "set_runner_id":
+            assert store.set_runner_id(session_id, "r" * 32, launch_binding=launch)
+        else:
+            store.replace_runner_id(session_id, "r" * 32, expected_runner=launch)
+
+    event.listen(Session, "do_orm_execute", record_guard_read)
+    try:
+        if proof == "owner":
+            run_bind()
+        else:
+            refusal = CleanupArchivedLaunchError if bind == "set_runner_id" else ValueError
+            with pytest.raises(refusal):
+                run_bind()
+    finally:
+        event.remove(Session, "do_orm_execute", record_guard_read)
+    assert reads and all(sql.endswith("FOR UPDATE") for sql in reads), reads
+    bound = store.get_conversation(session_id)
+    assert bound is not None and bound.runner_id == ("r" * 32 if proof == "owner" else None)
     factory.close()
 
 

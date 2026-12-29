@@ -135,6 +135,7 @@ class _TicketPage(_Arguments):
 
 
 class _TicketList(_TicketPage):
+    order: Literal["newest", "priority"] = "newest"
     completed_since: int | None = Field(default=None, ge=0, le=COMPLETED_SINCE_MAX)
 
 
@@ -939,7 +940,9 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "ticket_list",
         "List the project's tickets, newest first, optionally in one stage. Pass "
-        "next_cursor as after for the next page. With completed_since (Unix seconds), "
+        'next_cursor as after for the next page. Use order: "priority" with stage_id for '
+        "Urgent, High, Medium, Low, then none, newest first within each level; this cannot "
+        "combine with other filters. With completed_since (Unix seconds), "
         "list only tickets that finished at or after it, each with its completed_at: "
         "when it entered the end stages it's in now (a stage made an end stage later "
         "counts from when the ticket moved there), still newest filed first. That reads "

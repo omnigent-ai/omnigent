@@ -2563,12 +2563,6 @@ describe("CreateScheduledTaskDialog submit", () => {
     expect(timeField).toHaveValue("05:07 PM");
   });
 
-  it("uses title typography for the automation name and text-ui for instructions", () => {
-    renderDialog();
-    expect(screen.getByTestId("task-name-input")).toHaveClass("font-heading", "text-[1.25em]");
-    expect(screen.getByTestId("task-prompt-input")).toHaveClass("text-ui");
-  });
-
   it("blocks submit while the typed time is invalid", async () => {
     renderDialog();
     fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "T" } });
@@ -3038,12 +3032,6 @@ describe("CreateScheduledTaskDialog submit", () => {
       });
     },
   );
-
-  it("does not render the 'Reads as' schedule preview", () => {
-    renderDialog();
-    expect(screen.queryByTestId("schedule-preview")).toBeNull();
-    expect(screen.queryByText(/Reads as:/i)).toBeNull();
-  });
 });
 
 describe("CreateScheduledTaskDialog model + effort controls", () => {

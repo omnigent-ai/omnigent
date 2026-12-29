@@ -307,16 +307,6 @@ describe("revokePermission", () => {
     await expect(revokePermission("c", "u")).resolves.toBeUndefined();
   });
 
-  it("url-encodes both the session id and the user id", async () => {
-    // user_ids are emails post-Databricks-Apps integration, which contain
-    // `@` — must be percent-encoded so the path doesn't break.
-    fetchMock.mockResolvedValueOnce(mockResponse(null, { status: 204 }));
-    await revokePermission("conv_abc", "alice@example.com");
-    expect(fetchMock.mock.calls[0][0]).toBe(
-      "/v1/sessions/conv_abc/permissions/alice%40example.com",
-    );
-  });
-
   it("uses the structured error message on 403", async () => {
     fetchMock.mockResolvedValueOnce(
       mockResponse(

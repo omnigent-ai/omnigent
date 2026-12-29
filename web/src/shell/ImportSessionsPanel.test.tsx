@@ -192,13 +192,13 @@ describe("buildImportConnectHostCommand", () => {
     ).toBe("omnigent host --server 'https://ws.example'");
   });
 
-  it("appends a quoted --server to the configured wrapper", () => {
+  it("shows the configured command as is, trimmed, with nothing appended", () => {
     expect(
       buildImportConnectHostCommand({
         serverUrl: "https://ws.example/api?profile=dev",
-        connectHostCommand: "mycli omni",
+        connectHostCommand: "  mycli omni ",
       }),
-    ).toBe("mycli omni --server 'https://ws.example/api?profile=dev'");
+    ).toBe("mycli omni");
   });
 });
 
@@ -244,13 +244,11 @@ describe("ImportSessionsPanel", () => {
     );
   });
 
-  it("shows the host-configured connect command with --server when no hosts are online", () => {
+  it("shows the host-configured connect command as is when no hosts are online", () => {
     setOmnigentHostConfig({ connectHostCommand: "mycli omni" });
     useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
     renderPanel();
-    expect(screen.getByTestId("import-connect-host-command")).toHaveTextContent(
-      `mycli omni --server '${window.location.origin}'`,
-    );
+    expect(screen.getByTestId("import-connect-host-command")).toHaveTextContent(/^mycli omni$/);
   });
 
   it("imports and lists each new session by title (null title falls back)", async () => {
