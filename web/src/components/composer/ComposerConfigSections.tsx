@@ -307,31 +307,37 @@ export function ComposerConfigSections({
       )}
     </div>
   );
-  if (!models || !efforts) {
+  if (!models) {
     return <>{sections.map((section, index) => renderSection(section, index > 0))}</>;
   }
   // A long model list would push Effort out of view, so menus wide enough put
   // it in a column beside Models that stays pinned while the models scroll.
+  // Models keeps one parent whether or not Effort is offered, so toggling
+  // Effort never remounts the model rows (and drops their focus).
   const modelsIndex = sections.indexOf(models);
   return (
     <>
       {sections.slice(0, modelsIndex).map((section, index) => renderSection(section, index > 0))}
       {modelsIndex > 0 && <DropdownMenuSeparator />}
-      <div data-config-columns="" className="@container">
-        <div className="@min-[20rem]:grid @min-[20rem]:grid-cols-[minmax(0,1fr)_8rem] @min-[20rem]:gap-x-1">
+      <div
+        data-config-columns={efforts ? "" : undefined}
+        className={efforts ? "@container" : undefined}
+      >
+        <div className={efforts ? COLUMN_GRID : undefined}>
           {renderSection(models, false)}
-          {renderSection(
-            efforts,
-            true,
-            "@min-[20rem]:sticky @min-[20rem]:-top-2 @min-[20rem]:self-start @min-[20rem]:border-l @min-[20rem]:border-border @min-[20rem]:pl-1",
-            COLUMN_SEPARATOR,
-          )}
+          {efforts && renderSection(efforts, true, EFFORT_COLUMN, COLUMN_SEPARATOR)}
         </div>
       </div>
-      {sections.slice(modelsIndex + 2).map((section) => renderSection(section, true))}
+      {sections
+        .slice(modelsIndex + (efforts ? 2 : 1))
+        .map((section) => renderSection(section, true))}
     </>
   );
 }
 
+const COLUMN_GRID =
+  "@min-[20rem]:grid @min-[20rem]:grid-cols-[minmax(0,1fr)_8rem] @min-[20rem]:gap-x-1";
+const EFFORT_COLUMN =
+  "@min-[20rem]:sticky @min-[20rem]:-top-2 @min-[20rem]:self-start @min-[20rem]:border-l @min-[20rem]:border-border @min-[20rem]:pl-1";
 // Side by side, the column border replaces the separator above Effort.
 const COLUMN_SEPARATOR = "@min-[20rem]:hidden";

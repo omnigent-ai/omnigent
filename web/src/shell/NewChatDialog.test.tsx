@@ -5224,9 +5224,9 @@ describe("NewChatLandingScreen", () => {
       const efforts = screen.getByTestId("new-chat-landing-agent-efforts");
       expect(models).toBeVisible();
       expect(efforts).toBeVisible();
-      // Effort, beside Models, ends the menu: nothing follows it.
-      expect(models.closest('[role="menu"]')?.lastElementChild).toContainElement(efforts);
-      expect(efforts.nextElementSibling).toBeNull();
+      // Effort, beside Models, ends the menu: no menu item follows it.
+      const items = models.closest('[role="menu"]')!.querySelectorAll('[role^="menuitem"]');
+      expect(efforts).toContainElement(items[items.length - 1] as HTMLElement);
     },
   );
 

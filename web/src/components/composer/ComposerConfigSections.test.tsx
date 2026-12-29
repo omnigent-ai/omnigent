@@ -49,6 +49,21 @@ const modelsSection = (testId: string): ComposerConfigSection => ({
   ],
 });
 
+const effortsSection = (): ComposerConfigSection => ({
+  testId: "efforts",
+  header: "Effort",
+  choices: [
+    {
+      key: "default",
+      label: "Default",
+      checked: true,
+      onSelect: vi.fn(),
+      testId: "efforts-default",
+    },
+    { key: "high", label: "High", checked: false, onSelect: vi.fn(), testId: "efforts-high" },
+  ],
+});
+
 describe("ComposerConfigSections", () => {
   it("renders Agent SDK before Models with separators between sections", () => {
     renderSections({
@@ -70,31 +85,7 @@ describe("ComposerConfigSections", () => {
     expect(screen.getAllByRole("separator")).toHaveLength(1);
   });
 
-  it("renders Models and Effort sections with headers, testids, and one row per choice", () => {
-    renderSections({
-      models: modelsSection("models"),
-      efforts: {
-        testId: "efforts",
-        header: "Effort",
-        choices: [
-          {
-            key: "default",
-            label: "Default",
-            checked: true,
-            onSelect: vi.fn(),
-            testId: "efforts-default",
-          },
-          { key: "high", label: "High", checked: false, onSelect: vi.fn(), testId: "efforts-high" },
-        ],
-      },
-    });
-    expect(within(screen.getByTestId("models")).getByText("Models")).toBeInTheDocument();
-    expect(screen.getByTestId("models-opus")).toHaveAttribute("data-model-id", "opus");
-    expect(within(screen.getByTestId("efforts")).getByText("Effort")).toBeInTheDocument();
-    expect(screen.getByTestId("efforts-high")).toBeInTheDocument();
-  });
-
-  it("lays Effort out beside Models in one column group, between SDK and extra sections", () => {
+  it("renders Effort beside Models in one column group, between SDK and extra sections", () => {
     renderSections({
       sdk: {
         testId: "sdks",
@@ -102,11 +93,7 @@ describe("ComposerConfigSections", () => {
         choices: [{ key: "claude", label: "Claude SDK", checked: true, onSelect: vi.fn() }],
       },
       models: modelsSection("models"),
-      efforts: {
-        testId: "efforts",
-        header: "Effort",
-        choices: [{ key: "high", label: "High", checked: true, onSelect: vi.fn() }],
-      },
+      efforts: effortsSection(),
       extra: [
         {
           testId: "fusion-sidekicks",
@@ -117,6 +104,10 @@ describe("ComposerConfigSections", () => {
     });
     const models = screen.getByTestId("models");
     const efforts = screen.getByTestId("efforts");
+    expect(within(models).getByText("Models")).toBeInTheDocument();
+    expect(screen.getByTestId("models-opus")).toHaveAttribute("data-model-id", "opus");
+    expect(within(efforts).getByText("Effort")).toBeInTheDocument();
+    expect(screen.getByTestId("efforts-high")).toBeInTheDocument();
     const columns = models.closest("[data-config-columns]");
     expect(columns).not.toBeNull();
     // Models and Effort are the two cells of one grid, in keyboard order.
@@ -127,6 +118,31 @@ describe("ComposerConfigSections", () => {
     // SDK→Models, Models→Effort (hidden beside Models), Effort→Sidekick.
     expect(screen.getAllByRole("separator")).toHaveLength(3);
     expect(within(models).queryByRole("separator")).toBeNull();
+  });
+
+  it("keeps the model rows and their focus when Effort appears or disappears", () => {
+    const models = modelsSection("models");
+    const sections = (efforts?: ComposerConfigSection) => (
+      <DropdownMenu open>
+        <DropdownMenuContent>
+          <ComposerConfigSections models={models} efforts={efforts} />
+        </DropdownMenuContent>
+      </DropdownMenu>
+    );
+    const { rerender } = render(sections(effortsSection()));
+    const opus = screen.getByTestId("models-opus");
+    opus.focus();
+    expect(opus).toHaveFocus();
+
+    rerender(sections(undefined));
+    expect(screen.queryByTestId("efforts")).toBeNull();
+    expect(screen.getByTestId("models-opus")).toBe(opus);
+    expect(opus).toHaveFocus();
+
+    rerender(sections(effortsSection()));
+    expect(screen.getByTestId("efforts")).toBeInTheDocument();
+    expect(screen.getByTestId("models-opus")).toBe(opus);
+    expect(opus).toHaveFocus();
   });
 
   it("omits the leading separator for a standalone effort submenu", () => {
