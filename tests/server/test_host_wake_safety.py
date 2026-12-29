@@ -44,6 +44,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _maybe_wake_stale_resumable_managed_sandbox,
     _publish_sandbox_status,
 )
+from omnigent.stores import host_store as host_store_module
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, Host, HostStore
 from tests._helpers.statements import recorded_statements
@@ -512,7 +513,12 @@ async def test_explicit_repair_waits_for_a_deferring_automatic_flight(
 async def test_automatic_wake_after_an_explicit_repair_gets_its_own_result(
     db_uri: str,
     repair_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # A repair that reconnects in a later second counts as a recovery, which skips the
+    # automatic wake's own check.
+    now = now_epoch()
+    monkeypatch.setattr(host_store_module, "now_epoch", lambda: now)
     hosts, provider, deployment, launch = await _launch(db_uri, running=not repair_fails)
     if repair_fails:
         provider.resume_errors = [RuntimeError("provider resume unavailable")]
