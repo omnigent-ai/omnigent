@@ -6303,8 +6303,9 @@ describe("editing template prompts", () => {
     toggleStartNewSession();
     await select("task-polling-permission-trigger", "Default");
     toggleStartNewSession();
+    // The reused poller's live mode is unknown here, so its field defers to the session.
     expect(screen.getByTestId("task-polling-permission-trigger")).toHaveTextContent(
-      "Bypass permissions",
+      "Set by the session",
     );
     expect(screen.getByTestId("task-worker-permission-trigger")).toHaveTextContent("Manual");
     await select("task-worker-permission-trigger", "Same as polling session");
@@ -6361,8 +6362,17 @@ describe("editing template prompts", () => {
       prompt: saved,
       agentId: "ag_claude_native",
       modelOverride: "sonnet",
+      permissionMode: "plan",
       sessionMode: "continue",
       sessionId: "poller",
+    });
+    // The polling session now runs in another mode than the automation saved.
+    sourceSnapshot.current = {
+      id: "poller",
+      labels: { "omnigent.claude_native.permission_mode": "acceptEdits" },
+    };
+    onTestFinished(() => {
+      sourceSnapshot.current = null;
     });
     render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={task} />, {
       info: { scheduled_task_session_modes: true },
@@ -6375,6 +6385,8 @@ describe("editing template prompts", () => {
       "The current polling session keeps these. Check Start a new session on the next run to change them.",
     );
     expect(screen.getByTestId("task-polling-model-trigger")).toHaveTextContent("Sonnet");
+    expect(screen.getByTestId("task-polling-permission-trigger")).toHaveTextContent("Accept edits");
+    expect(screen.getByTestId("task-polling-permission-trigger")).not.toHaveTextContent("Plan");
     for (const field of ["model", "effort", "permission"])
       expect(screen.getByTestId(`task-polling-${field}-trigger`)).toBeDisabled();
     // A trigger's top-row agent and permission pickers stay hidden on edit.

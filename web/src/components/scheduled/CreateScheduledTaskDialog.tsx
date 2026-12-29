@@ -2247,7 +2247,9 @@ function ScheduledTaskDialogContent({
     <ModelEffortFields
       model={displayedModel}
       effort={displayedEffort}
-      permissionMode={displayedPermission}
+      // A continued polling session shows its live mode, like the top-row field.
+      permissionMode={shownPermission}
+      inheritedPermissionLabel={reusesExistingSession ? "Set by the session" : undefined}
       settings={harnessSettings}
       disabled={curationPending || reusesExistingSession}
       idPrefix="task-polling"
