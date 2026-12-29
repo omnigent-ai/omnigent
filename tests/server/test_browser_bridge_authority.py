@@ -1,9 +1,8 @@
 """The embedded-browser bridge belongs to a session's bound runner and its owner.
 
-A session editor who posts to the bridge directly would skip the runner's policy
-and reach the owner's browser. With enforcement on, ``action_request`` is the
-bound runner's and ``action_claim`` / ``action_result`` are the owner's; with it
-off (the default) the routes behave as before.
+With enforcement on, ``action_request`` is the bound runner's and
+``action_claim`` / ``action_result`` are the owner's; with it off (the default)
+the routes behave as before.
 """
 
 from __future__ import annotations

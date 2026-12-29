@@ -2,9 +2,8 @@
 
 The bridge has two ends. A session's bound runner requests an action after its
 own policy evaluation, and the session owner's desktop app claims and resolves
-it in that owner's browser. A session editor who posts to the bridge directly
-skips the runner's policy and reaches the owner's browser, so each end is
-checked against the principal that legitimately holds it.
+it in that owner's browser. Each end is checked against the principal that
+holds it.
 """
 
 from __future__ import annotations
