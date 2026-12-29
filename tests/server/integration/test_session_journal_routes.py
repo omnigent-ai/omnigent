@@ -665,6 +665,8 @@ async def test_a_full_journal_refuses_new_entries_with_journal_full(
         SCHEDULED_TASK_RUN_LABEL_KEY,
         "omnigent.scheduled_task_activity",
         "omnigent.scheduled_task_initial_run",
+        # Only the run's own agent reports its outcome, through its own route.
+        "omnigent.scheduled_task_outcome",
         "omnigent.pending_scheduled_run.reserved",
         # The label naming a user's running /loop: an editor can't redirect it.
         "omnigent.loop_timer.reserved",

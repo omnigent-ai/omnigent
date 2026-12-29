@@ -115,7 +115,7 @@ MAX_TRIGGER_CONFIG_CHARS = 12_000
 
 @dataclass(frozen=True)
 class AutomationFailure:
-    """Latest sessionless failure, without prompts or raw error details."""
+    """Latest failure without a session, or one its agent reported, without raw details."""
 
     task_id: str
     task_name: str
@@ -123,6 +123,8 @@ class AutomationFailure:
     scheduled_at: int
     finished_at: int | None
     error_code: str | None
+    # The agent's one-line reason, only for a failure the agent reported.
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -372,6 +374,8 @@ class ScheduledTaskStore(ABC):
         exclude_agent_ids: frozenset[str] = frozenset(),
     ) -> tuple[builtins.list[AutomationFailure], tuple[int, str] | None]:
         """Page owned tasks and return their latest failures without a session.
+
+        A failure the run's agent reported shows even with a session, with its reason.
 
         The cursor advances over examined tasks, including healthy/deleted tasks,
         so an empty page can still have a continuation. Legacy stores return empty.
