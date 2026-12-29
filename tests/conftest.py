@@ -127,9 +127,14 @@ _PROGRESS_LOG_PATH: str | None = None
 
 
 def pytest_collection_finish() -> None:
-    """Keep full collections during the run from walking every collected module and test."""
+    """Keep full collections during the run from walking every collected module and test.
+
+    One can still take seconds, so raise its threshold and leave them to the gaps between
+    tests, where they cannot stall a test's event loop.
+    """
     gc.collect()
     gc.freeze()
+    gc.set_threshold(*gc.get_threshold()[:2], 100)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -296,6 +301,8 @@ def pytest_runtest_logfinish(nodeid: str, location: tuple[str, int | None, str])
     _write_progress_event("END", nodeid, rss_kb=rss_kb)
     # Clear so resolutions outside any test pass through unchanged.
     _model_pools.set_current_test(None)
+    if gc.get_count()[2] > 10:
+        gc.collect()
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
@@ -1019,11 +1026,13 @@ def _reuse_request_validators() -> Generator[None, None, None]:
     from fastapi._compat import v2
 
     build = v2.TypeAdapter
-    validators: dict[tuple[Any, str], Any] = {}
+    validators: dict[tuple[Any, tuple[Any, ...], str], Any] = {}
 
     def reuse_or_build(annotated: Any, *, config: Any = None) -> Any:
         annotation, *metadata = get_args(annotated)
-        key = (annotation, repr((annotation, metadata, config)))
+        # Distinct default factories can have the same repr, so compare them directly.
+        factories = tuple(getattr(item, "default_factory", None) for item in metadata)
+        key = (annotation, factories, repr((annotation, metadata, config)))
         try:
             if key not in validators:
                 validators[key] = build(annotated, config=config)

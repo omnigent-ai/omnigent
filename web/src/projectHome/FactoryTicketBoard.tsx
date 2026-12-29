@@ -3,6 +3,8 @@
 
 import { DocumentTitle, joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import {
+  memo,
+  type ComponentProps,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -289,7 +291,12 @@ export function FactoryProjectGate({
   );
 }
 
-function FactoryProjectHome({
+function FactoryProjectHome(props: ComponentProps<typeof FactoryProjectHomeContent>) {
+  const searchQuery = useDebouncedValue(props.searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  return <FactoryProjectHomeContent {...props} searchQuery={searchQuery} />;
+}
+
+const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   owner,
   projectId,
   projectName,
@@ -1467,7 +1474,7 @@ function FactoryProjectHome({
       )}
     </FactoryProjectToolsRail>
   );
-}
+});
 
 /** The board's room beside the ticket panel, and the ticket panel's narrowest width. */
 const BOARD_MIN_WIDTH_PX = 320;
@@ -1543,12 +1550,13 @@ export function FactoryTicketBoard({
   homeView?: ReactNode;
   rulesOpen: boolean;
   rulesView: ReactNode;
+  /** Already debounced by the caller; raw input stays outside the board. */
   searchQuery: string;
   selectedTicketId: string | null;
   scrollPaused: boolean;
   overlayClearance?: string;
 }) {
-  const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const searchTerm = searchQuery;
   const onSearchChange = useProjectTicketSearchNavigation();
   // The URL carries the filters so Back and Forward restore them. A URL that names none uses
   // this viewer's saved choice on this project, which a return by link brings back.
@@ -1658,19 +1666,32 @@ export function FactoryTicketBoard({
     searchParams.toString() !== pendingSelection.search
       ? pendingSelection.filters
       : null;
-  const applied: TicketFilters = !actionsAvailable
-    ? { owners: [] }
-    : pendingFilters !== null
-      ? {
-          needs: pendingFilters.needs,
-          owners: ownerSupported ? pendingFilters.owners : [],
-          kind: kindSupported ? pendingFilters.kind : undefined,
-        }
-      : {
-          needs: requested.needs,
-          kind: kindSupported && !kindLost ? requested.kind : undefined,
-          owners: fallbackOwners ?? (ownerSupported && ownerAllowed ? requested.owners : []),
-        };
+  const applied = useMemo<TicketFilters>(
+    () =>
+      !actionsAvailable
+        ? { owners: [] }
+        : pendingFilters !== null
+          ? {
+              needs: pendingFilters.needs,
+              kind: kindSupported ? pendingFilters.kind : undefined,
+              owners: ownerSupported ? pendingFilters.owners : [],
+            }
+          : {
+              needs: requested.needs,
+              kind: kindSupported && !kindLost ? requested.kind : undefined,
+              owners: fallbackOwners ?? (ownerSupported && ownerAllowed ? requested.owners : []),
+            },
+    [
+      actionsAvailable,
+      pendingFilters,
+      ownerSupported,
+      ownerAllowed,
+      requested,
+      fallbackOwners,
+      kindSupported,
+      kindLost,
+    ],
+  );
   const appliedRef = useRef(applied);
   appliedRef.current = applied;
   // A late owner-limit reply reads the URL as it is now, not as the render that asked had it.
@@ -1840,34 +1861,38 @@ export function FactoryTicketBoard({
       else if (location.key !== explicit.from) explicitSelection.current = null;
     }
   }
-  const actions: TicketActions = actionsAvailable
-    ? {
-        needs: applied.needs,
-        kind: searchTerm === "" ? applied.kind : undefined,
-        owner: applied.owners.length ? applied.owners.slice().sort() : undefined,
-        onUnsupportedOwnerFilter: () => {
-          // A reply for a request made before any newer choice is out of date.
-          if (
-            selectionGeneration.current !== selectionAtRequest ||
-            applied.owners.length < 2 ||
-            appliedRef.current.owners.join() !== applied.owners.join()
-          )
-            return;
-          const kept = applied.owners.slice(0, 1);
-          // Only a trim of an explicit choice is remembered; a link's owners never are.
-          // Checked again now: a navigation since the request may have ended the choice.
-          const explicitNow = isExplicitNow(
-            explicitSelection.current,
-            selectionAtRequest,
-            locationKeyRef.current,
-            searchParamsRef.current,
-          );
-          applyFilters({ needs: appliedRef.current.needs, owners: kept }, explicitNow);
-          setOwnerFallback({ key: filterKey, from: applied.owners.join(), owners: kept });
-          setOwnerLimitedKey(filterKey);
-        },
-      }
-    : {};
+  const actions = useMemo<TicketActions>(
+    () =>
+      actionsAvailable
+        ? {
+            needs: applied.needs,
+            kind: searchTerm === "" ? applied.kind : undefined,
+            owner: applied.owners.length ? applied.owners.slice().sort() : undefined,
+            onUnsupportedOwnerFilter: () => {
+              // A reply for a request made before any newer choice is out of date.
+              if (
+                selectionGeneration.current !== selectionAtRequest ||
+                applied.owners.length < 2 ||
+                appliedRef.current.owners.join() !== applied.owners.join()
+              )
+                return;
+              const kept = applied.owners.slice(0, 1);
+              // Only a trim of an explicit choice is remembered; a link's owners never are.
+              // Checked again now: a navigation since the request may have ended the choice.
+              const explicitNow = isExplicitNow(
+                explicitSelection.current,
+                selectionAtRequest,
+                locationKeyRef.current,
+                searchParamsRef.current,
+              );
+              applyFilters({ needs: appliedRef.current.needs, owners: kept }, explicitNow);
+              setOwnerFallback({ key: filterKey, from: applied.owners.join(), owners: kept });
+              setOwnerLimitedKey(filterKey);
+            },
+          }
+        : {},
+    [actionsAvailable, applied, selectionAtRequest, applyFilters, filterKey, searchTerm],
+  );
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
   const viewId = JSON.stringify(viewKey);
   const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
@@ -1973,20 +1998,31 @@ export function FactoryTicketBoard({
       ?.querySelector<HTMLElement>(`[data-lane-toggle="${CSS.escape(laneId)}"]`)
       ?.focus();
   });
-  const toggleLane = (laneId: string, collapse: boolean) => {
-    refocusLane.current = laneId;
-    setCollapsed(laneId, collapse);
-  };
+  const toggleLane = useCallback(
+    (laneId: string, collapse: boolean) => {
+      refocusLane.current = laneId;
+      setCollapsed(laneId, collapse);
+    },
+    [setCollapsed],
+  );
+  const suppressCardClick = useCallback(
+    () => Date.now() - dragEndedAt.current < DRAG_CLICK_SUPPRESS_MS,
+    [],
+  );
   const [phoneLane, pickPhoneLane] = usePhoneLane(
     projectId,
     stages.map((stage) => stage.id),
   );
-  const firstLaneAction = canEdit ? (
-    <FactoryNewTicketTrigger
-      appearance="lane"
-      onOpen={() => useProjectComposerStore.getState().setOpen(false)}
-    />
-  ) : undefined;
+  const firstLaneAction = useMemo(
+    () =>
+      canEdit ? (
+        <FactoryNewTicketTrigger
+          appearance="lane"
+          onOpen={() => useProjectComposerStore.getState().setOpen(false)}
+        />
+      ) : undefined,
+    [canEdit],
+  );
   const toolbar = (
     <div
       role="region"
@@ -2048,6 +2084,22 @@ export function FactoryTicketBoard({
       )}
     </div>
   );
+  const groupedUnread = useMemo<string[]>(() => [], []);
+  const renderGroupedCards = useCallback(
+    (tickets: Ticket[], emptyLabel: string, stage: FactoryStage) => (
+      <TicketCards
+        tickets={tickets}
+        desktopPresentation={!phone}
+        // Read markers page by stage only, so filtered cells show none, as search does.
+        unread={groupedUnread}
+        cancelled={stageOutcome(stages, stage) === "cancelled"}
+        kinds={kinds}
+        selectedTicketId={selectedTicketId}
+        emptyLabel={emptyLabel}
+      />
+    ),
+    [phone, groupedUnread, stages, kinds, selectedTicketId],
+  );
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {toolbar}
@@ -2085,18 +2137,7 @@ export function FactoryTicketBoard({
             group={group}
             kinds={kinds}
             stageCounts={counts}
-            renderCards={(tickets, emptyLabel, stage) => (
-              <TicketCards
-                tickets={tickets}
-                desktopPresentation={!phone}
-                // Read markers page by stage only, so filtered cells show none, as search does.
-                unread={[]}
-                cancelled={stageOutcome(stages, stage) === "cancelled"}
-                kinds={kinds}
-                selectedTicketId={selectedTicketId}
-                emptyLabel={emptyLabel}
-              />
-            )}
+            renderCards={renderGroupedCards}
             overlayClearance={overlayClearance}
           />
         </div>
@@ -2226,10 +2267,10 @@ export function FactoryTicketBoard({
                     emptyAction={stage.id === initialStageId ? firstLaneAction : undefined}
                     onFold={fold.foldControlFor(stage)}
                     collapsed={collapsed.has(stage.id)}
-                    onCollapsedChange={(collapse) => toggleLane(stage.id, collapse)}
+                    onCollapsedChange={toggleLane}
                     draggable={dragEnabled}
                     dragHeld={dragHeld}
-                    suppressClick={() => Date.now() - dragEndedAt.current < DRAG_CLICK_SUPPRESS_MS}
+                    suppressClick={suppressCardClick}
                     selectedTicketId={selectedTicketId}
                     overlayClearance={overlayClearance}
                   />
@@ -2319,7 +2360,7 @@ interface PageMarkers {
   publish?: () => void;
 }
 
-function TicketLane({
+const TicketLane = memo(function TicketLane({
   onKindRefused,
   actions,
   viewerId,
@@ -2354,7 +2395,7 @@ function TicketLane({
   onFold?: () => void;
   /** Shown as a narrow strip, with its count and a way to open it. */
   collapsed?: boolean;
-  onCollapsedChange?: (collapsed: boolean) => void;
+  onCollapsedChange?: (laneId: string, collapsed: boolean) => void;
   /** Its cards can be dragged to another lane. */
   draggable?: boolean;
   /** Dragging waits, as for a move still in flight. */
@@ -2536,12 +2577,14 @@ function TicketLane({
         }),
   });
   useReportRefusal(actions.kind !== undefined ? lane.error : null, onKindRefused, "kind");
-  const pages = lane.data?.pages ?? [];
+  const pages = lane.data?.pages;
+  const tickets = useMemo(() => pages?.flatMap((page) => page.tickets) ?? [], [pages]);
+  const unread = useMemo(() => pages?.flatMap((page) => page.unread) ?? [], [pages]);
   let content: ReactNode = (
     <TicketCards
       desktopPresentation={!inTab}
-      tickets={pages.flatMap((page) => page.tickets)}
-      unread={pages.flatMap((page) => page.unread)}
+      tickets={tickets}
+      unread={unread}
       cancelled={cancelled}
       draggable={draggable}
       dragHeld={dragHeld}
@@ -2572,7 +2615,11 @@ function TicketLane({
       countLabel={countLabel}
       onFold={onFold}
       collapsed={collapsed}
-      onCollapsedChange={onCollapsedChange}
+      onCollapsedChange={
+        onCollapsedChange
+          ? (nextCollapsed) => onCollapsedChange(stage.id, nextCollapsed)
+          : undefined
+      }
       droppable={draggable}
       inTab={inTab}
       scrollKey={scrollPaused ? null : JSON.stringify(["factory-lane", projectId, stage.id])}
@@ -2587,7 +2634,7 @@ function TicketLane({
       )}
     </LaneShell>
   );
-}
+});
 
 function LanePageLoader({
   query,

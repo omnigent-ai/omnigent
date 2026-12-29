@@ -1502,8 +1502,27 @@ export function markTicketSeen(
 /** One page of projects shared with the caller while Factory is enabled. */
 export function listSharedFactoryProjects(
   after: string | null,
+  signal?: AbortSignal,
 ): Promise<Page<{ id: string; name: string; owner_id?: string | null }>> {
-  return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
+  return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`, { signal });
+}
+
+/** A bounded shared-project window, including pages with no visible projects. */
+export async function listBoardReaderSharedProjects(signal?: AbortSignal) {
+  const projects: Awaited<ReturnType<typeof listSharedFactoryProjects>>["data"] = [];
+  const cursors = new Set<string>();
+  let after: string | null = null;
+  for (let pageIndex = 0; pageIndex < 5; pageIndex++) {
+    // Each request needs the preceding page's cursor.
+    // eslint-disable-next-line no-await-in-loop
+    const page = await listSharedFactoryProjects(after, signal);
+    projects.push(...page.data);
+    if (page.next_cursor === null) return { projects, truncated: false };
+    if (cursors.has(page.next_cursor)) throw new Error("Shared project paging did not advance");
+    cursors.add(page.next_cursor);
+    after = page.next_cursor;
+  }
+  return { projects, truncated: true };
 }
 
 /** The levels a Factory project is shared at, lowest first, as its share routes name them. */

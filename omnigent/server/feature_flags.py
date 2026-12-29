@@ -134,6 +134,7 @@ class Feature(StrEnum):
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
+    ROTATION_MOVES_SCHEDULED_TASKS = "rotation_moves_scheduled_tasks"
 
 
 class FeatureIntent(StrEnum):
@@ -1024,6 +1025,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
         default_enabled=False,
     ),
+    FeatureDefinition(
+        feature=Feature.ROTATION_MOVES_SCHEDULED_TASKS,
+        description=(
+            "When a host reconnects under a new host id, move up to 10,000 scheduled tasks "
+            "pinned to its old id onto the new one, and refuse a pin that would put more "
+            "than 10,000 tasks on one host"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
 )
 
 
@@ -1261,6 +1274,15 @@ def managed_resume_single_flight_enabled() -> bool:
     neither and resumes exactly as before.
     """
     return _serving_feature_enabled(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+
+
+def rotation_moves_scheduled_tasks_enabled() -> bool:
+    """
+    Whether a host-id rotation moves its pinned scheduled tasks, and pins are capped per host.
+
+    Read at each rotation and pin write before any scheduled-task query, so off adds none.
+    """
+    return _serving_feature_enabled(Feature.ROTATION_MOVES_SCHEDULED_TASKS)
 
 
 def factory_ticket_activity_forward_enabled() -> bool:
