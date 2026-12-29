@@ -19,7 +19,6 @@ from omnigent.factory.beta.slack_link import (
     BINDING_KIND,
     CLAIM_KIND,
     manager_operation,
-    manager_operation_expired,
     record,
 )
 from omnigent.factory.beta.slack_recovery import (
@@ -36,6 +35,7 @@ from omnigent.factory.beta.watcher_health import (
     INITIALIZING_FIELD,
     START_FAILURE_FIELD,
     WatcherHealth,
+    manager_operation_expired,
     run_refusal,
     start_failed_reason,
     watcher_health,

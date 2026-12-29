@@ -24,7 +24,7 @@ from omnigent.stores.conversation_store import (
     failed_unbound_startup,
 )
 
-# "starting" is reserved for watchers that provisioning marks as initializing.
+# "starting" is a marked first start, or a start or Repair still in progress.
 WatcherState = Literal["needs_repair", "starting", "paused", "healthy", "lead_not_started"]
 WatcherAction = Literal["repair_watcher", "reconnect_account", "delivery_recovery"]
 GrantObservation = Literal["ok", "revoked", "unknown"]
@@ -35,6 +35,16 @@ INITIALIZING_FIELD = "manager_initializing"
 START_FAILURE_FIELD = "manager_start_failure"
 # Bound the marked watcher's first start; Repair creates a watcher with a fresh clock.
 STARTING_TIMEOUT_SECONDS = 20 * 60
+# A connection's manager operation left this long may be taken over.
+MANAGER_OPERATION_TIMEOUT_SECONDS = 10 * 60
+
+
+def manager_operation_expired(operation: Any, now: float) -> bool:
+    return (
+        isinstance(operation, dict)
+        and type(operation.get("started_at")) is int
+        and operation["started_at"] <= int(now) - MANAGER_OPERATION_TIMEOUT_SECONDS
+    )
 
 
 def _first_start_deadline(task: ScheduledTask) -> int:
@@ -155,6 +165,13 @@ def watcher_health(
 
     def decide() -> WatcherHealth:
         repair = WatcherHealth("needs_repair", "repair_watcher" if provider.repairable else None)
+        operation = payload.get("manager_operation")
+        # A start or Repair holds polling while it runs, before its watcher may exist.
+        if operation is not None and (task is None or is_current_watcher(provider, payload, task)):
+            if manager_operation_expired(operation, time.time()):
+                reason = "A previous repair did not finish; click Repair. Polling is held."
+                return replace(repair, reason=reason)
+            return WatcherHealth("starting", reason="Repair is in progress; polling is held.")
         if task is None or not watcher_owned(provider, payload, task):
             return repair if lead_started() else replace(repair, state="lead_not_started")
         if not is_current_watcher(provider, payload, task):

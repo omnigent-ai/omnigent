@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.factory.beta.connection_rules import ConnectionRule
 from omnigent.factory.beta.watcher_health import (
+    MANAGER_OPERATION_TIMEOUT_SECONDS,
     GrantObservation,
     WatcherHealth,
     manager_session_matches,
@@ -128,6 +130,27 @@ def test_missing_task_needs_repair(watcher: Any, lead_started: bool) -> None:
 def test_invalid_task_needs_repair(watcher: Any, changes: dict[str, Any]) -> None:
     rule, task, session = watcher
     assert _health(rule, replace(task, **changes), session) == REPAIR
+
+
+@pytest.mark.parametrize("held_by", ["no_task", "current", "displaced"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_an_operation_in_progress_is_starting_until_it_expires(
+    watcher: Any, held_by: str, expired: bool
+) -> None:
+    rule, task, session = watcher
+    started_at = int(time.time()) - (MANAGER_OPERATION_TIMEOUT_SECONDS if expired else 0)
+    rule = replace(rule, manager_operation={"token": "example", "started_at": started_at})
+    observed = {"no_task": None, "current": task, "displaced": replace(task, id="other")}[held_by]
+    health = _health(rule, observed, session if observed is not None else None)
+    if held_by == "displaced":
+        # An operation never hides a task the connection doesn't name.
+        assert health == REPAIR
+    elif expired:
+        reason = "A previous repair did not finish; click Repair. Polling is held."
+        assert health == replace(REPAIR, reason=reason)
+    else:
+        reason = "Repair is in progress; polling is held."
+        assert health == WatcherHealth("starting", reason=reason)
 
 
 def test_local_principal_owns_ownerless_watcher(watcher: Any) -> None:

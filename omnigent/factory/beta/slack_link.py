@@ -55,6 +55,7 @@ from omnigent.factory.beta.store import (
     day_of,
     held_claim,
 )
+from omnigent.factory.beta.watcher_health import manager_operation_expired
 from omnigent.factory.managed_tasks import (
     SLACK,
     WatcherTarget,
@@ -80,7 +81,6 @@ AUDIT_STREAM = cast(str, SLACK.audit_stream)  # Slack keeps an audit stream.
 #: Keep lookup work independent of the link quota, so raising that quota cannot
 #: make a lookup read more pages.
 LINK_LOOKUP_LIMIT = 100
-MANAGER_OPERATION_TIMEOUT_SECONDS = 10 * 60
 #: A Slack channel id: ``C…`` for a public channel, ``G…`` for an older private one.
 CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{2,30}")
 #: A Slack workspace (team) id, ``T…``, or ``E…`` for an Enterprise Grid org.
@@ -154,7 +154,7 @@ def _cleaned(body: SlackLinkBody) -> tuple[str, str | None, str | None]:
 
 
 def _link_json(
-    binding_id: str, payload: dict[str, Any], factory: FactoryRuntime, *, now: float | None = None
+    binding_id: str, payload: dict[str, Any], factory: FactoryRuntime
 ) -> dict[str, Any]:
     result = {
         "object": "project.slack_link",
@@ -188,13 +188,6 @@ def _link_json(
         and isinstance(diagnosis.get("reason"), str)
     ):
         result.update(manager_state="needs_repair", manager_reason=diagnosis["reason"])
-    if now is not None and payload.get("manager_operation") is not None:
-        result["manager_state"] = "needs_repair"
-        result["manager_reason"] = (
-            "A previous repair did not finish; click Repair. Polling is held."
-            if manager_operation_expired(payload["manager_operation"], now)
-            else "Repair is in progress; polling is held."
-        )
     return result
 
 
@@ -209,11 +202,7 @@ def list_links(
     store = factory.beta
     page = store.list_docs(project_id, BINDING_KIND, after=after, limit=limit)
     return Page(
-        [
-            _link_json(doc.key, doc.payload, factory, now=store.now())
-            for doc in page.items
-            if doc.payload["v"] == 1
-        ],
+        [_link_json(doc.key, doc.payload, factory) for doc in page.items if doc.payload["v"] == 1],
         page.next_cursor,
     )
 
@@ -360,14 +349,6 @@ def _claim_link(
         took_over=claimed.took_over,
     )
     return _link_json(binding_id, payload, factory)
-
-
-def manager_operation_expired(operation: Any, now: float) -> bool:
-    return (
-        isinstance(operation, dict)
-        and type(operation.get("started_at")) is int
-        and operation["started_at"] <= int(now) - MANAGER_OPERATION_TIMEOUT_SECONDS
-    )
 
 
 @contextmanager
@@ -1107,7 +1088,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             current = store.get_doc(caller.project.id, BINDING_KIND, key)
             if current is None:
                 return None
-            return _link_json(key, current.payload, factory, now=store.now())
+            return _link_json(key, current.payload, factory)
 
         found = await asyncio.to_thread(save)
         if found is None:
