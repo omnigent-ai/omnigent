@@ -1,4 +1,4 @@
-// Kind journeys guard counts, unread markers, lane-cache reuse, saved choices and search suspension.
+// Kind journeys guard counts, markers, saved choices and exclusions from priority sorting.
 import { useState } from "react";
 import userEvent from "@testing-library/user-event";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -1037,3 +1037,68 @@ it.each([409, 422])(
     client.clear();
   },
 );
+
+
+async function openSort() {
+  fireEvent.keyDown(screen.getByRole("button", { name: /^Sort/ }), { key: "ArrowDown" });
+  return screen.findByRole("menuitemradio", { name: "Priority" });
+}
+
+it.each([
+  { name: "Defect", kind: "bug", count: 2, needs: false },
+  { name: "No kind", kind: "", count: 1, needs: false },
+  { name: "Defect", kind: "bug", count: 1, needs: true },
+])("suspends Priority for $name with Needs=$needs and restores it after clearing", async ({ name, kind, count, needs }) => {
+  const requests = serve(() => tickets.map(ticket => ({ ...ticket, priority: 1 })));
+  const { client } = mount();
+  await expectStages(3);
+  fireEvent.click(await openSort());
+  await screen.findByRole("button", { name: "Sort: Priority" });
+  if (needs) await toggle("Ticket action", "Needs input");
+  const start = requests.length;
+  await toggle("Kind", name);
+  await expectStages(count);
+  expect(await openSort()).toHaveAttribute("aria-disabled", "true");
+  expect(screen.getByText(needs
+    ? "Clear the Kind and Needs filters to sort by priority"
+    : "Clear the Kind filter to sort by priority")).toBeVisible();
+  await closeMenu();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const filtered = requests.slice(start);
+  const lists = filtered.filter(url => url.pathname === `${BASE}/tickets`);
+  expect(lists).toHaveLength(stages.length);
+  expect(lists.every(url => url.searchParams.get("kind") === kind && !url.searchParams.has("order"))).toBe(true);
+  expect(filtered.filter(url => url.pathname.endsWith("/read-state"))).toEqual([]);
+  await toggle("Kind", name);
+  if (needs) await toggle("Ticket action", "Needs input");
+  await screen.findByRole("button", { name: "Sort: Priority" });
+  await expectStages(3);
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  for (const stage of stages) {
+    const last = requests.filter(url => url.pathname === `${BASE}/tickets` && url.searchParams.get("stage_id") === stage.id).at(-1)!;
+    expect([last.searchParams.get("order"), last.searchParams.has("kind"), last.searchParams.has("after")]).toEqual(["priority", false, false]);
+  }
+  client.clear();
+});
+
+it.each([
+  { source: "URL", kind: "bug", count: 2 },
+  { source: "URL", kind: "", count: 1 },
+  { source: "remembered", kind: "bug", count: 2 },
+  { source: "remembered", kind: "", count: 1 },
+])("never sends priority on the first board load with $source Kind '$kind'", async ({ source, kind, count }) => {
+  const requests = serve(() => tickets.map(ticket => ({ ...ticket, priority: 2 })));
+  localStorage.setItem(STORAGE, JSON.stringify({ owners: [], kind }));
+  const { client } = mount(source === "URL" ? `/board?kind=${kind}` : "/away");
+  if (source === "remembered") await userEvent.click(screen.getByRole("link", { name: "Return" }));
+  await expectStages(count);
+  expect(await openSort()).toHaveAttribute("aria-disabled", "true");
+  expect(screen.getByText("Clear the Kind filter to sort by priority")).toBeVisible();
+  await closeMenu();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const lists = requests.filter(url => url.pathname === `${BASE}/tickets`);
+  expect(lists).toHaveLength(stages.length);
+  expect(lists.every(url => url.searchParams.get("kind") === kind && !url.searchParams.has("order"))).toBe(true);
+  expect(requests.filter(url => url.pathname.endsWith("/read-state"))).toEqual([]);
+  client.clear();
+});

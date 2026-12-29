@@ -1915,8 +1915,12 @@ export function FactoryTicketBoard({
   });
   useReportRefusal(kindCounts.error, onKindRefused, "kind");
   const priorityDisabledReason =
-    actions.needs || actions.owner !== undefined
-      ? "Clear the Owner and Needs filters to sort by priority"
+    actions.kind !== undefined
+      ? actions.needs
+        ? "Clear the Kind and Needs filters to sort by priority"
+        : "Clear the Kind filter to sort by priority"
+      : actions.needs || actions.owner !== undefined
+        ? "Clear the Owner and Needs filters to sort by priority"
       : group !== null
         ? "Clear grouping to sort by priority"
         : undefined;
