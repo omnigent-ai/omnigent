@@ -92,6 +92,10 @@ class RuntimeCaps:
         300 s, so a policy added mid-session reaches native hooks within it.
         ``None`` or a non-positive or non-finite result keeps every hook a
         server round trip (the default).
+    :param direct_attach_url_suppressed: Optional callable invoked per
+        terminal list request. A true result withholds the loopback
+        ``direct_attach_url`` from the owner's terminal list, so browsers
+        only use the relay path. ``None`` keeps the URL (the default).
     """
 
     execution_timeout: int = 7200
@@ -126,6 +130,8 @@ class RuntimeCaps:
     routing_settings: RoutingSettings = field(default_factory=_default_routing_settings)
     # Per-request so a managed deployment can resolve it per workspace.
     native_hook_allow_cache_seconds: Callable[[], float] | None = None
+    # Per-request so a deployment can switch it per workspace.
+    direct_attach_url_suppressed: Callable[[], bool] | None = None
     # The attached server's routing availability as of the last session init.
     remote_routing_available: bool = False
     # Updated by optional server stamps, read whenever a tool surface is used.
