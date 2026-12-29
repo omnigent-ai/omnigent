@@ -698,7 +698,8 @@ export function ApprovalCard({
   );
   // Hide the raw JSON preview for AskUserQuestion (the form already
   // renders the questions + options structurally) and for option-
-  // button mode (the buttons render the choices). Codex command
+  // button mode (the buttons render the choices), unless they are scopes
+  // for a tool call, which only the preview shows. Codex command
   // approvals get a dedicated command render below, so showing the
   // transport JSON would expose unrelated ids and duplicate details.
   // A Bash prompt shows its command as text with real line breaks, not as the JSON preview.
@@ -706,7 +707,7 @@ export function ApprovalCard({
   const formattedPreview =
     isAskUserQuestion ||
     isExitPlanMode ||
-    isMultiChoice ||
+    (isMultiChoice && phase !== "tool_call") ||
     isSchemaForm ||
     isCodexCommandApproval ||
     fileEditDiff !== null

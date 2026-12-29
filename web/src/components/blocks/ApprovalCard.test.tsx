@@ -1384,9 +1384,36 @@ describe("ApprovalCard — multi-choice options", () => {
     expect(screen.getByRole("button", { name: "React" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Vue" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Svelte" })).toBeDefined();
+    // The preview only repeats the question.
+    expect(screen.queryByText("Which framework should we use?", { selector: "pre" })).toBeNull();
     // No binary buttons in this mode.
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /reject/i })).toBeNull();
+  });
+
+  it("shows the call that the options are about", () => {
+    // An ACP agent's own scopes arrive as options, and only the preview says what would run.
+    render(
+      <ApprovalCard
+        elicitationId="elic_acp"
+        message="Devin wants to use **Ran command**"
+        phase="tool_call"
+        policyName="devin_sdk_permission"
+        contentPreview={'Ran command({"command": "rm -rf ./orders"})'}
+        requestedSchema={{
+          type: "object",
+          properties: {
+            answer: { type: "string", enum: ["Allow", "Allow this session", "Reject"] },
+          },
+          required: ["answer"],
+        }}
+        status="pending"
+        response={null}
+      />,
+    );
+
+    expect(screen.getByText(/rm -rf \.\/orders/, { selector: "pre" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Allow this session" })).toBeDefined();
   });
 
   it("submits {action: 'accept', content: {answer: <label>}} when an option is clicked", () => {
