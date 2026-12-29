@@ -379,6 +379,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Guard MCP discovery, caller identity and ticket round trips through the real board."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
@@ -510,6 +511,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "title",
         "description",
         "stage_id",
+        "priority",
         "labels",
         "related_ids",
         "external_ref",
@@ -3111,3 +3113,62 @@ async def test_clients_cant_set_or_clear_a_sessions_cap(
         )
         assert created.status_code == 201, created.text
         assert _cap_label(db_uri, created.json()["id"]) is None
+
+
+async def test_priority_tools_round_trip_and_order(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """Guard MCP validation and priority retention through compact write receipts and reads."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project)
+    rows = []
+    for fields in ({}, {"priority": 1}, {"priority": 4}, {"priority": 0}):
+        failed, receipt = await _call(client, agent, "ticket_create", title="Queue", **fields)
+        assert not failed, receipt
+        failed, row = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
+        assert not failed and row["priority"] == fields.get("priority", 0), row
+        rows.append(row)
+    ticket_id = rows[1]["id"]
+    for fields, expected in (
+        ({"title": "Renamed"}, 1),
+        ({"priority": 2}, 2),
+        ({"priority": 0}, 0),
+    ):
+        failed, result = await _call(client, agent, "ticket_update", ticket_id=ticket_id, **fields)
+        assert not failed, result
+        failed, row = await _call(client, agent, "ticket_get", ticket_id=ticket_id)
+        assert not failed and row["priority"] == expected, row
+    for invalid in (-1, 5):
+        for tool, fields in (
+            ("ticket_create", {"title": "Invalid"}),
+            ("ticket_update", {"ticket_id": ticket_id}),
+        ):
+            failed, error = await _call(client, agent, tool, priority=invalid, **fields)
+            assert failed and error.startswith("Invalid arguments"), error
+    failed, error = await _call(client, agent, "ticket_list", order="priority")
+    assert failed and "stage_id" in error, error
+    failed, error = await _call(
+        client, agent, "ticket_list", stage_id=rows[0]["stage_id"], order="priority", owner=""
+    )
+    assert failed, error
+    failed, page = await _call(
+        client, agent, "ticket_list", order="priority", stage_id=rows[0]["stage_id"], limit=2
+    )
+    assert not failed and [row["priority"] for row in page["data"]] == [4, 0], page
+    cursor = page["next_cursor"]
+    failed, page = await _call(
+        client,
+        agent,
+        "ticket_list",
+        order="priority",
+        stage_id=rows[0]["stage_id"],
+        limit=2,
+        after=cursor,
+    )
+    assert not failed and [row["priority"] for row in page["data"]] == [0, 0], page
+    assert page["next_cursor"] is None
+    failed, error = await _call(client, agent, "ticket_list", after=cursor)
+    assert failed and "cursor" in error, error

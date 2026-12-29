@@ -19,11 +19,7 @@ from sqlalchemy import LargeBinary, insert, literal, select, type_coerce, update
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import SqlScheduledTask, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory.beta.connection_rule_reads import (
-    batch_session_permissions,
-    rule_view,
-    session_usable,
-)
+from omnigent.factory.beta.connection_rule_reads import batch_session_permissions, rule_view
 from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
@@ -33,7 +29,11 @@ from omnigent.factory.beta.store import (
     BetaStoreError,
     SqlAlchemyBetaFactoryStore,
 )
-from omnigent.factory.beta.watcher_health import STARTUP_LABEL_KEYS, WatcherHealth
+from omnigent.factory.beta.watcher_health import (
+    STARTUP_LABEL_KEYS,
+    WatcherHealth,
+    watcher_session_usable,
+)
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -784,20 +784,30 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
     if case == "missing":
         task = replace(task, session_id=uuid4().hex)
     source = None if case == "missing" else conv
+    # The rules list's inputs: batched rows for the SQL store, per-session reads otherwise.
+    batched = batch_session_permissions(store)
     grants = (
-        store.list_direct_for_sessions_limited([conv.id], limit=2)[conv.id]
+        (store.list_direct_for_sessions_limited([conv.id], limit=2)[conv.id], None)
+        if batched
+        else store.list_direct_for_session(conv.id, limit=2)
         if store is not None
         else None
     )
-    expected = _usable_manager_session(factory, task, source=source) is not None
-    actual = session_usable(
-        task,
-        source,
-        target="",
-        grants=grants,
-        permission_store=store,
-        agents_by_id={},
-        hosts_by_id=host_store.get_hosts({conv.host_id}) if host_store else {},
+    problem = (
+        None
+        if source is None
+        else check_continued_session(
+            task,
+            source,
+            permission_store=None if batched else store,
+            host_store=None,
+            agents_by_id={},
+            hosts_by_id=host_store.get_hosts({conv.host_id}) if host_store else {},
+        )
+    )
+    expected = _usable_manager_session(factory, task, source=source)
+    actual = watcher_session_usable(
+        task, source, target="", grants=lambda: grants, problem=lambda: problem
     )
     assert actual == expected
     assert actual is (

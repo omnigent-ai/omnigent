@@ -22,14 +22,24 @@ export const IN_APP_SPACE_OPEN: SpaceOpenState = { inApp: true };
 // The app can remount within one document, so remember its first committed path across mounts.
 let firstAppPath: string | null = null;
 let appMoved = false;
+const navigationListeners = new Set<(pathname: string, search: string) => void>();
+
+/** Watches committed router locations, including those from an embedding host. */
+export function onSpaceNavigation(
+  listener: (pathname: string, search: string) => void,
+): () => void {
+  navigationListeners.add(listener);
+  return () => navigationListeners.delete(listener);
+}
 
 /** Records committed paths, before a space page's passive effects classify its open. */
-export function useSpaceNavigationTracker(pathname: string): void {
+export function useSpaceNavigationTracker(pathname: string, search = ""): void {
   useLayoutEffect(() => {
     const path = pathname.replace(/\/+$/, "") || "/";
     if (firstAppPath === null) firstAppPath = path;
     else if (path !== firstAppPath) appMoved = true;
-  }, [pathname]);
+    for (const listener of navigationListeners) listener(path, search);
+  }, [pathname, search]);
 }
 
 export function resetSpaceNavigationTrackerForTests(): void {
