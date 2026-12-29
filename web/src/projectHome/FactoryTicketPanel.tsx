@@ -87,7 +87,12 @@ import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
 import { FactoryTicketWaitCard } from "./FactoryTicketWaitCard";
 import { askCommentText } from "./factoryTicketEvents";
-import { factoryTicketActivityOptions, useLoadedTicketEvents } from "./useFactoryTicketActivity";
+import {
+  factoryTicketActivityOptions,
+  getTrustedTicketActivityEvents,
+  useLoadedTicketEvents,
+} from "./useFactoryTicketActivity";
+import type { ActivityData } from "./ticketActivityPages";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import {
@@ -1197,15 +1202,23 @@ function TicketComment({
       commentOnTicket(projectId, ticketId, sent.trim()),
     onSuccess: async ({ ticket }, { sent, sender }) => {
       const queryKey = factoryKeys.ticket(projectId, ticketId);
-      const status = queryClient.getQueryState(queryKey)?.fetchStatus;
-      const detailWasFetching = status === "fetching" || status === "paused";
       // The response has the detail GET's fields; an older in-flight read must not replace it.
       await queryClient.cancelQueries({ queryKey, exact: true });
-      queryClient.setQueryData<Ticket>(queryKey, (current) =>
+      const applied = queryClient.setQueryData<Ticket>(queryKey, (current) =>
         !current || current.last_position > ticket.last_position ? current : ticket,
       );
-      // The cancelled read may have been catching up to an event newer than this response.
-      if (detailWasFetching) void queryClient.invalidateQueries({ queryKey, exact: true });
+      // Activity may still be ahead even after a catch-up read exhausted its retries.
+      const activityAhead =
+        applied !== undefined &&
+        queryClient
+          .getQueriesData<ActivityData>({ queryKey: [...queryKey, "events"] })
+          .some(([, data]) =>
+            getTrustedTicketActivityEvents(data).some(
+              (event) => event.position > applied.last_position,
+            ),
+          );
+      if (applied === undefined || activityAhead)
+        void queryClient.invalidateQueries({ queryKey, exact: true });
       // A comment can also settle labels, so read all new events to preserve contiguous history.
       void queryClient.invalidateQueries({ queryKey: [...queryKey, "events"] });
       // Board pages add viewer-specific status and filter membership absent from the response.
