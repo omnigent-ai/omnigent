@@ -5972,7 +5972,9 @@ async def _heal_subagent_runner_binding_via_parent(
     live_runner_id: str | None = None
     live_client: httpx.AsyncClient | None = None
     for ancestor_id in candidate_ids:
-        ancestor = await asyncio.to_thread(conversation_store.get_conversation, ancestor_id)
+        ancestor = await asyncio.to_thread(
+            conversation_store.get_conversation, ancestor_id, label_keys=()
+        )
         if ancestor is None or ancestor.runner_id is None:
             continue
         ancestor_runner_id = ancestor.runner_id

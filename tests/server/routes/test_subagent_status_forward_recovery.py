@@ -49,7 +49,9 @@ class _FakeStore:
         self._raise_on_rebind = raise_on_rebind
         self.rebinds: list[tuple[str, str]] = []
 
-    def get_conversation(self, conversation_id: str) -> Any | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Any | None:
         if self._parent is not None and conversation_id == self._parent.id:
             return self._parent
         return None
@@ -299,7 +301,9 @@ async def test_recover_real_body_retry_resolves_healed_runner() -> None:
     rebinds: list[tuple[str, str]] = []
 
     class _Store:
-        def get_conversation(self, conversation_id: str) -> Any | None:
+        def get_conversation(
+            self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+        ) -> Any | None:
             return convs.get(conversation_id)
 
         def replace_runner_id(self, conversation_id: str, runner_id: str) -> Any:
@@ -372,7 +376,9 @@ class _OwnershipStore:
         self.shares = shares or {}
         self.rebinds: list[tuple[str, str]] = []
 
-    def get_conversation(self, session_id: str) -> Any | None:
+    def get_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Any | None:
         return self.conversations.get(session_id)
 
     def get_session_owner(self, session_id: str, *, owner_only: bool = False) -> str | None:

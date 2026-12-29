@@ -9,12 +9,14 @@ import pytest
 from omnigent.db.utils import generate_agent_id
 from omnigent.entities import Conversation
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
+from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.routes import sessions
 from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests._helpers.statements import recorded_statements
 
 _HOST_ID = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 _OWNER = "alice@example.com"
@@ -88,6 +90,60 @@ async def test_sub_agent_rebinds_to_relaunched_root_runner(
     saved = store.get_conversation(child.id)
     assert saved is not None and saved.runner_id == "runner-replacement"
     assert saved.host_id is None
+
+
+async def test_root_relaunch_reads_only_the_labels_it_uses(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    root, child = _root_and_sub_agent(store, db_uri)
+    unrelated = {f"test.unrelated.{index}": "1" for index in range(3)}
+    store.set_labels(root.id, {REQUESTED_HOST_ID_LABEL_KEY: _HOST_ID, **unrelated})
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(_OWNER)
+    permissions.grant(_OWNER, root.id, LEVEL_OWNER)
+    runner_client = httpx.AsyncClient(base_url="http://runner")
+    relaunched: list[Conversation] = []
+
+    # Same runner id after the relaunch: nothing to rebind, so only the recovery's own
+    # reads are recorded, not the row a rebind's store write returns.
+    async def _relaunch(*, conv: Conversation, **_kwargs: object):
+        relaunched.append(conv)
+        return runner_client, conv
+
+    async def _live_runner(*_args: object, **_kwargs: object):
+        return runner_client if relaunched else None
+
+    monkeypatch.setattr(routes_events, "ensure_runner_connected", _relaunch)
+    monkeypatch.setattr(sessions, "_get_runner_client", _live_runner)
+    # A router that names the runner's owner makes the heal resolve the child's owner too.
+    router = SimpleNamespace(runner_owner=lambda _runner_id: _OWNER)
+
+    try:
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            client = await routes_events._reattach_subagent_runner(
+                child,
+                app_state=SimpleNamespace(),
+                conversation_store=store,
+                runner_router=router,  # type: ignore[arg-type]
+                user_id=_OWNER,
+                permission_store=permissions,
+            )
+    finally:
+        await runner_client.aclose()
+
+    assert client is runner_client
+    assert [conv.id for conv in relaunched] == [root.id]
+    # The wake still gets the labels it routes by.
+    assert relaunched[0].labels == {REQUESTED_HOST_ID_LABEL_KEY: _HOST_ID}
+    label_reads = [
+        " ".join(sql.lower().split()).replace('"', "").replace("`", "")
+        for sql in statements
+        if sql.lstrip().upper().startswith("SELECT") and "conversation_labels" in sql.lower()
+    ]
+    assert label_reads
+    for sql in label_reads:
+        assert "conversation_labels.key in (" in sql, sql
 
 
 @pytest.mark.parametrize("root_level", [None, LEVEL_READ])

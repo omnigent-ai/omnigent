@@ -13305,7 +13305,7 @@ def _lineage_session_owner(
             return owner
         if current.parent_conversation_id is None:
             return None
-        parent = conversation_store.get_conversation(current.parent_conversation_id)
+        parent = conversation_store.get_conversation(current.parent_conversation_id, label_keys=())
         if parent is None:
             return None
         current = parent

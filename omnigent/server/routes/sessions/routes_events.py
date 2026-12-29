@@ -309,6 +309,7 @@ from omnigent.server.routes._sessions.helpers import (
     require_filesystem_attachment_runtime,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    WAKE_LABEL_KEYS,
     _await_exit_report,
     _best_effort_stop,
     _cancel_runner_relays,
@@ -424,6 +425,11 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+
+# The root labels a sub-agent's runner recovery reads: the closed marker, side-chat routing,
+# and the requested host and recorded repositories a sandbox wake uses. Its access check
+# reads no labels, and a host launch re-reads the row it launches.
+_ROOT_RELAUNCH_LABEL_KEYS = (CLOSED_LABEL_KEY, *ROUTING_LABEL_KEYS, *WAKE_LABEL_KEYS)
 
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _retry_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -1055,7 +1061,9 @@ async def _reattach_subagent_runner(
         or _side_chat_source_id(conv) is not None
     ):
         return client
-    root = await asyncio.to_thread(conversation_store.get_conversation, root_id)
+    root = await asyncio.to_thread(
+        conversation_store.get_conversation, root_id, label_keys=_ROOT_RELAUNCH_LABEL_KEYS
+    )
     if (
         root is None
         or not _restorable(root)
