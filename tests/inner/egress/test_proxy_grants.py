@@ -437,7 +437,9 @@ async def test_last_approval_retires_only_optional_work(
 
 
 @pytest.mark.parametrize("protocol", ["http", "h2"])
-@pytest.mark.parametrize("ending", ["revoke", "regrant", "expiry", "replacement", "shutdown"])
+@pytest.mark.parametrize(
+    "ending", ["revoke", "regrant", "notify-lost", "expiry", "replacement", "shutdown"]
+)
 async def test_host_control_requires_real_http_retirement(
     ca_paths, local_destination, monkeypatch, protocol, ending
 ):
@@ -473,7 +475,21 @@ async def test_host_control_requires_real_http_retirement(
             upstream = captured[0]
             receipt = upstream.transport.get_protocol()._get_close_waiter(upstream)
             revoke = NetworkGrantChange(launch, destination, command.generation, 1, None)
-            if ending in ("revoke", "regrant"):
+            if ending in ("revoke", "regrant", "notify-lost"):
+                if ending == "notify-lost":
+                    with monkeypatch.context() as patch:
+
+                        def fail():
+                            raise RuntimeError("notification response lost")
+
+                        patch.setattr(grants, "_on_change", fail)
+                        assert provider.change(revoke) is None
+                        assert provider.inspect(launch, destination) is None
+                    monkeypatch.setattr(
+                        grants,
+                        "revoke",
+                        lambda *args, **kwargs: pytest.fail("retry mutated grant"),
+                    )
                 observed = provider.change(revoke)
                 assert observed.remaining_access == "unknown"
                 assert not observed.affected_traffic_stopped
@@ -525,7 +541,7 @@ async def test_host_control_requires_real_http_retirement(
             expected_access = {"shutdown": "none", "regrant": "grant"}.get(ending, "independent")
             assert observed.remaining_access == expected_access
             assert observed.affected_traffic_stopped
-        if ending == "revoke":
+        if ending in ("revoke", "notify-lost"):
             assert change_confirmed(revoke, observed)
         elif ending == "regrant":
             assert change_confirmed(regrant, observed)
@@ -1130,8 +1146,17 @@ async def test_idle_optional_h2_upstream_is_withdrawn_and_reopened(
 
 @pytest.mark.parametrize("first_path", ["/baseline/ok", "/optional/ok"])
 async def test_baseline_use_preserves_shared_h2_upstream_after_withdrawal(
-    ca_paths, local_destination, first_path
+    ca_paths, local_destination, monkeypatch, first_path
 ):
+    captured = []
+    original_open = proxy_module._open_upstream
+
+    async def capture(*args):
+        result = await original_open(*args)
+        captured.append(result[1])
+        return result
+
+    monkeypatch.setattr(proxy_module, "_open_upstream", capture)
     async with _local_origin(ca_paths, "h2") as origin, AsyncExitStack() as stack:
         grants = SandboxNetworkGrants({(_HOST, origin.port)}, max_duration=60)
         _approve(grants, _HOST, origin.port)
@@ -1154,6 +1179,44 @@ async def test_baseline_use_preserves_shared_h2_upstream_after_withdrawal(
             assert observed.remaining_access == "unknown"
             assert not observed.affected_traffic_stopped
             assert not change_confirmed(revoke, observed)
+            upstream = captured[0]
+            receipt = upstream.transport.get_protocol()._get_close_waiter(upstream)
+            for epoch in range(1, 64):
+                command = NetworkGrantChange(
+                    launch,
+                    destination,
+                    initial.grant.generation,
+                    observed.grant.version,
+                    time.monotonic() + 30,
+                )
+                assert not change_confirmed(command, provider.change(command))
+                assert await client.result(await client.send("/optional/ok")) == 200
+                revoke = NetworkGrantChange(
+                    launch, destination, command.generation, command.expected_version + 1, None
+                )
+                assert not change_confirmed(revoke, provider.change(revoke))
+                assert await client.result(await client.send("/baseline/ok")) == 200
+                observed = provider.inspect(launch, destination)
+                assert observed.remaining_access == "unknown"
+                assert not observed.affected_traffic_stopped
+                pending = proxy._grant_traffic._pending[(_HOST, origin.port)]
+                assert pending[receipt].earliest_epoch == 0
+                for tracked in pending:
+                    callbacks = tracked._callbacks or []
+                    assert (
+                        sum(
+                            "ProxyGrantTraffic._track.<locals>.completed" in callback.__qualname__
+                            for callback, _ in callbacks
+                        )
+                        <= 1
+                    )
+                assert len(captured) == len(origin.connections) == 1
+                assert not receipt.done()
+            completed = asyncio.Event()
+            receipt.add_done_callback(lambda _: completed.set())
+        await asyncio.wait_for(completed.wait(), 3)
+        assert not receipt.cancelled() and receipt.exception() is None
+        assert change_confirmed(revoke, provider.inspect(launch, destination))
 
 
 async def test_baseline_cannot_adopt_an_idle_h2_transport_across_withdrawal(

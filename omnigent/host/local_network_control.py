@@ -31,6 +31,7 @@ from omnigent.inner.egress.grants import (
     GrantSnapshot,
     SandboxNetworkGrants,
     _destination,
+    _GrantNotificationError,
 )
 from omnigent.inner.egress.proxy import EgressProxy
 from omnigent.inner.tcp_egress import TcpEgressBroker
@@ -45,6 +46,7 @@ class _Binding:
     http: EgressProxy | None
     named_tcp: TcpEgressBroker | None
     accepted: dict[NetworkDestination, NetworkGrantChange] = field(default_factory=dict)
+    unnotified: set[NetworkDestination] = field(default_factory=set)
 
 
 class LocalNetworkControlProvider:
@@ -61,6 +63,11 @@ class LocalNetworkControlProvider:
     opposite lock order. No call retries, polls or waits for traffic retirement.
     After interrupted access, a new grant stays unconfirmed while traffic is
     recorded. HTTP counts affected handlers and their transport closure receipts.
+
+    The frozen command API owns one "default" approval per destination, not
+    multiple independent provider leases. Trusted independent writers must use
+    distinct IDs. Snapshots aggregate their expiry; per-approval control and
+    evidence require a versioned API.
     """
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
@@ -140,24 +147,42 @@ class LocalNetworkControlProvider:
                 if status is None or not status.optional:
                     return None
                 if binding.accepted.get(destination) == change:
+                    if destination in binding.unnotified:
+                        if not binding.grants._notify_change():
+                            return None
+                        binding.unnotified.remove(destination)
                     return self._inspect(change.launch, destination)
-                if change.expires_at is None:
-                    applied = binding.grants.revoke(
-                        destination.host,
-                        destination.port,
-                        generation=change.generation,
-                        expected_version=change.expected_version,
-                    )
-                else:
-                    applied = binding.grants.grant(
-                        destination.host,
-                        destination.port,
-                        generation=change.generation,
-                        expected_version=change.expected_version,
-                        expires_at=change.expires_at,
-                    )
+                try:
+                    if change.expires_at is None:
+                        applied = binding.grants.revoke(
+                            destination.host,
+                            destination.port,
+                            generation=change.generation,
+                            expected_version=change.expected_version,
+                        )
+                    else:
+                        applied = binding.grants.grant(
+                            destination.host,
+                            destination.port,
+                            generation=change.generation,
+                            expected_version=change.expected_version,
+                            expires_at=change.expires_at,
+                        )
+                except _GrantNotificationError as error:
+                    mutation = error.mutation
+                    if (
+                        mutation.generation is change.generation
+                        and mutation.destination == (destination.host, destination.port)
+                        and mutation.expected_version == change.expected_version
+                        and mutation.expires_at == change.expires_at
+                        and mutation.approval_id == "default"
+                    ):
+                        binding.accepted[destination] = change
+                        binding.unnotified.add(destination)
+                    return None
                 if applied:
                     binding.accepted[destination] = change
+                    binding.unnotified.discard(destination)
                 return self._inspect(change.launch, destination)
             except Exception:
                 # Mutation or notification may have succeeded before the exception.
@@ -189,6 +214,8 @@ class LocalNetworkControlProvider:
     ) -> NetworkGrantObservation | None:
         binding = self._binding
         if binding is None or binding.launch != launch:
+            return None
+        if destination in binding.unnotified:
             return None
         if (destination.host, destination.port) != _destination(
             destination.host, destination.port

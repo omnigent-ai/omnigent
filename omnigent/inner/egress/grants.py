@@ -79,6 +79,23 @@ class GrantEnforcementStatus:
     traffic_stopped: bool
 
 
+@dataclass(frozen=True)
+class _GrantMutation:
+    destination: tuple[str, int]
+    generation: object
+    expected_version: int
+    expires_at: float | None
+    approval_id: str
+
+
+class _GrantNotificationError(RuntimeError):
+    """An exact mutation applied, but its enforcement notification raised."""
+
+    def __init__(self, mutation: _GrantMutation) -> None:
+        super().__init__("grant applied but enforcement notification failed")
+        self.mutation = mutation
+
+
 @dataclass
 class _GrantState:
     version: int = 0
@@ -272,6 +289,15 @@ class SandboxNetworkGrants:
                 for destination in self._states
             }
 
+    def _notify_change(self) -> bool:
+        """Resend current-state notification without mutating or asserting closure."""
+        with self._lock:
+            notify = self._on_change
+        if notify is None:
+            return False
+        notify()
+        return True
+
     def _snapshot(self, state: _GrantState) -> GrantSnapshot:
         return GrantSnapshot(
             self._generation,
@@ -301,6 +327,7 @@ class SandboxNetworkGrants:
             or any(not (char.isalnum() or char in "_.-") for char in approval_id)
         ):
             raise ValueError("approval_id must contain 1 to 64 ASCII letters, digits, _, . or -")
+        mutation = None
         try:
             with self._lock:
                 self._require_trusted(destination)
@@ -329,12 +356,18 @@ class SandboxNetworkGrants:
                     if was_allowed and not state.approvals:
                         state.access_epoch += 1
                 state.version += 1
+                mutation = _GrantMutation(
+                    destination, generation, expected_version, expires_at, approval_id
+                )
                 return True
         finally:
             # Trusted updates wake the bound loop only after releasing the state lock.
-            notify = self._on_change
-            if notify is not None:
-                notify()
+            try:
+                self._notify_change()
+            except Exception as error:
+                if mutation is not None:
+                    raise _GrantNotificationError(mutation) from error
+                raise
 
     def _require_trusted(self, destination: tuple[str, int]) -> None:
         if destination not in self._states:

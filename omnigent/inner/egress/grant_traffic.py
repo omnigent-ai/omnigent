@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 
 from .grant_lifecycle import GrantAdmission
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _PendingReceipt:
+    earliest_epoch: int
+    transport: bool
 
 
 class ProxyGrantTraffic:
@@ -15,10 +22,11 @@ class ProxyGrantTraffic:
 
     Failed or cancelled close receipts stay ambiguous for this proxy lifetime.
     These are traffic receipts, independent of admission cancellation and expiry.
+    Each receipt retains only its earliest epoch for each affected destination.
     """
 
     def __init__(self) -> None:
-        self._pending: dict[tuple[tuple[str, int], int], set[asyncio.Future]] = {}
+        self._pending: dict[tuple[str, int], dict[asyncio.Future, _PendingReceipt]] = {}
         self._unknown: dict[tuple[str, int], int] = {}
 
     def track_task(self, destination: tuple[str, int], task: asyncio.Task, epoch: int = 0) -> None:
@@ -50,23 +58,29 @@ class ProxyGrantTraffic:
         unknown = self._unknown.get(destination)
         return not (
             (unknown is not None and affected(unknown))
-            or any(key == destination and affected(epoch) for key, epoch in self._pending)
+            or any(
+                affected(pending.earliest_epoch)
+                for pending in self._pending.get(destination, {}).values()
+            )
         )
 
     def _track(
         self, destination: tuple[str, int], epoch: int, receipt: asyncio.Future, *, transport: bool
     ) -> None:
-        key = (destination, epoch)
-        pending = self._pending.setdefault(key, set())
-        if receipt in pending:
+        pending = self._pending.setdefault(destination, {})
+        tracked = pending.get(receipt)
+        if tracked is not None:
+            tracked.earliest_epoch = min(tracked.earliest_epoch, epoch)
+            tracked.transport |= transport
             return
-        pending.add(receipt)
+        tracked = pending[receipt] = _PendingReceipt(epoch, transport)
 
         def completed(result: asyncio.Future) -> None:
-            if transport and (result.cancelled() or result.exception() is not None):
+            epoch = tracked.earliest_epoch
+            if tracked.transport and (result.cancelled() or result.exception() is not None):
                 self._unknown[destination] = min(epoch, self._unknown.get(destination, epoch))
-            pending.remove(result)
+            del pending[result]
             if not pending:
-                self._pending.pop(key, None)
+                self._pending.pop(destination, None)
 
         receipt.add_done_callback(completed)
