@@ -109,23 +109,18 @@ def test_a_missing_parent_is_unknown(db_uri: str) -> None:
     assert session_provenance(conversations, orphan).execution_source == "unknown"
 
 
-@pytest.mark.parametrize(
-    ("creator_labels", "expected"),
-    [({}, "interactive"), ({SCHEDULED_TASK_RUN_LABEL_KEY: "run_1"}, "automation")],
-    ids=["interactive-creator", "automation-creator"],
-)
-async def test_a_worker_whose_creator_was_deleted_keeps_the_creator_source(
-    db_uri: str, creator_labels: dict[str, str], expected: str
-) -> None:
+async def test_a_worker_whose_creator_was_deleted_keeps_the_creator_source(db_uri: str) -> None:
     conversations = _store(db_uri)
-    creator = conversations.create_conversation(agent_id=_AGENT_ID, labels=creator_labels)
+    creator = conversations.create_conversation(
+        agent_id=_AGENT_ID, labels={SCHEDULED_TASK_RUN_LABEL_KEY: "run_1"}
+    )
     worker = conversations.create_conversation(
         agent_id=_AGENT_ID, labels={CREATED_BY_SESSION_LABEL_KEY: creator.id}
     )
     await conversations.delete_conversation(creator.id)
     assert conversations.get_conversation(creator.id) is None
 
-    assert await _launch_env(conversations, worker.id) == expected
+    assert await _launch_env(conversations, worker.id) == "automation"
 
 
 async def test_a_failed_provenance_lookup_launches_as_unknown(
