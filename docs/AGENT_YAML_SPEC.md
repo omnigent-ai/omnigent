@@ -152,6 +152,17 @@ executor:
     api_key: ${GEMINI_API_KEY}     # or ANTIGRAVITY_API_KEY
 ```
 
+The native `antigravity-native` harness (aliases `agy-native`,
+`native-antigravity`) launches the signed-in `agy` CLI instead and passes a
+session or dispatch `model` straight to `agy --model`, so it accepts any id the
+CLI's `agy models` catalog lists — Gemini as well as the Claude / GPT ids the
+account's separate quota offers. For `sys_session_send` dispatch overrides,
+Omnigent rejects only Databricks-served ids (`system.ai.`, `databricks-` or
+`databricks/` prefixes) for it, and never rewrites an agy id to a Databricks
+spelling, even when a Databricks provider is the default. A Databricks profile
+configured for native agy (`native_gemini: true`) serves only Gemini models,
+under agy's names, not Claude / GPT ids.
+
 ### Codex tool switches
 
 With `harness: codex`, `web_search: false` turns off Codex's built-in web
@@ -392,6 +403,7 @@ OpenCode credential. See the [OpenCode harness guide](opencode-native.md).
 executor:
   harness: opencode-native     # aliases: opencode, native-opencode
   model: anthropic/<model-id>  # optional; OpenCode's provider/model form
+  variant: max                 # optional; same as a model#max suffix, and wins over one
 ```
 
 ### Goose

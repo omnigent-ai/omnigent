@@ -21,8 +21,11 @@ class InboxItem:
     :param body_md: Markdown body.
     :param links: Evidence links, each ``{"type": "session" | "pr" | "url",
         "ref": ..., "label": ...}``; the first is the primary link.
-    :param actions: Agent-defined actions, each ``{"label": ..., "prompt": ...}``.
-        Choosing one opens a new session prefilled with its prompt.
+    :param actions: Agent-defined actions, each ``{"label": ..., "prompt": ...}``
+        plus an optional ``"target"`` (``"new_session"`` or ``"source_session"``).
+        Without a target, or with ``"new_session"``, choosing one opens a new
+        session prefilled with its prompt; ``"source_session"`` sends the prompt
+        to the posting session as the user's message.
     :param media: Typed rich-content blocks drawn on the card, such as
         ``{"type": "chart", "chart": {...}}``; see :mod:`omnigent.server.inbox_media`.
     :param primary_link: Canonical form of the first link, or ``None``.

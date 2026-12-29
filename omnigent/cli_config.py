@@ -3358,6 +3358,7 @@ def _manage_copilot_harness() -> None:
         copilot_token_removal_settings,
         gh_cli_github_token,
     )
+    from omnigent.onboarding.harness_readiness import copilot_provider_locally_credentialed
     from omnigent.onboarding.interactive import select
 
     # Offer the install once on entry (not per loop iteration) when the SDK is
@@ -3386,6 +3387,9 @@ def _manage_copilot_harness() -> None:
             # Launch fails the same way, so don't show a GitHub or Databricks header.
             compatible, provider_unusable = None, True
             status = status or str(exc)
+        if compatible is not None and not copilot_provider_locally_credentialed(compatible):
+            status = status or f"The credential of provider {compatible.name!r} does not resolve."
+            compatible, provider_unusable = None, True
 
         rows: list[_HarnessMenuRow] = []
         if picked is not None:
@@ -4327,6 +4331,7 @@ def _run_configure_harnesses_interactive() -> None:
         harness_install_display,
         harness_install_spec,
     )
+    from omnigent.onboarding.harness_readiness import copilot_provider_locally_credentialed
     from omnigent.onboarding.interactive import select
     from omnigent.onboarding.provider_config import (
         ANTHROPIC_FAMILY,
@@ -4794,6 +4799,10 @@ def _run_configure_harnesses_interactive() -> None:
             _copilot_provider = copilot_selected_provider(config)
         except OmnigentError:
             _copilot_provider, _copilot_provider_unusable = None, True
+        if _copilot_provider is not None and not copilot_provider_locally_credentialed(
+            _copilot_provider
+        ):
+            _copilot_provider, _copilot_provider_unusable = None, True
         if _copilot_provider is not None:
             rows.append(
                 (COPILOT_KEY, "Copilot", f"Provider · {_copilot_provider.name}", "ready", "")
@@ -4806,7 +4815,7 @@ def _run_configure_harnesses_interactive() -> None:
                     "Copilot",
                     "Provider not usable",
                     "warn",
-                    "Fix copilot.provider in ~/.omnigent/config.yaml.",
+                    "Fix copilot.provider or its credential in ~/.omnigent/config.yaml.",
                 )
             )
         elif _copilot_dbx is not None:

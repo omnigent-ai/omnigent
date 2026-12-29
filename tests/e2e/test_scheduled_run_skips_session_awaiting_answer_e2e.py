@@ -7,8 +7,8 @@ every ten minutes. Its occurrence is recorded ``skipped`` with ``session_awaitin
 and no prompt reaches the session, since nothing can run until a person answers. Once the
 approval is answered, the next occurrence is delivered as usual.
 
-The schedule's minimum interval is ten minutes, so the first occurrence is aligned to the
-next minute and the test takes about eleven minutes of wall clock.
+The schedule's minimum interval is ten minutes, so each occurrence is aligned to the next
+minute: at creation for the first, then by moving the schedule for the second.
 
 Run::
 
@@ -21,7 +21,7 @@ import json
 import threading
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -41,10 +41,8 @@ _AUTOMATION_REPLY = "Answered the automation."
 # the whole test: a POST that times out drops its approval, which would hide the skips.
 _APPROVAL_HOLD_S = 3600.0
 _APPROVAL_SURFACE_S = 120.0
-# Due within a minute of creation, then the scheduler's poll and the startup.
-_FIRST_OCCURRENCE_S = 300.0
-# Ten minutes to the next occurrence, plus a poll and the startup.
-_LATER_OCCURRENCE_S = 12 * 60.0
+# Due within a minute of the schedule being set, then the scheduler's poll and the startup.
+_OCCURRENCE_S = 300.0
 
 
 def _write_agent(tmp_path: Path) -> Path:
@@ -72,8 +70,8 @@ def _write_agent(tmp_path: Path) -> Path:
 
 
 def _rule_due_next_minute(now: datetime) -> str:
-    """Every ten minutes, from the next whole minute: the schedule's minimum interval."""
-    first_minute = (now.minute + 1) % 60
+    """Every ten minutes, from the next whole minute at least ten seconds away."""
+    first_minute = ((now + timedelta(seconds=10)).minute + 1) % 60
     minutes = sorted({(first_minute + 10 * step) % 60 for step in range(6)})
     return f"FREQ=HOURLY;BYMINUTE={','.join(str(minute) for minute in minutes)}"
 
@@ -231,7 +229,7 @@ def _run_through_an_unanswered_approval(
     task_id = created_task.json()["id"]
 
     # The first occurrence: on main it is delivered behind the approval, not skipped.
-    first = _wait_for_occurrence(http_client, task_id, 0, timeout=_FIRST_OCCURRENCE_S)
+    first = _wait_for_occurrence(http_client, task_id, 0, timeout=_OCCURRENCE_S)
     assert (first["status"], first["error_code"]) == ("skipped", "session_awaiting_answer"), (
         f"the occurrence came due behind an unanswered approval and was not skipped: {first}"
     )
@@ -244,13 +242,19 @@ def _run_through_an_unanswered_approval(
     assert not first_post.is_alive(), "the first message's post never returned after the answer"
     assert "error" not in first_outcome, first_outcome
 
+    moved_task = http_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"rrule": _rule_due_next_minute(datetime.now(UTC))},
+    )
+    assert moved_task.status_code == 200, moved_task.text
+
     # The next occurrence is delivered: it starts, its prompt reaches the session, and it
     # asks for its own approval, which holds that run until it is answered.
     delivered = _wait_for_occurrence(
         http_client,
         task_id,
         1,
-        timeout=_LATER_OCCURRENCE_S,
+        timeout=_OCCURRENCE_S,
         statuses={"running", "succeeded"},
     )
     assert delivered["error_code"] is None, f"the occurrence after the answer failed: {delivered}"
