@@ -4305,7 +4305,8 @@ def register_events_routes(
                 user_id,
                 _tel_parse_installation_id(request.headers.get(_TEL_INSTALLATION_ID_HEADER)),
             )
-            if request.app.state.feature_flags.enabled(Feature.MERGED_USAGE_POSTS):
+            feature_flags = getattr(request.app.state, "feature_flags", None)
+            if feature_flags is not None and feature_flags.enabled(Feature.MERGED_USAGE_POSTS):
                 # Persisting context and cost from one body matches two bodies, so a runner
                 # that sees this mark may send a poll's two usage posts as one.
                 return {"queued": False, "merged_usage": True}
