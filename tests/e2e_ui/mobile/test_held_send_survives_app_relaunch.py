@@ -15,9 +15,7 @@ profile, with the iOS bridge injected, stands in for the native shell.
 from __future__ import annotations
 
 import os
-import time
 import uuid
-from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -26,6 +24,7 @@ from playwright.sync_api import Browser, BrowserContext, Page, expect
 
 from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
 from tests._helpers.native_session import create_native_session
+from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 
 # Short real reconnect waits, so the server refuses the held send in seconds.
@@ -56,15 +55,6 @@ window.omnigentNative = {
 _PHONE_VIEWPORT = {"width": 390, "height": 844}
 _COMPOSER = 'textarea[aria-label="Message the agent"]'
 _TIMEOUT_MS = 30_000
-
-
-def _wait_until(predicate: Callable[[], bool], *, timeout: float = 30.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.2)
-    raise AssertionError(f"condition was not met within {timeout}s")
 
 
 def _open_app(
@@ -115,7 +105,7 @@ def test_message_waiting_for_host_survives_closing_the_ios_app(
             response.raise_for_status()
             return response.json()["hosts"]
 
-        _wait_until(lambda: any(host["status"] == "online" for host in hosts()))
+        poll_until(lambda: any(host["status"] == "online" for host in hosts()))
         [host] = [host for host in hosts() if host["status"] == "online"]
         host_id = host["host_id"]
         session_id = create_native_session(
@@ -131,30 +121,32 @@ def test_message_waiting_for_host_survives_closing_the_ios_app(
         stack.host.wait(timeout=10.0)
         _, survivors = reap_leaked_omnigent_processes(stack.runner_home / ".omnigent", timeout=2.0)
         assert not survivors
-        _wait_until(
+        poll_until(
             lambda: any(h["host_id"] == host_id and h["status"] == "offline" for h in hosts())
         )
 
         prompt = f"relaunch-sentinel {uuid.uuid4().hex[:8]} summarize the overnight alerts"
         context, page = _open_app(browser)
-        page.goto(f"{stack.base_url}/c/{session_id}")
-        composer = page.locator(_COMPOSER)
-        expect(composer).to_be_visible(timeout=_TIMEOUT_MS)
-        composer.tap()
-        composer.fill(prompt)
-        page.get_by_role("button", name="Send", exact=True).tap()
-        expect(
-            page.get_by_test_id("composer-queued-strip").get_by_text(
-                "Waiting for host", exact=True
-            )
-        ).to_be_visible(timeout=_TIMEOUT_MS)
-        expect(composer).to_have_value("")
-        page.wait_for_timeout(1_000)
-        page.screenshot(path=str(output / "held-send-before-close.png"))
+        try:
+            page.goto(f"{stack.base_url}/c/{session_id}")
+            composer = page.locator(_COMPOSER)
+            expect(composer).to_be_visible(timeout=_TIMEOUT_MS)
+            composer.tap()
+            composer.fill(prompt)
+            page.get_by_role("button", name="Send", exact=True).tap()
+            expect(
+                page.get_by_test_id("composer-queued-strip").get_by_text(
+                    "Waiting for host", exact=True
+                )
+            ).to_be_visible(timeout=_TIMEOUT_MS)
+            expect(composer).to_have_value("")
+            page.wait_for_timeout(1_000)
+            page.screenshot(path=str(output / "held-send-before-close.png"))
 
-        # Close the app right away; the next launch keeps only what the WebView persists.
-        persisted = context.storage_state()
-        context.close()
+            # Close the app right away; the next launch keeps only what the WebView persists.
+            persisted = context.storage_state()
+        finally:
+            context.close()
 
         relaunched, page = _open_app(browser, storage_state=persisted)
         try:
@@ -168,5 +160,7 @@ def test_message_waiting_for_host_survives_closing_the_ios_app(
             relaunched.close()
 
         # Nothing reached the session while its host was away.
-        items = client.get(f"/v1/sessions/{session_id}/items").json()["data"]
+        response = client.get(f"/v1/sessions/{session_id}/items")
+        response.raise_for_status()
+        items = response.json()["data"]
         assert not [item for item in items if item["type"] == "message"]

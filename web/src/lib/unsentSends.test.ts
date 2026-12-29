@@ -63,6 +63,20 @@ describe("unsent-send records in the phone apps", () => {
     expect(peekUnsentSends("conv_1").map((r) => r.text)).toEqual(["posting"]);
   });
 
+  it("moves records an earlier build kept in sessionStorage", () => {
+    rememberQueuedSends("conv_1", [{ stableId: "s1", text: "held", authorId: "user_a" }]);
+    (window as unknown as { omnigentNative?: unknown }).omnigentNative = { kind: "ios" };
+    rememberQueuedSends("conv_2", [{ stableId: "s2", text: "newer", authorId: "user_a" }]);
+
+    expect(window.sessionStorage.getItem("omnigent.queuedSends")).toBeNull();
+    expect(peekQueuedSends("conv_1").map((r) => r.text)).toEqual(["held"]);
+    expect(peekQueuedSends("conv_2").map((r) => r.text)).toEqual(["newer"]);
+
+    rememberQueuedSends("conv_1", []);
+    window.sessionStorage.clear();
+    expect(peekQueuedSends("conv_1")).toEqual([]);
+  });
+
   it("keeps a browser tab's records out of localStorage", () => {
     rememberQueuedSends("conv_1", [{ stableId: "s1", text: "held", authorId: "user_a" }]);
 

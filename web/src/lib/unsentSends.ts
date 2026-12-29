@@ -49,7 +49,35 @@ function parseQueue(entry: unknown): UnsentSend[] | null {
  * sessionStorage's per-tab scope for that reason.
  */
 function recordStorage(): Storage {
-  return isIOSShell() || isAndroidShell() ? window.localStorage : window.sessionStorage;
+  if (!isIOSShell() && !isAndroidShell()) return window.sessionStorage;
+  for (const key of [UNSENT_SENDS_KEY, QUEUED_SENDS_KEY]) adoptSessionRecords(key);
+  return window.localStorage;
+}
+
+function parseRecordMap(raw: string | null): Record<string, unknown> {
+  try {
+    const entries: unknown = raw ? JSON.parse(raw) : {};
+    return typeof entries === "object" && entries !== null && !Array.isArray(entries)
+      ? (entries as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Earlier builds kept the app's records in sessionStorage, which a WebView reload keeps. Move
+ * them to localStorage once, so an update mid-hold still offers the message back.
+ */
+function adoptSessionRecords(key: string): void {
+  const legacy = window.sessionStorage.getItem(key);
+  if (legacy === null) return;
+  const merged = {
+    ...parseRecordMap(legacy),
+    ...parseRecordMap(window.localStorage.getItem(key)),
+  };
+  if (Object.keys(merged).length > 0) window.localStorage.setItem(key, JSON.stringify(merged));
+  window.sessionStorage.removeItem(key);
 }
 
 function read<T>(key: string, parse: (entry: unknown) => T | null): Record<string, T> {
