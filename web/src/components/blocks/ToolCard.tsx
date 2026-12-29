@@ -686,7 +686,7 @@ export function ToolGroupSummary({ tools, live = false }: { tools: RenderItem[];
         <CollapsibleContent
           ref={bodyRef}
           className={cn(
-            "mt-1 min-w-0 space-y-2 pr-1 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=open]:animate-in",
+            "mt-1 min-w-0 space-y-2 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=open]:animate-in",
             live ? "pb-1" : "mb-1",
           )}
         >
