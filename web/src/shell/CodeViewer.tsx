@@ -87,6 +87,7 @@ import {
   isNotebookPath,
   isMarkdownTooLargeForCommentablePreview,
   isPdfFile,
+  MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES,
   rehypeChunkBlocks,
 } from "./codeViewerHelpers";
 import { NotebookPreview } from "./NotebookPreview";
@@ -1367,7 +1368,12 @@ function CodeViewerBody({
                 data-project-document={projectFile.projectId}
                 data-project-file={projectFile.file.id}
               >
-                <ProjectMarkdown linkComponent={ProjectMarkdownLink} allowLongTokens>
+                {/* Without chunking, larger files would freeze the tab; they stay plain text. */}
+                <ProjectMarkdown
+                  allowLongTokens
+                  linkComponent={ProjectMarkdownLink}
+                  maxMarkdownLength={MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES}
+                >
                   {content}
                 </ProjectMarkdown>
               </div>
