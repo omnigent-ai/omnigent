@@ -36,7 +36,11 @@ class FirstLine:
 
 @dataclass(frozen=True)
 class ConnectionProvider:
-    """What differs between the providers a Factory connection can watch."""
+    """What differs between the providers a Factory connection can watch.
+
+    Not :class:`omnigent.server.connections_registry.ConnectionProvider`, which wires a
+    provider's account connections.
+    """
 
     #: The header's "source", which is also a rule's stored "provider".
     source: str
@@ -56,6 +60,8 @@ class ConnectionProvider:
     audit_stream: str | None
     #: Has a Repair route in Connections.
     repairable: bool = False
+    #: The MCP services its watcher's agent may load.
+    mcp_services: tuple[str, ...] = ()
     #: Whether its replies can post as the Omnigent bot instead of the Lead's account.
     bot_sender: bool = False
     #: The source_scope field holding the source's readable name, for prompts and first lines.
@@ -133,6 +139,7 @@ PROVIDERS = {
             ("linked_by",),
             "slack_audit",
             repairable=True,
+            mcp_services=("slack",),
             bot_sender=True,
         ),
         _rule(
