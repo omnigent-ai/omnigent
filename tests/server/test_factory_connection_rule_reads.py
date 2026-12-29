@@ -346,7 +346,9 @@ async def test_only_the_owner_saves_reply_settings(rule_server: Any, db_uri: str
     # Saving never touches the watcher, and one conflict reads the rule again before a 409.
     assert _snapshot(db_uri)[1] == tasks
     conflict = BetaRevisionConflictError("The connection rule changed; read it again")
-    with patch.object(ConnectionRuleStore, "put", side_effect=conflict) as conflicted:
+    with patch.object(
+        ConnectionRuleStore, "put_reply_settings", side_effect=conflict
+    ) as conflicted:
         assert (await put(off)).status_code == 409
     assert conflicted.call_count == 2
 

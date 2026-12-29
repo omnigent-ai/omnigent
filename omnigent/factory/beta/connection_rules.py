@@ -200,9 +200,6 @@ def _require_field_types(rule: ConnectionRule) -> None:
         raise ValueError("A connection rule field has an unexpected type")
 
 
-_WATCHER_FIELDS = ("manager_task_id", "manager_operation")
-
-
 class ConnectionRuleStore:
     """Store rule revisions without changing task state."""
 
@@ -245,13 +242,41 @@ class ConnectionRuleStore:
             rule.project_id,
             "connection_rule",
             rule.id,
-            # The watcher's steps write these without a revision; keep what they last wrote.
-            lambda current: {**stored, **{name: current.get(name) for name in _WATCHER_FIELDS}},
+            lambda _current: stored,
             matches=lambda current: (
                 current.get("v") == 1 and current.get("revision") == expected_revision
             ),
             conflict_message=RULE_CHANGED,
         )
+
+    def put_reply_settings(
+        self, rule: ConnectionRule, settings: dict[str, bool]
+    ) -> ConnectionRule | None:
+        """Write *settings* and the next revision onto the stored *rule*, exactly the revision
+        read, and return the rule as stored; None when the project's gate is closed.
+
+        The watcher's steps write their fields without a revision, so the rest stays as stored.
+        """
+        written: list[dict[str, Any]] = []
+
+        def change(current: dict[str, Any]) -> dict[str, Any]:
+            changed = {**current, **settings, "revision": rule.revision + 1}
+            require_decoded_limit("connection_rule", changed, label="A connection rule")
+            written[:] = [changed]
+            return changed
+
+        if not self._store.update_doc(
+            rule.project_id,
+            "connection_rule",
+            rule.id,
+            change,
+            matches=lambda current: (
+                current.get("v") == 1 and current.get("revision") == rule.revision
+            ),
+            conflict_message=RULE_CHANGED,
+        ):
+            return None
+        return read_connection_rule(written[0])
 
     def list_by_project(
         self,

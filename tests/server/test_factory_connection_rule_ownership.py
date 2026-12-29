@@ -198,20 +198,12 @@ def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     assert beta.put_doc(project, "connection_rule", rule.id, saved.payload)
     with pytest.raises(BetaRevisionConflictError):
         store.put(rule, expected_revision=None)
-    # A start this read missed: the watcher's steps write without a revision, and a save keeps it.
-    newer, marker = _task(tasks).id, {"token": "example", "started_at": 1}
-    watcher = {"manager_task_id": newer, "manager_operation": marker}
-    assert beta.update_claim_metadata(
-        project, "connection_rule", rule.id, watcher, claim_kind=None
-    )
     changed = replace(rule, revision=2, desired_state="paused")
     assert store.put(changed, expected_revision=1)
-    changed = replace(changed, **watcher)
     document = beta.get_doc_after_gate(project, "connection_rule", rule.id)
     assert document is not None
     assert document.payload["manager_start_failure"] == failure
     assert document.payload["desired_state"] == "paused"
-    assert {name: document.payload[name] for name in watcher} == watcher
     assert document.payload["account_ref"]["scope"] == "example"
     assert "extra" not in document.payload["account_ref"]
     assert "extra" not in document.payload
@@ -233,6 +225,23 @@ def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     assert store.list_by_project(project).items == [changed]
     warnings = [record for record in caplog.records if record.name.endswith("connection_rules")]
     assert len(warnings) == 1 and "3 unreadable" in warnings[0].message
+    # A settings save read the rule active; a Pause and a start then wrote without a revision.
+    read = replace(changed, desired_state="active")
+    lifecycle = {"desired_state": "paused", "manager_creation_pending": True}
+    assert beta.update_claim_metadata(
+        project, "connection_rule", rule.id, lifecycle, claim_kind=None
+    )
+    settings = {"allow_lead_reply": False, "ask_ticket_link": True}
+    stored = store.put_reply_settings(read, settings)
+    assert stored == store.get(project, rule.id)
+    assert stored is not None and stored.revision == 3
+    current = beta.get_doc_after_gate(project, "connection_rule", rule.id)
+    assert current is not None
+    assert {name: current.payload[name] for name in {**lifecycle, **settings}} == {
+        **lifecycle,
+        **settings,
+    }
+    assert tasks.get(task.id) == task
 
 
 @pytest.mark.parametrize(

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
-from dataclasses import replace
 from typing import Any, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -460,8 +459,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         def save() -> ConnectionRule:
             rule = _read_rule(rules, caller.project.id, rule_id)
             settings = stored_reply_settings(PROVIDERS[rule.provider], body.model_dump())
-            saved = replace(rule, revision=rule.revision + 1, extra={**rule.extra, **settings})
-            if not rules.put(saved, expected_revision=rule.revision):
+            saved = rules.put_reply_settings(rule, settings)
+            if saved is None:
                 raise _missing()
             return saved
 
