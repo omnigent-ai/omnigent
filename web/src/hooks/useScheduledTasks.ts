@@ -539,6 +539,23 @@ export function forgetScheduledTasks(queryClient: QueryClient, ids: string[]): v
   void queryClient.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY });
 }
 
+/**
+ * Records an access the server just confirmed in the list and detail caches, so the Automations
+ * page reflects it without waiting for the next poll.
+ */
+export function setScheduledTaskLastAccessedAt(
+  queryClient: QueryClient,
+  id: string,
+  lastAccessedAt: number | null,
+): void {
+  queryClient.setQueryData<ScheduledTask[]>(SCHEDULED_TASKS_KEY, (tasks) =>
+    tasks?.map((t) => (t.id === id ? { ...t, lastAccessedAt } : t)),
+  );
+  queryClient.setQueryData<ScheduledTask>(scheduledTaskKey(id), (task) =>
+    task ? { ...task, lastAccessedAt } : task,
+  );
+}
+
 /** Delete a task, then refresh the list. */
 export function useDeleteScheduledTask() {
   const queryClient = useQueryClient();

@@ -33,6 +33,7 @@ import {
   seedReadState,
 } from "@/hooks/useUnseenConversations";
 import type * as UnseenModule from "@/hooks/useUnseenConversations";
+import type * as ScheduledTasksApiModule from "@/lib/scheduledTasksApi";
 import { ScheduledTaskApiError } from "@/lib/scheduledTasksApi";
 import type { ServerInfo } from "@/lib/capabilities";
 import { useViewerId } from "@/hooks/useViewerId";
@@ -62,6 +63,11 @@ vi.mock("@/lib/routing", async (importOriginal) => {
 
 vi.mock("@/hooks/useScheduledTasks", () => ({
   scheduledTaskRunsKey: (id: string) => ["scheduled-task-runs", id],
+  setScheduledTaskLastAccessedAt: (
+    queryClient: { setQueryData: (...args: unknown[]) => void },
+    id: string,
+    lastAccessedAt: number | null,
+  ) => setScheduledTaskLastAccessedAtMock(queryClient, id, lastAccessedAt),
   useScheduledTask: vi.fn(),
   useScheduledTaskRuns: vi.fn(),
   useScheduledTaskRunSteps: vi.fn(() => new Map()),
@@ -98,6 +104,17 @@ vi.mock("@/components/workflows/WorkflowStepsGraph", () => ({
       </button>
     </div>
   ),
+}));
+
+const { setScheduledTaskLastAccessedAtMock, recordScheduledTaskAccess } = vi.hoisted(() => ({
+  setScheduledTaskLastAccessedAtMock: vi.fn(),
+  recordScheduledTaskAccess: vi.fn(
+    async (_id: string): Promise<{ lastAccessedAt: number | null }> => ({ lastAccessedAt: null }),
+  ),
+}));
+vi.mock("@/lib/scheduledTasksApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof ScheduledTasksApiModule>()),
+  recordScheduledTaskAccess,
 }));
 
 const showToast = vi.fn();
@@ -2636,5 +2653,133 @@ describe("run history chart", () => {
     expect(screen.getByTestId("task-detail-runs-empty")).toBeInTheDocument();
     expect(screen.queryByTestId("run-history-chart")).not.toBeInTheDocument();
     expect(hooks.useScheduledTaskRunStats).toHaveBeenLastCalledWith("st_1", 28, [], false);
+  });
+});
+
+describe("stale automation tip and access", () => {
+  const DAY = 24 * 60 * 60;
+  // The page's mocked clock, so staleness is judged against the same time the tip is written at.
+  const NOW_SECONDS = Math.floor(Date.parse("2026-07-27T12:00:00Z") / 1000);
+  const TIP_INFO = {
+    ...SERVER_INFO_OFFLINE_FALLBACK,
+    features: { automation_stale_tips: true, automations_v2: true },
+  };
+  const stale = (overrides: Partial<ScheduledTask> = {}) =>
+    task({ lastAccessedAt: NOW_SECONDS - 20 * DAY, ...overrides });
+
+  function renderWith(info: ServerInfo = TIP_INFO) {
+    return render(<CapabilitiesProvider info={info}>{pageTree()}</CapabilitiesProvider>);
+  }
+
+  beforeEach(() => {
+    recordScheduledTaskAccess.mockReset();
+    recordScheduledTaskAccess.mockResolvedValue({ lastAccessedAt: NOW_SECONDS });
+    setScheduledTaskLastAccessedAtMock.mockReset();
+    updateMutate.mockReset();
+  });
+
+  it("records one access per visit, updates the caches, and keeps the tip for that visit", async () => {
+    setTask(stale());
+    const view = renderWith();
+    expect(await screen.findByTestId("task-detail-stale-tip")).toBeInTheDocument();
+    await waitFor(() => expect(recordScheduledTaskAccess).toHaveBeenCalledTimes(1));
+    expect(recordScheduledTaskAccess).toHaveBeenCalledWith("st_1");
+    await waitFor(() =>
+      expect(setScheduledTaskLastAccessedAtMock).toHaveBeenCalledWith(
+        expect.anything(),
+        "st_1",
+        NOW_SECONDS,
+      ),
+    );
+
+    // The refetched task now reads as just opened. The tip still belongs to this visit.
+    setTask(stale({ lastAccessedAt: NOW_SECONDS }));
+    view.rerender(<CapabilitiesProvider info={TIP_INFO}>{pageTree()}</CapabilitiesProvider>);
+    expect(screen.getByTestId("task-detail-stale-tip")).toHaveTextContent(
+      "Last accessed 2 weeks ago",
+    );
+  });
+
+  it("does not record again on a refetch, a runs poll, or a re-render", async () => {
+    setTask(stale());
+    const view = renderWith();
+    await waitFor(() => expect(recordScheduledTaskAccess).toHaveBeenCalledTimes(1));
+
+    setTask(stale({ updatedAt: NOW_SECONDS, lastRunAt: NOW_SECONDS }));
+    setRuns([run({ id: "run_new", status: "running" })]);
+    view.rerender(<CapabilitiesProvider info={TIP_INFO}>{pageTree()}</CapabilitiesProvider>);
+    expect(recordScheduledTaskAccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not record while the flag is off", () => {
+    setTask(stale());
+    renderWith({ ...TIP_INFO, features: { automations_v2: true } });
+    expect(screen.queryByTestId("task-detail-stale-tip")).toBeNull();
+    expect(recordScheduledTaskAccess).not.toHaveBeenCalled();
+  });
+
+  it("does not record for a viewer the automation is shared with", () => {
+    vi.mocked(useViewerId).mockReturnValue("bob@example.com");
+    setTask(stale({ viewerRole: "viewer", ownerUserId: "alice@example.com" }));
+    renderWith();
+    expect(recordScheduledTaskAccess).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("task-detail-stale-tip")).toBeNull();
+  });
+
+  it("does not record or tip an automation that has no access record yet", () => {
+    setTask(task({ lastAccessedAt: undefined }));
+    renderWith();
+    expect(screen.queryByTestId("task-detail-stale-tip")).toBeNull();
+    expect(recordScheduledTaskAccess).not.toHaveBeenCalled();
+  });
+
+  it("shows no tip for an automation opened recently", async () => {
+    setTask(task({ lastAccessedAt: NOW_SECONDS - DAY }));
+    renderWith();
+    await waitFor(() => expect(recordScheduledTaskAccess).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("task-detail-stale-tip")).toBeNull();
+  });
+
+  it("keeps working when recording the visit fails", async () => {
+    recordScheduledTaskAccess.mockRejectedValueOnce(new Error("offline"));
+    setTask(stale());
+    renderWith();
+    await waitFor(() => expect(recordScheduledTaskAccess).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("heading", { name: "Nightly triage" })).toBeInTheDocument();
+    expect(screen.getByTestId("task-detail-stale-tip")).toBeInTheDocument();
+    expect(setScheduledTaskLastAccessedAtMock).not.toHaveBeenCalled();
+  });
+
+  it("pauses the automation from the tip and clears it", () => {
+    setTask(stale());
+    renderWith();
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.objectContaining({ onSuccess: expect.any(Function) }),
+    );
+    act(() => {
+      updateMutate.mock.calls[0][1].onSuccess();
+    });
+    expect(screen.queryByTestId("task-detail-stale-tip")).toBeNull();
+    expect(showToast).toHaveBeenCalledWith('Paused "Nightly triage"');
+  });
+
+  it("dismisses the tip for this visit", () => {
+    setTask(stale());
+    renderWith();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByTestId("task-detail-stale-tip")).toBeNull();
+    expect(updateMutate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["paused", { state: "paused" as const }],
+    ["shared with the viewer", { viewerRole: "viewer" as const, ownerUserId: "alice" }],
+  ])("shows no tip for an automation that is %s", (_reason, overrides) => {
+    setTask(stale(overrides));
+    renderWith();
+    expect(screen.queryByTestId("task-detail-stale-tip")).toBeNull();
   });
 });

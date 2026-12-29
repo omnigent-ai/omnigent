@@ -64,6 +64,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "grid_sessions_display_ui": True,
         "automations_v2": True,
         "automation_run_history_chart": False,
+        "automation_stale_tips": False,
         "automation_random_minute": True,
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": True,
@@ -601,6 +602,15 @@ def test_release_flags_have_lifecycle_metadata_and_expected_defaults() -> None:
         assert definition.review_by_release
         assert defaults.enabled(definition.feature) == definition.default_enabled
     assert FeatureFlags().enabled_features == frozenset()
+
+
+def test_automation_stale_tips_is_a_default_off_frontend_feature() -> None:
+    defaults = resolve_feature_flags({})
+    enabled = resolve_feature_flags({FEATURES_ENV_VAR: "automation_stale_tips"})
+    assert not defaults.enabled(Feature.AUTOMATION_STALE_TIPS)
+    assert defaults.frontend_dict()["automation_stale_tips"] is False
+    assert enabled.enabled(Feature.AUTOMATION_STALE_TIPS)
+    assert enabled.frontend_dict()["automation_stale_tips"] is True
 
 
 @pytest.mark.parametrize("enabled", [False, True])

@@ -458,6 +458,179 @@ async def test_create_lists_and_gets(
         auth_app.state.factory = previous_factory
 
 
+async def test_stale_tip_flag_off_omits_field_and_runs_no_access_sql(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    _make_user(db_uri)
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    assert "last_accessed_at" not in created.json()
+    info = await auth_client.get("/v1/info", headers=_headers())
+    assert info.status_code == 200, info.text
+    assert info.json()["features"]["automation_stale_tips"] is False
+
+    with recorded_statements(db_uri, own_work_only=True) as reads:
+        listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+        detail = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    assert listed.status_code == detail.status_code == 200
+    assert "last_accessed_at" not in listed.json()["scheduled_tasks"][0]
+    assert "last_accessed_at" not in detail.json()
+    assert all("last_accessed_at" not in sql for sql in reads)
+
+    auth_app.state.scheduled_task_run_now = AsyncMock(return_value=True)
+    with recorded_statements(db_uri, own_work_only=True) as mutation_sql:
+        patched = await auth_client.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"name": "updated while off"},
+            headers=_headers(),
+        )
+        run = await auth_client.post(f"/v1/scheduled-tasks/{task_id}/run", headers=_headers())
+    assert patched.status_code == 200
+    assert run.status_code == 202
+    assert all("last_accessed_at" not in sql for sql in mutation_sql)
+
+    with recorded_statements(db_uri, own_work_only=True) as off_access_sql:
+        access = await auth_client.post(
+            f"/v1/scheduled-tasks/{task_id}/access", headers=_headers()
+        )
+    assert access.status_code == 404, access.text
+    assert off_access_sql == []
+
+
+async def test_stale_tip_access_is_owner_scoped_throttled_and_live(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _make_user(db_uri)
+    _make_user(db_uri, "bob@example.com")
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automation_stale_tips,-automations_v2,-workflows"}
+    )
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    assert created.json()["last_accessed_at"] is None
+    info = await auth_client.get("/v1/info", headers=_headers())
+    assert info.status_code == 200, info.text
+    assert info.json()["features"]["automation_stale_tips"] is True
+
+    store = auth_app.state.scheduled_task_store
+    initial = store.get(task_id)
+    assert initial is not None and initial.last_accessed_at is None
+    task_url = f"/v1/scheduled-tasks/{task_id}"
+    details = await auth_client.get(task_url, headers=_headers())
+    assert details.status_code == 200 and details.json()["last_accessed_at"] is None
+    assert store.get(task_id, include_last_accessed=True).last_accessed_at is None
+
+    first_time = int(time.time())
+    monkeypatch.setattr(scheduled_tasks_routes.time, "time", lambda: first_time)
+    access = await auth_client.post(f"{task_url}/access", headers=_headers())
+    assert access.status_code == 200, access.text
+    assert access.json() == {"last_accessed_at": first_time}
+    accessed = store.get(task_id, include_last_accessed=True)
+    assert accessed.last_accessed_at == first_time
+    assert accessed.updated_at == initial.updated_at
+
+    with recorded_statements(db_uri, own_work_only=True) as repeat_sql:
+        repeated = await auth_client.post(f"{task_url}/access", headers=_headers())
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json() == {"last_accessed_at": first_time}
+    assert not any(sql.lstrip().upper().startswith("UPDATE SCHEDULED_TASKS") for sql in repeat_sql)
+
+    listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    detail = await auth_client.get(task_url, headers=_headers())
+    assert listed.json()["scheduled_tasks"][0]["last_accessed_at"] == first_time
+    assert detail.json()["last_accessed_at"] == first_time
+
+    owner_only = await auth_client.post(f"{task_url}/access", headers=_headers("bob@example.com"))
+    assert owner_only.status_code == 404
+    missing = await auth_client.post(
+        f"/v1/scheduled-tasks/{uuid.uuid4().hex}/access", headers=_headers()
+    )
+    assert missing.status_code == 404
+    timer = store.create(
+        scheduled_task_id=uuid.uuid4().hex,
+        name="timer",
+        prompt="wake",
+        rrule="FREQ=MINUTELY",
+        user_id="alice@example.com",
+        agent_id=builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+        timezone="UTC",
+        kind="timer",
+        session_mode="continue",
+        session_id=uuid.uuid4().hex,
+        first_run_at=first_time + 100,
+    )
+    timer_access = await auth_client.post(
+        f"/v1/scheduled-tasks/{timer.id}/access", headers=_headers()
+    )
+    assert timer_access.status_code == 404
+    agent = await auth_client.post(
+        f"{task_url}/access",
+        headers={**_headers(), ORCHESTRATION_SOURCE_HEADER: "agent"},
+    )
+    assert agent.status_code == 403
+
+    monkeypatch.setattr(scheduled_tasks_routes.time, "time", lambda: first_time + 1)
+    paused = await auth_client.patch(task_url, json={"state": "paused"}, headers=_headers())
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["last_accessed_at"] == first_time
+    assert store.get(task_id, include_last_accessed=True).last_accessed_at == first_time
+
+    resumed_time = first_time + 2
+    monkeypatch.setattr(scheduled_tasks_routes.time, "time", lambda: resumed_time)
+    resumed = await auth_client.patch(task_url, json={"state": "active"}, headers=_headers())
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["last_accessed_at"] == resumed_time
+
+    fresh_edit_time = resumed_time + 1
+    monkeypatch.setattr(scheduled_tasks_routes.time, "time", lambda: fresh_edit_time)
+    with recorded_statements(db_uri, own_work_only=True) as fresh_edit_sql:
+        fresh_edit = await auth_client.patch(
+            task_url, json={"name": "recent human edit"}, headers=_headers()
+        )
+    assert fresh_edit.status_code == 200, fresh_edit.text
+    assert fresh_edit.json()["last_accessed_at"] == resumed_time
+    assert not any(
+        sql.lstrip().upper().startswith("UPDATE") and "last_accessed_at" in sql
+        for sql in fresh_edit_sql
+    )
+
+    edited_time = first_time + 3602
+    monkeypatch.setattr(scheduled_tasks_routes.time, "time", lambda: edited_time)
+    edited = await auth_client.patch(task_url, json={"name": "human edit"}, headers=_headers())
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["last_accessed_at"] == edited_time
+
+    run_time = first_time + 7203
+    monkeypatch.setattr(scheduled_tasks_routes.time, "time", lambda: run_time)
+    auth_app.state.scheduled_task_run_now = AsyncMock(return_value=True)
+    run = await auth_client.post(f"{task_url}/run", headers=_headers())
+    assert run.status_code == 202, run.text
+    assert store.get(task_id, include_last_accessed=True).last_accessed_at == run_time
+
+    agent_time = run_time + 3601
+    monkeypatch.setattr(scheduled_tasks_routes.time, "time", lambda: agent_time)
+    agent_headers = {**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: "token"}
+    agent_patch = await auth_client.patch(
+        task_url, json={"name": "agent edit"}, headers=agent_headers
+    )
+    assert agent_patch.status_code == 200, agent_patch.text
+    assert store.get(task_id, include_last_accessed=True).last_accessed_at == run_time
+    agent_run = await auth_client.post(f"{task_url}/run", headers=agent_headers)
+    assert agent_run.status_code == 202, agent_run.text
+    assert store.get(task_id, include_last_accessed=True).last_accessed_at == run_time
+
+
 @pytest.mark.parametrize("flag_on", [True, False], ids=["flag_on", "flag_off"])
 @pytest.mark.parametrize("operation", ["create", "update"])
 async def test_a_full_host_refuses_another_pin_while_rotation_moves_tasks(
@@ -8867,6 +9040,39 @@ async def _share(
         json={"user_id": user_id, "level": level},
         headers=headers or _headers(),
     )
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_shared_automation_responses_never_expose_access_timestamp(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    _make_user(db_uri)
+    _make_user(db_uri, "bob@example.com")
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automations_v2,automation_stale_tips,-workflows"}
+    )
+    task_id = await _create_task(auth_client)
+    shared = await _share(auth_client, task_id, "bob@example.com")
+    assert shared.status_code == 200, shared.text
+    accessed = await auth_client.post(f"/v1/scheduled-tasks/{task_id}/access", headers=_headers())
+    assert accessed.status_code == 200, accessed.text
+
+    detail = await auth_client.get(
+        f"/v1/scheduled-tasks/{task_id}", headers=_headers("bob@example.com")
+    )
+    shared_page = await auth_client.get(
+        "/v1/scheduled-tasks/shared", headers=_headers("bob@example.com")
+    )
+    assert detail.status_code == 200, detail.text
+    assert shared_page.status_code == 200, shared_page.text
+    viewer_access = await auth_client.post(
+        f"/v1/scheduled-tasks/{task_id}/access", headers=_headers("bob@example.com")
+    )
+    assert viewer_access.status_code == 404
+    assert "last_accessed_at" not in detail.json()
+    assert "last_accessed_at" not in shared_page.json()["scheduled_tasks"][0]
 
 
 def _task_grantees(db_uri: str, task_id: str) -> list[str]:

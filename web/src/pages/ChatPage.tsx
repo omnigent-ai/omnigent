@@ -577,6 +577,9 @@ export function ChatPage() {
   // other session's update.
   const conversationsLoaded = useLoadedConversationsSelector((loaded) => loaded.rows !== undefined);
   const sessionRow = useLoadedConversation(sessionConvId);
+  // The open session's own snapshot (already fetched for this page) covers a run session the
+  // sidebar hasn't loaded, so its view is still marked read and recorded.
+  const { session: activeSession, isLoading: sessionLoading } = useSession(sessionConvId ?? null);
 
   // Clear the "unseen messages" sidebar dot for the conversation the
   // user is currently viewing. Re-fires when conversations refresh
@@ -590,7 +593,10 @@ export function ChatPage() {
   const spaceCoversChat = useSpaceRailRequest((state) =>
     spaceCoversConversation(state, sessionConvId, urlSpace),
   );
-  useMarkConversationSeen(spaceCoversChat ? undefined : sessionConvId, sessionRow?.updated_at);
+  useMarkConversationSeen(
+    spaceCoversChat ? undefined : sessionConvId,
+    sessionRow?.updated_at ?? activeSession?.updatedAt ?? undefined,
+  );
 
   // Sync the store's active conversation to the URL. Single source of
   // truth: URL is what's "current"; store mirrors it. The effect is
@@ -773,7 +779,6 @@ export function ChatPage() {
   // Must be declared BEFORE the early-return guards below — otherwise
   // the hook is skipped on renders that hit the loading/error branches,
   // tripping React's "rendered fewer hooks than expected".
-  const { session: activeSession, isLoading: sessionLoading } = useSession(sessionConvId ?? null);
   useReportConversationShown({
     conversationId: sessionConvId,
     loadedSessionId: activeSession?.id,

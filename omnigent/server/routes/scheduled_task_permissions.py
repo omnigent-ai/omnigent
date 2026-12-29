@@ -68,6 +68,8 @@ from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
+AUTOMATION_ACCESS_THROTTLE_SECONDS = 3600
+
 # Fields that decide where an automation's runs happen, and so what its grantees see.
 _TARGET_FIELDS = ("session_id", "host_id", "workspace", "execution_target")
 # Why an automation its store cannot keep grants for can't be shared; the web app says the same.

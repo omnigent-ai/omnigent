@@ -1,7 +1,9 @@
 import type * as UseUnseenConversationsModule from "./useUnseenConversations";
 
 import { act, cleanup, renderHook } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 
 // `authenticatedFetch` is mocked so we can assert the read-state PUT
 // round-trips without a server (the read path is the conversation list, fed
@@ -35,7 +37,7 @@ async function reloadKeepingStorage(): Promise<Mod> {
 }
 
 /** The body of the most recent PUT, or undefined if none. */
-function lastPutBody(): { last_seen: number; unread: boolean } | undefined {
+function lastPutBody(): { last_seen: number; unread: boolean; viewed?: boolean } | undefined {
   for (let i = authFetch.mock.calls.length - 1; i >= 0; i--) {
     const [, init] = authFetch.mock.calls[i] as [string, { method?: string; body?: string }];
     if (init?.method === "PUT" && init.body) return JSON.parse(init.body);
@@ -56,6 +58,36 @@ async function settlePuts(): Promise<void> {
 
 function setWindowFocused(focused: boolean): void {
   vi.spyOn(document, "hasFocus").mockReturnValue(focused);
+}
+
+type InfoValue = ServerInfo | "loading";
+const FLAG_ON: ServerInfo = {
+  ...FALLBACK_SERVER_INFO,
+  features: { automation_stale_tips: true },
+};
+
+/**
+ * A provider for the freshly imported module's context, since `loadFresh` re-imports the
+ * module and its `CapabilitiesContext` along with it.
+ */
+async function capabilitiesWrapper(getInfo: () => InfoValue) {
+  const caps = await import("@/lib/CapabilitiesContext");
+  return function Wrapper({ children }: { children: ReactNode }) {
+    const props: Parameters<typeof caps.CapabilitiesProvider>[0] = { info: getInfo(), children };
+    return createElement(caps.CapabilitiesProvider, props);
+  };
+}
+
+/** Settles queued PUTs under fake timers, where `settlePuts`'s setTimeout never fires. */
+async function flushWithFakeTimers(): Promise<void> {
+  await vi.advanceTimersByTimeAsync(0);
+}
+
+/** Every PUT body sent so far, oldest first. */
+function allPutBodies(): { last_seen: number; unread: boolean; viewed?: boolean }[] {
+  return authFetch.mock.calls
+    .filter(([, init]) => (init as { method?: string })?.method === "PUT")
+    .map(([, init]) => JSON.parse((init as { body: string }).body));
 }
 
 afterEach(() => {
@@ -914,6 +946,268 @@ describe("cross-device read-state (server revisions)", () => {
     expect(putCount()).toBe(2);
     expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
     expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+  });
+});
+
+describe("viewed read-state", () => {
+  /** Holds each PUT open until the test resolves it, rejecting it when aborted. */
+  function holdPuts(): ((response: Response) => void)[] {
+    const resolvers: ((response: Response) => void)[] = [];
+    authFetch.mockImplementation(
+      (_url, init: RequestInit) =>
+        new Promise((resolve, reject) => {
+          resolvers.push(resolve);
+          init.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        }),
+    );
+    return resolvers;
+  }
+
+  it("does not send viewed when the list refreshes updatedAt while the session stays open", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([]);
+    setWindowFocused(true);
+
+    const view = renderHook(({ updatedAt }) => mod.useMarkConversationSeen("conv-1", updatedAt), {
+      initialProps: { updatedAt: 4_000 },
+      wrapper: await capabilitiesWrapper(() => FLAG_ON),
+    });
+    await settlePuts();
+    expect(lastPutBody()).toMatchObject({ viewed: true });
+    view.rerender({ updatedAt: 7_000 });
+    await settlePuts();
+
+    // The refresh may or may not PUT (the baseline can already be current), but
+    // only the mount's PUT is a view.
+    const bodies = authFetch.mock.calls
+      .map(([, init]) => (init as { body?: string })?.body)
+      .filter((body): body is string => typeof body === "string")
+      .map((body) => JSON.parse(body) as { viewed?: boolean });
+    expect(bodies.filter((body) => body.viewed === true)).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({ viewed: true });
+  });
+
+  it("never sends viewed for mark-unread, mark-read, or a plain mark", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000, viewer_read_state_revision: 1 }]);
+    mod.markConversationUnread("conv-1", 5_000);
+    await settlePuts();
+    expect(lastPutBody()).not.toHaveProperty("viewed");
+
+    mod.markConversationRead("conv-1", 6_000);
+    await settlePuts();
+    expect(lastPutBody()).not.toHaveProperty("viewed");
+
+    mod.markConversationSeen("conv-1", 7_000);
+    await settlePuts();
+    expect(lastPutBody()).not.toHaveProperty("viewed");
+  });
+
+  it("keeps a pending view when an aborted in-flight PUT is resent with a later write", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000, viewer_read_state_revision: 1 }]);
+    setWindowFocused(true);
+    const resolvers = holdPuts();
+
+    renderHook(() => mod.useMarkConversationSeen("conv-1", 4_000), {
+      wrapper: await capabilitiesWrapper(() => FLAG_ON),
+    });
+    expect(putCount()).toBe(1);
+    expect(lastPutBody()).toMatchObject({ viewed: true });
+
+    // Mark unread aborts the in-flight view PUT; the resend must still carry the view.
+    mod.markConversationUnread("conv-1", 4_000);
+    await settlePuts();
+    expect(putCount()).toBe(2);
+    expect(lastPutBody()).toMatchObject({ unread: true, viewed: true });
+
+    resolvers[1](new Response(null, { status: 204 }));
+    await settlePuts();
+  });
+
+  it("does not drop a queued view when a later non-viewed write coalesces into the same PUT", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000, viewer_read_state_revision: 1 }]);
+    setWindowFocused(true);
+    const resolvers = holdPuts();
+
+    renderHook(() => mod.useMarkConversationSeen("conv-1", 4_000), {
+      wrapper: await capabilitiesWrapper(() => FLAG_ON),
+    });
+    mod.markConversationUnread("conv-1", 4_000);
+    mod.markConversationRead("conv-1", 6_000);
+    await settlePuts();
+
+    expect(putCount()).toBe(2);
+    expect(lastPutBody()).toMatchObject({ unread: false, viewed: true });
+
+    resolvers[1](new Response(null, { status: 204 }));
+    await settlePuts();
+  });
+
+  it("does not record a view for a session the user marked unread and has not reopened", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000, viewer_read_state_revision: 1 }]);
+    setWindowFocused(true);
+    mod.markConversationUnread("conv-1", 4_000);
+    await settlePuts();
+    authFetch.mockClear();
+
+    mod.markConversationSeen("conv-1", 9_000, { viewed: true });
+    await settlePuts();
+
+    expect(putCount()).toBe(0);
+  });
+});
+
+describe("viewed read-state on a mixed fleet and a moving clock", () => {
+  it("retries a viewed PUT once without the key when an older replica rejects it with 422", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000, viewer_read_state_revision: 1 }]);
+    authFetch.mockResolvedValueOnce(new Response(null, { status: 422 })).mockResolvedValueOnce(
+      new Response(null, {
+        status: 204,
+        headers: { "X-Omnigent-Read-State-Revision": "20" },
+      }),
+    );
+
+    mod.markConversationSeen("conv-1", 5_000, { viewed: true });
+    await settlePuts();
+
+    const bodies = allPutBodies();
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toMatchObject({ viewed: true });
+    expect(bodies[1]).toEqual({ last_seen: 5_000, unread: false });
+    expect(bodies[1]).not.toHaveProperty("viewed");
+    // The retry's revision is the one applied and persisted.
+    const stored = JSON.parse(localStorage.getItem("omnigent.readState.v1") ?? "{}");
+    expect(stored.revisions).toEqual({ "conv-1": 20 });
+  });
+
+  it("does not retry a viewed PUT rejected for another reason", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000, viewer_read_state_revision: 1 }]);
+    authFetch.mockResolvedValueOnce(new Response(null, { status: 500 }));
+
+    mod.markConversationSeen("conv-1", 5_000, { viewed: true });
+    await settlePuts();
+
+    expect(allPutBodies()).toHaveLength(1);
+  });
+
+  it("keeps the view throttle when the wall clock advances between refocuses", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([]);
+    setWindowFocused(true);
+    vi.useFakeTimers({ now: 5_000_000 });
+
+    renderHook(() => mod.useMarkConversationSeen("conv-1", 4_000), {
+      wrapper: await capabilitiesWrapper(() => FLAG_ON),
+    });
+    await flushWithFakeTimers();
+    expect(allPutBodies()).toEqual([expect.objectContaining({ viewed: true })]);
+
+    // Five seconds later the baseline moves past the stored one, but the view is still throttled.
+    vi.advanceTimersByTime(5_000);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await flushWithFakeTimers();
+    expect(allPutBodies()).toHaveLength(2);
+    expect(allPutBodies()[1]).toEqual({ last_seen: 5_005, unread: false });
+    expect(allPutBodies()[1]).not.toHaveProperty("viewed");
+
+    // Past the hour, the next refocus records the view again.
+    vi.advanceTimersByTime(3_600_000);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await flushWithFakeTimers();
+    expect(allPutBodies()).toHaveLength(3);
+    expect(lastPutBody()).toMatchObject({ viewed: true });
+  });
+});
+
+describe("viewed read-state gated by automation_stale_tips", () => {
+  it("never sends viewed, and sends no extra focus PUT, while the flag is off", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([]);
+    setWindowFocused(true);
+    vi.useFakeTimers({ now: 5_000_000 });
+
+    renderHook(() => mod.useMarkConversationSeen("conv-1", 4_000), {
+      wrapper: await capabilitiesWrapper(() => FALLBACK_SERVER_INFO),
+    });
+    await flushWithFakeTimers();
+    const afterMount = putCount();
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await flushWithFakeTimers();
+
+    expect(putCount()).toBe(afterMount);
+    expect(allPutBodies().every((body) => !("viewed" in body))).toBe(true);
+  });
+
+  it("throttles repeat views of an already-read session to one PUT per hour", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([]);
+    setWindowFocused(true);
+    vi.useFakeTimers({ now: 5_000_000 });
+
+    renderHook(() => mod.useMarkConversationSeen("conv-1", 4_000), {
+      wrapper: await capabilitiesWrapper(() => FLAG_ON),
+    });
+    await flushWithFakeTimers();
+    expect(allPutBodies()).toEqual([expect.objectContaining({ viewed: true })]);
+
+    // Alt-tabbing back to the already-read session within the hour sends nothing new.
+    for (let i = 0; i < 3; i++) {
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+    }
+    await flushWithFakeTimers();
+    expect(putCount()).toBe(1);
+
+    // Once the window has passed, the next view is recorded again.
+    vi.advanceTimersByTime(3_601_000);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await flushWithFakeTimers();
+    expect(putCount()).toBe(2);
+    expect(lastPutBody()).toMatchObject({ viewed: true });
+  });
+
+  it("records the focused view once when the flag settles after the session opened", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([]);
+    setWindowFocused(true);
+    vi.useFakeTimers({ now: 5_000_000 });
+    let info: InfoValue = "loading";
+
+    const view = renderHook(() => mod.useMarkConversationSeen("conv-1", 4_000), {
+      wrapper: await capabilitiesWrapper(() => info),
+    });
+    await flushWithFakeTimers();
+    expect(allPutBodies().some((body) => "viewed" in body)).toBe(false);
+
+    info = FLAG_ON;
+    view.rerender();
+    await flushWithFakeTimers();
+    expect(allPutBodies().filter((body) => body.viewed === true)).toHaveLength(1);
+
+    view.rerender();
+    await flushWithFakeTimers();
+    expect(allPutBodies().filter((body) => body.viewed === true)).toHaveLength(1);
   });
 });
 

@@ -165,6 +165,8 @@ class ScheduledTask:
         occurrences. Defaults to ``"active"``.
     :param last_run_at: Unix epoch seconds of the most recent firing, or
         ``None`` if it has never fired.
+    :param last_accessed_at: Unix epoch seconds of the most recent human access
+        recorded for stale-automation tips, or ``None`` if never recorded.
     :param last_run_conversation_id: Conversation used by the most recent
         firing, or ``None``.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
@@ -207,6 +209,7 @@ class ScheduledTask:
     host_id: str | None = None
     state: str = "active"
     last_run_at: int | None = None
+    last_accessed_at: int | None = field(default=None, compare=False)
     last_run_conversation_id: str | None = None
     updated_at: int | None = None
     account_generation: str | None = None

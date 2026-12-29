@@ -67,6 +67,7 @@ class Feature(StrEnum):
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
+    AUTOMATION_STALE_TIPS = "automation_stale_tips"
     AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     SESSION_TIMERS = "session_timers"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
@@ -385,6 +386,20 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_STALE_TIPS,
+        description=(
+            "Read live on each request. When enabled, expose last_accessed_at to owners, record "
+            "human automation access at most once per hour with an atomic primary-key update, "
+            "and reject POST /v1/scheduled-tasks/{id}/access with 404 while off. Default off "
+            "adds no SQL mentioning last_accessed_at and is safe in a mixed fleet once schema "
+            "revision f572ab8c91de is applied"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
+        frontend_visible=True,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.AUTOMATION_RANDOM_MINUTE,

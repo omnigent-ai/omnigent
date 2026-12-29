@@ -22,6 +22,8 @@ import {
   subscribeHoldNotificationsForBackgroundWork,
 } from "@/lib/backgroundWorkNotifications";
 import { withHostBackgroundTask } from "@/lib/host";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { showActionFailed } from "@/lib/actionFailedToast";
 import { authenticatedFetch } from "@/lib/identity";
 
@@ -55,7 +57,16 @@ let appliedRevision: LastSeenMap = {};
 const pendingWrites = new Map<string, AbortController>();
 // Conversations changed again while their PUT was in flight, with the action to
 // name if the resend fails; resent once the PUT settles.
-const queuedWrites = new Map<string, string | undefined>();
+interface QueuedWrite {
+  failedAction: string | undefined;
+  // Whether the resend carries `viewed: true`. Sticky: a later write without it
+  // never drops a pending view.
+  viewed: boolean;
+}
+const queuedWrites = new Map<string, QueuedWrite>();
+// Whether the in-flight PUT for each conversation carries `viewed: true`, so an
+// abort can hand that bit to the queued resend.
+const inFlightViewed = new Map<string, boolean>();
 // The highest-revision list value deferred per conversation, replayed once its PUTs settle.
 const deferredSeeds = new Map<string, ReadStateSeed>();
 
@@ -115,6 +126,12 @@ function persistToStorage(): void {
 
 hydrateFromStorage();
 
+// Repeat views of an already-read session send at most one `viewed` PUT per window,
+// so switching back and forth doesn't flood the server.
+const VIEWED_PUT_THROTTLE_SECONDS = 3600;
+// Last `viewed` PUT per conversation, in epoch seconds. In memory only.
+const lastViewedPutAt = new Map<string, number>();
+
 // Sessions already seeded from the list. Only the first seed max-merges a
 // server value that has no revision; later list values apply only when their
 // revision is newer, so a stale poll can't clobber a local optimistic write.
@@ -136,30 +153,45 @@ export function nowSeconds(): number {
 /**
  * Pushes one conversation's read-state, one PUT at a time so the server gets
  * this tab's writes in order. Fire-and-forget: a failed PUT keeps the local
- * mirror until a newer server value arrives.
+ * mirror until a newer server value arrives. `viewed` marks a genuine focused
+ * view of the session, which the server records as the automation's access.
  */
-async function syncReadState(conversationId: string, failedAction?: string): Promise<void> {
+async function syncReadState(
+  conversationId: string,
+  failedAction?: string,
+  viewed = false,
+): Promise<void> {
   if (lastSeenMap[conversationId] === undefined) return;
   const inFlight = pendingWrites.get(conversationId);
   if (inFlight) {
     // A rate-limited PUT retries its own body, so stop it; the latest state goes out next.
-    queuedWrites.set(conversationId, failedAction);
+    // Aborting the in-flight PUT drops its `viewed` bit, so carry it into the resend.
+    const previous = queuedWrites.get(conversationId);
+    queuedWrites.set(conversationId, {
+      failedAction,
+      viewed: viewed || previous?.viewed === true || inFlightViewed.get(conversationId) === true,
+    });
     inFlight.abort();
     return;
   }
   let action = failedAction;
+  let sendViewed = viewed;
   for (;;) {
     const sync = new AbortController();
     pendingWrites.set(conversationId, sync);
+    inFlightViewed.set(conversationId, sendViewed);
     // oxlint-disable-next-line no-await-in-loop
-    await putReadState(conversationId, sync.signal, action);
+    await putReadState(conversationId, sync.signal, action, sendViewed);
     // Only resetReadStateForTests replaces this tab's entry while its PUT is out.
     if (pendingWrites.get(conversationId) !== sync) return;
-    if (!queuedWrites.has(conversationId)) break;
-    action = queuedWrites.get(conversationId);
+    const next = queuedWrites.get(conversationId);
+    if (next === undefined) break;
     queuedWrites.delete(conversationId);
+    action = next.failedAction;
+    sendViewed = next.viewed;
   }
   pendingWrites.delete(conversationId);
+  inFlightViewed.delete(conversationId);
   const deferred = deferredSeeds.get(conversationId);
   deferredSeeds.delete(conversationId);
   if (deferred) seedReadState([deferred]);
@@ -170,22 +202,26 @@ async function putReadState(
   conversationId: string,
   signal: AbortSignal,
   failedAction: string | undefined,
+  viewed: boolean,
 ): Promise<void> {
+  const send = (withViewed: boolean) =>
+    authenticatedFetch(`/v1/sessions/${encodeURIComponent(conversationId)}/read-state`, {
+      method: "PUT",
+      retryRateLimited: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        last_seen: lastSeenMap[conversationId],
+        unread: explicitlyUnread.has(conversationId),
+        ...(withViewed ? { viewed: true } : {}),
+      }),
+      signal,
+    });
   let response: Response;
   try {
-    response = await authenticatedFetch(
-      `/v1/sessions/${encodeURIComponent(conversationId)}/read-state`,
-      {
-        method: "PUT",
-        retryRateLimited: true,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          last_seen: lastSeenMap[conversationId],
-          unread: explicitlyUnread.has(conversationId),
-        }),
-        signal,
-      },
-    );
+    response = await send(viewed);
+    // A replica on an older release rejects the `viewed` key (422). Retry once without it,
+    // so the ordinary read-state write still lands on a mixed fleet.
+    if (viewed && response.status === 422 && !signal.aborted) response = await send(false);
     if (!response.ok) {
       if (failedAction && !signal.aborted) showActionFailed(failedAction, response);
       return;
@@ -346,7 +382,9 @@ export function resetReadStateForTests(): void {
   appliedRevision = {};
   pendingWrites.clear();
   queuedWrites.clear();
+  lastViewedPutAt.clear();
   deferredSeeds.clear();
+  inFlightViewed.clear();
   seeded.clear();
   hydrated = false;
   conversationOpenedByNavigation = undefined;
@@ -389,7 +427,11 @@ export function isExplicitlyUnread(conversationId: string): boolean {
 // rename, which would otherwise flag the conversation unseen because
 // the server's new updated_at can land slightly past the client's
 // nowSeconds() under clock skew.
-export function markConversationSeen(conversationId: string, atSeconds?: number): void {
+export function markConversationSeen(
+  conversationId: string,
+  atSeconds?: number,
+  options: { viewed?: boolean } = {},
+): void {
   // A conversation the user explicitly marked unread stays unread until they
   // reopen it (which clears the override first). This guards every caller —
   // the automatic active-view marks and the self-action anchors
@@ -401,11 +443,25 @@ export function markConversationSeen(conversationId: string, atSeconds?: number)
   if (!hydrated) return;
   const baseline = atSeconds ?? nowSeconds();
   const stored = lastSeenMap[conversationId];
-  if (stored !== undefined && stored >= baseline) return;
+  // Decided on the wall clock before the baseline check: a refocus a few seconds later
+  // moves `baseline` past `stored`, and must not re-send `viewed` for every focus.
+  const nowSec = nowSeconds();
+  const last = lastViewedPutAt.get(conversationId);
+  const sendViewed =
+    options.viewed === true && (last === undefined || nowSec - last >= VIEWED_PUT_THROTTLE_SECONDS);
+  if (stored !== undefined && stored >= baseline) {
+    // Already read: only a view outside the throttle window records the access.
+    if (sendViewed) {
+      lastViewedPutAt.set(conversationId, nowSec);
+      void syncReadState(conversationId, undefined, true);
+    }
+    return;
+  }
+  if (sendViewed) lastViewedPutAt.set(conversationId, nowSec);
   lastSeenMap[conversationId] = baseline;
   persistToStorage();
   notifySubscribers();
-  void syncReadState(conversationId);
+  void syncReadState(conversationId, undefined, sendViewed);
 }
 
 /**
@@ -587,6 +643,10 @@ export function useMarkConversationSeen(
   conversationId: string | undefined,
   updatedAt: number | undefined,
 ): void {
+  const hasUpdatedAt = updatedAt !== undefined;
+  // The server rejects `viewed` (422) when it doesn't track access, so only send it when the
+  // feature is on. Without the flag, a focus mark is the plain mark it always was.
+  const trackViewed = isFeatureEnabled(useServerInfo(), "automation_stale_tips");
   // Opening a thread is reading it, so clear any explicit-unread
   // override before the mark-seen below runs (and runs first, so
   // markConversationSeen isn't no-op'd by a stale override). Keyed on
@@ -607,24 +667,48 @@ export function useMarkConversationSeen(
     clearUnreadOverride(conversationId);
   }, [conversationId]);
 
+  // Opening or switching to a session is a genuine view. Only this first mark
+  // sends `viewed`: a poll bumping `updatedAt` is not the user looking at it.
+  // Runs once the list has given us `updatedAt` so the baseline is accurate.
+  const viewedUpdatedAt = useRef(updatedAt);
+  useLayoutEffect(() => {
+    viewedUpdatedAt.current = updatedAt;
+  }, [updatedAt]);
+  useEffect(() => {
+    const viewedAt = viewedUpdatedAt.current;
+    if (!trackViewed || !conversationId || viewedAt === undefined) return;
+    if (windowHasFocus()) {
+      markConversationSeen(conversationId, Math.max(nowSeconds(), viewedAt), { viewed: true });
+    }
+  }, [conversationId, hasUpdatedAt, trackViewed]);
+
   useEffect(() => {
     if (!conversationId || updatedAt === undefined) return;
+    // Anchor at or above the updated_at being viewed: a server clock that
+    // leads the client must not leave a just-read turn reading as unseen
+    // (updated_at > client wall clock). Wall clock still wins when it's
+    // ahead, capturing an update the poll hasn't picked up yet.
     const markIfFocused = () => {
-      // Anchor at or above the updated_at being viewed: a server clock that
-      // leads the client must not leave a just-read turn reading as unseen
-      // (updated_at > client wall clock). Wall clock still wins when it's
-      // ahead, capturing an update the poll hasn't picked up yet.
       if (windowHasFocus()) markConversationSeen(conversationId, Math.max(nowSeconds(), updatedAt));
     };
     markIfFocused();
-    const markOnFocus = withHostBackgroundTask("focus_refresh", markIfFocused);
-    window.addEventListener("focus", markOnFocus);
+    // Regaining focus while the session is displayed is a genuine view.
+    const markViewedOnFocus = withHostBackgroundTask("focus_refresh", () => {
+      if (windowHasFocus()) {
+        markConversationSeen(
+          conversationId,
+          Math.max(nowSeconds(), updatedAt),
+          trackViewed ? { viewed: true } : {},
+        );
+      }
+    });
+    window.addEventListener("focus", markViewedOnFocus);
     return () => {
-      window.removeEventListener("focus", markOnFocus);
+      window.removeEventListener("focus", markViewedOnFocus);
       // Navigation away normally happens via user interaction (focused);
       // an unmount in a blurred window (e.g. the session deleted from
       // another client) must not silently mark the thread read.
       markIfFocused();
     };
-  }, [conversationId, updatedAt]);
+  }, [conversationId, updatedAt, trackViewed]);
 }

@@ -97,6 +97,7 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.routes._sessions.orchestration import _list_status_with_starting
 from omnigent.server.routes.scheduled_task_permissions import (
+    AUTOMATION_ACCESS_THROTTLE_SECONDS,
     ScheduledTaskViewerRole,
     agent_shared_target_guard,
     display_names_or_ids,
@@ -630,6 +631,12 @@ def _require_overlap_mode_support(request: Request, overlap_mode: str) -> None:
         )
 
 
+def _stale_tips_enabled(request: Request) -> bool:
+    """Resolve the stale-automation rollout live for this request."""
+    flags = getattr(request.app.state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.AUTOMATION_STALE_TIPS)
+
+
 def policies_supported(request: Request) -> bool:
     """Whether tasks may save policies.
 
@@ -701,6 +708,7 @@ def _to_response(
     viewer_role: ScheduledTaskViewerRole = "owner",
     owner_display_name: str | None = None,
     managed_by: dict[str, Any] | None = None,
+    include_last_accessed: bool = False,
 ) -> dict[str, Any]:
     """Serialize a :class:`ScheduledTask` to a JSON-safe dict.
 
@@ -720,9 +728,10 @@ def _to_response(
     :param viewer_role: ``"owner"``, or ``"viewer"`` for someone it is shared with,
         who may only read it.
     :param owner_display_name: The owner's name for a viewer; ``None`` for the owner.
+    :param include_last_accessed: Include the timestamp only for an opted-in owner response.
     """
     workflow_id, workflow_details = _task_workflow(task)
-    return {
+    response = {
         "managed_by": managed_by,
         "id": task.id,
         "name": task.name,
@@ -774,6 +783,9 @@ def _to_response(
         "owner_display_name": owner_display_name,
         "shareable": shareable,
     }
+    if include_last_accessed:
+        response["last_accessed_at"] = task.last_accessed_at
+    return response
 
 
 # Bounds each run's free-text failure detail in run lists; the session transcript
@@ -1459,13 +1471,19 @@ def create_scheduled_tasks_router(
             agent_for_user, agent_store, artifact_store, agent, owner_id
         )
 
-    def _require_owned(scheduled_task_id: str, owner: str | None) -> ScheduledTask:
+    def _require_owned(
+        scheduled_task_id: str, owner: str | None, *, include_last_accessed: bool = False
+    ) -> ScheduledTask:
         """Load a task the caller owns, or raise 404.
 
         A task owned by someone else 404s (not 403) so tasks aren't
         enumerable across users.
         """
-        task = store.get(scheduled_task_id)
+        task = (
+            store.get(scheduled_task_id, include_last_accessed=True)
+            if include_last_accessed
+            else store.get(scheduled_task_id)
+        )
         # Proactive tasks are framework-owned and never shown to their owner.
         if task is None or is_proactive_task(task) or not owns_scheduled_task(task, owner):
             raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
@@ -1485,7 +1503,7 @@ def create_scheduled_tasks_router(
             )
 
     async def _require_readable(
-        request: Request, scheduled_task_id: str
+        request: Request, scheduled_task_id: str, *, include_last_accessed: bool = False
     ) -> tuple[ScheduledTask, ScheduledTaskViewerRole]:
         """Load a task its owner or a recipient may read, or raise ``_require_owned``'s 404.
 
@@ -1493,7 +1511,11 @@ def create_scheduled_tasks_router(
         """
         owner = _owner(request)
         caller_id = None if owner == RESERVED_USER_LOCAL else owner
-        task = await asyncio.to_thread(store.get, scheduled_task_id)
+        task = (
+            await asyncio.to_thread(store.get, scheduled_task_id, include_last_accessed=True)
+            if include_last_accessed
+            else await asyncio.to_thread(store.get, scheduled_task_id)
+        )
         # Proactive tasks stay hidden here too, as in ``_require_owned``.
         role = (
             await asyncio.to_thread(
@@ -2628,6 +2650,7 @@ def create_scheduled_tasks_router(
                 shareable=scheduled_task_shareable(permission_store, task.id),
                 hide_trigger_rrule=_hides_trigger_rrule(request),
                 next_run_at=_next_run_at(task, request),
+                include_last_accessed=_stale_tips_enabled(request),
             )
         finally:
             if registration is not None:
@@ -2682,6 +2705,7 @@ def create_scheduled_tasks_router(
         a normal run is handled event-driven (the ``_publish_status`` hook), not
         here.
         """
+        stale_tips_on = _stale_tips_enabled(request)
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         cursor = _timestamp_cursor(after, "Invalid scheduled tasks cursor")
@@ -2697,6 +2721,7 @@ def create_scheduled_tasks_router(
                 after=cursor,
                 limit=page_size,
                 kinds=None if kind == "all" else ("automation",),
+                include_last_accessed=stale_tips_on,
             )
             tasks.extend(
                 t
@@ -2723,6 +2748,7 @@ def create_scheduled_tasks_router(
                         hide_trigger_rrule=hide_trigger_rrule,
                         last_run=latest_runs.get(t.id),
                         next_run_at=_next_run_at(t, request),
+                        include_last_accessed=stale_tips_on,
                     )
                     for t in tasks
                 ],
@@ -2890,7 +2916,10 @@ def create_scheduled_tasks_router(
         Anyone else gets 404. ``viewer_role`` says which, and a recipient also gets the
         owner's ``owner_display_name``.
         """
-        task, role = await _require_readable(request, scheduled_task_id)
+        stale_tips_on = _stale_tips_enabled(request)
+        task, role = await _require_readable(
+            request, scheduled_task_id, include_last_accessed=stale_tips_on
+        )
         stale = await asyncio.to_thread(store.list_stale_running_runs_for_tasks, [task.id])
         await asyncio.to_thread(force_fail_stale_runs, store, stale)
         latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, [task.id])
@@ -2908,7 +2937,48 @@ def create_scheduled_tasks_router(
             managed_by=(await asyncio.to_thread(request_managed_tasks, request, [task])).get(
                 task.id
             ),
+            include_last_accessed=stale_tips_on and role == "owner",
         )
+
+    @router.post("/scheduled-tasks/{scheduled_task_id}/access")
+    async def record_scheduled_task_access(
+        request: Request,
+        scheduled_task_id: str,
+    ) -> dict[str, int | None]:
+        """Record an owner's explicit human access to an automation."""
+        if not _stale_tips_enabled(request):
+            raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
+        if request_from_agent(request):
+            raise OmnigentError("Agents cannot record automation access", code=ErrorCode.FORBIDDEN)
+        owner = _owner(request)
+        owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        task = await asyncio.to_thread(
+            _require_owned,
+            scheduled_task_id,
+            owner_id,
+            include_last_accessed=True,
+        )
+        if task.state == "deleted" or task.kind != "automation":
+            raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
+        now = int(time.time())
+        if (
+            task.last_accessed_at is not None
+            and now - task.last_accessed_at < AUTOMATION_ACCESS_THROTTLE_SECONDS
+        ):
+            return {"last_accessed_at": task.last_accessed_at}
+        recorded_at = await asyncio.to_thread(
+            store.record_access,
+            task.id,
+            accessed_at=now,
+            min_interval_seconds=AUTOMATION_ACCESS_THROTTLE_SECONDS,
+            owner_user_id=owner_id,
+            check_owner=True,
+            generation=account_generation(owner_id or RESERVED_USER_LOCAL),
+            check_generation=current_account_user() is not None,
+        )
+        return {
+            "last_accessed_at": (recorded_at if recorded_at is not None else task.last_accessed_at)
+        }
 
     @router.get("/scheduled-tasks/{scheduled_task_id}/runs")
     async def list_scheduled_task_runs(
@@ -3250,6 +3320,32 @@ def create_scheduled_tasks_router(
         restricted = await require_automation_scope(request, task.session_id, task.project_id)
         await asyncio.to_thread(manager_mutation_guard, request, task, "run")
         authorized_session = task.session_id if restricted else None
+
+        async def record_human_run_access() -> None:
+            if (
+                not _stale_tips_enabled(request)
+                or request_from_agent(request)
+                or task.kind != "automation"
+            ):
+                return
+            try:
+                await asyncio.to_thread(
+                    store.record_access,
+                    task.id,
+                    accessed_at=int(time.time()),
+                    min_interval_seconds=AUTOMATION_ACCESS_THROTTLE_SECONDS,
+                    owner_user_id=owner_id,
+                    check_owner=True,
+                    generation=account_generation(owner_id or RESERVED_USER_LOCAL),
+                    check_generation=current_account_user() is not None,
+                )
+            except Exception:
+                _logger.warning(
+                    "could not record automation access after Run now for task %s",
+                    task.id,
+                    exc_info=True,
+                )
+
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
             scheduler = _scheduler(request)
             if scheduler is None:
@@ -3264,6 +3360,7 @@ def create_scheduled_tasks_router(
             )
             if run is None:
                 raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
+            await record_human_run_access()
             return {"triggered": True, "id": task.id, "run_id": run.id}
         run_now = getattr(request.app.state, "scheduled_task_run_now", None)
         if run_now is None:
@@ -3283,6 +3380,7 @@ def create_scheduled_tasks_router(
                 "a run for this scheduled task is already in flight",
                 code=ErrorCode.CONFLICT,
             )
+        await record_human_run_access()
         return {"triggered": True, "id": task.id}
 
     @router.patch("/scheduled-tasks/{scheduled_task_id}")
@@ -3310,6 +3408,7 @@ def create_scheduled_tasks_router(
         *,
         guarded: bool,
     ) -> dict[str, Any]:
+        stale_tips_on = _stale_tips_enabled(request)
         owner = _owner(request)
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
@@ -3323,7 +3422,12 @@ def create_scheduled_tasks_router(
             required=guarded,
         )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
-        stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
+        stored = await asyncio.to_thread(
+            _require_owned,
+            scheduled_task_id,
+            owner_id,
+            include_last_accessed=stale_tips_on,
+        )
         automation_scope_cache: dict[str, Any] = {}
         target_session_id = (
             body.session_id if "session_id" in body.model_fields_set else stored.session_id
@@ -3881,6 +3985,49 @@ def create_scheduled_tasks_router(
                 )
             if cancellation is not None:
                 raise cancellation
+            if stale_tips_on:
+                updated = replace(updated, last_accessed_at=stored.last_accessed_at)
+            if stale_tips_on and not request_from_agent(request) and updated.kind == "automation":
+                config_changed = any(
+                    name != "state"
+                    and hasattr(existing, name)
+                    and getattr(updated, name) != getattr(existing, name)
+                    for name in fields
+                )
+                if updated.state == "active" or config_changed:
+                    last_accessed_at = stored.last_accessed_at
+                    min_interval_seconds = (
+                        0
+                        if stored.state == "paused" and updated.state == "active"
+                        else AUTOMATION_ACCESS_THROTTLE_SECONDS
+                    )
+                    accessed_at = int(time.time())
+                    already_fresh = (
+                        min_interval_seconds > 0
+                        and stored.last_accessed_at is not None
+                        and accessed_at - stored.last_accessed_at < min_interval_seconds
+                    )
+                    if not already_fresh:
+                        try:
+                            recorded_at = await asyncio.to_thread(
+                                store.record_access,
+                                updated.id,
+                                accessed_at=accessed_at,
+                                min_interval_seconds=min_interval_seconds,
+                                owner_user_id=owner_id,
+                                check_owner=True,
+                                generation=account_generation(owner_id or RESERVED_USER_LOCAL),
+                                check_generation=current_account_user() is not None,
+                            )
+                            if recorded_at is not None:
+                                last_accessed_at = recorded_at
+                        except Exception:
+                            _logger.warning(
+                                "could not record automation access after PATCH for task %s",
+                                updated.id,
+                                exc_info=True,
+                            )
+                    updated = replace(updated, last_accessed_at=last_accessed_at)
             latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, [updated.id])
             return _to_response(
                 updated,
@@ -3888,6 +4035,7 @@ def create_scheduled_tasks_router(
                 hide_trigger_rrule=_hides_trigger_rrule(request),
                 last_run=latest_runs.get(updated.id),
                 next_run_at=_next_run_at(updated, request),
+                include_last_accessed=stale_tips_on,
             )
         finally:
             registration.release()

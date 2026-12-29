@@ -3605,10 +3605,12 @@ class ReadStatePutRequest(BaseModel):
         ``updated_at - 1`` so the row reads unseen.
     :param unread: Whether this session is explicitly flagged unread for
         the caller.
+    :param viewed: Whether the caller is viewing the session now; defaults to false.
     """
 
     last_seen: int
     unread: bool
+    viewed: bool = False
 
     model_config = ConfigDict(extra="forbid")
 

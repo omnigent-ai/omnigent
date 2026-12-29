@@ -17,6 +17,7 @@ import {
   deleteScheduledTask,
   getScheduledTask,
   getScheduledTaskRunStats,
+  recordScheduledTaskAccess,
   isRunStatsUnsupported,
   listScheduledTaskRunPullRequests,
   listScheduledTaskRuns,
@@ -199,6 +200,39 @@ describe("getScheduledTask", () => {
       ownerUserId: "alice",
       ownerDisplayName: "Alice",
     });
+  });
+});
+
+describe("last_accessed_at", () => {
+  it("keeps omitted, null, and a timestamp apart so an untracked task is never treated as never opened", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, last_accessed_at: null }));
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ ...TASK_WIRE, last_accessed_at: 1_700_500_000 }),
+    );
+    const omitted = await getScheduledTask("st_1");
+    const never = await getScheduledTask("st_1");
+    const opened = await getScheduledTask("st_1");
+    expect(omitted.lastAccessedAt).toBeUndefined();
+    expect(never.lastAccessedAt).toBeNull();
+    expect(opened.lastAccessedAt).toBe(1_700_500_000);
+  });
+
+  it("POSTs the access record for an encoded id and reads the server's timestamp", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ last_accessed_at: 1_700_600_000 }));
+    expect(await recordScheduledTaskAccess("st 1")).toEqual({ lastAccessedAt: 1_700_600_000 });
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/scheduled-tasks/st%201/access");
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST" });
+  });
+
+  it("throws the server's error when the caller is not the owner", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse(
+        { error: { code: "not_found", message: "Not found" } },
+        { ok: false, status: 404 },
+      ),
+    );
+    await expect(recordScheduledTaskAccess("st_1")).rejects.toMatchObject({ status: 404 });
   });
 });
 

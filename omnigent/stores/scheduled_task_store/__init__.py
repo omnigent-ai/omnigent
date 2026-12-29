@@ -308,13 +308,31 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
-    def get(self, scheduled_task_id: str) -> ScheduledTask | None:
+    def get(
+        self, scheduled_task_id: str, *, include_last_accessed: bool = False
+    ) -> ScheduledTask | None:
         """
         Return a scheduled task by id, or ``None`` if not found.
 
         :param scheduled_task_id: Opaque task identifier.
+        :param include_last_accessed: Opt in to reading the deferred access timestamp.
         :returns: The :class:`ScheduledTask` if found, else ``None``.
         """
+        ...
+
+    @abstractmethod
+    def record_access(
+        self,
+        scheduled_task_id: str,
+        *,
+        accessed_at: int,
+        min_interval_seconds: int = 3600,
+        owner_user_id: str | None = None,
+        check_owner: bool = False,
+        generation: str | None = None,
+        check_generation: bool = False,
+    ) -> int | None:
+        """Persist an automation access timestamp, or return ``None`` if skipped."""
         ...
 
     def get_many(self, scheduled_task_ids: builtins.list[str]) -> dict[str, ScheduledTask]:
@@ -356,10 +374,12 @@ class ScheduledTaskStore(ABC):
         after: tuple[int, str] | None = None,
         limit: int = 100,
         kinds: Collection[str] | None = None,
+        include_last_accessed: bool = False,
     ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None, int]:
         """Return live tasks, a raw-page cursor, and examined rows (including deleted).
 
         A full raw page may have a continuation even when no more rows remain.
+        ``include_last_accessed`` opts into reading its deferred timestamp.
         """
         ...
 
