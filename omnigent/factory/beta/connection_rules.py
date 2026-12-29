@@ -188,6 +188,9 @@ def _require_field_types(rule: ConnectionRule) -> None:
         raise ValueError("A connection rule field has an unexpected type")
 
 
+_WATCHER_FIELDS = ("manager_task_id", "manager_operation")
+
+
 class ConnectionRuleStore:
     """Store rule revisions without changing task state."""
 
@@ -230,7 +233,8 @@ class ConnectionRuleStore:
             rule.project_id,
             "connection_rule",
             rule.id,
-            lambda _current: stored,
+            # The watcher's steps write these without a revision; keep what they last wrote.
+            lambda current: {**stored, **{name: current.get(name) for name in _WATCHER_FIELDS}},
             matches=lambda current: (
                 current.get("v") == 1 and current.get("revision") == expected_revision
             ),

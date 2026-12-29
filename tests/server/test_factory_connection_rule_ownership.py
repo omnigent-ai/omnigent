@@ -34,7 +34,11 @@ from omnigent.factory.beta.slack_manager import (
     pending_manager_retirement,
     stop_deleted_project_managers,
 )
-from omnigent.factory.beta.store import BetaRevisionConflictError, SqlAlchemyBetaFactoryStore
+from omnigent.factory.beta.store import (
+    BetaRevisionConflictError,
+    SqlAlchemyBetaFactoryStore,
+    held_claim,
+)
 from omnigent.factory.beta.workers import run_sweep
 from omnigent.factory.managed_tasks import (
     MAX_MANAGED_LOOKUPS,
@@ -194,12 +198,20 @@ def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     assert beta.put_doc(project, "connection_rule", rule.id, saved.payload)
     with pytest.raises(BetaRevisionConflictError):
         store.put(rule, expected_revision=None)
+    # A start this read missed: the watcher's steps write without a revision, and a save keeps it.
+    newer, marker = _task(tasks).id, {"token": "example", "started_at": 1}
+    watcher = {"manager_task_id": newer, "manager_operation": marker}
+    assert beta.update_claim_metadata(
+        project, "connection_rule", rule.id, watcher, claim_kind=None
+    )
     changed = replace(rule, revision=2, desired_state="paused")
     assert store.put(changed, expected_revision=1)
+    changed = replace(changed, **watcher)
     document = beta.get_doc_after_gate(project, "connection_rule", rule.id)
     assert document is not None
     assert document.payload["manager_start_failure"] == failure
     assert document.payload["desired_state"] == "paused"
+    assert {name: document.payload[name] for name in watcher} == watcher
     assert document.payload["account_ref"]["scope"] == "example"
     assert "extra" not in document.payload["account_ref"]
     assert "extra" not in document.payload
@@ -352,18 +364,16 @@ def test_watcher_run_requires_active_current_ownership(
             if provider == "slack"
             else {"account_ref": ConnectionAccountRef("example", "other@example.test")}
         )
-        if provider == "slack":
+        if provider == "slack" or run_state in ("repair", "stale"):
+            # A watcher's own steps write its fields without a revision, for either kind.
             assert beta.update_claim_metadata(
-                project, kind, connection_id, changes, claim_kind="slack_channel"
+                project, kind, connection_id, changes, claim_kind=held_claim(kind)
             )
         else:
             store = ConnectionRuleStore(beta)
             rule = store.get(project, connection_id)
             assert rule is not None
             assert store.put(replace(rule, revision=2, **changes), expected_revision=1)
-            saved = store.get(project, connection_id)
-            assert saved is not None
-            assert saved.manager_operation == changes.get("manager_operation")
     if run_state == "opted-out":
         request.app.state.factory.settings.update(
             project, actor_user_id=None, changes={"enabled": False}

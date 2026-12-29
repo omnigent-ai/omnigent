@@ -92,7 +92,7 @@ OWNER_KEYS = READER_KEYS | {
     "revision",
     "account_user_id",
 }
-REPAIR = {"state": "needs_repair", "action": None, "reason": None}
+REPAIR = {"state": "needs_repair", "action": "repair_watcher", "reason": None}
 # Each chunk of sessions after the first reads its rows, labels and metadata again.
 LABEL_CHUNK_STATEMENTS = 3
 
@@ -276,7 +276,9 @@ async def test_each_role_gets_its_exact_view(rule_server: Any, user: str) -> Non
     response = await _get(rule_server, _url(project), user)
     assert response.status_code == 200, response.text
     page = response.json()
-    assert set(page) == {"object", "data", "next_cursor"}
+    assert set(page) == {"object", "data", "next_cursor", "live_providers"}
+    # The web offers new rules only for the providers this server starts.
+    assert page["live_providers"] == ["github"]
     assert page["object"] == "list" and page["next_cursor"] is None
     assert [item["id"] for item in page["data"]] == sorted(rule.id for rule in rules)
     for item in page["data"]:
@@ -628,7 +630,11 @@ def test_bounded_session_grants(connections: Any, db_uri: str) -> None:
             "usable",
             {"state": "lead_not_started", "action": "delivery_recovery", "reason": None},
         ),
-        ("jira", "usable", {**REPAIR, "reason": "This server can't run this Jira watcher."}),
+        (
+            "jira",
+            "usable",
+            {**REPAIR, "action": None, "reason": "This server can't run this Jira watcher."},
+        ),
     ],
 )
 async def test_route_health_states(

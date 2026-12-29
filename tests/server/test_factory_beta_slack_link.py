@@ -1631,7 +1631,10 @@ async def test_a_rule_watchers_fire_is_judged_against_its_rule(
         project_id=project,
         provider=provider,
         provider_instance="example",
-        source_scope={definition.source_name: "EXAMPLE"},
+        # Each a source its provider's first line names.
+        source_scope={
+            definition.source_name: "example/widgets" if provider == "github" else "EXAMPLE"
+        },
         scope_key="example",
         account_ref=ConnectionAccountRef("example", owner),
         events=list(definition.poll_instructions),

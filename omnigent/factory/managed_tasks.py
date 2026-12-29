@@ -58,8 +58,6 @@ class ConnectionProvider:
     owner_path: tuple[str, ...]
     #: The audit stream for its watcher's lifecycle, if it has one.
     audit_stream: str | None
-    #: Has a Repair route in Connections.
-    repairable: bool = False
     #: The MCP services its watcher's agent may load.
     mcp_services: tuple[str, ...] = ()
     #: Whether its replies can post as the Omnigent bot instead of the Lead's account.
@@ -139,7 +137,6 @@ PROVIDERS = {
             "created_manager_task_id",
             ("linked_by",),
             "slack_audit",
-            repairable=True,
             mcp_services=("slack",),
             bot_sender=True,
         ),
@@ -180,6 +177,8 @@ SLACK = PROVIDERS["slack"]
 RULE_PROVIDERS = tuple(
     source for source, provider in PROVIDERS.items() if provider.kind == "connection_rule"
 )
+#: The rule providers whose rules may be saved and started.
+LIVE_RULE_PROVIDERS = tuple(source for source in RULE_PROVIDERS if PROVIDERS[source].live)
 _logger = logging.getLogger(__name__)
 
 

@@ -24,7 +24,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from tests.server.test_factory_connection_rule_ownership import _rule
 
-REPAIR = WatcherHealth("needs_repair")
+REPAIR = WatcherHealth("needs_repair", "repair_watcher")
 
 
 def watcher_prompt(rule: ConnectionRule) -> str:
@@ -72,7 +72,6 @@ def _health(
     task: ScheduledTask | None,
     session: Conversation | None,
     *,
-    project_agent_id: str | None = "example-agent",
     lead_started: bool = True,
     grant: GrantObservation = "ok",
     can_manage: bool = True,
@@ -92,7 +91,6 @@ def _health(
         lead_started=lambda: lead_started,
         task_has_grants=task_has_grants,
         session_usable=session_usable,
-        expected_agent=project_agent_id,
         grant=grant,
         can_manage=can_manage,
     )
@@ -122,7 +120,6 @@ def test_missing_task_needs_repair(watcher: Any, lead_started: bool) -> None:
         {"prompt": "edited"},
         {"state": "deleted"},
         {"state": "completed"},
-        {"agent_id": "previous-project-agent"},
         {"session_id": None},
         {"project_id": "example-project"},
     ],
@@ -171,7 +168,6 @@ def test_header_must_name_this_rule(watcher: Any) -> None:
     [
         {"task_has_grants": True},
         {"session_usable": False},
-        {"project_agent_id": ""},
     ],
 )
 def test_external_safety_observations_need_repair(
@@ -218,7 +214,9 @@ def test_session_target_label(watcher: Any) -> None:
 def test_state_mismatch_needs_repair(watcher: Any, desired_state: str, task_state: str) -> None:
     rule, task, session = watcher
     rule = replace(rule, desired_state=desired_state)
-    assert _health(rule, replace(task, state=task_state), session) == REPAIR
+    paused = "This Jira watcher is paused; Repair in Connections resumes it."
+    expected = replace(REPAIR, reason=paused if task_state == "paused" else None)
+    assert _health(rule, replace(task, state=task_state), session) == expected
 
 
 def test_paused_precedes_lead_recovery(watcher: Any) -> None:

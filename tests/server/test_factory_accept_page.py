@@ -1192,22 +1192,26 @@ def assignment(changelog_id: str, when: datetime) -> SourceOccurrence:
     )
 
 
+def _new_watcher(beta: Any, rule: Any) -> None:
+    """Name *rule*'s new watcher task as Repair does, outside the rule's revision."""
+    changes = {"manager_task_id": rule.manager_task_id}
+    assert beta.update_claim_metadata(
+        rule.project_id, "connection_rule", rule.id, changes, claim_kind=None
+    )
+
+
 @pytest.mark.parametrize("repaired", [False, True])
 def test_lost_acknowledgment_and_reassignment_around_watcher_repair(
     ready: Any, request: pytest.FixtureRequest, repaired: bool
 ) -> None:
-    beta, rules, rule = ready
+    beta, _, rule = ready
     first = PageResult((assignment("10001", TIME),), next_cursor="after-10001")
     assert beta.accept_page(rule, rule.manager_task_id, first).accepted == 1
     if repaired:
         # Repair gives the watcher a new manager task; only that task may accept pages.
         _, _, _, tasks, _ = request.getfixturevalue("connections")
-        repaired_rule = replace(
-            rule,
-            manager_task_id=_task(tasks).id,
-            revision=rule.revision + 1,
-        )
-        assert rules.put(repaired_rule, expected_revision=rule.revision)
+        repaired_rule = replace(rule, manager_task_id=_task(tasks).id)
+        _new_watcher(beta, repaired_rule)
         assert beta.accept_page(rule, rule.manager_task_id, first).stale
         rule = repaired_rule
     before = receipts(beta, rule)
@@ -1240,14 +1244,11 @@ def test_checkpoint_progress_is_bound_to_its_source_authority(
     assert checkpoint(beta, rule).payload["low_water"] == TIME.timestamp()
     if edit == "source":
         edited = replace(rule, revision=2, source_scope={"project": "OTHER"})
+        assert rules.put(edited, expected_revision=1)
     else:
         _, _, _, tasks, _ = request.getfixturevalue("connections")
-        edited = replace(
-            rule,
-            revision=2,
-            manager_task_id=_task(tasks).id,
-        )
-    assert rules.put(edited, expected_revision=1)
+        edited = replace(rule, manager_task_id=_task(tasks).id)
+        _new_watcher(beta, edited)
     task = edited.manager_task_id
     retry = beta.accept_page(edited, task, PageResult(retry_reason="provider_unavailable"))
     late = occurrence("b", when=TIME - timedelta(seconds=OVERLAP_SECONDS + 1))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -142,7 +143,9 @@ def watcher_configuration(
         if (
             provider is None
             or not provider.live
+            or provider.first_line is None
             or not isinstance(source, str)
+            or not re.fullmatch(provider.first_line.source_pattern, source)
             or not isinstance(events, list)
             or not events
             or not all(
