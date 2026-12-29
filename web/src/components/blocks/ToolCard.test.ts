@@ -231,6 +231,118 @@ describe("Tool collapsible presence", () => {
 });
 
 describe("ToolCard rendering", () => {
+  it("does not reparse completed output when its parent rerenders unchanged cards", () => {
+    const props: Parameters<typeof ToolCard>[0] = {
+      name: "lookup_items",
+      arguments: { scope: "all" },
+      output: JSON.stringify({
+        items: Array.from({ length: 100 }, (_, index) => ({ index, label: `Item ${index}` })),
+      }),
+      state: "output-available",
+    };
+    const card = () => createElement(TooltipProvider, null, createElement(ToolCard, { ...props }));
+    const { container, rerender } = render(card());
+    fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
+    showView("Raw");
+    fireEvent.click(screen.getByRole("button", { name: "Expand" }));
+    const parse = vi.spyOn(JSON, "parse");
+    onTestFinished(() => parse.mockRestore());
+
+    for (let frame = 0; frame < 20; frame += 1) rerender(card());
+
+    expect(parse.mock.calls.filter(([text]) => text === props.output)).toHaveLength(0);
+    expect(container.textContent).toContain('"label": "Item 99"');
+
+    props.output = '{"status":"refreshed"}';
+    rerender(card());
+    expect(parse.mock.calls.filter(([text]) => text === props.output)).not.toHaveLength(0);
+    expect(container.textContent).toContain('"status": "refreshed"');
+    expect(container.textContent).not.toContain('"label": "Item 99"');
+  });
+
+  it("updates its arguments, state and duration without remounting its open body", () => {
+    const props: Parameters<typeof ToolCard>[0] = {
+      name: "lookup_items",
+      arguments: { scope: "initial" },
+      output: null,
+      state: "input-available",
+      duration: 1,
+    };
+    const card = () => createElement(TooltipProvider, null, createElement(ToolCard, props));
+    const { container, rerender } = render(card());
+    const trigger = container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!;
+    fireEvent.click(trigger);
+    expect(screen.getByText("Waiting for output for 1.0s")).toBeInTheDocument();
+
+    props.arguments = { scope: "updated" };
+    props.state = "cancelled";
+    props.duration = 2;
+    rerender(card());
+
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("tool-value-view")).toHaveTextContent("updated");
+    expect(screen.getByText("2.0s")).toBeInTheDocument();
+    expect(screen.getByText("Tool was cancelled before output arrived.")).toBeInTheDocument();
+    expect(screen.queryByText(/Waiting for output/)).toBeNull();
+  });
+
+  it("keeps updating the running duration without parent renders", () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    let nowMs = 1_000;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+    onTestFinished(() => clock.mockRestore());
+    const { container } = renderCard({
+      name: "lookup_items",
+      arguments: {},
+      output: null,
+      state: "input-available",
+      startedAt: 0,
+    });
+    fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
+    expect(screen.getByText("Waiting for output for 1.0s")).toBeInTheDocument();
+
+    nowMs = 2_000;
+    act(() => vi.advanceTimersByTime(500));
+
+    expect(screen.getByText("Waiting for output for 2.0s")).toBeInTheDocument();
+  });
+
+  it("resolves file links again when workspace context changes with unchanged props", () => {
+    const firstOpen = vi.fn();
+    const nextOpen = vi.fn();
+    const viewer = {
+      openFile: firstOpen,
+      openGithubTab: () => {},
+      isChangedPath: () => false,
+      conversationId: "c1",
+      workspaceRoot: null as string | null,
+      workspaceHome: "/home/u",
+    };
+    const props: Parameters<typeof ToolCard>[0] = {
+      name: "sys_os_read",
+      arguments: { path: "/home/u/ws/src/app.ts" },
+      output: null,
+      state: "output-available",
+    };
+    const card = (value: typeof viewer) =>
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(FileViewerContext.Provider, { value }, createElement(ToolCard, props)),
+      );
+    const { rerender } = render(card(viewer));
+    expect(screen.queryByRole("link")).toBeNull();
+
+    rerender(card({ ...viewer, workspaceRoot: "/home/u/ws", openFile: nextOpen }));
+    fireEvent.click(screen.getByRole("link", { name: "src/app.ts" }));
+
+    expect(nextOpen).toHaveBeenCalledWith("src/app.ts");
+    expect(firstOpen).not.toHaveBeenCalled();
+  });
+
   it("renders an unknown tool's humanized title and duration, with no line under a success", () => {
     // WHY: the always-visible trigger shows a humanized title and key argument values.
     const { container } = renderCard({

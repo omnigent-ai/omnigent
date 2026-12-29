@@ -10,7 +10,7 @@ import {
   XCircleIcon,
 } from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   CodeBlockActions,
   type CodeColorScheme,
@@ -157,7 +157,7 @@ interface ToolCardProps {
   duration?: number;
 }
 
-export function ToolCard({
+export const ToolCard = memo(function ToolCard({
   name,
   nativeToolType,
   arguments: args,
@@ -228,7 +228,7 @@ export function ToolCard({
       {outputPathMenu.menu}
     </Collapsible>
   );
-}
+});
 
 interface ToolCardBodyProps extends ToolBodyProps {
   view: ToolView | undefined;
