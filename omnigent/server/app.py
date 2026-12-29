@@ -92,6 +92,7 @@ from omnigent.harness_plugins import (
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.home_spaces import HomeSpaceReads
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.resources import examples as _examples_resources
@@ -154,6 +155,7 @@ from omnigent.server.feature_flags import (
     serve_feature_flags,
 )
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
+from omnigent.server.health_liveness_cache import HealthLivenessReads
 from omnigent.server.known_errors import known_exception_error
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
@@ -176,6 +178,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
+from omnigent.server.project_session_cleanup import runner_binding_project
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
@@ -380,6 +383,9 @@ class ServerInfoResponse(BaseModel):
     managed_sandboxes_enabled: bool
     factory_ticket_events_newest_first: bool = False
     durable_initial_input: bool = False
+    # Whether this server mounts its built-in user directory (``GET /auth/users``
+    # and the routes beside it), which the web app's Members page reads.
+    user_directory_available: bool
     ticket_activity_push: bool = False
     factory_project_updates: bool = False
     # Whether the per-project updates socket pushes ``settings_changed`` for ``changes``.
@@ -399,6 +405,8 @@ class ServerInfoResponse(BaseModel):
     public_sharing_enabled: bool
     public_sharing_max_level: Literal["read", "edit"] = "read"
     comment_sharing_enabled: bool
+    # Whether a grantee may leave a session shared with them (revoke their own grant).
+    session_leave_enabled: bool
     sibling_session_destinations: Literal[
         "current_host", "current_host_or_new_sandbox", "any_host"
     ] = "any_host"
@@ -2713,6 +2721,8 @@ def create_app(
     harness_install: bool | Callable[[], bool] | None = None,
     mcp_disabled_servers: bool | Callable[[], bool] | None = None,
     comment_sharing: bool | Callable[[], bool] | None = None,
+    peer_session_messaging: bool | Callable[[], bool] | None = None,
+    sibling_session_destinations: str | Callable[[], str] | None = None,
     server_config: dict[str, Any] | None = None,
     feature_flags: FeatureFlags | None = None,
     extension_state: ExtensionPluginState | None = None,
@@ -2733,6 +2743,7 @@ def create_app(
     proactive_agent: DeploymentGate | None = None,
     main_session: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
+    runner_inputs_recovery: bool = True,
     host_liveness_ttl_s: float | Callable[[], float] | None = None,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
@@ -2756,6 +2767,7 @@ def create_app(
     mount_factory_gateway: bool = False,
     import_save_concurrency: int | Callable[[], int] | None = None,
     activity_observer: ServerActivityObserver | None = None,
+    session_leave: DeploymentGate = True,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2876,6 +2888,9 @@ def create_app(
         ``inbox_items_available`` false.
     :param host_session_recovery: Live permission for explicitly opted-in hosts
         to continue interrupted tasks. Embedded deployments default to disabled.
+    :param runner_inputs_recovery: Whether a runner that connects starts a paged
+        scan of its sessions for saved inputs to deliver. ``False`` skips the scan,
+        and its store reads, on every runner connection. Defaults to on.
     :param proactive_agent: Whether the deployment offers the proactive agent to
         this request's caller. A static bool or a zero-arg callable resolved per
         request; ``None`` follows the ``proactive_agent`` release feature (off by
@@ -3012,6 +3027,16 @@ def create_app(
         ``comment_sharing_enabled``.
         Rollback order: see the ``3fd1939f09ed`` migration docstring. An older
         build treats level 5 as owner access.
+    :param peer_session_messaging: Whether sessions may message other sessions,
+        within the ``session_orchestration`` and ``peer_session_messaging``
+        features. ``None`` uses the admin-editable file setting (default on); a
+        static bool or a zero-arg callable resolved per request is authoritative,
+        so ``GET /v1/sharing`` reports it as not editable and ``PUT`` rejects it.
+    :param sibling_session_destinations: Where nested agents may run:
+        ``"current_host"``, ``"current_host_or_new_sandbox"`` or ``"any_host"``.
+        Same shape as ``peer_session_messaging``: ``None`` uses the admin-editable
+        file setting (default ``any_host``); a static value or callable is
+        authoritative. An unknown value limits nested agents to the current host.
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
@@ -3046,6 +3071,13 @@ def create_app(
         when the request was already keyed to the host.
     :param activity_observer: Receives a log of each operation
         :mod:`omnigent.server.activity_logging` lists. ``None`` logs nothing.
+    :param session_leave: Whether a grantee may leave a session shared with
+        them by revoking their own grant. Turn it off where grants come from an
+        access list outside this server, which a self-revoke can't change: the
+        route then refuses a self-revoke (403) and the web app offers no Leave.
+        A static bool or a zero-arg callable resolved per request; a callable
+        that raises counts as off. Reported by ``GET /v1/info`` as
+        ``session_leave_enabled``.
     :returns: A fully configured :class:`FastAPI` application.
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
@@ -3057,6 +3089,14 @@ def create_app(
     conversation_store.saved_message_delivery_enabled = lambda: deployment_gate_enabled(
         lambda: app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY),
         "saved_message_delivery",
+    )
+    conversation_store.runner_binding_project = lambda conversation, read_project: (
+        runner_binding_project(
+            getattr(app.state, "factory", None),
+            conversation,
+            refuse_missing=True,
+            read_project=read_project,
+        )
     )
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
@@ -3306,6 +3346,12 @@ def create_app(
                 stop_when_closed=True, context=startup_context.copy(), project_plane=True
             )
 
+    def undelivered_notices_enabled() -> bool:
+        return deployment_gate_enabled(
+            lambda: app.state.feature_flags.enabled(Feature.FACTORY_UNDELIVERED_NOTICES),
+            "factory_undelivered_notices",
+        )
+
     def build_factory_notifications(*, project_plane: bool = False) -> FactoryNotifications | None:
         """The Factory outbox worker for this plane's owned projects; None without Factory.
 
@@ -3331,6 +3377,11 @@ def create_app(
             batch_writes_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
+            ),
+            undelivered_notices_enabled=undelivered_notices_enabled,
+            agent_role_mentions_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
+                "factory_agent_role_mentions",
             ),
             # Merge checks read GitHub as the project owner's connected account.
             github_credential=lambda user_id: github_pr_status.viewer_credential(
@@ -3462,8 +3513,29 @@ def create_app(
                 await _mcp_pool.shutdown_all()
             return
 
+        def seed_agents() -> frozenset[str]:
+            suppressed = (
+                suppressed_agent_names
+                if default_agents_seeded
+                else _ensure_default_agents(agent_store, artifact_store, agent_cache)
+            )
+            # Restore the admin's prompt in the same worker that writes the bundled prompt.
+            try:
+                app_inst.state.reseed_proactive_agent(only_if_overridden=True)
+            except Exception:
+                _logger.exception("Could not apply the proactive agent's prompt override")
+            _warn_on_empty_picker_restriction(agent_store, picker_curation, suppressed)
+            return suppressed
+
         harness_pm = HarnessProcessManager()
         await harness_pm.start()
+        # Native bundles can block on account lookup. Finish seeding before publishing globals.
+        try:
+            app_inst.state.suppressed_agent_names = await to_thread_joined(seed_agents)
+        except BaseException:
+            await harness_pm.shutdown()
+            raise
+
         # Store on both ``app.state`` (canonical, accessible from
         # routes) AND a runtime-module global (workflows access it
         # via ``get_harness_process_manager()`` because workflows
@@ -3517,22 +3589,6 @@ def create_app(
         # MCP execution moved to the runner (designs/RUNNER_MCP.md);
         # SessionFilesystemRegistry moved to the runner. Both
         # warmup blocks deleted here.
-
-        if default_agents_seeded:
-            app_inst.state.suppressed_agent_names = suppressed_agent_names
-        else:
-            app_inst.state.suppressed_agent_names = _ensure_default_agents(
-                agent_store, artifact_store, agent_cache
-            )
-        # Seeding writes the bundled prompt; an admin's override replaces it.
-        try:
-            app_inst.state.reseed_proactive_agent(only_if_overridden=True)
-        except Exception:
-            _logger.exception("Could not apply the proactive agent's prompt override")
-        # The roster exists either way, so the check does not depend on seeding here.
-        _warn_on_empty_picker_restriction(
-            agent_store, picker_curation, app_inst.state.suppressed_agent_names
-        )
 
         # Populate the policy registry (builtins + user-configured
         # modules) so GET /v1/policy-registry serves the catalog.
@@ -3938,7 +3994,9 @@ def create_app(
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
     startup_inputs = (
-        ManagedStartupInputs(conversation_store, host_registry)
+        ManagedStartupInputs(
+            conversation_store, host_registry, runner_recovery_enabled=runner_inputs_recovery
+        )
         if sandbox_config is not None and sandbox_config.managed_launch_supported
         else None
     )
@@ -3948,7 +4006,9 @@ def create_app(
     factory_inputs = (
         startup_inputs
         if startup_inputs is not None or project_store is None
-        else ManagedStartupInputs(conversation_store, host_registry)
+        else ManagedStartupInputs(
+            conversation_store, host_registry, runner_recovery_enabled=runner_inputs_recovery
+        )
     )
 
     app.state.session_inputs = factory_inputs
@@ -4247,6 +4307,11 @@ def create_app(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
             ),
+            undelivered_notices_enabled=undelivered_notices_enabled,
+            agent_role_mentions_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
+                "factory_agent_role_mentions",
+            ),
             background_enabled=lambda: deployment_gate_enabled(
                 app.state.factory_background_gate, "factory_background_gate"
             ),
@@ -4391,13 +4456,6 @@ def create_app(
             )
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
-        if "daytona" in sandbox_config.launchable_providers():
-            sandbox_config = _dc_replace(
-                sandbox_config,
-                daytona_snapshot_reactivation=lambda: app.state.feature_flags.enabled(
-                    Feature.DAYTONA_SNAPSHOT_REACTIVATION
-                ),
-            )
         app.state.sandbox_config = sandbox_config
     from omnigent.server.host_session_recovery import HostSessionRecoverer
 
@@ -4584,10 +4642,43 @@ def create_app(
         read_sibling_session_destinations_override,
     )
 
-    def _resolve_sibling_session_destinations() -> SiblingSessionDestinations:
-        return read_sibling_session_destinations_override() or SiblingSessionDestinations.ANY_HOST
+    if sibling_session_destinations is None:
 
-    app.state.sibling_session_destinations = _resolve_sibling_session_destinations
+        def _resolve_sibling_session_destinations() -> SiblingSessionDestinations:
+            override = read_sibling_session_destinations_override()
+            return override or SiblingSessionDestinations.ANY_HOST
+
+        app.state.sibling_session_destinations = _resolve_sibling_session_destinations
+    elif callable(sibling_session_destinations):
+        _sibling_callable = sibling_session_destinations
+        app.state.sibling_session_destinations = lambda: SiblingSessionDestinations.coerce(
+            _sibling_callable()
+        )
+    else:
+        _sibling_static = SiblingSessionDestinations.coerce(sibling_session_destinations)
+        app.state.sibling_session_destinations = lambda: _sibling_static
+    app.state.sibling_session_destinations_writable = sibling_session_destinations is None
+    from omnigent.server.sharing_settings import (
+        peer_session_messaging_available,
+        peer_session_messaging_enabled,
+    )
+
+    # Deployment limits still apply under a pinned setting.
+    if peer_session_messaging is None:
+        app.state.peer_session_messaging = lambda: peer_session_messaging_enabled(
+            app.state.feature_flags
+        )
+    elif callable(peer_session_messaging):
+        _peer_callable = peer_session_messaging
+        app.state.peer_session_messaging = lambda: (
+            peer_session_messaging_available(app.state.feature_flags) and bool(_peer_callable())
+        )
+    else:
+        _peer_static = bool(peer_session_messaging)
+        app.state.peer_session_messaging = lambda: (
+            peer_session_messaging_available(app.state.feature_flags) and _peer_static
+        )
+    app.state.peer_session_messaging_writable = peer_session_messaging is None
     from omnigent.server.server_config import parse_filesystem_attachment_policy
 
     if callable(filesystem_attachment_allowed_extensions):
@@ -4617,6 +4708,7 @@ def create_app(
     else:
         _comment_static = bool(comment_sharing)
         app.state.comment_sharing = lambda: _comment_static
+    app.state.session_leave = lambda: deployment_gate_enabled(session_leave, "session_leave")
     # Tracks in-flight background managed-host launches (POST
     # /v1/sessions returns before the sandbox exists) so a message
     # racing the provision can rendezvous instead of failing with
@@ -5163,7 +5255,12 @@ def create_app(
         )
 
     @shared_read_scope()
-    def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
+    def _bulk_session_liveness(
+        ids: list[str],
+        *,
+        read_connectivity: Callable[[list[str]], dict[str, SessionConnectivity]] | None = None,
+        read_hosts_online: Callable[[list[str]], set[str]] | None = None,
+    ) -> dict[str, SessionLiveness]:
         """
         Bulk strict-liveness check with a fixed, small number of SQL
         queries.
@@ -5202,13 +5299,15 @@ def create_app(
 
         :param ids: Session/conversation ids to check, e.g.
             ``["conv_abc123", "conv_def456"]``.
+        :param read_connectivity: Optional connectivity read for the polled health route.
+        :param read_hosts_online: Optional host status read for the polled health route.
         :returns: Mapping ``session_id -> SessionLiveness``. Ids with
             no conversation row default to
             ``SessionLiveness(runner_online=True, host_online=None)``
             (mirrors the legacy single-session path, which treated a
             missing row as reachable).
         """
-        connectivity = conversation_store.get_session_connectivity(ids)
+        connectivity = (read_connectivity or conversation_store.get_session_connectivity)(ids)
         # One consistent clock for the whole batch's freshness checks.
         liveness_now = int(time.time())
 
@@ -5224,7 +5323,7 @@ def create_app(
         host_ids_to_check = {
             conn.host_id for conn in connectivity.values() if conn.host_id is not None
         }
-        online_hosts = _bulk_hosts_online(list(host_ids_to_check))
+        online_hosts = (read_hosts_online or _bulk_hosts_online)(list(host_ids_to_check))
         host_versions = _bulk_host_versions(list(host_ids_to_check))
         result: dict[str, SessionLiveness] = {}
         for sid in ids:
@@ -5259,6 +5358,8 @@ def create_app(
                 host_version=host_version,
             )
         return result
+
+    health_liveness_reads = HealthLivenessReads()
 
     @app.get("/health")
     async def health(
@@ -5305,7 +5406,21 @@ def create_app(
         # them (a trivial conversation load queued for seconds). See
         # ``_bulk_session_liveness`` for the query-count reduction.
         all_ids = ([session_id] if session_id is not None else []) + batch_ids
-        liveness = await asyncio.to_thread(_bulk_session_liveness, all_ids) if all_ids else {}
+        liveness = (
+            await asyncio.to_thread(
+                _bulk_session_liveness,
+                all_ids,
+                read_connectivity=partial(
+                    health_liveness_reads.connectivity,
+                    read=conversation_store.get_session_connectivity,
+                ),
+                read_hosts_online=partial(
+                    health_liveness_reads.hosts_online, read=_bulk_hosts_online
+                ),
+            )
+            if all_ids
+            else {}
+        )
         # Missing ids default to reachable / no-host, matching the bulk
         # lookup's own missing-row terminal.
         _missing = SessionLiveness(runner_online=True, host_online=None)
@@ -5546,6 +5661,9 @@ def create_app(
         # comment_sharing_enabled: whether comment-only grants may be created —
         # drives whether the Share modal offers the Comment level.
         comment_sharing_enabled = app.state.comment_sharing()
+        # session_leave_enabled: whether a grantee may leave a shared session —
+        # drives whether the web app offers Leave.
+        session_leave_enabled = app.state.session_leave()
         # server_version is the installed omnigent package version (same
         # source as /api/version), surfaced so the web UI can show it in the
         # session info popover alongside the per-session host version.
@@ -5626,6 +5744,7 @@ def create_app(
                 "factory_ticket_events_newest_first": app.state.factory is not None
                 and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
+                "user_directory_available": app.state.user_directory_available,
                 "ticket_activity_push": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
@@ -5644,6 +5763,7 @@ def create_app(
                 "public_sharing_enabled": public_sharing_enabled,
                 "public_sharing_max_level": app.state.public_sharing_max_level().value,
                 "comment_sharing_enabled": comment_sharing_enabled,
+                "session_leave_enabled": session_leave_enabled,
                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
                 "server_version": _server_version(),
                 "smart_routing_enabled": smart_routing_enabled,
@@ -5953,6 +6073,7 @@ def create_app(
         create_usage_router(
             conversation_store,
             auth_provider=auth_provider,
+            permission_store=permission_store,
             feature_flags=resolved_feature_flags,
         ),
         prefix="/v1",
@@ -7665,6 +7786,11 @@ def create_app(
             tags=["integrations"],
         )
 
+    # Whether the built-in user directory is mounted below. ``GET /v1/info``
+    # reports it, so the web app offers Members only where the page can load:
+    # not in header mode, and not for a custom provider, which gets no /auth routes.
+    app.state.user_directory_available = False
+
     # Mount the auth router that matches the active provider. OIDC and
     # accounts share the /auth prefix but expose different endpoints
     # under it (OIDC: /login, /callback, /logout, /cli-login, /cli-poll;
@@ -7723,6 +7849,7 @@ def create_app(
                 prefix="/auth",
                 tags=["auth"],
             )
+            app.state.user_directory_available = True
         elif isinstance(auth_provider, UnifiedAuthProvider):
             from omnigent.server.routes.auth import create_auth_router
 
@@ -7756,6 +7883,7 @@ def create_app(
                 prefix="/auth",
                 tags=["auth"],
             )
+            app.state.user_directory_available = True
         else:
             _logger.debug(
                 "Skipping built-in auth routes for custom provider %s",

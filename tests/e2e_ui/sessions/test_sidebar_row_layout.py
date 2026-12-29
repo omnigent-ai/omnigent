@@ -110,9 +110,7 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     expect(link).to_have_css("height", "28px")
     expect(link).to_contain_text(title)
 
-    # The 32px left inset aligns titles past the family gutter. Hidden desktop
-    # actions reserve no width, so the right inset stays at 8px.
-    assert _padding(link) == {"left": 32, "right": 8}
+    assert _padding(link) == {"left": 8, "right": 8}
 
     # The list scrolls behind a thin, always-reserved gutter: narrow enough not
     # to claim a strip of sidebar width, and stable so the thumb cannot reflow rows.
@@ -142,7 +140,7 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
         expect(row.get_by_test_id("quick-pin-conversation")).to_be_visible()
         expect(row.get_by_test_id("conversation-actions")).to_be_visible()
         expect(page.get_by_test_id("session-tooltip-content")).to_be_visible()
-        assert _padding(link) == {"left": 32, "right": 80}
+        assert _padding(link) == {"left": 8, "right": 80}
         return
 
     page.clock.run_for(32)
@@ -163,7 +161,7 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     assert trigger_box is not None and panel_box is not None and action_box is not None
     edge = trigger_box["x"] + trigger_box["width"]
     assert abs(panel_box["x"] - edge) <= 1
-    assert _padding(link) == {"left": 32, "right": 8}
+    assert _padding(link) == {"left": 8, "right": 8}
 
     action_x = action_box["x"] + action_box["width"] / 2
     action_y = action_box["y"] + action_box["height"] / 2

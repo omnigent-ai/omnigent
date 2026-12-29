@@ -1559,6 +1559,15 @@ class ElicitationResult(BaseModel):
         return data
 
 
+class PendingElicitationAnswer(BaseModel):
+    """A one-shot server verdict delivered only to an existing runner waiter."""
+
+    model_config = ConfigDict(extra="forbid")
+    result: ElicitationResult
+    resolved_by: str | None = None
+    deadline_epoch: float | None = Field(default=None, allow_inf_nan=False)
+
+
 # ── Sessions (/v1/sessions) ────────────────────────────────────
 
 
@@ -2473,6 +2482,8 @@ class SessionFamily(BaseModel):
     id: str
     representative_id: str | None
     representative_title: str | None = None
+    # The representative is a worker that a role session in this family started.
+    role_created: bool = False
     pinned: bool = False
     pinned_at: str | None = None
 
