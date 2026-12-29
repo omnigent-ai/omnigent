@@ -283,8 +283,9 @@ class ScheduledTaskDispatchStore(Protocol):
     ) -> ScheduledTaskRun | None:
         """Finish startup conditionally on its lease still matching this snapshot.
 
-        A ``failed`` startup marked *retryable* never got its prompt to the agent. The
-        same write records the occurrence's next retry, a pending run the scheduler
+        A ``failed`` startup marked *retryable* never got its prompt to the agent; nor did
+        a ``skipped`` one, such as a run whose host was offline. The same write
+        records the occurrence's next retry, a pending run the scheduler
         starts on its next poll, dated after the run it retries. None is recorded if
         the task has no retry left or already has one waiting, or if its next
         occurrence is already due or a later one already has a run.

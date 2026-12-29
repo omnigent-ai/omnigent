@@ -100,8 +100,8 @@ def test_single_user_hides_members_and_sharing_settings(
     solo user's own sessions).
 
     Counterpart to the multi-user case in
-    ``test_permissions_modal.py::test_multi_user_admin_sees_members_and_
-    sharing_settings``, where the same auth shape keeps all three.
+    ``test_permissions_modal.py::test_multi_user_admin_sees_sharing_settings``,
+    where the same auth shape keeps Sharing and Policies.
     """
     base_url, session_id = seeded_session
     page.goto(f"{base_url}/c/{session_id}")

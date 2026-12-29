@@ -756,7 +756,7 @@ async def test_host_reconnect_and_missed_run_history(
     capture = contextlib.ExitStack()
     try:
         if scenario == "gate_off":
-            # The real run must fail offline without reconnect reads or a grace timer.
+            # The real run must be skipped offline without reconnect reads or a grace timer.
             from tests._helpers.statements import recorded_statements
             from tests.server.scheduled.test_fire import _drain
 
@@ -772,11 +772,12 @@ async def test_host_reconnect_and_missed_run_history(
                 await fire_module.build_on_fire(deps)(task.workspace_id, task.id)
                 await asyncio.wait_for(_drain(), timeout=budget(1))
             assert not checked_clock.is_set()
-            # Pinned-host authorization requires one read.
-            assert len([sql for sql in statements if "from hosts" in sql.lower()]) == 1
+            # Pinned-host authorization reads the row once; a refused run reads it again to
+            # tell an offline host from one live on another server.
+            assert len([sql for sql in statements if "from hosts" in sql.lower()]) == 2
             rows, _ = store.list_runs(task.id)
             assert len(rows) == 1 and rows[0].error_code == "host_offline"
-            assert rows[0].status == "failed" and rows[0].conversation_id is None
+            assert rows[0].status == "skipped" and rows[0].conversation_id is None
             return
         if scenario in {"run_now", "run_now_claimed"}:
             # Manual runs must fail promptly while scheduled runs retain their grace.
@@ -954,7 +955,8 @@ async def test_host_reconnect_and_missed_run_history(
             )
             rows, _ = store.list_runs(task.id)
             assert len(rows) == 1
-            assert rows[0].status == "failed" and rows[0].error_code == "host_offline"
+            # A repeating task's offline occurrence is skipped, not failed: the next slot runs.
+            assert rows[0].status == "skipped" and rows[0].error_code == "host_offline"
             assert rows[0].scheduled_at == due and rows[0].fired_at >= due + 180
             assert not launch_frames
     finally:

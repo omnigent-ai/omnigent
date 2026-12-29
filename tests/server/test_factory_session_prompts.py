@@ -2451,6 +2451,7 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
         with engine.begin() as conn:
             conn.exec_driver_sql(trigger)
     entered, release = threading.Event(), threading.Event()
+    replayed = threading.Event()
     answer_context = ContextVar("answer_context", default=False)
     publication_fault = fault is not None and fault.endswith("publish")
     local = fault is not None and fault.startswith("local-")
@@ -2464,11 +2465,14 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
             entered.set()
             assert release.wait(5), "checkpoint write was not released"
 
-    def slow_publication(session_id, event):
+    def observe_prompt(session_id, event):
         if previous_observer is not None:
             previous_observer(session_id, event)
+        if session_id == board.target and event.get("type") == "response.elicitation_request":
+            replayed.set()
         if (
-            not entered.is_set()
+            publication_fault
+            and not entered.is_set()
             and answer_context.get()
             and session_id == board.target
             and event.get("type") == "response.elicitation_resolved"
@@ -2476,11 +2480,9 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
             entered.set()
             assert release.wait(5), "publication was not released"
 
-    previous_observer = None
-    if publication_fault:
-        # Stall an actual notification consumer, independent of ancestry discovery SQL.
-        previous_observer = pending_elicitations.set_elicitation_observer(slow_publication)
-    elif delayed:
+    # Publication faults stall this notification consumer, independent of ancestry discovery SQL.
+    previous_observer = pending_elicitations.set_elicitation_observer(observe_prompt)
+    if delayed and not publication_fault:
         sa.event.listen(engine, "before_cursor_execute", slow_checkpoint)
 
     def runner_events(session_id, event):
@@ -2530,6 +2532,10 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
         async with _tunnel(
             target_client, board.worker, lose_receipt=fault == "lost-receipt", network_fault=fault
         ):
+            # The runner shares this process's index, so its replay can restore an answered prompt.
+            # The connect-error transport buffers whole responses, so it never delivers one.
+            if fault != "connect-error":
+                await poll_until_async(replayed.is_set)
             if fault == "late-human":
                 task = asyncio.create_task(_answer(board, args, action))
                 try:
@@ -2633,9 +2639,8 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
         if fault in ("attribution", "stash"):
             with engine.begin() as conn:
                 conn.exec_driver_sql("DROP TRIGGER deny_bookkeeping")
-        if publication_fault:
-            pending_elicitations.set_elicitation_observer(previous_observer)
-        elif delayed:
+        pending_elicitations.set_elicitation_observer(previous_observer)
+        if delayed and not publication_fault:
             sa.event.remove(engine, "before_cursor_execute", slow_checkpoint)
         wait.cancel()
         with contextlib.suppress(asyncio.CancelledError):
