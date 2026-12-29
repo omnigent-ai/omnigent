@@ -13,7 +13,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
-from omnigent.db.db_models import SqlProjectTicketSession, SqlScheduledTask
+from omnigent.db.db_models import SqlConversationItem, SqlProjectTicketSession, SqlScheduledTask
 from omnigent.db.utils import _get_current_db_revision
 from tests.db.test_migration_beta_events_purge_index import _migrate
 from tests.db.test_migration_beta_events_purge_index import engine as engine
@@ -23,8 +23,38 @@ _REVISION = "c4e8a136d702"
 _INDEX = "ix_beta_factory_docs_oldest"
 
 
-@pytest.fixture(params=["documents", "ticket-sessions", "scheduled-tasks"])
+@pytest.fixture(params=["documents", "ticket-sessions", "scheduled-tasks", "pending-inputs"])
 def ordered_index(request):
+    if request.param == "pending-inputs":
+        items = SqlConversationItem.__table__
+        item = dict.fromkeys(items.columns.keys()) | {
+            "workspace_id": 7,
+            "conversation_id": "a" * 32,
+            "id": "b" * 32,
+            "response_id": "c" * 32,
+            "created_at": 42,
+            "status": 4,
+            "position": 3,
+            "type": 1,
+            "data": '{"role": "user", "content": []}',
+            "search_text": "",
+        }
+        return (
+            items,
+            item,
+            "c41f7a92d5b6",
+            "4ba762d9ce13",
+            "ix_conversation_items_pending_status_position",
+            [
+                "workspace_id",
+                "conversation_id",
+                "response_id",
+                "status",
+                "position",
+                "id",
+                "created_at",
+            ],
+        )
     if request.param == "scheduled-tasks":
         tasks = SqlScheduledTask.__table__
         # Every column is explicit so the read-back compares the whole stored row.
