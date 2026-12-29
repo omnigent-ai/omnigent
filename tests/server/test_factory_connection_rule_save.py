@@ -218,9 +218,8 @@ async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
     rules = ConnectionRuleStore(factory.beta)
     agent = factory.project(project).config["agent_id"]
     # The Owner's own automation, listed before the watcher; the retry's restore leaves it alone.
-    neighbour = tasks.create(
-        uuid.uuid4().hex, "Personal", "Watch", "FREQ=DAILY", ALICE, agent, "UTC"
-    )
+    # Tasks list by creation second, then id, so this id keeps it first within the same second.
+    neighbour = tasks.create("0" * 32, "Personal", "Watch", "FREQ=DAILY", ALICE, agent, "UTC")
     create = tasks.create
     failures = [RuntimeError("Synthetic task store outage")]
 
