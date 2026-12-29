@@ -1215,12 +1215,14 @@ def test_github_file_diff_content_failure(
     git = github_resource._git
     ref = git(["rev-parse", "main"], cwd=str(repo))[1].strip() if side == "before" else "HEAD"
 
-    def fail_show(args: list[str], *, cwd: str) -> tuple[int | None, str, str]:
-        if args == ["show", f"{ref}:fileA.py"]:
+    blob = git(["rev-parse", f"{ref}:fileA.py"], cwd=str(repo))[1].strip()
+
+    def fail_blob_read(args: list[str], *, cwd: str) -> tuple[int | None, str, str]:
+        if args == ["cat-file", "blob", blob]:
             return returncode, "", "timed out" if returncode is None else "authentication failed"
         return git(args, cwd=cwd)
 
-    monkeypatch.setattr(github_resource, "_git", fail_show)
+    monkeypatch.setattr(github_resource, "_git", fail_blob_read)
     with pytest.raises(OmnigentError, match="content"):
         github_file_diff(str(repo), "main", "fileA.py")
 

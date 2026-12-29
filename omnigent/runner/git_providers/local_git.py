@@ -100,25 +100,41 @@ def resolve_diff_base(run: TextRun, base: str) -> str:
     return resolved
 
 
+def _tree_entry(entries: _Output, path: str) -> tuple[str, str] | None:
+    """Return ``(type, object id)`` of the ``ls-tree -z`` entry named exactly ``path``."""
+    text = entries.decode("utf-8", "surrogateescape") if isinstance(entries, bytes) else entries
+    for record in text.split("\0"):
+        meta, tab, name = record.partition("\t")
+        fields = meta.split(" ")
+        if tab and name == path and len(fields) == 3:
+            return fields[1], fields[2]
+    return None
+
+
 def read_file(
     run: Callable[[list[str]], tuple[int | None, _Output]], ref: str, path: str
 ) -> _Output | None:
     """Read ``path`` at ``ref``; only a confirmed absent tree entry means no content.
 
+    The path is looked up as a literal pathspec, never inside a ``<ref>:<path>``
+    revision, where git would parse revision syntax in the file name.
+
     :returns: The content, as text or bytes like ``run``'s output, or ``None`` when
-        ``ref`` has no entry at ``path``.
+        ``ref`` has no file at ``path``.
     :raises OmnigentError: When the content cannot be read, such as a blob that a
         partial clone cannot fetch.
     """
-    rc, content = run(["show", f"{ref}:{path}"])
-    if rc == 0:
-        return content
     # Tree entries remain available in blobless clones even if a lazy blob fetch fails.
     tree_rc, entries = run(
-        ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", ref, "--", path]
+        ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", "--no-abbrev", ref, "--", path]
     )
-    if tree_rc == 0 and not entries:
-        return None
+    if tree_rc == 0:
+        entry = _tree_entry(entries, path)
+        if entry is None or entry[0] != "blob":
+            return None
+        rc, content = run(["cat-file", "blob", entry[1]])
+        if rc == 0:
+            return content
     from omnigent.errors import ErrorCode, OmnigentError
 
     raise OmnigentError(

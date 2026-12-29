@@ -2013,7 +2013,11 @@ def test_multi_repo_git_command_bounds_and_cold_scoped_read(
     record = cold.get_changed_file("session", "repo-0/same.txt")
     assert record is not None and record["repository_root"] == "repo-0"
     assert cold.get_baseline("repo-0/same.txt") == "original\n"
-    assert calls == [("status", tmp_path / "repo-0"), ("show", tmp_path / "repo-0")]
+    assert calls == [
+        ("status", tmp_path / "repo-0"),
+        ("ls-tree", tmp_path / "repo-0"),
+        ("cat-file", tmp_path / "repo-0"),
+    ]
 
 
 @pytest.mark.parametrize("boundary", ["repositories", "entries", "time"])
@@ -2075,7 +2079,15 @@ def test_multi_repo_baseline_failures_are_not_missing_originals(
     def failed_show(
         argv: list[str], cwd: Path, timeout: float
     ) -> subprocess.CompletedProcess[bytes]:
-        assert argv == ["show", "HEAD:file.txt"]
+        assert argv == [
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            "--no-abbrev",
+            "HEAD",
+            "--",
+            ":(literal)file.txt",
+        ]
         if failure == "deadline":
             raise GitStatusUnavailable("Repository changes exceeded the eight-second budget")
         if failure == "timeout":
@@ -3003,7 +3015,7 @@ def test_a_gitlink_check_that_times_out_keeps_the_missing_baseline_error(
             raise subprocess.TimeoutExpired(["git", *argv], timeout)
         return _proxy_git(argv, cwd, timeout)
 
-    with pytest.raises(GitStatusUnavailable, match="not available locally"):
+    with pytest.raises(GitStatusUnavailable, match="could not read the HEAD baseline"):
         GitFilesystemRegistry(repo, repo, run_git=helper).get_baseline("sub")
 
 

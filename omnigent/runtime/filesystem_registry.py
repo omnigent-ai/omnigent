@@ -3,7 +3,7 @@
 Two concrete implementations are provided:
 
 - :class:`GitFilesystemRegistry` — used when the workspace lives inside a git
-  repository.  Baseline content is read via ``git show HEAD:<path>``.  Changed
+  repository.  Baseline content is the HEAD blob, found by literal path.  Changed
   files are reported via ``git status --porcelain``, which reflects all
   working-tree changes (from any process, not just agent tool calls).  Results
   are not scoped to a session.
@@ -846,12 +846,24 @@ _MISSING_OBJECT_MARKERS = (
     b"lazy fetching disabled",
     b"from promisor remote",
     b"fatal: bad object ",
+    # ``cat-file blob`` names an unfetched blob this way, where ``show`` said "bad object".
+    b": bad file\n",
 )
 
 
 def _is_missing_object_error(stderr: bytes) -> bool:
     """Return whether a failed git read's *stderr* says a needed object isn't available locally."""
     return any(marker in stderr for marker in _MISSING_OBJECT_MARKERS)
+
+
+def _ls_tree_entry(listing: bytes, path: str) -> tuple[str, str] | None:
+    """Return ``(type, object id)`` of the ``git ls-tree -z`` entry named exactly *path*."""
+    for record in listing.decode("utf-8", "surrogateescape").split("\0"):
+        meta, tab, name = record.partition("\t")
+        fields = meta.split(" ")
+        if tab and name == path and len(fields) == 3:
+            return fields[1], fields[2]
+    return None
 
 
 def _fetch_allowed() -> bool:
@@ -1554,7 +1566,7 @@ class FilesystemRegistry(ABC):
 
         Part of the base interface so callers can call it unconditionally on any
         registry.  No-op by default (e.g. :class:`GitFilesystemRegistry` uses
-        ``git show HEAD`` instead of in-memory snapshots).
+        the HEAD blob instead of in-memory snapshots).
         :class:`AgentEditFilesystemRegistry` overrides this to store the content
         in memory for use by the diff endpoint.
 
@@ -1952,7 +1964,7 @@ class AgentEditFilesystemRegistry(FilesystemRegistry):
 
 
 class GitFilesystemRegistry(FilesystemRegistry):
-    """Filesystem registry backed by ``git status`` and ``git show``.
+    """Filesystem registry backed by ``git status`` and HEAD blobs.
 
     The registry does not write the repository's Git configuration. Change
     queries reflect the current working-tree state.
@@ -2146,11 +2158,14 @@ class GitFilesystemRegistry(FilesystemRegistry):
         return None
 
     def get_baseline(self, path: str) -> str | None:
-        """Return committed content via ``git show HEAD:<path>``.
+        """Return the file's committed content at HEAD.
+
+        The path is looked up as a literal pathspec and its blob is read by object id, never
+        inside a ``HEAD:<path>`` revision, where git would parse revision syntax in the file name.
 
         :param path: Path relative to the workspace root.
         :returns: Content of the file at HEAD, or ``None`` for new/untracked
-            files. Session-backed readers raise on Git failures.
+            files, directories and an unborn HEAD. Session-backed readers raise on Git failures.
         """
         norm = _normalize_path(path, self._cwd)
         if norm is None:
@@ -2162,32 +2177,56 @@ class GitFilesystemRegistry(FilesystemRegistry):
             return None
 
         try:
-            result = self._run_git(["git", "show", f"HEAD:{git_path}"])
+            # A ``:(literal)`` pathspec rather than ``--literal-pathspecs``: the sandbox helper
+            # accepts only an allowlisted subcommand as its first argument.
+            listing = self._run_git(
+                [
+                    "git",
+                    "ls-tree",
+                    "-z",
+                    "--full-tree",
+                    "--no-abbrev",
+                    "HEAD",
+                    "--",
+                    f":(literal){git_path}",
+                ]
+            )
+            if listing.returncode != 0:
+                if listing.stderr == b"fatal: Not a valid object name HEAD\n":
+                    return None
+                if _is_missing_object_error(listing.stderr):
+                    hint = _no_fetch_hint(listing.stderr)
+                    raise GitStatusUnavailable(f"the HEAD baseline is not available locally{hint}")
+                if self._run_git_command is not None:
+                    raise GitStatusUnavailable("git ls-tree could not read the HEAD baseline")
+                return None
+            entry = _ls_tree_entry(listing.stdout, git_path)
+            if entry is None or entry[0] == "tree":
+                return None
+            if entry[0] == "commit":
+                # A submodule's commit is normally not in this repository, so it has no content
+                # here; session-backed readers keep reporting it as unreadable.
+                if self._run_git_command is not None:
+                    raise GitStatusUnavailable("git could not read the HEAD baseline")
+                return None
+            result = self._run_git(["git", "cat-file", "blob", entry[1]])
             if result.returncode == 0:
                 return result.stdout.decode("utf-8", errors="replace")
-            missing = (
-                f"fatal: path '{git_path}' does not exist in 'HEAD'\n".encode(),
-                f"fatal: path '{git_path}' exists on disk, but not in 'HEAD'\n".encode(),
-                b"fatal: invalid object name 'HEAD'.\n",
+            # HEAD lists this blob, so a failed read means it is not held locally (a partial
+            # clone). Reporting the file as new would show its whole content as added.
+            raise GitStatusUnavailable(
+                f"the HEAD baseline is not available locally{_no_fetch_hint(result.stderr)}"
             )
-            # A submodule gitlink can report a missing object without a missing baseline.
-            if _is_missing_object_error(result.stderr) and not self._is_head_gitlink(git_path):
-                # Reporting the file as new would show its whole content as added.
-                raise GitStatusUnavailable(
-                    f"the HEAD baseline is not available locally{_no_fetch_hint(result.stderr)}"
-                )
-            if self._run_git_command is not None and result.stderr not in missing:
-                raise GitStatusUnavailable("git show could not read the HEAD baseline")
         except GitStatusUnavailable:
             raise
         except Exception as exc:
             _logger.debug(
-                "GitFilesystemRegistry.get_baseline: git show failed for %r",
+                "GitFilesystemRegistry.get_baseline: git read failed for %r",
                 norm,
                 exc_info=True,
             )
             if self._run_git_command is not None:
-                raise GitStatusUnavailable("git show could not read the HEAD baseline") from exc
+                raise GitStatusUnavailable("git could not read the HEAD baseline") from exc
         return None
 
     # ── Internals ─────────────────────────────────────────────────
