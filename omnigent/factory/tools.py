@@ -38,6 +38,7 @@ from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
 from omnigent.factory.access import FactoryCaller, agent_caller, not_found
+from omnigent.factory.beta.mandates import open_proposals_for_agent
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
@@ -491,6 +492,9 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         ),
     }
 
+    result["open_mandate_proposals"] = await to_thread_joined(
+        open_proposals_for_agent, call.factory, project.id, call.conversation.id
+    )
     rules = project_work_rules(settings)
     result["work_rules"] = rules.api_document()
     if rules.error:
@@ -920,7 +924,9 @@ TOOLS: tuple[_Tool, ...] = (
         "project_get",
         "Read this project's mandate, its ordered stages with the end stages (done or "
         "cancelled) last, its max_concurrent_helpers limit, and the identity this session "
-        "works as with its project-specific instructions. Re-read it when they may have "
+        "works as with its project-specific instructions. open_mandate_proposals lists "
+        "waiting proposal ids and proposed_at times, newest first; yours says whether "
+        "this session proposed each one. Re-read it when they may have "
         "changed: the newest text wins over what you were started with." + _SCOPE,
         _NoArguments,
         _project,

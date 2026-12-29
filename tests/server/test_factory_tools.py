@@ -26,7 +26,14 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.role_agents import native_copy_id
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.tools import TOOLS, FactoryTools, _Call, _set_stages, parse_tool_arguments
+from omnigent.factory.tools import (
+    TOOLS,
+    FactoryTools,
+    _Call,
+    _project,
+    _set_stages,
+    parse_tool_arguments,
+)
 from omnigent.harnesses.claude_native.bridge import (
     _TOOL_RELAY_FILE,
     _read_json_file,
@@ -372,6 +379,33 @@ async def test_a_gateway_mounted_with_factory_off_still_refuses_every_call(
     assert listed.status_code == 403, listed.text
     assert called.status_code == 403, called.text
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+
+
+async def test_project_get_adds_no_queries_when_beta_storage_is_unavailable(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """The project response builder keeps its zero-query baseline while beta storage is closed."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    headers = _agent_in(db_uri, project_id)
+    app = client._transport.app
+    app.state.factory_beta_ready = lambda: False
+    failed, result = await _call(client, headers, "project_get")
+    assert not failed, result
+    assert result["open_mandate_proposals"] == []
+
+    factory = app.state.factory
+    session_id, _ = _session_of(headers)
+    conversation = factory.conversation_store.get_conversation(session_id)
+    assert conversation is not None
+    caller = FactoryTools(factory)._caller(conversation, {"run_as": ALICE})
+    arguments = parse_tool_arguments("project_get", {})
+    assert arguments is not None
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        await _project(_Call(factory, caller, conversation, None), arguments)
+    assert statements == []
 
 
 async def test_tools_call_the_board_in_process_as_the_session(
