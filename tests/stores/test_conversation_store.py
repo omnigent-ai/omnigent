@@ -11514,13 +11514,13 @@ def test_pending_count_period_uses_one_update(
 
 
 @pytest.mark.parametrize("recover_with_factory", [False, True])
-def test_pending_count_retries_a_failed_column_check(
+def test_pending_count_failed_column_check_recovers_only_with_factory(
     conversation_store: SqlAlchemyConversationStore,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     recover_with_factory: bool,
 ) -> None:
-    """Failed probes retry; ``since`` stays set inside the retry window on purpose."""
+    """A failed probe leaves the period set until a Factory-on write confirms the column."""
     from types import SimpleNamespace
 
     from omnigent.db.query_context import current_query_name
@@ -11562,7 +11562,7 @@ def test_pending_count_retries_a_failed_column_check(
 
     event.listen(engine, "before_cursor_execute", refuse_first_inspection)
     try:
-        for elapsed, count in ((0, 0), (0, 1), (59, 0), (0, 1)):
+        for elapsed, count in ((0, 0), (0, 1), (61, 0), (0, 1)):
             clock.now += 3600
             monotonic_clock.now += elapsed
             store.set_pending_elicitation_count(session_id, count)
@@ -11577,14 +11577,12 @@ def test_pending_count_retries_a_failed_column_check(
             enabled = True
             store.set_pending_elicitation_count(session_id, 2)
             enabled = False
-        else:
-            monotonic_clock.now += 1
         store.set_pending_elicitation_count(session_id, 0)
         answered = store.get_conversation(session_id, factory_pending_period=True)
         assert answered is not None
         assert (answered.pending_elicitation_count, answered.pending_elicitation_since) == (
             0,
-            None,
+            None if recover_with_factory else start,
         )
 
         enabled = True
@@ -11600,14 +11598,101 @@ def test_pending_count_retries_a_failed_column_check(
         event.remove(engine, "before_cursor_execute", refuse_first_inspection)
 
 
+def test_pending_count_cold_factory_off_failed_inspection_statement_budget(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cold Factory-off writes probe once after failure and clear only after a Factory-on write."""
+    from types import SimpleNamespace
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.factory._beta_helpers import FakeClock
+
+    conversation_store.factory_pending_periods_enabled = lambda: True
+    session_id = conversation_store.create_conversation().id
+    conversation_store.set_pending_elicitation_count(session_id, 1)
+    seeded = conversation_store.get_conversation(session_id, factory_pending_period=True)
+    assert seeded is not None and seeded.pending_elicitation_since is not None
+    start = seeded.pending_elicitation_since
+
+    store = SqlAlchemyConversationStore(db_uri)
+    enabled = False
+    store.factory_pending_periods_enabled = lambda: enabled
+    monotonic_clock = FakeClock()
+    monotonic_clock.now = 0.0
+    monkeypatch.setattr(
+        sqlalchemy_store, "time", SimpleNamespace(monotonic=monotonic_clock), raising=False
+    )
+    engine = get_or_create_engine(db_uri)
+    setup = (
+        {"PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000", "BEGIN IMMEDIATE"}
+        if engine.dialect.name in {"sqlite", "cloudflare_d1"}
+        else set()
+    )
+    inspect_name = "omnigent.conversation_store.inspect_pending_period_column"
+    write_name = "omnigent.conversation_store.set_pending_elicitation_count"
+    queries: list[tuple[str | None, str]] = []
+    inspections: list[tuple[str | None, str]] = []
+    count_update = (
+        "UPDATE omnigent_conversation_metadata SET pending_elicitation_count=?{} "
+        "WHERE omnigent_conversation_metadata.workspace_id = ? "
+        "AND omnigent_conversation_metadata.id = ?"
+    )
+
+    def capture_and_fail_first_inspection(
+        _connection: Any, _cursor: Any, statement: str, *_args: Any
+    ) -> None:
+        if statement in setup:
+            return
+        query = (
+            current_query_name(),
+            re.sub(r"%\([^)]+\)s|%s", "?", " ".join(statement.split())),
+        )
+        queries.append(query)
+        if query[0] == inspect_name:
+            inspections.append(query)
+            if len(inspections) == 1:
+                raise OperationalError(statement, {}, RuntimeError("schema read unavailable"))
+
+    event.listen(engine, "before_cursor_execute", capture_and_fail_first_inspection)
+    try:
+        for elapsed in (0, 61, 3600):
+            monotonic_clock.now = elapsed
+            queries.clear()
+            store.set_pending_elicitation_count(session_id, 0)
+            assert len(inspections) == 1, inspections
+            assert queries == (inspections if elapsed == 0 else []) + [
+                (write_name, count_update.format(""))
+            ]
+            saved = store.get_conversation(session_id, factory_pending_period=True)
+            assert saved is not None
+            assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (0, start)
+
+        enabled = True
+        store.set_pending_elicitation_count(session_id, 1)
+        enabled = False
+        queries.clear()
+        store.set_pending_elicitation_count(session_id, 0)
+        assert len(inspections) == 1, inspections
+        assert queries == [(write_name, count_update.format(", pending_elicitation_since=?"))]
+        answered = store.get_conversation(session_id, factory_pending_period=True)
+        assert answered is not None
+        assert (answered.pending_elicitation_count, answered.pending_elicitation_since) == (
+            0,
+            None,
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_and_fail_first_inspection)
+
+
 def test_pending_period_stale_start_survives_factory_reenable_until_next_zero(
     conversation_store: SqlAlchemyConversationStore,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stale start survives a Factory-off zero write until a Factory-on write confirms
-    the column; the next zero write clears it.
-    """
+    """A Factory-on write preserves a stale start until the next Factory-off zero clears it."""
     from types import SimpleNamespace
 
     from omnigent.db.query_context import current_query_name
