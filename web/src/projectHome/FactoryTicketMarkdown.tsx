@@ -245,6 +245,7 @@ export function TicketMarkdown({
   linkComponent,
   linkedPullRequests,
   incompleteAt,
+  maxMarkdownLength,
 }: {
   children: string;
   sessionId?: string | null;
@@ -255,6 +256,7 @@ export function TicketMarkdown({
   linkComponent?: NonNullable<ComponentProps<typeof ProseMarkdown>["components"]>["a"];
   linkedPullRequests?: LoadedTicketPullRequests;
   incompleteAt?: number;
+  maxMarkdownLength?: number;
 }) {
   const pullRequests = useTicketPullRequestReferences(linkedPullRequests);
   return (
@@ -285,6 +287,7 @@ export function TicketMarkdown({
                 allowWorkspaceImages={Boolean(projectId)}
                 personMentions={personMentions}
                 roleMentions={roleMentions}
+                maxMarkdownLength={maxMarkdownLength}
               >
                 {document}
               </ProseMarkdown>

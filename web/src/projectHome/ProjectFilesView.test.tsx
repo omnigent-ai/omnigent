@@ -1382,6 +1382,28 @@ describe("Factory files", () => {
     },
   );
 
+  it("renders a project Markdown file over 50,000 characters in Preview", async () => {
+    const state = await serve();
+    state.content =
+      "# Execution design\n\n| Prerequisite | Current evidence |\n|---|---|\n" +
+      `| Pipeline access | Read-only |\n\n${"Confirm each item before claiming readiness. ".repeat(1200)}`;
+    mount();
+    await mode("Preview");
+    const preview = within(await screen.findByRole("region", { name: "File preview" }));
+    expect(await preview.findByRole("heading", { name: "Execution design" })).toBeVisible();
+    expect(preview.getByRole("table")).toBeVisible();
+  });
+
+  it("keeps a project Markdown file over the large-preview size as plain text", async () => {
+    const state = await serve();
+    state.content = `# Execution design\n\n${"Confirm each item before claiming readiness. ".repeat(6000)}`;
+    mount();
+    await mode("Preview");
+    const preview = within(await screen.findByRole("region", { name: "File preview" }));
+    expect(await preview.findByText(/^# Execution design/)).toBeVisible();
+    expect(preview.queryByRole("heading", { name: "Execution design" })).toBeNull();
+  });
+
   // Closing a menu must not return focus to its trigger while Find is accepting input.
   it("keeps Find focused after the File actions menu closes", async () => {
     vi.spyOn(Range.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect());
