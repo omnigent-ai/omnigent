@@ -9904,7 +9904,7 @@ def _publish_terminal_pending(
     )
 
 
-def _measured_prefix_bytes(transcript_path: Path) -> int | None:
+def _measured_prefix_bytes(transcript_path: Path, transcript_root: Path | None) -> int | None:
     """
     Measure a just-written resume transcript so the forwarder can skip exactly it.
 
@@ -9914,10 +9914,13 @@ def _measured_prefix_bytes(transcript_path: Path) -> int | None:
 
     :param transcript_path: Resume transcript this launch wrote, e.g.
         ``Path("~/.claude/projects/-Users-me-repo/<sid>.jsonl")``.
+    :param transcript_root: A sandboxed session's pinned transcript root, or ``None``.
     :returns: File size in bytes, or ``None`` when it cannot be measured.
     """
+    from omnigent.harnesses.claude_native.bridge import stat_transcript
+
     try:
-        return transcript_path.stat().st_size
+        return stat_transcript(transcript_path, transcript_root).st_size
     except OSError:
         _logger.warning(
             "Could not measure synthesized Claude resume transcript; "
@@ -11122,6 +11125,10 @@ async def _auto_create_claude_terminal(
     ) -> None:
         """Prepare history using a sandboxed launch's pinned folder when supplied."""
         nonlocal resume_external_session_id, resume_prefix_bytes
+        from omnigent.harnesses.claude_native.bridge import sandboxed_transcript_root
+
+        # A sandboxed launch pinned its root before this; measures stay under it.
+        transcript_root = sandboxed_transcript_root(bridge_dir)
         if server_client is not None and session_external_id is not None:
             from omnigent.harnesses.claude_native.main import (
                 _claude_resume_session_id,
@@ -11153,7 +11160,7 @@ async def _auto_create_claude_terminal(
                 )
                 if _transcript is not None:
                     resume_external_session_id = resume_session_id
-                    resume_prefix_bytes = _measured_prefix_bytes(_transcript)
+                    resume_prefix_bytes = _measured_prefix_bytes(_transcript, transcript_root)
             except Exception:  # best-effort; launch fresh on failure
                 _logger.warning(
                     "Could not synthesize Claude resume transcript for %s; "
@@ -11223,7 +11230,7 @@ async def _auto_create_claude_terminal(
                 resume_external_session_id = our_uuid
                 # Measured with the boundary already inside the clone, so the
                 # forwarder starts past it and never posts it back as a new item.
-                resume_prefix_bytes = _measured_prefix_bytes(_cloned)
+                resume_prefix_bytes = _measured_prefix_bytes(_cloned, transcript_root)
                 # Record the assigned id now so Omnigent reflects the clone's own
                 # Claude session immediately, and a later relaunch resumes it
                 # via the normal cold-resume path (this branch is gated on
@@ -11296,7 +11303,7 @@ async def _auto_create_claude_terminal(
             )
             if _built is not None:
                 resume_external_session_id = our_uuid
-                resume_prefix_bytes = _measured_prefix_bytes(_built)
+                resume_prefix_bytes = _measured_prefix_bytes(_built, transcript_root)
                 # Record the assigned id so Omnigent reflects the clone's own Claude
                 # session and a later relaunch resumes it via the cold-resume
                 # path above. Best-effort, mirroring the clone branch.
