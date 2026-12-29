@@ -9225,32 +9225,40 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         from sqlalchemy import update
 
-        statement = update(SqlConversationMetadata).where(
+        conditions = (
             SqlConversationMetadata.workspace_id == current_workspace_id(),
             SqlConversationMetadata.id == conversation_id,
         )
         if self.factory_pending_periods_enabled and self.factory_pending_periods_enabled():
             now = now_epoch()
             # MySQL evaluates SET left to right, so the period must read the old count first.
-            statement = statement.ordered_values(
-                (
-                    SqlConversationMetadata.pending_elicitation_since,
-                    case(
-                        (literal(count) <= 0, None),
-                        (
-                            func.coalesce(SqlConversationMetadata.pending_elicitation_count, 0)
-                            <= 0,
-                            now,
-                        ),
-                        else_=func.coalesce(
-                            SqlConversationMetadata.pending_elicitation_since, now
+            statement = (
+                update(SqlConversationMetadata)
+                .where(*conditions)
+                .ordered_values(
+                    (
+                        SqlConversationMetadata.pending_elicitation_since,
+                        case(
+                            (literal(count) <= 0, None),
+                            (
+                                func.coalesce(SqlConversationMetadata.pending_elicitation_count, 0)
+                                <= 0,
+                                now,
+                            ),
+                            else_=func.coalesce(
+                                SqlConversationMetadata.pending_elicitation_since, now
+                            ),
                         ),
                     ),
-                ),
-                (SqlConversationMetadata.pending_elicitation_count, count),
+                    (SqlConversationMetadata.pending_elicitation_count, count),
+                )
             )
         else:
-            statement = statement.values(pending_elicitation_count=count)
+            statement = (
+                update(SqlConversationMetadata)
+                .where(*conditions)
+                .values(pending_elicitation_count=count)
+            )
 
         def write(session: Session) -> None:
             session.execute(statement)

@@ -444,10 +444,21 @@ class WriteInventory:
             ):
                 yield operation[-1], receiver, set()
             elif (
-                operation[-1] in {"values", "on_conflict_do_update"}
+                operation[-1] in {"values", "ordered_values", "on_conflict_do_update"}
                 and self.resolve(receiver, scope) & self.tables.keys()
             ):
                 columns = self.assigned_columns(node) if operation[-1] == "values" else None
+                if operation[-1] == "ordered_values":
+                    columns = set()
+                    for expression in node.args:
+                        if (
+                            not isinstance(expression, ast.Tuple)
+                            or len(expression.elts) != 2
+                            or not isinstance(expression.elts[0], ast.Attribute)
+                        ):
+                            columns = None
+                            break
+                        columns.add(expression.elts[0].attr)
                 yield "values", receiver, columns
             elif operation[-1] == "execute" and (
                 len(node.args) > 1 or any(item.arg == "params" for item in node.keywords)
@@ -653,6 +664,7 @@ class WriteInventory:
 
 
 def test_model_ownership_rejects_unknown_tables():
+    """Unknown tables stay unresolved while explicit ownership exceptions apply."""
     inventory = WriteInventory(json.loads(POLICY_PATH.read_text()))
     chain = ("ownership_check",)
     assert inventory.owner("project_tickets", chain) == "project"
@@ -711,6 +723,38 @@ def test_model_ownership_rejects_unknown_tables():
         (
             "dict_unresolved",
             "database.execute(update(SqlConversationMetadata).values(**unknown_values))",
+            "New session-plane",
+        ),
+        (
+            "ordered_session_columns",
+            "database.execute(update(SqlConversationMetadata)"
+            ".ordered_values((SqlConversationMetadata.pending_elicitation_count, 1)))",
+            None,
+        ),
+        (
+            "ordered_project_column",
+            "database.execute(update(SqlConversationMetadata)"
+            ".ordered_values((SqlConversationMetadata.pending_elicitation_count, 1), "
+            '(SqlConversationMetadata.project_id, "example-project")))',
+            "New session-plane",
+        ),
+        (
+            "ordered_unresolved",
+            "database.execute(update(SqlConversationMetadata)"
+            ".ordered_values((SqlConversationMetadata.pending_elicitation_count, 1), "
+            "*unknown_values))",
+            "New session-plane",
+        ),
+        (
+            "ordered_non_attribute",
+            "database.execute(update(SqlConversationMetadata)"
+            '.ordered_values(("project_id", "example-project")))',
+            "New session-plane",
+        ),
+        (
+            "ordered_malformed_tuple",
+            "database.execute(update(SqlConversationMetadata)"
+            ".ordered_values((SqlConversationMetadata.pending_elicitation_count,)))",
             "New session-plane",
         ),
         (
@@ -782,6 +826,7 @@ def test_model_ownership_rejects_unknown_tables():
     ids=lambda case: case[0],
 )
 def test_implementation_effects(case):
+    """Known session columns pass while project writes and unknown columns stay flagged."""
     mutation, body, message = case
     module = "omnigent.server.app" if mutation == "lifespan" else "omnigent.ownership_fixture"
     policy = json.loads(POLICY_PATH.read_text())
@@ -851,6 +896,7 @@ def create_app():
 
 
 def test_session_project_write_ownership(db_uri, tmp_path, monkeypatch):
+    """Session-plane project writes match the reviewed baseline without stale entries."""
     monkeypatch.setenv("OMNIGENT_DEVICE_GRANT_ENABLED", "1")
     monkeypatch.setenv("OMNIGENT_DEVICE_CLIENT_SECRET", "route-inventory")
     policy = json.loads(POLICY_PATH.read_text())
