@@ -14,7 +14,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.connection_rules import (
     ConnectionRule,
     ConnectionRuleStore,
-    ConnectionRuleUnreadableError,
+    read_connection_rule,
 )
 from omnigent.factory.beta.slack_manager import (
     MANAGER_FIRST_RUN,
@@ -28,7 +28,7 @@ from omnigent.factory.beta.slack_manager import (
     create_watcher_task,
     watcher_prompt,
 )
-from omnigent.factory.beta.store import BetaRevisionConflictError
+from omnigent.factory.beta.store import BetaRevisionConflictError, BetaUnreadableDocumentError
 from omnigent.factory.beta.watcher_health import STARTUP_LABEL_KEYS, watcher_matches
 from omnigent.factory.managed_tasks import WatcherTarget, managed_task_run_allowed
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
@@ -282,9 +282,15 @@ def rule_watcher_problem(
     watcher. The rule must be active with this task as its watcher, saved as the rule asks.
     """
     project_id, rule_id = target
+    if not factory.beta_ready():
+        return _UNAVAILABLE
     try:
-        rule = ConnectionRuleStore(factory.beta).get(project_id, rule_id)
-    except ConnectionRuleUnreadableError:
+        # The preflight has just read the project and its gate, so read only the rule.
+        doc = factory.beta.get_doc_after_gate(
+            project_id, "connection_rule", rule_id, require_readable=True
+        )
+        rule = read_connection_rule(doc.payload) if doc is not None else None
+    except (BetaUnreadableDocumentError, KeyError, TypeError, ValueError):
         rule = None
     if rule is None:
         return _UNAVAILABLE

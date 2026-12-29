@@ -71,10 +71,14 @@ async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
     make: Any, db_uri: str
 ) -> None:
     app, _, task = await rule_watcher(make, db_uri)
+    # An hourly fire nearly always finds the project's gate cache expired.
+    app.state.factory._gate_cache.clear()
     prompts: list[str] = []
     with recorded_statements(engines=[sa.Engine]) as statements:
         delivered, run = await _fire(app, task, prompts=prompts)
     assert delivered == [(task.session_id, task.prompt)]
+    # The rule is read after the preflight's gate, so the project is read once.
+    assert len([sql for sql in statements if "FROM projects" in sql]) == 1
     # One rule read a run: no Slack link or first-start marker is read for it.
     assert len([sql for sql in statements if "beta_factory" in sql]) == 1
     # A Slack manager's sender note would tell a GitHub watcher about Slack senders.
