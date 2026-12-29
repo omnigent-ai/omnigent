@@ -32,6 +32,7 @@ CONVERSATION_READS = frozenset(
         "list_child_conversation_ids_by_parent",
         "list_child_conversation_ids_page",
         "list_project_conversation_ids_page",
+        "list_project_pending_periods_page",
         "list_side_chat_ids",
         "get_item",
         "factory_delivery_saved",

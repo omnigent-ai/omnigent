@@ -3075,6 +3075,9 @@ def create_app(
         lambda: app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY),
         "saved_message_delivery",
     )
+    conversation_store.factory_pending_periods_enabled = lambda: (
+        app.state.feature_flags.may_be_enabled(Feature.FACTORY)
+    )
     conversation_store.runner_binding_project = lambda conversation, read_project: (
         runner_binding_project(
             getattr(app.state, "factory", None),

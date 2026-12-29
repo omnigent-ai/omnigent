@@ -183,6 +183,7 @@ class _Board:
         self.flag_off: set[str] = set()
         self.flag_reads: list[tuple[str | None, int, str | None]] = []
         self.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory,factory_digest_writes"})
+        self.conversations.factory_pending_periods_enabled = lambda: True
         self.factory = FactoryRuntime(
             db_uri,
             enabled_for=self._enabled,

@@ -590,8 +590,6 @@ class FactoryRuntime:
         self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store
-        if conversation_store is not None:
-            conversation_store.factory_pending_periods_enabled = self.may_be_enabled
         self.permission_store = permission_store
         self._session_owner = session_owner
         self.authenticated = authenticated
