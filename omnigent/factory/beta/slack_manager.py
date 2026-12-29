@@ -164,9 +164,13 @@ def manager_state(
     project: Project,
     binding: dict[str, Any],
     *,
+    payload: dict[str, Any] | None = None,
     lead_started: bool | None = None,
 ) -> str:
-    """Report the watcher's state; one that differs from its canonical form needs Repair."""
+    """Report the watcher's state; one that differs from its canonical form needs Repair.
+
+    *payload* is the stored link *binding* was read from, if the caller has it.
+    """
     if binding.get("manager_state") == "needs_repair":
         return "needs_repair"
     tasks = factory.slack_manager_tasks()
@@ -175,15 +179,15 @@ def manager_state(
         if tasks and binding.get("manager_task_id")
         else None
     )
-    payload: dict[str, Any] = binding
     owned = task is not None and watcher_owned(SLACK, binding, task)
     # The binding in hand names the owner, so another account's task costs no document read.
     # The view leaves out a pending operation's marker, which health reads from the document.
-    if owned or binding.get("manager_operation_pending"):
+    if payload is None and (owned or binding.get("manager_operation_pending")):
         saved = factory.beta.get_doc_after_gate(project.id, BINDING_KIND, binding["id"])
         if saved is None:
             return "needs_repair"
         payload = saved.payload
+    payload = binding if payload is None else payload
     if task is not None and owned:
         binding["desired_state"] = payload.get(
             "desired_state", "paused" if task.state == "paused" else "active"

@@ -20,7 +20,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -199,10 +199,21 @@ def list_links(
     limit: int = 50,
 ) -> Page[dict[str, Any]]:
     """One page of the project's links, in id order."""
-    store = factory.beta
-    page = store.list_docs(project_id, BINDING_KIND, after=after, limit=limit)
+    page = _link_page(factory, project_id, after=after, limit=limit)
+    return Page([view for view, _ in page.items], page.next_cursor)
+
+
+def _link_page(
+    factory: FactoryRuntime, project_id: str, *, after: str | None, limit: int
+) -> Page[tuple[dict[str, Any], dict[str, Any]]]:
+    """One page of the project's links in id order, each as its view and stored payload."""
+    page = factory.beta.list_docs(project_id, BINDING_KIND, after=after, limit=limit)
     return Page(
-        [_link_json(doc.key, doc.payload, factory) for doc in page.items if doc.payload["v"] == 1],
+        [
+            (_link_json(doc.key, doc.payload, factory), doc.payload)
+            for doc in page.items
+            if doc.payload["v"] == 1
+        ],
         page.next_cursor,
     )
 
@@ -679,9 +690,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         return resolve
 
     async def add_manager_states(
-        request: Request, caller: BetaCaller, links: list[dict[str, Any]]
+        request: Request,
+        caller: BetaCaller,
+        links: Sequence[tuple[dict[str, Any], dict[str, Any] | None]],
     ) -> None:
-        """Add each link's manager state, and why it needs action, the same for every route."""
+        """Add each link view's manager state, and why it needs action, the same for every
+        route. A view's stored payload, when given, is judged without reading it again."""
         from omnigent.factory.beta.slack_manager import manager_lead_started, manager_state
 
         # Shared health checks use the live owner's generation, never the reader's.
@@ -702,12 +716,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     lead_started = await asyncio.to_thread(
                         manager_lead_started, request.app.state.factory, caller.project
                     )
-            for found in links:
+            for found, payload in links:
                 found["manager_state"] = await asyncio.to_thread(
                     manager_state,
                     request.app.state.factory,
                     caller.project,
                     found,
+                    payload=payload,
                     lead_started=lead_started,
                 )
                 if found["manager_state"] in ("needs_repair", "lead_not_started"):
@@ -726,10 +741,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         """One page of the Slack channels the project is linked to, in link id order."""
         page = await asyncio.to_thread(
-            list_links, request.app.state.factory, caller.project.id, after=after, limit=limit
+            _link_page, request.app.state.factory, caller.project.id, after=after, limit=limit
         )
         await add_manager_states(request, caller, page.items)
-        data = page.items
+        data = [view for view, _ in page.items]
         if not caller.is_owner:
             data = [
                 {
@@ -1093,7 +1108,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         found = await asyncio.to_thread(save)
         if found is None:
             raise OmnigentError("This project has no such Slack link", code=ErrorCode.NOT_FOUND)
-        await add_manager_states(request, caller, [found])
+        await add_manager_states(request, caller, [(found, None)])
         return found
 
     @router.get(base + "/audit")

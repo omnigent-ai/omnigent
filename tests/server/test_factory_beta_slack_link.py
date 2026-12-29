@@ -1798,8 +1798,11 @@ async def test_provisioning_failure_and_interrupted_repair_recover(
         assert factory.beta.update_claim_metadata(
             project, kind, binding["id"], {"manager_operation": marker}, claim_kind=claim
         )
-        listed = (await client.get(_links(project))).json()["data"][0]
+        with recorded_statements(engines=[factory.beta._engine]) as statements:
+            listed = (await client.get(_links(project))).json()["data"][0]
         assert (listed["manager_state"], listed["manager_reason"]) == (state, reason)
+        # Health judges the listed link without reading it again.
+        assert sum("beta_factory_docs" in sql for sql in statements) == 1, statements
     path = f"{_links(project)}/{binding['id']}"
     repaired = await client.post(path + "/repair")
     assert repaired.status_code == 200, repaired.text
