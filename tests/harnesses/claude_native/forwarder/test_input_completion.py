@@ -181,7 +181,9 @@ def test_only_an_armed_stop_adds_an_anchor_and_removal_restores_the_envelope(
     monkeypatch.setattr(
         hook,
         "record_hook_event",
-        lambda _directory, event, *, check_transcript_root=True: recorded.append(dict(event)),
+        lambda _directory, event, *, check_transcript_root=True, tmux_pane=None: recorded.append(
+            dict(event)
+        ),
     )
     monkeypatch.setattr(hook, "_conversation_url_for_active_session", lambda *args: None)
     monkeypatch.setattr(

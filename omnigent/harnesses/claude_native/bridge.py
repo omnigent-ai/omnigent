@@ -317,6 +317,7 @@ _TERMINAL_ENV_HEADERS = (
     (TERMINAL_INSTANCE_ID_ENV, "X-Omnigent-Terminal-Instance-Id"),
     (TERMINAL_LAUNCH_ID_ENV, "X-Omnigent-Terminal-Launch-Id"),
     (TERMINAL_LAUNCH_SESSION_ID_ENV, "X-Omnigent-Terminal-Launch-Session-Id"),
+    ("TMUX_PANE", "X-Omnigent-Tmux-Pane"),
 )
 _TMUX_FILE = "tmux.json"
 # Written into the pane's private dir just before Omnigent kills the pane, so the
@@ -6171,7 +6172,11 @@ def open_transcript_directory(directory: str | Path, root: Path) -> int:
 
 
 def record_hook_event(
-    bridge_dir: Path, payload: _JsonObject, *, check_transcript_root: bool = True
+    bridge_dir: Path,
+    payload: _JsonObject,
+    *,
+    check_transcript_root: bool = True,
+    tmux_pane: str | None = None,
 ) -> None:
     """
     Record one Claude Code hook payload in the bridge directory.
@@ -6182,6 +6187,7 @@ def record_hook_event(
         "/home/user/.claude/projects/x/session.jsonl"}``.
     :param check_transcript_root: False for an unsandboxed hook subprocess only;
         host readers independently enforce their recorded root.
+    :param tmux_pane: Tmux pane reported by the hook process environment.
     :returns: None.
     """
     _ensure_secure_dir(bridge_dir)
@@ -6214,11 +6220,28 @@ def record_hook_event(
             isinstance(transcript_path, str) and "subagents" in Path(transcript_path).parts
         )
         pinned = state.get("claude_session_id")
-        # Identity pin: only a SessionStart or an event from the already-pinned
-        # session may change transcript/session identity; a side-channel event
-        # (e.g. a background Task agent's edge) must not re-aim the forwarder.
-        identity_allowed = not child_identity and (
+        pinned_pane = state.get("tmux_pane")
+        # A restart in the same pane can have a new session ID; a teammate
+        # starting in another pane must not replace the main transcript.
+        foreign_startup = (
             event_name == "SessionStart"
+            and payload.get("source") == "startup"
+            and isinstance(pinned, str)
+            and bool(pinned)
+            and isinstance(claude_session_id, str)
+            and bool(claude_session_id)
+            and claude_session_id != pinned
+            and not (
+                isinstance(tmux_pane, str)
+                and tmux_pane
+                and isinstance(pinned_pane, str)
+                and pinned_pane
+                and tmux_pane == pinned_pane
+            )
+        )
+        # Only a rotation or an event from the pinned session may change identity.
+        identity_allowed = not child_identity and (
+            (event_name == "SessionStart" and not foreign_startup)
             or (
                 isinstance(claude_session_id, str)
                 and claude_session_id != ""
@@ -6226,6 +6249,8 @@ def record_hook_event(
             )
         )
         if identity_allowed:
+            if isinstance(tmux_pane, str) and tmux_pane:
+                state["tmux_pane"] = tmux_pane
             if isinstance(transcript_path, str) and transcript_path:
                 state["transcript_path"] = transcript_path
             if isinstance(claude_session_id, str) and claude_session_id:
