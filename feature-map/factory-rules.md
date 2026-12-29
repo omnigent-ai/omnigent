@@ -251,6 +251,8 @@ without SQL and stops disabled subscriptions. Hints carry stages without ticket 
 The client debounces for one second and finishes each batch before the next. Up to five
 IDs refresh the summary and every loaded page of affected source/destination lanes, rebuilding
 cursors sequentially; small hints leave search until another reconciliation.
+A Kind-filtered or grouped board refreshes its whole view on every frame instead: every
+loaded page of every lane or group, plus its counts.
 Each ordinary lane page reads tickets and read-state: single-page comments/moves typically
 cost three/five HTTP requests. Larger, overflow, project-wide, unknown-stage and null-stage
 deletion batches refresh all active board queries, including search/groups and every loaded
