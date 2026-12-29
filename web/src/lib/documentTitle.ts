@@ -1,6 +1,7 @@
 import { useEffect } from "react";
-import { DEFAULT_APP_NAME, useAppName } from "./branding";
+import { DEFAULT_APP_NAME, useAppName, useServerName } from "./branding";
 import { useIsEmbedded } from "./embedded";
+import { formatTabTitle } from "./serverNames";
 
 /** Joins a tab title's parts, e.g. `"Payments" · "Board"`, skipping empty ones. */
 export function joinTitle(...parts: (string | null | undefined)[]): string {
@@ -16,9 +17,10 @@ let mountedTitleOwners = 0;
  * the title. Does nothing when the UI is embedded in a host page, which owns it.
  */
 export function useDocumentTitle(title: string | null | undefined): void {
-  const appName = useTabAppName();
+  const serverName = useServerName();
+  const appName = formatTabTitle(useTabAppName(), serverName);
   const embedded = useIsEmbedded();
-  const text = title?.trim() || appName;
+  const text = title?.trim() ? formatTabTitle(title.trim(), serverName) : appName;
   useEffect(() => {
     if (embedded) return;
     document.title = text;
@@ -36,7 +38,8 @@ export function useDocumentTitle(title: string | null | undefined): void {
  * an error fallback or a loading screen. Call it once at the app's root.
  */
 export function useFallbackDocumentTitle(): void {
-  const appName = useTabAppName();
+  const serverName = useServerName();
+  const appName = formatTabTitle(useTabAppName(), serverName);
   const embedded = useIsEmbedded();
   // Children's effects run first, so a page that titles the tab is already counted.
   useEffect(() => {

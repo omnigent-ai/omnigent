@@ -20,6 +20,12 @@ function withInfo(children: ReactNode, info: ServerInfo | "loading" = "loading")
 }
 
 describe("useDocumentTitle", () => {
+  it("includes the server name in page and fallback titles", () => {
+    const view = render(withInfo(<Page title="Chat" />, { ...branded, server_name: "Staging" }));
+    expect(document.title).toBe("Chat · Staging");
+    view.unmount();
+    expect(document.title).toBe("Acme Agent · Staging");
+  });
   beforeEach(() => {
     document.title = "Host page";
   });

@@ -32,13 +32,16 @@ _LOGOS = {
 }
 
 
-def _stub_info(page: Page, branding: object) -> None:
-    """Serve ``/v1/info`` carrying only ``branding``; the SPA defaults the rest.
+def _stub_info(page: Page, branding: object, *, server_name: str | None = None) -> None:
+    """Serve ``/v1/info`` carrying ``branding`` (and optional ``server_name``).
 
-    ``resolveServerInfo`` reads every other field defensively, so a payload with
-    just ``branding`` yields a stock, accounts-off server.
+    ``resolveServerInfo`` reads every other field defensively, so a minimal
+    payload yields a stock, accounts-off server.
     """
-    page.route("**/v1/info", lambda route: route.fulfill(json={"branding": branding}))
+    payload: dict[str, object] = {"branding": branding}
+    if server_name is not None:
+        payload["server_name"] = server_name
+    page.route("**/v1/info", lambda route: route.fulfill(json=payload))
 
 
 def _stub_logos(page: Page) -> None:
@@ -123,3 +126,16 @@ def test_unbranded_keeps_defaults_and_hides_credit(page: Page, live_server: str)
     # Exact, so a project such as "Omnigent Automation" another test created can't match.
     expect(page.get_by_role("link", name="Omnigent", exact=True)).to_be_visible()
     expect(page.get_by_test_id("powered-by-omnigent")).to_have_count(0)
+
+
+def test_server_name_shows_in_browser_picker_and_tab_title(page: Page, live_server: str) -> None:
+    """``server_name`` on ``/v1/info`` identifies the server in browser tabs and sidebar."""
+    base_url = live_server
+    _stub_info(page, None, server_name="Acme Staging")
+    _open_landing(page, base_url)
+
+    expect(page).to_have_title(re.compile(r"Omnigent · Acme Staging"))
+    expect(page.get_by_test_id("sidebar-server-picker-host")).to_have_text("Acme Staging")
+    page.get_by_test_id("sidebar-server-picker").click()
+    host = base_url.split("://", 1)[1].rstrip("/")
+    expect(page.get_by_role("menuitem").filter(has_text="Acme Staging")).to_contain_text(host)
