@@ -14,6 +14,8 @@ from omnigent.factory.ticket_store import parse_id
 MAX_MANAGED_LOOKUPS = 500
 #: ``managed_by`` kind for a marked task whose ownership the server can't verify.
 UNVERIFIED = "unverified"
+#: Ends a watcher's failed-start reason; server code shows it too, outside the beta package.
+START_RETRY_ADVICE = "Use Repair to try again."
 _HEADER_PREFIX = "<!-- omnigent-trigger v1 "
 _HEADER = re.compile(r"<!-- omnigent-trigger v1 ([^\n]*) -->\n")
 # A manager's header is under 500 characters; a longer one is never decoded.
@@ -41,6 +43,10 @@ class ConnectionProvider:
     owner_path: tuple[str, ...]
     #: The audit stream for its watcher's lifecycle, if it has one.
     audit_stream: str | None
+    #: Has a Repair route in Connections.
+    repairable: bool = False
+    #: Whether its replies can post as the Omnigent bot instead of the Lead's account.
+    bot_sender: bool = False
 
     def owner(self, payload: Mapping[str, Any]) -> str | None:
         """The account a document's watcher runs as, or None when it isn't a string."""
@@ -76,6 +82,8 @@ PROVIDERS = {
             "created_manager_task_id",
             ("linked_by",),
             "slack_audit",
+            repairable=True,
+            bot_sender=True,
         ),
         _rule("jira", "Jira"),
         _rule("linear", "Linear"),
@@ -122,12 +130,15 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
     source = config.get("source")
     project = target.get("projectId")
     binding, rule = target.get("bindingId"), target.get("ruleId")
-    if binding is not None:
+    github_rule = config.get("provider") == "github"
+    if binding is not None and not github_rule:
         if source != "slack":
             return None
         connection, kind = binding, "slack_binding"
     else:
+        # A GitHub rule's header also names a binding for older servers, and then its provider.
         connection, kind = rule, "connection_rule"
+        source = "github" if github_rule else source
     if not isinstance(project, str) or not isinstance(connection, str):
         return None
     if parse_id(project) != project or parse_id(connection) != connection:

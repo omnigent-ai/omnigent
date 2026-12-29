@@ -12,8 +12,10 @@ local; automatic client sync and shared/machine scope controls remain deferred.
   config, invalid keys, legacy scalar harness settings, and custom config homes.
 - `project-defaults`: project YAML overrides user YAML for the model and the
   default harness; cover absent files, explicit clears, and scalar harness
-  selection. Server selection and per-harness commands and arguments are read
-  only from user YAML, and `config list` names any ignored project entries.
+  selection. Server selection comes from `--server`, then a non-empty
+  `OMNIGENT_SERVER`, then user YAML; project YAML never selects it. Per-harness
+  commands and arguments are read only from user YAML, and `config list` shows
+  the on-disk defaults and names any ignored project entries.
 - `launch-choice`: explicit invocation choices take precedence over defaults;
   keep configured startup arguments ordered before invocation arguments.
 - `inspect-host-defaults`: inspect the selected host's startup settings and
@@ -41,7 +43,8 @@ local; automatic client sync and shared/machine scope controls remain deferred.
 project. Use `omnigent config list` to inspect the files and
 `omnigent config unset [--global] model` to remove a value. Startup commands
 and argument lists are configured in the user file's per-harness mappings, as is
-`harness.codex-native.app_server`, a wrapper for Codex's session app-servers;
+`harness.codex-native.app_server`, a wrapper for Codex's session app-servers,
+model and account probes, and background titles;
 `config list` names any project-file entries it ignores.
 
 **Launch:** run `omnigent run` with an agent/default agent and optional model

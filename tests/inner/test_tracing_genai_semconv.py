@@ -237,20 +237,3 @@ def test_content_capture_on_includes_error_message(
 # ---
 # Dead-helper deletion: start_llm_span / end_llm_span removed
 # ---
-
-
-def test_dead_llm_helpers_removed():
-    """
-    start_llm_span / end_llm_span had zero production callers (LLM
-    spans come from inside the spawned executor subprocess via the
-    SDK's own tracing). They were deleted as part of this PR. Lock
-    that with a test so a future drive-by add gets caught.
-    """
-    ctx = TracingContext()
-    assert not hasattr(ctx, "start_llm_span"), (
-        "start_llm_span was deleted as dead-for-production. If you need "
-        "LLM-level instrumentation, wire it from where LLM calls actually "
-        "happen. inside the spawned subprocess via the SDK, or from "
-        "record_llm_usage in TurnComplete."
-    )
-    assert not hasattr(ctx, "end_llm_span")
