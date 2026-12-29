@@ -34,6 +34,7 @@ from omnigent.factory.connection_deliveries import (
     ConnectionDelivery,
 )
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.managed_tasks import WatcherTarget
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL as TARGET_LABEL
 from omnigent.factory.slack_trigger import ManagerPlacement
@@ -178,7 +179,7 @@ async def _ensure(env: Any) -> Any:
         ensure_manager,
         env.factory,
         env.factory.project(env.project),
-        env.binding,
+        WatcherTarget(env.project, env.binding, "slack_binding"),
         env.agent_id,
         placement=env.placement,
     )

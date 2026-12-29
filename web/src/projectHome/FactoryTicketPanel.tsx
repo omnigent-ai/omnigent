@@ -41,6 +41,7 @@ import {
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { canReturnFocusTo } from "@/lib/focusReturn";
 import {
   isComposerAltNewlineKey,
@@ -78,12 +79,15 @@ import { StageIcon } from "./FactoryStageAppearance";
 import { isTicketPriority, TicketPriorityPicker } from "./FactoryTicketPriority";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
-import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
+import {
+  FactoryTicketAttachments,
+  factoryTicketAttachmentsOptions,
+} from "./FactoryTicketAttachments";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
 import { FactoryTicketWaitCard } from "./FactoryTicketWaitCard";
 import { askCommentText } from "./factoryTicketEvents";
-import { useLoadedTicketEvents } from "./useFactoryTicketActivity";
+import { factoryTicketActivityOptions, useLoadedTicketEvents } from "./useFactoryTicketActivity";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import {
@@ -101,6 +105,7 @@ import {
 } from "./FactoryTicketInlineEditor";
 import {
   FactoryTicketPullRequests,
+  factoryTicketPullRequestsOptions,
   refreshTicketPullRequests,
   useLoadedTicketPullRequests,
 } from "./FactoryTicketPullRequests";
@@ -286,6 +291,8 @@ function FactoryTicketPanelBody({
   const { setEditing, setTitle, setDescription, changeStage, writePending } = editor;
   const removalRevision = useRef(0);
   const ticketKey = `${projectId}:${ticketId}`;
+  const [opening, setOpening] = useState(() => ({ key: ticketKey, at: Date.now() }));
+  if (opening.key !== ticketKey) setOpening({ key: ticketKey, at: Date.now() });
   const [removedKey, setRemovedKey] = useState<string | null>(null);
   const unavailable = removedKey === ticketKey;
   useEffect(() => {
@@ -311,6 +318,33 @@ function FactoryTicketPanelBody({
     ...factoryTicketQuery(client, projectId, ticketId),
     enabled: !unavailable,
   });
+  useEffect(() => {
+    if (!ticketId || !ticketQuery.isPending || unavailable) return;
+    // Sections that join a prefetch inherit its retry, so the options carry it: only
+    // transient errors retry, and a denied ticket costs one attempt per read.
+    void client.prefetchInfiniteQuery(factoryTicketAttachmentsOptions(projectId, ticketId));
+    void client.prefetchInfiniteQuery(factoryTicketPullRequestsOptions(projectId, ticketId));
+  }, [client, projectId, ticketId, ticketQuery.isPending, unavailable]);
+  const info = useServerInfo();
+  const activityTarget = parseEventPosition(search.get("event"));
+  const loadsOlder = info !== "loading" && info.factory_ticket_events_newest_first === true;
+  const incremental = info !== "loading" && info.ticket_activity_push === true;
+  const activityReady = info !== "loading" && !activityPaused && activityTarget === null;
+  useEffect(() => {
+    if (!ticketId || !ticketQuery.isPending || unavailable || !activityReady) return;
+    void client.prefetchInfiniteQuery(
+      factoryTicketActivityOptions(client, projectId, ticketId, loadsOlder, incremental),
+    );
+  }, [
+    client,
+    projectId,
+    ticketId,
+    ticketQuery.isPending,
+    unavailable,
+    activityReady,
+    loadsOlder,
+    incremental,
+  ]);
   const updateDescriptionMedia = (update: (current: string) => string) =>
     ticketQuery.data && editor.change(ticketQuery.data, "description", update);
   const descriptionMedia = useFactoryTicketMedia(
@@ -386,6 +420,7 @@ function FactoryTicketPanelBody({
     <FactoryTicketAttachments
       projectId={projectId}
       ticketId={ticketId}
+      openedAt={opening.at}
       canEdit={canEdit}
       level={permissionLevel}
     />
@@ -564,6 +599,7 @@ function FactoryTicketPanelBody({
         <FactoryTicketPullRequests
           projectId={projectId}
           ticketId={ticketId}
+          openedAt={opening.at}
           attachment={
             canEdit
               ? {
@@ -760,6 +796,7 @@ function FactoryTicketPanelBody({
           <TicketActivity
             projectId={projectId}
             ticketId={ticketId}
+            openedAt={opening.at}
             lastPosition={ticket.last_position}
             paused={activityPaused}
             viewerId={viewerId}
@@ -1102,6 +1139,7 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
 function TicketActivity({
   projectId,
   ticketId,
+  openedAt,
   lastPosition,
   paused,
   viewerId,
@@ -1110,6 +1148,7 @@ function TicketActivity({
 }: {
   projectId: string;
   ticketId: string;
+  openedAt: number;
   lastPosition: number;
   paused: boolean;
   viewerId: string | null;
@@ -1121,6 +1160,7 @@ function TicketActivity({
     <FactoryTicketActivity
       projectId={projectId}
       ticketId={ticketId}
+      openedAt={openedAt}
       lastPosition={lastPosition}
       firstUnreadPosition={firstUnreadPosition}
       viewerId={viewerId}

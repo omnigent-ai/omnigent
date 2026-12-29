@@ -148,6 +148,33 @@ def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreemen
         assert required in home
 
 
+def test_setup_asks_about_moving_work_and_plans_an_import_and_new_item_intake() -> None:
+    """Guard the move-from-another-queue question, its plan options and the Lead's part."""
+    skill = (FRAMEWORK_SKILLS_DIR / "setup-project" / "SKILL.md").read_text()
+    ask = _flat(skill.split("## 2. Ask the owner\n", 1)[1].split("## 3.", 1)[0])
+    assert ask.index("**Scope:**") < ask.index("**Moving work:**") < ask.index("**Review:**")
+    assert "which items come over and which side is the source of truth" in ask
+    plan = _flat(skill.split("## 4. Suggest the team\n", 1)[1].split("## 5.", 1)[0])
+    for required in (
+        "**Open items, from any source:** a one-time import",
+        "a watcher the owner adds in the board's **Connections** menu",
+        "When Connections doesn't support the source or isn't available, offer an automation",
+        "files only new items, after searching the board for each item's source link",
+        "so it doesn't replace the import",
+        "moves or closes tickets as their source items change",
+        "ask the owner how often each automation runs",
+        "the old dispatcher stops",
+        "the sync runs one way",
+    ):
+        assert required in plan
+    setup = _flat(skill.split("## 5. Set up the stages and team\n", 1)[1].split("## 6.", 1)[0])
+    assert "with its source link in the ticket description" in setup
+    assert "at the interval the owner chose" in setup
+    lead = _flat(LEAD_SKILL)
+    assert "run its import yourself and file each open item only once" in lead
+    assert "hand out that work yourself" in lead
+
+
 @ROLE_TEXTS
 def test_every_role_asks_a_person_right_away_when_blocked(text: str) -> None:
     """Guards that a blocked agent raises needs-human at once instead of stopping quietly."""

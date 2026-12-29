@@ -3406,6 +3406,7 @@ describe("Factory ticket board levels", () => {
     },
   );
 
+  // Settled prefetches must count as mount reads before live activity refreshes the listing.
   it("shows a pull request an agent links while the ticket is open", async () => {
     let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
     vi.mocked(watchTicketActivity).mockImplementation((_ticket, listener) => {
@@ -3429,11 +3430,22 @@ describe("Factory ticket board levels", () => {
     let linked = false;
     let listingReads = 0;
     let attachmentReads = 0;
+    let client: QueryClient;
     const page = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
     serve({
       owned: true,
       level: LEVEL_EDIT,
-      override: (_method, path) => {
+      override: async (method, path) => {
+        if (method === "GET" && path === ticketPath) {
+          await waitFor(() => {
+            expect(
+              client.getQueryState(factoryKeys.ticketPullRequests(PROJECT_ID, TICKET_ID))?.status,
+            ).toBe("success");
+            expect(
+              client.getQueryState(factoryKeys.ticketAttachments(PROJECT_ID, TICKET_ID))?.status,
+            ).toBe("error");
+          });
+        }
         if (path === `${ticketPath}/events`)
           return [200, page(linked ? [...events, output] : events)];
         if (path === `${ticketPath}/pull-requests`) {
@@ -3447,7 +3459,7 @@ describe("Factory ticket board levels", () => {
         return undefined;
       },
     });
-    const client = renderHome(true, "/projects/Payments", { push: true });
+    client = renderHome(true, "/projects/Payments", { push: true });
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
     // Editors can attach a PR even before any links arrive.

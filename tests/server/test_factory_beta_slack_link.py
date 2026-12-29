@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
@@ -1786,6 +1787,22 @@ async def test_provisioning_failure_and_interrupted_repair_recover(
         linked = await _link(client, project)
     assert linked.status_code == 200 and linked.json()["manager_state"] == "needs_repair"
     binding = linked.json()
+    # Before its watcher exists, a start or Repair in flight shows starting until it expires.
+    kind, claim = slack_link.BINDING_KIND, slack_link.CLAIM_KIND
+    for started_at, state, reason in (
+        (time.time(), "starting", "Repair is in progress; polling is held."),
+        (0, "needs_repair", "A previous repair did not finish; click Repair. Polling is held."),
+        (None, "needs_repair", "Use Repair to restore this Slack manager"),
+    ):
+        marker = None if started_at is None else {"token": "other", "started_at": started_at}
+        assert factory.beta.update_claim_metadata(
+            project, kind, binding["id"], {"manager_operation": marker}, claim_kind=claim
+        )
+        with recorded_statements(engines=[factory.beta._engine]) as statements:
+            listed = (await client.get(_links(project))).json()["data"][0]
+        assert (listed["manager_state"], listed["manager_reason"]) == (state, reason)
+        # Health judges the listed link without reading it again.
+        assert sum("beta_factory_docs" in sql for sql in statements) == 1, statements
     path = f"{_links(project)}/{binding['id']}"
     repaired = await client.post(path + "/repair")
     assert repaired.status_code == 200, repaired.text
@@ -2086,3 +2103,19 @@ async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any
     # A fresh pooled connection's PRAGMAs depend on pool timing, not on the poll's work.
     queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
     assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS, "\n".join(queries)
+
+
+@pytest.mark.asyncio
+async def test_a_repairs_held_sync_leaves_an_unusable_replacement_paused(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under its own marker, Repair resumes the replacement only if it could fire."""
+    app, client, project, binding, _ = await _manager(make)
+    unusable = ("session_unusable", "The session can't continue.")
+    monkeypatch.setattr(
+        app.state.factory, "slack_manager_session_problem", lambda task, source: unusable
+    )
+    repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert repaired.status_code == 200, repaired.text
+    replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
+    assert replacement.session_id is not None and replacement.state == "paused"

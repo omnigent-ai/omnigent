@@ -45,12 +45,14 @@ from omnigent.automation_permissions import (
 from omnigent.db.account_authority import account_generation, current_account_user
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import (
+    AGENT_REPORTED_REASON_MAX_CHARS,
     DEFAULT_SCHEDULED_TASK_RETRIES,
     MAX_SCHEDULED_TASK_POLICIES,
     MAX_SCHEDULED_TASK_RETRIES,
     SCHEDULED_TASK_POLICY_NAME_MAX_CHARS,
     ScheduledTaskOverlapMode,
     ScheduledTaskPolicy,
+    encode_agent_reported_outcome,
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
@@ -191,6 +193,8 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    SCHEDULED_TASK_OUTCOME_LABEL_KEY,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     LoopSessionSupersededError,
@@ -269,6 +273,22 @@ _SESSION_SANDBOX_REMINDER_MSG = (
     "for that session: an automation can't continue a session in a sandbox it didn't "
     "start. Create an automation instead."
 )
+
+
+class ScheduledRunOutcomeRequest(BaseModel):
+    """A scheduled run's agent reporting the run as blocked or failed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["blocked", "failed"]
+    reason: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=AGENT_REPORTED_REASON_MAX_CHARS,
+            pattern=r"^[^\r\n]*\S[^\r\n]*$",
+        ),
+    ]
 
 
 class AutomationFailurePage(BaseModel):
@@ -4500,6 +4520,49 @@ def create_scheduled_tasks_router(
                     exc_info=True,
                 )
         return {"timer_id": task.id, "status": "cancelled"}
+
+    def _continues_session(run: ScheduledTaskRun, conv: Conversation) -> bool:
+        """Whether *run* sent its prompt into a session an earlier run created."""
+        if conv.labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY) == run.id:
+            return False
+        task = store.get(run.scheduled_task_id)
+        return task is not None and task.continues_session
+
+    # Called by the runner's sys_scheduled_run_report tool.
+    @timers.post("/sessions/{session_id}/scheduled-run-outcome", include_in_schema=False)
+    async def report_scheduled_run_outcome(
+        request: Request, session_id: str, body: ScheduledRunOutcomeRequest
+    ) -> dict[str, Any]:
+        """Record the outcome the session's running scheduled run reports.
+
+        The run's end then saves it as failed with this reason, so it shows in the Inbox.
+        Reports aren't supported for a run that continues a session: that run ends
+        when its prompt is delivered, before its agent can report.
+
+        :returns: ``{"recorded": true, "run_id": ...}``, or ``{"recorded": false,
+            "reason": ...}`` with ``"continued_session_not_supported"`` for such a
+            run, else ``"no_running_run"`` outside a scheduled run.
+        """
+        label_keys = (SCHEDULED_TASK_RUN_LABEL_KEY, SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY)
+        _, conv = await _timer_session(request, session_id, label_keys=label_keys)
+        unsupported = {"recorded": False, "reason": "continued_session_not_supported"}
+        run = await asyncio.to_thread(store.get_running_run_by_conversation, conv.id)
+        if run is None:
+            # The run the session last served may have ended at its prompt's delivery.
+            last_run_id = conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
+            last_run = await asyncio.to_thread(store.get_run, last_run_id) if last_run_id else None
+            if last_run is not None and await asyncio.to_thread(
+                _continues_session, last_run, conv
+            ):
+                return unsupported
+            return {"recorded": False, "reason": "no_running_run"}
+        if await asyncio.to_thread(_continues_session, run, conv):
+            return unsupported
+        value = encode_agent_reported_outcome(run.id, body.outcome, body.reason.strip())
+        await asyncio.to_thread(
+            conversation_store.set_labels, conv.id, {SCHEDULED_TASK_OUTCOME_LABEL_KEY: value}
+        )
+        return {"recorded": True, "run_id": run.id}
 
     combined = APIRouter()
     combined.include_router(router)

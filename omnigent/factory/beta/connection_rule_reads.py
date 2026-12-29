@@ -26,18 +26,17 @@ from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
 from omnigent.factory.beta.slack_manager import manager_lead_started
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.beta.watcher_health import (
-    STARTUP_LABEL_KEYS,
     WatcherHealth,
     watcher_health,
+    watcher_session_label_keys,
     watcher_session_usable,
 )
 from omnigent.factory.connectors.types import RuleProvider
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
-from omnigent.server.scheduled.fire import check_continued_session, continued_session_label_keys
+from omnigent.server.scheduled.fire import check_continued_session
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -129,7 +128,7 @@ def _views(
         dict.fromkeys(task.session_id for task in tasks.values() if task.session_id)
     )
     conversations = factory.conversation_store
-    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL, *STARTUP_LABEL_KEYS)
+    label_keys = watcher_session_label_keys()
     sessions: dict[str, Conversation] = {}
     if conversations is not None:
         # Sessions times label keys stay within the 500-key limit of one statement.
