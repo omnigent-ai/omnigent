@@ -233,6 +233,8 @@ function serve({
     ticketRows: null as Ticket[] | null,
     ticketPageGate: null as Promise<void> | null,
     ticketReadGate: null as Promise<void> | null,
+    ticketPageReply: null as
+      ((query: URLSearchParams, signal?: AbortSignal) => Response | Promise<Response>) | null,
     signOffs: null as TicketSignOffs | null,
     stages: structuredClone(STAGES),
     roles: structuredClone(ROLES),
@@ -468,6 +470,11 @@ function serve({
       });
     if (path === `${PROJECT}/tickets`) {
       state.ticketQueries.push(new URLSearchParams(requestUrl.search));
+      if (state.ticketPageReply)
+        return state.ticketPageReply(
+          new URLSearchParams(requestUrl.search),
+          init?.signal ?? undefined,
+        );
       if (requestUrl.searchParams.has("sort")) return json({ detail: "Use order, not sort" }, 422);
       if (
         requestUrl.searchParams.get("order") === "priority" &&
@@ -1854,6 +1861,112 @@ async function chooseTicketSort(name: "Priority" | "Default") {
   fireEvent.click(await screen.findByRole("menuitemradio", { name }));
 }
 
+interface ReplicaRead {
+  query: URLSearchParams;
+  legacy: boolean;
+  signal?: AbortSignal;
+  status: number;
+}
+
+function servePriorityReplicas(server: ReturnType<typeof serve>) {
+  const state = {
+    legacy: false,
+    rows: STAGES.flatMap((stage, stageIndex) =>
+      [0, 4, 3, 2, 1].map((priority, index) => ({
+        ...newTicket(),
+        id: (stageIndex * 10 + index + 1).toString(16).padStart(32, "0"),
+        stage_id: stage.id,
+        title: `${stage.name} ${["none", "low", "medium", "high", "urgent"][index]}`,
+        priority,
+        created_at: 1_700_000_010 - index,
+      })),
+    ),
+    reads: [] as ReplicaRead[],
+    pickLegacy: null as ((query: URLSearchParams) => boolean) | null,
+    gate: null as ((read: ReplicaRead) => Promise<void>) | null,
+    failure: null as ((read: ReplicaRead) => Response | undefined) | null,
+  };
+  server.ticketPageReply = async (query, signal) => {
+    const read: ReplicaRead = {
+      query,
+      signal,
+      legacy: state.pickLegacy?.(query) ?? state.legacy,
+      status: 200,
+    };
+    state.reads.push(read);
+    const priority = !read.legacy && query.get("order") === "priority";
+    const after = query.get("after");
+    const parts = after?.split(":");
+    let response = state.failure?.(read);
+    if (
+      !response &&
+      parts &&
+      (priority ? parts.length !== 4 || parts[0] !== "p" : parts.length !== 2)
+    )
+      response = json({ error: { code: "invalid_input", message: "malformed cursor" } }, 400);
+    if (!response) {
+      const rank = (level: number) => level || 5;
+      const level = priority && parts ? Number(parts[1]) : 0;
+      const time = parts ? Number(parts[priority ? 2 : 0]) : 0;
+      const id = parts?.[priority ? 3 : 1];
+      const rows = state.rows
+        .filter((ticket) => ticket.stage_id === query.get("stage_id"))
+        .filter(
+          (ticket) =>
+            !parts ||
+            (priority && rank(ticket.priority) > rank(level)) ||
+            ((!priority || rank(ticket.priority) === rank(level)) &&
+              (ticket.created_at < time || (ticket.created_at === time && ticket.id < id!))),
+        )
+        .toSorted(
+          (a, b) =>
+            (priority ? rank(a.priority) - rank(b.priority) : 0) ||
+            b.created_at - a.created_at ||
+            b.id.localeCompare(a.id),
+        );
+      const data = rows.slice(0, 2);
+      const last = data.at(-1);
+      const cursor =
+        last && rows.length > 2
+          ? `${priority ? `p:${last.priority}:` : ""}${last.created_at}:${last.id}`
+          : null;
+      response = json(
+        page(
+          data.map((ticket) => (read.legacy ? { ...ticket, priority: undefined } : ticket)),
+          cursor,
+        ),
+      );
+    }
+    read.status = response.status;
+    await state.gate?.(read);
+    return response;
+  };
+  return state;
+}
+
+async function waitForBoardReads(client: QueryClient) {
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+}
+
+function expectDefaultReset(server: ReturnType<typeof serve>, tickets: number, reads: number) {
+  const reset = server.ticketQueries.slice(tickets).filter((query) => !query.has("order"));
+  expect(reset.map((query) => [query.get("stage_id"), query.get("after")]).sort()).toEqual(
+    STAGES.map((stage) => [stage.id, null]).sort(),
+  );
+  expect(
+    server.readQueries
+      .slice(reads)
+      .map((query) => [query.get("stage_id"), query.get("after")])
+      .sort(),
+  ).toEqual(STAGES.map((stage) => [stage.id, null]).sort());
+  for (const stage of STAGES)
+    expect(
+      within(screen.getByRole("region", { name: stage.name }))
+        .getAllByTestId("factory-ticket-card")
+        .map((card) => card.getAttribute("aria-label")),
+    ).toEqual([`${stage.name} none`, `${stage.name} low`]);
+}
+
 describe("Board priority sorting", () => {
   it("pages the server's priority order with fresh sort-bound cursors and unchanged page requests", async () => {
     const server = serve();
@@ -2141,46 +2254,427 @@ describe("Board priority sorting", () => {
     },
   );
 
-  it("latches priority support when a refetch omits the field without extra first-page reads", async () => {
+  it("keeps Sort available but resets once to Default when a refetch reaches a legacy replica", async () => {
     const server = serve();
-    server.ticketRows = STAGES.flatMap((stage) =>
-      [0, 1, 2, 3, 4].map((priority, index) => ({
-        ...newTicket(),
-        id: `${stage.id}-${index}`,
-        stage_id: stage.id,
-        title: `${stage.name} ticket ${index}`,
-        priority,
-        updated_at: 5 - index,
-      })),
-    );
+    const replica = servePriorityReplicas(server);
     const view = mount(<PriorityBoard />);
     await screen.findByRole("button", { name: "Sort tickets" });
     await chooseTicketSort("Priority");
-    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    await waitForBoardReads(view.client);
     for (const stage of STAGES)
       fireEvent.click(
         within(screen.getByRole("region", { name: stage.name })).getByRole("button", {
           name: "Show more tickets",
         }),
       );
-    await waitFor(() => expect(view.client.isFetching()).toBe(0));
-    server.ticketRows = server.ticketRows.map((ticket) => ({ ...ticket, priority: undefined }));
-    const before = server.ticketQueries.length;
+    await waitForBoardReads(view.client);
+    replica.legacy = true;
+    const tickets = server.ticketQueries.length;
+    const reads = server.readQueries.length;
     await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
-    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    expectDefaultReset(server, tickets, reads);
+    expect(
+      view.client
+        .getQueryCache()
+        .findAll()
+        .filter((query) => query.queryKey.at(-2) === "priority"),
+    ).toEqual([]);
+    const laterTickets = server.ticketQueries.length;
+    const laterReads = server.readQueries.length;
+    await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
+    await waitForBoardReads(view.client);
+    expectDefaultReset(server, laterTickets, laterReads);
+    expect(server.ticketQueries.slice(laterTickets)).toHaveLength(STAGES.length);
+    replica.legacy = false;
+    const restoredTickets = server.ticketQueries.length;
+    const restoredReads = server.readQueries.length;
+    await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
+    await waitForBoardReads(view.client);
+    expectDefaultReset(server, restoredTickets, restoredReads);
+    expect(server.ticketQueries.slice(restoredTickets)).toHaveLength(STAGES.length);
+    await chooseTicketSort("Priority");
+    await screen.findByRole("button", { name: "Sort: Priority" });
+    await waitForBoardReads(view.client);
+  });
+
+  it("recovers a new-to-legacy continuation 400 without retries and restarts every lane", async () => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    const view = mount(<PriorityBoard />, "/projects/Payments", INFO, { retry: 3, retryDelay: 0 });
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await chooseTicketSort("Priority");
+    await waitForBoardReads(view.client);
+    replica.legacy = true;
+    const tickets = server.ticketQueries.length;
+    const reads = server.readQueries.length;
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Open" })).getByRole("button", {
+        name: "Show more tickets",
+      }),
+    );
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    expect(replica.reads.filter((read) => read.status === 400)).toHaveLength(1);
+    const failed = server.ticketQueries
+      .slice(tickets)
+      .filter((query) => query.get("order") === "priority");
+    expect(failed).toHaveLength(1);
+    expect(failed[0].get("after")).toMatch(/^p:2:\d+:[a-f0-9]{32}$/);
+    expectDefaultReset(server, tickets, reads);
+  });
+
+  it("discards a legacy Priority first page before its cursor can reach a newer replica", async () => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    const view = mount(<PriorityBoard />);
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    replica.legacy = true;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    replica.gate = async (read) => {
+      if (read.query.get("order") === "priority") await held;
+    };
+    const tickets = server.ticketQueries.length;
+    const reads = server.readQueries.length;
+    await chooseTicketSort("Priority");
+    await waitFor(() =>
+      expect(replica.reads.filter((read) => read.query.get("order") === "priority")).toHaveLength(
+        STAGES.length,
+      ),
+    );
+    replica.legacy = false;
+    release();
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    expectDefaultReset(server, tickets, reads);
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Open" })).getByRole("button", {
+        name: "Show more tickets",
+      }),
+    );
+    await screen.findByRole("link", { name: "Open high" });
+    await waitForBoardReads(view.client);
+    const continuation = server.ticketQueries.at(-1)!;
+    expect([continuation.get("order"), continuation.get("after")]).toEqual([
+      null,
+      expect.stringMatching(/^\d+:[a-f0-9]{32}$/),
+    ]);
+    expect(replica.reads.filter((read) => read.status === 400)).toEqual([]);
+    expect(
+      server.ticketQueries.filter(
+        (query) => query.get("order") === "priority" && query.has("after"),
+      ),
+    ).toEqual([]);
+  });
+
+  it("coalesces concurrent cursor failures into N ticket and N marker first pages", async () => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    const view = mount(<PriorityBoard />, "/projects/Payments", INFO, { retry: 3, retryDelay: 0 });
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await chooseTicketSort("Priority");
+    await waitForBoardReads(view.client);
+    replica.legacy = true;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    replica.gate = async (read) => {
+      if (read.query.get("order") === "priority" && read.query.has("after")) await held;
+    };
+    const tickets = server.ticketQueries.length;
+    const reads = server.readQueries.length;
+    for (const stage of STAGES)
+      fireEvent.click(
+        within(screen.getByRole("region", { name: stage.name })).getByRole("button", {
+          name: "Show more tickets",
+        }),
+      );
+    await waitFor(() =>
+      expect(replica.reads.filter((read) => read.status === 400)).toHaveLength(STAGES.length),
+    );
+    release();
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    expectDefaultReset(server, tickets, reads);
+    expect(server.ticketQueries.slice(tickets)).toHaveLength(STAGES.length * 2);
+    expect(replica.reads.filter((read) => read.status === 400)).toHaveLength(STAGES.length);
+    const later = server.ticketQueries.length;
+    const laterReads = server.readQueries.length;
+    await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
+    await waitForBoardReads(view.client);
+    expectDefaultReset(server, later, laterReads);
+    expect(server.ticketQueries.slice(later)).toHaveLength(STAGES.length);
+  });
+
+  it("cancels and removes Priority queries before Default reads and ignores late replies after a new attempt", async () => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    const view = mount(<PriorityBoard />);
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    let holdNext = true;
+    let heldRead: ReplicaRead | undefined;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const cachedPriorityAtReset: number[] = [];
+    let resetting = false;
+    replica.pickLegacy = (query) =>
+      replica.legacy ||
+      (holdNext && query.get("stage_id") === "done" && query.get("order") === "priority");
+    replica.gate = async (read) => {
+      if (
+        read.legacy &&
+        holdNext &&
+        read.query.get("stage_id") === "done" &&
+        read.query.get("order") === "priority"
+      ) {
+        holdNext = false;
+        heldRead = read;
+        await held;
+      } else if (resetting && !read.query.has("order")) {
+        cachedPriorityAtReset.push(
+          view.client
+            .getQueryCache()
+            .findAll()
+            .filter((query) => query.queryKey.at(-2) === "priority").length,
+        );
+      }
+    };
+    await chooseTicketSort("Priority");
+    await screen.findByRole("link", { name: "Open urgent" });
+    await waitFor(() => expect(heldRead).toBeDefined());
+    replica.legacy = true;
+    resetting = true;
+    const tickets = server.ticketQueries.length;
+    const reads = server.readQueries.length;
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Open" })).getByRole("button", {
+        name: "Show more tickets",
+      }),
+    );
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    expect(heldRead!.signal?.aborted).toBe(true);
+    expect(cachedPriorityAtReset).toEqual(Array(STAGES.length).fill(0));
+    expectDefaultReset(server, tickets, reads);
+    resetting = false;
+    replica.legacy = false;
+    await chooseTicketSort("Priority");
+    await waitForBoardReads(view.client);
+    const beforeLateReply = server.ticketQueries.length;
+    const beforeLateReads = server.readQueries.length;
+    await act(async () => {
+      release();
+      await held;
+    });
+    await waitForBoardReads(view.client);
     expect(screen.getByRole("button", { name: "Sort: Priority" })).toBeVisible();
-    const refetch = server.ticketQueries.slice(before);
-    for (const stage of STAGES) {
+    expect(server.ticketQueries).toHaveLength(beforeLateReply);
+    expect(server.readQueries).toHaveLength(beforeLateReads);
+    for (const stage of STAGES)
       expect(
-        refetch
-          .filter((query) => query.get("stage_id") === stage.id)
-          .map((query) => [query.get("order"), query.get("after")]),
-      ).toEqual([
-        ["priority", null],
-        ["priority", "priority:2:5"],
-      ]);
+        within(screen.getByRole("region", { name: stage.name }))
+          .getAllByTestId("factory-ticket-card")
+          .map((card) => card.getAttribute("aria-label")),
+      ).toEqual([`${stage.name} urgent`, `${stage.name} high`]);
+  });
+
+  it.each(["another attempt", "another viewer"])("re-arms recovery for %s", async (change) => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    function ViewerBoard() {
+      const [viewer, setViewer] = useState("first@example.com");
+      return (
+        <>
+          <button type="button" onClick={() => setViewer("second@example.com")}>
+            Change viewer
+          </button>
+          <PriorityBoard viewerId={viewer} />
+        </>
+      );
     }
-    expect(refetch.filter((query) => !query.has("after"))).toHaveLength(STAGES.length);
+    const view = mount(<ViewerBoard />);
+    async function recover() {
+      replica.legacy = false;
+      await screen.findByRole("button", { name: "Sort tickets" });
+      await chooseTicketSort("Priority");
+      await waitForBoardReads(view.client);
+      replica.legacy = true;
+      const tickets = server.ticketQueries.length;
+      const reads = server.readQueries.length;
+      await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
+      await screen.findByRole("button", { name: "Sort tickets" });
+      await waitForBoardReads(view.client);
+      expectDefaultReset(server, tickets, reads);
+    }
+    await recover();
+    replica.legacy = false;
+    if (change === "another viewer") {
+      fireEvent.click(screen.getByRole("button", { name: "Change viewer" }));
+      await waitForBoardReads(view.client);
+    }
+    await recover();
+  });
+
+  it("keeps terminal empty lanes neutral until a nonempty legacy response proves a downgrade", async () => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    replica.rows = replica.rows.filter((ticket) => ticket.stage_id === "open");
+    const original = replica.rows;
+    const view = mount(<PriorityBoard />);
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await chooseTicketSort("Priority");
+    await waitForBoardReads(view.client);
+    replica.legacy = true;
+    replica.rows = [];
+    const tickets = server.ticketQueries.length;
+    const reads = server.readQueries.length;
+    await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
+    await waitForBoardReads(view.client);
+    expect(screen.getByRole("button", { name: "Sort: Priority" })).toBeVisible();
+    expect(server.ticketQueries.slice(tickets)).toHaveLength(STAGES.length);
+    expect(
+      server.ticketQueries
+        .slice(tickets)
+        .every((query) => query.get("order") === "priority" && !query.has("after")),
+    ).toBe(true);
+    expect(server.readQueries).toHaveLength(reads);
+    expect(screen.queryByTestId("factory-ticket-card")).toBeNull();
+    replica.rows = original;
+    const nonempty = server.ticketQueries.length;
+    const nonemptyReads = server.readQueries.length;
+    await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    const reset = server.ticketQueries.slice(nonempty).filter((query) => !query.has("order"));
+    expect(reset).toHaveLength(STAGES.length);
+    expect(reset.every((query) => !query.has("after"))).toBe(true);
+    expect(server.readQueries.slice(nonemptyReads)).toHaveLength(STAGES.length);
+    expect(screen.getByRole("link", { name: "Open none" })).toBeVisible();
+    expect(within(screen.getByRole("region", { name: "Done" })).queryByRole("link")).toBeNull();
+  });
+
+  it.each(["one missing field", "an empty page with a cursor"])(
+    "rejects %s in a Priority response",
+    async (mode) => {
+      const server = serve();
+      const replica = servePriorityReplicas(server);
+      const view = mount(<PriorityBoard />);
+      await screen.findByRole("button", { name: "Sort tickets" });
+      await waitForBoardReads(view.client);
+      replica.failure = (read) =>
+        read.query.get("order") === "priority"
+          ? json(
+              mode === "one missing field"
+                ? page([{ ...replica.rows[0] }, { ...replica.rows[1], priority: undefined }])
+                : page([], `${replica.rows[0].created_at}:${replica.rows[0].id}`),
+            )
+          : undefined;
+      const tickets = server.ticketQueries.length;
+      const reads = server.readQueries.length;
+      await chooseTicketSort("Priority");
+      await screen.findByRole("button", { name: "Sort tickets" });
+      await waitForBoardReads(view.client);
+      expectDefaultReset(server, tickets, reads);
+    },
+  );
+
+  it.each([
+    {
+      label: "Default continuation 400",
+      priority: false,
+      after: true,
+      status: 400,
+      message: "malformed cursor",
+      retries: 3,
+    },
+    {
+      label: "Priority first-page 400",
+      priority: true,
+      after: false,
+      status: 400,
+      message: "malformed cursor",
+      retries: 3,
+    },
+    {
+      label: "Priority continuation 422",
+      priority: true,
+      after: true,
+      status: 422,
+      message: "invalid value",
+      retries: 3,
+    },
+    {
+      label: "Priority continuation 500",
+      priority: true,
+      after: true,
+      status: 500,
+      message: "temporarily unavailable",
+      retries: 3,
+    },
+    {
+      label: "another Priority continuation 400",
+      priority: true,
+      after: true,
+      status: 400,
+      message: "another invalid input",
+      retries: 3,
+    },
+    {
+      label: "a custom retry policy",
+      priority: true,
+      after: true,
+      status: 500,
+      message: "temporarily unavailable",
+      retries: 1,
+    },
+  ])("preserves retries for $label", async ({ priority, after, status, message, retries }) => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    const view = mount(<PriorityBoard />, "/projects/Payments", INFO, { retry: 3, retryDelay: 0 });
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    if (retries === 1)
+      view.client.setQueryDefaults([...factoryKeys.boardView(PROJECT_ID, null, {}), "lane"], {
+        retry: (failures) => failures < 1,
+      });
+    const tickets = server.ticketQueries.length;
+    const reads = server.readQueries.length;
+    replica.failure = (read) =>
+      read.query.get("stage_id") === "open" && read.query.has("after") === after
+        ? json({ error: { code: "invalid_input", message } }, status)
+        : undefined;
+    if (priority) {
+      await chooseTicketSort("Priority");
+      if (after) await waitForBoardReads(view.client);
+    }
+    if (after)
+      fireEvent.click(
+        within(screen.getByRole("region", { name: "Open" })).getByRole("button", {
+          name: "Show more tickets",
+        }),
+      );
+    await waitFor(() =>
+      expect(replica.reads.filter((read) => read.status === status)).toHaveLength(retries + 1),
+    );
+    await waitForBoardReads(view.client);
+    expect(
+      screen.getByRole("button", { name: priority ? "Sort: Priority" : "Sort tickets" }),
+    ).toBeVisible();
+    if (priority) {
+      expect(server.readQueries).toHaveLength(reads);
+      expect(
+        server.ticketQueries.slice(tickets).every((query) => query.get("order") === "priority"),
+      ).toBe(true);
+    }
   });
 
   it("starts priority support unknown for each new viewer scope, including a return", async () => {
