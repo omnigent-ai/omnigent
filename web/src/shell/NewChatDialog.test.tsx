@@ -5656,6 +5656,19 @@ describe("NewChatLandingScreen", () => {
                 sidekick: "swe-2-high",
                 sidekickLabel: "SWE-2 High",
               }),
+              fusionCombo({
+                modelUid: "fusion-fable-high-swe2high",
+                effort: "high",
+                sidekick: "swe-2-high",
+                sidekickLabel: "SWE-2 High",
+              }),
+              fusionCombo({
+                modelUid: "fusion-fable-high-fast-swe2high",
+                effort: "high",
+                fast: true,
+                sidekick: "swe-2-high",
+                sidekickLabel: "SWE-2 High",
+              }),
             ],
           },
         },
@@ -5684,10 +5697,16 @@ describe("NewChatLandingScreen", () => {
     expect(screen.getByTestId("new-chat-landing-agent-fusion-sidekicks")).toBeTruthy();
     expect(screen.getByTestId("new-chat-landing-agent-fusion-lead-claude-fable-5.1")).toBeTruthy();
 
-    // Switch the sidekick; the composed variant flows to the create body.
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-fusion-sidekick-swe-2-high"));
+    const highSidekick = screen.getByTestId("new-chat-landing-agent-fusion-sidekick-swe-2-high");
+    fireEvent.click(highSidekick);
+    expect(highSidekick).toHaveAttribute("aria-checked", "true");
+    const slider = screen.getByRole("slider", { name: "Effort" });
+    expect(slider).toHaveAttribute("aria-valuetext", "Medium");
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(slider).toHaveAttribute("aria-valuetext", "High");
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-fusion-fast"));
     const { body } = await submitAndReadBody();
-    expect(body.model_override).toBe("fusion-fable-medium-swe2high");
+    expect(body.model_override).toBe("fusion-fable-high-fast-swe2high");
     expect(body.reasoning_effort).toBeUndefined();
   });
 

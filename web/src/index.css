@@ -596,7 +596,7 @@
 }
 .composer-agent-menu[data-input-method="keyboard"]
   .composer-effort-slider
-  :is(.composer-effort-stop, [role="slider"]):focus-visible {
+  :is(.composer-effort-stop, [role="slider"]):focus {
   outline: 2px solid var(--foreground);
   outline-offset: 2px;
 }
