@@ -756,12 +756,12 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     inlineActions: [
       {
         name: "memory detail error",
-        open: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+        open: () => userEvent.click(screen.getByRole("button", { name: "memory-a" })),
         witness: "Could not load memory.",
         states: {
           "managed-memory": ["loaded", "detail-error", "preference-loaded", "path-filter"],
         },
-        close: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+        close: () => userEvent.click(screen.getByRole("button", { name: "memory-a" })),
       },
     ],
   },

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, dataclass
-from threading import Barrier, Event
+from threading import Barrier, Event, Lock
+from unittest.mock import Mock
 
 import pytest
 
@@ -652,3 +653,197 @@ def test_mapped_ipv6_and_ipv4_grants_are_distinct(
     assert not grants.allows(host, 443)
     assert grants.allows(other, 443)
     assert grants.inspect(other, 443).version == 1
+
+
+@pytest.mark.parametrize("end_first", ["revoke", "expire"])
+def test_overlapping_approvals_preserve_access_until_the_last_ends(
+    grants: SandboxNetworkGrants, clock: FakeClock, end_first: str
+) -> None:
+    initial = grants.inspect("api.example.test", 443)
+    for approval_id, deadline in [("first", 110), ("second", 120)]:
+        observed = grants.inspect("api.example.test", 443)
+        assert grants.grant(
+            "api.example.test",
+            443,
+            generation=observed.generation,
+            expected_version=observed.version,
+            expires_at=deadline,
+            approval_id=approval_id,
+        )
+    if end_first == "revoke":
+        assert grants.revoke(
+            "api.example.test",
+            443,
+            generation=initial.generation,
+            expected_version=2,
+            approval_id="first",
+        )
+    else:
+        clock.now = 110
+    remaining = grants.inspect("api.example.test", 443)
+    assert remaining.version == 3
+    assert remaining.expires_at == 120
+    assert remaining.access_epoch == initial.access_epoch
+    assert grants.allows("api.example.test", 443)
+    assert not grants.grant(
+        "api.example.test",
+        443,
+        generation=initial.generation,
+        expected_version=2,
+        expires_at=125,
+        approval_id="first",
+    )
+    clock.now = 120
+    ended = grants.inspect("api.example.test", 443)
+    assert not ended.allowed_at_inspection
+    assert ended.version == 4
+    assert ended.access_epoch == initial.access_epoch + 1
+    assert grants.grant(
+        "api.example.test",
+        443,
+        generation=ended.generation,
+        expected_version=ended.version,
+        expires_at=130,
+        approval_id="first",
+    )
+    assert grants.inspect("api.example.test", 443).access_epoch == ended.access_epoch
+
+
+@pytest.mark.parametrize("approval_id", ["", "a" * 65, "has space", "a/b", "é", None])
+def test_invalid_approval_ids_do_not_mutate(grants: SandboxNetworkGrants, approval_id) -> None:
+    observed = grants.inspect("api.example.test", 443)
+    for update in (grants.grant, grants.revoke):
+        kwargs = {"expires_at": 120} if update == grants.grant else {}
+        with pytest.raises(ValueError, match="approval_id"):
+            update(
+                "api.example.test",
+                443,
+                generation=observed.generation,
+                expected_version=0,
+                approval_id=approval_id,
+                **kwargs,
+            )
+        assert grants.inspect("api.example.test", 443) == observed
+
+
+def test_approval_count_is_bounded_and_slots_can_be_reused(grants: SandboxNetworkGrants) -> None:
+    observed = grants.inspect("api.example.test", 443)
+    for index in range(32):
+        assert grants.grant(
+            "api.example.test",
+            443,
+            generation=observed.generation,
+            expected_version=index,
+            expires_at=120,
+            approval_id=f"approval-{index}",
+        )
+    with pytest.raises(ValueError, match="at most 32"):
+        grants.grant(
+            "api.example.test",
+            443,
+            generation=observed.generation,
+            expected_version=32,
+            expires_at=120,
+            approval_id="overflow",
+        )
+    assert grants.inspect("api.example.test", 443).version == 32
+    assert grants.revoke(
+        "api.example.test",
+        443,
+        generation=observed.generation,
+        expected_version=32,
+        approval_id="approval-0",
+    )
+    assert grants.grant(
+        "api.example.test",
+        443,
+        generation=observed.generation,
+        expected_version=33,
+        expires_at=120,
+        approval_id="replacement",
+    )
+
+
+@pytest.mark.parametrize("read", ["allows", "inspect", "_observe"])
+@pytest.mark.parametrize("update", ["grant", "revoke", "close"])
+def test_clock_and_updates_overlap_under_the_same_lock(read: str, update: str) -> None:
+    clock_entered, release_clock, lock_contended = Event(), Event(), Event()
+    clock = FakeClock()
+    grants = SandboxNetworkGrants({("api.example.test", 443)}, max_duration=30, clock=clock)
+    observed = grants.inspect("api.example.test", 443)
+    assert grants.grant(
+        "api.example.test",
+        443,
+        generation=observed.generation,
+        expected_version=0,
+        expires_at=110,
+    )
+    real_lock = Lock()
+
+    class ObservedLock:
+        def __enter__(self):
+            if real_lock.locked():
+                lock_contended.set()
+            real_lock.acquire()
+
+        def __exit__(self, *_):
+            real_lock.release()
+
+    def blocked_clock() -> float:
+        sampled = clock.now
+        if not clock_entered.is_set():
+            clock_entered.set()
+            assert release_clock.wait(5)
+        return sampled
+
+    grants._lock = ObservedLock()
+    grants._clock = blocked_clock
+    reader = getattr(grants, read)
+    args = () if read == "_observe" else ("api.example.test", 443)
+    writer = getattr(grants, update)
+    update_args = () if update == "close" else ("api.example.test", 443)
+    kwargs = (
+        {}
+        if update == "close"
+        else {
+            "generation": observed.generation,
+            "expected_version": 1,
+        }
+    )
+    if update == "grant":
+        kwargs["expires_at"] = 130
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        reading = executor.submit(reader, *args)
+        try:
+            assert clock_entered.wait(5)
+            clock.now = 110
+            writing = executor.submit(writer, *update_args, **kwargs)
+            assert lock_contended.wait(5)
+        finally:
+            release_clock.set()
+        reading.result(timeout=5)
+        assert writing.result(timeout=5) is (None if update == "close" else False)
+    final = grants.inspect("api.example.test", 443)
+    assert not final.allowed_at_inspection
+    assert final.closed is (update == "close")
+    assert final.version == (1 if update == "close" else 2)
+
+
+def test_bound_synchronous_reads_never_notify_or_do_io(grants: SandboxNetworkGrants) -> None:
+    notify = Mock()
+    grants._claim(notify)
+    observed = grants.inspect("api.example.test", 443)
+    assert grants.grant(
+        "api.example.test",
+        443,
+        generation=observed.generation,
+        expected_version=0,
+        expires_at=120,
+    )
+    notify.assert_called_once_with()
+    notify.reset_mock()
+    assert grants.allows("API.EXAMPLE.TEST", 443)
+    assert not grants.allows("api.example.test.", 443)
+    assert grants.inspect("api.example.test", 443).allowed_at_inspection
+    grants._observe()
+    notify.assert_not_called()

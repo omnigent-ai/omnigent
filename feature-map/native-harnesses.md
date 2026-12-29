@@ -71,8 +71,11 @@ implements them separately, so a fix for one harness does not reach the others.
   File paths resolve in the terminal workspace; later caller values win, then
   Omnigent's bridge values win conflicts. Caller hooks precede bridge hooks and a
   caller status line follows bridge context capture. The selected CLI must support
-  the read-only `--bare doctor` check. Unsandboxed validation supports plain Claude
-  and parsed `env` wrappers; opaque wrappers require a sandbox. CLI composition
+  the read-only `--bare doctor` check. Unsandboxed validation supports commands
+  named `claude`, directly or through parsed `env` wrappers. Sandboxed automatic
+  launches also require a command that resolves to `claude`; opaque wrappers are
+  refused because they can hide Claude's working directory or config home. Use a
+  supported command or the default launch. CLI composition
   requires an upgraded runner. Invalid merged settings refuse startup with a
   configuration error. Unreadable or malformed inputs keep their original argument
   and emit a warning without settings contents.
@@ -389,8 +392,10 @@ memory off, the same sessions show no memory tools and no note. A session shared
 with someone who can add input refuses the memory tools.
 
 Open **Settings > Manage memory**, or search Settings for "memory" and select
-**Managed memory**. View the saved note. On a backend that supports search, enter
-words to find ranked matches or a leading `/` to filter by path prefix. Other
+**Managed memory**. Notes show as folders built from their paths; open the folders
+on the note's path, which load as they open, and select the note to read it. On a
+backend that supports search, enter words to find a flat list of ranked matches
+or a leading `/` to filter by path prefix. Other
 backends offer path-prefix filtering. Turn off **Use managed memory**. The
 current session can no longer read or write memories, but its chat history stays
 intact. New Claude Code and Codex sessions follow their own memory settings and

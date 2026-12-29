@@ -7876,12 +7876,17 @@ async def test_sys_cancel_task_returns_cached_finished_claude_native_status(
 
 
 @pytest.mark.asyncio
-async def test_sys_cancel_task_stops_evicted_claude_native_entry() -> None:
-    """Server metadata restores the cleanup path after local eviction."""
-    from omnigent.runner.tool_dispatch import _cancel_subagent_task
+@pytest.mark.parametrize("continued", [False, True])
+async def test_sys_cancel_task_stops_evicted_claude_native_entry(continued: bool) -> None:
+    """Server metadata restores the cleanup path after local eviction.
 
-    parent_id = "conv_parent_evicted"
-    child_id = "conv_child_evicted"
+    It does too once the parent continues a child whose result it drained with
+    ``sys_session_message``, which registers a dispatch with no local wrapper.
+    """
+    from omnigent.runner.tool_dispatch import _cancel_subagent_task, execute_tool
+
+    parent_id = "9f3c2a1b4d5e6f708192a3b4c5d6e7f8"
+    child_id = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
     posts: list[dict[str, Any]] = []
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
@@ -7894,22 +7899,50 @@ async def test_sys_cancel_task_stops_evicted_claude_native_entry() -> None:
                     "labels": {"omnigent.wrapper": "claude-code-native-ui"},
                 },
             )
+        if request.method == "PATCH":
+            return httpx.Response(200, json={})
         posts.append(json.loads(request.content))
+        if posts[-1]["type"] == "session_message":
+            return httpx.Response(202, json={"queued": True})
+        entry = subagent_work.get_subagent_work(child_id)
+        if entry is not None:
+            entry.status = "cancelled"  # as the child's runner records the stop
         return httpx.Response(204)
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(_server_handler),
-        base_url="http://server",
-    ) as server_client:
-        output = json.loads(
-            await _cancel_subagent_task(
-                {"task_id": child_id},
-                conversation_id=parent_id,
-                server_client=server_client,
-            )
+    if continued:
+        # A drained child keeps its parentage, not its work entry.
+        subagent_work.register_child_session(
+            child_id,
+            parent_session_id=parent_id,
+            title="worker:implementation",
+            tool="worker",
+            session_name="implementation",
         )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_server_handler),
+            base_url="http://server",
+        ) as server_client:
+            if continued:
+                await execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": child_id, "message": "Continue."}),
+                    server_client=server_client,
+                    conversation_id=parent_id,
+                )
+            output = json.loads(
+                await _cancel_subagent_task(
+                    {"task_id": child_id},
+                    conversation_id=parent_id,
+                    server_client=server_client,
+                )
+            )
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work.unregister_child_session(child_id)
 
-    assert posts == [{"type": "stop_session", "data": {}}]
+    assert posts[-1] == {"type": "stop_session", "data": {}}
+    assert len(posts) == (2 if continued else 1)
     assert output == {"cancelled": True, "task_id": child_id, "status": "cancelled"}
 
 

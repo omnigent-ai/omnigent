@@ -6028,6 +6028,7 @@ def create_app(
         create_usage_router(
             conversation_store,
             auth_provider=auth_provider,
+            permission_store=permission_store,
             feature_flags=resolved_feature_flags,
         ),
         prefix="/v1",
