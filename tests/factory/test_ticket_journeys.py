@@ -29,7 +29,6 @@ from omnigent.stores.project_store.access import Grant, Page
 from tests._helpers.statements import recorded_statements
 from tests._helpers.websocket import receive_json_before
 from tests.server.conftest import _first_party_origin_on_asgi as _first_party_origin_on_asgi
-from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
 from tests.server.conftest import mock_llm as mock_llm
 from tests.server.conftest import runtime_init as runtime_init
 from tests.server.routes.test_factory_routes import (

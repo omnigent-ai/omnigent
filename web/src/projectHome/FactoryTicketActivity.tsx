@@ -19,6 +19,7 @@ import {
   factoryKeys,
   markTicketSeen,
   type TicketReadPages,
+  type TicketSeenAcknowledgements,
   type ProjectIdentity,
   type TicketEvent,
   type TicketLabel,
@@ -738,6 +739,14 @@ function useMarkSeen(
     const laneKey = [...factoryKeys.boardView(projectId, viewerId, {}), "lane"];
     markTicketSeen(projectId, ticketId, lastPosition)
       .then(async ({ seen_position }) => {
+        // Recorded first, so a board marker read already in flight can't lower it.
+        queryClient.setQueryData<TicketSeenAcknowledgements>(
+          factoryKeys.boardSeenAcknowledgements(projectId, viewerId),
+          (acknowledged) => ({
+            ...acknowledged,
+            [ticketId]: Math.max(acknowledged?.[ticketId] ?? -1, seen_position),
+          }),
+        );
         // A stale lane response must not restore a marker the server acknowledged.
         const interrupted = queryClient
           .getQueryCache()
