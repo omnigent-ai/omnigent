@@ -1233,6 +1233,59 @@ def test_owner_host_probe_counts_deleted_rows_in_its_bounded_window(
     assert host_store.owner_may_have_online_host("alice@example.com") is expected
 
 
+@pytest.mark.parametrize("method", ["is_online", "owner_may_have_online_host"])
+@pytest.mark.parametrize(
+    "state", ["fresh", "boundary", "stale", "offline", "deleted", "missing", "workspace"]
+)
+def test_host_liveness_probes_read_only_liveness_columns(
+    host_store: HostStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    state: str,
+) -> None:
+    now = now_epoch()
+    monkeypatch.setattr("omnigent.stores.host_store.now_epoch", lambda: now)
+    host_id = f"host_{uuid.uuid4().hex.upper()}"
+    owner = "owner@example.test"
+    workspace_id = current_workspace_id() + (state == "workspace")
+    if state != "missing":
+        with workspace_scope(workspace_id):
+            host_store.upsert_on_connect(
+                host_id, "laptop", owner, configured_harnesses={"adapter": True}
+            )
+            if state == "offline":
+                host_store.set_offline(host_id)
+            updated_at = now - HOST_LIVENESS_TTL_S - (state == "stale")
+            with get_or_create_engine(db_uri).begin() as connection:
+                connection.execute(
+                    update(SqlHost)
+                    .where(
+                        SqlHost.workspace_id == workspace_id,
+                        SqlHost.host_id == host_id,
+                    )
+                    .values(
+                        updated_at=updated_at if state in {"boundary", "stale"} else now,
+                        deleted_at=now if state == "deleted" else None,
+                    )
+                )
+    selected_columns: list[tuple[str, ...]] = []
+
+    def capture_columns(_connection, cursor, _statement, _parameters, context, _many):
+        if context.compiled is not None and context.compiled.statement.is_select:
+            selected_columns.append(tuple(column[0] for column in cursor.description))
+
+    engine = get_or_create_engine(db_uri)
+    event.listen(engine, "after_cursor_execute", capture_columns)
+    try:
+        argument = host_id if method == "is_online" else owner
+        assert getattr(host_store, method)(argument) is (state in {"fresh", "boundary"})
+    finally:
+        event.remove(engine, "after_cursor_execute", capture_columns)
+    columns = ("status", "updated_at")
+    assert selected_columns == [columns if method == "is_online" else (*columns, "deleted_at")]
+
+
 def test_is_online_true_for_fresh_online_host(host_store: HostStore) -> None:
     """
     Verify is_online is True for an online host seen just now.
