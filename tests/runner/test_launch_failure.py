@@ -264,15 +264,16 @@ def test_root_wins_over_generic_auth_when_both_markers_present() -> None:
     assert diagnosis.title == "Claude Code can't run as root"
 
 
-def test_unclassified_failure_returns_none() -> None:
-    assert (
-        classify_terminal_failure(
-            command="worker-cli",
-            exit_status=1,
-            output="startup failed\ncomplete setup first",
-        )
-        is None
-    )
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("worker-cli", "startup failed\ncomplete setup first"),
+        # A gateway launcher exit without its version-check error stays unclassified.
+        ("env", "Error: claude session failed to launch (exit code 1)"),
+    ],
+)
+def test_unclassified_failure_returns_none(command: str, output: str) -> None:
+    assert classify_terminal_failure(command=command, exit_status=1, output=output) is None
 
 
 # What a Claude Code pane shows when the host is at its process limit: hooks
@@ -334,13 +335,6 @@ def test_classifies_gateway_cli_version_check_failure(output: str) -> None:
     assert diagnosis == GATEWAY_CLI_VERSION_CHECK_FAILED
     assert diagnosis.error_code == "gateway_cli_version_check_failed"
     assert diagnosis.category is ErrorCategory.HOST
-
-
-def test_gateway_exit_without_the_version_error_keeps_its_generic_diagnosis() -> None:
-    diagnosis = classify_terminal_failure(
-        command="env", exit_status=1, output="Error: claude session failed to launch (exit code 1)"
-    )
-    assert diagnosis != GATEWAY_CLI_VERSION_CHECK_FAILED
 
 
 def test_thread_creation_denied_by_permissions_is_not_a_process_limit() -> None:
