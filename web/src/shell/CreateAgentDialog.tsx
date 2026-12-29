@@ -126,37 +126,57 @@ export function CreateAgentDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onCreate: (input: AgentBundleInput) => void;
+  /** May return a promise; a rejection is shown the same way an import failure is. */
+  onCreate: (input: AgentBundleInput) => void | Promise<void>;
   /** Install a picked bundle; rejects with a user-facing message on failure. */
   onImport?: (bundle: File) => Promise<void>;
 }) {
   const fields = useAgentFormFields();
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   function reset() {
     fields.reset();
+    setCreateError(null);
     setImportError(null);
   }
 
   function handleOpenChange(next: boolean) {
-    // Stay open while an import is in flight so its result lands somewhere.
-    if (!next && importing) return;
+    // Stay open while an operation is in flight so its result lands somewhere.
+    if (!next && (creating || importing)) return;
     if (!next) reset();
     onOpenChange(next);
   }
 
-  function handleSubmit() {
+  async function handleSubmit() {
     if (!AGENT_NAME_PATTERN.test(fields.name.trim())) return;
-    onCreate(fields.toInput());
-    reset();
-    onOpenChange(false);
+    setCreating(true);
+    setCreateError(null);
+    setImportError(null);
+    try {
+      const created = onCreate(fields.toInput());
+      // Only await a promise so a synchronous onCreate still closes and resets
+      // within the same event. Check for `then`: a promise from another realm
+      // fails `instanceof Promise`.
+      if (created != null && typeof (created as { then?: unknown }).then === "function") {
+        await created;
+      }
+      reset();
+      onOpenChange(false);
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreating(false);
+    }
   }
 
   async function handleImport(bundle: File | undefined) {
     if (!bundle || !onImport) return;
     setImporting(true);
+    setCreateError(null);
     setImportError(null);
     try {
       await onImport(bundle);
@@ -187,13 +207,13 @@ export function CreateAgentDialog({
           <AgentFormFields {...fields} />
         </div>
 
-        {importError && (
+        {(createError || importError) && (
           <p
-            data-testid="create-agent-import-error"
+            data-testid={createError ? "create-agent-error" : "create-agent-import-error"}
             role="alert"
             className="text-sm text-destructive"
           >
-            {importError}
+            {createError ?? importError}
           </p>
         )}
 
@@ -211,7 +231,7 @@ export function CreateAgentDialog({
               <Button
                 variant="outline"
                 className="sm:mr-auto"
-                disabled={importing}
+                disabled={creating || importing}
                 data-testid="create-agent-import"
                 onClick={() => fileInputRef.current?.click()}
               >
@@ -220,15 +240,19 @@ export function CreateAgentDialog({
               </Button>
             </>
           )}
-          <Button variant="ghost" disabled={importing} onClick={() => handleOpenChange(false)}>
+          <Button
+            variant="ghost"
+            disabled={creating || importing}
+            onClick={() => handleOpenChange(false)}
+          >
             Cancel
           </Button>
           <Button
             data-testid="create-agent-submit"
-            onClick={handleSubmit}
-            disabled={!fields.canSubmit || importing}
+            onClick={() => void handleSubmit()}
+            disabled={!fields.canSubmit || creating || importing}
           >
-            Create
+            {creating ? "Creating…" : "Create"}
           </Button>
         </DialogFooter>
       </DialogContent>

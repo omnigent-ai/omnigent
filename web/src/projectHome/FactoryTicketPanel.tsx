@@ -75,6 +75,7 @@ import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
 import { RoleMentionTextarea } from "./FactoryRoleMentions";
 import { StageIcon } from "./FactoryStageAppearance";
+import { isTicketPriority, TicketPriorityPicker } from "./FactoryTicketPriority";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
@@ -90,7 +91,7 @@ import {
   TicketLabelChips,
   TicketLabelEditor,
 } from "./FactoryTicketLabelControls";
-import { ASSIGNEE_LABEL, personLabel, personName } from "./factoryTicketLabels";
+import { ASSIGNEE_LABEL, labelWithKindName, personLabel, personName } from "./factoryTicketLabels";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { ProjectLinkCreate } from "./ProjectLinks";
 import {
@@ -241,6 +242,9 @@ function FactoryTicketPanelBody({
   const labelWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
     updateTicket(projectId, ticketId, changes),
   );
+  const priorityWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
+    updateTicket(projectId, ticketId, changes),
+  );
   const assigneeWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
     updateTicket(projectId, ticketId, changes),
   );
@@ -377,11 +381,7 @@ function FactoryTicketPanelBody({
   // The Assignee picker already shows who has the ticket, so the labels row leaves it out.
   const rowLabels = ticket.labels
     .filter((label) => label.key !== ASSIGNEE_LABEL)
-    .map((label) => {
-      if (label.key !== "kind") return label;
-      const kind = kinds?.find((item) => item.id === label.value);
-      return kind ? { ...label, value: kind.name } : label;
-    });
+    .map((label) => labelWithKindName(label, kinds));
   const attachments = (
     <FactoryTicketAttachments
       projectId={projectId}
@@ -457,6 +457,23 @@ function FactoryTicketPanelBody({
               )}
             </dd>
           </div>
+          {isTicketPriority(ticket.priority) && (
+            <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+              <dt className="sr-only group-data-[columns=2]/ticket:not-sr-only group-data-[columns=2]/ticket:text-muted-foreground">
+                Priority
+              </dt>
+              <dd className="min-w-0">
+                <TicketPriorityPicker
+                  key={ticketKey}
+                  ticketId={ticketId}
+                  priority={ticket.priority}
+                  canEdit={canEdit}
+                  active={!activityPaused}
+                  write={priorityWrite}
+                />
+              </dd>
+            </div>
+          )}
           {typeof ticket.completed_at === "number" && (
             <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
               <dt className="text-muted-foreground">Finished</dt>
@@ -538,6 +555,7 @@ function FactoryTicketPanelBody({
           ticketId={ticketId}
           labels={ticket.labels}
           ask={ticket.ask}
+          viewerId={viewerId}
           returnFocusSessionId={returnFocusSessionId}
           onFocusReturned={onFocusReturned}
         />
