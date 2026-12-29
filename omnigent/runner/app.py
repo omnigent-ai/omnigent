@@ -291,6 +291,10 @@ from omnigent.server.schemas import (
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills
 from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
+from omnigent.stores.conversation_store import (
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+)
 from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -4082,6 +4086,12 @@ def create_runner_app(
         resource_registry.set_execution_source(
             session_id,
             init_context.envelope.execution_source if init_context.envelope is not None else None,
+        )
+        # An automation's run, or a session it launched.
+        resource_registry.set_scheduled_task_id(
+            session_id,
+            surface_labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+            or surface_labels.get(SCHEDULED_TASK_LAUNCH_LABEL_KEY),
         )
         if init_context.envelope is not None and _note_session_harness_override(
             session_id, init_context.envelope.snapshot.harness_override
