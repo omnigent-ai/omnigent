@@ -1234,8 +1234,9 @@ FIFO matching), so adoption is optional, not required.
 
 The response adds `"held_for_prompt": true` when the runner held the message
 because the terminal is waiting on a prompt, such as a Claude permission
-approval. The message stays in `pending_inputs` and is delivered once the
-prompt is resolved. The field is omitted otherwise.
+approval. The runner delivers it once the prompt is resolved; meanwhile the
+snapshot lists it in `pending_inputs` while that registry retains it. The field
+is omitted otherwise.
 
 A failed transcript append restores pending inputs with their prior delivery
 uncertainty, including entries that expired while persistence was in flight.
