@@ -526,13 +526,201 @@ def test_requester_cannot_decide_and_terminal_grants_cannot_reopen(scenario):
         operations.execute(
             authenticated(requester), command(store, requester, "approve", "self-op")
         )
-    operations.execute(authenticated(reviewer), command(store, reviewer, "deny", "deny-op"))
+    denial = command(store, reviewer, "deny", "deny-op")
+    receipt = operations.execute(authenticated(reviewer), denial)
+    assert receipt.status == "denied" and store.record.intent is None
+    before = (store.record, store.commit_calls, list(store.audit))
+    assert operations.execute(authenticated(reviewer), denial) == receipt
+    for action in ("revoke", "recover_revoke", "approve"):
+        with pytest.raises(GrantOperationError, match="terminal_grant"):
+            operations.execute(
+                authenticated(requester), command(store, requester, action, f"after-{action}")
+            )
     with pytest.raises(GrantOperationError, match="terminal_or_pending"):
         operations.execute(
             authenticated(requester),
             command(store, requester, "request", "new-op", replace(request, request_id="new")),
         )
+    assert (store.record, store.commit_calls, store.audit) == before
     assert not host.calls
+
+
+@pytest.mark.parametrize(
+    "phase", ["pending", "denied", "expired_pending", "expired_denied", "recovery"]
+)
+def test_renewal_keeps_original_grant_withdrawable(scenario, phase):
+    store, operations, request, host, owner = scenario
+    reviewer, approval, _ = request_and_approve(scenario)
+    original_binding = binding_for(store, host)
+    operations.apply_pending(
+        authenticated(reviewer),
+        store.key,
+        approval.operation_id,
+        "original-ack",
+        original_binding,
+        host,
+    )
+    original = store.record
+    requester = store.current.requester
+    store.current = replace(store.current, now=store.current.now + timedelta(seconds=1))
+    renewal = replace(
+        request,
+        request_id="renewal",
+        previous_request_id=request.request_id,
+        requested_at=store.current.now,
+        expires_at=request.expires_at + timedelta(seconds=1),
+        expected_version=original.last_acknowledged_version,
+    )
+    operations.execute(
+        authenticated(requester), command(store, requester, "request", "renewal-request", renewal)
+    )
+    requested = store.record
+    denial = command(store, reviewer, "deny", "renewal-denial")
+    with pytest.raises(GrantOperationError, match="stale_revision"):
+        operations.execute(
+            authenticated(reviewer), replace(denial, expected_revision=original.revision)
+        )
+    assert store.record == requested and host.calls == [original_binding.change]
+    denied = phase in ("denied", "expired_denied", "recovery")
+    if denied:
+        denied_receipt = operations.execute(authenticated(reviewer), denial)
+        assert denied_receipt.status == "approved"
+        assert (
+            denied_receipt.command == denial and denied_receipt.revision == requested.revision + 1
+        )
+        assert store.record.request == original.request
+        assert store.record.intent == store.record.approval_intent == original.intent
+        assert store.record.latest == replace(
+            original.latest, request_ids=store.record.request_ids
+        )
+        before = (store.record, store.commit_calls, list(store.audit))
+        assert operations.execute(authenticated(reviewer), denial) == denied_receipt
+        with pytest.raises(GrantOperationError, match="conflicting_operation_id"):
+            operations.execute(authenticated(reviewer), replace(denial, action="approve"))
+        with pytest.raises(GrantOperationError, match="already_decided"):
+            operations.execute(
+                authenticated(reviewer), command(store, reviewer, "approve", "late-approval")
+            )
+        for request_id in (request.request_id, renewal.request_id):
+            with pytest.raises(GrantOperationError, match="used_request_id"):
+                operations.execute(
+                    authenticated(requester),
+                    command(
+                        store,
+                        requester,
+                        "request",
+                        f"reuse-{request_id}",
+                        replace(renewal, request_id=request_id),
+                    ),
+                )
+        assert (store.record, store.commit_calls, store.audit) == before
+    expired = phase.startswith("expired")
+    if expired:
+        store.current = replace(store.current, now=original.request.expires_at)
+        before = (store.record, store.commit_calls)
+        if not denied:
+            with pytest.raises(GrantOperationError, match="stale_request"):
+                operations.execute(authenticated(reviewer), denial)
+        with pytest.raises(
+            GrantOperationError, match="expired_lineage" if denied else "terminal_or_pending"
+        ):
+            operations.execute(
+                authenticated(requester),
+                command(
+                    store,
+                    requester,
+                    "request",
+                    "after-expiry",
+                    replace(renewal, request_id="fresh", previous_request_id=request.request_id),
+                ),
+            )
+        assert (store.record, store.commit_calls) == before
+    assert store.record.first_requested_at == original.first_requested_at
+    assert store.record.request_ids == original.request_ids | {renewal.request_id}
+    assert store.record.actual_expires_at == original.actual_expires_at
+    assert store.record.approval_intent == original.intent
+    observed = host.provider.inspect(
+        original_binding.change.launch, original_binding.change.destination
+    )
+    inspected = operations.inspect(authenticated(owner), store.key, original_binding, observed)
+    assert inspected.effective == (denied and not expired)
+    assert host.provider.accepted == original_binding.change
+    revoke = command(store, owner, "revoke", "withdraw")
+    operations.execute(authenticated(owner), revoke)
+    assert store.record.intent.request_id == request.request_id
+    assert store.record.intent.expected_version == original.last_acknowledged_version
+    assert store.record.intent.expires_at is None
+    assert not operations.inspect(
+        authenticated(owner), store.key, original_binding, observed
+    ).effective
+    operation_id = "withdraw"
+    if phase == "recovery":
+        first_binding = binding_for(store, host)
+        host.mode = "timeout_before"
+        assert (
+            operations.apply_pending(
+                authenticated(owner), store.key, "withdraw", "first-ack", first_binding, host
+            )
+            is None
+        )
+        host.mode = "normal"
+        observed = host.provider.inspect(
+            original_binding.change.launch, original_binding.change.destination
+        )
+        proof = TrustedRevokeEvidence(
+            store.record.revision, "withdraw", original_binding, observed
+        )
+        corrected = replace(
+            command(store, owner, "recover_revoke", "recovery"),
+            expected_pending_operation="withdraw",
+            expected_provider_version=observed.grant.version,
+        )
+        operations.execute(authenticated(owner), corrected, recovery=proof)
+        operation_id = "recovery"
+    binding = binding_for(store, host)
+    closed = operations.apply_pending(
+        authenticated(owner), store.key, operation_id, "closed", binding, host
+    )
+    assert closed.status == "revoked" and store.record.last_acknowledged_version == 2
+    before = (store.record, store.commit_calls, list(store.audit), list(host.calls))
+    assert operations.execute(authenticated(owner), revoke).status == "revoking"
+    assert (
+        operations.apply_pending(
+            authenticated(owner), store.key, operation_id, "closed", binding, host
+        )
+        == closed
+    )
+    if denied:
+        assert operations.execute(authenticated(reviewer), denial) == denied_receipt
+    with pytest.raises(GrantOperationError, match="terminal_grant"):
+        operations.execute(authenticated(owner), command(store, owner, "revoke", "again"))
+    assert (store.record, store.commit_calls, store.audit, host.calls) == before
+    assert len(host.calls) == (3 if phase == "recovery" else 2)
+    assert store.record.first_requested_at == original.first_requested_at
+    assert store.record.request_ids == original.request_ids | {renewal.request_id}
+    assert store.record.approval_intent == original.intent
+    assert original_binding.change.expires_at == 110.0
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_unconfirmed_grant_cannot_enter_renewal(scenario, applied):
+    store, operations, request, host, _ = scenario
+    reviewer, _, _ = request_and_approve(scenario)
+    binding = binding_for(store, host)
+    if applied:
+        host.provider.change(binding.change)
+    before = (store.record, store.commit_calls, list(store.audit))
+    renewal = replace(request, request_id="renewal", previous_request_id=request.request_id)
+    with pytest.raises(GrantOperationError, match="terminal_or_pending"):
+        operations.execute(
+            authenticated(store.current.requester),
+            command(store, store.current.requester, "request", "renewal", renewal),
+        )
+    with pytest.raises(GrantOperationError, match="already_decided"):
+        operations.execute(authenticated(reviewer), command(store, reviewer, "deny", "denial"))
+    observed = host.provider.inspect(binding.change.launch, binding.change.destination)
+    assert not operations.inspect(authenticated(reviewer), store.key, binding, observed).effective
+    assert (store.record, store.commit_calls, store.audit) == before and not host.calls
 
 
 @pytest.mark.parametrize("independent", [False, True])

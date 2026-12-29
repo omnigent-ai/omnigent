@@ -172,6 +172,8 @@ class NetworkIntent:
 class TrustedHostBinding:
     """Trusted exact binding; supplies, never derives, host generation and deadline.
 
+    For grants, bound_expires_at is at most the approved deadline minus the full
+    host plus project clock uncertainty supplied by the trusted inputs.
     A future launch owner must verify both clocks and generation identities.
     This value is local and transient; it is never a durable or wire encoding.
     """
@@ -665,6 +667,17 @@ class GrantOperations:
             if isinstance(approval, GrantRefusal):
                 raise GrantOperationError(approval.reason)
             _require(approval.issuer == command.actor, "actor_mismatch")
+            if command.action == "deny" and prior.latest is not None:
+                # Declining an extension does not remove the earlier approval.
+                return replace(
+                    prior,
+                    revision=prior.revision + 1,
+                    status="approved",
+                    request=prior.latest.request,
+                    latest=replace(prior.latest, request_ids=prior.request_ids),
+                    intent=prior.approval_intent,
+                    pending_operation=None,
+                )
             status = "approved" if command.action == "approve" else "denied"
             latest = (
                 replace(
@@ -681,7 +694,9 @@ class GrantOperations:
             intent = NetworkIntent(
                 command.key,
                 command.operation_id,
-                prior.request.request_id,
+                latest.request.request_id
+                if status == "revoking" and latest is not None
+                else prior.request.request_id,
                 found.destination,
                 (
                     command.expected_provider_version

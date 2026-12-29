@@ -11,10 +11,18 @@ One grant ID is one immutable project/launch/generation/destination/requester
 lineage. Request, approval and host confirmation are separate transitions.
 Renewals require another independently authenticated decision, retain the first
 request time and every old request ID, and consume at most 32 request slots.
-Denial, revocation and expiry cannot reopen the lineage. Revocation and host
-acknowledgement use separate receipt capacity. Revoke is available to the current
-uncapped requester or the project owner in person, using current project access.
+Original denial, revocation and expiry cannot reopen the lineage. Revocation and
+host acknowledgement use separate receipt capacity. Revoke is available to the
+current uncapped requester or the project owner in person, using current project access.
 Inspection also requires current uncapped Editor authority in this internal API.
+
+Denying a renewal declines only the extension. The lineage keeps the original
+approval, request and intent, with their original deadline and actual conservative
+expiry. It retains the current revision and denial receipt, first request time and
+all consumed request IDs, including the denied ID. The denial action's receipt
+reports the retained lineage status, `approved`; it grants no new permission.
+Pending renewals remain withdrawable against the last approved request. Denial
+cannot confirm access, extend expiry or reopen an originally denied/revoked grant.
 
 Only an authenticated boundary may create `AuthenticatedGrantActor`. Account
 generation None means a verified external identity, never missing verification.
@@ -73,7 +81,9 @@ Synthetic zero bounds in isolated tests are explicit trusted fixture inputs.
 
 `compare_grant_expiry` is a reusable pure comparison over a verified UTC expiry
 window. Local bindings supply the nominal UTC deadline and both clock bounds;
-the conservative window is the nominal deadline plus/minus their sum. A future
+the conservative window is the nominal deadline plus/minus their sum. The local
+binding must therefore attest `bound_expires_at` at most the approved
+deadline minus the full applicable host plus project uncertainty. A future
 portable verifier supplies the authenticated earliest/latest UTC window directly.
 The earliest expiry rounds down to microseconds. The latest expiry must never
 exceed the approved deadline, including fractional microseconds. The earliest
@@ -175,7 +185,10 @@ different payload conflicts; a stale competing operation gets no receipt or send
 For SQLite, validate fixed PK joins, BEGIN IMMEDIATE isolation, receipt lookup and
 indexed keyset audit pages. For managed MySQL, validate current locking reads,
 fixed-key join order, exact identity comparisons, rowcount semantics and EXPLAIN
-plans for the same shapes. LIMIT alone does not bound a filtered scan. Target one
+plans for the same shapes. LIMIT alone does not bound a filtered scan. Bound the
+eligible-reviewer result with SQL `LIMIT MAX_REVIEWERS + 1`; refuse the overflow
+row rather than truncating authority. Review indexed EXPLAIN plans for both
+lookup and conditional commit before activation. Target one
 decision SELECT over fixed keys, one grant INSERT/UPDATE and one receipt/audit
 INSERT per accepted operation, plus bounded account-lock reads. Serialization
 retries multiply per-attempt budgets. No member enumeration or fan-out is allowed.
