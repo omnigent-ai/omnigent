@@ -264,6 +264,550 @@ async def test_forwarder_records_each_api_call_usage_exactly_once(
     assert dedupe.recorded_token_usage == {"input_tokens": 2200, "output_tokens": 80}
 
 
+def _status_gauge(context_tokens: int, *, output_tokens: int = 10) -> dict[str, object]:
+    """
+    Build a statusLine ``context.json`` payload whose context is ``context_tokens``.
+
+    :param context_tokens: Input tokens the gauge reports, e.g. ``30_000``.
+    :param output_tokens: Output tokens the gauge reports, e.g. ``10``.
+    :returns: A parsed ``context.json`` payload.
+    """
+    return {
+        "context_window_size": 200_000,
+        "current_usage": {"input_tokens": context_tokens, "output_tokens": output_tokens},
+    }
+
+
+def _transcript_cursor(
+    transcript_path: Path, *, line_cursor: int = 0, byte_offset: int = 0
+) -> forwarder.TranscriptForwardState:
+    """
+    Build a forward state that has read ``transcript_path`` up to ``byte_offset``.
+
+    :param transcript_path: Claude JSONL transcript.
+    :param line_cursor: Lines already read.
+    :param byte_offset: Bytes already read.
+    :returns: Cursor state at that offset.
+    """
+    return forwarder.TranscriptForwardState(
+        transcript_path=transcript_path,
+        line_cursor=line_cursor,
+        byte_offset=byte_offset,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript_path, byte_offset),
+    )
+
+
+def _posted_context_tokens(requests: list[httpx.Request]) -> list[int]:
+    """
+    Collect ``context_tokens`` from every ``external_session_usage`` post.
+
+    :param requests: Requests the mock transport received, in order.
+    :returns: Each usage post's ``context_tokens``.
+    """
+    posted: list[int] = []
+    for request in requests:
+        body = json.loads(request.content)
+        if body.get("type") == "external_session_usage":
+            posted.append(body["data"]["context_tokens"])
+    return posted
+
+
+@pytest.mark.asyncio
+async def test_quiet_poll_posts_a_context_gauge_written_after_the_last_item(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A gauge that moves after the poll that read the turn's last item still reaches the server.
+
+    Claude can rewrite ``context.json`` after the transcript record that ends a turn. The
+    next poll reads no items, and it must still post the new context, or the ring stays a
+    model call behind until another item arrives.
+    """
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_transcript_jsonl(
+        transcript_path,
+        [_assistant_entry(model="claude-opus-4-8", input_tokens=1000, output_tokens=50)],
+    )
+    gauge = {"value": _status_gauge(30_000)}
+    monkeypatch.setattr(forwarder, "read_claude_context_state", lambda _bridge: gauge["value"])
+    state = _transcript_cursor(transcript_path)
+    dedupe = forwarder._ForwardDedupeState()
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(202, json={})
+
+    transport = httpx.MockTransport(_handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def poll() -> None:
+            """Run one forwarder poll against the shared cursor state."""
+            nonlocal state
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+            )
+
+        await poll()
+        assert _posted_context_tokens(requests) == [30_000]
+
+        gauge["value"] = _status_gauge(30_555)
+        await poll()
+        assert _posted_context_tokens(requests) == [30_000, 30_555]
+
+
+@pytest.mark.asyncio
+async def test_quiet_poll_with_an_unchanged_gauge_posts_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Quiet polls send no request while the gauge equals the last value posted.
+    """
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_transcript_jsonl(
+        transcript_path,
+        [_assistant_entry(model="claude-opus-4-8", input_tokens=1000, output_tokens=50)],
+    )
+    monkeypatch.setattr(
+        forwarder, "read_claude_context_state", lambda _bridge: _status_gauge(30_000)
+    )
+    state = _transcript_cursor(transcript_path)
+    dedupe = forwarder._ForwardDedupeState()
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(202, json={})
+
+    transport = httpx.MockTransport(_handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def poll() -> None:
+            """Run one forwarder poll against the shared cursor state."""
+            nonlocal state
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+            )
+
+        await poll()
+        assert _posted_context_tokens(requests) == [30_000]
+        posts_after_items = len(requests)
+        for _ in range(5):
+            await poll()
+
+    assert len(requests) == posts_after_items
+
+
+@pytest.mark.asyncio
+async def test_quiet_poll_retries_a_failed_context_post(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A quiet poll whose context post fails posts it again on the next quiet poll.
+    """
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_transcript_jsonl(
+        transcript_path,
+        [_assistant_entry(model="claude-opus-4-8", input_tokens=1000, output_tokens=50)],
+    )
+    gauge = {"value": _status_gauge(30_000)}
+    monkeypatch.setattr(forwarder, "read_claude_context_state", lambda _bridge: gauge["value"])
+    state = _transcript_cursor(transcript_path)
+    dedupe = forwarder._ForwardDedupeState()
+    requests: list[httpx.Request] = []
+    fail_usage = {"value": False}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if fail_usage["value"] and b"external_session_usage" in request.content:
+            return httpx.Response(503, json={})
+        return httpx.Response(202, json={})
+
+    transport = httpx.MockTransport(_handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def poll() -> None:
+            """Run one forwarder poll against the shared cursor state."""
+            nonlocal state
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+            )
+
+        await poll()
+        gauge["value"] = _status_gauge(30_555)
+        fail_usage["value"] = True
+        await poll()
+        assert dedupe.usage is not None and dedupe.usage["context_tokens"] == 30_000
+        fail_usage["value"] = False
+        await poll()
+
+    assert _posted_context_tokens(requests) == [30_000, 30_555, 30_555]
+    assert dedupe.usage is not None and dedupe.usage["context_tokens"] == 30_555
+
+
+@pytest.mark.asyncio
+async def test_quiet_poll_bounded_by_the_poll_snapshot_posts_a_moved_gauge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A quiet poll posts a moved gauge with the arguments the poll loop passes.
+
+    The loop always bounds the read at the snapshot end its rewind check looked at, so a
+    quiet poll that posts only for an unbounded read never posts in a real session.
+    """
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_transcript_jsonl(
+        transcript_path,
+        [_assistant_entry(model="claude-opus-4-8", input_tokens=1000, output_tokens=50)],
+    )
+    gauge = {"value": _status_gauge(30_000)}
+    monkeypatch.setattr(forwarder, "read_claude_context_state", lambda _bridge: gauge["value"])
+    state = _transcript_cursor(transcript_path)
+    dedupe = forwarder._ForwardDedupeState()
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(202, json={})
+
+    transport = httpx.MockTransport(_handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def poll() -> None:
+            """Run one forwarder poll bounded the way the poll loop bounds it."""
+            nonlocal state
+            _hooks_cutoff, snapshot_end = forwarder._poll_snapshot(
+                bridge_dir / forwarder._HOOKS_FILE, transcript_path
+            )
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+                end_offset=snapshot_end,
+            )
+
+        await poll()
+        assert _posted_context_tokens(requests) == [30_000]
+
+        gauge["value"] = _status_gauge(30_547)
+        await poll()
+        assert _posted_context_tokens(requests) == [30_000, 30_547]
+        posts_after_move = len(requests)
+        for _ in range(3):
+            await poll()
+
+    assert len(requests) == posts_after_move
+
+
+@pytest.mark.asyncio
+async def test_rewind_old_branch_quiet_read_posts_no_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A quiet read draining a rewind's old branch posts no context.
+
+    The gauge then describes the branch the rewind moved to, not the session being drained.
+    """
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_transcript_jsonl(
+        transcript_path,
+        [_assistant_entry(model="claude-opus-4-8", input_tokens=1000, output_tokens=50)],
+    )
+    monkeypatch.setattr(
+        forwarder, "read_claude_context_state", lambda _bridge: _status_gauge(30_000)
+    )
+    end_offset = transcript_path.stat().st_size
+    state = _transcript_cursor(transcript_path, line_cursor=1, byte_offset=end_offset)
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(202, json={})
+
+    transport = httpx.MockTransport(_handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        await forwarder._forward_available_items(
+            client=client,
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            state=state,
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=forwarder._ForwardDedupeState(),
+            end_offset=end_offset,
+            rewind_old_branch=True,
+        )
+
+    assert requests == []
+
+
+def _posted_usages(requests: list[httpx.Request]) -> list[dict[str, Any]]:
+    """
+    Collect the ``data`` of every ``external_session_usage`` post.
+
+    :param requests: Requests the mock transport received, in order.
+    :returns: Each usage post's data, e.g. ``{"context_tokens": 30000, ...}``.
+    """
+    posted: list[dict[str, Any]] = []
+    for request in requests:
+        body = json.loads(request.content)
+        if body.get("type") == "external_session_usage":
+            posted.append(body["data"])
+    return posted
+
+
+@pytest.mark.asyncio
+async def test_quiet_poll_posts_only_a_context_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A quiet poll posts when ``context_tokens`` moves, not when only output tokens do.
+
+    Claude rewrites the gauge while a reply streams, and most rewrites only bump output
+    tokens, which the server ignores. The post after new items skips them too.
+    """
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_transcript_jsonl(
+        transcript_path,
+        [_assistant_entry(model="claude-opus-4-8", input_tokens=1000, output_tokens=50)],
+    )
+    gauge = {"value": _status_gauge(30_000, output_tokens=10)}
+    monkeypatch.setattr(forwarder, "read_claude_context_state", lambda _bridge: gauge["value"])
+    state = _transcript_cursor(transcript_path)
+    dedupe = forwarder._ForwardDedupeState()
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(202, json={})
+
+    transport = httpx.MockTransport(_handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def poll() -> None:
+            """Run one forwarder poll bounded the way the poll loop bounds it."""
+            nonlocal state
+            _hooks_cutoff, snapshot_end = forwarder._poll_snapshot(
+                bridge_dir / forwarder._HOOKS_FILE, transcript_path
+            )
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+                end_offset=snapshot_end,
+            )
+
+        await poll()
+        assert [u["output_tokens"] for u in _posted_usages(requests)] == [10]
+
+        for output_tokens in (40, 90, 160):
+            gauge["value"] = _status_gauge(30_000, output_tokens=output_tokens)
+            await poll()
+        assert len(_posted_usages(requests)) == 1
+
+        gauge["value"] = _status_gauge(30_547, output_tokens=200)
+        await poll()
+        assert [(u["context_tokens"], u["output_tokens"]) for u in _posted_usages(requests)] == [
+            (30_000, 10),
+            (30_547, 200),
+        ]
+
+        gauge["value"] = _status_gauge(30_547, output_tokens=260)
+        await poll()
+        assert len(_posted_usages(requests)) == 2
+
+        with transcript_path.open("a", encoding="utf-8") as transcript:
+            entry = _assistant_entry(
+                model="claude-opus-4-8",
+                input_tokens=1200,
+                output_tokens=60,
+                request_id="req_second",
+                message_id="msg_second",
+            )
+            transcript.write(json.dumps(entry) + "\n")
+        await poll()
+
+    assert [(u["context_tokens"], u["output_tokens"]) for u in _posted_usages(requests)] == [
+        (30_000, 10),
+        (30_547, 200),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_model_call_posts_its_context_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    otel_exporter: InMemorySpanExporter,
+) -> None:
+    """
+    A quiet poll mid-call and the call's transcript record send one context post.
+
+    The quiet poll posts the call's new context while output still streams. The poll that
+    reads the record sees only output tokens moved, so it posts no usage, and the call
+    still records its one token span.
+    """
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_transcript_jsonl(
+        transcript_path,
+        [_assistant_entry(model="claude-opus-4-8", input_tokens=1000, output_tokens=50)],
+    )
+    gauge = {"value": _status_gauge(30_000, output_tokens=50)}
+    monkeypatch.setattr(forwarder, "read_claude_context_state", lambda _bridge: gauge["value"])
+    state = _transcript_cursor(transcript_path)
+    dedupe = forwarder._ForwardDedupeState()
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(202, json={})
+
+    transport = httpx.MockTransport(_handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def poll() -> None:
+            """Run one forwarder poll bounded the way the poll loop bounds it."""
+            nonlocal state
+            _hooks_cutoff, snapshot_end = forwarder._poll_snapshot(
+                bridge_dir / forwarder._HOOKS_FILE, transcript_path
+            )
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+                end_offset=snapshot_end,
+            )
+
+        await poll()
+        requests.clear()
+
+        # The next model call: its context lands while the reply streams.
+        gauge["value"] = _status_gauge(31_200, output_tokens=12)
+        await poll()
+        gauge["value"] = _status_gauge(31_200, output_tokens=75)
+        with transcript_path.open("a", encoding="utf-8") as transcript:
+            entry = _assistant_entry(
+                model="claude-opus-4-8",
+                input_tokens=31_200,
+                output_tokens=75,
+                request_id="req_second",
+                message_id="msg_second",
+            )
+            transcript.write(json.dumps(entry) + "\n")
+        await poll()
+
+    assert [(u["context_tokens"], u["output_tokens"]) for u in _posted_usages(requests)] == [
+        (31_200, 12),
+    ]
+    assert state.byte_offset == transcript_path.stat().st_size
+    assert _recorded_token_spans(otel_exporter)[-1] == (31_200, 75)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_field",
+    [{"model": "claude-opus-4-7"}, {"cumulative_output_tokens": 4}],
+)
+async def test_usage_post_follows_any_field_the_server_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_field: dict[str, object],
+) -> None:
+    """
+    A quiet poll posts when a stored field other than ``context_tokens`` differs.
+
+    :param stored_field: A field the server reads, set on the last posted usage so it
+        alone differs from the gauge, e.g. ``{"model": "claude-opus-4-7"}``.
+    """
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_transcript_jsonl(
+        transcript_path,
+        [_assistant_entry(model="claude-opus-4-8", input_tokens=1000, output_tokens=50)],
+    )
+    monkeypatch.setattr(
+        forwarder, "read_claude_context_state", lambda _bridge: _status_gauge(30_000)
+    )
+    state = _transcript_cursor(transcript_path)
+    dedupe = forwarder._ForwardDedupeState()
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(202, json={})
+
+    transport = httpx.MockTransport(_handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def poll() -> None:
+            """Run one forwarder poll bounded the way the poll loop bounds it."""
+            nonlocal state
+            _hooks_cutoff, snapshot_end = forwarder._poll_snapshot(
+                bridge_dir / forwarder._HOOKS_FILE, transcript_path
+            )
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+                end_offset=snapshot_end,
+            )
+
+        await poll()
+        await poll()
+        assert len(_posted_usages(requests)) == 1
+        assert dedupe.usage is not None
+        dedupe.usage = {**dedupe.usage, **stored_field}
+        await poll()
+
+    assert [u["context_tokens"] for u in _posted_usages(requests)] == [30_000, 30_000]
+
+
 def _recorded_token_spans(exporter: InMemorySpanExporter) -> list[tuple[int, int]]:
     """
     Collect ``(input_tokens, output_tokens)`` from every usage span recorded.
