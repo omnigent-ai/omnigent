@@ -1,6 +1,6 @@
 """Real native CLIs must omit disabled or non-allowlisted servers and retain the Omnigent relay.
 
-CI pins Claude 2.1.295 and Codex 0.142.0 in setup-harness-cli/manifest.json.
+CI pins Claude 2.1.295 and Codex 0.179.0 in setup-harness-cli/manifest.json.
 """
 
 from __future__ import annotations
