@@ -361,9 +361,9 @@ def pause_unbound_manager(
 
 def _busy_refusal(task: ScheduledTask, read: list[Conversation]) -> str | None:
     """A skip-mode watcher's run, such as Run now, is skipped while its session still works."""
-    from omnigent.server.scheduled.fire import _session_is_busy
+    from omnigent.server.scheduled.fire import session_is_busy
 
-    if task.overlap_mode == "skip" and any(_session_is_busy(found.id, found) for found in read):
+    if task.overlap_mode == "skip" and any(session_is_busy(found.id, found) for found in read):
         return "This watcher's last run is still going; this run was skipped."
     return None
 
