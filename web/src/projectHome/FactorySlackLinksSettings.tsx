@@ -11,6 +11,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ConnectionRow, ConnectionList, ConnectionListState } from "./ConnectionRow";
+import { ReplySettingsSection } from "./ReplySettingsFields";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
@@ -20,6 +21,7 @@ import {
   linkSlackChannel,
   listSlackLinks,
   repairSlackManager,
+  saveSlackReplySettings,
   setSlackWatcherPaused,
   unlinkSlackChannel,
   writeErrorMessage,
@@ -344,6 +346,13 @@ function EnabledSlackLinksSettings({
                   Open watcher
                 </Link>
               )}
+              <ReplySettingsSection
+                row={current}
+                editable={canManage}
+                label={label}
+                queryKey={linksKey}
+                save={(settings) => saveSlackReplySettings(projectId, current.id, settings)}
+              />
             </ConnectionRow>
           );
         })}
