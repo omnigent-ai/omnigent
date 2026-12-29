@@ -1442,11 +1442,10 @@ def _spawned_listener_unverifiable(
 ) -> bool:
     """Whether a just-spawned Windows server's port has listeners we can't identify.
 
-    The parent sends its admin token once the child answers ``/health``. On
-    POSIX the parent hands the child a socket it already bound, so nothing else
-    can listen there. Windows children bind the port themselves, so another
-    local user can take it first; when the TCP table can't be read, that can't
-    be ruled out. ``OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0`` skips this.
+    On POSIX the parent hands the child a socket it already bound. Windows
+    children bind the port themselves, so their listeners are identified from
+    the TCP table, and a table that can't be read leaves them unidentified.
+    ``OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0`` skips this.
 
     :param port: Loopback TCP port the child was asked to bind, e.g. ``6767``.
     :param windows_listener_pids: A Windows table read already made for this
