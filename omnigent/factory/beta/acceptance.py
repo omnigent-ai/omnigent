@@ -105,6 +105,8 @@ class PendingDelivery:
     state: DeliveryState
     created_at: int
     reason: DeliveryReason | None = None
+    #: The session its turn is sent to; it changes only before a send or after a refusal.
+    target_session_id: str | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -114,6 +116,8 @@ class PendingDelivery:
             raise ValueError("Invalid delivery state or reason")
         if self.reason is not None and not isinstance(self.reason, DeliveryReason):
             raise ValueError("Invalid delivery reason")
+        if self.target_session_id is not None and type(self.target_session_id) is not str:
+            raise ValueError("Invalid delivery target")
 
     def to_payload(self) -> dict[str, Any]:
         payload = payload_with_extensions(asdict(self), version=1)
@@ -121,6 +125,8 @@ class PendingDelivery:
             payload.pop("reason")
         else:
             payload["reason"] = self.reason.value
+        if self.target_session_id is None:
+            payload.pop("target_session_id")
         return payload
 
     @classmethod

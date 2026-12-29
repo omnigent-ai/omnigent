@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
 import uuid
-from dataclasses import fields, replace
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from time import perf_counter
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import event, func, insert, select, update
 from sqlalchemy.exc import OperationalError, StatementError
 
+from omnigent.db.account_authority import account_generation, current_account_user
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
-from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.db_models import SqlProject, SqlUser, current_workspace_id, workspace_scope
 from omnigent.factory.beta.acceptance import (
     AUTHORITY_FIELDS,
     CONNECTION_BACKLOG_LIMIT,
@@ -36,6 +40,7 @@ from omnigent.factory.beta.acceptance import (
 )
 from omnigent.factory.beta.connection_rules import ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DOC_KINDS
+from omnigent.factory.beta.receipt_delivery import ReceiptDelivery, deliver_receipt
 from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore, day_of
 from omnigent.factory.connectors.types import (
     CheckpointState,
@@ -43,11 +48,18 @@ from omnigent.factory.connectors.types import (
     SourceOccurrence,
     interrupted_page,
 )
+from omnigent.planes.api import PLANE_API_HEADER, PLANE_API_VERSION
+from omnigent.planes.http_client import HttpTurnDelivery
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import _damage, _docs
 from tests.factory.test_mysql_index_hints import _query_hints
 from tests.server.test_factory_connection_rule_ownership import _rule, _task
 from tests.server.test_factory_connection_rule_ownership import connections as connections
+from tests.server.test_server_plane import ALICE, _project_with_lead_session
+from tests.server.test_server_plane import plane_app as plane_app
 
 TIME = datetime(2026, 1, 1, tzinfo=UTC)
 RESTRICTED = "<restricted>雪" * 100
@@ -268,6 +280,167 @@ def test_forwards_wake_a_project_at_most_hourly_limit_times(
     assert late.retry_after is not None and late.receipt is None
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
     assert (backlog["wake_hour"], backlog["wakes"]) == (hour + 1, PROJECT_WAKES_PER_HOUR)
+    assert_backlog_matches_receipts(beta, rule)
+
+
+GENERATION = "a" * 32
+
+
+@dataclass
+class Routed:
+    """A Jira rule's project, whose Lead session takes turns from a session plane over HTTP.
+
+    :param turns: Each turn the plane got, with the account scope it was sent in.
+    """
+
+    beta: Any
+    rules: ConnectionRuleStore
+    rule: ConnectionRule
+    lead: str
+    answers: list[httpx.Response]
+    turns: list[tuple[httpx.Request, str | None, str | None]]
+    send: Callable[[PendingDelivery], Awaitable[ReceiptDelivery]]
+
+
+@pytest.fixture
+async def routed(plane_app: Any, db_uri: str) -> Any:
+    app = plane_app("all")
+    factory = app.state.factory
+    project_id, lead = _project_with_lead_session(db_uri, factory)
+    with SqlAlchemyProjectStore(db_uri)._engine.begin() as connection:
+        connection.execute(
+            update(SqlUser).where(SqlUser.id == ALICE).values(account_generation=GENERATION)
+        )
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    rule = _rule(project_id, _task(tasks), "jira", "current")
+    # The project's owner authorizes its connection.
+    rule = replace(
+        rule,
+        provider_instance=RESTRICTED,
+        account_ref=replace(rule.account_ref, principal_user_id=ALICE),
+    )
+    rules = ConnectionRuleStore(factory.beta)
+    assert rules.put(rule)
+    answers: list[httpx.Response] = []
+    turns: list[tuple[httpx.Request, str | None, str | None]] = []
+
+    def session_plane(request: httpx.Request) -> httpx.Response:
+        turns.append((request, current_account_user(), account_generation(ALICE)))
+        return answers.pop(0)
+
+    plane = HttpTurnDelivery(token="plane", transport=httpx.MockTransport(session_plane))
+    app.state.turn_delivery = plane
+
+    async def send(receipt: PendingDelivery) -> ReceiptDelivery:
+        return await deliver_receipt(
+            factory,
+            app.state.deliver_factory_turn,
+            app.state.factory_owner_scope,
+            project_id,
+            receipt,
+            "New issue",
+        )
+
+    try:
+        yield Routed(factory.beta, rules, rule, lead, answers, turns, send)
+    finally:
+        await plane.aclose()
+
+
+GONE = httpx.Response(
+    404,
+    headers={PLANE_API_HEADER: PLANE_API_VERSION},
+    json={"code": "gone", "message": "Session not found"},
+)
+
+
+@pytest.mark.parametrize(
+    ("answer", "state"),
+    [
+        (httpx.Response(200, json={"result": "delivering"}), "delivered"),
+        (GONE, "invalidated"),
+        (httpx.Response(500), "pending"),
+    ],
+    ids=["saved", "refused", "retry"],
+)
+async def test_a_receipt_is_one_router_turn_and_its_answer_is_recorded(
+    routed: Routed, answer: httpx.Response, state: str
+) -> None:
+    beta, rule = routed.beta, routed.rule
+    item = occurrence("forwarded")
+    receipt = beta.accept_forwarded(rule, rule.manager_task_id, item).receipt
+    assert receipt is not None
+    routed.answers.append(answer)
+    delivered = await routed.send(receipt)
+    assert delivered.state == state
+    assert delivered.transition is None if state == "pending" else delivered.transition.changed
+    [(turn, scoped_user, scoped_generation)] = routed.turns
+    assert turn.url.path == f"/internal/v1/sessions/{routed.lead}/turns"
+    sent = json.loads(turn.content)
+    assert (sent["stable_id"], sent["text"]) == (receipt.dedup_key[:32], "New issue")
+    assert (sent["automatic"], sent["user_id"]) == ("connection_delivery", ALICE)
+    # Sent as the receipt's principal, at the account's current generation.
+    assert (scoped_user, scoped_generation) == (ALICE, GENERATION)
+    stored = PendingDelivery.from_payload(receipts(beta, rule)[0].payload)
+    assert stored.state == state
+    assert_backlog_matches_receipts(beta, rule)
+    again = beta.accept_forwarded(rule, rule.manager_task_id, item)
+    if state != "pending":
+        assert again == AcceptForwardedResult(duplicate=True)
+        return
+    # The next forward of the same occurrence retries the same turn, at the session the
+    # first send recorded.
+    assert again.receipt == replace(receipt, target_session_id=routed.lead)
+    routed.answers.append(
+        httpx.Response(
+            409,
+            headers={PLANE_API_HEADER: PLANE_API_VERSION},
+            json={"code": "conflict", "message": "Already saved"},
+        )
+    )
+    assert (await routed.send(again.receipt)).state == "delivered"
+    assert json.loads(routed.turns[1][0].content)["stable_id"] == sent["stable_id"]
+    assert PendingDelivery.from_payload(receipts(beta, rule)[0].payload).state == "delivered"
+
+
+async def test_a_receipt_waits_without_a_live_router(routed: Routed, db_uri: str) -> None:
+    beta, rule = routed.beta, routed.rule
+    receipt = beta.accept_forwarded(rule, rule.manager_task_id, occurrence()).receipt
+    SqlAlchemyConversationStore(db_uri).update_conversation(routed.lead, archived=True)
+    assert (await routed.send(receipt)).state == "pending"
+    assert routed.turns == []
+    assert PendingDelivery.from_payload(receipts(beta, rule)[0].payload).state == "pending"
+
+
+@pytest.mark.parametrize(
+    ("change", "state", "reason"),
+    [
+        ("principal", "invalidated", DeliveryReason.CONNECTION_CHANGED),
+        ("owner", "invalidated", DeliveryReason.ACCESS_UNAVAILABLE),
+        ("paused", "pending", None),
+    ],
+)
+async def test_a_receipt_is_sent_only_while_its_connection_authorizes_it(
+    routed: Routed, db_uri: str, change: str, state: str, reason: DeliveryReason | None
+) -> None:
+    beta, rule = routed.beta, routed.rule
+    receipt = beta.accept_forwarded(rule, rule.manager_task_id, occurrence()).receipt
+    if change == "owner":
+        # After acceptance, someone else becomes the owner of the rule's project.
+        owner = update(SqlProject).where(SqlProject.id == rule.project_id)
+        with SqlAlchemyProjectStore(db_uri)._engine.begin() as connection:
+            connection.execute(owner.values(user_id="other@example.test"))
+    else:
+        account = {"connection_ref": rule.account_ref.connection_ref, "principal_user_id": "other"}
+        edits: dict[str, Any] = {
+            "principal": {"account_ref": account},
+            "paused": {"desired_state": "paused"},
+        }
+        _write_rule(beta, rule, **edits[change])
+    assert (await routed.send(receipt)).state == state
+    assert routed.turns == []
+    stored = PendingDelivery.from_payload(receipts(beta, rule)[0].payload)
+    assert (stored.state, stored.reason) == (state, reason)
     assert_backlog_matches_receipts(beta, rule)
 
 

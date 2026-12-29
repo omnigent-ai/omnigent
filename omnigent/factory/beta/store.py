@@ -1196,13 +1196,20 @@ class SqlAlchemyBetaFactoryStore:
         return AcceptPageResult(stale=outcome == "stale", gated=outcome == "gated")
 
     def accept_forwarded(
-        self, rule: ConnectionRule, task_id: str, occurrence: SourceOccurrence
+        self,
+        rule: ConnectionRule,
+        task_id: str,
+        occurrence: SourceOccurrence,
+        *,
+        target_session_id: str | None = None,
     ) -> AcceptForwardedResult:
         """Accept one occurrence its watcher forwards, through the same step as a page.
 
         A forwarded occurrence moves no checkpoint. One already accepted whose receipt is
         still pending under the same authority returns that receipt again, so a retried
-        delivery keeps its key.
+        delivery keeps its key and its target.
+
+        :param target_session_id: The session a new receipt's turn goes to.
         """
 
         def settle(_session: Session, accepted: _Acceptance) -> AcceptForwardedResult:
@@ -1230,6 +1237,7 @@ class SqlAlchemyBetaFactoryStore:
             lambda *_: [occurrence],
             settle,
             wake_limit=PROJECT_WAKES_PER_HOUR,
+            target_session_id=target_session_id,
             read_stored=True,
         )
         if isinstance(outcome, AcceptForwardedResult):
@@ -1252,6 +1260,7 @@ class SqlAlchemyBetaFactoryStore:
         *,
         also_writes: Sequence[str] = (),
         wake_limit: int | None = None,
+        target_session_id: str | None = None,
         read_stored: bool = False,
     ) -> _T | Literal["stale", "gated", "backlog_full", "wake_limit"]:
         """The one accept step: fence the watcher by its task, run state and *rule*'s
@@ -1263,6 +1272,7 @@ class SqlAlchemyBetaFactoryStore:
         :param also_writes: Other kinds *settle* writes, each spending a write token.
         :param wake_limit: The most receipts that wake the destination's router in one
             clock hour, counted in its backlog; ``None`` for receipts that wake nothing.
+        :param target_session_id: The session the new receipts' turns go to.
         :param read_stored: Read the stored receipts' payloads with their keys, for *settle*.
         """
         # The rules module imports the store, so its reader is imported on use.
@@ -1326,6 +1336,7 @@ class SqlAlchemyBetaFactoryStore:
                     ),
                     state="pending",
                     created_at=now,
+                    target_session_id=target_session_id,
                 )
                 for occurrence in fresh
             ]
@@ -1517,6 +1528,38 @@ class SqlAlchemyBetaFactoryStore:
         except _DeliveryStateMismatch:
             return TransitionDeliveryResult(mismatch=True)
 
+    def retarget_delivery(
+        self, project_id: str, dedup_key: str, expected: str | None, target: str
+    ) -> bool:
+        """Point a pending receipt's turn at *target* while its recorded target is still
+        *expected*; whether it now does. A caller moves it only before a first send, or
+        after its target refused the turn for good, so no two sessions get the turn.
+        """
+        destination = _project(project_id)
+        if not self._gate(destination):
+            return False
+        spec = DOC_KINDS["pending_delivery"]
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, destination, "pending_delivery", spec)
+        receipt_pk = _doc_pk(workspace, destination, spec.code, _key(spec, dedup_key))
+
+        def matches(stored: dict[str, Any]) -> bool:
+            record = _delivery_record(stored)
+            return record.state == "pending" and record.target_session_id == expected
+
+        def write(session: Session) -> bool:
+            self._lock_kind(session, workspace, destination, spec, now)
+            payload = _compare_locked(session, receipt_pk, matches)
+            if not payload:
+                return False
+            moved = replace(_delivery_record(payload), target_session_id=target)
+            self._write_delivery_state(
+                session, workspace, destination, moved, "pending", None, now
+            )
+            return True
+
+        return self._write_delivery("retarget_delivery", write)
+
     def recount_delivery_backlog(self, project_id: str) -> RecountDeliveryBacklogResult:
         """Repair only, never per poll: rebuild every destination count in one capped scan."""
         destination = _project(project_id)
@@ -1646,7 +1689,7 @@ class SqlAlchemyBetaFactoryStore:
         workspace: int,
         destination: str,
         current: PendingDelivery,
-        to_state: DeliveryTarget,
+        to_state: DeliveryState,
         reason: DeliveryReason | None,
         now: int,
     ) -> PendingDelivery:

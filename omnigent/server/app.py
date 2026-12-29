@@ -4061,6 +4061,9 @@ def create_app(
             ),
         )
 
+    # A connection's receipts reach its router through the same turn path.
+    app.state.deliver_factory_turn = deliver_factory_turn
+
     def default_factory_owner_scope(owner_id: str | None) -> AbstractContextManager[object]:
         """A project owner's account scope, at their account's current generation."""
         account = (
