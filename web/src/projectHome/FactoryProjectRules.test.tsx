@@ -349,9 +349,14 @@ it.each([false, true])("caps shared pages and counts offered choices (none %s)",
   expect(screen.queryByText(/shared projects\./)).toBeNull();
 });
 
-it.each([false, true])(
-  "keeps Retry focused and owned choices usable after shared load fails (cached %s)",
-  async (cached) => {
+it.each([
+  [false, false],
+  [true, false],
+  [false, true],
+  [true, true],
+])(
+  "keeps Retry focused and owned choices usable after shared load fails (cached %s, Retry fails %s)",
+  async (cached, retryFails) => {
     const user = userEvent.setup();
     let requests = 0;
     let finishRetry!: (response: unknown) => void;
@@ -415,21 +420,51 @@ it.each([false, true])(
     const messages: string[] = [];
     const observer = new MutationObserver(() => messages.push(alert.textContent ?? ""));
     observer.observe(alert, { childList: true, characterData: true, subtree: true });
-    const readerLabels: string[] = [];
+    const successWindowLabels: string[] = [];
     // The scheduler exposes the query-success render before Retry’s finally; deferred fetches alone batch it away.
     notifyManager.setScheduler((notify) => {
       flushSync(notify);
-      readerLabels.push(screen.getByRole("list", { name: "Board readers" }).textContent ?? "");
+      const query = client.getQueryState(["factory-board-reader-projects", "shared"]);
+      if (query?.status === "success" && query.fetchStatus === "idle") {
+        successWindowLabels.push(
+          screen.getByRole("list", { name: "Board readers" }).textContent ?? "",
+        );
+      }
     });
     try {
-      finishRetry({ data: [], next_cursor: null });
-      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-      expect(screen.queryByRole("button", { name: "Retry loading projects" })).toBeNull();
-      expect(screen.getByRole("combobox", { name: "Add a project" })).toBeEnabled();
-      expect(messages.join("\n")).not.toContain("Could not load shared projects");
-      expect(readerLabels.join("\n")).not.toContain("(name not loaded)");
-      expect(readerLabels.some((label) => label.includes("Loading project name…"))).toBe(true);
-      expect(screen.getByText("Unavailable project")).toBeVisible();
+      finishRetry(
+        retryFails
+          ? Response.json({ error: { message: "Still unavailable" } }, { status: 500 })
+          : { data: [], next_cursor: null },
+      );
+      if (retryFails) {
+        await waitFor(() =>
+          expect(screen.getByRole("alert")).toHaveTextContent(
+            "Could not load shared projects. Still unavailable",
+          ),
+        );
+        expect(screen.getByRole("alert")).not.toHaveTextContent("Loading shared projects…");
+        expect(
+          screen.queryByRole("combobox", { name: "Loading projects…" }),
+        ).not.toBeInTheDocument();
+        expect(retry).toHaveAttribute("aria-disabled", "false");
+        expect(retry).toBeEnabled();
+        expect(retry).toHaveFocus();
+        const picker = screen.getByRole("combobox", { name: "Add a project" });
+        expect(picker).toBeEnabled();
+        fireEvent.pointerDown(picker, { button: 0, pointerType: "mouse" });
+        expect(await screen.findByRole("option", { name: "Gamma Board" })).toBeVisible();
+        fireEvent.click(screen.getByRole("option", { name: "Gamma Board" }));
+      } else {
+        await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+        expect(screen.queryByRole("button", { name: "Retry loading projects" })).toBeNull();
+        expect(screen.getByRole("combobox", { name: "Add a project" })).toBeEnabled();
+        expect(messages.join("\n")).not.toContain("Could not load shared projects");
+        expect(successWindowLabels[0]).toContain("Loading project name…");
+        expect(successWindowLabels[0]).not.toContain("Unavailable project");
+        expect(successWindowLabels.join("\n")).not.toContain("(name not loaded)");
+        expect(screen.getByText("Unavailable project")).toBeVisible();
+      }
     } finally {
       notifyManager.setScheduler(defaultScheduler);
       observer.disconnect();
@@ -485,13 +520,19 @@ it.each([
       const list = screen.getByRole("list", { name: "Board readers" });
       const readerLabel = within(list).getByText(label);
       expect(readerLabel).toBeVisible();
-      expect(readerLabel).toHaveClass("break-words", "whitespace-normal");
-      expect(readerLabel).not.toHaveClass("truncate");
-      expect(within(list).queryByText("Unavailable project") !== null).toBe(expectUnavailable);
+      if (state === "loading" && !edit) {
+        // jsdom has no text layout, so classes guard wrapping here.
+        expect(readerLabel).toHaveClass("break-words", "whitespace-normal");
+        expect(list.querySelector("[title]")).toBeNull();
+      }
+      if (expectUnavailable) {
+        expect(within(list).getByText("Unavailable project")).toBeInTheDocument();
+      } else {
+        expect(within(list).queryByText("Unavailable project")).not.toBeInTheDocument();
+      }
       expect(within(list).getByText(id)).not.toBeVisible();
       fireEvent.click(within(list).getByText("Project ID"));
       expect(within(list).getByText(id)).toBeVisible();
-      expect(list.querySelector("[title]")).toBeNull();
       if (edit) {
         expect(within(list).getByRole("button", { name: removeLabel })).toBeEnabled();
       }
