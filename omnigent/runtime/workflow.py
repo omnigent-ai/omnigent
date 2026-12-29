@@ -13,7 +13,7 @@ import os
 import shlex
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, LiteralString
 from urllib.parse import urlparse
 
 import yaml
@@ -408,9 +408,20 @@ def _configure_brokered_codex_with_ucode(
         raise CodexSignerConfigurationError("worker_egress")
     if not profile:
         raise CodexSignerConfigurationError("profile")
+    _configure_brokered_codex_for_profile(env, spec, profile)
+
+
+def _load_codex_provider_state(profile: str):
     workspace_url = get_workspace_url_for_profile(profile)
     state = read_ucode_state(workspace_url) if workspace_url is not None else None
     agent_state = state.agent("codex") if state is not None else None
+    return state, agent_state
+
+
+def _configure_brokered_codex_for_profile(
+    env: dict[str, str], spec: AgentSpec, profile: str
+) -> None:
+    state, agent_state = _load_codex_provider_state(profile)
     endpoint = agent_state.base_url if agent_state is not None else None
     if state is None or endpoint is None:
         raise CodexSignerConfigurationError("state")
@@ -1620,57 +1631,53 @@ def _configure_direct_databricks_codex(
     from omnigent.harnesses.codex_native.app_server import _databricks_codex_gateway
     from omnigent.inner.databricks_executor import _databricks_gateway_host
 
-    # The harness inherits the runner environment; stale broker settings must not
-    # turn an explicitly unjailed worker back into a signer-backed one.
-    for name in (
+    conflicting_names: tuple[LiteralString, ...] = (
         "HARNESS_CODEX_SIGNER_PROVIDER",
         "HARNESS_CODEX_SIGNER_ENDPOINT",
         "HARNESS_CODEX_MODEL_EGRESS",
         "HARNESS_CODEX_BROKERED_GATEWAY",
         "HARNESS_CODEX_MODEL_PROVIDER",
-        "HARNESS_CODEX_DATABRICKS_PROFILE",
-        "HARNESS_CODEX_GATEWAY_HOST",
-        "HARNESS_CODEX_GATEWAY_BASE_URL",
-        "HARNESS_CODEX_GATEWAY_AUTH_COMMAND",
-        "HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS",
-        "HARNESS_CODEX_GATEWAY_AUTH_CONFIG",
-    ):
-        if name in os.environ or name in env:
-            env[name] = ""
-    try:
-        configure_agent_harness_with_provider(env, provider, harness_type="codex")
-    except (OSError, ValueError):
-        env["HARNESS_CODEX_GATEWAY"] = "true"
-        if provider.profile:
-            env["HARNESS_CODEX_DATABRICKS_PROFILE"] = provider.profile
+    )
+    for name in conflicting_names:
+        value = env.get(name, os.environ.get(name, ""))
+        if name == "HARNESS_CODEX_BROKERED_GATEWAY":
+            conflict = value.strip().lower() in ("1", "true", "yes")
+        else:
+            conflict = bool(value if name == "HARNESS_CODEX_MODEL_PROVIDER" else value.strip())
+        if conflict:
+            raise HarnessConfigurationError(
+                f"Direct Codex gateway conflicts with {name}; unset it and retry."
+            )
     host = _databricks_gateway_host(provider.profile)
     if not host:
-        for name in (
-            "HARNESS_CODEX_GATEWAY_HOST",
-            "HARNESS_CODEX_GATEWAY_BASE_URL",
-            "HARNESS_CODEX_GATEWAY_AUTH_COMMAND",
-            "HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS",
-        ):
-            if name in env:
-                env[name] = ""
-        return  # The executor reports a missing profile host.
+        raise HarnessConfigurationError(
+            "Databricks Codex requires a workspace host. Check the provider profile and retry."
+        )
     host = host.rstrip("/")
     base_url, auth_command, refresh_ms, auth_config = _databricks_codex_gateway(
         host, provider.profile
     )
-    env["HARNESS_CODEX_GATEWAY_HOST"] = host
-    env["HARNESS_CODEX_GATEWAY_BASE_URL"] = base_url
-    env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] = auth_command
-    refresh_key = "HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS"
-    if refresh_ms is not None:
-        env[refresh_key] = str(refresh_ms)
-    elif refresh_key in env:
-        env[refresh_key] = ""
-    if auth_config:
-        env["HARNESS_CODEX_GATEWAY_AUTH_CONFIG"] = json.dumps(auth_config)
+    env.update(
+        HARNESS_CODEX_GATEWAY="true",
+        HARNESS_CODEX_GATEWAY_HOST=host,
+        HARNESS_CODEX_GATEWAY_BASE_URL=base_url,
+        HARNESS_CODEX_GATEWAY_AUTH_COMMAND=auth_command,
+        HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS=str(refresh_ms)
+        if refresh_ms is not None
+        else "",
+        HARNESS_CODEX_GATEWAY_AUTH_CONFIG=json.dumps(auth_config) if auth_config else "",
+    )
     if "HARNESS_CODEX_MODEL" not in env:
-        env["HARNESS_CODEX_MODEL"] = _resolve_catalog_default_model(
-            "databricks", "openai", context="Codex Databricks gateway"
+        try:
+            _, agent_state = (
+                _load_codex_provider_state(provider.profile) if provider.profile else (None, None)
+            )
+        except (OSError, ValueError):
+            agent_state = None
+        env["HARNESS_CODEX_MODEL"] = (agent_state.model if agent_state is not None else None) or (
+            _resolve_catalog_default_model(
+                "databricks", "openai", context="Codex Databricks gateway"
+            )
         )
 
 

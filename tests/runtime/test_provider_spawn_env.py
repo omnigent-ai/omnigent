@@ -2171,27 +2171,33 @@ def test_codex_explicit_none_falls_back_to_profile(
     assert env["HARNESS_CODEX_MODEL"] == _CATALOG_DEFAULTS[("databricks", "openai")]
 
 
-def test_codex_direct_profile_fallback_discards_partial_gateway_settings(
-    direct_codex_provider: tuple[str, Mock], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("saved_auth", [False, True])
+def test_codex_direct_gateway_overrides_inherited_gateway_settings(
+    direct_codex_provider: tuple[str, Mock], monkeypatch: pytest.MonkeyPatch, saved_auth: bool
 ) -> None:
-    def partial(env: dict[str, str], *_args: object, **_kwargs: object) -> None:
-        env.update(
-            {
-                "HARNESS_CODEX_GATEWAY": "true",
-                "HARNESS_CODEX_GATEWAY_HOST": "https://other.example.test",
-                "HARNESS_CODEX_GATEWAY_BASE_URL": "https://other.example.test/v1",
-                "HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS": "1234",
-            }
-        )
-
-    monkeypatch.setattr("omnigent.runtime.workflow.configure_agent_harness_with_provider", partial)
     host, gateway = direct_codex_provider
+    if saved_auth:
+        gateway.return_value = (f"{host}/v1", "saved-command", 5000, {"command": "saved"})
+    for name in (
+        "HARNESS_CODEX_GATEWAY_HOST",
+        "HARNESS_CODEX_GATEWAY_BASE_URL",
+        "HARNESS_CODEX_GATEWAY_AUTH_COMMAND",
+        "HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS",
+        "HARNESS_CODEX_GATEWAY_AUTH_CONFIG",
+    ):
+        monkeypatch.setenv(name, "stale")
     spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
-    env = _build_codex_spawn_env(spec)
+    env = _build_harness_spawn_env(_build_codex_spawn_env(spec))
     gateway.assert_called_once_with(host, "test")
     assert env["HARNESS_CODEX_GATEWAY_HOST"] == host
-    assert env["HARNESS_CODEX_GATEWAY_BASE_URL"] == f"{host}/ai-gateway/codex/v1"
-    assert not env["HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS"]
+    assert env["HARNESS_CODEX_GATEWAY_BASE_URL"] == (
+        f"{host}/v1" if saved_auth else f"{host}/ai-gateway/codex/v1"
+    )
+    assert env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] == gateway.return_value[1]
+    assert env["HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS"] == ("5000" if saved_auth else "")
+    assert env["HARNESS_CODEX_GATEWAY_AUTH_CONFIG"] == (
+        json.dumps({"command": "saved"}) if saved_auth else ""
+    )
 
 
 def test_codex_direct_route_survives_unreadable_provider_state(
@@ -2206,8 +2212,81 @@ def test_codex_direct_route_survives_unreadable_provider_state(
     env = _build_codex_spawn_env(spec)
     gateway.assert_called_once_with(host, "test")
     assert env["HARNESS_CODEX_GATEWAY"] == "true"
-    assert env["HARNESS_CODEX_DATABRICKS_PROFILE"] == "test"
+    assert env["HARNESS_CODEX_MODEL"] == _CATALOG_DEFAULTS[("databricks", "openai")]
     assert env["HARNESS_CODEX_GATEWAY_BASE_URL"] == f"{host}/ai-gateway/codex/v1"
+
+
+@pytest.mark.parametrize(
+    ("requested", "saved", "expected"),
+    [
+        ("requested-model", "saved-model", "requested-model"),
+        (None, "saved-model", "saved-model"),
+        (None, None, "catalog-databricks-openai-default"),
+    ],
+)
+def test_codex_direct_model_matches_brokered_precedence(
+    direct_codex_provider: tuple[str, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    requested: str | None,
+    saved: str | None,
+    expected: str,
+) -> None:
+    lookup = Mock(return_value=(None, SimpleNamespace(model=saved)))
+    monkeypatch.setattr("omnigent.runtime.workflow._load_codex_provider_state", lookup)
+    spec = _make_spec(
+        harness="codex",
+        model=requested,
+        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")),
+    )
+    env = _build_codex_spawn_env(spec)
+    assert env["HARNESS_CODEX_MODEL"] == expected
+    if requested:
+        lookup.assert_not_called()
+    else:
+        lookup.assert_called_once_with("test")
+
+
+@pytest.mark.parametrize("saved", [None, "saved-model"])
+def test_codex_direct_and_sandboxed_routes_choose_same_model(
+    direct_codex_provider: tuple[str, Mock], monkeypatch: pytest.MonkeyPatch, saved: str | None
+) -> None:
+    host, _ = direct_codex_provider
+    state = SimpleNamespace(workspace_host=host)
+    agent = SimpleNamespace(model=saved, base_url=f"{host}/ai-gateway/codex/v1")
+    monkeypatch.setattr(
+        "omnigent.runtime.workflow._load_codex_provider_state", lambda _: (state, agent)
+    )
+    direct = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
+    jailed = _make_spec(
+        harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap"))
+    )
+    direct_env = _build_codex_spawn_env(direct)
+    jailed_env = _build_codex_spawn_env(jailed)
+    assert direct_env["HARNESS_CODEX_MODEL"] == jailed_env["HARNESS_CODEX_MODEL"]
+    assert direct_env["HARNESS_CODEX_MODEL"] == (
+        saved or _CATALOG_DEFAULTS[("databricks", "openai")]
+    )
+    assert jailed_env.get("HARNESS_CODEX_SIGNER_PROVIDER")
+    assert direct_env["HARNESS_CODEX_GATEWAY"] == "true"
+
+
+def test_codex_direct_missing_host_fails_before_configuring_route(
+    direct_codex_provider: tuple[str, Mock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    _, gateway = direct_codex_provider
+    monkeypatch.setattr(
+        "omnigent.inner.databricks_executor._databricks_gateway_host", lambda _: None
+    )
+    spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
+    env = {"EXISTING": "value"}
+    with pytest.raises(HarnessConfigurationError, match="workspace host"):
+        _apply_codex_provider_env(
+            env, spec, ProviderEntry(name="dbx", kind="databricks", profile="test")
+        )
+    assert env == {"EXISTING": "value"}
+    gateway.assert_not_called()
 
 
 def test_codex_direct_profile_fallback_supports_pat(
@@ -2274,29 +2353,37 @@ def test_codex_parsed_sandbox_distinguishes_absent_and_disabled(
         assert (sandbox.type == "none") == (expected == "none")
 
 
-def test_codex_direct_route_clears_inherited_signer_settings(
-    direct_codex_provider: tuple[str, Mock], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.inner import codex_harness
-
-    stale = (
+@pytest.mark.parametrize(
+    "name",
+    [
         "HARNESS_CODEX_SIGNER_PROVIDER",
         "HARNESS_CODEX_SIGNER_ENDPOINT",
         "HARNESS_CODEX_MODEL_EGRESS",
         "HARNESS_CODEX_BROKERED_GATEWAY",
         "HARNESS_CODEX_MODEL_PROVIDER",
-        "HARNESS_CODEX_GATEWAY_AUTH_CONFIG",
-    )
-    for name in stale:
-        monkeypatch.setenv(name, "stale")
+    ],
+)
+def test_codex_direct_route_rejects_inherited_conflicting_settings(
+    direct_codex_provider: tuple[str, Mock], monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setenv(name, "true")
+    _, gateway = direct_codex_provider
+    spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
+    with pytest.raises(HarnessConfigurationError) as raised:
+        _build_codex_spawn_env(spec)
+    assert name in str(raised.value)
+    assert "unset it" in str(raised.value)
+    gateway.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["", "false", "0"])
+def test_codex_direct_route_allows_disabled_broker_override(
+    direct_codex_provider: tuple[str, Mock], monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("HARNESS_CODEX_BROKERED_GATEWAY", value)
     spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
     env = _build_harness_spawn_env(_build_codex_spawn_env(spec))
-    assert all(not env.get(name) for name in stale)
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.setenv("OMNIGENT_CODEX_PATH", "/bin/true")
-    executor = codex_harness._build_codex_executor()
-    assert executor._gateway and not executor._signer_backed and not executor._brokered_gateway
+    assert env["HARNESS_CODEX_GATEWAY"] == "true"
 
 
 @pytest.mark.parametrize("conflict", ["model_egress", "broker_gateway"])
