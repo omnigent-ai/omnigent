@@ -1790,6 +1790,23 @@ approve, and confirm the list shows one while the Automations page does not, tha
 the message arrives as a new turn about 15 minutes later, and that
 `GET /v1/scheduled-tasks/{id}` then reports it `completed`.
 
+A session's own `sys_watch_set` and `sys_reminder_set` skip the prompt in those
+modes, and in a Claude SDK session whose live worker runs `auto` or
+`bypassPermissions` (only the session's bound runner can report that). A session
+started by another agent, as a child or as a top-level worker that only its
+created-by label ties to its creator, skips it only when one owner runs every
+session up to the one a person started, each in that root's mode or a stricter
+one. A Claude SDK, Pi or ACP session anywhere in that chain keeps the prompt, and
+so does a link the server cannot trace. A wakeup the ordinary rules already allow,
+such as the native reminder exceptions above, stays allowed without that check.
+An agent-started session's task creates and updates still ask.
+Once a session runs 5 watches, the next one asks; watch calls sent together also
+count the ones still under review ahead of them. When the call reports no count
+(Pi sends its tools straight to the server), a Claude SDK session asks and a
+native session keeps only the runner's own limit of 16.
+`tests/e2e/test_claude_sdk_unattended_wakeups_e2e.py` covers the Claude SDK case
+and `tests/e2e/test_nested_agent_permission_mode_e2e.py` the agent-started one.
+
 **`space-tools`:** start the instance with `OMNIGENT_FEATURES=spaces` and ask a
 native session to build a small space; it should call `sys_space_create`,
 `sys_space_revision_create` and `sys_space_publish`, and the space appears as a

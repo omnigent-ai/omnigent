@@ -126,7 +126,12 @@ from omnigent.policies.types import (
     EvaluationContext,
     PolicyResult,
 )
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import (
+    ACTIVE_WATCHES_HEADER,
+    CLAUDE_SDK_PREAPPROVED_HEADER,
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+)
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
@@ -18778,6 +18783,30 @@ async def _handle_mcp_tools_call(
         and runner_authorized(request, conv, bound_only=True)
         else None
     )
+    # On a session's own watch or reminder, only its bound runner reports the live
+    # Claude SDK mode and the watches it is running.
+    wakeup_headers = (
+        request.headers
+        if namespaced_name in ("sys_watch_set", "sys_reminder_set")
+        and request is not None
+        and execute_tool is None
+        and (actor or {}).get("run_as") == credential_user
+        and runner_authorized(request, conv, bound_only=True)
+        else {}
+    )
+    claude_sdk_preapproved = (
+        task_protocol == GUARDED_TASK_CHANGE_SDK_V1
+        or wakeup_headers.get(CLAUDE_SDK_PREAPPROVED_HEADER) == "1"
+    )
+    reported_watches = wakeup_headers.get(ACTIVE_WATCHES_HEADER, "")
+    active_watch_count = (
+        int(reported_watches)
+        if namespaced_name == "sys_watch_set"
+        and reported_watches.isascii()
+        and reported_watches.isdigit()
+        and len(reported_watches) <= 6
+        else None
+    )
 
     async def can_guard_change() -> bool:
         # Only runner dispatch supports the second check at the point of mutation.
@@ -18908,7 +18937,8 @@ async def _handle_mcp_tools_call(
             if request is not None
             else None,
             automation_project=automation_project,
-            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
+            claude_sdk_preapproved=claude_sdk_preapproved,
+            active_watch_count=active_watch_count,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
@@ -18972,7 +19002,8 @@ async def _handle_mcp_tools_call(
             if request is not None
             else None,
             automation_project=automation_project,
-            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
+            claude_sdk_preapproved=claude_sdk_preapproved,
+            active_watch_count=active_watch_count,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -742,13 +743,21 @@ class _Member:
     extra_readers: int = 0
 
 
-def _persist_chain(db_uri: str, members: list[_Member]) -> list[str]:
-    """Save *members* as one chain, each the child of the one before; return their ids."""
+def _persist_chain(db_uri: str, members: list[_Member], *, links: Sequence[str] = ()) -> list[str]:
+    """Save *members* as one chain, each started by the one before; return their ids.
+
+    *links* names how each session after the first points at its creator: ``"parent"``
+    (the default), ``"label"`` for a top-level session with only the created-by label,
+    or ``"both"``.
+    """
     store = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
     ids: list[str] = []
-    for member in members:
-        session = store.create_conversation(parent_conversation_id=ids[-1] if ids else None)
+    for index, member in enumerate(members):
+        link = links[index - 1] if 0 < index <= len(links) else "parent"
+        session = store.create_conversation(
+            parent_conversation_id=ids[-1] if ids and link != "label" else None
+        )
         args = member.launch_args
         if args is None:
             args = PERMISSION_LAUNCH_ARGS[member.harness][member.mode]
@@ -756,6 +765,8 @@ def _persist_chain(db_uri: str, members: list[_Member]) -> list[str]:
             session.id, harness_override=member.harness, terminal_launch_args=args
         )
         labels = dict(member.labels)
+        if ids and link != "parent":
+            labels[CREATED_BY_SESSION_LABEL_KEY] = ids[-1]
         if member.harness == "claude-native":
             labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = member.mode
         if labels:
@@ -763,8 +774,8 @@ def _persist_chain(db_uri: str, members: list[_Member]) -> list[str]:
         if member.owner is not None:
             permissions.ensure_user(member.owner)
             permissions.grant(member.owner, session.id, LEVEL_OWNER)
-        for index in range(member.extra_readers):
-            reader = f"crowd-{index:03d}@example.test"
+        for reader_index in range(member.extra_readers):
+            reader = f"crowd-{reader_index:03d}@example.test"
             permissions.ensure_user(reader)
             permissions.grant(reader, session.id, LEVEL_READ)
         ids.append(session.id)
@@ -929,6 +940,79 @@ def test_watcher_skip_follows_only_a_chain_it_can_vouch_for(
     ids = _persist_chain(db_uri, members)
     store = SqlAlchemyConversationStore(db_uri)
     assert watcher_approval_skip_allowed(ids[-1], worker_harness, store) is expected
+
+
+_CODEX_FULL_ACCESS = _Member("full-access", harness="codex-native")
+
+
+@pytest.mark.parametrize(
+    ("members", "links", "worker_harness", "expected"),
+    [
+        pytest.param([_CODEX_FULL_ACCESS] * 2, ["label"], "codex-native", True, id="codex-worker"),
+        pytest.param([_Member("auto")] * 2, ["label"], "claude-native", True, id="auto-worker"),
+        pytest.param(
+            [_Member("auto")] * 3,
+            ["parent", "label"],
+            "claude-native",
+            True,
+            id="worker-of-a-child",
+        ),
+        pytest.param([_Member("auto")] * 2, ["both"], "claude-native", True, id="links-agree"),
+        pytest.param(
+            [_Member("auto"), _Member("auto", owner="ben")],
+            ["label"],
+            "claude-native",
+            False,
+            id="different-owner",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("bypassPermissions")],
+            ["label"],
+            "claude-native",
+            False,
+            id="looser-worker",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("auto")],
+            ["label"],
+            "claude-sdk",
+            False,
+            id="harness-without-named-modes",
+        ),
+    ],
+)
+def test_watcher_skip_follows_a_created_by_link(
+    db_uri: str,
+    members: list[_Member],
+    links: list[str],
+    worker_harness: str,
+    expected: bool,
+) -> None:
+    """A workflow worker is often a top-level session that only its label ties to its creator."""
+    ids = _persist_chain(db_uri, members, links=links)
+    store = SqlAlchemyConversationStore(db_uri)
+    assert watcher_approval_skip_allowed(ids[-1], worker_harness, store) is expected
+
+
+@pytest.mark.parametrize(
+    "broken_label", ["intact", "disagrees-with-parent", "missing-session", "cycle"]
+)
+def test_watcher_skip_asks_when_a_created_by_label_cannot_be_traced(
+    db_uri: str, broken_label: str
+) -> None:
+    """A label that names another session than the parent, no saved session, or a loop asks."""
+    other, root_id, worker_id = _persist_chain(
+        db_uri, [_Member("auto"), _Member("auto"), _Member("auto")], links=["label", "parent"]
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    if broken_label == "disagrees-with-parent":
+        store.set_labels(worker_id, {CREATED_BY_SESSION_LABEL_KEY: other})
+    elif broken_label == "missing-session":
+        store.set_labels(root_id, {CREATED_BY_SESSION_LABEL_KEY: "0" * 32})
+    elif broken_label == "cycle":
+        store.set_labels(other, {CREATED_BY_SESSION_LABEL_KEY: worker_id})
+    expected = broken_label == "intact"
+    assert watcher_approval_skip_allowed(worker_id, "claude-native", store) is expected
 
 
 def test_watcher_skip_reads_a_middle_session_at_the_check(db_uri: str) -> None:

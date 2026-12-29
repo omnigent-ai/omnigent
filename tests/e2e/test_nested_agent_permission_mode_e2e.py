@@ -1,5 +1,8 @@
 """A nested agent works in the permission mode of the native session that started it.
 
+Its own watch runs unattended too when one owner runs every session above it, up to
+the one a person started, in that session's mode or a stricter one.
+
 Real local server, host and native CLI processes; scripted model, no cloud sandbox.
 """
 
@@ -45,37 +48,62 @@ _WORKER_TASK = "NESTED_MODE_WORKER_TASK"
 class _Harness:
     """How a native CLI runs the scenario.
 
+    :param cli: The native CLI's binary, e.g. ``"claude"``.
     :param launch_args: The run's permission mode, as the Run dialog sends it.
     :param mode_label: The label where the CLI reports the mode it runs in.
     :param run_mode: The mode the run reports there.
     :param ready_token: Text in a model request once the Omnigent tools are listed.
     :param tool_guard: A tool every scripted request must advertise.
+    :param worker_watches: Whether the worker sets a watch, which must then run unattended.
+    :param watch_asks: Whether that watch keeps its approval card instead.
+    :param anthropic_model: The Anthropic model the CLI asks for.
     """
 
+    cli: str
     launch_args: list[str] | None
     mode_label: str | None
     run_mode: str | None
     ready_token: str
     tool_guard: str
+    worker_watches: bool = True
+    watch_asks: bool = False
+    anthropic_model: str = _ANTHROPIC_MODEL
 
 
 _HARNESSES = {
     "codex": _Harness(
+        "codex",
         PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
         "omnigent.codex_native.approval_mode",
         "full-access",
         '"mcp__omnigent"',
         "mcp__omnigent",
     ),
+    # Without its owner's choice the worker relaunches bypassPermissions at default,
+    # so its own watch would still ask; this run sets none.
     "claude": _Harness(
+        "claude",
         PERMISSION_LAUNCH_ARGS["claude-native"]["bypassPermissions"],
         "omnigent.claude_native.permission_mode",
         "bypassPermissions",
         '"mcp__omnigent__sys_session_create"',
         "mcp__omnigent__sys_session_message",
+        worker_watches=False,
     ),
-    # Pi has no permission modes and asks no one, so it is a control.
-    "pi": _Harness(None, None, None, '"sys_session_create"', "sys_session_message"),
+    "claude-auto": _Harness(
+        "claude",
+        PERMISSION_LAUNCH_ARGS["claude-native"]["auto"],
+        "omnigent.claude_native.permission_mode",
+        "auto",
+        '"mcp__omnigent__sys_session_create"',
+        "mcp__omnigent__sys_session_message",
+        # Claude Code leaves auto mode on a model that doesn't support it.
+        anthropic_model="claude-opus-4-8",
+    ),
+    # Pi has no permission modes, so no mode vouches for its worker's watch.
+    "pi": _Harness(
+        "pi", None, None, None, '"sys_session_create"', "sys_session_message", watch_asks=True
+    ),
 }
 
 
@@ -122,13 +150,13 @@ def _tool_call(harness: str, name: str, arguments: dict, call_id: str) -> dict:
 def test_nested_agent_runs_unattended_like_its_creator(
     tmp_path, isolated_mock_llm_server_url, harness
 ):
-    # Each parameter is named for its CLI's binary.
-    missing = cli_unavailable_reason(harness)
+    spec = _HARNESSES[harness]
+    cli = spec.cli
+    missing = cli_unavailable_reason(cli)
     if missing is not None:
         pytest.skip(missing)
     if shutil.which("tmux") is None:
         pytest.skip("native CLIs require tmux")
-    spec = _HARNESSES[harness]
     mock = isolated_mock_llm_server_url
     config = tmp_path / "config"
     config.mkdir()
@@ -149,7 +177,7 @@ def test_nested_agent_runs_unattended_like_its_creator(
                         "anthropic": {
                             "base_url": mock,
                             "api_key": "mock-key",
-                            "models": {"default": _ANTHROPIC_MODEL},
+                            "models": {"default": spec.anthropic_model},
                         },
                     }
                 },
@@ -192,6 +220,16 @@ def test_nested_agent_runs_unattended_like_its_creator(
                 set_fallback_mock_llm(
                     mock, key="_policy_llm_", text='{"action":"allow","reason":""}'
                 )
+                if spec.run_mode == "auto":
+                    # Claude Code's auto-mode classifier asks a model, which the
+                    # script leaves unrouted, about each call; it blocks none.
+                    # Newer CLIs ask for a severity grade instead of a verdict.
+                    set_fallback_mock_llm(mock, key="default", text="<block>no</block>")
+                    configure_mock_llm(
+                        mock,
+                        [{"text": "<severity>0</severity>"}] * 50,
+                        match="<severity>N</severity>",
+                    )
 
                 def configure(marker, responses):
                     configure_mock_llm(
@@ -253,7 +291,7 @@ def test_nested_agent_runs_unattended_like_its_creator(
                 }
                 if spec.launch_args is not None:
                     metadata["terminal_launch_args"] = spec.launch_args
-                if harness == "pi":
+                if cli == "pi":
                     pi_spec = yaml.safe_load(_materialize_pi_agent_spec(tmp_path).read_text())
                     pi_spec["executor"]["model"] = _ANTHROPIC_MODEL
                     pi_spec["executor"]["auth"] = {"type": "provider", "name": "local"}
@@ -273,8 +311,8 @@ def test_nested_agent_runs_unattended_like_its_creator(
                     run = create_native_session(
                         client,
                         stack.base_url,
-                        harness=harness,
-                        model=_OPENAI_MODEL if harness == "codex" else None,
+                        harness=cli,
+                        model=_OPENAI_MODEL if cli == "codex" else None,
                         metadata=metadata,
                     )["session_id"]
                 probe = "NESTED_MODE_TOOLS_PROBE"
@@ -298,7 +336,7 @@ def test_nested_agent_runs_unattended_like_its_creator(
                         {
                             "tool_calls": [
                                 _tool_call(
-                                    harness,
+                                    cli,
                                     "sys_session_create",
                                     {
                                         "agent_id": run_snapshot["agent_id"],
@@ -314,13 +352,29 @@ def test_nested_agent_runs_unattended_like_its_creator(
                     ],
                 )
                 configure(_WORKER_REPORT, [{"text": "NESTED_MODE_RUN_GOT_REPORT"}])
+                # Its output never changes, so the watch never wakes the worker.
+                watch = {
+                    "tool_calls": [
+                        _tool_call(
+                            cli,
+                            "sys_watch_set",
+                            {
+                                "command": "echo NESTED_MODE_WATCH",
+                                "interval_seconds": 3600,
+                                "ttl_seconds": 600,
+                            },
+                            "worker-watch",
+                        )
+                    ]
+                }
                 configure(
                     _WORKER_TASK,
                     [
+                        *([watch] if spec.worker_watches else []),
                         {
                             "tool_calls": [
                                 _tool_call(
-                                    harness,
+                                    cli,
                                     "sys_session_message",
                                     {"session_id": run, "message": _WORKER_REPORT},
                                     "report",
@@ -372,17 +426,24 @@ def test_nested_agent_runs_unattended_like_its_creator(
                         latest.update(session(worker))
                     latest.update(session(worker))
                 run_snapshot = session(run)
+                watch_result = captured_tool_result(get_mock_requests(mock), "worker-watch")
+                prompts = [json.dumps(prompt) for prompt in latest["pending_elicitations"]]
                 observed = {
                     "approval_prompts": [
-                        json.dumps(prompt)[:300] for prompt in latest["pending_elicitations"]
+                        prompt[:300] for prompt in prompts if "background watcher" not in prompt
                     ],
+                    "watch_card": any("background watcher" in prompt for prompt in prompts),
                     "launch_args": latest["terminal_launch_args"],
                     "reported_mode": latest["labels"].get(spec.mode_label or ""),
+                    "watch_started": "watch_id" in watch_result and "watching" in watch_result,
                 }
                 assert observed == {
                     "approval_prompts": [],
                     "launch_args": run_snapshot["terminal_launch_args"],
                     "reported_mode": spec.run_mode,
-                }
-                # The worker's report reached the run.
-                poll_until(lambda: "NESTED_MODE_RUN_GOT_REPORT" in items(run), timeout_s=120)
+                    "watch_card": spec.watch_asks,
+                    "watch_started": spec.worker_watches and not spec.watch_asks,
+                }, f"worker-watch tool result: {json.dumps(watch_result)[:600]}"
+                if not spec.watch_asks:
+                    # The worker's report reached the run.
+                    poll_until(lambda: "NESTED_MODE_RUN_GOT_REPORT" in items(run), timeout_s=120)
