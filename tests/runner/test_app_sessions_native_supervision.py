@@ -1387,14 +1387,28 @@ async def test_known_subagent_status_without_work_entry_returns_503() -> None:
     After runner state loss, the child session may still report terminal
     status while the child→parent work registry no longer has the handoff
     metadata. Returning 503 forces the AP/forwarder path to preserve the
-    failed delivery instead of reporting success.
+    failed delivery instead of reporting success. Here the entry can't be
+    restored because reading the child's session drops its connection once, so
+    the forwarder's retry restores it and delivers the result.
     """
+    parent_id = "d3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8"
     child_id = "38c56dfa64cb80c126c49429f7e482cd"
+    session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    server_client = _MessageAckingWakeRecordingServerClient(parent_id)
     pm = _FakeProcessManager(_ScriptedHarnessClient([]))
     app = create_runner_app(
         process_manager=pm,  # type: ignore[arg-type]
-        server_client=NullServerClient(),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
     )
+    subagent_work._session_inboxes_ref[parent_id] = session_inbox
+    # The parent's own child, as sys_session_create leaves one.
+    subagent_work.register_child_session(
+        child_id, parent_session_id=parent_id, title="worker", tool="worker", session_name="w"
+    )
+    report = {
+        "type": "external_session_status",
+        "data": {"status": "idle", "output": "DONE", "response_id": "codex_turn_1"},
+    }
 
     async with _runner_client(app) as client:
         create_resp = await client.post(
@@ -1406,19 +1420,22 @@ async def test_known_subagent_status_without_work_entry_returns_503() -> None:
             },
         )
         assert create_resp.status_code == 201, create_resp.text
+        server_client.sessions[child_id] = {"parent_session_id": parent_id}
+        server_client.drop_next_get = True
         try:
-            resp = await client.post(
-                f"/v1/sessions/{child_id}/events",
-                json={
-                    "type": "external_session_status",
-                    "data": {"status": "idle", "output": "DONE_WITH_NO_WORK_ENTRY"},
-                },
-            )
+            resp = await client.post(f"/v1/sessions/{child_id}/events", json=report)
+            retried = await client.post(f"/v1/sessions/{child_id}/events", json=report)
+            entry = subagent_work.get_subagent_work(child_id)
         finally:
             await client.delete(f"/v1/sessions/{child_id}")
+            subagent_work.unregister_child_session(child_id)
+            subagent_work._session_inboxes_ref.pop(parent_id, None)
 
     assert resp.status_code == 503, resp.text
     assert resp.json()["reason"] == "missing_work_entry"
+    assert retried.status_code == 204, retried.text
+    assert entry is not None and (entry.status, entry.delivered) == ("completed", True)
+    assert [session_inbox.get_nowait()["output"] for _ in range(session_inbox.qsize())] == ["DONE"]
 
 
 @pytest.mark.asyncio
@@ -1584,6 +1601,8 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         self.throttle_next = False
         # When set, the next message gets this answer instead of a plain queued one.
         self.next_answer: dict[str, Any] | None = None
+        # When set, the next session read fails in transport, as a dropped connection does.
+        self.drop_next_get = False
 
     async def get(self, url: str, **kwargs: Any) -> Any:
         """Serve a known session's snapshot, else answer like the base.
@@ -1592,6 +1611,9 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         :param kwargs: Request kwargs.
         :returns: The snapshot, else the base response.
         """
+        if self.drop_next_get:
+            self.drop_next_get = False
+            raise httpx.ConnectError("Connection dropped.")
         snapshot = self.sessions.get(url.removeprefix("/v1/sessions/"))
         if snapshot is not None:
             return httpx.Response(200, json=snapshot)

@@ -7222,9 +7222,11 @@ def create_runner_app(
             confirmed_completion=confirmed_completion,
             confirmed_cancellation=confirmed_cancellation,
         )
-        note_message_turn_ended(
-            child_session_id, turn, ack.entry.work_id if ack.entry is not None else None
-        )
+        if ack.entry is not None or ack.delivered:
+            # A report no dispatch took is refused for a retry, which may still find one.
+            note_message_turn_ended(
+                child_session_id, turn, ack.entry.work_id if ack.entry is not None else None
+            )
         if ack.entry is not None and ack.delivered_now:
             _schedule_subagent_wake(ack.entry)
         if child_session_id in _message_send_holds:
