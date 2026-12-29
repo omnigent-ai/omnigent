@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -597,6 +598,14 @@ async def test_a_lost_viewers_stream_ends_only_in_a_live_factory_project(
                         "session_permissions.user_id = " in sql for sql in grant_reads
                     ), grant_reads
                     assert not [sql for sql in statements if "FROM conversation_labels" in sql]
+                    # The installed sharing policy passes the loaded rows on, so the project's
+                    # share levels reuse the recheck's one project read, joined or not.
+                    project_reads = [
+                        sql
+                        for sql in statements
+                        if re.search(r"\b(?:FROM|JOIN)\s+projects\b", sql)
+                    ]
+                    assert len(project_reads) == 1, project_reads
                     if refile:
                         reopened = await client.get(f"/v1/sessions/{stream_id}", headers=AS_BOB)
                         assert reopened.status_code == 404, reopened.text
