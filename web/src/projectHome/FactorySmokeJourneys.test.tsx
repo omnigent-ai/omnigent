@@ -455,6 +455,13 @@ function serve({
           more: false,
         })),
       });
+    if (path === `${PROJECT}/tickets/lanes`)
+      return json({
+        group: requestUrl.searchParams.get("group"),
+        lanes: [{ value: ticketKind(), no_value: ticketKind() === "" }],
+        next_cursor: null,
+        has_more: false,
+      });
     if (path === `${PROJECT}/tickets/counts`)
       return json({
         group: requestUrl.searchParams.get("group"),
@@ -1239,6 +1246,7 @@ async function mountPushBoard(
   acknowledge = true,
   stageCount = 3,
   kind?: string,
+  grouping = false,
 ) {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.setSystemTime(Date.now() + 6 * 60_000);
@@ -1269,7 +1277,11 @@ async function mountPushBoard(
     }
   }
   vi.stubGlobal("WebSocket", BoardSocket);
-  const server = serve({ push: true, betaAvailable, headerControls: kind !== undefined });
+  const server = serve({
+    push: true,
+    betaAvailable,
+    headerControls: grouping || kind !== undefined,
+  });
   if (kind !== undefined)
     server.ticket.labels = [
       ...server.ticket.labels.filter((label) => label.key !== "kind"),
@@ -1456,6 +1468,48 @@ it("board push moves an unopened kind-filtered card and updates its stage counts
   expect(within(within(review).getByRole("heading")).getByText("1")).toBeVisible();
 });
 
+it("board push moves an unopened kind-grouped card and updates its stage counts", async () => {
+  const { server, sockets, client } = await mountPushBoard(
+    true,
+    false,
+    false,
+    true,
+    3,
+    undefined,
+    true,
+  );
+  server.ticket.labels = [{ key: "kind", value: "bug" }];
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+    button: 0,
+  });
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "Kind" }));
+  const lane = within(await screen.findByRole("region", { name: "bug lane" }));
+  const open = await lane.findByRole("group", { name: "Open" });
+  await within(open).findByText(server.ticket.title);
+  expect(within(open).getByText("1", { exact: true })).toBeVisible();
+  expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+  expect(screen.getByLabelText("Current route")).not.toHaveTextContent("kind=");
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  server.ticket.stage_id = "review";
+  server.ticket.last_position += 1;
+  act(() =>
+    sockets[0].frame({
+      type: "board_ticket_changed",
+      project_id: PROJECT_ID,
+      tickets: [{ id: TICKET_ID, stage_id: "review" }],
+    }),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2100);
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const review = await lane.findByRole("group", { name: "Review" });
+  await within(review).findByText(server.ticket.title);
+  expect(within(review).getByText("1", { exact: true })).toBeVisible();
+  expect(within(open).queryByText(server.ticket.title)).toBeNull();
+  expect(within(open).queryByText("1", { exact: true })).toBeNull();
+});
+
 it.each([false, true])(
   "board push replaces in-flight lane reads before applying a moved ticket (unseen: %s)",
   async (unseen) => {
@@ -1616,7 +1670,7 @@ it.each([5, 6, 50])("board push refreshes a %s-id frame without ticket lookups",
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(boardReads() - before).toBe(count > 5 ? 7 : 3);
   expect(detailReads() - details).toBe(0);
-  expect(client.getQueryState(groupKey)?.isInvalidated).toBe(count > 5);
+  expect(client.getQueryState(groupKey)?.isInvalidated).toBe(true);
 });
 
 it.each([1, 50])("board push refreshes %s changed IDs across 20 paginated lanes", async (count) => {
@@ -1733,7 +1787,7 @@ it.each([1, 50])("board push refreshes %s changed IDs across 20 paginated lanes"
   expect(fetched).toHaveLength(expectedPages);
   expect(fetched.filter((query) => query.get("after")?.startsWith("untouched-"))).toHaveLength(0);
   expect(otherQueries.map((query) => query.state.dataUpdatedAt)).toEqual(updates);
-  expect(client.getQueryState(groupKey)?.isInvalidated).toBe(count === 50);
+  expect(client.getQueryState(groupKey)?.isInvalidated).toBe(true);
   const expectedIds = [...expectedByStage.values()].flatMap((tickets) =>
     tickets.map((ticket) => ticket.id),
   );

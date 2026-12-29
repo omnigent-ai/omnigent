@@ -143,9 +143,10 @@ export function useFactoryUpdatesProject(
         );
         const filter: QueryFilters = {
           queryKey: factoryKeys.board(projectId),
-          // Kind-filtered views include lanes and counts after the filter in their keys.
+          // Kind-filtered and grouped views refresh whole; their lane keys sit farther along.
           predicate: (query) =>
             query.queryKey[kindIndex] === "kind" ||
+            query.queryKey[kindIndex] === "group" ||
             query.queryKey[kindIndex] === "summary" ||
             (query.queryKey[kindIndex] === "lane" &&
               (interruptedKeys.has(query.queryHash) ||
