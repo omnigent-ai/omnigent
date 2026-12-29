@@ -2711,6 +2711,7 @@ def create_app(
     sharing_mode: SharingMode | Callable[[], SharingMode] | None = None,
     public_sharing: bool | Callable[[], bool] | None = None,
     public_sharing_max_level: str | Callable[[], str] | None = None,
+    browser_bridge_authority_enforced: bool | Callable[[], bool] | None = None,
     default_public_sessions: str | Callable[[], str] | None = None,
     filesystem_attachment_allowed_extensions: (
         str | list[str] | Callable[[], str | list[str] | None] | None
@@ -3001,6 +3002,12 @@ def create_app(
         ``None`` uses ``OMNIGENT_PUBLIC_SHARING_MAX_LEVEL`` with a file-backed
         admin override. A static value or callable is deployment-managed.
         The live ceiling also limits stored grants, without upgrading Read.
+    :param browser_bridge_authority_enforced: Whether the embedded-browser
+        bridge refuses an ``action_request`` that does not come from the
+        session's bound runner, and an ``action_claim`` / ``action_result`` that
+        does not come from the session owner. A static bool or a zero-arg
+        callable resolved per request; ``None`` or false only counts such
+        callers (``omnigent.browser_bridge.unauthorized_callers``).
     :param default_public_sessions: Which new sessions start with a public
         read grant: ``"off"`` (all private), ``"sandbox"`` (managed cloud
         sandbox sessions only) or ``"all"``. Same shape as ``public_sharing``:
@@ -5958,6 +5965,7 @@ def create_app(
             project_store=project_store,
             background_title_coordinator=background_title_coordinator,
             pull_request_refresher=pull_request_refresher,
+            browser_bridge_authority_enforced=browser_bridge_authority_enforced,
             register_startup_dispatch=lambda handler: (
                 setattr(factory_inputs, "dispatch", handler)
                 if factory_inputs is not None
