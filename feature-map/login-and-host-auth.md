@@ -155,8 +155,9 @@ menu, and **Sign out of <server>** in the sidebar server picker.
 the sidebar server picker (or the native server menu, shown only on a page
 without the picker); relaunching the app and notification taps on a signed-in
 server; **Sign In** on the "Sign in to <host>" prompt; and sign-out from the
-app's settings and **Sign out of <server>** in the sidebar server picker. Debug
-builds list the authentication faults in the sidebar server picker.
+app's settings and **Sign out of <server>** in the sidebar server picker. The
+sidebar server picker also offers **Reload**, and debug builds list the
+authentication faults there.
 
 **Embedded API:** construct `create_app(auth_provider=...)` with the embedding
 application's provider and stores, then use its authenticated REST client to

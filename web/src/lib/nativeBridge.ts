@@ -819,8 +819,8 @@ export interface ServerPickerInfo {
   /** Origin this window is connected to, e.g. `"http://localhost:8000"`. */
   currentOrigin: string;
   /**
-   * The server URL the user picked when sign-in moved to `currentOrigin`'s host
-   * (it may carry a workspace `?o=` selector), else null. Absent on older shells.
+   * The server URL the user picked, which may carry a workspace `?o=` selector or
+   * name another host when sign-in moved to `currentOrigin`'s. Absent on older shells.
    */
   currentServer?: string | null;
   /** Recent URL → the server URL the user picked for it, for display. Absent on older shells. */

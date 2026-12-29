@@ -17,6 +17,7 @@ import android.webkit.WebView
 import android.widget.TextView
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.test.core.app.ApplicationProvider
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -559,6 +560,7 @@ class MainActivityTest {
             DatabricksWebSession(page, emptyList(), setOf(origin), configuration, "42"),
         )
         activity.setDeclared("pinnedOrigin", origin)
+        ServerStore(ApplicationProvider.getApplicationContext()).connect(page.toString())
 
         webView.webViewClient.onPageStarted(webView, page.toString(), null)
         activity.invoke("onServerPickerRequested")
@@ -566,6 +568,10 @@ class MainActivityTest {
 
         assertEquals(View.GONE, activity.switchButton().visibility)
         val script = shadowOf(webView).lastEvaluatedJavascript.orEmpty()
+        val payload =
+            JSONObject(script.substringAfter("EmitServerPicker(").substringBeforeLast(");"))
+        // The workspace selector tells this server apart from others on its host.
+        assertEquals(page.toString(), payload.getString("currentServer"))
         assertTrue(script.contains("\"canSignOut\":true"))
         for (action in DatabricksAuthDebugMenu.ACTIONS) {
             assertTrue(script.contains("{\"id\":${action.id},\"label\":\"${action.label}\"}"))
@@ -574,8 +580,11 @@ class MainActivityTest {
 
     @Test
     fun `picker debug faults this connection didn't offer are ignored`() {
+        assumeTrue(OidcAuthDebugMenu.ACTIONS.isNotEmpty()) // Debug builds only.
         val activity = launch()
-        val fault = 20_102 // OIDC "Clear Refresh Token" in debug builds.
+        // A controller with no connection would still run the fault and toast.
+        activity.invoke("oidcController")
+        val fault = OidcAuthDebugMenu.ACTIONS.single { it.label == "Clear Refresh Token" }.id
 
         activity.invoke("onAuthDebugActionRequested", arrayOf(Int::class.java), fault)
 

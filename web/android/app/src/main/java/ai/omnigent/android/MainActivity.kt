@@ -130,10 +130,8 @@ class MainActivity : AppCompatActivity() {
     private var rendererCrashes = 0
     private var lastRendererCrashAt = 0L
 
-    // Hidden while the current page provides the sidebar picker. A watchdog
-    // restores the native recovery path for old or broken web builds.
-    // Deprecated: removal targeted for Android 0.3.0, once broken pages have a
-    // native recovery screen.
+    // Hidden while the page provides the sidebar picker; a watchdog restores it for
+    // old or broken web builds. Deprecated: removal targeted for Android 0.3.0.
     private lateinit var switchButton: TextView
     private val revealSwitcherFallback = Runnable { switchButton.visibility = View.VISIBLE }
 
@@ -830,6 +828,8 @@ class MainActivity : AppCompatActivity() {
         val payload =
             JSONObject()
                 .put("currentOrigin", origin)
+                // Names the workspace (`?o=`) when several share this origin.
+                .put("currentServer", store.currentServerUrl().takeIf { originOf(it) == origin })
                 .put("managedServers", JSONArray(store.managed.serverUrls))
                 .put(
                     "recentServers",

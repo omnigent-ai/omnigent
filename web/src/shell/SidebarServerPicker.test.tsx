@@ -99,7 +99,10 @@ beforeEach(() => {
   runAuthDebugAction.mockReset();
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("SidebarServerPicker", () => {
   it("keeps the profile footer in a browser without native server actions", async () => {
@@ -391,6 +394,25 @@ describe("SidebarServerPicker", () => {
     );
   });
 
+  it("tells apart two workspaces on the page's own host", async () => {
+    getServerPicker.mockResolvedValue({
+      currentOrigin: "https://shared.example.com",
+      currentServer: "https://shared.example.com/omnigent?o=1",
+      recentServers: ["https://shared.example.com/?o=1", "https://shared.example.com/?o=2"],
+    });
+    renderPicker();
+    await openMenu();
+    const rows = screen
+      .getAllByRole("menuitem")
+      .filter((item) => /shared\.example\.com/.test(item.textContent ?? ""));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveAttribute("data-disabled");
+    fireEvent.click(rows[1]);
+    await waitFor(() =>
+      expect(switchServer).toHaveBeenCalledWith("https://shared.example.com/?o=2"),
+    );
+  });
+
   it("names a recent by the server the user picked for it", async () => {
     getServerPicker.mockResolvedValue({
       currentOrigin: "http://localhost:8000",
@@ -569,7 +591,6 @@ describe("SidebarServerPicker", () => {
     await openMenu();
     fireEvent.click(await screen.findByTestId("sidebar-server-reload"));
     expect(reload).toHaveBeenCalledOnce();
-    vi.unstubAllGlobals();
   });
 
   it("lists the shell's debug faults and runs the picked one", async () => {

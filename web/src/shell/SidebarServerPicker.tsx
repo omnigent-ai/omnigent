@@ -81,6 +81,15 @@ function serverKey(url: string): string | null {
   }
 }
 
+/** Workspace selector (`?o=`) of a server URL, or "" when it names none. */
+function workspaceOf(url: string): string {
+  try {
+    return new URL(url).searchParams.get("o") ?? "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Profile control pinned to the sidebar's bottom in browsers and native shells.
  *
@@ -139,8 +148,13 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
   // it by origin + workspace, since several workspaces can share that host.
   const currentServer = info.currentServer ?? null;
   const currentKey = currentServer === null ? null : serverKey(currentServer);
+  const currentWorkspace = currentServer === null ? "" : workspaceOf(currentServer);
+  // On the current origin, a URL naming another workspace is another server.
+  const isOtherWorkspace = (url: string) =>
+    currentWorkspace !== "" && workspaceOf(url) !== "" && workspaceOf(url) !== currentWorkspace;
   const isCurrent = (url: string) =>
-    originOf(url) === info.currentOrigin || (currentKey !== null && serverKey(url) === currentKey);
+    (originOf(url) === info.currentOrigin && !isOtherWorkspace(url)) ||
+    (currentKey !== null && serverKey(url) === currentKey);
   const currentIsManaged = managed.some(isCurrent);
   const managedNames = new Map(Object.entries(info.managedServerNames ?? {}));
   const managedLabel = (url: string) => managedNames.get(url) ?? hostOf(url);
