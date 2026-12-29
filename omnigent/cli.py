@@ -8476,6 +8476,7 @@ def session(ctx: click.Context) -> None:
       omnigent session export --id conv_abc123
       omnigent session export --id conv_abc123 --output transcript.jsonl
       omnigent session export --id conv_abc123 --server https://myserver.com
+      omnigent session delete --status failed --older-than 7d
     """
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
@@ -9087,6 +9088,288 @@ def session_create(
             _report(False)
             raise
     _report(text is not None)
+
+
+_AGE_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+
+def _parse_age(value: str) -> int:
+    """
+    Parse an ``--older-than`` age such as ``"7d"`` into seconds.
+
+    :param value: A positive whole number followed by ``s``, ``m``, ``h``,
+        ``d`` or ``w``, e.g. ``"12h"``.
+    :returns: The age in seconds, e.g. ``43200`` for ``"12h"``.
+    :raises click.BadParameter: If the value has no known unit or no
+        positive count.
+    """
+    count, unit = value[:-1], value[-1:].lower()
+    if unit not in _AGE_UNIT_SECONDS or not count.isdigit() or int(count) == 0:
+        raise click.BadParameter(
+            f"{value!r} is not an age like 30m, 12h, 7d or 2w.", param_hint="--older-than"
+        )
+    return int(count) * _AGE_UNIT_SECONDS[unit]
+
+
+@contextlib.contextmanager
+def _session_api_client(server: str | None) -> Iterator[Any]:  # type: ignore[explicit-any]  # httpx imported lazily
+    """Yield an authenticated client for ``/v1/sessions`` on the resolved server."""
+    from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import RateLimitRetryingClient
+
+    resolved = _resolve_attach_server_url(server, _load_effective_config().get("server"))
+    if resolved is None:
+        resolved = ServerUrl(ensure_local_omnigent_server().url)
+    base_url = resolved.api_base
+    with RateLimitRetryingClient(
+        base_url=base_url,
+        headers=_remote_headers(server_url=base_url, host_id=None, org_id=resolved.org_id),
+        timeout=90.0,
+        trust_env=_trust_env_for(base_url),
+    ) as client:
+        yield client
+
+
+def _api_error_message(resp: Any) -> str:  # type: ignore[explicit-any]  # httpx.Response
+    """The server's error message for a failed response, or its status line."""
+    try:
+        body = resp.json()
+        message = body.get("error", {}).get("message") or body.get("detail")
+    except (ValueError, AttributeError):  # non-JSON, or JSON of an unexpected shape
+        message = None
+    return str(message) if message else f"HTTP {resp.status_code}"
+
+
+def _list_owned_sessions(  # type: ignore[explicit-any]  # httpx client imported lazily
+    client: Any,
+    *,
+    project: str | None,
+    title: str | None,
+    include_archived: bool,
+) -> list[dict[str, Any]]:  # type: ignore[explicit-any]  # JSON rows
+    """
+    Fetch every top-level session the caller owns that matches the server-side filters.
+
+    :param client: Client from :func:`_session_api_client`.
+    :param project: Project name to match, ``""`` for unfiled sessions, or
+        ``None`` for any project.
+    :param title: Case-insensitive title substring, or ``None``.
+    :param include_archived: Whether archived sessions are included.
+    :returns: Session list rows, newest first.
+    :raises click.ClickException: If a page request fails.
+    """
+    params: dict[str, str | int] = {
+        "limit": 200,
+        "kind": "default",
+        "visibility": "mine",
+        "include_archived": "true" if include_archived else "false",
+    }
+    if project is not None:
+        params["project"] = project
+    if title:
+        params["search_query"] = title
+        params["search_scope"] = "title"
+    rows: list[dict[str, Any]] = []  # type: ignore[explicit-any]  # JSON rows
+    after: str | None = None
+    while True:
+        resp = client.get("/v1/sessions", params={**params, **({"after": after} if after else {})})
+        if not resp.is_success:
+            raise click.ClickException(f"Could not list sessions: {_api_error_message(resp)}")
+        page = resp.json()
+        rows.extend(page.get("data", []))
+        after = page.get("last_id")
+        if not page.get("has_more") or after is None:
+            return rows
+
+
+def _select_sessions_to_delete(  # type: ignore[explicit-any]  # JSON rows
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    statuses: Sequence[str],
+    older_than_s: int | None,
+    now: float,
+) -> list[Mapping[str, Any]]:  # type: ignore[explicit-any]  # JSON rows
+    """
+    Keep the rows matching ``--status`` and ``--older-than``.
+
+    Running sessions are kept only when ``statuses`` names ``running``, so a
+    broad filter never stops live work.
+
+    :param rows: Session list rows from :func:`_list_owned_sessions`.
+    :param statuses: Statuses to match, e.g. ``["failed"]``; empty matches
+        every status except ``running``.
+    :param older_than_s: Minimum seconds since the session's last update,
+        or ``None`` for any age.
+    :param now: Current Unix time in seconds.
+    :returns: The matching rows, in input order.
+    """
+    selected = []
+    for row in rows:
+        status = row.get("status")
+        if statuses and status not in statuses:
+            continue
+        if not statuses and status == "running":
+            continue
+        if older_than_s is not None and now - int(row.get("updated_at", now)) < older_than_s:
+            continue
+        selected.append(row)
+    return selected
+
+
+def _describe_session_row(row: Mapping[str, Any], now: float) -> str:  # type: ignore[explicit-any]  # JSON row
+    """One preview line: id, status, time since the last update, and title."""
+    idle_s = max(0, int(now - int(row.get("updated_at", now))))
+    if idle_s >= 86400:
+        age = f"{idle_s // 86400}d"
+    elif idle_s >= 3600:
+        age = f"{idle_s // 3600}h"
+    else:
+        age = f"{idle_s // 60}m"
+    session_id, status = row.get("id", "?"), row.get("status", "?")
+    return f"  {session_id:<32} {status:<8} {age:>5}  {row.get('title') or ''}"
+
+
+def _delete_sessions(  # type: ignore[explicit-any]  # httpx client imported lazily
+    client: Any, session_ids: Sequence[str], *, delete_branch: bool
+) -> None:
+    """
+    Delete each session, report each result, and fail if any delete failed.
+
+    A session the server no longer has counts as skipped, not failed.
+
+    :param client: Client from :func:`_session_api_client`.
+    :param session_ids: Sessions to delete, e.g. ``["conv_abc123"]``.
+    :param delete_branch: Also remove each session's server-created
+        worktree and branch.
+    :raises click.ClickException: If at least one delete failed.
+    """
+    from omnigent.harnesses.claude_native.bridge import url_component
+
+    params = {"delete_branch": "true"} if delete_branch else None
+    deleted = skipped = failed = 0
+    for session_id in session_ids:
+        resp = client.delete(f"/v1/sessions/{url_component(session_id)}", params=params)
+        if resp.is_success:
+            deleted += 1
+            click.echo(f"Deleted {session_id}")
+        elif resp.status_code == 404:
+            skipped += 1
+            click.echo(f"Skipped {session_id}: not found")
+        else:
+            failed += 1
+            click.echo(f"Failed {session_id}: {_api_error_message(resp)}", err=True)
+    summary = f"Deleted {deleted}, skipped {skipped}, failed {failed}."
+    if failed:
+        raise click.ClickException(summary)
+    click.echo(summary)
+
+
+@session.command("delete")
+@click.argument("session_ids", nargs=-1, metavar="[SESSION_ID]...")
+@click.option(
+    "--project",
+    default=None,
+    metavar="NAME",
+    help='Only sessions in this project; "" matches sessions in no project.',
+)
+@click.option(
+    "--status",
+    "statuses",
+    multiple=True,
+    type=click.Choice(["idle", "waiting", "failed", "running"]),
+    help="Only sessions with this status. Repeat for more than one. "
+    "Running sessions are matched only when named.",
+)
+@click.option(
+    "--older-than",
+    default=None,
+    metavar="AGE",
+    help="Only sessions with no activity for AGE, e.g. 30m, 12h, 7d or 2w.",
+)
+@click.option("--title", default=None, help="Only sessions whose title contains this text.")
+@click.option("--include-archived", is_flag=True, help="Also match archived sessions.")
+@click.option(
+    "--delete-branch",
+    is_flag=True,
+    help="Also remove the git worktree and branch the server created for each session.",
+)
+@click.option("--dry-run", is_flag=True, help="List the matching sessions without deleting.")
+@click.option("--yes", "-y", is_flag=True, help="Delete the matching sessions without asking.")
+@click.option(
+    "--server",
+    default=None,
+    help=(
+        "Omnigent server URL. "
+        "Defaults to the configured server, or a local server already running."
+    ),
+)
+def session_delete(
+    session_ids: tuple[str, ...],
+    project: str | None,
+    statuses: tuple[str, ...],
+    older_than: str | None,
+    title: str | None,
+    include_archived: bool,
+    delete_branch: bool,
+    dry_run: bool,
+    yes: bool,
+    server: str | None,
+) -> None:
+    """Delete sessions you own, by id or by filter.
+
+    With SESSION_IDs, deletes those sessions. Otherwise lists your sessions
+    that match every filter given, then asks before deleting them. Deleting
+    a session stops it and its sub-agents and removes its history and files.
+
+    \b
+    Examples:
+      omnigent session delete conv_abc123 conv_def456
+      omnigent session delete --status failed --older-than 7d
+      omnigent session delete --project "Nightly runs" --status failed --yes
+      omnigent session delete --older-than 30d --dry-run
+    """
+    has_filter = (
+        project is not None
+        or bool(statuses)
+        or older_than is not None
+        or bool(title)
+        or include_archived
+    )
+    if session_ids and has_filter:
+        raise click.UsageError("Pass session ids or filters, not both.")
+    if not session_ids and not has_filter:
+        raise click.UsageError(
+            "Pass session ids, or at least one of --project, --status, --older-than, "
+            "--title or --include-archived."
+        )
+    older_than_s = _parse_age(older_than) if older_than is not None else None
+
+    with _session_api_client(server) as client:
+        if session_ids:
+            if dry_run:
+                click.echo("\n".join(f"Would delete {sid}" for sid in session_ids))
+                return
+            _delete_sessions(client, session_ids, delete_branch=delete_branch)
+            return
+
+        now = time.time()
+        rows = _list_owned_sessions(
+            client, project=project, title=title, include_archived=include_archived
+        )
+        selected = _select_sessions_to_delete(
+            rows, statuses=statuses, older_than_s=older_than_s, now=now
+        )
+        if not selected:
+            click.echo("No sessions match.")
+            return
+        click.echo(f"{len(selected)} session(s) match:")
+        for row in selected:
+            click.echo(_describe_session_row(row, now))
+        if dry_run:
+            return
+        if not yes:
+            click.confirm(f"Delete these {len(selected)} session(s)?", abort=True)
+        _delete_sessions(client, [str(row["id"]) for row in selected], delete_branch=delete_branch)
 
 
 # Shared option help for ``run`` and the harness commands. These are the same
