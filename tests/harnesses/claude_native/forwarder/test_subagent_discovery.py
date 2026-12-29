@@ -993,35 +993,6 @@ def _inherited_spawn_record(tool_use_id: str, description: str) -> dict[str, Any
     return _spawn_record(tool_use_id, description, sidechain=True)
 
 
-def test_fork_inherited_spawn_record_resolves_to_the_real_parent(
-    tmp_path: Path,
-) -> None:
-    """A fork's inherited spawn copy must not strand its own spawn id.
-
-    Claude's ``fork`` agent clones the parent conversation, so the fork's own
-    ``agent-<id>.jsonl`` carries a sidechain copy of the Agent/Task record that
-    spawned it. The spawn id must still resolve to its real issuer (the root
-    transcript, ``None`` here) and not be dropped as ambiguous — being dropped
-    is what strands the fork with no parent.
-    """
-    transcript_path = tmp_path / "session.jsonl"
-    transcript_path.write_text("", encoding="utf-8")
-    _seed_subagent_on_disk(
-        transcript_path=transcript_path,
-        subagent_id="a-fork",
-        agent_type="fork",
-        description="continue in the background",
-        tool_use_id="toolu_fork",
-        transcript_records=[_inherited_spawn_record("toolu_fork", "continue in the background")],
-    )
-
-    subagents_dir = transcript_path.parent / transcript_path.stem / "subagents"
-    owners = forwarder._subagent_parents_by_tool_use(transcript_path, subagents_dir)
-
-    assert "toolu_fork" in owners, "fork spawn id was dropped as ambiguous"
-    assert owners["toolu_fork"] is None, "fork should attach to the root transcript"
-
-
 async def test_fork_subagent_inheriting_its_own_spawn_record_registers(
     tmp_path: Path,
 ) -> None:

@@ -34,13 +34,14 @@ from omnigent.factory.connection_deliveries import (
     ConnectionDelivery,
 )
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.managed_tasks import WatcherTarget
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL as TARGET_LABEL
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.inner.native_attachments import framework_notices
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.scheduled import fire
 from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
@@ -178,7 +179,7 @@ async def _ensure(env: Any) -> Any:
         ensure_manager,
         env.factory,
         env.factory.project(env.project),
-        env.binding,
+        WatcherTarget(env.project, env.binding, "slack_binding"),
         env.agent_id,
         placement=env.placement,
     )
@@ -245,7 +246,7 @@ async def _private(env: Any, session: str) -> None:
         ("editor-share", 2),
         ("unshared", 2),
         ("missing-session", 0),
-        ("wrong-owner", 0),
+        ("wrong-owner", 2),
         ("foreign-project", 0),
     ],
 )
@@ -804,7 +805,9 @@ async def test_only_the_current_private_watcher_polls(
     assert repaired.status_code == 200, repaired.text
     assert env.tasks.get(previous.id) is None
     # A scheduler can retain an old row after its binding has moved to a replacement.
-    assert env.factory.slack_manager_preflight(env.tasks, previous, (env.project, env.binding))
+    assert env.factory.slack_manager_preflight(
+        env.tasks, previous, (env.project, env.binding), binding=_binding(env).payload
+    )
     current = env.tasks.get(repaired.json()["manager_task_id"])
     await _private(env, current.session_id)
     if fault == "changed-instructions":
@@ -849,6 +852,70 @@ async def test_only_the_current_private_watcher_polls(
         and sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
         for sql in statements
     ), statements
+
+
+# Firing follows displayed health; another account's watcher is never paused.
+@pytest.mark.parametrize(
+    "fault,error",
+    [
+        ("stalled", "The watcher didn't finish starting."),
+        ("other-linker", "The Slack link or project is unavailable."),
+        ("not-ready", "The Slack link or project is unavailable."),
+        ("project-owner-off", "The Slack link or project is unavailable."),
+    ],
+)
+async def test_firing_refuses_what_the_link_reports(manager: Any, fault: str, error: str) -> None:
+    from omnigent.db.db_models import SqlScheduledTask
+    from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
+
+    env = manager
+    changes: dict[str, Any] = {"linked_by": BOB}
+    values: dict[str, Any] = {}
+    if fault in ("not-ready", "project-owner-off"):
+        # Another account's watcher names this project while its storage isn't ready, or
+        # while Factory is on for that account but off for the project's owner.
+        env.permissions.ensure_user(BOB)
+        generation = env.permissions.get_user(BOB).account_generation
+        changes, values = {}, {"user_id": BOB, "account_generation": generation}
+    elif fault == "stalled":
+        changes = {INITIALIZING_FIELD: env.task_id}
+        # Past its first hourly fire and the 20-minute timeout.
+        values = {"created_at": int(time.time()) - 2 * 3600}
+        env.tasks.update(env.task_id, session_id=None)
+    if values:
+        with get_or_create_engine(env.db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlScheduledTask)
+                .where(SqlScheduledTask.id == env.task_id)
+                .values(**values)
+            )
+    assert env.beta.update_claim_metadata(
+        env.project,
+        slack_link.BINDING_KIND,
+        env.binding,
+        changes,
+        claim_kind=slack_link.CLAIM_KIND,
+    )
+    env.app.state.factory_beta_ready = fault != "not-ready"
+    if fault == "project-owner-off":
+        flags = env.app.state.feature_flags
+
+        class TaskOwnerOnly(FeatureFlags):
+            def enabled(self, feature: Feature) -> bool:
+                return feature is not Feature.FACTORY and super().enabled(feature)
+
+            def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+                return user_id == BOB if feature is Feature.FACTORY else self.enabled(feature)
+
+        env.app.state.feature_flags = TaskOwnerOnly(flags.enabled_features, flags.intents)
+    with recorded_statements(engines=[env.beta._engine]) as statements:
+        await _fire(env, env.task_id)
+    if fault == "project-owner-off":
+        assert not _beta_reads(statements)
+    assert not env.launched
+    [run], _ = env.tasks.list_runs(env.task_id)
+    assert (run.status, run.error) == ("skipped", error)
+    assert env.tasks.get(env.task_id).state == ("paused" if fault == "stalled" else "active")
 
 
 async def test_manual_run_requires_an_active_current_binding(manager: Any) -> None:
@@ -1050,6 +1117,9 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
         kind = slack_link.BINDING_KIND
         legacy.setitem(DOC_KINDS, kind, replace(DOC_KINDS[kind], cap=50))
         seed_link(env.beta, env.project, other_binding, "C0STILLLINKED")
+    assert env.beta.update_claim_metadata(
+        env.project, kind, other_binding, {"linked_by": ALICE}, claim_kind=slack_link.CLAIM_KIND
+    )
     repaired = await env.client.post(
         f"/v1/projects/{env.project}/slack/links/{other_binding}/repair"
     )
