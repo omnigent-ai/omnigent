@@ -389,8 +389,10 @@ memory off, the same sessions show no memory tools and no note. A session shared
 with someone who can add input refuses the memory tools.
 
 Open **Settings > Manage memory**, or search Settings for "memory" and select
-**Managed memory**. View the saved note. On a backend that supports search, enter
-words to find ranked matches or a leading `/` to filter by path prefix. Other
+**Managed memory**. Notes show as folders built from their paths; open the folders
+on the note's path, which load as they open, and select the note to read it. On a
+backend that supports search, enter words to find a flat list of ranked matches
+or a leading `/` to filter by path prefix. Other
 backends offer path-prefix filtering. Turn off **Use managed memory**. The
 current session can no longer read or write memories, but its chat history stays
 intact. New Claude Code and Codex sessions follow their own memory settings and
