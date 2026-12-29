@@ -9,6 +9,7 @@ import json
 import math
 import os
 import secrets
+import signal
 import sys
 import threading
 import time
@@ -162,6 +163,8 @@ _ASK_USER_QUESTION_UNAVAILABLE_MESSAGE = (
     "Omnigent could not show this question in its web UI. Ask the same question, "
     "with its options, in a normal chat message instead, then wait for the user's reply."
 )
+_RESOLVE_POST_TIMEOUT_S = 2.0
+_PARENT_WATCH_INTERVAL_S = 2.0
 _FORK_COMMAND_NAMES = frozenset({"/branch", "/fork"})
 _FORK_TRANSCRIPT_WAIT_S = 1.0
 _FORK_TRANSCRIPT_POLL_S = 0.05
@@ -789,6 +792,139 @@ def _merge_identity_headers(headers: dict[str, str], server_url: str) -> None:
     headers["User-Agent"] = pop_client_user_agent(headers)
 
 
+class _HookTerminated(BaseException):
+    """Raised by the termination handler to unwind a parked permission hook."""
+
+
+def _noop() -> None:
+    """Do nothing; the default for an uninstalled handler or watchdog."""
+
+
+def _install_termination_handlers() -> Callable[[], None]:
+    """
+    Turn SIGTERM/SIGINT/SIGHUP into :class:`_HookTerminated` on the main thread.
+
+    Claude Code SIGTERMs a permission hook when the user answers ``No``/``Esc`` in
+    the terminal or exits. The first signal restores the prior handlers, so a second
+    one is handled normally even if the resolve post stalls.
+
+    :returns: A callable that restores the prior handlers (idempotent).
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return _noop
+    signums = [signal.SIGTERM, signal.SIGINT]
+    if hasattr(signal, "SIGHUP"):
+        signums.append(signal.SIGHUP)
+    previous: dict[int, object] = {}
+
+    def _restore() -> None:
+        for signum, handler in list(previous.items()):
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                signal.signal(signum, handler)  # type: ignore[arg-type]
+        previous.clear()
+
+    def _handle(_signum: int, _frame: types.FrameType | None) -> None:
+        _restore()
+        raise _HookTerminated()
+
+    try:
+        for signum in signums:
+            with contextlib.suppress(OSError, ValueError):
+                previous[signum] = signal.signal(signum, _handle)
+    except BaseException:
+        _restore()
+        raise
+    return _restore
+
+
+def _start_parent_death_watchdog() -> Callable[[], None]:
+    """
+    SIGTERM this process once its parent (Claude Code) is gone.
+
+    A hook orphaned by a killed Claude would otherwise sit on its long-poll with a
+    live approval-wait marker. The SIGTERM runs the same cleanup as Claude's own.
+
+    :returns: A callable that stops the watchdog (idempotent).
+    """
+    initial_ppid = os.getppid()
+    if threading.current_thread() is not threading.main_thread() or initial_ppid <= 1:
+        return _noop
+    stop = threading.Event()
+
+    def _watch() -> None:
+        while not stop.wait(_PARENT_WATCH_INTERVAL_S):
+            if os.getppid() != initial_ppid:
+                with contextlib.suppress(OSError):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return
+
+    thread = threading.Thread(target=_watch, name="omnigent-hook-parent-watch", daemon=True)
+    thread.start()
+
+    def _stop() -> None:
+        stop.set()
+        # Gone before the caller restores the default handlers, which would let a late
+        # SIGTERM from it kill the process mid-report.
+        if thread is not threading.current_thread():
+            thread.join(timeout=0.5)
+
+    return _stop
+
+
+def _post_external_elicitation_resolved(
+    resolved_url: str,
+    headers: dict[str, str],
+    elicitation_id: str,
+    hook_label: str,
+    *,
+    trust_env: bool,
+    reauth: Callable[[], dict[str, str] | None] | None,
+) -> None:
+    """
+    Best-effort tell the server this hook's elicitation was resolved elsewhere.
+
+    :param resolved_url: Session events URL.
+    :param headers: Outbound auth headers.
+    :param elicitation_id: The elicitation the hook was parked on.
+    :param hook_label: Diagnostic prefix for stderr lines.
+    :param trust_env: Whether httpx honors proxy env vars.
+    :param reauth: Optional re-mint callable, tried once on a login redirect/401.
+    :returns: None. Every failure is swallowed.
+    """
+    try:
+        import httpx
+
+        from omnigent.native.native_policy_hook import _is_login_redirect_or_unauthorized
+
+        event = {
+            "type": "external_elicitation_resolved",
+            "data": {"elicitation_id": elicitation_id},
+        }
+        current = headers
+        for attempt in range(2):
+            with httpx.Client(
+                headers=current,
+                timeout=httpx.Timeout(_RESOLVE_POST_TIMEOUT_S),
+                trust_env=trust_env,
+            ) as client:
+                resp = client.post(resolved_url, json=event)
+            if attempt == 0 and reauth is not None and _is_login_redirect_or_unauthorized(resp):
+                # Retire the rejected bearer, as the main wait does, so reauth mints anew.
+                reject_headers = getattr(reauth, "reject_headers", None)
+                if callable(reject_headers):
+                    reject_headers(current)
+                refreshed = reauth()
+                if refreshed:
+                    current = refreshed
+                    continue
+            return
+    except Exception as exc:  # noqa: BLE001 — cleanup must not prevent a clean hook exit
+        print(
+            f"omnigent {hook_label} hook: could not report the closed prompt: {exc}",
+            file=sys.stderr,
+        )
+
+
 def _post_hook_with_reattach(
     url: str,
     headers: dict[str, str],
@@ -797,6 +933,89 @@ def _post_hook_with_reattach(
     reauth: Callable[[], dict[str, str] | None] | None = None,
     wait_marker: Path | None = None,
     answer_window_s: float | None = None,
+    elicitation_id: str | None = None,
+    resolved_url: str | None = None,
+    wait_kind: str | None = None,
+) -> httpx.Response | None:
+    """
+    POST a permission-style hook payload (see :func:`_post_hook_attempts`), reporting its end.
+
+    :param resolved_url: Session events URL. When set, SIGTERM/SIGINT/SIGHUP or the death
+        of the parent Claude process after the first POST posts one best-effort
+        ``external_elicitation_resolved`` for this wait and exits 0, so the web card closes
+        when Claude drops the hook (the user answered ``No``/``Esc`` in the terminal). A
+        normal verdict or failure never posts it.
+    :param elicitation_id: Stable id for every POST of this wait; minted when ``None``.
+    :param wait_kind: Approval-wait kind recorded on the marker, e.g. ``"permission"``.
+    :returns: Whatever :func:`_post_hook_attempts` returns.
+    """
+    if elicitation_id is None:
+        elicitation_id = f"elicit_claude_{secrets.token_hex(16)}"
+    posted = False
+    latest_headers = headers
+
+    def _note_post(current_headers: dict[str, str]) -> None:
+        # Kept so the closing report uses a token the wait renewed, not the launch snapshot.
+        nonlocal posted, latest_headers
+        posted = True
+        latest_headers = current_headers
+
+    def _attempts() -> httpx.Response | None:
+        return _post_hook_attempts(
+            url,
+            headers,
+            payload,
+            hook_label,
+            reauth,
+            wait_marker,
+            answer_window_s,
+            elicitation_id=elicitation_id,
+            wait_kind=wait_kind,
+            on_post=_note_post,
+        )
+
+    if resolved_url is None:
+        return _attempts()
+    from omnigent.native.native_policy_hook import is_loopback_url
+
+    restore_signals: Callable[[], None] = _noop
+    stop_watchdog: Callable[[], None] = _noop
+    try:
+        restore_signals = _install_termination_handlers()
+        stop_watchdog = _start_parent_death_watchdog()
+        return _attempts()
+    except _HookTerminated:
+        # First: a watchdog that outlives the handlers would SIGTERM the default action.
+        stop_watchdog()
+        restore_signals()
+        if posted:
+            _post_external_elicitation_resolved(
+                resolved_url,
+                latest_headers,
+                elicitation_id,
+                hook_label,
+                trust_env=not is_loopback_url(url),
+                reauth=reauth,
+            )
+        # The wait's marker was cleared as the exception unwound through it.
+        raise SystemExit(0) from None
+    finally:
+        stop_watchdog()
+        restore_signals()
+
+
+def _post_hook_attempts(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, object],
+    hook_label: str,
+    reauth: Callable[[], dict[str, str] | None] | None = None,
+    wait_marker: Path | None = None,
+    answer_window_s: float | None = None,
+    *,
+    elicitation_id: str,
+    wait_kind: str | None = None,
+    on_post: Callable[[dict[str, str]], None] | None = None,
 ) -> httpx.Response | None:
     """
     POST one permission-style hook payload, surviving severed long-polls.
@@ -850,6 +1069,10 @@ def _post_hook_with_reattach(
         auth lapse that can't be renewed ends retries, while a
         parked wait still rides out an unreachable server. ``None`` keeps the
         day-long deadline alone.
+    :param elicitation_id: Stable id carried by every POST of this wait.
+    :param wait_kind: Approval-wait kind recorded on the marker, e.g. ``"permission"``.
+    :param on_post: Called with the headers in use just before each POST is sent, so a
+        caller knows the server may hold a card for this wait and how to reach it.
     :returns: The successful (2xx) response, or ``None`` when the server
         rejects the request (a 4xx other than 429, including an auth rejection
         that can't be re-minted before any held poll), or when the answer
@@ -857,7 +1080,7 @@ def _post_hook_with_reattach(
     """
     body = {
         **payload,
-        "_omnigent_elicitation_id": f"elicit_claude_{secrets.token_hex(16)}",
+        "_omnigent_elicitation_id": elicitation_id,
     }
     backoff_s = _PERMISSION_RETRY_INITIAL_BACKOFF_S
     import httpx
@@ -876,7 +1099,7 @@ def _post_hook_with_reattach(
     parked = False
     answer_window_ends_at: float | None = None
     marker_scope = (
-        hold_approval_wait_marker(wait_marker)
+        hold_approval_wait_marker(wait_marker, elicitation_id=elicitation_id, kind=wait_kind)
         if wait_marker is not None
         else contextlib.nullcontext()
     )
@@ -906,6 +1129,8 @@ def _post_hook_with_reattach(
                     timeout=timeout,
                     trust_env=trust_env,
                 ) as client:
+                    if on_post is not None:
+                        on_post(headers)
                     resp = client.post(url, json=body)
                     if (
                         reauth is not None
@@ -1137,6 +1362,8 @@ def _main_mcp_elicitation(argv: list[str]) -> int:
         "claude elicitation",
         reauth=_permission_hook_reauth(bridge_dir, server_url, headers, started_from),
         wait_marker=approval_wait_marker_path(session_id, bridge_dir=bridge_dir),
+        resolved_url=f"{server_url.rstrip('/')}/v1/sessions/{url_component(session_id)}/events",
+        wait_kind="mcp_elicitation",
     )
     if response is not None and response.content:
         sys.stdout.write(response.text)
@@ -1244,6 +1471,10 @@ def _main_permission_request(argv: list[str]) -> int:
             if is_question
             else None
         ),
+        resolved_url=(
+            f"{ap_server_url.rstrip('/')}/v1/sessions/{url_component(session_id)}/events"
+        ),
+        wait_kind="permission",
     )
     # Settled by the terminal's own answer: Claude is already past this prompt, so no decision.
     if resp is not None and resp.headers.get(RESOLVED_ELSEWHERE_HEADER):

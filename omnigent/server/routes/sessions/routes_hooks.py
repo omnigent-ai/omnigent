@@ -253,6 +253,28 @@ def _forget_config_edit_card_deadline(session_id: str, elicitation_id: str) -> N
         _config_edit_card_deadlines.pop(session_id, None)
 
 
+def _was_resolved_elsewhere(request: Request) -> bool:
+    """Whether the parked wait recorded that the prompt was answered outside the web UI."""
+    state = getattr(request, "state", None)
+    return getattr(state, "elicitation_resolved_elsewhere", False) is True
+
+
+def _empty_hook_response(request: Request) -> Response:
+    """
+    The empty 200 a hook gets when no web verdict arrived.
+
+    Marked when the prompt was answered outside the web UI, so the hook can leave
+    Claude's terminal alone instead of treating it as a timeout.
+
+    :param request: The hook's request, which the parked wait flags when the prompt
+        was resolved elsewhere.
+    :returns: An empty 200, with ``X-Omnigent-Elicitation-Resolved-Elsewhere: 1`` when flagged.
+    """
+    if _was_resolved_elsewhere(request):
+        return Response(status_code=status.HTTP_200_OK, headers={RESOLVED_ELSEWHERE_HEADER: "1"})
+    return Response(status_code=status.HTTP_200_OK)
+
+
 def _unanswered_config_edit_denial() -> Response:
     """The PermissionRequest hook response that denies an unanswered config edit."""
     denial = {"behavior": "deny", "message": _UNANSWERED_CONFIG_EDIT_DENIAL}
@@ -890,22 +912,15 @@ def register_hooks_routes(
         if (
             config_edit
             and result is None
+            and not _was_resolved_elsewhere(request)
             and time.monotonic() + _CONFIG_EDIT_DEADLINE_SLACK_S >= config_edit_deadline
         ):
             # Keep the deadline so a retry after timeout is denied too.
             return _unanswered_config_edit_denial()
         if result is None:
-            # Disconnect or timeout. Either way Claude is no
-            # longer waiting on this response; empty 2xx → Claude
-            # defers to its built-in TUI prompt (fail-ask). A prompt a
-            # mirrored result settled in the TUI is flagged by header, so
-            # the hook can tell it apart without a body old hooks would parse.
-            headers = (
-                {RESOLVED_ELSEWHERE_HEADER: "1"}
-                if getattr(request.state, "elicitation_resolved_elsewhere", False)
-                else None
-            )
-            return Response(status_code=status.HTTP_200_OK, headers=headers)
+            # An empty 2xx defers to the TUI; the header distinguishes an answer
+            # outside the web UI from a timeout without a body old hooks would parse.
+            return _empty_hook_response(request)
 
         behavior = "allow" if result.action == "accept" else "deny"
         decision: dict[str, Any] = {"behavior": behavior}
@@ -1131,7 +1146,7 @@ def register_hooks_routes(
             elicitation_id=_client_supplied_hook_elicitation_id(payload, session_id),
         )
         if result is None:
-            return Response(status_code=status.HTTP_200_OK)
+            return _empty_hook_response(request)
         output: dict[str, Any] = {"hookEventName": "Elicitation", "action": result.action}
         if result.action == "accept" and isinstance(result.content, dict):
             output["content"] = result.content
