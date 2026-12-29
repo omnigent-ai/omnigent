@@ -15,7 +15,11 @@ import {
   type ConversationsPage,
 } from "@/hooks/useConversations";
 import { isAdminViewEnabled } from "@/lib/adminView";
-import { getOmnigentServerIdentity } from "@/lib/host";
+import {
+  getOmnigentPollIntervals,
+  getOmnigentServerIdentity,
+  withHostBackgroundTask,
+} from "@/lib/host";
 import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionVisibility } from "@/lib/sessionVisibility";
@@ -143,7 +147,6 @@ function sessionSignature(sessions: readonly Conversation[]): string {
         row.parent_session_id,
         row.owner,
         row.permission_level,
-        row.labels?.omni_project,
       ].join("\0"),
     )
     .join("\x01");
@@ -321,8 +324,7 @@ function sameCard(left: Conversation, right: Conversation): boolean {
     (left.archived ?? false) === (right.archived ?? false) &&
     left.parent_session_id === right.parent_session_id &&
     left.owner === right.owner &&
-    left.permission_level === right.permission_level &&
-    left.labels?.omni_project === right.labels?.omni_project
+    left.permission_level === right.permission_level
   );
 }
 
@@ -372,6 +374,11 @@ export function applyLiveRows(
 
 export function useCanvasSessions(): CanvasSessions {
   const queryClient = useQueryClient();
+  const canvasSessionsPollSeconds = getOmnigentPollIntervals()?.canvasSessions;
+  const pollIntervalMs =
+    canvasSessionsPollSeconds && canvasSessionsPollSeconds > 0
+      ? canvasSessionsPollSeconds * 1000
+      : SESSION_POLL_INTERVAL_MS;
   const [awaitingStoredIdentity, setAwaitingStoredIdentity] = useState(() => {
     const viewerId = getCurrentUserId();
     if (rememberedSessions(queryClient, viewerId) !== undefined) return false;
@@ -495,7 +502,7 @@ export function useCanvasSessions(): CanvasSessions {
     // Focus and visibility flip every time the user switches windows, and each
     // refresh walks every session; within a poll interval the timer covers it.
     const refreshOnReturn = () => {
-      if (Date.now() - lastRefreshAtRef.current < SESSION_POLL_INTERVAL_MS) return;
+      if (Date.now() - lastRefreshAtRef.current < pollIntervalMs) return;
       refreshIfVisible();
     };
     // The updates stream mirrors changes in place for cards it watches, but its
@@ -504,23 +511,28 @@ export function useCanvasSessions(): CanvasSessions {
     // SESSION_POLL_INTERVAL_MS cadence when the stream is down, and skip
     // alternate ticks while connected so the hot set (covered by the stream)
     // reconciles at the slower CONNECTED_STREAM_REFETCH_INTERVAL_MS.
-    const connectedTickStride = Math.round(
-      CONNECTED_STREAM_REFETCH_INTERVAL_MS / SESSION_POLL_INTERVAL_MS,
+    const connectedTickStride = Math.max(
+      1,
+      Math.round(CONNECTED_STREAM_REFETCH_INTERVAL_MS / pollIntervalMs),
     );
     let tick = 0;
-    const timer = setInterval(() => {
-      tick += 1;
-      if (sessionUpdatesSocket.isConnected() && tick % connectedTickStride !== 0) return;
-      refreshIfVisible();
-    }, SESSION_POLL_INTERVAL_MS);
-    window.addEventListener("focus", refreshOnReturn);
-    document.addEventListener("visibilitychange", refreshOnReturn);
+    const timer = setInterval(
+      withHostBackgroundTask("poll", () => {
+        tick += 1;
+        if (sessionUpdatesSocket.isConnected() && tick % connectedTickStride !== 0) return;
+        refreshIfVisible();
+      }),
+      pollIntervalMs,
+    );
+    const refreshOnFocus = withHostBackgroundTask("focus_refresh", refreshOnReturn);
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshOnFocus);
     return () => {
       clearInterval(timer);
-      window.removeEventListener("focus", refreshOnReturn);
-      document.removeEventListener("visibilitychange", refreshOnReturn);
+      window.removeEventListener("focus", refreshOnFocus);
+      document.removeEventListener("visibilitychange", refreshOnFocus);
     };
-  }, [awaitingStoredIdentity, refresh]);
+  }, [awaitingStoredIdentity, pollIntervalMs, refresh]);
 
   // Live updates: the sessions stream patches the sidebar's cache in place;
   // mirror those rows so cards change with the sidebar instead of on the next poll.

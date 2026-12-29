@@ -77,7 +77,7 @@ export function PullRequestListMoreBlock({
           <MoreStatus more={more} />
           {!more.loading && (
             <button type="button" className="pr-list-quiet-button" onClick={more.loadMore}>
-              {more.failure ? "Retry" : `Load ${PAGE_SIZE} More to Search`}
+              {more.failure ? "Retry" : `Load ${PAGE_SIZE} more to search`}
             </button>
           )}
         </div>

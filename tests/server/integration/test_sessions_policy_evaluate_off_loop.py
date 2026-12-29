@@ -1,9 +1,9 @@
 """
 Integration test: ``POST /policies/evaluate`` keeps synchronous store work off the event loop.
 
-Native harnesses call this endpoint once per tool call. The agent lookup, bundle load and
-policy-engine build all make synchronous store reads, so running them on the event loop
-stalls every other request the server is handling.
+Native harnesses call this endpoint once per tool call. The agent lookup, bundle load,
+no-policy check and policy-engine build all make synchronous store reads, so running them
+on the event loop stalls every other request the server is handling.
 
 Uses the shared ``auth_client`` / ``db_uri`` fixtures from ``tests/server/conftest.py``.
 """
@@ -21,8 +21,10 @@ import pytest
 
 from omnigent.runtime import get_caps
 from omnigent.runtime.caps import RuntimeCaps
+from omnigent.runtime.policies.builder import PolicyBuild
 from omnigent.server.routes.sessions import routes_hooks
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
+from tests._helpers.async_tasks import format_await_chain
 from tests._helpers.polling import poll_until_async
 from tests.server.helpers import create_test_agent, policy_tool_call_request
 
@@ -104,6 +106,45 @@ async def test_policy_engine_builds_run_off_the_event_loop(
     assert threading.current_thread() not in build_threads
 
 
+async def test_no_policy_check_runs_off_the_event_loop(
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The no-policy fast path reads the policy store whenever its short-lived caches miss.
+
+    Every session misses on its first call after a server restart, and again whenever its
+    cached policy lists expire.
+    """
+    agent = await create_test_agent(auth_client, user=OWNER)
+    resp = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"]},
+        headers={"X-Forwarded-Email": OWNER},
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+
+    check_threads: list[threading.Thread] = []
+    real_check = routes_hooks.policy_build_needed
+
+    def recording_check(**kwargs: Any) -> PolicyBuild:
+        check_threads.append(threading.current_thread())
+        return real_check(**kwargs)
+
+    monkeypatch.setattr(routes_hooks, "policy_build_needed", recording_check)
+
+    resp = await auth_client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate",
+        json=policy_tool_call_request("Bash"),
+        headers={"X-Forwarded-Email": OWNER},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "POLICY_ACTION_ALLOW"
+    assert len(check_threads) == 1
+    assert threading.current_thread() not in check_threads
+
+
 def _allow(event: dict[str, Any]) -> dict[str, Any]:
     """
     Policy that ALLOWs every event, so an engine is built for every evaluation.
@@ -142,7 +183,7 @@ class _GatedBuilds:
     def __init__(self, real_build: Any, real_lock_factory: Any) -> None:
         self._real_build = real_build
         self._real_lock_factory = real_lock_factory
-        self._entered = threading.Condition()
+        self._entered = threading.Lock()
         self.releases: list[threading.Event] = []
         self.lock_requests = 0
         self.lock_grants = 0
@@ -154,7 +195,6 @@ class _GatedBuilds:
         release = threading.Event()
         with self._entered:
             self.releases.append(release)
-            self._entered.notify_all()
         if not release.wait(timeout=10):
             raise TimeoutError("test never released this build")
         return self._real_build(*args, **kwargs)
@@ -162,11 +202,12 @@ class _GatedBuilds:
     async def wait_for_started(self, count: int) -> None:
         """Wait (bounded) until ``count`` builds have started."""
 
-        def wait() -> bool:
+        def started() -> bool:
             with self._entered:
-                return self._entered.wait_for(lambda: len(self.releases) >= count, timeout=5)
+                return len(self.releases) >= count
 
-        assert await asyncio.to_thread(wait), f"expected {count} builds to start"
+        # Leave the executor's workers free for the builds being awaited.
+        await poll_until_async(started, timeout_s=5)
 
     async def assert_blocked_behind(self, started: int) -> None:
         """Wait until a competing request is blocked on the build lock, with ``started`` builds."""
@@ -209,6 +250,39 @@ async def _setup_sessions(
     monkeypatch.setattr(routes_hooks, "build_policy_engine", gated.build)
     monkeypatch.setattr(routes_hooks, "_policy_engine_build_lock", gated.build_lock)
     return session_ids, gated
+
+
+def _request_outcome(request: asyncio.Task[httpx.Response]) -> str:
+    """Say how a finished evaluate request ended, so a failure isn't read as a late start."""
+    if request.cancelled():
+        return "cancelled"
+    if (error := request.exception()) is not None:
+        return f"raised {error!r}"
+    return f"status {request.result().status_code}"
+
+
+def _build_start_diagnostics(
+    timeout_message: str, gated: _GatedBuilds, requests: list[asyncio.Task[httpx.Response]]
+) -> str:
+    """Say where each evaluate request is when its build has not started."""
+    executor = getattr(asyncio.get_running_loop(), "_default_executor", None)
+    threads = getattr(executor, "_threads", None)
+    work_queue = getattr(executor, "_work_queue", None)
+    lines = [
+        timeout_message,
+        f"builds started={len(gated.releases)}, lock requests={gated.lock_requests}, "
+        f"lock grants={gated.lock_grants}, executor threads="
+        f"{len(threads) if threads is not None else 'unknown'}, queued work="
+        f"{work_queue.qsize() if work_queue is not None else 'unknown'}",
+    ]
+    for index, request in enumerate(requests):
+        # The ASGI app runs in the request task, so its chain names the route's await point.
+        if request.done():
+            lines.append(f"request {index} done: {_request_outcome(request)}")
+            continue
+        lines.append(f"request {index} pending, await chain:")
+        lines.extend(format_await_chain(request.get_coro()))
+    return "\n".join(lines)
 
 
 def _evaluate(auth_client: httpx.AsyncClient, session_id: str) -> asyncio.Task[httpx.Response]:
@@ -256,7 +330,10 @@ async def test_different_session_builds_run_concurrently(
     session_ids, gated = await _setup_sessions(auth_client, monkeypatch, "_allow", 2)
     requests = [_evaluate(auth_client, session_id) for session_id in session_ids]
     # Both builds start while neither has been released.
-    await gated.wait_for_started(2)
+    try:
+        await gated.wait_for_started(2)
+    except AssertionError as exc:
+        raise AssertionError(_build_start_diagnostics(str(exc), gated, requests)) from exc
     gated.release(0)
     gated.release(1)
     await _assert_allowed(*requests)

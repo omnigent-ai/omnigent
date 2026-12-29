@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { isMacPlatform } from "./hotkeys";
 import {
   findTarget,
+  isComponentFindActive,
   isFindShortcut,
   openFindForActiveSurface,
   openFindFromCommand,
@@ -102,6 +103,19 @@ describe("find routing", () => {
     const event = pressFind(document.activeElement!);
     expect(event.defaultPrevented).toBe(false);
     expect(chat.openFind).not.toHaveBeenCalled();
+  });
+});
+
+describe("isComponentFindActive", () => {
+  it("says when a component's find is where the user works, not the app's fallback", () => {
+    expect(isComponentFindActive()).toBe(false);
+    let working = false;
+    register({ isActive: () => true, openFind: vi.fn(), fallback: true });
+    expect(isComponentFindActive()).toBe(false);
+    register({ isActive: () => working, openFind: vi.fn() });
+    expect(isComponentFindActive()).toBe(false);
+    working = true;
+    expect(isComponentFindActive()).toBe(true);
   });
 });
 

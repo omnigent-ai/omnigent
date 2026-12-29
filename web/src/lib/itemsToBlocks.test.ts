@@ -2,7 +2,7 @@
 // arrays matching the server's `ConversationItem` shape; assert on the
 // resulting `AnyBlock[]`.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { castAskUserQuestionPayload, exitPlanModePlan } from "./askUserQuestion";
 import type {
   CompactionBlock,
@@ -207,6 +207,14 @@ describe("itemsToBlocks — flat shape", () => {
       ]);
       expect(itemsToBlocks([{ ...item, is_meta: true }])).toEqual([]);
     }
+  });
+
+  it("carries a message's origin onto its block, so a /loop run can be labelled", () => {
+    const typed = { ...userMessage("resp_user", "check CI"), user_authored: true };
+    expect(itemsToBlocks([{ ...typed, origin: "loop" }])).toMatchObject([
+      { type: "user_message", origin: "loop" },
+    ]);
+    expect(itemsToBlocks([typed])[0]).not.toHaveProperty("origin");
   });
 
   it("keeps legacy teammate handbacks out of the transcript while preserving user discussion", () => {
@@ -516,6 +524,24 @@ describe("itemsToBlocks — historical error attribution", () => {
 });
 
 describe("itemsToBlocks — tool calls", () => {
+  it.each([
+    ["Read", { file_path: "/notes.md" }, "Notes"],
+    ["ExitPlanMode", { plan: "Update notes" }, "User has approved your plan."],
+  ] as const)("parses the arguments of a persisted %s call only once", (name, args, output) => {
+    const items = [
+      functionCall("resp_1", "c1", name, args),
+      functionCallOutput("resp_1", "c1", output),
+    ];
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      itemsToBlocks(items);
+      const encoded = JSON.stringify(args);
+      expect(parse.mock.calls.filter(([input]) => input === encoded)).toHaveLength(1);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   it("function_call + function_call_output produce a ToolGroup paired with a ToolResultBlock by call_id", () => {
     const items: ConversationItem[] = [
       userMessage("resp_1", "What's the time?"),
@@ -716,6 +742,17 @@ describe("itemsToBlocks — answered question and plan cards", () => {
     expect(card.type).toBe("elicitation");
     expect(card.response).toEqual({ action: "accept" });
     expect(exitPlanModePlan(card.exitPlanMode)).toBe("## Steps\n1. Do it");
+  });
+
+  it("keeps the tool row but skips the plan card when the arguments are malformed", () => {
+    const blocks = itemsToBlocks([
+      { ...functionCall("resp_1", "c1", "ExitPlanMode", {}), arguments: "{" },
+      functionCallOutput("resp_1", "c1", "User has approved your plan."),
+    ]);
+    expect(blocks).toMatchObject([
+      { type: "tool_group", executions: [{ arguments: {}, argsSummary: "" }] },
+      { type: "tool_result", callId: "c1" },
+    ]);
   });
 
   it("carries the feedback a rejected plan came back with", () => {

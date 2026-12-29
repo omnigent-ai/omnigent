@@ -294,7 +294,13 @@ export function useSessionAgents(enabled = true) {
     () => (enabled && mine.data ? discoverSessionAgents(mine.data) : undefined),
     [enabled, mine.data],
   );
-  return { ...mine, data };
+  // A disabled reader ignores the shared Mine list, including its failures.
+  return {
+    data,
+    error: enabled ? mine.error : null,
+    isError: enabled && mine.isError,
+    refetch: mine.refetch,
+  };
 }
 
 /**
@@ -369,6 +375,77 @@ export async function prefetchAvailableAgentDetails(
   }
 }
 
+const combineLookupResults = (
+  results: { data?: AvailableAgent | null; isSuccess: boolean; isError: boolean }[],
+) =>
+  results.map((result) => ({
+    agent: result.data ?? null,
+    settled: result.isSuccess || result.isError,
+  }));
+
+const agentByIdQueryKey = (id: string) => ["available-agent-by-id", id] as const;
+
+/**
+ * One agent by id, `GET /v1/agents/{id}`; `null` when the route doesn't return it.
+ * That route omits legacy and other owners' agents that a session can still run,
+ * so `null` says the agent isn't listed, not that it doesn't exist.
+ */
+async function fetchAgentById(id: string): Promise<AvailableAgent | null> {
+  const res = await authenticatedFetch(`/v1/agents/${encodeURIComponent(id)}`);
+  if (res.status === 404 || res.status === 403) return null;
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  const body = (await res.json()) as BuiltinAgentWire & { user_owned?: boolean };
+  return {
+    ...agentFromWire(body),
+    updated_at: body.updated_at ?? null,
+    ...(body.user_owned === true ? { mine: true as const } : {}),
+  };
+}
+
+/**
+ * Add the agents looked up by id to a list, replacing a session-derived row of the
+ * same id, which carries no harness, description, skills or ownership.
+ */
+function withLookedUpAgents(agents: AvailableAgent[], lookedUp: AvailableAgent[]) {
+  if (lookedUp.length === 0) return agents;
+  const rows = [...agents];
+  for (const agent of lookedUp) {
+    const index = rows.findIndex((row) => row.id === agent.id);
+    if (index < 0) rows.push(agent);
+    else if (rows[index]!.sessionId !== undefined) rows[index] = agent;
+  }
+  return rows;
+}
+
+/**
+ * Append the pinned agents that name deduplication dropped, so a configured agent
+ * stays selectable. A pin must not resurface a trimmed built-in from session
+ * history; the caller's own same-named agent still resolves through `userAgents`.
+ */
+function restorePinnedAgents(
+  merged: AvailableAgent[],
+  pinnedAgentIds: string[],
+  sources: {
+    catalog: AgentCatalog;
+    userAgents: AvailableAgent[];
+    sessionAgents: AvailableAgent[];
+  },
+): AvailableAgent[] {
+  const { catalog, userAgents, sessionAgents } = sources;
+  for (const id of pinnedAgentIds) {
+    if (merged.some((agent) => agent.id === id)) continue;
+    const sessionAgent = sessionAgents.find((a) => a.id === id);
+    const agent =
+      (sessionAgent && !catalog.suppressedNames.has(agentRootName(sessionAgent.name))
+        ? sessionAgent
+        : undefined) ??
+      catalog.agents.find((a) => a.id === id) ??
+      userAgents.find((a) => a.id === id);
+    if (agent) merged.push(agent);
+  }
+  return merged;
+}
+
 /** Keep configured agent ids through name deduplication within the available sources. */
 async function fetchAvailableAgents(
   pinnedAgentIds: string[],
@@ -406,21 +483,11 @@ async function fetchAvailableAgents(
     userAgents,
     catalog.suppressedNames,
   );
-  for (const id of pinnedAgentIds) {
-    if (merged.some((agent) => agent.id === id)) continue;
-    // A pin (e.g. a project default) must not resurface a trimmed built-in
-    // from session history; the caller's own same-named agent still resolves
-    // through `userAgents` below.
-    const sessionAgent = sessionAgents.find((a) => a.id === id);
-    const agent =
-      (sessionAgent && !catalog.suppressedNames.has(agentRootName(sessionAgent.name))
-        ? sessionAgent
-        : undefined) ??
-      catalog.agents.find((a) => a.id === id) ??
-      userAgents.find((a) => a.id === id);
-    if (agent) merged.push(agent);
-  }
-  return merged;
+  return restorePinnedAgents(merged, pinnedAgentIds, {
+    catalog,
+    userAgents,
+    sessionAgents,
+  });
 }
 
 function mergeAvailableAgents(
@@ -643,6 +710,8 @@ export function useAgentCatalog(
   };
 }
 
+export type PinnedAgentStatus = "found" | "absent" | "pending";
+
 interface UseAvailableAgentsOptions {
   enabled?: boolean;
   /**
@@ -705,11 +774,6 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
   // stable identity and TanStack doesn't hand consumers a fresh array per render.
   const acpHarnessIds = useAcpHarnessIds(enabled);
   const harnessLabels = useHarnessLabels(enabled);
-  const select = useMemo(
-    () => (agents: AvailableAgent[]) =>
-      applyAcpHarnessCatalog(agents, acpHarnessIds, harnessLabels),
-    [acpHarnessIds, harnessLabels],
-  );
   const queryClient = useQueryClient();
   // The harness/built-in rows come entirely from GET /v1/agents, so they must
   // not wait for a slow Mine session load (managed deployments with
@@ -722,18 +786,91 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
     staleTime: AVAILABLE_AGENTS_STALE_MS,
   });
   const { data: catalog } = catalogQuery;
-  // Catalog merged with an empty discovery — the same rows a failing discovery degrades
-  // to — shown while the merged fetch is in flight and upgraded in place when
-  // the discovery lands. Consumers that must not resolve stored ids against a
-  // partial list read isPlaceholderData to tell this state apart.
-  //
-  const placeholderData = useMemo(
+  // The caller's own agents also load without the session list, so a slow or
+  // failing list hides neither them nor a stored agent they include.
+  const userAgentsQuery = useQuery({
+    queryKey: USER_AGENTS_QUERY_KEY,
+    queryFn: fetchUserAgents,
+    enabled: enabled && includeUserAgents,
+    staleTime: AVAILABLE_AGENTS_STALE_MS,
+  });
+  const userAgents = userAgentsQuery.data?.agents;
+  const userAgentsSettled =
+    serverInfo !== "loading" &&
+    (!includeUserAgents || userAgentsQuery.isSuccess || userAgentsQuery.isError);
+  const lookupPinnedAgents = serverInfo !== "loading" && serverInfo.agent_detail === true;
+  // Stored ids the catalog and the caller's agents don't list. The detail route returns
+  // only operator-authored and the caller's own agents, so a miss still waits for the
+  // session list, which can show agents that route won't.
+  const unlistedPinnedIds = useMemo(() => {
+    if (catalog === undefined || !userAgentsSettled || pinnedKey === "") return [];
+    return pinnedKey
+      .split(",")
+      .filter(
+        (id) =>
+          !catalog.agents.some((a) => a.id === id) && !(userAgents ?? []).some((a) => a.id === id),
+      );
+  }, [catalog, userAgents, userAgentsSettled, pinnedKey]);
+  // One query per id, so a failed lookup leaves only that id unresolved.
+  const pinnedLookups = useQueries({
+    queries: unlistedPinnedIds.map((id) => ({
+      queryKey: agentByIdQueryKey(id),
+      queryFn: () => fetchAgentById(id),
+      enabled: enabled && lookupPinnedAgents,
+      staleTime: AVAILABLE_AGENTS_STALE_MS,
+    })),
+    combine: combineLookupResults,
+  });
+  const pinnedLookupAgents = useMemo(
     () =>
-      catalog === undefined
-        ? undefined
-        : mergeAvailableAgents(catalog.agents, [], [], catalog.suppressedNames),
-    [catalog],
+      pinnedLookups.flatMap(({ agent }) =>
+        agent !== null &&
+        (agent.mine === true || !(catalog?.suppressedNames.has(agentRootName(agent.name)) ?? false))
+          ? [agent]
+          : [],
+      ),
+    [pinnedLookups, catalog],
   );
+  // Resolved only once every stored id was found: an id the detail route doesn't
+  // return may still be a session's agent, so it waits for the session list.
+  const pinnedAgentsResolved =
+    catalog !== undefined &&
+    userAgentsSettled &&
+    (unlistedPinnedIds.length === 0 ||
+      (lookupPinnedAgents &&
+        unlistedPinnedIds.every((id) => pinnedLookupAgents.some((agent) => agent.id === id))));
+  // Looked-up agents join whichever list is showing, so a lookup that recovers later
+  // reaches consumers without waiting for the cached merged list to refetch.
+  const select = useMemo(
+    () => (agents: AvailableAgent[]) =>
+      applyAcpHarnessCatalog(
+        withLookedUpAgents(agents, pinnedLookupAgents),
+        acpHarnessIds,
+        harnessLabels,
+      ),
+    [pinnedLookupAgents, acpHarnessIds, harnessLabels],
+  );
+  // Render catalog, owned, and resolved pinned agents while session discovery loads.
+  // Consumers check `pinnedAgentsResolved` before judging stored ids.
+  const placeholderData = useMemo(() => {
+    if (catalog === undefined) return undefined;
+    const rows = mergeAvailableAgents(
+      catalog.agents,
+      [],
+      userAgents ?? [],
+      catalog.suppressedNames,
+    );
+    // The observer keeps a placeholder's selected value while this reference holds,
+    // so a lookup that lands later has to change it, not only `select`.
+    return withLookedUpAgents(
+      restorePinnedAgents(rows, pinnedKey === "" ? [] : pinnedKey.split(","), {
+        catalog,
+        userAgents: userAgents ?? [],
+        sessionAgents: [],
+      }),
+      pinnedLookupAgents,
+    );
+  }, [catalog, userAgents, pinnedLookupAgents, pinnedKey]);
   const query = useQuery({
     // Recompute when the first 30 Mine sessions change; hover patches match the prefix.
     queryKey: ["available-agents", pinnedKey, sessionAgents.data ?? null, includeUserAgents],
@@ -751,8 +888,47 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
     placeholderData,
     select,
   });
+  // A lookup still on its way, whatever the session list has done: an absent stored
+  // agent may be about to resolve, so a consumer must not pick another one yet.
+  // A finished list that already holds the agent makes its lookup moot.
+  const finishedList = query.isPlaceholderData ? undefined : query.data;
+  const pinnedLookupPending =
+    pinnedKey !== "" &&
+    !pinnedAgentsResolved &&
+    ((catalog === undefined && !catalogQuery.isError) ||
+      !userAgentsSettled ||
+      (lookupPinnedAgents &&
+        pinnedLookups.some(
+          ({ settled }, index) =>
+            !settled && !finishedList?.some((agent) => agent.id === unlistedPinnedIds[index]),
+        )));
+  // Per stored id: `found`, `absent` (the finished list and the by-id lookup both
+  // lack it, so nothing else will supply it) or `pending`. A miss by id alone is not
+  // proof of absence, so it waits for the list.
+  const pinnedAgentStatus: Record<string, PinnedAgentStatus> = {};
+  for (const id of pinnedKey === "" ? [] : pinnedKey.split(",")) {
+    const lookupIndex = unlistedPinnedIds.indexOf(id);
+    const found =
+      catalog?.agents.some((a) => a.id === id) ||
+      (userAgents ?? []).some((a) => a.id === id) ||
+      pinnedLookupAgents.some((a) => a.id === id) ||
+      finishedList?.some((a) => a.id === id);
+    const lookupDone =
+      !lookupPinnedAgents || (lookupIndex >= 0 && pinnedLookups[lookupIndex]?.settled === true);
+    pinnedAgentStatus[id] = found
+      ? "found"
+      : finishedList !== undefined && lookupDone
+        ? "absent"
+        : "pending";
+  }
   return {
     ...query,
     isLoading: query.isLoading || (enabled && query.isPending && catalogQuery.isPending),
+    /** Whether every stored id missing from a placeholder list was found by id, so it can be judged. */
+    pinnedAgentsResolved,
+    /** A stored-agent lookup is still running, even after the session list settled. */
+    pinnedLookupPending,
+    /** Where each stored id stands; see {@link PinnedAgentStatus}. */
+    pinnedAgentStatus,
   };
 }

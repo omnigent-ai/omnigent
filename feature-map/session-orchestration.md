@@ -1,7 +1,8 @@
 # Session orchestration
 
-An agent in a session that is private or shared read-only can send work to
-another session owned by the same user, then read its status/history. It can also create private sibling
+An agent in a session the user owns, shared or not, can send work to
+another session the user owns or has a direct grant to edit. Reads of status/history
+keep their existing access checks. The agent can also create private sibling
 workers grouped in the left sidebar on its host or a new managed sandbox by
 default. Set `OMNIGENT_FEATURES=-sibling_sessions` for standalone workers instead.
 Peer messaging is enabled
@@ -10,8 +11,17 @@ MCP independent creation.
 
 ## Sub-features
 
-- `message`: sender without edit-level sharing, same owner and workspace; shared destinations are
-  allowed and their readers see the message. Normal queue/steering applies.
+- `self-compact`: an agent requests compaction of its own session with
+  `sys_session_compact()`. It queues until the current turn ends, combines
+  duplicate pending requests, and refuses unsupported harnesses. Stop, Clear,
+  deletion, or terminal exit cancels pending compaction. A pending request
+  has no time limit and does not survive a runner restart.
+- `message`: the sender is one of the caller's own sessions, shared at any
+  level or not; the destination is the
+  caller's own session or one they hold edit-level access to — a direct grant
+  on the destination's root, inherited by its children and held on a side chat
+  itself, while public grants do not count. Shared destinations are allowed
+  and their readers see the message. Normal queue/steering applies.
 - `sender-attribution`: a delivered message starts with `[Message from session <id>]`.
   The destination's Chat drops that line from the user bubble and shows "From
   @<sender>" as a session pill that opens the sender; the agent still receives
@@ -83,18 +93,22 @@ MCP independent creation.
   modes that skip approval are refused, and on a server that doesn't advertise
   `session_create_permission_modes` the tool refuses the call before creating anything.
   Without one, an independent session that runs its creator's harness, Claude
-  Code or Codex, starts in the mode the creator is in, so a workflow run's
+  Code, Codex or Genie, starts in the mode the creator is in, so a workflow run's
   nested agents work as unattended as the run; a mode that skips approval comes
   only from the creator's launch settings and carries over only onto its own
-  host. An automation that sets a mode gives it to its run's workers first (see
+  host. Genie's Full Access never carries over: a Genie session an agent starts
+  asks unless its creator's mode does. An automation that sets a mode gives it to its run's workers first (see
   `scheduled`), and a worker whose agent sets a mode keeps it. Coverage:
   `tests/e2e/test_nested_agent_permission_mode_e2e.py`.
   A child (`parent_session_id`, also one created by `POST /v1/sessions`) of a
-  Claude Code parent starts in the parent's current mode, mapped to its own harness
-  (Claude Code Auto → Codex Approve for me), unless its agent spec or an automation
-  sets a mode. Approval-skipping, plan and default parent modes aren't passed on,
-  and Claude Code flags after `--` are prompt text, not options. A child of a Codex
-  or other parent keeps its agent's default.
+  Claude Code or Codex parent, or of a Genie parent in a mode that asks, starts in
+  the parent's mode, mapped to its own harness (Claude Code Auto ↔ Codex Approve
+  for me), unless its agent spec or an automation sets a mode. Approval-skipping,
+  plan, read-only and default parent modes aren't passed on, and flags after `--`
+  are prompt text, not options. A Codex parent's reported preset counts only while
+  its launch settings agree, but can remain stale after an unrecognized runtime
+  permission change. A child of another parent keeps its agent's default, except
+  a Genie child, which asks for approval.
   A `config_path` child gets the same, except an undeclared Codex or Cursor child
   keeps its headless full-bypass default. A named sub-agent (`sub_agent_name`) keeps
   the launch settings its sub-spec declares.
@@ -110,7 +124,9 @@ MCP independent creation.
   sibling stays in its creator's project, and an unavailable source project is
   rejected before creation; a different requested project makes a standalone
   session in that project. Without a requested project, a standalone session is
-  filed in its creator's project, if that project still exists. A `project_name`
+  filed in its creator's project, if that project still exists. A session an
+  automation's run creates uses the automation's current project instead, and is
+  standalone when that differs from its creator's. A `project_name`
   argument files the session in the owner's project with that name instead,
   created if missing. On an older server that has `sibling_sessions` on and no
   `sibling_other_project_standalone` in `/v1/info`, the tool refuses
@@ -129,13 +145,13 @@ MCP independent creation.
   relaunches retain the prior host so restricted sessions can retry. Any available host is the
   behavior-preserving default. For a standalone session in another project, the policy
   applies only at creation; later host launches and runner reassignment do not check it.
-- `sharing`: sharing the sender with edit (or higher) access, including public
-  edit, blocks subsequent sends and independent creates. Read-only grants,
-  including public read and default-public sessions, do not: viewers cannot add
-  input, so they cannot steer the owner's other sessions through the sender.
-  Side chats and their children also inherit restrictions from the source chain.
-  Accepted work, including tasks saved while a worker starts, continues.
-  Downgrading or revoking every edit grant restores eligibility.
+- `sharing`: sharing the sender at any level, including edit and public edit,
+  does not block sends, independent creates or the organizing tools. Anyone who
+  can edit the sender can already steer it, and through it the owner's other
+  sessions. Tools that reach the owner's private data (memory, spaces,
+  workflows, Slack forwarding and the browser) still refuse a calling session
+  shared with edit or comment access. Side chats and their children are
+  checked through their source chain.
 - `scheduled`: scheduled runs, their forks and children use the new sends and
   independent creates like any private session their owner owns, so an
   automation can message the owner's other sessions or start workers. The
@@ -149,10 +165,9 @@ MCP independent creation.
   `tests/server/integration/test_session_orchestration.py::test_launches_from_a_run_tree_are_shared_with_the_automation_grantees`
   and `tests/server/scheduled/test_run_sharing.py`.
 - `projects`: `sys_project_list` pages the owner's projects oldest first and
-  their own sessions with each one's project, marking the calling session; a
-  legacy label folder shows only as a session's project. It also forwards the
-  sidebar's search (titles and transcripts), its pinned filter and its
-  include-archived toggle, and marks pinned and archived rows.
+  their own sessions with each one's project, marking the calling session. It
+  also forwards the sidebar's search (titles and transcripts), its pinned
+  filter and its include-archived toggle, and marks pinned and archived rows.
   `sys_session_update` files one of those sessions into a project by name,
   creating a missing project only once the session can move, or unfiles it
   with `""`, through the sidebar's move request; it also renames, pins or
@@ -170,11 +185,9 @@ MCP independent creation.
   that server's memory, so a server restart during it leaves the runner up
   until its idle timeout. An archive cannot also file the session into a project that
   does not exist yet, so a refused archive never leaves a new empty project. `sys_project_update` renames a project or sets or clears
-  its emoji icon, keeping its other stored defaults; like the sidebar's
-  rename it re-files sessions that still belong through the legacy label,
-  promotes a label-only folder to a project row, and reports any session it
-  could not move. Agents cannot delete projects: the sessions list hides side
-  chats, so only the server could tell that a project is empty, and it has no
+  its emoji icon, keeping its other stored defaults. Only projects with a
+  project row can be updated; membership follows `project_id`. Agents cannot
+  delete projects: the sessions list hides side chats, so only the server could tell that a project is empty, and it has no
   check for that yet. Sub-agents follow their parent and a
   family follows its representative for filing; each refusal names the
   session to update instead. `archived: true` is the one change that applies
@@ -182,8 +195,8 @@ MCP independent creation.
   tree or the caller's own on its runner (the server never stops an
   ancestor's runner; servers must advertise `session_archive_runner_checks`
   for sub-agent archives), and closes it like `sys_session_close` so its parent
-  can reuse the name. A sub-agent cannot archive itself. An edit-shared caller cannot change a project or
-  create or rename one, or rename, pin or archive a session, while
+  can reuse the name. A sub-agent cannot archive itself. Sharing the calling
+  session, even with edit access, does not block these writes, and
   listing stays an ordinary owner read. A session shared with the caller
   but owned by someone else is refused, even when it is already in the target
   project. Project-only updates refuse to run against a server that does not
@@ -192,12 +205,14 @@ MCP independent creation.
   drops all three tools. Covered by
   `tests/server/integration/test_session_orchestration_projects.py::test_project_tools_list_and_file_running_sessions`,
   `::test_organizing_tools_rename_pin_archive_and_manage_projects`,
-  `::test_organizing_tools_refuse_a_source_shared_with_edit_access`,
+  `::test_organizing_tools_allow_a_source_shared_with_edit_access`,
+  `::test_project_update_allows_a_source_shared_with_edit_access`,
   `::test_a_child_cannot_archive_its_parent`,
   `::test_the_tool_archives_sub_agents_in_any_of_the_owners_trees`
   and the browser journeys in
   `tests/e2e_ui/sessions/test_agent_files_sessions_into_projects.py`.
-- `refusal`: disabled orchestration, another owner, edit-shared sender or wrong runner binding
+- `refusal`: disabled orchestration, a destination the caller neither owns
+  nor can edit, a sender the caller does not own or a wrong runner binding
   refuses the operation. Unsupported servers reject independent creation without
   falling back to ordinary creation. Timeouts, 408/429/5xx responses and invalid
   acknowledgements are uncertain and must not auto-retry. After uncertain
@@ -205,16 +220,41 @@ MCP independent creation.
 
 ## How to get to it (user POV)
 
+- `parent-questions`: with the live default-off `child_questions_to_parent` flag,
+  Claude SDK, Claude native and Codex native children send `child_question` to
+  their direct parent for 60 seconds. The parent uses `sys_session_answer_question`
+  to answer or pass up; expiry, interrupted delivery and unsupported peers keep
+  the original human card available.
+
+- Ask an agent in Chat or its native terminal to save its working state, call
+  `sys_session_compact` directly, and finish its turn. The tool takes no arguments
+  and cannot target another session. The existing compaction indicator appears
+  when the harness starts compacting; a queued tool result is only acceptance.
+
 - As an admin on desktop or mobile web, open Settings → Sharing → Agent
   messaging, or `/settings/sharing`, and toggle **Message other sessions**.
 - In an SDK session's Chat, ask the agent to send a task using
   `sys_session_message`, then inspect the destination's history. Its new user
   bubble shows "From @<sender>"; click the pill to open the sender. The sender's
   Chat shows the send as "To @<destination>"; click the row to read the text.
+- An associated private Factory Slack manager sends through `lead` or
+  `orchestrator`. The server checks its association and resolves the project's
+  live router on each delivery. Concrete session IDs are refused for associated
+  managers, including the router's ID. Other sessions keep the existing
+  unsupported-target result for these aliases. A starting or unavailable router
+  refuses the forward for retry on a later poll, and a forward is never saved
+  behind a router's startup. With the forwarded turn cap switch on, a forward
+  to a running router is saved in its input queue with an Editor cap and
+  delivered in order. The manager's association is checked when the forward is
+  accepted, not again when the saved forward is delivered.
 - In a native session's Chat or agent terminal, ask for the same operation;
   the native MCP relay supplies the tools.
 - In a session with creation tools enabled, ask for a worker with
   `sys_session_create` and `placement="same_host"` or `placement="managed"`.
+  From a session an automation set policies on (`automation_policies`), the
+  worker's **Policies** list shows the automation's policies before its first
+  turn; if they cannot be set, or the feature is off, the tool reports that the
+  session was not started.
   Pass `sandbox_provider`, `sandbox_profile_id`, and `sandbox_profile_revision`
   to choose an authorized profile/revision from the
   [provider catalog](../docs/extending/provider_profiles.md).
@@ -232,8 +272,7 @@ MCP independent creation.
   and Antigravity sessions reach the same three tools through their relay
   allowlists, which approve them without an in-terminal prompt.
 - Use the existing Share dialog to share the sender or receiver, then repeat.
-  A read-only share of the sender keeps both tools working; an edit share
-  refuses them.
+  Sharing the sender, read-only or with edit access, keeps both tools working.
 - As an admin, open Settings → Admin → General and change **Nested agent destinations**.
   Open **Add nested agent** from a session and inspect its host picker, then try the
   same disallowed destination through the API or MCP.
@@ -278,7 +317,7 @@ explicit agent, workspace or git selection. `sys_session_link_pr` takes
 `url`, optional `session_id` (defaults to this session), and `action` (`attach`
 or `remove`, default `attach`). It uses the target session's host and requires
 the owner grant on the target's root session (the host's account is its owner's)
-and an authorized private or read-only-shared source. The
+and a calling session the caller owns, shared or not. The
 host or runner must be online and able to read the PR. An uncertain response
 requires checking the session before retrying.
 
@@ -301,10 +340,26 @@ updates. Coverage is in `tests/runner/test_session_orchestration.py`,
 
 Preconditions: use an isolated test server with default settings for nested
 creation and peer messaging; set `OMNIGENT_FEATURES=-sibling_sessions` for standalone creation.
-Own both sessions. Same-host creation requires a connected
+Own the sending session. For peer messaging, own the destination or have a direct
+edit grant on it or its root. Same-host creation requires a connected
 owned host/workspace. Managed creation requires a launch-capable provider in the
 server's sandbox configuration (for example, Modal or Daytona). Other deployments
 can supply their own provider through the existing launcher interface.
+
+- `self-compact` component coverage: `uv run --no-sync pytest
+  tests/runner/test_session_compact_dispatch.py
+  tests/runner/test_app_sessions_native_events_options.py -k 'compact' --reruns 0`.
+  These non-browser checks cover self-only dispatch, native turn settlement,
+  SDK continuation, duplicate requests, unsupported harnesses, and teardown.
+- `self-compact` process coverage: `uv run --no-sync pytest
+  tests/e2e/test_claude_native_auto_compact_e2e.py -k self_compaction --reruns 0`
+  runs real Claude SDK and native Claude processes against a local Messages
+  provider. `uv run --no-sync pytest tests/e2e/test_codex_self_compaction_e2e.py
+  --reruns 0` covers native Codex against a local Responses provider, requiring
+  isolated system configuration. They verify queued MCP acknowledgements,
+  duplicate coalescing, deferred compaction, and a usable next-turn summary.
+  The Claude cases also check input before and during compaction, exactly-once
+  delivery, and interrupting a queued compaction before continuing the session.
 
 For `created-by`, extend the creation journey below: open the worker and verify
 its header has no "Created by" label, and that its sidebar card names the manager
@@ -319,13 +374,13 @@ omission is covered by `web/src/shell/AppShell.test.tsx`.
 tests/e2e/test_private_session_orchestration.py --reruns 0` uses real local
   host, server, SDK and Codex processes with a scripted model. It submits chat
   requests over HTTP and checks send, history reads, same-host creation, and
-  sharing refusal. It also checks that unconfigured managed creation gives a clear
+  a send from a manager shared with edit access. It also checks that unconfigured managed creation gives a clear
   refusal without creating a session. Codex and tmux are required for the native row.
   Both harnesses also exercise a server restart with the explicit kill switch:
   existing runners remain opted in, but their subsequent peer sends and independent
   creates are refused without writes; session-info reads still work.
   It also fires an owner-created schedule through the real server/host and checks
-  that the resulting worker cannot message a peer or create an independent worker.
+  that the run messages the owner's worker and starts one worker of its own.
 - Component integration: `uv run --no-sync pytest
 tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   authenticated routes, ownership stores, refusal matrix and managed request /
@@ -337,17 +392,18 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   ingress. Same-host creation covers root/child managers, inherited host routing,
   legacy keyless routing and refusal before writes on the wrong replica. A tunnel
   loss after workspace validation leaves one discoverable worker and reports
-  uncertainty without retrying creation. Queue tests check refusal before saving
-  and replay after sharing. Scheduled-origin tests cover sends and
+  uncertainty without retrying creation. Queue tests check that a send refused
+  during startup admission saves nothing, and that a saved task replays once
+  after messaging is turned off. Scheduled-origin tests cover sends and
   creates from a scheduled run, its full fork after schedule-history deletion,
   and its children. Off/on/off request-scoped flag changes verify that MCP and
   the orchestration endpoint create private standalone roots when nesting is off
   and siblings when on; explicit sibling requests still refuse while off.
 - Browser/terminal manual check: send a distinctive task to a second session;
   open its Chat and confirm the source label and result. Ask the manager to
-  read it. Share the manager read-only and repeat: the task must still arrive.
-  Share it with edit access and repeat: the tool must report refusal and the
-  destination must contain no new task. API runs do not prove these UI actions.
+  read it. Share the manager read-only and repeat, then with edit access and
+  repeat: the task must still arrive each time. API runs do not prove these UI
+  actions.
   Append `-session_orchestration` to the isolated server's feature settings and
   restart it, then repeat from a private manager: expect a disabled error, no new
   task and no independent worker. Read history/info to confirm reads still work.
@@ -399,10 +455,8 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   Even the most permissive setting offers only the clicked session's existing
   managed host; another family's managed host remains unavailable.
 - Project moves skip the source check in no-auth and single-user local mode,
-  where nobody else can hold an edit grant. A move only ever applies to the
+  where every session belongs to the same user. A move only ever applies to the
   owner's own sessions; the PATCH remains owner-gated per session and family member.
-- A receiver shared with edit access can continue working but cannot message
-  back while shared that way. A read-only share does not stop it.
 - Privacy checks govern these tools. They do not confine arbitrary code holding
   owner credentials or sanitize shared content the manager reads.
 - The source token authenticates its runner, not an exact session within that
@@ -410,16 +464,17 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   session on the same runner can be named as the source. Stable-ID runner pools
   using allow-listed tunnel tokens are unsupported;
   this gate requires token-derived runner IDs and refuses other bindings.
-- Side chats must have no edit-level grants and an owned, available source chain
-  with none either to send work or create independent workers. Nested side chats
-  and their children inherit this restriction. Missing or cyclic source chains are
-  refused. Ordinary reads and incoming work remain available; removing the edit
-  grants restores eligibility without erasing copied history.
-- Read-only viewers of a manager see its transcript, including orchestration
+- Side chats send work and create independent workers only through an owned,
+  available source chain; nested side chats and their children follow the same
+  chain. A missing, cyclic or unavailable source, or one owned by someone else,
+  is refused. Sharing the side chat or its source does not block it. Ordinary
+  reads and incoming work remain available.
+- Anyone the manager is shared with sees its transcript, including orchestration
   tool calls, worker session IDs and history it reads from the owner's other
   sessions. Owner-authorized reads already reach shared transcripts, so this
-  adds no new disclosure path; workers still start private. The check uses stored
-  grant levels, so a public grant capped below its stored level still refuses.
+  adds no new disclosure path; workers still start private. The owner-private
+  check uses stored grant levels, so a public grant capped below its stored level
+  still refuses there.
 - Peer messages carry only task text and owner attribution. They do not forward
   per-event model/tool overrides or a caller-supplied delivery ID.
   The textual source prefix is a display hint, not an authorization credential
@@ -427,10 +482,10 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   V1 deliberately keeps this advisory text instead of adding structured provenance.
 - Admission is the final source check before delivery or saving a startup task.
   A queued result means acceptance, not execution; destination policy may still
-  deny the task during startup replay. Successfully queued tasks can finish after
-  the sender is shared with edit access; replay retains
+  deny the task during startup replay. A saved task still replays after
+  messaging is turned off; replay retains
   normal destination permissions and policy checks. The check and subsequent
-  dispatch/save are not one atomic transaction. Unsharing does not erase history.
+  dispatch/save are not one atomic transaction.
 - For peer messages, an explicit wrong-replica refusal permits a bounded re-address.
   A failed or hostless lookup permits one legacy keyless delivery attempt.
   Only its final outcome determines delivery; uncertainty on
@@ -449,7 +504,8 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   it is disabled. Peer messaging has no additional per-agent opt-in; creation
   retains its existing `spawn` advertisement gate. Deploy the sibling-session
   schema before the application; peer messaging needs no schema migration.
-  V1 treats eligible private agents as delegates across the owner's sessions.
+  V1 treats the owner's agents as delegates across the owner's sessions, so
+  anyone who can edit a sending session can steer the others through it.
   Unlike sharing, messaging does not grant another user access, but untrusted
   content can still influence an agent to steer other owned sessions. Enabling
   the flag accepts that broader trust; hiding a tool is not authorization.

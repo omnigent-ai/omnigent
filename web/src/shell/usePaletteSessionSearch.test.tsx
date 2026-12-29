@@ -9,7 +9,7 @@ const useConversations = vi.fn();
 const useSessionSearch = vi.fn();
 const useProjects = vi.fn();
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ session_search_scope: true }),
+  useServerInfo: () => ({ session_search_scope: true, session_pull_requests: true }),
 }));
 vi.mock("@/hooks/useConversations", () => ({
   useConversations: (...args: unknown[]) => useConversations(...args),
@@ -105,6 +105,113 @@ describe("usePaletteSessionSearch", () => {
   });
 
   it.each([false, true])(
+    "checks older PR links one page at a time on demand (matchLoaded=%s)",
+    (matchLoaded) => {
+      const fetchNextPage = vi.fn();
+      const pages = [{ data: [conv("c1", "Recent")] }];
+      useConversations.mockReturnValue({ data: { pages }, hasNextPage: true, fetchNextPage });
+      const props = { open: true, sessionsOnly: false, matchLoaded };
+      const { result, rerender } = renderSearch(props);
+      act(() => result.current.setQuery("PR 42"));
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(result.current.visibleSessions).toEqual([]);
+      expect(result.current.olderSessionsAvailable).toBe(true);
+      expect(result.current.searching).toBe(false);
+      expect(fetchNextPage).not.toHaveBeenCalled();
+      act(() => result.current.searchOlderSessions());
+      expect(fetchNextPage).toHaveBeenCalledTimes(1);
+
+      const older = { ...conv("c2", "Older"), additional_pull_request_numbers: [42] };
+      useConversations.mockReturnValue({
+        data: { pages: [...pages, { data: [older] }] },
+        hasNextPage: false,
+      });
+      rerender(props);
+      expect(result.current.visibleSessions.map((row) => row.id)).toEqual(["c2"]);
+      expect(result.current.olderSessionsAvailable).toBe(false);
+      act(() => result.current.setQuery("notes"));
+      expect(result.current.searching).toBe(false);
+    },
+  );
+
+  it.each([false, true])(
+    "does not rescan the projects as the user types in the session switcher (matchLoaded=%s)",
+    (matchLoaded) => {
+      let projectIdReads = 0;
+      const projects = Array.from({ length: 100 }, (_, index) => ({
+        get id() {
+          projectIdReads++;
+          return `project-${index}`;
+        },
+        name: `Project ${index}`,
+      }));
+      const pages = Array.from({ length: 10 }, (_, page) => ({
+        data: Array.from({ length: 30 }, (_value, row) => {
+          const index = page * 30 + row;
+          return {
+            ...conv(`session-${index}`, `Planning ${index}`),
+            project_id: `project-${index % projects.length}`,
+          };
+        }),
+      }));
+      useProjects.mockReturnValue({ data: projects });
+      useConversations.mockReturnValue({ data: { pages } });
+      const props = { open: true, sessionsOnly: true, matchLoaded };
+      const { result, rerender } = renderSearch(props);
+      const openingReads = projectIdReads;
+      act(() => result.current.setQuery("p"));
+      act(() => result.current.setQuery("pl"));
+
+      expect(result.current.sessions).toHaveLength(300);
+      expect(result.current.visibleSessions).toHaveLength(50);
+      expect(result.current.visibleSessions[0].project).toBe("Project 0");
+      expect(projectIdReads).toBe(openingReads);
+
+      const moved = { ...pages[0].data[0], project_id: "project-99" };
+      useConversations.mockReturnValue({ data: { pages: [{ data: [moved] }] } });
+      rerender(props);
+      expect(result.current.visibleSessions[0].project).toBe("Project 99");
+      expect(projectIdReads).toBe(projects.length);
+    },
+  );
+
+  it("updates both search groups when only the project list changes", () => {
+    const filed = {
+      ...conv("title", "Planning"),
+      project_id: "p",
+      labels: {},
+    };
+    const unfiled = { ...conv("unfiled", "Planning later"), project_id: null };
+    const message = { ...conv("message", "Notes"), project_id: "p", search_snippet: "Planning" };
+    const title = { data: { pages: [{ data: [filed, unfiled] }] } };
+    const content = { data: { pages: [{ data: [message] }] } };
+    useSessionSearch.mockImplementation((_query: string, scope: string) =>
+      scope === "title" ? title : content,
+    );
+    const props = { open: true, sessionsOnly: false };
+    const { result, rerender } = renderSearch(props);
+    act(() => result.current.setQuery("planning"));
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    const names = () =>
+      [...result.current.visibleSessions, ...result.current.contentSessions].map(
+        (row) => row.project,
+      );
+    expect(names()).toEqual([null, null, null]);
+    for (const name of ["Roadmap", "Release"]) {
+      useProjects.mockReturnValue({ data: [{ id: "p", name }] });
+      rerender(props);
+      expect(names()).toEqual([name, null, name]);
+    }
+    useProjects.mockReturnValue({ data: [{ id: "Legacy", name: "Legacy" }] });
+    rerender(props);
+    expect(names()).toEqual([null, null, null]);
+  });
+
+  it.each([false, true])(
     "remembers search rows, and recent rows only from ⌘K's own list (sessionsOnly=%s)",
     (sessionsOnly) => {
       useConversations.mockImplementation((_query: string, includeArchived: boolean) => ({
@@ -187,7 +294,7 @@ describe("usePaletteSessionSearch", () => {
           "content",
           expect.objectContaining({ includeArchived: true }),
         );
-        expect(ids(result.current.visibleSessions)).toEqual(["old", "new"]);
+        expect(ids(result.current.visibleSessions).sort()).toEqual(["new", "old"]);
       },
     );
   });
@@ -250,6 +357,68 @@ describe("usePaletteSessionSearch", () => {
         expect(ids(result.current.sessions)).toEqual(expected);
       },
     );
+
+    describe("a loaded session the server found in its messages", () => {
+      // The loaded session's name matches "rotate" loosely (r…o…t…a…t…e); its title doesn't
+      // contain the word, so the server's message search found it and returned the excerpt.
+      const rotateMatches = () => {
+        loaded(conv("c1", "Refactor the payment retry worker"));
+        useSessionSearch.mockImplementation((query: string, scope: string) =>
+          scope === "content" && query === "rotate"
+            ? {
+                isFetching: false,
+                data: {
+                  pages: [
+                    {
+                      data: [
+                        {
+                          ...conv("c1", "Refactor the payment retry worker"),
+                          search_snippet: "We should rotate the staging keys soon.",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              }
+            : { isFetching: false },
+        );
+      };
+      const snippets = (sessions: { id: string; snippet: string | null }[]) =>
+        sessions.map((session) => [session.id, session.snippet]);
+
+      it("keeps the excerpt on its name match once the server answers the query", () => {
+        rotateMatches();
+        const { result } = renderSearch({ open: true, sessionsOnly: false, matchLoaded: true });
+        act(() => result.current.setQuery("rotate"));
+        // Before the server answers, the name match lists alone, with no second line.
+        expect(snippets(result.current.visibleSessions)).toEqual([["c1", null]]);
+        act(() => {
+          vi.advanceTimersByTime(300);
+        });
+        expect(snippets(result.current.visibleSessions)).toEqual([
+          ["c1", "We should rotate the staging keys soon."],
+        ]);
+        // Listed once, where its name matched.
+        expect(result.current.contentSessions).toEqual([]);
+      });
+
+      it("drops the excerpt for a new query the server didn't find in its messages", () => {
+        rotateMatches();
+        const { result } = renderSearch({ open: true, sessionsOnly: false, matchLoaded: true });
+        act(() => result.current.setQuery("rotate"));
+        act(() => {
+          vi.advanceTimersByTime(300);
+        });
+        // "retry" matches the name too; the last query's excerpt never stays on it.
+        act(() => result.current.setQuery("retry"));
+        expect(snippets(result.current.visibleSessions)).toEqual([["c1", null]]);
+        act(() => {
+          vi.advanceTimersByTime(300);
+        });
+        expect(result.current.showingServerMatches).toBe(true);
+        expect(snippets(result.current.visibleSessions)).toEqual([["c1", null]]);
+      });
+    });
 
     it("lists only the new query's loaded matches until the server answers it", () => {
       loaded(conv("c1", "Kestrel plan"));

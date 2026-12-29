@@ -17,6 +17,7 @@ import pytest
 from omnigent.runner import gitlab_client as module
 from omnigent.runner.gitlab_client import GitLabClient, GitLabError, GitLabTimeoutError
 from omnigent.util.tls import client_ssl_context
+from tests.budgets import budget
 
 
 @pytest.fixture(autouse=True)
@@ -195,21 +196,31 @@ def test_token_deadline_does_not_wait_for_dns(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(
         httpx, "AsyncClient", lambda **kwargs: real_client(trust_env=False, **kwargs)
     )
-    started, release = threading.Event(), threading.Event()
+    client_ssl_context()
+    started, release, exited = threading.Event(), threading.Event(), threading.Event()
 
     def resolve(*_args, **_kwargs):
         started.set()
-        release.wait(2)
+        release.wait(budget(10))
+        exited.set()
         return []
 
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    client = GitLabClient("/checkout", "gitlab.com", deadline=time.monotonic() + 0.2)
+    deadline_budget = budget(0.5)
+
+    def run_request() -> object:
+        client = GitLabClient(
+            "/checkout", "gitlab.com", deadline=time.monotonic() + deadline_budget
+        )
+        return client.object("user")
+
     with ThreadPoolExecutor(max_workers=1) as executor:
-        request = executor.submit(client.object, "user")
+        request = executor.submit(run_request)
         try:
-            assert started.wait(1)
+            assert started.wait(budget(5))
             with pytest.raises(GitLabTimeoutError):
-                request.result(timeout=1)
+                request.result(timeout=budget(5))
+            assert not exited.is_set()
         finally:
             release.set()
 

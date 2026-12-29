@@ -9,6 +9,7 @@ host and which credential every request carries.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -114,6 +115,17 @@ def _api(launcher: DatabricksSandboxLauncher) -> _FakeApiClient:
 
 def test_launcher_always_needs_the_owners_databricks_credential() -> None:
     assert DatabricksSandboxLauncher().owner_credential_provider == "databricks"
+
+
+def test_put_preserves_owner_refusal_and_never_uses_server_auth(tmp_path: Path) -> None:
+    local_file = tmp_path / "wheels.tgz"
+    local_file.write_bytes(b"payload")
+    launcher, _ = _owner_launcher(None)
+
+    with pytest.raises(OwnerCredentialMissingError, match="Connect Databricks"):
+        launcher.put("sb-1", local_file, "/tmp/wheels.tgz")
+
+    assert _FakeConfig.built == []
 
 
 def test_every_call_runs_on_the_owner_workspace_with_the_owner_token() -> None:

@@ -6,7 +6,9 @@ import ast
 import base64
 import contextlib
 import errno
+import hashlib
 import importlib.util
+import ipaddress
 import json
 import logging
 import os
@@ -14,20 +16,22 @@ import re
 import shlex
 import shutil
 import site
+import socket
 import stat
 import subprocess
 import sys
 import sysconfig
 import tempfile
+import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from importlib.machinery import all_suffixes
 from pathlib import Path
 from typing import ClassVar, Protocol, cast
 
-from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
+from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS, strip_runner_auth_secrets
 from omnigent.util.json_types import JsonValue
 
 from .agent_env import DESKTOP_SESSION_ENV_VARS
@@ -37,6 +41,7 @@ from .datamodel import (
     GitSshBinding,
     OSEnvSandboxSpec,
     OSEnvSpec,
+    TcpEgressLoopbackBinding,
     TcpEgressRoute,
 )
 
@@ -69,6 +74,9 @@ HOST_SANDBOX_BACKEND_ENV = "OMNIGENT_HOST_SANDBOX_BACKEND"
 # work ``activate_sandbox`` does. ``none`` is a no-op backend so it
 # doesn't need a wrap.
 _SPAWN_WRAP_BACKENDS = frozenset({"linux_bwrap", "darwin_seatbelt"})
+# Top-level workspace dot-entries the masking backends expose when a spec
+# leaves ``cwd_allow_hidden`` unset, so a ``.venv`` project works as is.
+DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
 _IMPORT_SUFFIXES = tuple(all_suffixes())
 
 _EDITABLE_PTH_IMPORT = re.compile(r"import (__editable__[A-Za-z0-9_]+_finder); \1\.install\(\)\Z")
@@ -330,6 +338,44 @@ def _json_string_list(values: Sequence[object]) -> list[JsonValue]:
     return cast(list[JsonValue], [str(value) for value in values])
 
 
+def _parse_tcp_egress_loopback_bindings(raw: object) -> list[TcpEgressLoopbackBinding] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("Invalid tcp_egress_loopback_bindings")
+    bindings: list[TcpEgressLoopbackBinding] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid tcp_egress_loopback_bindings entry")
+        name = item.get("name")
+        host = item.get("host")
+        loopback_ip = item.get("loopback_ip")
+        port = item.get("port")
+        if (
+            not isinstance(name, str)
+            or not name
+            or len(name) > 64
+            or "\0" in name
+            or not isinstance(host, str)
+            or not host
+            or "\0" in host
+            or not isinstance(loopback_ip, str)
+            or type(port) is not int
+            or not 1 <= port <= 65535
+        ):
+            raise ValueError("Invalid tcp_egress_loopback_bindings entry")
+        try:
+            parsed_ip = ipaddress.IPv4Address(loopback_ip)
+        except ValueError as exc:
+            raise ValueError("Invalid tcp_egress_loopback_bindings loopback_ip") from exc
+        if not parsed_ip.is_loopback:
+            raise ValueError("tcp_egress_loopback_bindings must use a loopback IPv4 address")
+        bindings.append(
+            TcpEgressLoopbackBinding(name=name, host=host, loopback_ip=str(parsed_ip), port=port)
+        )
+    return bindings
+
+
 @dataclass
 class SandboxPolicy:
     """
@@ -426,6 +472,12 @@ class SandboxPolicy:
         scanning them is both pointless and harmful (masking
         ``.egress.sock`` breaks the egress relay). ``None`` is treated
         identically to an empty list.
+    :param read_only_paths: Existing paths re-bound read-only over the write
+        grants, so a writable directory can still hold entries a sandboxed
+        process must not change. The bwrap backend binds them ``--ro-bind``
+        after the write grants; the seatbelt backend denies writes to them
+        after the write-grant allows. Set with :func:`with_read_only_paths`.
+        ``None`` is treated identically to an empty list.
 
     Historical note: a previous revision carried an
     ``egress_auth_token`` field shared between the parent (embedded
@@ -458,6 +510,9 @@ class SandboxPolicy:
     egress_socket_path: str | None = None
     git_ssh_socket_path: str | None = None
     tcp_egress_socket_path: str | None = None
+    # Linux-only parent-owned /etc/hosts overlay and per-host loopback listeners.
+    tcp_egress_hosts_path: str | None = None
+    tcp_egress_loopback_bindings: list[TcpEgressLoopbackBinding] | None = None
     deny_unix_socket_paths: list[Path] | None = None
     credential_source_paths: list[Path] | None = None
     # Parent-side only: the resolved credential-proxy policy. Read in
@@ -472,6 +527,10 @@ class SandboxPolicy:
     # Framework scratch roots must survive launcher serialization without
     # masking their private runtime files, including the egress socket.
     mask_scan_skip_roots: list[Path] | None = None
+    # Existing paths re-bound read-only over the write grants, so a
+    # writable directory can still hold entries the helper must not change.
+    read_only_paths: list[Path] | None = None
+    docker_build: bool = False
 
     def to_jsonable(self) -> dict[str, JsonValue]:
         result: dict[str, JsonValue] = {
@@ -515,6 +574,23 @@ class SandboxPolicy:
             "egress_socket_path": self.egress_socket_path,
             "git_ssh_socket_path": self.git_ssh_socket_path,
             "tcp_egress_socket_path": self.tcp_egress_socket_path,
+            "tcp_egress_hosts_path": self.tcp_egress_hosts_path,
+            "tcp_egress_loopback_bindings": (
+                cast(
+                    list[JsonValue],
+                    [
+                        {
+                            "name": binding.name,
+                            "host": binding.host,
+                            "loopback_ip": binding.loopback_ip,
+                            "port": binding.port,
+                        }
+                        for binding in self.tcp_egress_loopback_bindings
+                    ],
+                )
+                if self.tcp_egress_loopback_bindings is not None
+                else None
+            ),
             "deny_unix_socket_paths": (
                 _json_string_list(self.deny_unix_socket_paths)
                 if self.deny_unix_socket_paths is not None
@@ -526,11 +602,17 @@ class SandboxPolicy:
                 else None
             ),
             "mask_scan_skip_roots": _json_string_list(self.mask_scan_skip_roots or []),
+            "read_only_paths": _json_string_list(self.read_only_paths or []),
         }
+        if self.docker_build:
+            result["docker_build"] = True
         return result
 
     @classmethod
     def from_jsonable(cls, data: dict[str, JsonValue]) -> SandboxPolicy:
+        from .datamodel import parse_docker_build
+
+        docker_build = parse_docker_build(data.get("docker_build", False))
         read_roots_data = data.get("read_roots")
         read_roots = None
         if isinstance(read_roots_data, list):
@@ -586,6 +668,13 @@ class SandboxPolicy:
         tcp_egress_socket_path = (
             str(tcp_egress_socket_path_raw) if tcp_egress_socket_path_raw is not None else None
         )
+        tcp_egress_hosts_path_raw = data.get("tcp_egress_hosts_path")
+        tcp_egress_hosts_path = (
+            str(tcp_egress_hosts_path_raw) if tcp_egress_hosts_path_raw is not None else None
+        )
+        tcp_egress_loopback_bindings = _parse_tcp_egress_loopback_bindings(
+            data.get("tcp_egress_loopback_bindings")
+        )
         deny_unix_socket_paths_data = data.get("deny_unix_socket_paths")
         deny_unix_socket_paths: list[Path] | None = None
         if isinstance(deny_unix_socket_paths_data, list):
@@ -601,6 +690,11 @@ class SandboxPolicy:
             not isinstance(path, str) for path in mask_scan_skip_data
         ):
             raise ValueError("Invalid mask_scan_skip_roots")
+        read_only_data = data.get("read_only_paths", [])
+        if not isinstance(read_only_data, list) or any(
+            not isinstance(p, str) for p in read_only_data
+        ):
+            raise ValueError("Invalid read_only_paths")
         cow_roots = data.get("copy_on_write_roots", [])
         if not isinstance(cow_roots, list) or any(not isinstance(p, str) for p in cow_roots):
             raise ValueError("Invalid copy_on_write_roots")
@@ -615,6 +709,7 @@ class SandboxPolicy:
             copy_on_write_namespace=namespace,
             backend_type=str(data.get("backend_type", "none")),
             active=bool(data.get("active", False)),
+            docker_build=docker_build,
             read_roots=read_roots,
             write_roots=[Path(str(root)) for root in write_roots_data],
             write_files=[Path(str(path)) for path in write_files_data],
@@ -631,9 +726,12 @@ class SandboxPolicy:
             egress_socket_path=egress_socket_path,
             git_ssh_socket_path=git_ssh_socket_path,
             tcp_egress_socket_path=tcp_egress_socket_path,
+            tcp_egress_hosts_path=tcp_egress_hosts_path,
+            tcp_egress_loopback_bindings=tcp_egress_loopback_bindings,
             deny_unix_socket_paths=deny_unix_socket_paths,
             credential_source_paths=credential_source_paths,
             mask_scan_skip_roots=[Path(str(path)) for path in mask_scan_skip_data] or None,
+            read_only_paths=[Path(str(path)) for path in read_only_data] or None,
         )
 
 
@@ -1004,8 +1102,41 @@ def reject_unsupported_harness_sandbox(spec: OSEnvSpec | None, harness: str) -> 
         )
 
 
+def sandbox_hides_workspace_entry(spec: OSEnvSpec | None, name: str) -> bool:
+    """
+    Whether the effective sandbox masks a top-level workspace entry from file tools.
+
+    The masking backends hide every dot-entry whose basename the spec's
+    ``cwd_allow_hidden`` (default :data:`DEFAULT_CWD_ALLOW_HIDDEN`) omits.
+    Any explicit ``mask_paths`` count as hiding it, conservatively.
+
+    :param spec: The OS environment, or ``None`` when the runner falls back to
+        the platform-default sandbox.
+    :param name: The entry's basename, e.g. ``".omnigent"``.
+    :returns: True when sandboxed file tools cannot see the entry.
+    """
+    sandbox = (spec.sandbox if spec is not None else None) or _default_sandbox_for_platform()
+    if sandbox.type not in _SPAWN_WRAP_BACKENDS:
+        return False
+    if sandbox.mask_paths:
+        return True
+    if not name.startswith("."):
+        return False
+    allowed = (
+        sandbox.cwd_allow_hidden
+        if sandbox.cwd_allow_hidden is not None
+        else DEFAULT_CWD_ALLOW_HIDDEN
+    )
+    return "*" not in allowed and name not in allowed
+
+
 def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
     sandbox_spec = spec.sandbox or _default_sandbox_for_platform()
+    if sandbox_spec.docker_build:
+        from omnigent.sandbox.docker_build import docker_build_diagnostics, inspect_build_host
+
+        reasons = docker_build_diagnostics(inspect_build_host(sandbox_spec.type))
+        logger.warning("Docker builds are unavailable: %s", "; ".join(reasons))
     if sandbox_spec.git_ssh:
         if sandbox_spec.type not in ("linux_bwrap", "darwin_seatbelt"):
             raise ValueError("git_ssh requires linux_bwrap or darwin_seatbelt")
@@ -1055,6 +1186,7 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
         write_files = [_resolve_grant_root(cwd, root) for root in (sandbox_spec.write_files or [])]
         return SandboxPolicy(
             backend_type="none",
+            docker_build=sandbox_spec.docker_build,
             active=False,
             read_roots=read_roots,
             write_roots=write_roots,
@@ -1062,6 +1194,8 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
             allow_network=True,
         )
     policy = _get_backend(sandbox_spec.type).resolve(spec, cwd)
+    if sandbox_spec.docker_build:
+        policy.docker_build = True
     if policy.tcp_egress:
         policy = replace(policy, allow_network=False)
     if policy.credential_proxy is not None:
@@ -1071,6 +1205,21 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
                 or entry.source.refresh_interval_seconds is not None
             ):
                 protect_credential_source(entry.source, policy, cwd=cwd)
+        for mtls_entry in policy.credential_proxy.mtls:
+            if mtls_entry.cert_file is not None:
+                protect_rotating_credential_source(
+                    CredentialSourceSpec(kind="file", path=mtls_entry.cert_file),
+                    policy,
+                    cwd=cwd,
+                )
+            if mtls_entry.key_file is not None:
+                protect_rotating_credential_source(
+                    CredentialSourceSpec(kind="file", path=mtls_entry.key_file),
+                    policy,
+                    cwd=cwd,
+                )
+            if mtls_entry.ca_file is not None:
+                protect_trust_anchor_source(mtls_entry.ca_file, policy)
     if policy.git_ssh:
         for binding in policy.git_ssh:
             for path in (binding.identity_file, binding.known_hosts_file):
@@ -1084,8 +1233,31 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
     return policy
 
 
+def _assert_outside_writable_grants(path: Path, sandbox: SandboxPolicy, *, label: str) -> None:
+    """Reject *path* if it (or any ancestor) overlaps a sandbox write grant or is hard-linked."""
+    roots = tuple(root.resolve() for root in sandbox.write_roots)
+    files = tuple(allowed.resolve() for allowed in sandbox.write_files)
+    for component in (path, *path.parents):
+        for candidate in (component.absolute(), component.resolve()):
+            writable_grant = next(
+                (root for root in roots if candidate.is_relative_to(root)),
+                candidate if candidate in files else None,
+            )
+            if writable_grant is not None:
+                raise ValueError(
+                    f"{label} must stay outside sandbox-writable paths: "
+                    f"source {str(path)!r} conflicts with grant {str(writable_grant)!r}"
+                )
+    if path.exists() and not path.is_dir() and path.stat().st_nlink != 1:
+        raise ValueError(f"{label} must not be hard-linked")
+
+
 def protect_credential_source(
-    source: CredentialSourceSpec, sandbox: SandboxPolicy | None, *, cwd: Path | None = None
+    source: CredentialSourceSpec,
+    sandbox: SandboxPolicy | None,
+    *,
+    cwd: Path | None = None,
+    _resolved_read_roots: list[Path] | None = None,
 ) -> Path:
     """Validate private source placement and carry its canonical path into every launcher."""
     if sandbox is None or not sandbox.active:
@@ -1097,23 +1269,15 @@ def protect_credential_source(
     path = Path(source.path).expanduser()
     if not path.is_absolute():
         raise ValueError("refresh source must use an absolute path")
-    roots = tuple(root.resolve() for root in sandbox.write_roots)
-    files = tuple(allowed.resolve() for allowed in sandbox.write_files)
+    _assert_outside_writable_grants(path, sandbox, label="refresh source")
     read_roots = (
         *(root.resolve() for root in (sandbox.read_roots or [])),
         (cwd or Path.cwd()).resolve(),
     )
+    if _resolved_read_roots is not None:
+        _resolved_read_roots.extend(read_roots)
     for component in (path, *path.parents):
         for candidate in (component.absolute(), component.resolve()):
-            writable_grant = next(
-                (root for root in roots if candidate.is_relative_to(root)),
-                candidate if candidate in files else None,
-            )
-            if writable_grant is not None:
-                raise ValueError(
-                    "refresh source must stay outside sandbox-writable paths: "
-                    f"source {str(path)!r} conflicts with grant {str(writable_grant)!r}"
-                )
             readable_grant = next(
                 (root for root in read_roots if candidate.is_relative_to(root)), None
             )
@@ -1122,14 +1286,111 @@ def protect_credential_source(
                     "refresh source must stay outside sandbox-readable paths: "
                     f"source {str(path)!r} conflicts with grant {str(readable_grant)!r}"
                 )
-    if path.exists() and not path.is_dir() and path.stat().st_nlink != 1:
-        raise ValueError("refresh source must not be hard-linked")
     canonical = path.resolve()
     if sandbox.credential_source_paths is None:
         sandbox.credential_source_paths = []
     if canonical not in sandbox.credential_source_paths:
         sandbox.credential_source_paths.append(canonical)
     return canonical
+
+
+_BROAD_SYSTEM_ROOTS = frozenset(
+    {
+        Path("/"),
+        Path("/etc"),
+        Path("/opt"),
+        Path("/tmp"),
+        Path("/private"),
+        Path("/private/etc"),
+        Path("/private/tmp"),
+        Path("/private/var"),
+        Path("/private/var/folders"),
+        Path("/usr"),
+        Path("/var"),
+        Path("/Users"),
+        Path("/home"),
+    }
+)
+_OS_PLATFORM_SYMLINKS = frozenset({Path("/var"), Path("/tmp"), Path("/etc"), Path("/home")})
+
+
+def _find_symlink_rotation_root(path: Path) -> Path | None:
+    """Return the stable non-symlink ancestor covering a symlinked credential path, or None."""
+    parts = path.parts
+    if not parts:
+        return None
+    current = Path(parts[0])
+    symlink_parent: Path | None = None
+    for part in parts[1:]:
+        current = current / part
+        if current.is_symlink() and current not in _OS_PLATFORM_SYMLINKS:
+            symlink_parent = current.parent.resolve()
+            break
+    if symlink_parent is None:
+        return None
+    canonical_target = path.resolve()
+    return Path(os.path.commonpath([str(symlink_parent), str(canonical_target)]))
+
+
+def protect_rotating_credential_source(
+    source: CredentialSourceSpec, sandbox: SandboxPolicy | None, *, cwd: Path | None = None
+) -> tuple[Path, Path]:
+    """Protect a credential file that may rotate on disk while the sandbox is running.
+
+    For symlink-rotated paths (e.g. ``/opt/certs/current -> /opt/certs/v1``),
+    adds the dedicated non-symlink rotation directory (``/opt/certs``) to
+    :attr:`SandboxPolicy.credential_source_paths` so kernel profiles installed
+    at launch (Seatbelt) also deny future replacement files (``/opt/certs/v2``).
+    Returns ``(canonical_file, protected_boundary)``.
+    """
+    resolved_read_roots: list[Path] = []
+    canonical = protect_credential_source(
+        source, sandbox, cwd=cwd, _resolved_read_roots=resolved_read_roots
+    )
+    assert sandbox is not None and source.path is not None
+    raw_path = Path(source.path).expanduser()
+    rotation_root = _find_symlink_rotation_root(raw_path)
+    if rotation_root is None:
+        return canonical, canonical
+    broad_roots = {
+        *_BROAD_SYSTEM_ROOTS,
+        Path.home().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    }
+    if rotation_root in broad_roots:
+        raise ValueError(
+            "rotating credential symlink must live inside a dedicated directory "
+            f"outside broad system roots; got {str(rotation_root)!r}"
+        )
+    all_grants = (
+        *(root.resolve() for root in sandbox.write_roots),
+        *(allowed.resolve() for allowed in sandbox.write_files),
+        *resolved_read_roots,
+    )
+    for grant in all_grants:
+        if rotation_root.is_relative_to(grant) or grant.is_relative_to(rotation_root):
+            raise ValueError(
+                "rotating credential directory must stay outside sandbox grants: "
+                f"directory {str(rotation_root)!r} conflicts with grant {str(grant)!r}"
+            )
+    if sandbox.credential_source_paths is None:
+        sandbox.credential_source_paths = []
+    if rotation_root not in sandbox.credential_source_paths:
+        sandbox.credential_source_paths.append(rotation_root)
+    return canonical, rotation_root
+
+
+def protect_trust_anchor_source(ca_path: str, sandbox: SandboxPolicy | None) -> Path:
+    """Validate an upstream CA file stays outside sandbox-writable paths."""
+    if sandbox is None or not sandbox.active:
+        raise ValueError("mTLS CA validation requires an active sandbox policy")
+    if sandbox.backend_type not in _SPAWN_WRAP_BACKENDS:
+        raise ValueError("mTLS CA validation requires a filesystem-confined sandbox")
+    path = Path(ca_path).expanduser()
+    if not path.is_absolute():
+        raise ValueError("mTLS ca_file must use an absolute path")
+    _assert_outside_writable_grants(path, sandbox, label="mTLS ca_file")
+    return path.resolve()
 
 
 def containment_prefix(root: str | Path) -> str:
@@ -1179,8 +1440,23 @@ def contained_realpath(candidate: str, prefix: str) -> str | None:
     if not probe.endswith(os.sep):
         probe += os.sep
     if probe.startswith(prefix):
-        return probe.rstrip(os.sep) or os.sep
+        resolved = probe.rstrip(os.sep) or os.sep
+        if has_unresolved_symlink(resolved):
+            return None
+        return resolved
     return None
+
+
+def has_unresolved_symlink(path: str) -> bool:
+    """Return whether a resolved absolute path still contains a symlink."""
+    current = path
+    while True:
+        if os.path.islink(current):
+            return True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
 
 
 @dataclass(frozen=True)
@@ -1385,6 +1661,7 @@ def _clone_policy_with(
         copy_on_write_namespace=policy.copy_on_write_namespace,
         backend_type=policy.backend_type,
         active=policy.active,
+        docker_build=policy.docker_build,
         read_roots=read_roots,
         write_roots=write_roots,
         write_files=write_files,
@@ -1407,6 +1684,12 @@ def _clone_policy_with(
         egress_socket_path=policy.egress_socket_path,
         git_ssh_socket_path=policy.git_ssh_socket_path,
         tcp_egress_socket_path=policy.tcp_egress_socket_path,
+        tcp_egress_hosts_path=policy.tcp_egress_hosts_path,
+        tcp_egress_loopback_bindings=(
+            list(policy.tcp_egress_loopback_bindings)
+            if policy.tcp_egress_loopback_bindings is not None
+            else None
+        ),
         deny_unix_socket_paths=(
             list(policy.deny_unix_socket_paths)
             if policy.deny_unix_socket_paths is not None
@@ -1436,6 +1719,7 @@ def _clone_policy_with(
                 else None
             )
         ),
+        read_only_paths=list(policy.read_only_paths) if policy.read_only_paths else None,
     )
 
 
@@ -1520,6 +1804,19 @@ def with_additional_write_files(
         write_roots=list(policy.write_roots),
         write_files=write_files,
     )
+
+
+def with_read_only_paths(policy: SandboxPolicy, paths: Sequence[Path]) -> SandboxPolicy:
+    """Return a copy of *policy* that re-binds *paths* read-only over its write grants.
+
+    Only the bwrap and seatbelt backends apply them; each path should exist.
+    """
+    existing = list(policy.read_only_paths or [])
+    for path in paths:
+        resolved = path.resolve(strict=False)
+        if resolved not in existing:
+            existing.append(resolved)
+    return replace(policy, read_only_paths=existing)
 
 
 def with_spawn_env_allowlist(
@@ -1608,6 +1905,876 @@ def create_private_tmpdir() -> Path:
     return Path(tempfile.mkdtemp(prefix="omnigent-osenv-"))
 
 
+PRIVATE_HARNESS_HOME_ENV_VAR = "OMNIGENT_PRIVATE_HARNESS_HOME"
+
+
+def private_harness_home_enabled() -> bool:
+    """Whether sandboxed CLI harnesses get a private copy of their state dir.
+
+    Granting a CLI's real state dir (``~/.qwen``, ``~/.kimi-code``, Goose's
+    config and data dirs) as a write root lets steered content in the sandbox
+    rewrite the owner's host CLI config, hooks or binaries, which run unsandboxed
+    later. ``OMNIGENT_PRIVATE_HARNESS_HOME=1`` grants a private
+    directory seeded with copies of the provider and auth files instead.
+    Off by default until each harness is verified with its real CLI.
+    """
+    return os.environ.get(PRIVATE_HARNESS_HOME_ENV_VAR) == "1"
+
+
+def create_private_harness_home(owner: object) -> Path:
+    """A private directory for one harness instance, removed when *owner* is collected."""
+    # Resolved: bwrap binds write roots at their resolved path, so an unresolved home under a
+    # symlinked TMPDIR would not exist inside the jail.
+    home = create_private_tmpdir().resolve()
+    weakref.finalize(owner, shutil.rmtree, home, True)
+    return home
+
+
+def _unseedable_nested_entries(directory: str, names: list[str]) -> list[str]:
+    """The entries of a copied directory to leave out: links, special files and unreadable ones.
+
+    Links are never followed. A FIFO, socket or device, or an entry the owner cannot read,
+    is skipped with a warning, as the CLI itself only fails to load that one entry.
+    """
+    skipped: list[str] = []
+    for name in names:
+        path = os.path.join(directory, name)
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError as exc:
+            logger.warning(
+                "Skipping private harness state %s: it cannot be inspected: %s", path, exc
+            )
+            skipped.append(name)
+            continue
+        if stat.S_ISLNK(mode):
+            skipped.append(name)
+        elif stat.S_ISDIR(mode):
+            if not os.access(path, os.R_OK | os.X_OK):
+                logger.warning(
+                    "Skipping private harness state %s: the directory is not readable", path
+                )
+                skipped.append(name)
+        elif not stat.S_ISREG(mode):
+            logger.warning(
+                "Skipping private harness state %s: not a regular file or directory", path
+            )
+            skipped.append(name)
+        elif not os.access(path, os.R_OK):
+            logger.warning("Skipping private harness state %s: the file is not readable", path)
+            skipped.append(name)
+    return skipped
+
+
+def _confined_symlink_target(link: Path, source: Path, *, directory: bool) -> Path | None:
+    """The target of named link *link* if it may be seeded, else ``None``.
+
+    Anyone who can write the state dir can plant a link there, so a target is
+    seeded only if it is under the state dir: a regular file, or, for a
+    directory-typed name, a directory. Anything else (``/``, ``~/.ssh/id_rsa``,
+    a device) would widen what the jail can read.
+    """
+    target = link.resolve(strict=True)
+    state_dir = source.resolve()
+    if target == state_dir or not target.is_relative_to(state_dir):
+        allowed = False
+    elif target.is_file():
+        allowed = True
+    else:
+        allowed = directory and target.is_dir()
+    if not allowed:
+        logger.warning(
+            "Skipping private harness state %s: symlink target %s is not a regular file, "
+            "or a directory-typed entry's directory, under the harness state dir",
+            link,
+            target,
+        )
+        return None
+    return target
+
+
+class PrivateHarnessSeedError(OSError):
+    """A required auth entry of the owner's CLI state could not be copied into the private home."""
+
+
+def _seed_one(source: Path, dest: Path, name: str, *, directory: bool) -> bool:
+    """Copy one named entry; ``False`` when it is absent, refused, dangling or unreadable.
+
+    Those cases are logged and skipped, so a stale link or a file the owner cannot read
+    does not stop the start.
+
+    :raises OSError: the copy of a readable entry failed.
+    """
+    src = source / name
+    is_link = False
+    try:
+        is_link = src.is_symlink()
+        if is_link:
+            target = _confined_symlink_target(src, source, directory=directory)
+            if target is None:
+                return False
+            src = target
+        is_dir, is_file = src.is_dir(), src.is_file()
+    except (OSError, RuntimeError) as exc:
+        reason = "its link does not resolve" if is_link else "it cannot be inspected"
+        logger.warning("Skipping private harness state %s: %s: %s", source / name, reason, exc)
+        return False
+    if is_dir:
+        if not os.access(src, os.R_OK | os.X_OK):
+            logger.warning("Skipping private harness state %s: the directory is not readable", src)
+            return False
+        shutil.copytree(src, dest / name, ignore=_unseedable_nested_entries, dirs_exist_ok=True)
+        return True
+    if is_file:
+        if not os.access(src, os.R_OK):
+            logger.warning("Skipping private harness state %s: the file is not readable", src)
+            return False
+        shutil.copy2(src, dest / name)
+        return True
+    return False
+
+
+def _unsearchable_state_dir(source: Path) -> bool:
+    """Whether *source* exists but its entries cannot be looked up, as with a mode-000 dir."""
+    try:
+        return source.is_dir() and not os.access(source, os.X_OK)
+    except OSError:
+        return True
+
+
+def _seed_entries(
+    source: Path,
+    dest: Path,
+    names: Sequence[str],
+    directory_names: Sequence[str],
+    required: Sequence[str],
+) -> list[str]:
+    """Seed each named entry; the names that were copied.
+
+    A required entry whose copy fails fails the whole seed, so the CLI does not start on
+    a partial home. A required entry that is absent, dangling, refused or unreadable is
+    skipped with a warning like any other, since the CLI then reports its own missing login.
+    """
+    seeded: list[str] = []
+    for name in names:
+        try:
+            if _seed_one(source, dest, name, directory=name in directory_names):
+                seeded.append(name)
+        except (OSError, RuntimeError) as exc:
+            if name in required:
+                raise PrivateHarnessSeedError(
+                    f"Could not seed required {source / name}: {exc}"
+                ) from exc
+            logger.warning("Could not seed private harness state %s: %s", source / name, exc)
+    return seeded
+
+
+def seed_private_harness_state(
+    source: Path,
+    dest: Path,
+    names: Sequence[str],
+    directory_names: Sequence[str] = (),
+    required: Sequence[str] = (),
+) -> None:
+    """Copy the named regular files and directories of *source* into *dest*.
+
+    Copies, never links, so nothing written through *dest* reaches the owner's
+    real state dir. A named entry that is a symlink (as dotfile managers make)
+    is copied from its target only within the bounds of
+    ``_confined_symlink_target``; *directory_names* are the names whose link may
+    point at a directory. Symlinks nested inside a copied directory are skipped.
+    Missing, dangling, refused or unreadable entries, and special or unreadable entries
+    inside a copied directory, are logged and skipped; a state dir the owner cannot
+    search seeds nothing. A failed copy of a readable *required* entry raises
+    :class:`PrivateHarnessSeedError`.
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    if _unsearchable_state_dir(source):
+        logger.warning(
+            "Skipping private harness state %s: the state dir cannot be searched", source
+        )
+        seeded = []
+    else:
+        seeded = _seed_entries(source, dest, names, directory_names, required)
+    skipped = sorted(set(names) - set(seeded))
+    logger.info(
+        "Private harness home %s seeded from %s: %s; not seeded: %s",
+        dest,
+        source,
+        ", ".join(seeded) or "nothing",
+        ", ".join(skipped) or "nothing",
+    )
+
+
+def seed_private_harness_state_except(
+    source: Path, dest: Path, excluded: Sequence[str], required: Sequence[str] = ()
+) -> None:
+    """Copy every entry of *source* into *dest* except the *excluded* names.
+
+    For CLIs that keep user MCP servers, plugins, skills and trust records next to
+    their auth files: seeding a fixed list loses them, while the excluded names are
+    the ones that must stay out (binaries, session stores, logs). Copies follow the
+    same link bounds as :func:`seed_private_harness_state`. A state dir that exists
+    but cannot be listed is logged and seeded with nothing, like any other unreadable entry.
+    """
+    try:
+        names = sorted(entry.name for entry in source.iterdir() if entry.name not in excluded)
+    except FileNotFoundError:
+        names = []
+    except OSError as exc:
+        logger.warning("Could not list private harness state %s: %s", source, exc)
+        names = []
+    seed_private_harness_state(source, dest, names, directory_names=names, required=required)
+
+
+# A token file larger than this is not written back; MCP token stores are a few KB.
+_TOKEN_WRITE_BACK_MAX_BYTES = 1 << 20
+
+
+class _ChangedMeanwhile(OSError):
+    """The file changed between the read and the replacement, so nothing was written."""
+
+
+def _replace_owner_file(owner_file: Path, data: bytes, expected: bytes | None = None) -> None:
+    """Atomically replace a regular file, keeping its mode.
+
+    With *expected*, the file is re-read just before the rename and left alone if a
+    writer changed it since it was read, so a save in that window is not lost.
+    """
+    mode = stat.S_IMODE(os.lstat(owner_file).st_mode)
+    fd, tmp = tempfile.mkstemp(dir=owner_file.parent, prefix=f".{owner_file.name}.")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(tmp, mode)
+        if expected is not None and _read_regular_bytes(owner_file) != expected:
+            raise _ChangedMeanwhile(f"{owner_file} changed while it was being merged")
+        os.replace(tmp, owner_file)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def snapshot_private_files(home: Path, names: Sequence[str]) -> dict[str, bytes]:
+    """The bytes of each named regular file in a just-seeded private *home*.
+
+    The write-back base: a file the CLI changes in the private home is written
+    back only where the owner's copy still matches this snapshot.
+
+    :param home: The private home, e.g. ``/tmp/omnigent-osenv-x``.
+    :param names: Paths relative to *home*, e.g. ``["oauth_creds.json"]``.
+    :returns: ``{name: bytes}`` for the names that are small regular files.
+    """
+    seeded: dict[str, bytes] = {}
+    for name in names:
+        try:
+            info = os.lstat(home / name)
+            if stat.S_ISREG(info.st_mode) and info.st_size <= _TOKEN_WRITE_BACK_MAX_BYTES:
+                seeded[name] = (home / name).read_bytes()
+        except OSError:
+            continue
+    return seeded
+
+
+def _read_regular_bytes(path: Path) -> bytes | None:
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _TOKEN_WRITE_BACK_MAX_BYTES:
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_PRIVATE_DIR_FD_SUPPORTED = (
+    {os.open, os.mkdir, os.stat, os.unlink, os.rename} <= os.supports_dir_fd
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
+
+
+class _OutsidePrivateHome(OSError):
+    """A private-home name leads out of the private home, so nothing was written."""
+
+
+@contextlib.contextmanager
+def _private_entry(
+    private_home: Path, name: str, *, create: bool = False
+) -> Iterator[tuple[int | None, str]]:
+    """Where *name* in *private_home* may be changed, as ``(dir_fd, entry)`` for ``os`` calls.
+
+    The jail can swap any entry under *private_home* for a link at any moment, so a
+    checked path cannot be trusted at the next call. Each parent directory is opened
+    relative to the last with ``O_NOFOLLOW`` (made with *create*) and *entry* is the
+    final component relative to that descriptor. Without directory-relative
+    calls, ``dir_fd`` is ``None``, *entry* the full path, and only the resolved-parent
+    check holds.
+
+    :raises OSError: When *name* or its parent leads outside *private_home*, or a
+        parent is missing (without *create*), a link or not a directory.
+    """
+    parts = Path(name).parts
+    if not parts or Path(name).is_absolute() or ".." in parts:
+        raise _OutsidePrivateHome(f"{name!r} is not a path inside {private_home}")
+    parent = (private_home / name).parent
+    if not parent.resolve().is_relative_to(private_home.resolve()):
+        raise _OutsidePrivateHome(f"{parent} resolves outside {private_home}")
+    if not _PRIVATE_DIR_FD_SUPPORTED:
+        if create:
+            parent.mkdir(parents=True, exist_ok=True)
+        yield None, str(private_home / name)
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(private_home, flags)
+    try:
+        for part in parts[:-1]:
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=fd)
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        yield fd, parts[-1]
+    finally:
+        os.close(fd)
+
+
+def _read_regular_entry(dir_fd: int | None, entry: str) -> bytes | None:
+    """Like :func:`_read_regular_bytes` for an :func:`_private_entry` entry, not following it."""
+    try:
+        fd = os.open(
+            entry, os.O_RDONLY | _O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd
+        )
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _TOKEN_WRITE_BACK_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _write_new_entry(dir_fd: int | None, entry: str, data: bytes, mode: int) -> None:
+    """Create *entry* holding *data* with *mode*; fails on any existing entry, a link included."""
+    fd = os.open(entry, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), mode)
+            handle.write(data)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(entry, dir_fd=dir_fd)
+        raise
+
+
+def _create_private_file(private_home: Path, name: str, data: bytes) -> bool:
+    """Create *name* in *private_home* holding *data*, mode 0600.
+
+    :returns: ``False``, writing nothing, when something already has that name.
+    """
+    with _private_entry(private_home, name, create=True) as (dir_fd, entry):
+        try:
+            _write_new_entry(dir_fd, entry, data, 0o600)
+        except FileExistsError:
+            return False
+    return True
+
+
+def _unlink_private_file(private_home: Path, name: str) -> None:
+    with _private_entry(private_home, name) as (dir_fd, entry):
+        os.unlink(entry, dir_fd=dir_fd)
+
+
+def _replace_private_file(private_home: Path, name: str, data: bytes, expected: bytes) -> None:
+    """Replace *name* in *private_home* by renaming a new file in its directory over it.
+
+    Keeps its mode, and is left alone if it no longer holds *expected* just before the
+    rename, as :func:`_replace_owner_file`.
+    """
+    with _private_entry(private_home, name) as (dir_fd, entry):
+        mode = stat.S_IMODE(os.stat(entry, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+        temporary = os.path.join(
+            os.path.dirname(entry), f".{os.path.basename(entry)}.{os.urandom(6).hex()}"
+        )
+        _write_new_entry(dir_fd, temporary, data, mode)
+        try:
+            if _read_regular_entry(dir_fd, entry) != expected:
+                raise _ChangedMeanwhile(
+                    f"{name} in {private_home} changed while it was being merged"
+                )
+            os.replace(temporary, entry, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary, dir_fd=dir_fd)
+            raise
+
+
+def _older(candidate: object, current: object) -> bool:
+    """Whether *candidate* carries an ``updatedAt`` older than *current*'s."""
+    if not isinstance(candidate, dict) or not isinstance(current, dict):
+        return False
+    new, old = candidate.get("updatedAt"), current.get("updatedAt")
+    return isinstance(new, (int, float)) and isinstance(old, (int, float)) and new < old
+
+
+def _login_name() -> str:
+    """The user name qwen puts in its key: the account's, as Node's ``os.userInfo()``."""
+    try:
+        import pwd  # noqa: FlagLocalImports
+
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError, OSError):
+        return os.environ.get("USER") or "unknown"
+
+
+class QwenEncryptedTokens:
+    """qwen's ``mcp-oauth-tokens-v2.json``: a JSON object of servers, AES-256-GCM encrypted.
+
+    The key is ``scrypt("qwen-code-oauth", "<hostname>-<user>-qwen-code")``, as qwen's
+    file token storage derives it, and the file is ``iv:tag:ciphertext`` in hex. The
+    sandboxed CLI runs as the same user on the same host, so both copies share the key.
+    """
+
+    def __init__(self) -> None:
+        salt = f"{socket.gethostname()}-{_login_name()}-qwen-code".encode()
+        self._key = hashlib.scrypt(b"qwen-code-oauth", salt=salt, n=16384, r=8, p=1, dklen=32)
+
+    def decode(self, data: bytes) -> bytes | None:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: FlagLocalImports
+
+        try:
+            iv, tag, ciphertext = (
+                bytes.fromhex(part) for part in data.decode().strip().split(":")
+            )
+            return AESGCM(self._key).decrypt(iv, ciphertext + tag, None)
+        except Exception:  # noqa: BLE001 — anything unreadable is left alone
+            return None
+
+    def encode(self, plain: bytes) -> bytes:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: FlagLocalImports
+
+        iv = os.urandom(16)
+        sealed = AESGCM(self._key).encrypt(iv, plain, None)
+        return f"{iv.hex()}:{sealed[-16:].hex()}:{sealed[:-16].hex()}".encode()
+
+
+# The fields a token refresh changes. Only these travel from a private home back to the
+# owner's files, so content steered inside the sandbox cannot change anything else the
+# host CLI reads, such as a server URL or client id.
+_TOKEN_FIELDS = frozenset(
+    {
+        "access_token",
+        "accessToken",
+        "refresh_token",
+        "refreshToken",
+        "expiry_date",
+        "expires_at",
+        "expiresAt",
+        "expires_in",
+        "expiresIn",
+        "updatedAt",
+    }
+)
+_TOKEN_VALUE_MAX_CHARS = 16384
+
+
+def _is_token_value(value: object) -> bool:
+    """A non-empty string or a positive number: an empty token is a revocation, not a refresh."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        return 0 < len(value) <= _TOKEN_VALUE_MAX_CHARS
+    return isinstance(value, (int, float)) and value > 0
+
+
+def _overlay_tokens(owner: object, private: object) -> object:
+    """*owner* with the token fields *private* changed, recursing into objects both have."""
+    if not isinstance(owner, dict) or not isinstance(private, dict):
+        return owner
+    result = dict(owner)
+    for name, value in private.items():
+        if name in _TOKEN_FIELDS:
+            if _is_token_value(value):
+                result[name] = value
+        elif isinstance(owner.get(name), dict):
+            result[name] = _overlay_tokens(owner[name], value)
+    return result
+
+
+# The fields that say which OAuth client and server a stored token belongs to. A refresh
+# token only works with the client it was issued to, so a token that travels back to the
+# owner's file must come from an entry with the same identity, not just the same name.
+_IDENTITY_FIELDS = ("serverName", "clientId", "tokenUrl", "mcpServerUrl")
+
+
+def _same_server(owner: object, rotated: object) -> bool:
+    """Whether two server entries name the same OAuth client and server (non-objects: always)."""
+    if not isinstance(owner, dict) or not isinstance(rotated, dict):
+        return True
+    return all(owner.get(field) == rotated.get(field) for field in _IDENTITY_FIELDS)
+
+
+def _is_revoked_login(data: bytes) -> bool:
+    """A login file a failed refresh emptied (kimi writes ``refresh_token: ""``)."""
+    try:
+        login = json.loads(data)
+    except ValueError:
+        return False
+    return isinstance(login, dict) and login.get("refresh_token") == ""
+
+
+def _keep_dropped_entries(private: bytes, base: bytes, key: str | None) -> bytes:
+    """*private* plus each entry of *base* it no longer has, as a write-back base.
+
+    Keeps a dropped entry in the base, so a later refresh can still restore it from an
+    owner copy another session rotated.
+    """
+    try:
+        private_json, base_json = json.loads(private), json.loads(base)
+    except ValueError:
+        return private
+    if isinstance(private_json, dict) and isinstance(base_json, dict):
+        missing = {name: value for name, value in base_json.items() if name not in private_json}
+        return json.dumps({**private_json, **missing}, indent=2).encode() if missing else private
+    if key is not None and isinstance(private_json, list) and isinstance(base_json, list):
+        present = {entry.get(key) for entry in private_json if isinstance(entry, dict)}
+        dropped = [
+            entry
+            for entry in base_json
+            if isinstance(entry, dict)
+            and isinstance(entry.get(key), str)
+            and entry[key] not in present
+        ]
+        return json.dumps(private_json + dropped, indent=2).encode() if dropped else private
+    return private
+
+
+def _merge_rotated_entries(
+    owner: bytes,
+    seeded: bytes,
+    private: bytes,
+    key: str | None,
+    *,
+    restore_missing: bool = False,
+    tokens_only: bool = False,
+) -> bytes | None:
+    """The owner's JSON with each entry the CLI rotated and the owner left alone.
+
+    *key* names the field a JSON list's objects are matched on (qwen's
+    ``serverName``); a JSON object is matched on its keys. An entry is taken only
+    when it changed since the seed, the side it lands on did not, and it is not
+    older by ``updatedAt``. With *restore_missing*, an entry the seed had that the
+    receiving side lost (a failed refresh deletes it) comes back when the other side
+    changed it since the seed; otherwise entries are never added or removed. With
+    *tokens_only*, a taken entry contributes only its token fields (see
+    :func:`_overlay_tokens`). ``None`` when a side is not JSON of the same shape.
+    """
+    try:
+        owner_json, seeded_json, private_json = (
+            json.loads(data) for data in (owner, seeded, private)
+        )
+    except ValueError:
+        return None
+
+    def take(current: object, rotated: object, field: str | None = None) -> object:
+        if not tokens_only:
+            return rotated
+        # In a JSON object matched on its keys, a key may itself be a token field
+        # (oauth_creds.json's refresh_token).
+        if field in _TOKEN_FIELDS:
+            return rotated if _is_token_value(rotated) else current
+        return _overlay_tokens(current, rotated)
+
+    if all(isinstance(value, dict) for value in (owner_json, seeded_json, private_json)):
+        merged_object = {
+            name: take(value, private_json[name], name)
+            if name in private_json
+            and private_json[name] != seeded_json.get(name)
+            and value == seeded_json.get(name)
+            and not _older(private_json[name], value)
+            and (not tokens_only or _same_server(value, private_json[name]))
+            else value
+            for name, value in owner_json.items()
+        }
+        if restore_missing:
+            for name, value in private_json.items():
+                if name not in owner_json and name in seeded_json and value != seeded_json[name]:
+                    merged_object[name] = value
+        merged: object = merged_object
+    elif key is not None and all(
+        isinstance(value, list) for value in (owner_json, seeded_json, private_json)
+    ):
+
+        def by_key(entries: list[object]) -> dict[str, object]:
+            return {
+                entry[key]: entry
+                for entry in entries
+                if isinstance(entry, dict) and isinstance(entry.get(key), str)
+            }
+
+        seeded_entries, private_entries = by_key(seeded_json), by_key(private_json)
+        merged_entries: list[object] = []
+        for entry in owner_json:
+            name = entry.get(key) if isinstance(entry, dict) else None
+            rotated = private_entries.get(name) if isinstance(name, str) else None
+            base = seeded_entries.get(name) if isinstance(name, str) else None
+            if (
+                rotated is not None
+                and rotated != base
+                and entry == base
+                and not _older(rotated, entry)
+                and (not tokens_only or _same_server(entry, rotated))
+            ):
+                merged_entries.append(take(entry, rotated))
+            else:
+                merged_entries.append(entry)
+        if restore_missing:
+            present = set(by_key(owner_json))
+            merged_entries.extend(
+                entry
+                for name, entry in private_entries.items()
+                if name not in present and name in seeded_entries and entry != seeded_entries[name]
+            )
+        merged = merged_entries
+    else:
+        return None
+    return json.dumps(merged, indent=2).encode() if merged != owner_json else owner
+
+
+def _three_way(
+    name: str,
+    base: bytes,
+    source: bytes,
+    destination: bytes,
+    merge_keys: Mapping[str, str | None],
+    codecs: Mapping[str, QwenEncryptedTokens],
+    *,
+    restore_missing: bool = False,
+    tokens_only: bool = False,
+) -> bytes | None:
+    """*destination* updated with what *source* changed since *base*, or ``None`` to leave it.
+
+    A file named in *merge_keys* is merged entry by entry: an entry *source* changed is
+    taken only where *destination*'s still equals *base*'s and is not newer. Any other
+    file is taken whole while *destination* still equals *base*. An encrypted file in
+    *codecs* is compared, merged and re-encrypted as plaintext. With *tokens_only* (the
+    write-back to the owner), only token fields of entries *destination* already has
+    change, and a file that is not a JSON object is left alone.
+    """
+    codec = codecs.get(name)
+    if codec is not None:
+        plain = [codec.decode(data) for data in (base, source, destination)]
+        if any(part is None for part in plain):
+            logger.info("Not syncing %s: a copy could not be decrypted", name)
+            return None
+        base_plain, source_plain, destination_plain = (cast(bytes, part) for part in plain)
+        if source_plain == base_plain:
+            return None
+        merged = _merge_rotated_entries(
+            destination_plain,
+            base_plain,
+            source_plain,
+            merge_keys.get(name),
+            restore_missing=restore_missing,
+            tokens_only=tokens_only,
+        )
+        if merged is None or merged == destination_plain:
+            return None if merged is None else destination
+        return codec.encode(merged)
+    if name in merge_keys:
+        merged = _merge_rotated_entries(
+            destination,
+            base,
+            source,
+            merge_keys[name],
+            restore_missing=restore_missing,
+            tokens_only=tokens_only,
+        )
+        if merged is None:
+            logger.info("Not syncing %s: a copy is not JSON of the expected shape", name)
+        return merged
+    if destination != base:
+        logger.info("Not syncing %s: both copies changed since the seed", name)
+        return None
+    if tokens_only:
+        try:
+            owner_login, private_login = json.loads(destination), json.loads(source)
+        except ValueError:
+            logger.info("Not syncing %s: a copy is not valid JSON", name)
+            return None
+        if not isinstance(owner_login, dict):
+            logger.info("Not syncing %s: not a JSON object", name)
+            return None
+        updated = _overlay_tokens(owner_login, private_login)
+        if updated == owner_login:
+            return destination
+        return source if updated == private_login else json.dumps(updated, indent=2).encode()
+    if name.endswith(".json"):
+        try:
+            json.loads(source)
+        except ValueError:
+            logger.info("Not syncing %s: the changed copy is not valid JSON", name)
+            return None
+    return source
+
+
+def write_back_rotated_files(
+    private_home: Path,
+    owner_home: Path,
+    seeded: dict[str, bytes],
+    merge_keys: Mapping[str, str | None] = {},
+    codecs: Mapping[str, QwenEncryptedTokens] = {},
+) -> None:
+    """Copy files a CLI rotated in its private home back to the owner's home.
+
+    Three-way against the copy *seeded* at launch (see :func:`_three_way`), so a newer
+    owner copy is never reverted. Only token fields of entries the owner's file already
+    has are written (see :func:`_overlay_tokens`): what the sandbox changed anywhere
+    else stays in the private home. Only existing, unlinked owner files are written,
+    each re-read just before the rename, and *seeded* is updated to the private copy,
+    keeping entries it dropped so a later refresh can restore them.
+    """
+    for name, base in list(seeded.items()):
+        private = _read_regular_bytes(private_home / name)
+        owner_file = owner_home / name
+        if private is None or private == base:
+            continue
+        try:
+            if owner_file.is_symlink():
+                logger.info("Not writing %s back: the owner's file is a symbolic link", owner_file)
+                continue
+            owner = _read_regular_bytes(owner_file)
+            if owner is None:
+                continue
+            data = _three_way(name, base, private, owner, merge_keys, codecs, tokens_only=True)
+            if data is None:
+                continue
+            if data != owner:
+                _replace_owner_file(owner_file, data, expected=owner)
+                logger.info("Wrote rotated %s back to %s", name, owner_file)
+            seeded[name] = _write_back_base(name, private, base, data, merge_keys, codecs)
+        except OSError as exc:
+            logger.warning("Could not write %s back to %s: %s", name, owner_file, exc)
+
+
+def _write_back_base(
+    name: str,
+    private: bytes,
+    base: bytes,
+    written: bytes,
+    merge_keys: Mapping[str, str | None],
+    codecs: Mapping[str, QwenEncryptedTokens],
+) -> bytes:
+    """The new base after a write-back: *private*, keeping entries it dropped from *base*.
+
+    A whole login file's base is what the owner's file now holds (*written*), since only
+    its token fields were taken.
+    """
+    if name not in merge_keys:
+        return written
+    codec = codecs.get(name)
+    if codec is None:
+        return _keep_dropped_entries(private, base, merge_keys[name])
+    private_plain, base_plain = codec.decode(private), codec.decode(base)
+    if private_plain is None or base_plain is None:
+        return private
+    kept = _keep_dropped_entries(private_plain, base_plain, merge_keys[name])
+    return private if kept == private_plain else codec.encode(kept)
+
+
+# How often a running CLI syncs logins with the owner's copies: a token another session
+# rotated is picked up before this session's CLI spends the old one.
+_LOGIN_SYNC_SECONDS = 2.0
+
+
+async def sync_logins_periodically(sync: Callable[[], None]) -> None:
+    """Run *sync* every couple of seconds until cancelled.
+
+    Started with the CLI process and cancelled when it closes, so the first turn and
+    the idle time between turns are covered too. Each run is a few file reads
+    (0.2-2 ms), so it is done inline on the event loop.
+    """
+    # Imported here: every sandboxed launch imports this module, and asyncio adds ~25 ms.
+    import asyncio  # noqa: FlagLocalImports
+
+    while True:
+        await asyncio.sleep(_LOGIN_SYNC_SECONDS)
+        try:
+            sync()
+        except Exception:  # noqa: BLE001, RUF100 — logged; the next tick retries the sync
+            logger.warning("In-turn login sync failed", exc_info=True)
+
+
+def refresh_private_files(
+    private_home: Path,
+    owner_home: Path,
+    seeded: dict[str, bytes],
+    merge_keys: Mapping[str, str | None] = {},
+    codecs: Mapping[str, QwenEncryptedTokens] = {},
+    adopt: Sequence[str] = (),
+) -> None:
+    """Bring logins the owner refreshed since the seed into a running private home.
+
+    The mirror of :func:`write_back_rotated_files`, so a session started before another
+    session (or the host CLI) rotated a token picks up the new one instead of retrying a
+    spent refresh token. A private file the CLI deleted (a failed refresh deletes its
+    credentials) is restored from a newer owner copy. A linked file on either side is
+    left alone, and *seeded* is updated to what was copied. The jail can
+    change the private home at any time, so it is written only inside it and never
+    through a link (see :func:`_private_entry`), and a refused write skips the file.
+
+    *adopt* names files that may appear in the owner's home after the seed (the host
+    CLI logs in). Such a file is copied in when the private home has no copy of it, and
+    then tracked like the seeded ones.
+    """
+    names = [*seeded, *(name for name in adopt if name not in seeded)]
+    for name in names:
+        base = seeded.get(name)
+        owner_file = owner_home / name
+        private_file = private_home / name
+        try:
+            if owner_file.is_symlink() or private_file.is_symlink():
+                if base is not None:  # an adopted name that is a link is skipped quietly each tick
+                    logger.info("Not refreshing %s: a copy is a symbolic link", name)
+                continue
+            owner = _read_regular_bytes(owner_file)
+            if owner is None or owner == base:
+                continue
+            private = _read_regular_bytes(private_file)
+            if base is None:
+                if private is None and _create_private_file(private_home, name, owner):
+                    logger.info("Copied %s into %s from the owner's copy", name, private_home)
+                    seeded[name] = owner
+                continue
+            if private is not None and _is_revoked_login(private) and not _is_revoked_login(owner):
+                # A failed refresh emptied the login; take the owner's as if it were deleted.
+                _unlink_private_file(private_home, name)
+                private = None
+            if private is None:
+                if not _create_private_file(private_home, name, owner):
+                    continue
+                logger.info("Restored %s in %s from the owner's copy", name, private_home)
+                seeded[name] = owner
+                continue
+            data = _three_way(name, base, owner, private, merge_keys, codecs, restore_missing=True)
+            if data is None:
+                continue
+            if data != private:
+                _replace_private_file(private_home, name, data, expected=private)
+                logger.info("Refreshed %s in %s from the owner's copy", name, private_home)
+            seeded[name] = owner
+        except OSError as exc:
+            logger.warning("Could not refresh %s in %s: %s", name, private_home, exc)
+
+
 def set_sandbox_env(env: MutableMapping[str, str], tmpdir: Path) -> None:
     """Give sandboxed tools private scratch/runtime storage and no host desktop bus."""
     for key in DESKTOP_SESSION_ENV_VARS:
@@ -1628,12 +2795,46 @@ def cleanup_private_tmpdir(tmpdir: Path | None) -> None:
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+_MAX_LAUNCHER_TARGET_ENV_BYTES = 1024 * 1024
+
+
+def _launcher_target_environment(path: str) -> dict[str, str]:
+    """Read bounded environment operations for the final target only."""
+    with open(path, "rb") as stream:
+        payload = stream.read(_MAX_LAUNCHER_TARGET_ENV_BYTES + 1)
+    if len(payload) > _MAX_LAUNCHER_TARGET_ENV_BYTES:
+        raise ValueError("Target environment payload is too large")
+    data = json.loads(payload)
+    if not isinstance(data, dict) or set(data) != {"inherit", "unset", "variables", "overrides"}:
+        raise ValueError("Invalid target environment payload")
+    inherit, unset = data["inherit"], data["unset"]
+    variables, overrides = data["variables"], data["overrides"]
+    if not isinstance(inherit, bool) or not isinstance(unset, list):
+        raise ValueError("Invalid target environment operations")
+    if any(not isinstance(name, str) for name in unset) or any(
+        not isinstance(values, dict)
+        or any(
+            not isinstance(name, str) or not isinstance(value, str)
+            for name, value in values.items()
+        )
+        for values in (variables, overrides)
+    ):
+        raise ValueError("Invalid target environment values")
+    environment: dict[str, str] = strip_runner_auth_secrets(os.environ) if inherit else {}
+    for name in unset:
+        environment.pop(name, None)
+    environment.update(variables)
+    environment.update(overrides)
+    return environment
+
+
 def run_launcher(
     encoded_sandbox: str,
     target_path: str,
     argv: list[str],
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides: Mapping[str, str] | None = None,
     _spawn_wrapped: bool = False,
 ) -> int:
@@ -1743,7 +2944,13 @@ def run_launcher(
             # The inline carries the RE-ENCODED policy so the in-wrap
             # pass decodes the same granted scratch root the profile
             # was built from.
-            inline = _launcher_inline_source(target_path, sandbox, cwd=cwd, _spawn_wrapped=True)
+            inline = _launcher_inline_source(
+                target_path,
+                sandbox,
+                cwd=cwd,
+                target_environment_path=target_environment_path,
+                _spawn_wrapped=True,
+            )
             launcher_argv = [sys.executable, "-I", "-c", inline, *argv]
             wrapped = list(
                 backend.wrap_launcher_argv(
@@ -1823,7 +3030,16 @@ def run_launcher(
     try:
         activate_sandbox(sandbox)
         logger.info("[omnigent-sandbox] activated; spawning target=%s", target_path)
-        completed = subprocess.run(target_argv, cwd=cwd)
+        if target_environment_path is None:
+            completed = subprocess.run(target_argv, cwd=cwd)
+        else:
+            target_environment = _launcher_target_environment(target_environment_path)
+            target_environment.pop(SHARED_ENVIRONMENT_VAR, None)
+            for secret_name in RUNNER_AUTH_SECRET_ENV_VARS:
+                target_environment.pop(secret_name, None)
+            if sandbox.active:
+                target_environment.pop(HOST_SANDBOX_BACKEND_ENV, None)
+            completed = subprocess.run(target_argv, cwd=cwd, env=target_environment)
         logger.info("[omnigent-sandbox] target exited rc=%s", completed.returncode)
         return int(completed.returncode)
     finally:
@@ -1859,6 +3075,7 @@ def _launcher_inline_source(
     sandbox: SandboxPolicy,
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides_path: str | None = None,
     _spawn_wrapped: bool = False,
 ) -> str:
@@ -1873,13 +3090,20 @@ def _launcher_inline_source(
         if env_overrides_path is not None
         else "None"
     )
+    target_environment_argument = (
+        f"target_environment_path={target_environment_path!r}, "
+        if target_environment_path is not None
+        else ""
+    )
     return (
         "import logging, sys; "
         f"sys.path.insert(0, {str(_project_root())!r}); "
         "logging.basicConfig(level=logging.INFO, format='%(message)s', stream=sys.stderr); "
         "from omnigent.inner.sandbox import run_launcher, _read_launcher_env_overrides; "
         f"raise SystemExit(run_launcher({encoded!r}, {target_path!r}, sys.argv[1:], "
-        f"cwd={cwd!r}, env_overrides={overrides}, _spawn_wrapped={_spawn_wrapped!r}))"
+        f"cwd={cwd!r}, env_overrides={overrides}, "
+        f"{target_environment_argument}"
+        f"_spawn_wrapped={_spawn_wrapped!r}))"
     )
 
 
@@ -2197,6 +3421,15 @@ def _shared_python_runtime_entries(stdlib_roots: set[Path]) -> set[Path]:
     return entries
 
 
+def _interpreter_startup_entries(executable: Path) -> set[Path]:
+    """Name the config files this executable reads beside itself before containment."""
+    return {
+        executable.parent / "pyvenv.cfg",
+        executable.parent.parent / "pyvenv.cfg",
+        executable.with_name(executable.name + "._pth"),
+    }
+
+
 def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
     """Reject writes to code or startup configuration used before containment."""
     if not sandbox.active or sandbox.backend_type not in _SPAWN_WRAP_BACKENDS:
@@ -2223,8 +3456,7 @@ def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
         trees.update(prefix / name for name in ("lib", "lib64", "Lib", "DLLs"))
     for executable in _launcher_path_variants(Path(sys.executable)):
         entries.add(executable)
-        entries.add(executable.parent / "pyvenv.cfg")
-        entries.add(executable.parent.parent / "pyvenv.cfg")
+        entries.update(_interpreter_startup_entries(executable))
         trees.add(executable.parent.parent / "lib")
 
     paths = sysconfig.get_paths()
@@ -2289,6 +3521,7 @@ def create_exec_launcher(
     sandbox: SandboxPolicy,
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides: Mapping[str, str] | None = None,
 ) -> str:
     """Write an executable launcher that runs ``target_path`` inside ``sandbox``.
@@ -2308,6 +3541,8 @@ def create_exec_launcher(
         poison the launcher's trusted runtime before containment.
     :raises ValueError: If a write grant includes the launcher directory.
     """
+    if target_environment_path is not None and not Path(target_environment_path).is_absolute():
+        raise ValueError("Target environment payload path must be absolute")
     if sandbox.tcp_egress and sandbox.tcp_egress_socket_path is None:
         raise ValueError("tcp_egress requires its parent broker before creating a launcher")
     if sandbox.active and sandbox.backend_type in _SPAWN_WRAP_BACKENDS and env_overrides:
@@ -2343,9 +3578,17 @@ def create_exec_launcher(
                     sandbox, _launcher_path_variants(Path(path)), set()
                 )
             inline = (
-                _launcher_inline_source(target_path, sandbox, cwd=cwd, env_overrides_path=path)
+                _launcher_inline_source(
+                    target_path,
+                    sandbox,
+                    cwd=cwd,
+                    env_overrides_path=path,
+                    target_environment_path=target_environment_path,
+                )
                 if env_overrides is not None
-                else _launcher_inline_source(target_path, sandbox, cwd=cwd)
+                else _launcher_inline_source(
+                    target_path, sandbox, cwd=cwd, target_environment_path=target_environment_path
+                )
             )
             if os.name == "nt":
                 # The py launcher selects this interpreter through the shebang.

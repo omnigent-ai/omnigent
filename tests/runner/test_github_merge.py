@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+import omnigent.git_providers.github as github_provider
 from omnigent.runner import create_runner_app, pr_resource
 from omnigent.runner import github_resource as github
 from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
@@ -72,6 +73,11 @@ def test_merge_fields_shape_state_and_auto_merge() -> None:
     assert github._merge_fields({"autoMergeRequest": {"enabledBy": None}}) == {
         "auto_merge": {"merge_method": None, "enabled_by": None, "enabled_at": None}
     }
+    assert github._merge_fields({"reviewDecision": "review_required"}) == {
+        "review_decision": "REVIEW_REQUIRED"
+    }
+    # gh reports "" for a PR no review rule applies to.
+    assert github._merge_fields({"reviewDecision": ""}) == {"review_decision": None}
     # A field an older gh dropped stays out of the payload.
     assert github._merge_fields({}) == {}
 
@@ -86,6 +92,8 @@ def test_both_read_paths_report_merge_state(monkeypatch: pytest.MonkeyPatch, pat
         "autoMergeRequest": None,
     }
     monkeypatch.setattr(github, "_gh_pr_view", lambda *_args, **_kwargs: data)
+    answered = (data, github.PrReadOutcome(github.PR_READ_ANSWERED))
+    monkeypatch.setattr(github, "_gh_pr_view_outcome", lambda *_args, **_kwargs: answered)
     monkeypatch.setattr(github, "_list_accounts", lambda _root: (True, []))
     monkeypatch.setattr(github, "_account_token_for", lambda _root: None)
     monkeypatch.setattr(github, "_git", lambda *_args, **_kwargs: (0, "branch\n", ""))
@@ -101,14 +109,23 @@ def test_both_read_paths_report_merge_state(monkeypatch: pytest.MonkeyPatch, pat
     assert info["pr"]["auto_merge"] is None
 
 
-def test_an_old_gh_without_merge_fields_keeps_the_pr(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "refused, shaped",
+    [
+        ("mergeStateStatus", {"auto_merge": None, "review_decision": None}),
+        ("reviewDecision", {"merge_state_status": None, "auto_merge": None}),
+    ],
+)
+def test_an_old_gh_without_merge_fields_keeps_the_pr(
+    monkeypatch: pytest.MonkeyPatch, refused: str, shaped: dict[str, None]
+) -> None:
     calls: list[list[str]] = []
 
     def gh(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
         calls.append(argv)
         fields = argv[-1].split(",")
-        if "mergeStateStatus" in fields:
-            return 1, "", 'Unknown JSON field: "mergeStateStatus"\nAvailable fields:\n  title'
+        if refused in fields:
+            return 1, "", f'Unknown JSON field: "{refused}"\nAvailable fields:\n  title'
         return 0, json.dumps(dict.fromkeys(fields) | {"title": "t"}), ""
 
     monkeypatch.setattr(github, "_gh", gh)
@@ -116,10 +133,10 @@ def test_an_old_gh_without_merge_fields_keeps_the_pr(monkeypatch: pytest.MonkeyP
     data = github._gh_pr_view([], github._PR_VIEW_FIELDS, cwd="/workspace")
 
     assert data is not None and data["title"] == "t"
-    assert "mergeStateStatus" not in data
-    # Only the refused field is dropped; auto-merge is still read.
-    assert "autoMergeRequest" in calls[-1][-1].split(",")
-    assert github._merge_fields(data) == {"auto_merge": None}
+    assert refused not in data
+    # Only the refused field is dropped; the other merge fields are still read.
+    assert github._PR_MERGE_FIELDS - {refused} <= set(calls[-1][-1].split(","))
+    assert github._merge_fields(data) == shaped
 
 
 @pytest.mark.parametrize(
@@ -249,18 +266,22 @@ def test_merge_failures_are_user_facing(
         github._merge_pr("/workspace", reference, merge_method="merge", expected_head=HEAD_SHA)
 
 
-def test_enterprise_merges_require_a_signed_in_host(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(github, "_list_accounts", lambda _root: (True, [{"host": "github.com"}]))
+def test_enterprise_merges_refuse_a_host_never_set_up_without_gh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.delenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", raising=False)
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(github_provider, "_hosts_cache", None)
     calls: list[GhCall] = []
-    signed_out = (1, "", "You are not logged into any accounts on ghe.example.com")
-    monkeypatch.setattr(github, "_gh", _fake_gh(calls, [signed_out, signed_out]))
+    monkeypatch.setattr(github, "_gh", _fake_gh(calls, []))
     reference = PullRequestRef.from_url(ENTERPRISE_PR_URL)
 
-    with pytest.raises(ValueError, match="Sign in to this GitHub host"):
+    with pytest.raises(ValueError, match="isn't set up for GitHub"):
         github._merge_options("/workspace", reference)
-    with pytest.raises(ValueError, match="Sign in to this GitHub host"):
+    with pytest.raises(ValueError, match="isn't set up for GitHub"):
         github._merge_pr("/workspace", reference, merge_method="merge", expected_head=HEAD_SHA)
-    assert [argv for argv, _token in calls] == [["auth", "status", "-h", "ghe.example.com"]] * 2
+    assert calls == []
 
 
 @pytest.mark.parametrize("slow", ["account lookup", "merge"])
@@ -544,7 +565,8 @@ def test_a_sandbox_merges_only_as_its_own_account(
     calls: list[GhCall] = []
     monkeypatch.setattr(github, "_gh", _account_gh(calls))
     signed_in = [{"login": "work", "active": True, "host": "github.com"}] if active else []
-    monkeypatch.setattr(github, "_list_accounts", lambda _root: (bool(active), signed_in))
+    # The guard reads gh's active account now, never from the cache.
+    monkeypatch.setattr(github, "_listed_accounts", lambda _root: signed_in)
 
     if error:
         with pytest.raises(ValueError, match=error):
