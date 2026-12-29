@@ -873,6 +873,39 @@ def test_worked_fold_forms_without_jolting_the_answer(
     assert max(tops) - min(tops) <= 1, f"the answer moved: {[round(top, 1) for top in tops]}"
 
 
+@pytest.mark.parametrize("width", [1280, 390], ids=["desktop", "mobile"])
+def test_one_line_reply_uses_the_space_reserved_by_working(
+    page: Page, chat_session_contract: ChatSessionContract, width: int
+) -> None:
+    """A text-only reply and its actions occupy the same space before and after idle."""
+    chat = chat_session_contract
+    response_id = "one-line"
+    chat.set_items([message_item("ask", "user", "Say hello.", response_id=response_id)])
+    chat.update_session(status="running")
+    open_live(page, chat, {"width": width, "height": 800})
+    chat.emit_busy(response_id)
+    working = page.get_by_test_id("working-indicator")
+    expect(working).to_be_visible()
+    height_from_user = """el => el.getBoundingClientRect().bottom -
+      document.querySelector('[data-user-message-id="ask"]').getBoundingClientRect().bottom"""
+    reserved = working.evaluate(height_from_user)
+
+    reply = message_item("reply", "assistant", "Hello!", response_id=response_id)
+    reply["phase"] = "final_answer"
+    chat.emit({"event": "response.output_item.done", "data": {"item": reply}})
+    bubble = page.get_by_test_id("message-bubble").filter(has_text="Hello!")
+    expect(bubble.get_by_test_id("copy-message-link")).to_be_attached()
+    expect(working).to_have_count(0)
+    assert bubble.evaluate(height_from_user) == pytest.approx(reserved, abs=1)
+
+    interrupt = page.get_by_role("button", name="Interrupt", exact=True)
+    expect(interrupt).to_be_visible()
+    chat.emit_idle(response_id)
+    expect(interrupt).to_be_hidden()
+    expect(bubble.get_by_test_id("copy-message-link")).to_be_visible()
+    assert bubble.evaluate(height_from_user) == pytest.approx(reserved, abs=1)
+
+
 def test_streamed_reply_stays_mounted_as_its_turn_commits_and_ends(
     page: Page,
     chat_session_contract: ChatSessionContract,

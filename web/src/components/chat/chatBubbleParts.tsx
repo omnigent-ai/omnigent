@@ -863,7 +863,11 @@ export function workingIndicatorLabel(
   return WORKING_LABEL;
 }
 
-export function WorkingIndicator() {
+type ReplyHandoff = "awaiting" | "preview" | "answer" | undefined;
+
+const ASSISTANT_ACTION_ROW_SIZE = "min-h-4 mobile-touch-target";
+
+export function WorkingIndicator({ handoff }: { handoff?: ReplyHandoff } = {}) {
   const scopedConversationId = useContext(ConversationScopeContext);
   const scopedState = useConversationEntryState(scopedConversationId);
   const rootBgCount = useChatStore((s) => s.backgroundTaskCount);
@@ -946,6 +950,8 @@ export function WorkingIndicator() {
         // The toggle switches to the root session's terminal, not a side chat's.
         terminalView: !scopedConversationId && (terminalFirst?.isTerminalFirst ?? false),
       });
+  if (label === WORKING_LABEL && handoff === "answer") return null;
+  const reserveReply = label === WORKING_LABEL && handoff === "awaiting";
   return (
     <>
       <span role="status" aria-live="polite" className="sr-only">
@@ -953,15 +959,19 @@ export function WorkingIndicator() {
       </span>
       <Message
         from="assistant"
-        className={label === WORKING_LABEL ? "pb-3" : undefined}
+        className={cn(
+          label === WORKING_LABEL && "pb-3",
+          reserveReply && "pb-0 mobile-app:gap-0 [.chat-conversation-content_&]:pt-2",
+        )}
         data-testid="working-indicator"
         aria-hidden="true"
       >
-        <MessageContent>
+        <MessageContent className={reserveReply ? "min-h-[1lh] text-message" : undefined}>
           <span className="w-fit max-w-full whitespace-normal text-sm text-muted-foreground motion-safe:shimmer">
             {label}
           </span>
         </MessageContent>
+        {reserveReply && <span className={ASSISTANT_ACTION_ROW_SIZE} />}
       </Message>
     </>
   );
@@ -974,12 +984,47 @@ const WORKING_ROW_CLOSE: KeyframeAnimationOptions = {
   fill: "forwards",
 };
 
+const REPLY_HANDOFF_TIMEOUT_MS = 1000;
+
+export function isEmptyAssistantBubble(bubble: Bubble): boolean {
+  if (bubble.kind !== "assistant") return false;
+  if (bubble.items.length === 0) return true;
+  const item = bubble.items[0];
+  return (
+    bubble.items.length === 1 &&
+    bubble.lifecycle === "streaming" &&
+    item?.kind === "text" &&
+    !item.previewInterrupted &&
+    !item.text.trimStart()
+  );
+}
+
+export function replyHandoff(bubbles: readonly Bubble[]): ReplyHandoff {
+  const tail = bubbles.findLast((bubble) => !isEmptyAssistantBubble(bubble));
+  if (tail?.kind === "user" && !tail.undelivered && !tail.uploadFailure && !tail.rateLimited) {
+    return "awaiting";
+  }
+  if (tail?.kind !== "assistant" || tail.items.length !== 1 || tail.continued) return;
+  const item = tail.items[0];
+  if (item?.kind !== "text" || item.phase === "commentary" || !item.text.trimStart()) return;
+  // A native preview can look final before the harness identifies it as commentary.
+  return item.final && item.phase === "final_answer" ? "answer" : "preview";
+}
+
 /**
  * The Working row, kept while it eases closed after the turn ends, so a
  * transcript scrolled to its end doesn't drop by the row's height in one frame.
  */
-export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({ show }: { show: boolean }) {
+export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({
+  show,
+  handoff,
+}: {
+  show: boolean;
+  handoff?: ReplyHandoff;
+}) {
+  const awaitingReply = handoff === "awaiting";
   const rowRef = useRef<HTMLDivElement>(null);
+  const activeReplyHandoff = useRef<ReplyHandoff>(undefined);
   const [shown, setShown] = useState(show);
   const [closing, setClosing] = useState(false);
   if (shown !== show) {
@@ -987,8 +1032,20 @@ export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({ show }: {
     setClosing(!show);
   }
   useLayoutEffect(() => {
+    if (!show && !closing) activeReplyHandoff.current = undefined;
+    if (show && (awaitingReply || activeReplyHandoff.current)) activeReplyHandoff.current = handoff;
     const row = rowRef.current;
     if (!closing || !row) return;
+    // An already-visible preview has its own space. Ease Working closed below it.
+    const wasReservingSpace = activeReplyHandoff.current === "awaiting";
+    if (!row.firstElementChild || (wasReservingSpace && !awaitingReply)) {
+      setClosing(false);
+      return;
+    }
+    if (wasReservingSpace) {
+      const timeout = window.setTimeout(() => setClosing(false), REPLY_HANDOFF_TIMEOUT_MS);
+      return () => window.clearTimeout(timeout);
+    }
     if (
       typeof row.animate !== "function" ||
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
@@ -1007,11 +1064,17 @@ export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({ show }: {
     );
     animation.onfinish = () => setClosing(false);
     return () => animation.cancel();
-  }, [closing]);
+  }, [awaitingReply, closing, handoff, show]);
   if (!shown && !closing) return null;
   return (
-    <div ref={rowRef} aria-hidden={closing || undefined}>
-      <WorkingIndicator />
+    <div
+      ref={rowRef}
+      aria-hidden={closing || undefined}
+      className={cn("empty:hidden", closing && awaitingReply && "invisible")}
+    >
+      <WorkingIndicator
+        handoff={handoff === "answer" && !activeReplyHandoff.current ? undefined : handoff}
+      />
     </div>
   );
 });
@@ -1854,7 +1917,7 @@ function AssistantBubble({
     [conversationId, scopedConversationId, isLastAssistant, queryClient],
   );
 
-  if (bubble.items.length === 0) return null;
+  if (isEmptyAssistantBubble(bubble)) return null;
 
   const markdownText = collectBubbleMarkdown(bubble.items);
   const ts = formatBubbleTimestamp(bubble.createdAtS);
@@ -1966,6 +2029,7 @@ function AssistantBubble({
               data-assistant-actions=""
               className={cn(
                 "flex mobile-app:flex-wrap items-center gap-3 mobile-app:py-0",
+                ASSISTANT_ACTION_ROW_SIZE,
                 visibilityClassName,
               )}
             >
