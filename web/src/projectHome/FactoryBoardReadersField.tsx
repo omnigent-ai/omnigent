@@ -38,6 +38,7 @@ export function FactoryBoardReadersField({
   const client = useQueryClient();
   const { data: ownedProjects = [] } = useProjects({ enabled: false });
   const [draft, setDraft] = useState<{ original: string[]; ids: string[] } | null>(null);
+  const [retryingProjects, setRetryingProjects] = useState(false);
   const hasUnresolvedReaders = readers.some(
     (id) => !ownedProjects.some((project) => project.id === id),
   );
@@ -70,7 +71,12 @@ export function FactoryBoardReadersField({
   });
 
   const name = (id: string) =>
-    projects.find((project) => project.id === id)?.name ?? "Unavailable project";
+    projects.find((project) => project.id === id)?.name ??
+    (shared.isFetching
+      ? "Loading project name…"
+      : shared.isSuccess && !shared.data.truncated
+        ? "Unavailable project"
+        : `${id} (name not loaded)`);
   const unavailable = (id: string) => !projects.some((project) => project.id === id);
   const description = (id: string) =>
     unavailable(id) && (
@@ -86,7 +92,12 @@ export function FactoryBoardReadersField({
           <ul aria-label="Board readers" className="space-y-2">
             {readers.map((id) => (
               <li key={id}>
-                <FactoryAccessRow id={id} name={name(id)} description={description(id)} />
+                <FactoryAccessRow
+                  id={id}
+                  name={name(id)}
+                  showIdTitle={false}
+                  description={description(id)}
+                />
               </li>
             ))}
           </ul>
@@ -120,7 +131,8 @@ export function FactoryBoardReadersField({
         : "Some shared projects may not be listed."}
     </p>
   );
-  const pickerLabel = shared.isFetching
+  const loadingProjects = shared.isFetching && (!shared.data || shared.isError || retryingProjects);
+  const pickerLabel = loadingProjects
     ? "Loading projects…"
     : atLimit
       ? "Remove a reader to add another"
@@ -137,12 +149,13 @@ export function FactoryBoardReadersField({
       <p>
         Board readers: {ids.length} of {MAX_BOARD_READERS}
       </p>
-      <ul>
+      <ul aria-label="Board readers">
         {ids.map((id) => (
           <li key={id}>
             <FactoryAccessRow
               id={id}
               name={name(id)}
+              showIdTitle={false}
               description={description(id)}
               trailing={
                 <>
@@ -168,7 +181,7 @@ export function FactoryBoardReadersField({
       </ul>
       <Select
         value=""
-        disabled={save.isPending || shared.isFetching || atLimit || !choices.length}
+        disabled={save.isPending || loadingProjects || atLimit || !choices.length}
         onValueChange={(id) => edit("add", id)}
       >
         <SelectTrigger aria-label={pickerLabel} className="w-full">
@@ -185,10 +198,20 @@ export function FactoryBoardReadersField({
         </SelectContent>
       </Select>
       {sharedLimitNote}
-      {shared.isError && !shared.isFetching && (
+      {(shared.isError || retryingProjects) && (
         <p role="alert">
-          Could not load shared projects. {writeErrorMessage(shared.error)}{" "}
-          <Button size="sm" variant="outline" onClick={() => void shared.refetch()}>
+          {shared.isFetching
+            ? "Loading shared projects…"
+            : `Could not load shared projects. ${writeErrorMessage(shared.error)}`}{" "}
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={shared.isFetching}
+            onClick={() => {
+              setRetryingProjects(true);
+              void shared.refetch().finally(() => setRetryingProjects(false));
+            }}
+          >
             Retry loading projects
           </Button>
         </p>
