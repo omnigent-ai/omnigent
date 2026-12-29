@@ -127,7 +127,7 @@ from .executor import (
     pending_interruption_marker,
 )
 from .model_credential import _authoritative_expiry, static_printf_secret
-from .sandbox import harness_sandbox_preparation, validate_harness_sandbox
+from .sandbox import harness_sandbox_preparation, pin_session_workspace, validate_harness_sandbox
 
 logger = logging.getLogger(__name__)
 
@@ -1870,7 +1870,7 @@ def _try_sandbox_pi(
     if os_env is None:
         return SandboxedPiCli(launch_path=pi_path, sandboxed=False)
     with harness_sandbox_preparation():
-        resolved_cwd = pathlib.Path(cwd or os.getcwd()).resolve(strict=False)
+        resolved_cwd = pin_session_workspace(os_env, pathlib.Path(cwd or os.getcwd()))
         validate_harness_sandbox(os_env, "Pi", cwd=resolved_cwd)
         sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
         if sandbox_spec.type == "none":

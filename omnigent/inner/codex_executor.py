@@ -144,6 +144,7 @@ from .sandbox import (
     HarnessSandboxPreparationError,
     HarnessSandboxValidationError,
     harness_sandbox_preparation,
+    pin_session_workspace,
 )
 
 logger = logging.getLogger(__name__)
@@ -3627,7 +3628,12 @@ class _CodexAppServerSession:
             self._os_env_spec.sandbox is None or self._os_env_spec.sandbox.type != "none"
         )
         with harness_sandbox_preparation() if sandbox_requested else nullcontext():
-            process_cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
+            raw_process_cwd = Path(self._cwd or os.getcwd())
+            process_cwd = (
+                pin_session_workspace(self._os_env_spec, raw_process_cwd)
+                if self._os_env_spec is not None
+                else raw_process_cwd.resolve(strict=False)
+            )
         # Off the loop: this copies/symlinks a home AND (on the routing path)
         # shells out to ``codex debug models`` with a 10s timeout. Run inline it
         # stalled every other session sharing this event loop for that long.
@@ -3646,7 +3652,7 @@ class _CodexAppServerSession:
             required_brokered_probe=(
                 (
                     self._codex_path,
-                    process_cwd,
+                    raw_process_cwd,
                     self._os_env_spec,
                 )
                 if (self._signer is not None or brokered_gateway) and self._os_env_spec is not None
