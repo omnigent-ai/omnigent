@@ -145,13 +145,14 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
   // it by origin + workspace, since several workspaces can share that host.
   const currentServer = info.currentServer ?? null;
   const currentKey = currentServer === null ? null : serverKey(currentServer);
-  const currentWorkspace = currentServer === null ? "" : workspaceOf(currentServer);
-  // On the current origin, a URL naming another workspace is another server.
-  const isOtherWorkspace = (url: string) =>
-    currentWorkspace !== "" && workspaceOf(url) !== "" && workspaceOf(url) !== currentWorkspace;
+  // On the page's own origin, the workspace (or its absence) tells servers apart.
+  const currentOnPageOrigin =
+    currentServer !== null && originOf(currentServer) === info.currentOrigin;
   const isCurrent = (url: string) =>
-    (originOf(url) === info.currentOrigin && !isOtherWorkspace(url)) ||
-    (currentKey !== null && serverKey(url) === currentKey);
+    currentOnPageOrigin
+      ? serverKey(url) === currentKey
+      : originOf(url) === info.currentOrigin ||
+        (currentKey !== null && serverKey(url) === currentKey);
   const currentIsManaged = managed.some(isCurrent);
   const managedNames = new Map(Object.entries(info.managedServerNames ?? {}));
   const managedLabel = (url: string) => managedNames.get(url) ?? hostOf(url);

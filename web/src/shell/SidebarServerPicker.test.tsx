@@ -412,6 +412,37 @@ describe("SidebarServerPicker", () => {
     );
   });
 
+  it.each([
+    [
+      "the current server names none",
+      "https://shared.example.com/omnigent",
+      "https://shared.example.com/?o=2",
+    ],
+    [
+      "the saved server names none",
+      "https://shared.example.com/omnigent?o=2",
+      "https://shared.example.com/",
+    ],
+  ])("keeps another workspace on the page's own host when %s", async (_case, current, saved) => {
+    getServerPicker.mockResolvedValue({
+      currentOrigin: "https://shared.example.com",
+      currentServer: current,
+      recentServers: [saved],
+    });
+    renderPicker();
+    await openMenu();
+    const savedRow = screen
+      .getAllByRole("menuitem")
+      .find(
+        (item) =>
+          !item.hasAttribute("data-disabled") &&
+          /shared\.example\.com/.test(item.textContent ?? ""),
+      );
+    expect(savedRow).toBeDefined();
+    fireEvent.click(savedRow!);
+    await waitFor(() => expect(switchServer).toHaveBeenCalledWith(saved));
+  });
+
   it("names a recent by the server the user picked for it", async () => {
     getServerPicker.mockResolvedValue({
       currentOrigin: "http://localhost:8000",
