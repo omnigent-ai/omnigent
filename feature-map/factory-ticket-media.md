@@ -37,8 +37,7 @@ The ticket's activity shows it as an external link; each create still files a ne
   references to that session's Factory project, with summaries on hover or focus.
   Other chats, user messages, code, authored links and URL text stay unchanged.
 
-- `priority`: Ticket properties show and edit priority; board cards show its icon and
-  the board’s Sort menu orders ungrouped stage lanes by priority.
+- `priority`: Ticket properties show and edit priority; board cards show its icon.
 
 ## How to get to it (user POV)
 
@@ -75,21 +74,7 @@ or Low. The number keys 0–4 choose those levels even while the filter has focu
 0 clears priority. Readers see the chip without an editor. Tickets without the
 priority field show no chip or picker.
 
-Cards show a priority icon except for No priority. In the board controls beside
-Filter and Group, choose Sort → Priority: Urgent, High, Medium, Low, then none,
-newest first within each level. Clear Kind, Owner and Needs filters and grouping to
-use Priority; the menu explains when it is unavailable. Default restores the existing order.
-Sort appears once a loaded ticket has shown priority support. When filters match no tickets, Sort stays available if an earlier load for this project and viewer showed support.
-An initially empty board cannot discover support. Once seen, support stays available
-for the same server, project and viewer. If a Priority response omits a valid level
-on any ticket, or a Priority continuation returns a malformed-cursor 400, the board
-returns to Default. It cancels and removes the Priority pages, then reads a fresh
-first page and ordinary unread markers for each open lane. Other errors keep the
-existing retry policy. Default stays selected through later refreshes, including
-after a rollback; choose Priority again to retry. An empty page without a cursor
-does not reveal server support and does not trigger a reset. Search keeps its
-existing ordering. Changing sorts shows the usual lane loading state and starts a
-fresh first page.
+Cards show a priority icon except for No priority.
 
 ### Completed-ticket final update
 
@@ -171,17 +156,10 @@ videos under 50 MB. Reuse the existing project's ticket when verifying edits.
   edit the description and comment with media; reload and verify both previews.
 
 For `priority`, run `FactorySmokeJourneys.test.tsx`, `FactoryTicketCardStatus.test.tsx`
-and `FactoryTicketGroups.test.tsx`. With `just dev ui --server <url>`, open a ticket
-on a priority-capable server, choose each level and clear it with 0. Verify the
-current level with a screen reader, then switch Sort between Priority and Default
-on the plain board. Verify that Kind, Owner and Needs filters and Owner or Kind grouping
-disable Priority with a reason, and that clearing them restores it. Readers cannot edit; old
-servers show no ticket priority chip. An older server's first load offers no
-Priority sorting; observed support stays latched until the server, project or viewer changes or the board remounts.
-The sorting journeys also exercise older replicas that ignore the order parameter
-and return newest-first cursors. Verify that a downgrade selects Default once,
-including when it happens on a continuation, and that later refreshes stay on
-Default until Priority is explicitly selected again.
+and `FactoryTicketPriority.test.ts`. Open a ticket on a priority-capable server,
+choose each level and clear it with 0. Verify the current level with a screen
+reader and check the card icon for each level except No priority. Readers cannot
+edit; old servers show no ticket priority chip.
 
 For `completed-result`, use a disposable ticket in a project with an active stage
 and at least two end stages so one can be reclassified without removing the last:

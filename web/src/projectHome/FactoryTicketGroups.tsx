@@ -55,7 +55,6 @@ import { StageBadge } from "./FactoryStageAppearance";
 import { ticketLaneLabel as laneLabel, ticketLaneQuery, ticketLanes } from "./factoryTicketLanes";
 import type { ticketFilterRestrictions } from "./factoryTicketFilters";
 import { useRefreshSettingsOnRefusal, useReportRefusal } from "./useFactoryRefusal";
-import { useReportTicketPages, type ReportTicketPages } from "./useLoadedTicketPages";
 
 /** Past this many lanes, the rest start collapsed and load their counts when opened. */
 export const OPEN_LANES = TICKET_COUNTS_MAX_LANES;
@@ -157,7 +156,6 @@ export function TicketGroupMenu({
 
 /** The stage columns split into the server's lanes for *group*. */
 export function FactoryTicketGroups({
-  reportTicketPages,
   actions,
   viewerId,
   projectId,
@@ -171,7 +169,6 @@ export function FactoryTicketGroups({
   renderCards,
   overlayClearance,
 }: {
-  reportTicketPages?: ReportTicketPages;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -335,7 +332,6 @@ export function FactoryTicketGroups({
         )}
         {lanes.map((lane, index) => (
           <GroupLane
-            reportTicketPages={reportTicketPages}
             actions={actions}
             viewerId={viewerId}
             key={lane.value}
@@ -372,7 +368,6 @@ export function FactoryTicketGroups({
 }
 
 function GroupLane({
-  reportTicketPages,
   actions,
   viewerId,
   projectId,
@@ -387,7 +382,6 @@ function GroupLane({
   onRefused,
   renderCards,
 }: {
-  reportTicketPages?: ReportTicketPages;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -461,7 +455,6 @@ function GroupLane({
         <div className="grid gap-4 px-2 pb-2" style={columns}>
           {stages.map((stage) => (
             <GroupCell
-              reportTicketPages={reportTicketPages}
               actions={actions}
               viewerId={viewerId}
               key={stage.id}
@@ -509,7 +502,6 @@ function FinishedCell({
 
 /** One lane's tickets in one stage, with its own cursor. */
 function GroupCell({
-  reportTicketPages,
   actions,
   viewerId,
   projectId,
@@ -521,7 +513,6 @@ function GroupCell({
   onRefused,
   renderCards,
 }: {
-  reportTicketPages?: ReportTicketPages;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -549,11 +540,6 @@ function GroupCell({
   const tickets = useMemo(
     () => (empty ? [] : (pages?.flatMap((page) => page.data) ?? [])),
     [empty, pages],
-  );
-  useReportTicketPages(
-    reportTicketPages,
-    JSON.stringify([group, value, stage.id]),
-    empty || pages !== undefined ? tickets : undefined,
   );
   let content: ReactNode = renderCards(
     tickets,

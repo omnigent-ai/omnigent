@@ -142,7 +142,6 @@ export interface FactorySettings {
 
 /** What the board can split its stage columns into lanes by. */
 export type TicketGroup = "owner" | "kind";
-export type TicketSort = "priority";
 
 export interface FactorySessionDefaults {
   host_type: string | null;
@@ -1207,19 +1206,18 @@ function kindFiltered<T>(page: T, kind: string | undefined): T {
   return page;
 }
 
-/** One page of a stage's tickets, newest first by default. */
+/** One page of a stage's tickets, newest first. */
 export function listTickets(
   projectId: string,
   stageId: string,
   after: string | null,
   actions: TicketActions = {},
   signal?: AbortSignal,
-  sort?: TicketSort,
 ): Promise<Page<Ticket>> {
   return ticketPage(
     projectPath(
       projectId,
-      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind, order: sort })}`,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind })}`,
     ),
     signal,
     actions,
@@ -1457,12 +1455,7 @@ export function getTicketPullRequestStatuses(
 /** File a ticket in the project's first stage. */
 export function createTicket(
   projectId: string,
-  ticket: {
-    title: string;
-    description: string;
-    labels?: TicketLabel[];
-    priority?: 0 | 1 | 2 | 3 | 4;
-  },
+  ticket: { title: string; description: string; labels?: TicketLabel[] },
 ): Promise<Ticket> {
   // A new ticket only adds, so one the rate limiter refused waits out the limit and is sent again.
   return send(projectPath(projectId, "/tickets"), "POST", ticket, false, {

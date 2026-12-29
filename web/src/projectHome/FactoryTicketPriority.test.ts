@@ -1,4 +1,4 @@
-// Guards the priority domain shared by chips, card metadata and sort discovery.
+// Guards the priority domain shared by chips and card metadata.
 import { expect, it } from "vitest";
 import { isTicketPriority } from "./FactoryTicketPriority";
 
