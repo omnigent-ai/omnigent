@@ -44,6 +44,7 @@ from omnigent.harnesses.claude_native.bridge import (
 from omnigent.native.elicitation_reattach import (
     HELD_POLL_READ_TIMEOUT_S,
     PRE_RESOLVED_ELICITATION_TTL_S,
+    RESOLVED_ELSEWHERE_HEADER,
 )
 from omnigent.util.json_serialization import json_value_is_unencodable
 
@@ -1222,6 +1223,9 @@ def _main_permission_request(argv: list[str]) -> int:
             else None
         ),
     )
+    # Settled by the terminal's own answer: Claude is already past this prompt, so no decision.
+    if resp is not None and resp.headers.get(RESOLVED_ELSEWHERE_HEADER):
+        return 0
     # The server returns an empty 200 when the question wait expires.
     if resp is None or not resp.content:
         if is_question:
