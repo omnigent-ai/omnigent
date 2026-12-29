@@ -231,6 +231,47 @@ export async function bindSession(sessionId: string, deviceId: string | null): P
   }
 }
 
+/**
+ * A bind that takes only an unbound session. `bound`: this device holds it now, under
+ * `generation` (`null` from a server too old to name it, under which nothing can be promoted). `taken`: a device was bound first (409), and the session stays as it is.
+ * `error`: it didn't take, or couldn't be told (not the owner, an older server, offline).
+ */
+export type BindIfUnbound =
+  { kind: "bound"; generation: string | null } | { kind: "taken" | "error" };
+
+/**
+ * Bind the session's Chrome browser to a device only while no device is bound, in one
+ * write on the server: what the desktop does on its own, which must never move a session
+ * the user bound elsewhere since it looked. Moving a bound session is `bindSession`'s.
+ */
+export async function bindSessionIfUnbound(
+  sessionId: string,
+  deviceId: string,
+): Promise<BindIfUnbound> {
+  let response: Response;
+  try {
+    response = await authenticatedFetch(bindingPath(sessionId), {
+      method: "PUT",
+      // Safe to resend: it binds only an unbound session.
+      retryRateLimited: true,
+      // The user's own choice of a device, made meanwhile, supersedes it.
+      replaces: `session:${sessionId}:chrome_browser_desktop`,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: deviceId, if_unbound: true }),
+    });
+  } catch {
+    return { kind: "error" };
+  }
+  if (response.status === 409) return { kind: "taken" };
+  if (!response.ok) return { kind: "error" };
+  const body: unknown = await response.json().catch(() => undefined);
+  const generation = (body as { generation?: unknown } | undefined)?.generation;
+  return {
+    kind: "bound",
+    generation: typeof generation === "string" && generation ? generation : null,
+  };
+}
+
 /** A route-shaped reply from Electron main: the server setup and copy routes' JSON. */
 export type MacChromeRouteReply = Record<string, unknown>;
 

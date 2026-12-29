@@ -228,7 +228,9 @@ server or the host. The Mac needs the desktop app and Google Chrome in
   the Mac, so a sign-in serves them all. Each session has its own tabs.
 - **Agents.** A session's agent uses this Chrome only after you allow it for that
   session, on its first browser action, which then runs there too; an action whose dialog is still open as
-  its time runs out tells the agent it's waiting for you. **⋯** > **Stop this
+  its time runs out tells the agent it's waiting for you, and your answer still
+  counts for its next action. Allowing it never moves a session you've meanwhile
+  opened on another Mac. **⋯** > **Stop this
   session's agent using this Chrome** takes that back: the agent's browser
   actions are refused at once until you choose **⋯** > **Let this session's
   agent use this Chrome…** (after a reload, its next action asks again). After a

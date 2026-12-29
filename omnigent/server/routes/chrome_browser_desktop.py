@@ -15,7 +15,11 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
-from omnigent.chrome_browser_desktop_binding import bound_device_id, new_desktop_binding
+from omnigent.chrome_browser_desktop_binding import (
+    bound_device_id,
+    desktop_binding_generation,
+    new_desktop_binding,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.routes._agent_origin import is_agent_connection
@@ -42,6 +46,23 @@ class ChromeBrowserDesktopBinding(BaseModel):
     """The device a session's Chrome browser is bound to; ``null`` when unbound."""
 
     device_id: DesktopDeviceId | None = None
+
+
+class ChromeBrowserDesktopBindRequest(ChromeBrowserDesktopBinding):
+    """A bind or unbind of a session's Chrome browser."""
+
+    if_unbound: bool = False
+    """Bind only while no device is bound, else 409: the desktop offering its own Mac
+    when an action comes, which must not take the session from a device bound since it
+    looked. Only the user's explicit choice moves a bound session."""
+
+
+class ChromeBrowserDesktopBound(ChromeBrowserDesktopBinding):
+    """A bind's result: the device and the binding's generation, ``null`` after an unbind."""
+
+    generation: str | None = None
+    """Names this one bind, so an action promoted to that device's Mac Chrome runs only
+    while the binding is still this one (``browser/action_promote``)."""
 
 
 def create_chrome_browser_desktop_router(
@@ -109,9 +130,13 @@ def create_chrome_browser_desktop_router(
 
     @router.put("/sessions/{session_id}/resources/chrome_browser/desktop")
     async def put_chrome_browser_desktop(
-        request: Request, session_id: str, body: ChromeBrowserDesktopBinding
-    ) -> ChromeBrowserDesktopBinding:
-        """Bind this session's Chrome browser to one desktop device, or unbind it with ``null``."""
+        request: Request, session_id: str, body: ChromeBrowserDesktopBindRequest
+    ) -> ChromeBrowserDesktopBound:
+        """Bind this session's Chrome browser to one desktop device, or unbind it with ``null``.
+
+        With ``if_unbound``, binds only while no device is bound, in one conditional write,
+        and answers 409 otherwise.
+        """
         await owned_session(request, session_id, label_keys=())
         # The owner picks the device; an agent acting as them could steer its actions away.
         if is_agent_connection(request):
@@ -120,19 +145,40 @@ def create_chrome_browser_desktop_router(
                 code=ErrorCode.FORBIDDEN,
             )
         if body.device_id is None:
+            if body.if_unbound:
+                raise OmnigentError(
+                    "if_unbound needs a device to bind", code=ErrorCode.INVALID_INPUT
+                )
             await asyncio.to_thread(
                 conversation_store.delete_label,
                 session_id,
                 CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
             )
+            return ChromeBrowserDesktopBound()
+        binding = new_desktop_binding(body.device_id)
+        if body.if_unbound:
+            bound = await asyncio.to_thread(
+                conversation_store.replace_label_if,
+                session_id,
+                CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+                expected=None,
+                value=binding,
+            )
+            if not bound:
+                raise OmnigentError(
+                    "The session's Chrome browser is already bound to a desktop",
+                    code=ErrorCode.CONFLICT,
+                )
         else:
             await asyncio.to_thread(
                 conversation_store.set_labels,
                 session_id,
-                {CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: new_desktop_binding(body.device_id)},
+                {CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: binding},
                 # A session deleted since its owner was checked answers 404, not an orphan.
                 require_conversation=True,
             )
-        return body
+        return ChromeBrowserDesktopBound(
+            device_id=body.device_id, generation=desktop_binding_generation(binding)
+        )
 
     return router

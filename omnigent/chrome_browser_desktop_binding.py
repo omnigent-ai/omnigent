@@ -39,6 +39,13 @@ def new_desktop_binding(device_id: str) -> str:
     return f"{device_id}#{secrets.token_hex(8)}"
 
 
+def desktop_binding_generation(binding: str | None) -> str | None:
+    """The generation a binding label carries, e.g. ``"3f2a9c..."``; ``None`` when unbound."""
+    if not binding:
+        return None
+    return binding.partition("#")[2] or None
+
+
 def bound_device_id(binding: str | None) -> str | None:
     """The device a binding label names, e.g. ``"device-1"``; ``None`` when unbound."""
     if not binding:

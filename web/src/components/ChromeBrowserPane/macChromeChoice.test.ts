@@ -66,6 +66,8 @@ function bindingServer() {
     device: null as string | null,
     putStatus: 200,
     puts: [] as (string | null)[],
+    /** Runs as a PUT arrives, before it applies: another Mac binding meanwhile, say. */
+    beforePut: null as (() => void) | null,
   };
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = input instanceof Request ? input : null;
@@ -74,11 +76,18 @@ function bindingServer() {
     if (url.pathname !== BINDING) return new Response("{}", { status: 404 });
     if (method === "PUT") {
       const body = init?.body ?? (request ? await request.text() : "{}");
-      const { device_id: device } = JSON.parse(String(body)) as { device_id: string | null };
+      const { device_id: device, if_unbound: ifUnbound } = JSON.parse(String(body)) as {
+        device_id: string | null;
+        if_unbound?: boolean;
+      };
       server.puts.push(device);
+      server.beforePut?.();
       if (server.putStatus !== 200) return new Response("{}", { status: server.putStatus });
+      if (ifUnbound && server.device !== null) return new Response("{}", { status: 409 });
       server.device = device;
-      return new Response("{}", { status: 200 });
+      return new Response(JSON.stringify({ device_id: device, generation: "g1" }), {
+        status: 200,
+      });
     }
     return new Response(JSON.stringify({ device_id: server.device }), { status: 200 });
   });
@@ -120,6 +129,23 @@ describe("chooseMacChrome", () => {
       bind: true,
     });
     expect(server.device).toBe(THIS_MAC);
+  });
+
+  it("doesn't take a session another Mac bound after the pane read it unbound", async () => {
+    const bridge = desktop();
+    server.beforePut = () => {
+      server.device = "mac-other";
+    };
+    expect(await chooseMacChrome({ sessionId: "conv_1", bridge, readOnly: false })).toEqual({
+      kind: "retry",
+    });
+    expect(server.device).toBe("mac-other");
+    server.beforePut = null;
+    // Read again, it shows that Mac's card.
+    expect(await chooseMacChrome({ sessionId: "conv_1", bridge, readOnly: false })).toEqual({
+      kind: "elsewhere",
+      canTakeOver: true,
+    });
   });
 
   it("checks this Mac can run Chrome before binding", async () => {

@@ -1597,6 +1597,32 @@
         "title": "ChromeBrowserCopySignInsRequest",
         "type": "object"
       },
+      "ChromeBrowserDesktopBindRequest": {
+        "description": "A bind or unbind of a session's Chrome browser.",
+        "properties": {
+          "device_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Id"
+          },
+          "if_unbound": {
+            "default": false,
+            "title": "If Unbound",
+            "type": "boolean"
+          }
+        },
+        "title": "ChromeBrowserDesktopBindRequest",
+        "type": "object"
+      },
       "ChromeBrowserDesktopBinding": {
         "description": "The device a session's Chrome browser is bound to; `null` when unbound.",
         "properties": {
@@ -1616,6 +1642,38 @@
           }
         },
         "title": "ChromeBrowserDesktopBinding",
+        "type": "object"
+      },
+      "ChromeBrowserDesktopBound": {
+        "description": "A bind's result: the device and the binding's generation, `null` after an unbind.",
+        "properties": {
+          "device_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Id"
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
+          }
+        },
+        "title": "ChromeBrowserDesktopBound",
         "type": "object"
       },
       "ChromeBrowserHostChromeSaveRequest": {
@@ -28550,7 +28608,7 @@
         ]
       },
       "put": {
-        "description": "Bind this session's Chrome browser to one desktop device, or unbind it with `null`.",
+        "description": "Bind this session's Chrome browser to one desktop device, or unbind it with `null`.\n\nWith `if_unbound`, binds only while no device is bound, in one conditional write,\nand answers 409 otherwise.",
         "operationId": "put_chrome_browser_desktop_v1_sessions__session_id__resources_chrome_browser_desktop_put",
         "parameters": [
           {
@@ -28567,7 +28625,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ChromeBrowserDesktopBinding"
+                "$ref": "#/components/schemas/ChromeBrowserDesktopBindRequest"
               }
             }
           },
@@ -28578,7 +28636,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ChromeBrowserDesktopBinding"
+                  "$ref": "#/components/schemas/ChromeBrowserDesktopBound"
                 }
               }
             },

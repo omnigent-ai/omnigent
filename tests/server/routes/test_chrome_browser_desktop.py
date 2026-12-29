@@ -134,7 +134,7 @@ async def _bind(client: httpx.AsyncClient, session: str, device_id: str | None) 
         _binding_path(session), json={"device_id": device_id}, headers=_OWNER
     )
     assert response.status_code == 200, response.text
-    assert response.json() == {"device_id": device_id}
+    assert response.json()["device_id"] == device_id
 
 
 async def _park(
@@ -914,35 +914,6 @@ async def test_a_binding_made_after_the_action_does_not_count(
 
 
 @pytest.mark.usefixtures("_keep_action_claimable")
-@pytest.mark.parametrize("shared", [False, True])
-async def test_an_unbound_actions_mac_claim_still_says_whether_the_session_is_shared(
-    auth_client: httpx.AsyncClient, session_id: str, db_uri: str, shared: bool
-) -> None:
-    # The relay runs a session's first action on the Mac's Chrome under its embedded lease,
-    # and only when this answer is `not_bound`: the owner checks must come before it.
-    request_task, event = await _park(auth_client, session_id)
-    try:
-        assert event is not None
-        assert event["bound_device"] is None
-        embedded = await _claim(auth_client, session_id, event["action_id"])
-        assert embedded["claimed"] is True
-        if shared:
-            _share(db_uri, session_id)
-        await _bind(auth_client, session_id, "device-1")
-        claim = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
-        assert claim == {"claimed": False, "refused": "shared" if shared else "not_bound"}
-        # It took no lease: the embedded one still resolves the action.
-        result = await auth_client.post(
-            f"/v1/sessions/{session_id}/browser/action_result/{event['action_id']}",
-            json={"result": {"ok": True}, "claim_token": embedded["claim_token"]},
-            headers=_OWNER,
-        )
-        assert result.json() == {"resolved": True}
-    finally:
-        await _abandon(request_task)
-
-
-@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     "rebinds",
     [
@@ -1043,6 +1014,300 @@ async def test_a_mac_chrome_claim_for_a_finished_action_takes_no_lease(
     claim = await _claim(auth_client, session_id, "baction_gone", body=_MAC_CHROME)
     assert claim == {"claimed": False}
     assert sessions_routes._browser_action_claims == {}
+
+
+# ── bind-if-unbound and promoting an unbound action's lease ─────
+
+
+async def _bind_if_unbound(
+    client: httpx.AsyncClient, session: str, device_id: str
+) -> httpx.Response:
+    return await client.put(
+        _binding_path(session), json={"device_id": device_id, "if_unbound": True}, headers=_OWNER
+    )
+
+
+async def test_bind_if_unbound_binds_an_unbound_session_and_names_its_generation(
+    auth_client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    response = await _bind_if_unbound(auth_client, session_id, "device-1")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["device_id"] == "device-1"
+    label = SqlAlchemyConversationStore(db_uri).get_labels(
+        session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)
+    )[CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY]
+    assert label == f"device-1#{body['generation']}"
+
+
+@pytest.mark.parametrize("bound_to", ["device-2", "device-1"])
+async def test_bind_if_unbound_never_takes_a_bound_session(
+    auth_client: httpx.AsyncClient, session_id: str, db_uri: str, bound_to: str
+) -> None:
+    await _bind(auth_client, session_id, bound_to)
+    store = SqlAlchemyConversationStore(db_uri)
+    before = store.get_labels(session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,))
+    response = await _bind_if_unbound(auth_client, session_id, "device-1")
+    assert response.status_code == 409, response.text
+    assert store.get_labels(session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)) == before
+
+
+async def test_only_one_of_two_racing_binds_if_unbound_wins(
+    auth_client: httpx.AsyncClient, session_id: str
+) -> None:
+    first, second = await asyncio.gather(
+        _bind_if_unbound(auth_client, session_id, "device-1"),
+        _bind_if_unbound(auth_client, session_id, "device-2"),
+    )
+    assert sorted([first.status_code, second.status_code]) == [200, 409]
+    winner = (first if first.status_code == 200 else second).json()["device_id"]
+    read = await auth_client.get(_binding_path(session_id), headers=_OWNER)
+    assert read.json() == {"device_id": winner}
+
+
+async def test_bind_if_unbound_is_the_owners_alone(
+    auth_client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    _share(db_uri, session_id)
+    response = await auth_client.put(
+        _binding_path(session_id),
+        json={"device_id": "device-1", "if_unbound": True},
+        headers=_EDITOR,
+    )
+    assert response.status_code == 403
+    read = await auth_client.get(_binding_path(session_id), headers=_OWNER)
+    assert read.json() == {"device_id": None}
+
+
+@pytest_asyncio.fixture()
+async def held_unbound_action(
+    auth_client: httpx.AsyncClient, session_id: str
+) -> AsyncIterator[tuple[str, dict[str, Any], str, asyncio.Task[httpx.Response]]]:
+    """An eligible action issued unbound, its embedded lease held by the owner's desktop."""
+    request_task, event = await _park(auth_client, session_id)
+    assert event is not None
+    assert event["mac_chrome_eligible"] is True
+    assert event["bound_device"] is None
+    embedded = await _claim(auth_client, session_id, event["action_id"])
+    assert embedded["claimed"] is True
+    yield session_id, event, embedded["claim_token"], request_task
+    await _abandon(request_task)
+
+
+async def _promote(
+    client: httpx.AsyncClient,
+    session: str,
+    action_id: str,
+    *,
+    claim_token: str,
+    generation: str,
+    device_id: str = "device-1",
+    headers: dict[str, str] = _OWNER,
+) -> dict[str, Any]:
+    response = await client.post(
+        f"/v1/sessions/{session}/browser/action_promote/{action_id}",
+        json={"claim_token": claim_token, "device_id": device_id, "generation": generation},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def test_the_owner_promotes_a_held_unbound_action_to_the_device_they_bound(
+    auth_client: httpx.AsyncClient,
+    held_unbound_action: tuple[str, dict[str, Any], str, asyncio.Task[httpx.Response]],
+) -> None:
+    session, event, token, request_task = held_unbound_action
+    bound = (await _bind_if_unbound(auth_client, session, "device-1")).json()
+    promoted = await _promote(
+        auth_client, session, event["action_id"], claim_token=token, generation=bound["generation"]
+    )
+    assert promoted == {"promoted": True}
+    assert sessions_routes._browser_action_mac_chrome[event["action_id"]].promoted_device == (
+        "device-1"
+    )
+    # The same lease answers the action.
+    result = await auth_client.post(
+        f"/v1/sessions/{session}/browser/action_result/{event['action_id']}",
+        json={"result": {"ok": True}, "claim_token": token},
+        headers=_OWNER,
+    )
+    assert result.json() == {"resolved": True}
+    assert (await request_task).json() == {"ok": True}
+
+
+async def test_promotion_is_refused_once_the_session_is_shared(
+    auth_client: httpx.AsyncClient,
+    held_unbound_action: tuple[str, dict[str, Any], str, asyncio.Task[httpx.Response]],
+    db_uri: str,
+) -> None:
+    session, event, token, _request = held_unbound_action
+    bound = (await _bind_if_unbound(auth_client, session, "device-1")).json()
+    _share(db_uri, session)
+    refused = await _promote(
+        auth_client, session, event["action_id"], claim_token=token, generation=bound["generation"]
+    )
+    assert refused == {"promoted": False, "refused": "shared"}
+
+
+async def test_promotion_is_refused_once_chrome_browser_turns_off(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    held_unbound_action: tuple[str, dict[str, Any], str, asyncio.Task[httpx.Response]],
+) -> None:
+    session, event, token, _request = held_unbound_action
+    bound = (await _bind_if_unbound(auth_client, session, "device-1")).json()
+    _set_flags(auth_app)
+    refused = await _promote(
+        auth_client, session, event["action_id"], claim_token=token, generation=bound["generation"]
+    )
+    assert refused == {"promoted": False, "refused": "turned_off"}
+
+
+async def test_promotion_is_the_owners_alone(
+    auth_client: httpx.AsyncClient,
+    held_unbound_action: tuple[str, dict[str, Any], str, asyncio.Task[httpx.Response]],
+) -> None:
+    session, event, token, _request = held_unbound_action
+    bound = (await _bind_if_unbound(auth_client, session, "device-1")).json()
+    refused = await _promote(
+        auth_client,
+        session,
+        event["action_id"],
+        claim_token=token,
+        generation=bound["generation"],
+        headers=_ADMIN,
+    )
+    assert refused == {"promoted": False, "refused": "not_owner"}
+
+
+@pytest.mark.parametrize(
+    ("rebind", "device_id", "refused"),
+    [
+        pytest.param(None, "device-1", "not_bound", id="unbound-since"),
+        pytest.param("device-2", "device-1", "wrong_device", id="taken-by-another-device"),
+        pytest.param("device-1", "device-1", "binding_changed", id="rebound-same-device"),
+        pytest.param(False, "device-2", "wrong_device", id="another-device-asks"),
+    ],
+)
+async def test_promotion_needs_the_live_binding_to_be_the_callers_bind(
+    auth_client: httpx.AsyncClient,
+    held_unbound_action: tuple[str, dict[str, Any], str, asyncio.Task[httpx.Response]],
+    rebind: str | Literal[False] | None,
+    device_id: str,
+    refused: str,
+) -> None:
+    session, event, token, _request = held_unbound_action
+    bound = (await _bind_if_unbound(auth_client, session, "device-1")).json()
+    if rebind is not False:
+        await _bind(auth_client, session, rebind)
+    answer = await _promote(
+        auth_client,
+        session,
+        event["action_id"],
+        claim_token=token,
+        generation=bound["generation"],
+        device_id=device_id,
+    )
+    assert answer == {"promoted": False, "refused": refused}
+
+
+async def test_promotion_needs_the_held_lease(
+    auth_client: httpx.AsyncClient,
+    held_unbound_action: tuple[str, dict[str, Any], str, asyncio.Task[httpx.Response]],
+) -> None:
+    session, event, _token, _request = held_unbound_action
+    bound = (await _bind_if_unbound(auth_client, session, "device-1")).json()
+    refused = await _promote(
+        auth_client,
+        session,
+        event["action_id"],
+        claim_token="not-the-lease",
+        generation=bound["generation"],
+    )
+    assert refused == {"promoted": False, "refused": "wrong_token"}
+
+
+@pytest.mark.usefixtures("_keep_action_claimable")
+async def test_an_unclaimed_action_cant_be_promoted(
+    auth_client: httpx.AsyncClient, session_id: str
+) -> None:
+    request_task, event = await _park(auth_client, session_id)
+    try:
+        assert event is not None
+        bound = (await _bind_if_unbound(auth_client, session_id, "device-1")).json()
+        refused = await _promote(
+            auth_client,
+            session_id,
+            event["action_id"],
+            claim_token="anything",
+            generation=bound["generation"],
+        )
+        assert refused == {"promoted": False, "refused": "wrong_token"}
+    finally:
+        await _abandon(request_task)
+
+
+async def test_a_finished_action_cant_be_promoted(
+    auth_client: httpx.AsyncClient,
+    held_unbound_action: tuple[str, dict[str, Any], str, asyncio.Task[httpx.Response]],
+) -> None:
+    session, event, token, request_task = held_unbound_action
+    bound = (await _bind_if_unbound(auth_client, session, "device-1")).json()
+    await auth_client.post(
+        f"/v1/sessions/{session}/browser/action_result/{event['action_id']}",
+        json={"result": {"ok": True}, "claim_token": token},
+        headers=_OWNER,
+    )
+    await request_task
+    refused = await _promote(
+        auth_client, session, event["action_id"], claim_token=token, generation=bound["generation"]
+    )
+    assert refused == {"promoted": False, "refused": "expired"}
+
+
+@pytest.mark.usefixtures("_keep_action_claimable")
+async def test_an_action_issued_bound_is_claimed_not_promoted(
+    auth_client: httpx.AsyncClient, session_id: str
+) -> None:
+    bound = (await _bind_if_unbound(auth_client, session_id, "device-1")).json()
+    request_task, event = await _park(auth_client, session_id)
+    try:
+        assert event is not None
+        assert event["bound_device"] == "device-1"
+        embedded = await _claim(auth_client, session_id, event["action_id"])
+        refused = await _promote(
+            auth_client,
+            session_id,
+            event["action_id"],
+            claim_token=embedded["claim_token"],
+            generation=bound["generation"],
+        )
+        assert refused == {"promoted": False, "refused": "issued_bound"}
+    finally:
+        await _abandon(request_task)
+
+
+@pytest.mark.usefixtures("_keep_action_claimable")
+async def test_an_ineligible_action_cant_be_promoted(
+    auth_client: httpx.AsyncClient, session_id: str
+) -> None:
+    request_task, event = await _park(auth_client, session_id, eligible=None)
+    try:
+        assert event is not None
+        assert event["mac_chrome_eligible"] is False
+        embedded = await _claim(auth_client, session_id, event["action_id"])
+        bound = (await _bind_if_unbound(auth_client, session_id, "device-1")).json()
+        refused = await _promote(
+            auth_client,
+            session_id,
+            event["action_id"],
+            claim_token=embedded["claim_token"],
+            generation=bound["generation"],
+        )
+        assert refused == {"promoted": False, "refused": "not_eligible"}
+    finally:
+        await _abandon(request_task)
 
 
 # ── the bound device's head start ────────────────────────────────
