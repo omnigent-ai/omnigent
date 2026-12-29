@@ -6142,15 +6142,10 @@ def _remember_mirrored_tool_call(session_id: str, data: FunctionCallData) -> Non
 
 def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) -> None:
     """
-    Clear the parked prompt a mirrored tool result belongs to, when it is unambiguous.
+    Clear the oldest parked prompt in the session that matches a mirrored tool result.
 
-    Claude's ``PermissionRequest`` carries no ``tool_use_id``, so two calls
-    with the same tool and input cannot be told apart by identity alone.
-    A result resolves a prompt only when the call is known and unanswered
-    (each call is claimed once, so a repeated result is a no-op), exactly
-    one unresolved prompt in the session has its identity, and no other
-    unanswered call in the session has that identity — that other call may
-    be the one this result belongs to.
+    Each call's result is claimed once, so a repeated or re-mirrored result
+    cannot clear a second, identical prompt.
 
     :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
     :param call_id: The ``function_call_output``'s call id, e.g. ``"toolu_abc"``.
@@ -6159,21 +6154,6 @@ def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) ->
     if identity is None or identity.answered:
         return
     identity.answered = True
-    if not any(
-        parked.session_id == session_id
-        and parked.tool_name == identity.tool_name
-        and not parked.resolved_elsewhere.is_set()
-        for parked in _harness_parked_elicitations.values()
-    ):
-        return
-    if any(
-        other.session_id == session_id
-        and not other.answered
-        and other.tool_name == identity.tool_name
-        and other.tool_input == identity.tool_input
-        for other in _recent_mirrored_tool_calls.values()
-    ):
-        return
     _signal_terminal_resolved_harness_elicitation(
         session_id, identity.tool_name, identity.tool_input
     )

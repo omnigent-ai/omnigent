@@ -364,31 +364,6 @@ def test_drive_output_without_known_call_id_is_noop() -> None:
     assert not a.resolved_elsewhere.is_set()
 
 
-def test_result_of_another_identical_call_does_not_clear_the_prompt() -> None:
-    """
-    Two calls with the same tool and input, one prompt parked for the first.
-
-    The second call's result belongs to its own copy of the question, so it
-    must not clear the parked prompt; the first call's own result does.
-    """
-    question = {"questions": [{"question": "Which bridge?"}]}
-    parked = _park("e_q", "AskUserQuestion", question)
-    for call_id in ("toolu_own", "toolu_other"):
-        sessions_route._drive_terminal_resolved_elicitation(
-            SESSION, _function_call_item(call_id, "AskUserQuestion", question)
-        )
-
-    sessions_route._drive_terminal_resolved_elicitation(
-        SESSION, _function_call_output_item("toolu_other")
-    )
-    assert not parked.resolved_elsewhere.is_set()
-
-    sessions_route._drive_terminal_resolved_elicitation(
-        SESSION, _function_call_output_item("toolu_own")
-    )
-    assert parked.resolved_elsewhere.is_set()
-
-
 def test_re_mirrored_result_does_not_clear_a_later_prompt() -> None:
     """
     A call's result, mirrored while nothing was parked, is claimed once.
@@ -429,24 +404,31 @@ def test_a_call_id_answered_in_another_session_still_clears_this_prompt() -> Non
     assert parked.resolved_elsewhere.is_set()
 
 
-def test_result_with_identical_parked_prompts_clears_neither() -> None:
+def test_identical_parked_prompts_clear_oldest_first_once_per_result() -> None:
     """
-    With two identical prompts parked, one result cannot say which one it answers.
+    With two identical prompts parked, each terminal result clears the oldest one left.
 
-    Both stay pending for their own result, web verdict or timeout.
+    The terminal answers identical questions in call order, so oldest-first pairs
+    each result with its own prompt. A repeated result clears nothing more.
     """
     a = _park("e_a", "Bash", {"command": "ls"})
     b = _park("e_b", "Bash", {"command": "ls"})
-    sessions_route._drive_terminal_resolved_elicitation(
-        SESSION, _function_call_item("toolu_a", "Bash", {"command": "ls"})
-    )
+    for call_id in ("toolu_a", "toolu_b"):
+        sessions_route._drive_terminal_resolved_elicitation(
+            SESSION, _function_call_item(call_id, "Bash", {"command": "ls"})
+        )
 
-    sessions_route._drive_terminal_resolved_elicitation(
-        SESSION, _function_call_output_item("toolu_a")
-    )
-
-    assert not a.resolved_elsewhere.is_set()
+    for _ in range(2):
+        sessions_route._drive_terminal_resolved_elicitation(
+            SESSION, _function_call_output_item("toolu_a")
+        )
+    assert a.resolved_elsewhere.is_set()
     assert not b.resolved_elsewhere.is_set()
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_b")
+    )
+    assert b.resolved_elsewhere.is_set()
 
 
 def _store_with_mirrored_call(

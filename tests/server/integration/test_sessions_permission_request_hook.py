@@ -4174,7 +4174,7 @@ async def test_tool_output_resolves_only_the_matching_same_name_prompt(
     pending_elicitations.reset_for_tests()
 
 
-_IDENTICAL_QUESTION = {
+_QUESTION = {
     "questions": [
         {
             "question": "Which bridge?",
@@ -4186,75 +4186,46 @@ _IDENTICAL_QUESTION = {
 }
 
 
-async def test_result_of_another_identical_question_keeps_the_wait_parked(
+async def test_a_terminal_answer_ends_the_question_wait_with_the_resolved_elsewhere_header(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    A result for the other copy of a repeated question must not end this wait.
+    A question answered in the terminal ends its wait with an empty body and a header.
 
-    Claude can ask the same AskUserQuestion twice. Its PermissionRequest has no
-    tool_use_id, so the other copy's result matches this prompt by tool and
-    input. Only this prompt's own result settles it, and the hook learns the
-    terminal settled it from the response header, with an empty body.
+    The header tells the hook the terminal settled the question, so it steps aside
+    quietly instead of reporting that the question could not be shown.
     """
-    agent = await create_test_agent(client, "test-identical-question-result")
+    agent = await create_test_agent(client, "test-terminal-answered-question")
     session_id = await _create_session(client, agent["id"])
     captured: list[dict[str, Any]] = []
     capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
     await asyncio.sleep(0.05)
 
-    payload = {
-        **await _claude_permission_payload("AskUserQuestion"),
-        "tool_input": _IDENTICAL_QUESTION,
-    }
+    payload = {**await _claude_permission_payload("AskUserQuestion"), "tool_input": _QUESTION}
     hook = asyncio.create_task(
         client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
     )
-    elicitation_id = (
-        await _wait_for_event(
-            captured,
-            lambda e: e.get("type") == "response.elicitation_request",
-        )
-    )["elicitation_id"]
+    await _wait_for_event(captured, lambda e: e.get("type") == "response.elicitation_request")
 
-    for call_id in ("toolu_question_own", "toolu_question_other"):
-        await _post_external_conversation_item(
-            client,
-            session_id,
-            "function_call",
-            {
-                "agent": "Claude",
-                "name": "AskUserQuestion",
-                "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
-                "call_id": call_id,
-            },
-            source_id=f"src_fc_{call_id}",
-            response_id="resp_question",
-        )
     await _post_external_conversation_item(
         client,
         session_id,
-        "function_call_output",
-        {"call_id": "toolu_question_other", "output": "answered"},
-        source_id="src_fco_other",
+        "function_call",
+        {
+            "agent": "Claude",
+            "name": "AskUserQuestion",
+            "arguments": json.dumps(_QUESTION, separators=(",", ":")),
+            "call_id": "toolu_question",
+        },
+        source_id="src_fc_question",
         response_id="resp_question",
     )
-    # The hook must stay parked through this window; there is no condition to poll for.
-    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
-    assert not hook.done(), "the other identical call's result ended this question's wait"
-    assert not [
-        e
-        for e in captured
-        if e.get("type") == "response.elicitation_resolved"
-        and e.get("elicitation_id") == elicitation_id
-    ]
-
     await _post_external_conversation_item(
         client,
         session_id,
         "function_call_output",
-        {"call_id": "toolu_question_own", "output": "answered"},
-        source_id="src_fco_own",
+        {"call_id": "toolu_question", "output": "answered"},
+        source_id="src_fco_question",
         response_id="resp_question",
     )
     response = await asyncio.wait_for(hook, timeout=budget(5.0))
