@@ -469,6 +469,87 @@ async def test_local_shutdown_and_wrong_loop_cannot_confirm_grant(local_http_enf
     assert provider.change(replace(command, expected_version=1)) is None
 
 
+@pytest.mark.parametrize("operation", ["close", "replace"])
+def test_closed_loop_notification_failure_detaches_binding(tmp_path, operation):
+    provider = LocalNetworkControlProvider()
+    ca_paths = ensure_ca(cache_dir=tmp_path)
+
+    async def create_proxy():
+        grants = SandboxNetworkGrants({(HTTP.host, HTTP.port)}, max_duration=60)
+        proxy = EgressProxy(
+            parse_rules([f"GET {HTTP.host}:{HTTP.port}/baseline/**"]),
+            *ca_paths,
+            network_grants=grants,
+            optional_rules=parse_rules([f"GET {HTTP.host}:{HTTP.port}/optional/**"]),
+        )
+        await proxy.start_tcp()
+        return proxy, grants
+
+    async def lose_loop():
+        proxy, grants = await create_proxy()
+        provider.bind(LAUNCH, http=proxy)
+        command = grant_change(provider, expires_at=time.monotonic() + 20)
+        assert change_confirmed(command, provider.change(command))
+        # Drain real listeners before deliberately losing the lifecycle's loop.
+        for listener in proxy._servers:
+            listener.close()
+            await listener.wait_closed()
+        proxy._servers.clear()
+        return grants, command
+
+    with asyncio.Runner() as owner:
+        old_grants, command = owner.run(lose_loop())
+
+    def assert_detached():
+        assert old_grants.inspect(HTTP.host, HTTP.port).closed
+        assert provider._binding is None
+        assert provider.capabilities(LAUNCH) == NetworkControlCapabilities()
+        assert provider.inspect(LAUNCH, HTTP) is None
+        assert provider.change(command) is None
+        provider.close()
+
+    if operation == "close":
+        with pytest.raises(RuntimeError, match="Event loop is closed"):
+            provider.close()
+        assert_detached()
+        return
+
+    async def replace_after_loss():
+        candidate, candidate_grants = await create_proxy()
+        try:
+            snapshot = candidate_grants.inspect(HTTP.host, HTTP.port)
+            assert candidate_grants.grant(
+                HTTP.host,
+                HTTP.port,
+                generation=snapshot.generation,
+                expected_version=0,
+                expires_at=time.monotonic() + 20,
+                approval_id="review",
+            )
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                provider.bind(LAUNCH, http=candidate)
+            assert_detached()
+            closed = candidate_grants.inspect(HTTP.host, HTTP.port)
+            assert closed.closed
+            assert candidate.network_grant_status(HTTP.host, HTTP.port, closed).baseline
+            with pytest.raises(ValueError, match="live grant generation"):
+                provider.bind(LAUNCH, http=candidate)
+            fresh, fresh_grants = await create_proxy()
+            try:
+                provider.bind(LAUNCH, http=fresh)
+                observed = provider.inspect(LAUNCH, HTTP)
+                assert observed.last_change is None
+                assert not fresh_grants.allows(HTTP.host, HTTP.port)
+                assert not change_confirmed(command, provider.change(command))
+            finally:
+                await asyncio.wait_for(fresh.stop(), 3)
+        finally:
+            await asyncio.wait_for(candidate.stop(), 3)
+
+    with asyncio.Runner() as replacement_owner:
+        replacement_owner.run(replace_after_loss())
+
+
 async def test_local_observation_detects_expiry_during_evidence_collection(
     local_http_enforcement, monkeypatch
 ):

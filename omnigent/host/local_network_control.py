@@ -2,7 +2,9 @@
 
 The trusted launch owner supplies one actual enforcement instance and retains all
 writers in the host. No RPC, sandbox handle, approval decision or grant store is
-introduced here. HTTP calls must run on the proxy's serving loop.
+introduced here. HTTP calls must run on the proxy's serving loop. TCP mutations
+and teardown may wait for the broker condition; callers must run those off the
+host event loop.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import Literal
@@ -91,16 +94,22 @@ class LocalNetworkControlProvider:
                 if previous.grants is grants:
                     raise ValueError("replacement requires a fresh grant generation")
             grants._claim_control()
-            if previous is not None:
-                previous.grants.close()
+            self._binding = None
+            try:
+                if previous is not None:
+                    previous.grants.close()
+            except BaseException:
+                with suppress(Exception):
+                    grants.close()
+                raise
             self._binding = _Binding(launch, grants, http, named_tcp)
 
     def close(self) -> None:
         """Withdraw the current generation without asserting listener shutdown."""
         with self._lock:
-            if self._binding is not None:
-                self._binding.grants.close()
-                self._binding = None
+            binding, self._binding = self._binding, None
+            if binding is not None:
+                binding.grants.close()
 
     def capabilities(self, launch: NetworkControlLaunch) -> NetworkControlCapabilities:
         with self._lock:
