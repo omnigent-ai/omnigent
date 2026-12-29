@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
     from omnigent.harnesses.opencode_native.client import OpenCodeClient
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
-    from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
     from omnigent.inner.sandbox import SandboxPolicy
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.runner.subagent_routing import SubagentRouter
@@ -12463,6 +12463,88 @@ async def _auto_create_claude_terminal(
     return terminal_view
 
 
+def _sandbox_grants_file(sandbox: OSEnvSandboxSpec, cwd: str, path: Path) -> bool:
+    """
+    Return whether *sandbox* lets its processes read *path*.
+
+    A grant has to contain the file, and every dot-named part of the path (from
+    the home directory, else from the grant) has to be in ``cwd_allow_hidden``.
+    """
+    allowed = set(sandbox.cwd_allow_hidden or ())
+    base = Path(cwd).resolve()
+    home = Path.home().resolve()
+    target = path.resolve()
+    grants = [
+        cwd,
+        *(sandbox.read_paths or ()),
+        *(grant.path for grant in sandbox.write_path_specs),
+        *(sandbox.write_files or ()),
+    ]
+    for grant in grants:
+        root = (base / Path(grant).expanduser()).resolve()
+        if not target.is_relative_to(root):
+            continue
+        parts = target.relative_to(home if target.is_relative_to(home) else root).parts
+        if "*" in allowed or all(not p.startswith(".") or p in allowed for p in parts):
+            return True
+    return False
+
+
+def _sandbox_blocks_viewer_sign_in(
+    env_spec: TerminalEnvSpec, parent_os_env: OSEnvSpec | None, server_url: str
+) -> bool:
+    """
+    Return whether ``omnigent attach`` inside this sandbox could not sign in.
+
+    ``False`` when the pane is not confined, when this runner holds no sign-in
+    for *server_url* (the server may need none), or when the spec itself gives
+    the pane a way to authenticate.
+    """
+    from omnigent.cli_auth import (
+        _token_file_path,
+        load_databricks_workspace_host,
+        stored_token_status,
+    )
+
+    effective = build_terminal_os_env_spec(env_spec, parent_os_env_spec=parent_os_env)
+    sandbox = effective.sandbox
+    if sandbox is None or sandbox.type not in ("linux_bwrap", "darwin_seatbelt"):
+        return False
+    proxy = sandbox.credential_proxy
+    server_host = urllib.parse.urlsplit(server_url).hostname
+    if proxy is not None and any(entry.host == server_host for entry in proxy.entries):
+        return False
+    env_token = os.environ.get("OMNIGENT_REMOTE_AUTH_TOKEN", "").strip()
+    if env_token and "OMNIGENT_REMOTE_AUTH_TOKEN" in (sandbox.env_passthrough or ()):
+        return False
+    stored = (
+        stored_token_status(server_url) != "absent"
+        or load_databricks_workspace_host(server_url) is not None
+    )
+    if stored and _sandbox_grants_file(sandbox, effective.cwd or ".", _token_file_path()):
+        return False
+    return stored or bool(env_token)
+
+
+async def _clear_repl_terminal_label(server_client: httpx.AsyncClient, session_id: str) -> None:
+    """Drop the Terminal toggle that an earlier start stamped on this session."""
+    from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, UI_MODE_TERMINAL_VALUE
+
+    labels = await _session_labels_for_runner_spawn(
+        server_client=server_client, session_id=session_id
+    )
+    if labels.get(UI_MODE_LABEL_KEY) != UI_MODE_TERMINAL_VALUE:
+        return
+    try:
+        await server_client.patch(
+            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+            json={"labels": {UI_MODE_LABEL_KEY: ""}},
+            params={"include_usage": "false"},
+        )
+    except httpx.HTTPError:
+        _logger.warning("Could not clear the %s label for %s", UI_MODE_LABEL_KEY, session_id)
+
+
 async def _auto_create_repl_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -12470,7 +12552,7 @@ async def _auto_create_repl_terminal(
     *,
     server_client: httpx.AsyncClient,
     agent_spec: AgentSpec | ResolvedSpec | None = None,
-) -> SessionResourceView:
+) -> SessionResourceView | None:
     """
     Auto-create an Omnigent REPL terminal for a runner-hosted SDK session.
 
@@ -12496,6 +12578,11 @@ async def _auto_create_repl_terminal(
     OIDC token from ``omnigent login`` → ``~/.databrickscfg``), which
     holds because the runner lives on the user's machine.
 
+    The pane inherits the agent's sandbox. When that sandbox keeps the sign-in
+    out, no terminal is created and any earlier terminal label is cleared.
+    Running the viewer outside the sandbox is not an alternative: its ``!``
+    lines run a shell and it answers approvals as the session owner.
+
     :param session_id: Session/conversation identifier,
         e.g. ``"conv_abc123"``.
     :param resource_registry: Session resource registry for launching the
@@ -12507,7 +12594,8 @@ async def _auto_create_repl_terminal(
     :param server_client: Omnigent server client used to stamp the
         ``omnigent.ui: terminal`` presentation label that makes the web
         UI show the Chat/Terminal toggle.
-    :returns: The launched terminal's :class:`SessionResourceView`.
+    :returns: The launched terminal's :class:`SessionResourceView`, or
+        ``None`` when the sandbox would stop the viewer from signing in.
     """
     from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, UI_MODE_TERMINAL_VALUE
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
@@ -12537,6 +12625,15 @@ async def _auto_create_repl_terminal(
         # starts against the real attached terminal size.
         tmux_start_on_attach=True,
     )
+    if _sandbox_blocks_viewer_sign_in(env_spec, agent_os_env, server_url):
+        _logger.info(
+            "No omnigent REPL terminal for session %s: its sandbox keeps the sign-in "
+            "for %s out, so `omnigent attach` would be refused",
+            session_id,
+            server_url,
+        )
+        await _clear_repl_terminal_label(server_client, session_id)
+        return None
     terminal_view = await resource_registry.launch_auxiliary_terminal(
         session_id=session_id,
         terminal_name=_REPL_TERMINAL_NAME,

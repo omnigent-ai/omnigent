@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -851,6 +852,187 @@ async def test_auto_create_repl_terminal_inherits_agent_sandbox(
     assert launched_sandbox.type == "none"
     # The whole os_env is threaded through as the inheritance parent.
     assert captured["parent_os_env"] is agent_os_env
+
+
+_BOXED_SERVER_URL = "http://ap.example"
+
+
+async def _run_boxed_repl_auto_create(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sandbox: Any,
+    signed_in: bool = True,
+    labels: dict[str, str] | None = None,
+    data_dir: Path | None = None,
+) -> tuple[SessionResourceView | None, list[Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Run the REPL auto-create for an agent confined by *sandbox*.
+
+    :returns: The helper's result, launched specs, label PATCH bodies and
+        published events.
+    """
+    from omnigent.cli_auth import store_token
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "workspace"))
+    monkeypatch.setenv("RUNNER_SERVER_URL", _BOXED_SERVER_URL)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(data_dir or tmp_path / "home" / ".omnigent"))
+    if signed_in:
+        store_token(_BOXED_SERVER_URL, "stored-token", "user", time.time() + 3600)
+
+    launched: list[Any] = []
+    patches: list[dict[str, Any]] = []
+    published: list[dict[str, Any]] = []
+
+    class _Registry(SessionResourceRegistry):
+        async def launch_auxiliary_terminal(self, **kwargs: Any) -> SessionResourceView:
+            launched.append(kwargs["spec"])
+            return SessionResourceView(
+                id="terminal_tui_main",
+                type="terminal",
+                session_id=kwargs["session_id"],
+                name="tui",
+            )
+
+    class _ServerClient:
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            return httpx.Response(
+                200, json={"labels": labels or {}}, request=httpx.Request("GET", url)
+            )
+
+        async def patch(self, url: str, **kwargs: Any) -> httpx.Response:
+            patches.append(kwargs["json"])
+            return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
+
+    view = await _auto_create_repl_terminal(
+        "11c50cd73e9c32ccb0af5b9db291db8b",
+        _Registry(),  # type: ignore[arg-type]
+        lambda _sid, event: published.append(event),
+        server_client=_ServerClient(),  # type: ignore[arg-type]
+        agent_spec=AgentSpec(
+            spec_version=1,
+            name="sdk_worker",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "openai-agents"}),
+            os_env=OSEnvSpec(type="caller_process", cwd=".", sandbox=sandbox),
+        ),
+    )
+    return view, launched, patches, published
+
+
+def _egress_sandbox(**overrides: Any) -> Any:
+    from omnigent.inner.datamodel import OSEnvSandboxSpec
+
+    settings: dict[str, Any] = {
+        "type": "darwin_seatbelt",
+        "egress_rules": ["* ap.example/**"],
+    }
+    return OSEnvSandboxSpec(**{**settings, **overrides})
+
+
+@pytest.mark.parametrize("backend", ["darwin_seatbelt", "linux_bwrap"])
+@pytest.mark.asyncio
+async def test_repl_terminal_skipped_when_sandbox_hides_sign_in(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A viewer that could not sign in is never created or advertised."""
+    view, launched, patches, published = await _run_boxed_repl_auto_create(
+        tmp_path, monkeypatch, sandbox=_egress_sandbox(type=backend)
+    )
+
+    assert view is None
+    assert launched == []
+    assert patches == []
+    assert published == []
+
+
+@pytest.mark.asyncio
+async def test_repl_terminal_skip_clears_an_earlier_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session stamped by an earlier start loses its Terminal toggle."""
+    from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, UI_MODE_TERMINAL_VALUE
+
+    _view, launched, patches, _published = await _run_boxed_repl_auto_create(
+        tmp_path,
+        monkeypatch,
+        sandbox=_egress_sandbox(),
+        labels={UI_MODE_LABEL_KEY: UI_MODE_TERMINAL_VALUE},
+    )
+
+    assert launched == []
+    assert patches == [{"labels": {UI_MODE_LABEL_KEY: ""}}]
+
+
+@pytest.mark.asyncio
+async def test_repl_terminal_skipped_when_env_token_is_filtered_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runner's env token does not reach a sandbox that does not pass it."""
+    monkeypatch.setenv("OMNIGENT_REMOTE_AUTH_TOKEN", "env-token")
+
+    view, launched, _patches, _published = await _run_boxed_repl_auto_create(
+        tmp_path, monkeypatch, sandbox=_egress_sandbox(), signed_in=False
+    )
+
+    assert view is None
+    assert launched == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_sandbox",
+        "server_needs_no_sign_in",
+        "env_token_passed_through",
+        "data_dir_granted",
+        "hidden_data_dir_allowed",
+        "credential_proxy_signs_in",
+    ],
+)
+@pytest.mark.asyncio
+async def test_repl_terminal_kept_when_viewer_can_sign_in(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The terminal stays wherever ``omnigent attach`` can still sign in."""
+    from omnigent.inner.datamodel import (
+        CredentialProxyEntry,
+        CredentialProxySpec,
+        CredentialSourceSpec,
+        OSEnvSandboxSpec,
+    )
+
+    sandbox = _egress_sandbox()
+    data_dir = None
+    if case == "no_sandbox":
+        sandbox = OSEnvSandboxSpec(type="none")
+    elif case == "env_token_passed_through":
+        monkeypatch.setenv("OMNIGENT_REMOTE_AUTH_TOKEN", "env-token")
+        sandbox = _egress_sandbox(env_passthrough=["OMNIGENT_REMOTE_AUTH_TOKEN"])
+    elif case == "data_dir_granted":
+        data_dir = tmp_path / "data"
+        sandbox = _egress_sandbox(read_paths=[str(data_dir)])
+    elif case == "hidden_data_dir_allowed":
+        sandbox = _egress_sandbox(read_paths=["~/.omnigent"], cwd_allow_hidden=[".omnigent"])
+    elif case == "credential_proxy_signs_in":
+        entry = CredentialProxyEntry(
+            host="ap.example",
+            scheme="bearer",
+            source=CredentialSourceSpec(kind="env", env="VIEWER_TOKEN"),
+        )
+        sandbox = _egress_sandbox(credential_proxy=CredentialProxySpec(entries=[entry]))
+
+    view, launched, _patches, _published = await _run_boxed_repl_auto_create(
+        tmp_path,
+        monkeypatch,
+        sandbox=sandbox,
+        signed_in=case != "server_needs_no_sign_in",
+        data_dir=data_dir,
+    )
+
+    assert view is not None
+    assert len(launched) == 1
 
 
 @pytest.mark.parametrize(
