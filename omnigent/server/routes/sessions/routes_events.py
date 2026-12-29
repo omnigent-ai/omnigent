@@ -83,6 +83,7 @@ from omnigent.runner.launch_failure import (
 )
 from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_id
 from omnigent.runner.transports.ws_tunnel.frames import (
+    USAGE_USE_HTTP_ERROR,
     EventAckFrame,
     EventBatchFrame,
     encode_frame,
@@ -133,7 +134,7 @@ from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
 )
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, runner_usage_over_tunnel_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.project_session_cleanup import guarded_launch_read
@@ -1263,6 +1264,16 @@ def _legacy_side_chat_attachment(
     return len(texts) == 1 and side_chat_question_from_text(texts[0]) is not None
 
 
+def _is_sequenced_usage_report(payload: Mapping[str, Any]) -> bool:
+    """Whether a runner event is a usage report carrying ``data.usage_seq``."""
+    data = payload.get("data")
+    return (
+        payload.get("type") == _EXTERNAL_SESSION_USAGE_TYPE
+        and isinstance(data, dict)
+        and data.get("usage_seq") is not None
+    )
+
+
 def register_events_routes(
     router: APIRouter,
     *,
@@ -1684,6 +1695,12 @@ def register_events_routes(
         """Apply bounded, authenticated runner events through the HTTP event logic."""
         if len(batch.events) > 32 or len(encode_frame(batch).encode("utf-8")) > 256 * 1024:
             return EventAckFrame(batch.id, 0, "event batch exceeds count or size limit")
+        if not runner_usage_over_tunnel_enabled(app) and any(
+            _is_sequenced_usage_report(payload) for payload in batch.events
+        ):
+            # Turned off since this tunnel advertised sequenced usage: the runner
+            # re-posts the report over HTTP and keeps the session there a while.
+            return EventAckFrame(batch.id, 0, USAGE_USE_HTTP_ERROR)
         request = _RunnerEventContext(app, headers, owner, runner_id)
         delta_authorization = None
         for index, payload in enumerate(batch.events):
@@ -1703,11 +1720,7 @@ def register_events_routes(
                     request, batch.session_id, body, delta_authorization=delta_authorization
                 )
             except _RunnerNotBoundError:
-                if (
-                    event_type == _EXTERNAL_SESSION_USAGE_TYPE
-                    and isinstance(payload.get("data"), dict)
-                    and payload["data"].get("usage_seq") is not None
-                ):
+                if _is_sequenced_usage_report(payload):
                     # Only a runner that falls back to HTTP sends a sequenced
                     # usage report here, and over HTTP the report applies as it
                     # does today, so refuse it rather than drop it.

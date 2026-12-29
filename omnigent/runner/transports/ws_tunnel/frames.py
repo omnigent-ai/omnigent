@@ -229,6 +229,8 @@ EVENT_INGEST_CAPABILITY = "session-event-ingest-v1"
 # Advertised on event.ready by a server that orders usage reports by
 # ``data.usage_seq``, so the runner may send ``external_session_usage`` here.
 EVENT_USAGE_SEQ_CAPABILITY = "session-usage-seq-v1"
+# Acknowledgement error telling the runner to post this session's usage over HTTP.
+USAGE_USE_HTTP_ERROR = "use_http"
 
 # Close reason (with code 1000) a runner sends when its idle watchdog found no
 # active work, so the server settles the runner's sessions instead of failing them.

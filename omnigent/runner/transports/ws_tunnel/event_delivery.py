@@ -18,6 +18,7 @@ from websockets.exceptions import ConnectionClosed
 from omnigent.errors import ErrorCode
 from omnigent.runner.transports.ws_tunnel.frames import (
     EVENT_USAGE_SEQ_CAPABILITY,
+    USAGE_USE_HTTP_ERROR,
     EventAckFrame,
     EventBatchFrame,
     encode_frame,
@@ -32,8 +33,6 @@ _USAGE_TYPE = "external_session_usage"
 # A usage report not acknowledged within this bound goes over HTTP instead, so
 # the cost a budget check reads lags HTTP delivery by at most this much.
 _USAGE_TUNNEL_TIMEOUT_S = 2.0
-# Acknowledgement error telling the runner to post this session's usage over HTTP.
-USAGE_USE_HTTP_ERROR = "use_http"
 # How long a session stays on HTTP after a ``use_http`` answer. Bounded, so a
 # server that turns usage-over-tunnel off and on again gets the session back
 # without a runner restart, while asking it at most once per period.

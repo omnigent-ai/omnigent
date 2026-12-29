@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from omnigent.runner.transports.ws_tunnel.frames import (
     EVENT_INGEST_CAPABILITY,
     EVENT_USAGE_SEQ_CAPABILITY,
+    USAGE_USE_HTTP_ERROR,
     EventAckFrame,
     EventBatchFrame,
     EventReadyFrame,
@@ -24,7 +25,12 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     encode_frame,
 )
 from omnigent.runtime import telemetry
-from omnigent.server.routes import runner_tunnel
+from omnigent.server.feature_flags import (
+    FEATURES_ENV_VAR,
+    Feature,
+    FeatureFlags,
+    resolve_feature_flags,
+)
 from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.telemetry.events import NativeSessionUsageEvent
@@ -34,6 +40,19 @@ from tests.server.helpers import create_test_agent
 
 _RUNNER_ID = "runner-usage-seq"
 _EPOCH = "e1"
+_USAGE_OVER_TUNNEL = Feature.RUNNER_USAGE_OVER_TUNNEL.value
+
+
+def _set_usage_over_tunnel(app: FastAPI, enabled: bool) -> None:
+    app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: _USAGE_OVER_TUNNEL if enabled else f"-{_USAGE_OVER_TUNNEL}"}
+    )
+
+
+@pytest.fixture(autouse=True)
+def _usage_over_tunnel_on(app: FastAPI) -> None:
+    """Tunnel tests run with the feature on; the ones about the gate turn it off."""
+    _set_usage_over_tunnel(app, True)
 
 
 def _usage(data: dict[str, Any], n: int | None = None, epoch: str = _EPOCH) -> dict[str, Any]:
@@ -380,7 +399,7 @@ async def _close(comm: ApplicationCommunicator) -> None:
         await comm.wait(timeout=budget(2.0))
 
 
-@pytest.mark.parametrize(
+_USAGE_SHAPES = pytest.mark.parametrize(
     ("data", "expect_cost", "expect_context"),
     [
         ({"cumulative_cost_usd": 0.25, "cost_complete": True}, 0.25, None),
@@ -389,6 +408,9 @@ async def _close(comm: ApplicationCommunicator) -> None:
     ],
     ids=["cost", "context", "merged"],
 )
+
+
+@_USAGE_SHAPES
 async def test_tunnel_usage_report_applies_like_http(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -497,53 +519,94 @@ async def test_tunnel_frame_trace_context_parents_the_ingest_span(
     assert carriers == [("runner.event_batch", trace)]
 
 
+@_USAGE_SHAPES
+async def test_tunnel_usage_report_goes_to_http_while_off(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    data: dict[str, Any],
+    expect_cost: float | None,
+    expect_context: str | None,
+) -> None:
+    """Off, the tunnel applies nothing and the runner's HTTP re-post applies the report."""
+    session_id = await _session(client)
+    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, _RUNNER_ID)
+    _set_usage_over_tunnel(app, False)
+    comm, _ = await _connect(app)
+    try:
+        ack = await _send_batch(comm, EventBatchFrame("b1", session_id, [_usage(data, n=1)]))
+    finally:
+        await _close(comm)
+
+    assert ack == EventAckFrame("b1", 0, USAGE_USE_HTTP_ERROR)
+    assert "total_cost_usd" not in _usage_of(db_uri, session_id)
+    assert _context_tokens(db_uri, session_id) is None
+    assert "omnigent.usage_seq" not in _conversation(db_uri, session_id).labels
+
+    await _post(client, session_id, _usage(data, n=1))
+    assert _usage_of(db_uri, session_id).get("total_cost_usd") == expect_cost
+    assert _context_tokens(db_uri, session_id) == expect_context
+    assert _seq_label(db_uri, session_id)["n"] == 1
+
+
+async def test_turning_it_off_mid_connection_sends_the_next_report_to_http(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The gate is read per sequenced batch, so no reconnect is needed either way."""
+    session_id = await _session(client)
+    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, _RUNNER_ID)
+    comm, ready = await _connect(app)
+    try:
+        first = await _send_batch(
+            comm, EventBatchFrame("b1", session_id, [_usage({"context_tokens": 11}, n=1)])
+        )
+        _set_usage_over_tunnel(app, False)
+        refused = await _send_batch(
+            comm, EventBatchFrame("b2", session_id, [_usage({"context_tokens": 22}, n=2)])
+        )
+        # Other runner events on the tunnel are not part of the gate.
+        unsequenced = await _send_batch(
+            comm, EventBatchFrame("b3", session_id, [_usage({"context_tokens": 33})])
+        )
+        _set_usage_over_tunnel(app, True)
+        resumed = await _send_batch(
+            comm, EventBatchFrame("b4", session_id, [_usage({"context_tokens": 44}, n=3)])
+        )
+    finally:
+        await _close(comm)
+
+    assert EVENT_USAGE_SEQ_CAPABILITY in ready.capabilities
+    assert first == EventAckFrame("b1", 1)
+    assert refused == EventAckFrame("b2", 0, USAGE_USE_HTTP_ERROR)
+    assert unsequenced == EventAckFrame("b3", 1)
+    assert resumed == EventAckFrame("b4", 1)
+    assert _context_tokens(db_uri, session_id) == "44"
+    assert _seq_label(db_uri, session_id)["n"] == 3
+
+
+class _RaisingFlags(FeatureFlags):
+    def enabled(self, feature: Feature) -> bool:
+        raise RuntimeError("flags unavailable")
+
+
 @pytest.mark.parametrize(
-    ("env", "decide", "advertised"),
+    ("flags", "advertised"),
     [
-        (None, None, False),
-        ("1", None, True),
-        ("0", None, False),
-        (None, lambda _ws: True, True),
-        ("1", lambda _ws: False, False),
-        ("1", "raise", False),
-        (None, "async-on", True),
-        ("1", "async-off", False),
+        (resolve_feature_flags({}), False),
+        (resolve_feature_flags({FEATURES_ENV_VAR: _USAGE_OVER_TUNNEL}), True),
+        (resolve_feature_flags({FEATURES_ENV_VAR: f"-{_USAGE_OVER_TUNNEL}"}), False),
+        (None, False),
+        (_RaisingFlags(), False),
     ],
-    ids=[
-        "default",
-        "env-on",
-        "env-off",
-        "app-on",
-        "app-off-wins",
-        "app-fails",
-        "app-async-on",
-        "app-async-off-wins",
-    ],
+    ids=["default", "on", "off", "missing", "raising"],
 )
 async def test_ready_advertises_usage_seq_only_when_enabled(
-    app: FastAPI,
-    monkeypatch: pytest.MonkeyPatch,
-    env: str | None,
-    decide: object,
-    advertised: bool,
+    app: FastAPI, flags: FeatureFlags | None, advertised: bool
 ) -> None:
-    if env is None:
-        monkeypatch.delenv(runner_tunnel.RUNNER_USAGE_OVER_TUNNEL_ENV_VAR, raising=False)
+    if flags is None:
+        del app.state.feature_flags
     else:
-        monkeypatch.setenv(runner_tunnel.RUNNER_USAGE_OVER_TUNNEL_ENV_VAR, env)
-    if decide == "raise":
-
-        def decide(_ws: object) -> bool:
-            raise RuntimeError("decision unavailable")
-
-    elif decide in ("async-on", "async-off"):
-        value = decide == "async-on"
-
-        async def decide(_ws: object) -> bool:
-            return value
-
-    if decide is not None:
-        app.state.runner_usage_over_tunnel = decide
+        app.state.feature_flags = flags
     comm, ready = await _connect(app)
     await _close(comm)
 

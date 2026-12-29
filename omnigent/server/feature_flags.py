@@ -121,6 +121,7 @@ class Feature(StrEnum):
     GITHUB_ETAG_READS = "github_etag_reads"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
+    RUNNER_USAGE_OVER_TUNNEL = "runner_usage_over_tunnel"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
@@ -204,6 +205,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.RUNNER_USAGE_OVER_TUNNEL,
+        description=(
+            "Let runners send their sessions' usage reports on the runner tunnel instead "
+            "of over HTTP. Read when a tunnel's event ingest becomes ready and again on "
+            "each tunneled report, so turning it off sends each session's next report "
+            "back to HTTP without a reconnect"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
         default_enabled=False,
     ),
@@ -1188,6 +1202,26 @@ def child_questions_to_parent_stamp() -> bool | None:
 def kms_envelope_writes_enabled() -> bool:
     """Whether an oversized credential write may request a new KMS data key."""
     return _serving_feature_enabled(Feature.KMS_ENVELOPE_WRITES)
+
+
+def runner_usage_over_tunnel_enabled(app: object) -> bool:
+    """
+    Whether *app*'s runner tunnels may carry sequenced session usage reports, right now.
+
+    Read when a tunnel's event ingest becomes ready and again on each sequenced report,
+    so turning it off sends each session's next report back to HTTP without waiting for
+    the tunnel to reconnect. An app without feature flags, or whose flags fail, reads off.
+    """
+    flags = getattr(getattr(app, "state", None), "feature_flags", None)
+    if flags is None:
+        return False
+    try:
+        return bool(flags.enabled(Feature.RUNNER_USAGE_OVER_TUNNEL))
+    except Exception:
+        _logger.warning(
+            "Couldn't read runner_usage_over_tunnel; treating it as off", exc_info=True
+        )
+        return False
 
 
 def import_progress_enabled() -> bool:
