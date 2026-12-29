@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from omnigent.factory.slack_trigger import ManagerPlacement
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
-#: The forwards a watcher sends per run; the server refuses more per rule in a rolling hour.
+#: Maximum forwards per run; the server also enforces a per-rule clock-hour limit.
 RULE_WATCHER_FORWARDS_PER_RUN = 20
 #: The only event a rule's watcher forwards so far.
 ISSUE_OPENED = "issue_opened"
