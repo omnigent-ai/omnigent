@@ -1602,6 +1602,30 @@ async def test_unknown_binding_never_authorizes_task_retirement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "jira"])
+async def test_only_a_github_rule_watcher_is_skipped_without_a_pause(
+    make: Any, provider: str
+) -> None:
+    """A newer server's GitHub rule watcher, also shaped as a Slack manager's, is skipped, not
+    paused. Another provider's header still reads as a Slack manager whose link is missing."""
+    app, _client, project, _binding, task = await _manager(make)
+    tasks = app.state.scheduled_task_store
+    rule = uuid.uuid4().hex
+    target = {"projectId": project, "bindingId": rule, "ruleId": rule}
+    header = {"source": "slack", "provider": provider, "factoryTarget": target}
+    prompt = f"<!-- omnigent-trigger v1 {json.dumps(header, separators=(',', ':'))} -->\nWatch"
+    task = tasks.update(task.id, prompt=prompt)
+    # Factory is on, and no Slack link has the rule's id.
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        delivered, run = await _fire(app, task)
+    assert delivered == [] and run.status == "skipped"
+    github = provider == "github"
+    assert tasks.get(task.id).state == ("active" if github else "paused")
+    beta = any(table.startswith("beta_factory_") for table in _factory_tables(statements))
+    assert beta is not github
+
+
+@pytest.mark.asyncio
 async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     """Settings owns state and canonical rebuilding, while Automations exposes only reads."""
     from omnigent.factory.beta.slack_manager import manager_configuration

@@ -1,5 +1,5 @@
 // Grouping journeys guard action intersections, cache refresh and mixed-version refusals.
-import { useState } from "react";
+import { memo, Profiler, useState } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -11,8 +11,10 @@ import {
   ticketGroupings,
   type FactorySettings,
   type TicketGroup,
+  type Ticket,
 } from "@/lib/factoryApi";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { TicketCards } from "./FactoryTicketCards";
 import { serveFactoryHttp } from "@/test/factoryHttp";
 
 const PROJECT = "0123456789abcdef0123456789abcdef";
@@ -81,6 +83,101 @@ function mount(currentSettings: FactorySettings, kind?: string) {
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("keeps a grouped card list out of unrelated layout commits", async () => {
+  const requests: string[] = [];
+  const commits = vi.fn();
+  const unread: string[] = [];
+  const groupedTicket: Ticket = {
+    id: "one",
+    title: "Synthetic grouped ticket",
+    description: "",
+    stage_id: "open",
+    latest_update: null,
+    requested_by: "owner@example.com",
+    last_position: 0,
+    labels: [],
+    related_ids: [],
+    comment_count: 0,
+    updated_at: 0,
+  };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    requests.push(url.pathname + url.search);
+    if (url.pathname.endsWith("/lanes"))
+      return Response.json({
+        group: "owner",
+        lanes: [{ value: "owner@example.com" }],
+        next_cursor: null,
+        has_more: false,
+      });
+    if (url.pathname.endsWith("/counts"))
+      return Response.json({
+        group: "owner",
+        lanes: [{ value: "owner@example.com", stages: [{ id: "open", count: 1, more: false }] }],
+      });
+    return Response.json({ data: [groupedTicket], next_cursor: null });
+  });
+  // The adapter profiles the real list and receives the cell's actual ticket array.
+  const Cards = memo(function Cards({
+    tickets,
+    emptyLabel,
+  }: {
+    tickets: Ticket[];
+    emptyLabel: string;
+  }) {
+    return (
+      <Profiler id="grouped cards" onRender={commits}>
+        <TicketCards
+          tickets={tickets}
+          unread={unread}
+          selectedTicketId={null}
+          emptyLabel={emptyLabel}
+        />
+      </Profiler>
+    );
+  });
+  function Layout() {
+    const [clearance, setClearance] = useState(false);
+    return (
+      <>
+        <button type="button" onClick={() => setClearance(!clearance)}>
+          Change clearance
+        </button>
+        <FactoryTicketGroups
+          projectId={PROJECT}
+          projectName="Synthetic"
+          actions={{}}
+          viewerId={null}
+          stages={stages}
+          group="owner"
+          stageCounts={new Map()}
+          overlayClearance={clearance ? "1rem" : undefined}
+          renderCards={(tickets, emptyLabel) => <Cards tickets={tickets} emptyLabel={emptyLabel} />}
+        />
+      </>
+    );
+  }
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const view = render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider>
+        <MemoryRouter>
+          <Layout />
+        </MemoryRouter>
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  await screen.findByRole("link", { name: "Synthetic grouped ticket" });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const before = commits.mock.calls.length;
+  const reads = requests.length;
+  fireEvent.click(screen.getByRole("button", { name: "Change clearance" }));
+  expect(commits).toHaveBeenCalledTimes(before);
+  expect(requests).toHaveLength(reads);
+  view.unmount();
+  client.clear();
+});
 
 it.each(["supported", "unmarked", "wrong-group", "wrong-value", "lanes422", "counts422"])(
   "switches groups, refreshes caches and refuses unsupported Kind responses: %s",

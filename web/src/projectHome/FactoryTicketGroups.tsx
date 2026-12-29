@@ -545,13 +545,18 @@ function GroupCell({
     ...GROUP_QUERY,
   });
   useReportRefusal(cell.error, onRefused, group);
+  const pages = cell.data?.pages;
   const tickets = useMemo(
-    () => (empty ? [] : cell.data?.pages.flatMap((page) => page.data)),
-    [empty, cell.data],
+    () => (empty ? [] : (pages?.flatMap((page) => page.data) ?? [])),
+    [empty, pages],
   );
-  useReportTicketPages(reportTicketPages, JSON.stringify([group, value, stage.id]), tickets);
+  useReportTicketPages(
+    reportTicketPages,
+    JSON.stringify([group, value, stage.id]),
+    empty || pages !== undefined ? tickets : undefined,
+  );
   let content: ReactNode = renderCards(
-    empty ? [] : (cell.data?.pages ?? []).flatMap((page) => page.data),
+    tickets,
     // A page can come back short while the cell has more.
     !empty && cell.hasNextPage ? "No tickets yet" : "No tickets",
     stage,

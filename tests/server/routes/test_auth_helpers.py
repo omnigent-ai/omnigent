@@ -717,6 +717,21 @@ def test_factory_session_store_filter_dispatches_extension_result(db_uri: str, c
     assert access.level == LEVEL_READ
 
 
+@pytest.mark.parametrize("allowed", [True, False], ids=["allow", "deny"])
+def test_a_positional_check_access_decides_a_child(db_uri: str, conv_store, allowed: bool) -> None:
+    """Gate on, every flag off: a store whose check takes no keywords decides a child GET."""
+    from omnigent.server.session_sharing import factory_session_policy_scope
+
+    class PositionalPermissions(SqlAlchemyPermissionStore):
+        def check_access(self, user_id, conversation_id, required_level):
+            return allowed
+
+    permissions, root = PositionalPermissions(db_uri), conv_store.create_conversation()
+    child = conv_store.create_conversation(parent_conversation_id=root.id)
+    with factory_session_policy_scope(_factory_runtime(db_uri, owner_flag=False)):
+        assert _allowed("snapshot", ALICE, child.id, permissions, conv_store) is allowed
+
+
 @pytest.mark.parametrize("helper", ["check", "snapshot"])
 @pytest.mark.parametrize("target", ["root", "child"])
 def test_owner_flag_off_costs_main_statements_plus_one_project_select(
