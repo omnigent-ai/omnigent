@@ -5603,10 +5603,12 @@ async def _resume_managed_host(
     """Run one resume attempt, retaining the uncoordinated path when the gate is off.
 
     :param seen_at: The host row's ``updated_at`` when a forced wake first read it, or
-        ``None`` to read it here, before the lock.
+        ``None`` to read it here, before the lock only when another wake holds it,
+        otherwise from the first host read under the lock.
     """
+    resume_lock = _resume_locks.setdefault(host_id, asyncio.Lock())
     if force:
-        if seen_at is None:
+        if seen_at is None and resume_lock.locked():
             seen = await asyncio.to_thread(host_store.get_host, host_id)
             seen_at = seen.updated_at if seen is not None else None
     # Cross-replica DB liveness (freshness-gated): never trust the per-replica
@@ -5631,7 +5633,6 @@ async def _resume_managed_host(
         )
 
     # Single-flight per host (see _resume_locks).
-    resume_lock = _resume_locks.setdefault(host_id, asyncio.Lock())
     async with resume_lock:
         # Re-check under the lock: a concurrent waker may have brought the host
         # online while we waited.
@@ -5651,8 +5652,12 @@ async def _resume_managed_host(
         if not managed_resume_single_flight_enabled():
             # Off: only this process's lock keeps the resume single-flight, as before.
             target = await _resumable_host(host_store, host_id, config)
-            if target is not None and not recovered(target[0]):
-                host, launcher, sandbox_id = target
+            if target is None:
+                return
+            host, launcher, sandbox_id = target
+            if seen_at is None:
+                seen_at = host.updated_at
+            if not recovered(host):
                 await wake(launcher, host, sandbox_id=sandbox_id)
             return
         # One resume per host across replicas: a wake that loses the claim waits for the
@@ -5661,12 +5666,15 @@ async def _resume_managed_host(
         observed_after: int | None = None
 
         async def resume_unleased() -> None:
+            nonlocal seen_at
             # Turned off while this wake waited: it resumes from here as an off wake does,
             # unless the host heartbeated after the wake began.
             target = await _resumable_host(host_store, host_id, config)
             if target is None:
                 return
             fresh_host, fresh_launcher, fresh_sandbox_id = target
+            if seen_at is None:
+                seen_at = fresh_host.updated_at
             if recovered(fresh_host) or (
                 observed_after is not None
                 and host_is_live(fresh_host)
@@ -5685,6 +5693,8 @@ async def _resume_managed_host(
             if target is None:
                 return
             host, launcher, sandbox_id = target
+            if seen_at is None:
+                seen_at = host.updated_at
             if recovered(host):
                 return
             if observed_after is None:

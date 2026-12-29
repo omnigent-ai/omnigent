@@ -44,7 +44,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _publish_sandbox_status,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostStore
+from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, Host, HostStore
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import FakeSandboxLauncher, HostStartInvocation
 
@@ -707,6 +707,17 @@ async def test_overlapping_forced_wakes_from_different_sessions_preserve_first_t
     tasks = [first]
     try:
         assert await asyncio.to_thread(provider.resume_entered.wait, 10)
+        baseline_read = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        original_read = hosts.get_host
+
+        def read(host_id: str, *, include_deleted: bool = False) -> Host | None:
+            host = original_read(host_id, include_deleted=include_deleted)
+            if host_id == launch.host_id:
+                loop.call_soon_threadsafe(baseline_read.set)
+            return host
+
+        monkeypatch.setattr(hosts, "get_host", read)
         tasks.append(
             asyncio.create_task(
                 resume_managed_host(
@@ -716,11 +727,7 @@ async def test_overlapping_forced_wakes_from_different_sessions_preserve_first_t
         )
         if single_flight:
             # A different session waits on the active flight before it can reach the lock.
-            flight = managed._resume_tasks.get(launch.host_id)
-            assert flight is not None
-            async with asyncio.timeout(5):
-                while flight.waiters < 2:
-                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(baseline_read.wait(), 5)
         else:
             await asyncio.wait_for(lock.queued.wait(), 5)
     finally:

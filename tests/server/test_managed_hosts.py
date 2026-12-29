@@ -5603,8 +5603,8 @@ async def test_wake_that_loses_the_claim_settles_by_whether_the_winners_host_reg
     assert launch.settled.is_set() and fake.resumed == []
     assert (launch.error is None) is (gives_up is None)
     if gives_up == "claims":
-        # One read per claim, after the forced wake's read of the host before the lock.
-        assert len(host_reads) == managed._RESUME_CLAIM_ATTEMPTS + 1
+        # One read per claim, including the forced wake's baseline under the lock.
+        assert len(host_reads) == managed._RESUME_CLAIM_ATTEMPTS
 
 
 @pytest.mark.usefixtures("resume_single_flight")
@@ -5626,8 +5626,7 @@ async def test_wake_that_loses_the_claim_leaves_a_host_that_registers_after_its_
     def _read(host_id: str, *, include_deleted: bool = False) -> Host | None:
         nonlocal reads
         reads += 1
-        # Read 1 precedes the lock and read 2 is the first claim's.
-        if reads == 3:
+        if reads == 2:
             # The winner's host registers on its replica, and its resume finishes.
             winner.upsert_on_connect(host_id=host_id, name=host.name, user_id=_OWNER)
             assert winner.update_managed_recovery(
@@ -5640,7 +5639,7 @@ async def test_wake_that_loses_the_claim_leaves_a_host_that_registers_after_its_
 
     await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
 
-    assert (reads, fake.resumed) == (3, [])
+    assert (reads, fake.resumed) == (2, [])
 
 
 @pytest.mark.usefixtures("resume_single_flight")
