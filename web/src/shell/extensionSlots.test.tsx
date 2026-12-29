@@ -8,12 +8,7 @@ it("renders no app-wide overlays by default", () => {
   expect(container).toBeEmptyDOMElement();
 });
 
-it.each([
-  [null, false],
-  ["c1", true],
-])("returns no transcript banners by default (session %s, task preview %s)", (id, tasks) => {
-  const { result } = renderHook(() =>
-    useTranscriptBanners({ conversationId: id, hasTaskBanner: tasks }),
-  );
-  expect(result.current).toEqual({ pinned: null, floating: null });
+it.each([null, "c1"])("returns no transcript banners by default (session %s)", (id) => {
+  const { result } = renderHook(() => useTranscriptBanners({ conversationId: id }));
+  expect(result.current).toEqual({ floating: null });
 });

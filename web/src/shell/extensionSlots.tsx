@@ -1,4 +1,4 @@
-import type { ReactElement, ReactNode } from "react";
+import type { ReactNode } from "react";
 
 /*
  * UI slots for a downstream build of this app that brings its own components.
@@ -16,27 +16,17 @@ export function AppShellExtensionOverlays(): ReactNode {
 
 /** Extra banners for the transcript of the session in view. */
 export interface TranscriptBanners {
-  /**
-   * Pinned above the transcript, under the task preview, or `null` when nothing
-   * shows. An element tightens the transcript's top padding as the task preview
-   * does, so return one only when the banner is visible.
-   */
-  pinned: ReactElement | null;
   /** Floating at the top of the transcript, after the built-in banners. */
   floating: ReactNode | null;
 }
 
-const NO_TRANSCRIPT_BANNERS: TranscriptBanners = { pinned: null, floating: null };
+const NO_TRANSCRIPT_BANNERS: TranscriptBanners = { floating: null };
 
 /**
  * Returns the transcript's extra banners. It is a hook, so a replacement may
  * call other hooks. `conversationId` is the session in view, or `null` before
- * one is open; `hasTaskBanner` says whether the task preview is pinned above
- * the transcript.
+ * one is open.
  */
-export function useTranscriptBanners(_: {
-  conversationId: string | null;
-  hasTaskBanner: boolean;
-}): TranscriptBanners {
+export function useTranscriptBanners(_: { conversationId: string | null }): TranscriptBanners {
   return NO_TRANSCRIPT_BANNERS;
 }
