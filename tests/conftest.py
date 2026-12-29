@@ -1019,11 +1019,13 @@ def _reuse_request_validators() -> Generator[None, None, None]:
     from fastapi._compat import v2
 
     build = v2.TypeAdapter
-    validators: dict[tuple[Any, str], Any] = {}
+    validators: dict[tuple[Any, tuple[Any, ...], str], Any] = {}
 
     def reuse_or_build(annotated: Any, *, config: Any = None) -> Any:
         annotation, *metadata = get_args(annotated)
-        key = (annotation, repr((annotation, metadata, config)))
+        # Distinct default factories can have the same repr, so compare them directly.
+        factories = tuple(getattr(item, "default_factory", None) for item in metadata)
+        key = (annotation, factories, repr((annotation, metadata, config)))
         try:
             if key not in validators:
                 validators[key] = build(annotated, config=config)
