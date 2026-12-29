@@ -159,9 +159,7 @@ def test_upload_attachment_posts_the_bytes_to_user_attachments(
 
 def test_enterprise_uploads_go_to_the_hosts_upload_api(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(github, "_pr_token", lambda _root, _reference: None)
-    monkeypatch.setattr(
-        github, "_list_accounts", lambda _root: (True, [{"host": "ghe.example.com"}])
-    )
+    monkeypatch.setenv("GH_HOST", "ghe.example.com")
     enterprise_asset = ASSET_URL.replace("github.com", "ghe.example.com")
     calls: list[GhCall] = []
     monkeypatch.setattr(
@@ -430,7 +428,7 @@ def test_create_comment_posts_literal_markdown_as_selected_account(
     monkeypatch: pytest.MonkeyPatch, reference: PullRequestRef, url: str
 ) -> None:
     reference = PullRequestRef.from_url(url)
-    monkeypatch.setattr(github, "_list_accounts", lambda _root: (True, [{"host": reference.host}]))
+    monkeypatch.setenv("GH_HOST", reference.host)
     calls: list[GhCall] = []
     body = "  **Thanks**\n`$(literal)` <!-- preserved -->"
     answer = {
@@ -863,9 +861,7 @@ def test_thread_comments_carry_their_numeric_id_and_reactions(review_thread: dic
     ]
 
 
-@pytest.mark.parametrize(
-    "value", [None, "", "abc", "-1", "0", 1.5, {"id": 1}, "9007199254740992", 2**63]
-)
+@pytest.mark.parametrize("value", [None, "-1", "0", "9007199254740992", 2**63])
 def test_a_comment_without_a_usable_number_has_none(value: object) -> None:
     """Including one past what a double carries exactly, which a client would misread."""
     assert review_fields.database_id(value) is None

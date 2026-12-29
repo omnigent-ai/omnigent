@@ -288,6 +288,11 @@ def test_direct_model_workflows_use_the_tagged_request_builder(name):
 @pytest.mark.parametrize("name", ["doc-sync", "security-triage", "issue-triage", "polly-review"])
 def test_native_model_workflows_use_gateway_routes_and_validate_context(name):
     source = (ROOT / f".github/workflows/{name}.yml").read_text()
-    assert "ci_gateway_base_url(gw, 'anthropic')" in source
+    if name == "polly-review":
+        assert "python -m dev.polly_review" in source
+        source = (ROOT / "dev/polly_review.py").read_text()
+        assert 'ci_gateway_base_url(base_url, "anthropic")' in source
+    else:
+        assert "ci_gateway_base_url(gw, 'anthropic')" in source
     assert "ci_request_tags(strict=True)" in source
     assert "gw + '/anthropic'" not in source

@@ -8,10 +8,12 @@ provider that speaks the OpenAI Chat Completions API format.
 from __future__ import annotations
 
 import codecs
+import ipaddress
 import json
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -36,6 +38,31 @@ from omnigent.llms.types import (
 )
 
 _logger = logging.getLogger(__name__)
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _http_client(url: str, timeout: int) -> httpx.AsyncClient:
+    """Return an HTTP client for ``url`` that sends loopback traffic direct, not via proxy.
+
+    httpx applies ``HTTP_PROXY`` to ``127.0.0.1`` unless ``NO_PROXY`` lists that
+    exact address (it only exempts ``localhost`` by name), so a local Ollama
+    would be routed through a corporate proxy. A ``None`` mount sends only this
+    loopback host direct; other hosts keep environment proxies.
+    """
+    host = urlsplit(url).hostname or ""
+    if not _is_loopback_host(host):
+        return httpx.AsyncClient(timeout=timeout)
+    pattern_host = f"[{host}]" if ":" in host else host
+    return httpx.AsyncClient(timeout=timeout, mounts={f"all://{pattern_host}": None})
+
 
 # Timeout for non-streaming requests (seconds)
 _REQUEST_TIMEOUT = 120
@@ -67,18 +94,35 @@ class OpenAICompatibleAdapter(BaseAdapter):
     def _build_headers(
         self,
         api_key_override: str | None = None,
+        extra_headers: object = None,
     ) -> dict[str, str]:
         """
         Build HTTP headers for the request.
 
         :param api_key_override: API key from ``connection_params``.
             ``None`` means no auth header is added.
+        :param extra_headers: Caller-supplied headers from
+            ``connection_params["extra_headers"]``, a ``dict[str, str]``
+            that only programmatic callers can pass (agent-spec YAML
+            connections are stringified); string entries are merged last
+            and override built headers.
         :returns: Headers dict with Authorization if an API key is
             provided.
         """
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key_override:
             headers["Authorization"] = f"Bearer {api_key_override}"
+        # Databricks-local divergence (see third_party/sync): caller-supplied headers
+        # win so MAS can reach CP serving endpoints through the Barnacle proxy with a
+        # `host` header plus s2s auth headers instead of a bearer token.
+        if isinstance(extra_headers, dict):
+            headers.update(
+                {
+                    key: value
+                    for key, value in extra_headers.items()
+                    if isinstance(key, str) and isinstance(value, str)
+                }
+            )
         return headers
 
     def _build_payload(
@@ -131,7 +175,9 @@ class OpenAICompatibleAdapter(BaseAdapter):
         :param stream: Enable streaming.
         :param extra: Additional kwargs.
         :param connection_params: Per-call overrides. Supported keys:
-            ``"api_key"``, ``"base_url"``.
+            ``"api_key"``, ``"base_url"``, and ``"extra_headers"`` (a
+            ``dict[str, str]`` for programmatic callers; see
+            :meth:`_build_headers`).
         :param timeout: Request timeout in seconds. ``None`` uses
             the module default.
         :returns: Response dict or async iterator of chunk dicts.
@@ -151,20 +197,8 @@ class OpenAICompatibleAdapter(BaseAdapter):
         url = f"{effective_base}/chat/completions"
         headers = self._build_headers(
             api_key_override=params.get("api_key"),
+            extra_headers=params.get("extra_headers"),
         )
-        # Databricks-local divergence (see third_party/sync): merge caller-supplied
-        # headers threaded through connection_params. MAS routes CP serving-endpoint
-        # calls through the Barnacle forward proxy for CP→CP mTLS, which needs a
-        # `host` header + s2s auth headers rather than a bearer token.
-        extra_headers: object = params.get("extra_headers")
-        if isinstance(extra_headers, dict):
-            headers.update(
-                {
-                    key: value
-                    for key, value in extra_headers.items()
-                    if isinstance(key, str) and isinstance(value, str)
-                }
-            )
         if gateway_request_tag_headers(effective_base):
             headers = with_ci_request_tags(headers)
 
@@ -201,7 +235,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
         :returns: Parsed JSON response dict.
         :raises httpx.HTTPStatusError: On non-2xx status.
         """
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with _http_client(url, timeout) as client:
             resp = await client.post(
                 url,
                 headers=headers,
@@ -236,7 +270,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
             dicts.
         """
         async with (
-            httpx.AsyncClient(timeout=timeout) as client,
+            _http_client(url, timeout) as client,
             client.stream(
                 "POST",
                 url,
@@ -491,7 +525,9 @@ class OpenAIAdapter(OpenAICompatibleAdapter):
             :class:`ResponseStreamEvent`. If ``False``, return a
             :class:`Response`.
         :param connection_params: Per-call overrides. Supported keys:
-            ``"api_key"``, ``"base_url"``.
+            ``"api_key"``, ``"base_url"``, and ``"extra_headers"`` (a
+            ``dict[str, str]`` for programmatic callers; see
+            :meth:`_build_headers`).
         :param timeout: Request timeout in seconds. ``None`` uses
             the module default.
         :param kwargs: Additional API kwargs (temperature, etc.).
@@ -523,6 +559,7 @@ class OpenAIAdapter(OpenAICompatibleAdapter):
         url = f"{effective_base}/responses"
         headers = self._build_headers(
             api_key_override=params.get("api_key"),
+            extra_headers=params.get("extra_headers"),
         )
 
         if stream:
@@ -570,7 +607,7 @@ class OpenAIAdapter(OpenAICompatibleAdapter):
         # arrives, instead of emitting U+FFFD replacement chars per chunk.
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         async with (
-            httpx.AsyncClient(timeout=timeout) as client,
+            _http_client(url, timeout) as client,
             client.stream(
                 "POST",
                 url,

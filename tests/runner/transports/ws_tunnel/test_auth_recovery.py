@@ -13,6 +13,7 @@ from websockets.http11 import Response
 
 from omnigent.runner import _entry
 from omnigent.runner.transports.ws_tunnel import serve as serve_module
+from omnigent.util.tunnel_limits import TUNNEL_AUTH_RETRY_CAP_S
 
 
 @pytest.mark.parametrize("status", [401, 403, 302])
@@ -20,7 +21,11 @@ from omnigent.runner.transports.ws_tunnel import serve as serve_module
 async def test_connected_tunnel_survives_delayed_or_failed_relogin(
     monkeypatch: pytest.MonkeyPatch, status: int, login_succeeds: bool
 ) -> None:
-    """Simulate ten minutes of rejections without killing a connected runner."""
+    """Simulate ten minutes of rejections without killing a connected runner.
+
+    A re-login that lands reconnects within one capped wait; without one the runner
+    keeps retrying.
+    """
     now = 0.0
     attempts = 0
     recovered = False
@@ -49,7 +54,8 @@ async def test_connected_tunnel_survives_delayed_or_failed_relogin(
         nonlocal now
         sleeps.append(delay)
         now += delay
-        if now >= 660:
+        # One capped wait past the re-login, so the next attempt always sees it.
+        if now >= 600 + TUNNEL_AUTH_RETRY_CAP_S:
             shutdown.set()
         await asyncio.sleep(0)
 
@@ -73,7 +79,9 @@ async def test_connected_tunnel_survives_delayed_or_failed_relogin(
     assert recovered is login_succeeds
     assert now >= 600
     assert attempts > 3
-    assert max(sleeps) <= 10
+    # Refusals wait at most the auth backoff's cap, so a renewed sign-in reconnects
+    # within one capped wait; login redirects keep the 10 s reconnect cap.
+    assert max(sleeps) <= (10 if status == 302 else TUNNEL_AUTH_RETRY_CAP_S)
 
 
 @pytest.mark.parametrize("status", [401, 403, 302])

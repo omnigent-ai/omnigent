@@ -53,4 +53,6 @@ export const PULL_REQUEST_REVIEW_TREE_WIDTH: PaneWidthSpec = {
   defaultWidth: REVIEW_TREE_DEFAULT_WIDTH,
   minWidth: 160,
   maxWidth: 520,
+  // A full-screen review widens the pull request's trees in proportion, as it does the session's.
+  growsWithRoom: true,
 };

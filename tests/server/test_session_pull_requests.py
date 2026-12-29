@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -266,6 +267,152 @@ async def test_listed_sessions_refresh_at_most_once_per_window() -> None:
     refresher.turn_ended("other")
     await asyncio.sleep(0)
     assert started == [SESSION]
+
+
+async def test_a_full_fresh_refresh_window_is_not_copied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: list[str] = []
+
+    async def refresh(session_id: str) -> None:
+        started.append(session_id)
+
+    monkeypatch.setattr(server_prs, "_ATTEMPTS_MAX", 3)
+    refresher = server_prs.PullRequestRefresher()
+    refresher.bind(refresh)
+    for session_id in ("first", "second", "third"):
+        refresher.request(session_id)
+    attempts = refresher._attempted
+    refresher.request("fourth")
+    await asyncio.sleep(0)
+    try:
+        assert started == ["first", "second", "third", "fourth"]
+        assert refresher._attempted is attempts
+    finally:
+        await refresher.aclose()
+
+
+@pytest.mark.parametrize("expired", [0, 1, 2, 3])
+async def test_refresh_cleanup_removes_only_the_expired_prefix(
+    monkeypatch: pytest.MonkeyPatch, expired: int
+) -> None:
+    now = 0.0
+
+    async def refresh(session_id: str) -> None:
+        pass
+
+    monkeypatch.setattr(server_prs, "_ATTEMPTS_MAX", 3)
+    monkeypatch.setattr(server_prs, "time", SimpleNamespace(monotonic=lambda: now))
+    refresher = server_prs.PullRequestRefresher()
+    refresher.bind(refresh)
+    try:
+        for index in range(3):
+            now = 0.0 if index < expired else 100.0
+            refresher.request(f"seed-{index}")
+            await asyncio.sleep(0)
+        now = server_prs.FRESHNESS_S
+        refresher.request("new")
+        await asyncio.sleep(0)
+        assert set(refresher._attempted) == {
+            (current_workspace_id(), session_id)
+            for session_id in ["new", *(f"seed-{index}" for index in range(expired, 3))]
+        }
+    finally:
+        await refresher.aclose()
+
+
+async def test_rolling_expiry_compacts_after_many_small_sweeps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    started: list[str] = []
+
+    async def refresh(session_id: str) -> None:
+        started.append(session_id)
+
+    monkeypatch.setattr(server_prs, "_ATTEMPTS_MAX", 4)
+    monkeypatch.setattr(server_prs, "time", SimpleNamespace(monotonic=lambda: now))
+    refresher = server_prs.PullRequestRefresher()
+    refresher.bind(refresh)
+    workspace_id = current_workspace_id()
+    try:
+        for index in range(32):
+            now = float(index // 2)
+            refresher.request(f"seed-{index}")
+            await asyncio.sleep(0)
+        attempts = refresher._attempted
+        # Each sweep expires two entries, never half the remaining window.
+        for sweep in range(11):
+            now = server_prs.FRESHNESS_S + sweep
+            refresher.request(f"new-{sweep}")
+            await asyncio.sleep(0)
+            expected = {f"seed-{index}" for index in range(2 * (sweep + 1), 32)}
+            expected.update(f"new-{index}" for index in range(sweep + 1))
+            assert set(refresher._attempted) == {
+                (workspace_id, session_id) for session_id in expected
+            }
+        assert refresher._attempted is not attempts
+        assert refresher._expired_attempts_since_compaction == 0
+        assert refresher._attempted[(workspace_id, "seed-31")] == 15.0
+
+        attempts = refresher._attempted
+        before = len(started)
+        refresher.request("new-10")
+        await asyncio.sleep(0)
+        assert len(started) == before
+        refresher.request("fresh")
+        await asyncio.sleep(0)
+        assert refresher._attempted is attempts
+
+        now += 1
+        refresher.request("next-sweep")
+        await asyncio.sleep(0)
+        assert refresher._expired_attempts_since_compaction == 2
+        now += server_prs.FRESHNESS_S
+        refresher.request("after-clear")
+        await asyncio.sleep(0)
+        assert set(refresher._attempted) == {(workspace_id, "after-clear")}
+        assert refresher._expired_attempts_since_compaction == 0
+    finally:
+        await refresher.aclose()
+
+
+async def test_refresh_expiry_keeps_a_readmitted_session_until_its_new_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: list[str] = []
+    now = 0.0
+
+    async def refresh(session_id: str) -> None:
+        started.append(session_id)
+
+    monkeypatch.setattr(server_prs, "_ATTEMPTS_MAX", 3)
+    monkeypatch.setattr(server_prs, "time", SimpleNamespace(monotonic=lambda: now))
+    refresher = server_prs.PullRequestRefresher()
+    refresher.bind(refresh)
+    try:
+        refresher.request("first")
+        await asyncio.sleep(0)
+        now = 100.0
+        refresher.request("second")
+        await asyncio.sleep(0)
+        now = server_prs.FRESHNESS_S
+        refresher.request("first")
+        await asyncio.sleep(0)
+        refresher.request("third")
+        await asyncio.sleep(0)
+
+        now = 100.0 + server_prs.FRESHNESS_S
+        refresher.request("fourth")
+        await asyncio.sleep(0)
+        assert (current_workspace_id(), "second") not in refresher._attempted
+        assert (current_workspace_id(), "first") in refresher._attempted
+        refresher.request("first")
+        refresher.request("second")
+        await asyncio.sleep(0)
+        assert started == ["first", "second", "first", "third", "fourth", "second"]
+    finally:
+        await refresher.aclose()
 
 
 async def test_the_same_session_id_is_refreshed_separately_in_each_workspace() -> None:

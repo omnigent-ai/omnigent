@@ -18,7 +18,7 @@ def multi_user(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_gateway_checks_session_permissions_before_backend(
-    auth_app, auth_client, monkeypatch
+    auth_app, auth_client, monkeypatch, db_uri
 ):
     monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
     registry = McpRegistry(
@@ -47,8 +47,37 @@ async def test_gateway_checks_session_permissions_before_backend(
         json={"name": "tracker", "transport": "registry"},
     )
     assert attached.status_code == 200, attached.text
-    for identity, status in [(None, 401), ("bob@example.test", 404), ("alice@example.test", 200)]:
-        headers = {"X-Omnigent-Session-Id": sid}
+
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("admin@example.test")
+    permissions.set_admin("admin@example.test", True)
+    child = conversations.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=sid,
+        agent_id=agent["id"],
+        labels=conversations.get_conversation(sid).labels,
+    )
+    reads = []
+    get_conversation = SqlAlchemyConversationStore.get_conversation
+
+    def counted_get_conversation(store, conversation_id, **kwargs):
+        reads.append(conversation_id)
+        return get_conversation(store, conversation_id, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", counted_get_conversation)
+    for identity, target, status in [
+        (None, sid, 401),
+        ("bob@example.test", sid, 404),
+        ("admin@example.test", sid, 200),
+        ("alice@example.test", child.id, 200),
+        ("alice@example.test", sid, 200),
+    ]:
+        reads.clear()
+        headers = {"X-Omnigent-Session-Id": target}
         if identity:
             headers["X-Forwarded-Email"] = identity
         result = await auth_client.post(
@@ -59,8 +88,59 @@ async def test_gateway_checks_session_permissions_before_backend(
         assert result.status_code == status, result.text
         if status != 200:
             backend.list_tools.assert_not_awaited()
-    backend.list_tools.assert_awaited_once()
+        else:
+            assert reads == ([child.id, sid] if target == child.id else [sid])
+    assert backend.list_tools.await_count == 3
     assert backend.list_tools.await_args.args[1] == "alice@example.test"
+
+    conversations.update_conversation(child.id, archived=True)
+    backend.list_tools.reset_mock()
+    for identity, expected_reads in [
+        ("alice@example.test", [child.id, sid]),
+        ("admin@example.test", [child.id]),
+    ]:
+        reads.clear()
+        result = await auth_client.post(
+            "/v1/mcp/tracker",
+            headers={
+                "X-Forwarded-Email": identity,
+                "X-Omnigent-Session-Id": child.id,
+            },
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+        assert result.status_code == 404, result.text
+        assert reads == expected_reads
+        backend.list_tools.assert_not_awaited()
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    conversations.set_conversation_project(sid, "a" * 32)
+    caller = {
+        "X-Forwarded-Email": "alice@example.test",
+        **_bind_runner(db_uri, sid),
+        ORCHESTRATION_SOURCE_HEADER: sid,
+    }
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    for project_id, expected in (("a" * 32, 403), ("b" * 32, 404), (None, 200)):
+        target_id = sid
+        if project_id is not None:
+            target = conversations.create_conversation(agent_id=agent["id"], project_id=project_id)
+            target_id = target.id
+            SqlAlchemyPermissionStore(db_uri).grant("alice@example.test", target_id, LEVEL_OWNER)
+        backend.list_tools.reset_mock()
+        result = await auth_client.post(
+            "/v1/mcp/tracker",
+            headers={**caller, "X-Omnigent-Session-Id": target_id},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+        assert result.status_code == expected, result.text
+        if expected == 200:
+            backend.list_tools.assert_awaited_once()
+        else:
+            backend.list_tools.assert_not_awaited()
 
 
 @pytest.mark.asyncio

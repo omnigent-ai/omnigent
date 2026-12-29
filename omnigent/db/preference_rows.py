@@ -46,3 +46,24 @@ def upsert_preference_row(session: Session, *, user_id: str, key: str, value: st
             )
         )
     session.execute(stmt)
+
+
+def insert_preference_row_if_missing(
+    session: Session, *, user_id: str, key: str, value: str
+) -> None:
+    """Insert a preference in one statement, keeping any value already stored."""
+    values = {
+        "workspace_id": current_workspace_id(),
+        "user_id": user_id,
+        "key": key,
+        "value": value,
+    }
+    dialect = session.get_bind().dialect.name
+    stmt: Insert
+    if dialect == "mysql":
+        stmt = mysql_insert(SqlPreference).values(**values).on_duplicate_key_update(key=key)
+    elif dialect == "sqlite":
+        stmt = sqlite_insert(SqlPreference).values(**values).on_conflict_do_nothing()
+    else:
+        stmt = pg_insert(SqlPreference).values(**values).on_conflict_do_nothing()
+    session.execute(stmt)

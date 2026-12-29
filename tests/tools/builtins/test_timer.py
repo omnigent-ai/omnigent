@@ -23,8 +23,10 @@ import pytest
 from omnigent.spec import AgentSpec
 from omnigent.tools.base import ToolContext
 from omnigent.tools.builtins.timer import (
+    DURABLE_TIMER_MIN_SECONDS,
     SysTimerCancelTool,
     SysTimerSetTool,
+    resolve_durable_timer_min_seconds,
     validate_timer_set_args,
 )
 from omnigent.tools.manager import ToolManager
@@ -291,25 +293,19 @@ def test_cancel_malformed_json_returns_parse_error() -> None:
 
 def test_timers_false_does_not_register() -> None:
     """
-    With ``timers=False`` (the default) the manager does NOT
-    register either timer tool.
-
-    The default-off behavior matches the inner stack
-    (``AgentDef.timers`` defaults to False there too) — agents
-    that don't declare ``timers: true`` get the same minimal tool
-    surface they did pre-step-10. A regression that flipped the
-    default to True would surprise existing agents.
+    With ``timers=False`` the manager does NOT register either timer tool,
+    so an agent can still turn off the tools every other agent has.
     """
-    spec = AgentSpec(spec_version=1)  # timers defaults to False
+    spec = AgentSpec(spec_version=1, timers=False)
     manager = ToolManager(spec=spec)
     names = manager.get_tool_names()
     assert SysTimerSetTool.name() not in names
     assert SysTimerCancelTool.name() not in names
 
 
-def test_timers_true_registers_both_tools_and_schemas() -> None:
+def test_timers_register_both_tools_and_schemas_by_default() -> None:
     """
-    With ``timers=True`` the manager registers both tools and
+    By default (``timers=True``) the manager registers both tools and
     surfaces them in ``get_tool_schemas``.
 
     The schema visibility is what the LLM sees in its function
@@ -318,7 +314,7 @@ def test_timers_true_registers_both_tools_and_schemas() -> None:
     tool name it can't actually use (the runtime would still
     dispatch on call_tool, but the LLM never knew to call it).
     """
-    spec = AgentSpec(spec_version=1, timers=True)
+    spec = AgentSpec(spec_version=1)
     manager = ToolManager(spec=spec)
     names = manager.get_tool_names()
     assert SysTimerSetTool.name() in names
@@ -349,3 +345,23 @@ def test_timers_independent_of_async_enabled() -> None:
     assert "sys_call_async" not in names
     assert "sys_read_inbox" not in names
     assert "sys_cancel_async" not in names
+
+
+def test_durable_timer_min_defaults_when_the_test_override_is_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DURABLE_TIMER_MIN_SECONDS", raising=False)
+    assert resolve_durable_timer_min_seconds() == float(DURABLE_TIMER_MIN_SECONDS)
+
+
+def test_durable_timer_min_reads_the_test_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_TEST_DURABLE_TIMER_MIN_SECONDS", "30")
+    assert resolve_durable_timer_min_seconds() == 30.0
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-5", "", "nan", "inf", "-inf"])
+def test_durable_timer_min_ignores_an_unusable_override(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_TEST_DURABLE_TIMER_MIN_SECONDS", bad)
+    assert resolve_durable_timer_min_seconds() == float(DURABLE_TIMER_MIN_SECONDS)

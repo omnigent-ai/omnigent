@@ -153,7 +153,7 @@ describe("EditorContextMenu", () => {
     useFileFinderStore.setState({ availableSessionId: "session-1", textSearchAvailable: true });
     const { view } = editorWithMenu("  needle here\nmore", EditorSelection.single(0, 18));
     rightClick(view);
-    await userEvent.click(screen.getByRole("menuitem", { name: /Search Text in Workspace/ }));
+    await userEvent.click(screen.getByRole("menuitem", { name: /Search text in workspace/ }));
     expect(useFileFinderStore.getState().request).toMatchObject({
       sessionId: "session-1",
       kind: "text",
@@ -164,14 +164,14 @@ describe("EditorContextMenu", () => {
   it("offers no workspace search where the finder doesn't serve the session", () => {
     const { view } = editorWithMenu("needle", EditorSelection.single(0, 6));
     rightClick(view);
-    expect(menuItems().some((label) => label?.startsWith("Search Text"))).toBe(false);
+    expect(menuItems().some((label) => label?.startsWith("Search text"))).toBe(false);
   });
 
   it("offers no workspace search where the finder finds files but can't search text", () => {
     useFileFinderStore.setState({ availableSessionId: "session-1", textSearchAvailable: false });
     const { view } = editorWithMenu("needle", EditorSelection.single(0, 6));
     rightClick(view);
-    expect(menuItems().some((label) => label?.startsWith("Search Text"))).toBe(false);
+    expect(menuItems().some((label) => label?.startsWith("Search text"))).toBe(false);
   });
 
   it("offers the comment actions for a selection", async () => {

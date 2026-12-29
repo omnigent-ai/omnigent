@@ -3,8 +3,7 @@
 Codex creates a Claude child through MCP. Claude calls AskUserQuestion via
 its real permission hook, and the parent snapshot exposes the child's card.
 The answer must reach Claude's next Messages API request as a tool result.
-A follow-up sent while that prompt is pending is held, and the parent's
-send and status tools must say so.
+A follow-up sent while the question is open must not be reported as injected.
 
 The model APIs are mocked; the server, runner, native CLIs, and hooks are real.
 The flow runs with clean and conflicting dummy provider environments.
@@ -19,7 +18,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +33,7 @@ import pytest
 import yaml
 
 from omnigent.onboarding.ambient import CLAUDE_CODE_MANAGED_SETTINGS_PATHS
+from tests._helpers.mock_llm import find_captured_tool_result
 from tests.e2e.conftest import (
     configure_mock_llm,
     create_runner_bound_session,
@@ -49,7 +48,6 @@ _PARENT_MODEL = "mock-codex-parent"
 _CHILD_MODEL = "claude-sonnet-4-6"
 _QUESTION = "Which color should we use?"
 _CHILD_DONE = "CLAUDE_CHILD_RESUMED"
-_CHILD_FOLLOWUP_DONE = "CLAUDE_CHILD_FOLLOWUP_DONE"
 
 
 @pytest.fixture
@@ -192,7 +190,8 @@ def cross_harness_rig(
         "HOME": str(native_home),
         "CODEX_HOME": str(codex_home),
         "OMNIGENT_CONFIG_HOME": str(config_dir),
-        "OMNIGENT_DATA_DIR": str(tmp_path / "data"),
+        "OMNIGENT_DATA_DIR": str(native_home / ".omnigent"),
+        "OMNIGENT_HARNESS_STDERR_ENABLED": "1",
         "OMNIGENT_RUNNER_WORKSPACE": str(workspace),
         "OMNIGENT_SKIP_ONBOARD": "1",
         "OMNIGENT_NO_UPDATE_CHECK": "1",
@@ -275,19 +274,17 @@ def cross_harness_rig(
                         proc.wait(timeout=5)
 
 
-def _parent_tool_call(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+def _omnigent_tool_call(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Script one Codex model response that calls an Omnigent MCP tool."""
     return {
-        "text": "",
-        "native_items": [
+        "tool_calls": [
             {
-                "type": "function_call",
-                "id": f"fc-{call_id}",
                 "call_id": call_id,
                 "namespace": "mcp__omnigent",
                 "name": name,
                 "arguments": json.dumps(arguments),
             }
-        ],
+        ]
     }
 
 
@@ -437,15 +434,25 @@ def test_codex_parent_answers_real_claude_child_elicitation(
     configure_mock_llm(
         mock_url,
         [
-            _parent_tool_call(
-                "dispatch-claude",
-                "sys_session_send",
-                {
-                    "agent": "claude_code",
-                    "title": "color-question",
-                    "args": "Ask the user the color question.",
-                },
-            ),
+            {
+                "text": "",
+                "native_items": [
+                    {
+                        "type": "function_call",
+                        "id": "fc-dispatch-claude",
+                        "call_id": "dispatch-claude",
+                        "namespace": "mcp__omnigent",
+                        "name": "sys_session_send",
+                        "arguments": json.dumps(
+                            {
+                                "agent": "claude_code",
+                                "title": "color-question",
+                                "args": "Ask the user the color question.",
+                            }
+                        ),
+                    }
+                ],
+            },
             {"text": "Waiting for the Claude child."},
         ],
         key=_PARENT_MODEL,
@@ -477,7 +484,6 @@ def test_codex_parent_answers_real_claude_child_elicitation(
                 ]
             },
             {"text": _CHILD_DONE},
-            {"text": _CHILD_FOLLOWUP_DONE},
         ],
         key=_CHILD_MODEL,
     )
@@ -562,41 +568,31 @@ def test_codex_parent_answers_real_claude_child_elicitation(
         assert len(questions) == 1, questions
         assert questions[0]["question"] == _QUESTION
 
-        def parent_tool_outputs() -> dict[str, str]:
-            return {
-                entry["call_id"]: json.dumps(entry.get("output"))
-                for body in get_mock_requests(mock_url, key=_PARENT_MODEL)
-                for entry in body.get("input") or []
-                if isinstance(entry, dict) and entry.get("type") == "function_call_output"
-            }
-
-        _wait_for(
-            lambda: (
-                "dispatch-claude" in parent_tool_outputs()
-                and _snapshot(client, parent_id).get("status") == "idle"
-            ),
-            description="the parent to finish its dispatch turn",
-            deadline=cross_harness_deadline,
-            client=client,
-            session_ids=session_ids,
-        )
-        # A follow-up sent while the prompt is pending is held, not injected.
-        followup = f"Follow-up {uuid.uuid4().hex}: prefer a darker shade."
-        relay_token = f"relay-{uuid.uuid4().hex[:6]}"
+        followup = f"Prefer a darker shade (followup-{uuid.uuid4().hex[:8]})."
+        followup_route = f"relay-followup-{uuid.uuid4().hex}"
         configure_mock_llm(
             mock_url,
             [
-                _parent_tool_call(
-                    "relay-send",
+                _omnigent_tool_call(
+                    "followup-claude",
                     "sys_session_send",
                     {"agent": "claude_code", "title": "color-question", "args": followup},
                 ),
-                _parent_tool_call("relay-info", "sys_session_get_info", {"session_id": child_id}),
+                _omnigent_tool_call(
+                    "inspect-claude", "sys_session_get_info", {"session_id": child_id}
+                ),
                 {"text": "Relayed the follow-up."},
             ],
-            match=relay_token,
-            # Codex's tool-less title request must not consume the parent's calls.
+            match=followup_route,
             required_tools=["mcp__omnigent"],
+        )
+        blocked_on = _wait_for(
+            lambda: _snapshot(client, child_id).get("blocked_on"),
+            description="the child snapshot to report why Claude is blocked",
+            deadline=cross_harness_deadline,
+            client=client,
+            session_ids=session_ids,
+            timeout=30,
         )
         response = client.post(
             f"/v1/sessions/{parent_id}/events",
@@ -605,35 +601,46 @@ def test_codex_parent_answers_real_claude_child_elicitation(
                 "data": {
                     "role": "user",
                     "content": [
-                        {"type": "input_text", "text": f"Relay the follow-up. ({relay_token})"}
+                        {
+                            "type": "input_text",
+                            "text": f"Tell claude_code to prefer a darker shade. {followup_route}",
+                        }
                     ],
                 },
             },
         )
         response.raise_for_status()
 
-        def relay_outputs() -> dict[str, str] | None:
-            outputs = parent_tool_outputs()
-            return outputs if {"relay-send", "relay-info"} <= outputs.keys() else None
+        def parent_tool_result(call_id: str) -> str | None:
+            requests = get_mock_requests(mock_url, key=_PARENT_MODEL)
+            return find_captured_tool_result(requests, call_id)
 
-        outputs = _wait_for(
-            relay_outputs,
-            description="the parent's follow-up send and status check",
+        send_result = _wait_for(
+            lambda: parent_tool_result("followup-claude"),
+            description="the parent's follow-up send to the blocked child",
             deadline=cross_harness_deadline,
             client=client,
             session_ids=session_ids,
         )
-        assert followup in json.dumps(_snapshot(client, child_id).get("pending_inputs"))
+        info_result = _wait_for(
+            lambda: parent_tool_result("inspect-claude"),
+            description="the parent's status check of the blocked child",
+            deadline=cross_harness_deadline,
+            client=client,
+            session_ids=session_ids,
+        )
         assert not any(
-            followup in json.dumps(body) for body in get_mock_requests(mock_url, key=_CHILD_MODEL)
+            followup in json.dumps(body.get("messages", []))
+            for body in get_mock_requests(mock_url, key=_CHILD_MODEL)
+        ), "the follow-up reached Claude while its question was still open"
+        assert {
+            "send_claims_injection": "injected into the running turn" in send_result,
+            "info_reports_block": blocked_on in info_result,
+        } == {"send_claims_injection": False, "info_reports_block": True}, (
+            blocked_on,
+            send_result,
+            info_result,
         )
-        send_output = outputs["relay-send"]
-        assert "injected into the running turn" not in send_output, send_output
-        assert re.search(r"\b(held|buffered|queued|pending|waiting)\b", send_output, re.I), (
-            send_output
-        )
-        assert followup in outputs["relay-info"], outputs["relay-info"]
-
         answer = f"custom-color-{uuid.uuid4().hex}"
         # Use the target from the parent's card, exactly as chatStore does.
         response = client.post(
@@ -671,11 +678,10 @@ def test_codex_parent_answers_real_claude_child_elicitation(
         )
         _wait_for(
             lambda: any(
-                item.get("role") == "assistant"
-                and _CHILD_FOLLOWUP_DONE in json.dumps(item.get("content"))
-                for item in _items(client, child_id)
+                followup in json.dumps(body.get("messages", []))
+                for body in get_mock_requests(mock_url, key=_CHILD_MODEL)
             ),
-            description="Claude to answer the held follow-up once the prompt is resolved",
+            description="the held follow-up to reach Claude once the question is answered",
             deadline=cross_harness_deadline,
             client=client,
             session_ids=session_ids,

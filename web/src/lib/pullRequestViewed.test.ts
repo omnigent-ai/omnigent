@@ -545,10 +545,16 @@ describe("storage retention", () => {
     const keys = Array.from({ length: 501 }, (_, index) =>
       viewedStorageKey(SERVER, "alice", { ...PR, number: index + 1 }),
     );
-    for (const entryKey of keys.slice(0, 500)) {
-      writeViewed(entryKey, { "a.ts": ["h"] });
-      vi.advanceTimersByTime(1);
-    }
+    // One write gives the stored entry; the other 499 are copies of it, each a millisecond newer.
+    writeViewed(keys[0], { "a.ts": ["h"] });
+    const seed = JSON.parse(localStorage.getItem(keys[0])!) as { updatedAt: number };
+    keys.slice(1, 500).forEach((entryKey, index) => {
+      localStorage.setItem(
+        entryKey,
+        JSON.stringify({ ...seed, updatedAt: seed.updatedAt + index + 1 }),
+      );
+    });
+    vi.advanceTimersByTime(500);
     // Rewriting the oldest entry makes the second-oldest the one to evict.
     writeViewed(keys[0], { "b.ts": ["h"] });
     vi.advanceTimersByTime(1);

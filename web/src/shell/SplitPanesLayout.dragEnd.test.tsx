@@ -59,7 +59,7 @@ function pressDivider() {
   };
   divider.hasPointerCapture = () => captured;
   fireEvent.pointerDown(divider, { pointerId: 1 });
-  fireEvent.pointerMove(divider, { pointerId: 1, clientX: 300, clientY: 250 });
+  fireEvent.pointerMove(divider, { pointerId: 1, buttons: 1, clientX: 300, clientY: 250 });
   return divider;
 }
 
@@ -111,14 +111,11 @@ describe("a divider drag that ends unsaved", () => {
       (divider: HTMLElement) => fireEvent.pointerCancel(divider, { pointerId: 1 }),
     ],
     [
-      "pointer-lost",
-      (divider: HTMLElement) => {
-        // Its capture ends, and the pointer it follows then moves with the button up.
-        fireEvent.lostPointerCapture(divider, { pointerId: 1 });
-        fireEvent.pointerMove(document.body, { pointerId: 1, buttons: 0 });
-      },
+      "button-up-move",
+      // The pointer moves with the button up while the handle still holds it: no release came.
+      (divider: HTMLElement) => fireEvent.pointerMove(divider, { pointerId: 1, buttons: 0 }),
     ],
-    ["window-blurred", () => fireEvent.blur(window)],
+    ["window-blur", () => fireEvent.blur(window)],
   ] as const)("names %s when the pointer is taken away", (reason, takeAway) => {
     render(<View split={SPLIT} />);
     const divider = pressDivider();
@@ -137,6 +134,48 @@ describe("a divider drag that ends unsaved", () => {
     expect(onResize).toHaveBeenCalledWith([{ path: [], ratio: 0.3 }]);
   });
 
+  it("saves on a release elsewhere, though the handle's capture ended without a word", () => {
+    const onResize = vi.fn();
+    render(<View split={SPLIT} onResize={onResize} />);
+    const divider = pressDivider();
+    // The macOS app can drop the capture with no lostpointercapture before the release.
+    divider.hasPointerCapture = () => false;
+    const pane = screen.getByTestId("content-b");
+    fireEvent.pointerMove(pane, { pointerId: 1, buttons: 1, clientX: 400, clientY: 250 });
+    fireEvent.pointerUp(pane, { pointerId: 1 });
+    expect(logged()).toEqual([]);
+    expect(onResize).toHaveBeenCalledWith([{ path: [], ratio: 0.4 }]);
+  });
+
+  it("saves at the last pressed position on a button-up move after the capture ended without a word", () => {
+    const onResize = vi.fn();
+    render(<View split={SPLIT} onResize={onResize} />);
+    const divider = pressDivider();
+    divider.hasPointerCapture = () => false;
+    const pane = screen.getByTestId("content-b");
+    fireEvent.pointerMove(pane, { pointerId: 1, buttons: 1, clientX: 400, clientY: 250 });
+    // The button comes up over the pane before any release reaches the page.
+    fireEvent.pointerMove(pane, { pointerId: 1, buttons: 0, clientX: 450, clientY: 250 });
+    fireEvent.pointerUp(pane, { pointerId: 1 });
+    expect(logged()).toEqual([]);
+    expect(onResize).toHaveBeenCalledOnce();
+    expect(onResize).toHaveBeenCalledWith([{ path: [], ratio: 0.4 }]);
+  });
+
+  it("saves at the last position when the capture ends with a button-up move, as on the Mac", () => {
+    const onResize = vi.fn();
+    render(<View split={SPLIT} onResize={onResize} />);
+    const divider = pressDivider();
+    // The user's quick release: lost capture and a button-up move on the handle, then the
+    // release on the pane under the pointer.
+    fireEvent.lostPointerCapture(divider, { pointerId: 1, buttons: 0 });
+    fireEvent.pointerMove(divider, { pointerId: 1, buttons: 0, clientX: 320, clientY: 250 });
+    fireEvent.pointerUp(screen.getByTestId("content-b"), { pointerId: 1, buttons: 0 });
+    expect(logged()).toEqual([]);
+    expect(onResize).toHaveBeenCalledOnce();
+    expect(onResize).toHaveBeenCalledWith([{ path: [], ratio: 0.3 }]);
+  });
+
   it("ends a drag that follows its pointer once the layout drops it, logging only the layout's reason", () => {
     const onResize = vi.fn();
     const { rerender } = render(<View split={SPLIT} onResize={onResize} />);
@@ -149,5 +188,13 @@ describe("a divider drag that ends unsaved", () => {
     fireEvent.pointerUp(document.body, { pointerId: 1 });
     expect(logged()).toEqual([ended("split-hidden")]);
     expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("logs the layout's reason once, though the pointer is let go after it", () => {
+    const { rerender } = render(<View split={SPLIT} />);
+    const divider = pressDivider();
+    rerender(<View split={undefined} />);
+    fireEvent.lostPointerCapture(divider, { pointerId: 1 });
+    expect(logged()).toEqual([ended("split-hidden")]);
   });
 });

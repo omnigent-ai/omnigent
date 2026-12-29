@@ -1,7 +1,7 @@
 """Real setup -> local daemon -> runner -> agy, using a fake Gemini gateway.
 
 Run with OMNIGENT_E2E_ANTIGRAVITY=mock. The UI CI job installs pinned agy
-1.5.2; this journey checks the backend used by a host-bound native chat.
+1.6.2; this journey checks the backend used by a host-bound native chat.
 """
 
 from __future__ import annotations
@@ -305,6 +305,8 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
             "OMNIGENT_LOCAL_SINGLE_USER": "1",
             "OMNIGENT_DISABLE_CATALOG_LOOKUP": "1",
             "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            # The background daemon drops unlisted variables; an agy self-update ends its session.
+            "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "AGY_CLI_DISABLE_AUTO_UPDATE",
             "NO_PROXY": "127.0.0.1,localhost",
         }
     )
@@ -370,10 +372,10 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
                 "setup",
                 "--no-internal-beta",
                 stdin="\n".join(
-                    ["7", "3", "1", "3", "gateway-test", "q", "q", "q"]
+                    ["8", "3", "1", "3", "gateway-test", "q", "q", "q"]
                     if databricks
                     else [
-                        "7",
+                        "8",
                         "3",
                         "1",
                         "2",
@@ -434,7 +436,14 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
                 str(client.base_url).rstrip("/"),
                 harness="antigravity",
                 instructions="Begin every reply with AGY-STARTUP.",
-                metadata={"host_id": host["host_id"], "workspace": str(workspace)},
+                metadata={
+                    "host_id": host["host_id"],
+                    "workspace": str(workspace),
+                    "terminal_launch_args": [
+                        "--settings",
+                        json.dumps({"trustedWorkspaces": [str(workspace.resolve())]}),
+                    ],
+                },
             )
             session_id = created["session_id"]
             agent_id = created["agent_id"]

@@ -218,7 +218,7 @@ describe("whether an edit can be saved", () => {
   it("can't while GitHub's text changed and no choice was made", () => {
     const sent = changeSent(editingFrom("Before", "Mine"), "edit", "r1");
     const conflicted = changeConflicted(sent, "r1", "Theirs");
-    expect(saveBlocked(conflicted)).toBe("Choose Keep Mine or Load Latest first");
+    expect(saveBlocked(conflicted)).toBe("Choose keep mine or load latest first");
     expect(saveBlocked(keepMine(conflicted))).toBeNull();
   });
 

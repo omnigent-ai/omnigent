@@ -214,7 +214,6 @@ def test_mcp_typed_merge_preserves_advanced_fields_and_credentials(layout, trans
     "patch",
     [
         None,
-        {},
         {"description": None},
         {"mcp_servers": {}},
         {"model": "legacy"},

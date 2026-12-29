@@ -11,20 +11,20 @@ import type { HostChangeRoute } from "@/pullRequestPage/pullRequestPageRoute";
 export type CommentKind = "issue" | "review";
 export type CommentChange = "edit" | "delete";
 
-/** What Check Again needs to read the comment again as the account that changed it. */
+/** What Check again needs to read the comment again as the account that changed it. */
 export interface CommentCheckTarget {
   prUrl: string;
   repository: string;
   number: number;
   commentId: string;
   kind: CommentKind;
-  /** The Mac account the change was sent as; Check Again reads as it, or waits for it. */
+  /** The Mac account the change was sent as; Check again reads as it, or waits for it. */
   login: string;
-  /** Set where the session's host made the change, which Check Again then reads through. */
+  /** Set where the session's host made the change, which Check again then reads through. */
   host?: HostChangeRoute;
-  /** A review comment's conversation, which Check Again through the host looks in. */
+  /** A review comment's conversation, which Check again through the host looks in. */
   threadId?: string;
-  /** A draft's pending review, whose read through the host Check Again looks in. */
+  /** A draft's pending review, whose read through the host Check again looks in. */
   pendingReviewId?: string;
 }
 
@@ -56,17 +56,17 @@ export interface CommentEditEntry {
     /** For an edit: the text sent, and the text it replaced. */
     sent?: string;
     expected?: string;
-    /** The person dropped the edit's text; the hold stays until Check Again settles it. */
+    /** The person dropped the edit's text; the hold stays until Check again settles it. */
     textDropped?: boolean;
     check: CommentCheckTarget;
   } | null;
   /** Text kept after the comment was deleted on GitHub, until the person discards it. */
   tombstone: { text: string } | null;
-  /** Why the last change didn't happen, or what Check Again found. */
+  /** Why the last change didn't happen, or what Check again found. */
   message: string | null;
-  /** A Check Again under way; only the latest one's answer counts. */
+  /** A Check again under way; only the latest one's answer counts. */
   checking: number | null;
-  /** The last Check Again couldn't read the comment. */
+  /** The last Check again couldn't read the comment. */
   checkFailed: boolean;
 }
 
@@ -139,7 +139,7 @@ export function updateCommentEdit(
   return after;
 }
 
-/** A new Check Again's number; an answer counts only while it's still the entry's latest. */
+/** A new Check again's number; an answer counts only while it's still the entry's latest. */
 export function nextCommentCheck(): number {
   checkSequence += 1;
   return checkSequence;
@@ -298,7 +298,7 @@ export function changeFoundDeleted(
 
 /**
  * GitHub may have made it, or the workspace user changed before it answered: held, with the
- * text, until Check Again reads the comment. Never left waiting on an answer that won't come.
+ * text, until Check again reads the comment. Never left waiting on an answer that won't come.
  */
 export function changeUncertain(
   entry: CommentEditEntry,
@@ -320,13 +320,13 @@ export function checkStarted(entry: CommentEditEntry, check: number): CommentEdi
   return { ...entry, checking: check, checkFailed: false };
 }
 
-/** Check Again couldn't read the comment: still held. Only the latest check's answer counts. */
+/** Check again couldn't read the comment: still held. Only the latest check's answer counts. */
 export function checkFailed(entry: CommentEditEntry, check: number): CommentEditEntry {
   if (entry.checking !== check) return entry;
   return { ...entry, checking: null, checkFailed: true };
 }
 
-/** What Check Again found settles the change, as the comment is on GitHub now. */
+/** What Check again found settles the change, as the comment is on GitHub now. */
 export type CommentCheckOutcome =
   | { settled: "edited" }
   | { settled: "deleted" }
@@ -335,7 +335,7 @@ export type CommentCheckOutcome =
   | { settled: "gone"; entry: CommentEditEntry };
 
 /**
- * Settle a held change from what Check Again read: the comment present with some text, or
+ * Settle a held change from what Check again read: the comment present with some text, or
  * absent. Null when this isn't the latest check, or nothing is held any more.
  */
 export function settleChange(
@@ -370,7 +370,7 @@ export function settleChange(
 /**
  * Drop the text kept for the person: after the comment was deleted, an unsaved edit, or the
  * edit of a change GitHub didn't confirm. That last one stays held: dropping text proves
- * nothing about what GitHub did, so only Check Again settles it.
+ * nothing about what GitHub did, so only Check again settles it.
  */
 export function discardLocalText(entry: CommentEditEntry): CommentEditEntry {
   if (entry.pending) return entry;
@@ -395,7 +395,7 @@ export function saveBlocked(entry: CommentEditEntry): string | null {
   if (!entry.editing) return "Edit the comment first";
   if (entry.pending) return "Wait for the edit to save";
   if (entry.unknown) return "Check this comment before changing it again";
-  if (entry.conflict) return "Choose Keep Mine or Load Latest first";
+  if (entry.conflict) return "Choose keep mine or load latest first";
   if (!entry.editing.text.trim()) return "Write the comment first";
   if (pullRequestCommentTooLong(entry.editing.text)) return "This comment is too long";
   return null;

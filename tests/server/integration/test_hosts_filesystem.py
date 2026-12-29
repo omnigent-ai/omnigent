@@ -36,10 +36,11 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
-from omnigent.server.host_registry import HostRegistry
+from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.hosts import create_hosts_router
 from omnigent.server.routes.skills import create_skills_router
+from omnigent.server.single_flight import PollSingleFlightMiddleware
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -324,6 +325,11 @@ async def test_list_filesystem_survives_idle_mock_host(
             502,
             {"detail": "discovery failed"},
         ),
+        (
+            {"status": "failed", "error_code": "rate_limited", "error": "try again shortly"},
+            503,
+            {"detail": "try again shortly"},
+        ),
     ],
 )
 async def test_host_skills_round_trip_without_session(
@@ -390,6 +396,7 @@ async def test_host_skills_requires_connected_host(
     assert registry.get(_HOST_ID) is None
 
 
+@pytest.mark.parametrize("share_polls", [False, True])
 async def test_host_model_options_returns_prelaunch_catalog(
     fs_setup: tuple[
         FastAPI,
@@ -398,9 +405,22 @@ async def test_host_model_options_returns_prelaunch_catalog(
         dict[str, dict[str, Any]],
         asyncio.Task[None],
     ],
+    monkeypatch: pytest.MonkeyPatch,
+    share_polls: bool,
 ) -> None:
     """The REST endpoint proxies the selected host's launch catalog."""
-    app, _reg, _comm, replies, _drain = fs_setup
+    app, registry, _comm, replies, _drain = fs_setup
+    poll_app = PollSingleFlightMiddleware(app, enabled=share_polls)
+    sent: list[str] = []
+    send_text = registry.send_text
+
+    # Count the transport work without replacing the route or the host round trip.
+    def record_send(conn: HostConnection, data: str) -> None:
+        if isinstance(decode_host_frame(data), HostModelOptionsFrame):
+            sent.append(data)
+        send_text(conn, data)
+
+    monkeypatch.setattr(registry, "send_text", record_send)
     replies["model:claude-native"] = {
         "models": [
             {
@@ -412,13 +432,21 @@ async def test_host_model_options_returns_prelaunch_catalog(
         "routable_models": ["system.ai.claude-sonnet-4-6[1m]"],
     }
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.get(
-            f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/model-options",
-        )
+    async with AsyncClient(
+        transport=ASGITransport(app=poll_app), base_url="http://test"
+    ) as client:
+        path = f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/model-options"
+        responses = await asyncio.gather(*(client.get(path) for _ in range(20)))
+        assert len(sent) == (1 if share_polls else 20)
+        assert all(response.status_code == 200 for response in responses)
+        assert all(response.json() == responses[0].json() for response in responses)
+        # Sharing ends with the response; a later poll still asks the host.
+        later = await client.get(path)
+        assert later.status_code == 200
+        assert later.json() == responses[0].json()
+        assert len(sent) == (2 if share_polls else 21)
 
-    assert resp.status_code == 200
-    assert resp.json() == {
+    assert responses[0].json() == {
         "models": [
             {
                 "id": "sonnet",

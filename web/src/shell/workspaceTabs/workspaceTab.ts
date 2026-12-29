@@ -22,7 +22,7 @@ export interface WorkspaceTab {
   id: TabId;
   place: WorkspacePlace;
   binding?: TabBinding;
-  /** The one Files tab, which navigates in place. */
+  /** A Files tab, which browses with its tree and navigates in place; there can be several. */
   role?: "files";
   openedBy: TabOpener;
   attention?: PendingPlace;
@@ -59,11 +59,15 @@ export function refusalForTab(tab: WorkspaceTab): string {
       return "That tab shows a shell.";
     case "browser-view":
       return "That tab shows a web page.";
+    case "chrome":
+      return "That tab shows the Chrome browser.";
     case "chat":
       return "That tab shows a side chat.";
     case "agent":
       return "That tab shows an agent.";
+    case "space":
+      return "That tab shows a space.";
     default:
-      return "That tab can't show a shell, chat, agent or web page.";
+      return "That tab can't show a shell, chat, agent, space or web page.";
   }
 }

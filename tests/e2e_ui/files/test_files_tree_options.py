@@ -3,7 +3,7 @@
 A text file's toolbar ends with a File actions ⋯, whose Find in file opens the editor's find.
 
 With ``workspace_sidebar_v2`` on, the Files tree header's "Tree options" menu and ⌘K's
-"Sort Files Tree by …" and "Show Hidden Files" / "Hide Hidden Files" rows run the same
+"Sort Files tree by …" and "Show hidden files" / "Hide hidden files" rows run the same
 actions. Hidden files show until they're hidden. Seeded via the filesystem PUT endpoint
 (no agent run); the menu and the rows' availability are in the unit tests
 (``WorkspacePlaceView``).
@@ -71,9 +71,9 @@ def test_the_tree_sorts_and_shows_hidden_files_from_its_menu_and_the_palette(
     expect(hidden).to_have_count(0)
 
     # ⌘K runs the same actions: it shows them again and sorts by name.
-    run_palette(page, "Show Hidden Files")
+    run_palette(page, "Show hidden files")
     expect(hidden).to_be_visible(timeout=15_000)
-    run_palette(page, "Sort Files Tree by Filename")
+    run_palette(page, "Sort Files tree by filename")
     _expect_order(sidebar, "alpha.txt", "zulu.txt")
 
 

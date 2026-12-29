@@ -321,8 +321,8 @@ def test_isolated_framework_bundle_carries_only_the_framework_skill(
     runner mints an EMPTY temp dir and seeds at most the framework-owned
     skills: ``build-omnigent``, which every agent gets unconditionally,
     ``workflow`` and ``save-workflow`` for agents with the journal tools,
-    ``import-memory`` for agents with the memory tools, and ``gadget`` for agents
-    with the gadget tools. It
+    ``import-memory`` for agents with the memory tools, and ``space`` for agents
+    with the space tools. It
     never copies from the parent — which is why those two call sites need
     no change. This fails loudly if that fallback ever starts sourcing a
     parent bundle.
@@ -339,7 +339,7 @@ def test_isolated_framework_bundle_carries_only_the_framework_skill(
 
     skills_dir = isolated / "skills"
     seeded = {p.name for p in skills_dir.iterdir()} if skills_dir.is_dir() else set()
-    assert seeded <= {"build-omnigent", "workflow", "save-workflow", "import-memory", "gadget"}
+    assert seeded <= {"build-omnigent", "workflow", "save-workflow", "import-memory", "space"}
     # No parent asset reached the isolated bundle by any route.
     assert not list(isolated.rglob("parent-only"))
     assert not list(isolated.rglob("config.yaml"))

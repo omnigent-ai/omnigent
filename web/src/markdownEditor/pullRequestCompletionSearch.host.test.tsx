@@ -2,9 +2,9 @@
 // the editor searches the PR's repository through it, asking for references only.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { CompletionKind } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 
@@ -21,7 +21,10 @@ vi.mock("@/lib/pullRequestRpc", async (importOriginal) => ({
 
 import type { WorkspaceClient } from "@/lib/workspaceApi";
 
-import { usePullRequestCompletions } from "./pullRequestCompletionSearch";
+import {
+  COMPLETION_SEARCH_DELAY_MS,
+  usePullRequestCompletions,
+} from "./pullRequestCompletionSearch";
 
 const PR = "https://github.com/acme/app/pull/1";
 
@@ -68,14 +71,17 @@ describe("# completions through the session's host", () => {
   });
 
   it("searches nothing where the host doesn't serve it, or for search syntax", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     host.serves = false;
     renderHook(() => usePullRequestCompletions(PR, "parser", "s1"), { wrapper });
     host.serves = true;
     renderHook(() => usePullRequestCompletions(PR, "repo:other/secret", "s1"), { wrapper });
     renderHook(() => usePullRequestCompletions(PR, "parser", ""), { wrapper });
-    await new Promise((resolve) => {
-      setTimeout(resolve, 400);
-    });
+    // Past the pause after typing that a search waits for.
+    await act(() => vi.advanceTimersByTimeAsync(COMPLETION_SEARCH_DELAY_MS + 1));
     expect(host.read).not.toHaveBeenCalled();
   });
 });

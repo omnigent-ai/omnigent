@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import tempfile
 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.runner.background_titles.service import (
@@ -14,6 +15,7 @@ from omnigent.runner.background_titles.service import (
     BackgroundTitleContext,
     build_background_title_instructions,
 )
+from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 
 _logger = logging.getLogger("omnigent.runner.background_titles.claude_native")
@@ -57,6 +59,10 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
         f"<user_message>\n{context.prompt}\n</user_message>",
         "--tools",
         "",
+        # The helper runs outside the session sandbox: never load the workspace's project or
+        # local settings, whose credential helpers and env would run or apply on the host.
+        "--setting-sources",
+        "user",
         "--output-format",
         "text",
         "--no-session-persistence",
@@ -93,7 +99,8 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
                     resolved_claude,
                 )
                 return None
-    env = dict(os.environ)
+    # The helper is not the runner: keep the runner's control-plane credentials out of it.
+    env = strip_runner_auth_secrets(os.environ)
     env.update(
         build_native_claude_terminal_env(
             claude_config, client_surface=context.spawn_env.get(CLIENT_SURFACE_ENV_VAR)
@@ -102,23 +109,26 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
     for name in _claude_terminal_env_unset(claude_config):
         env.pop(name, None)
 
-    process = await asyncio.create_subprocess_exec(
-        command,
-        *launch_args,
-        cwd=str(context.cwd) if context.cwd is not None else None,
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        async with asyncio.timeout(BACKGROUND_TITLE_INFERENCE_TIMEOUT_SECONDS):
-            stdout, stderr = await process.communicate()
-    except (TimeoutError, asyncio.CancelledError):
-        if process.returncode is None:
-            process.kill()
-        with contextlib.suppress(Exception):
-            await process.wait()
-        raise
+    # A fresh directory, not context.cwd: the session workspace is tenant-authored content and
+    # this process is not sandboxed.
+    with tempfile.TemporaryDirectory(prefix="omnigent-claude-title-") as title_cwd:
+        process = await asyncio.create_subprocess_exec(
+            command,
+            *launch_args,
+            cwd=title_cwd,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            async with asyncio.timeout(BACKGROUND_TITLE_INFERENCE_TIMEOUT_SECONDS):
+                stdout, stderr = await process.communicate()
+        except (TimeoutError, asyncio.CancelledError):
+            if process.returncode is None:
+                process.kill()
+            with contextlib.suppress(Exception):
+                await process.wait()
+            raise
 
     if process.returncode != 0:
         detail = stderr.decode(errors="replace").strip()

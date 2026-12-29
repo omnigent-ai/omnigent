@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from omnigent.inner.sandbox import has_unresolved_symlink
 from omnigent.spec.types import SkillSpec
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.builtins._arguments import parse_json_object_arguments
@@ -154,6 +155,8 @@ def _read_file_safely(
     resolved = (skill_dir / rel_path).resolve()
     if not resolved.is_relative_to(skill_dir.resolve()):
         return "Error: path traversal not allowed"
+    if has_unresolved_symlink(str(resolved)):
+        return "Error: path resolves through a symlink loop"
     if not resolved.is_file():
         return f"Error: file not found: {rel_path}"
 

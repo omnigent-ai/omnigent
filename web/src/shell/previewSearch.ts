@@ -95,8 +95,8 @@ export interface TextMatch {
  * but never cross a block boundary. Returns [] for an empty query or when no
  * text matches.
  */
-export function findTextRanges(container: Element, query: string): Range[] {
-  return findTextMatches(container, query).map((match) => {
+export function findTextRanges(container: Element, query: string, overlap = false): Range[] {
+  return findTextMatches(container, query, overlap).map((match) => {
     const range = document.createRange();
     range.setStart(match.startNode, match.startOffset);
     range.setEnd(match.endNode, match.endOffset);
@@ -105,7 +105,7 @@ export function findTextRanges(container: Element, query: string): Range[] {
 }
 
 /** The matches {@link findTextRanges} returns, before they become Ranges. */
-export function findTextMatches(container: Element, query: string): TextMatch[] {
+export function findTextMatches(container: Element, query: string, overlap = false): TextMatch[] {
   const q = lowerPreservingLength(query);
   if (!q) return [];
 
@@ -138,7 +138,7 @@ export function findTextMatches(container: Element, query: string): TextMatch[] 
   while (idx !== -1) {
     const start = idx;
     const end = idx + q.length;
-    idx = haystack.indexOf(q, end);
+    idx = haystack.indexOf(q, overlap ? start + 1 : end);
 
     // A match touching a block separator spans two blocks — skip it.
     while (separator < separators.length && separators[separator] < start) separator += 1;

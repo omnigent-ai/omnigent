@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import { parseStack } from "@/lib/pullRequestStacks/stackFormats";

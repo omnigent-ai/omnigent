@@ -58,9 +58,9 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 _real_append = SqlAlchemyConversationStore.append
 
 
-def _slow_append(self, conversation_id, items):
+def _slow_append(self, conversation_id, items, *, delivery_claim=None):
     time.sleep(0.15)
-    return _real_append(self, conversation_id, items)
+    return _real_append(self, conversation_id, items, delivery_claim=delivery_claim)
 
 
 SqlAlchemyConversationStore.append = _slow_append
