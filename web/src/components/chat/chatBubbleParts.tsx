@@ -1024,7 +1024,7 @@ export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({
 }) {
   const awaitingReply = handoff === "awaiting";
   const rowRef = useRef<HTMLDivElement>(null);
-  const wasAwaitingReply = useRef(false);
+  const activeReplyHandoff = useRef<ReplyHandoff>(undefined);
   const [shown, setShown] = useState(show);
   const [closing, setClosing] = useState(false);
   if (shown !== show) {
@@ -1032,15 +1032,17 @@ export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({
     setClosing(!show);
   }
   useLayoutEffect(() => {
-    if (!show && !closing) wasAwaitingReply.current = false;
-    if (show && (awaitingReply || handoff === undefined)) wasAwaitingReply.current = awaitingReply;
+    if (!show && !closing) activeReplyHandoff.current = undefined;
+    if (show && (awaitingReply || activeReplyHandoff.current)) activeReplyHandoff.current = handoff;
     const row = rowRef.current;
     if (!closing || !row) return;
-    if (!row.firstElementChild || (wasAwaitingReply.current && !awaitingReply)) {
+    // An already-visible preview has its own space. Ease Working closed below it.
+    const wasReservingSpace = activeReplyHandoff.current === "awaiting";
+    if (!row.firstElementChild || (wasReservingSpace && !awaitingReply)) {
       setClosing(false);
       return;
     }
-    if (wasAwaitingReply.current) {
+    if (wasReservingSpace) {
       const timeout = window.setTimeout(() => setClosing(false), REPLY_HANDOFF_TIMEOUT_MS);
       return () => window.clearTimeout(timeout);
     }
@@ -1071,7 +1073,7 @@ export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({
       className={cn("empty:hidden", closing && awaitingReply && "invisible")}
     >
       <WorkingIndicator
-        handoff={handoff === "answer" && !wasAwaitingReply.current ? undefined : handoff}
+        handoff={handoff === "answer" && !activeReplyHandoff.current ? undefined : handoff}
       />
     </div>
   );

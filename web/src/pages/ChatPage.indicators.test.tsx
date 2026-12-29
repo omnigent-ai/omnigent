@@ -226,7 +226,7 @@ describe("WorkingIndicatorRow", () => {
     items: [{ kind: "text", itemId: "m1", text: "Hello!", final: false }],
   };
 
-  it.each(["idle first", "text first", "unphased until idle", "together"])(
+  it.each(["idle first", "text first", "together"])(
     "hands Working directly to a one-line reply and its actions (%s)",
     (order) => {
       const finishedReply: typeof reply = {
@@ -258,12 +258,10 @@ describe("WorkingIndicatorRow", () => {
         expect(slot).toHaveAttribute("aria-hidden", "true");
         expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
       }
-      if (order === "text first" || order === "unphased until idle") {
+      if (order === "text first") {
         rerender(view(true, reply));
         expect(screen.getByText("Hello!")).toBeVisible();
         expect(screen.getByTestId("working-indicator")).toBeVisible();
-      }
-      if (order === "text first") {
         rerender(view(true, finishedReply));
         expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
         expect(slot).toBeEmptyDOMElement();
@@ -276,6 +274,18 @@ describe("WorkingIndicatorRow", () => {
       expect(closings).toHaveLength(0);
     },
   );
+
+  it("eases Working closed below an unphased reply that was already visible", () => {
+    const { rerender } = render(<WorkingIndicatorRow show handoff="awaiting" />);
+    rerender(<WorkingIndicatorRow show handoff={replyHandoff([user, reply])} />);
+    const row = screen.getByTestId("working-indicator");
+    expect(row).toBeVisible();
+    rerender(<WorkingIndicatorRow show={false} handoff={replyHandoff([user, reply])} />);
+    expect(row).toBeInTheDocument();
+    expect(closings).toHaveLength(1);
+    act(() => closings[0]!.onfinish?.());
+    expect(row).not.toBeInTheDocument();
+  });
 
   it("keeps progress for an earlier reply, a commentary message, and a trace", () => {
     const view = (bubbles: Bubble[]) => (
