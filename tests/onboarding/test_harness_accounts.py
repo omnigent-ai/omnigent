@@ -69,8 +69,8 @@ os.execvp("codex", ["codex", *sys.argv[1:]])
     )
     monkeypatch.setenv("PATH", str(bin_dir))
     monkeypatch.setattr(
-        "omnigent.harness_startup_config.codex_command",
-        lambda codex_path, cfg=None: (str(bin_dir / "codex-wrapper"),),
+        "omnigent.harnesses.codex_native.app_server._configured_app_server_command",
+        lambda: (str(bin_dir / "codex-wrapper"),),
     )
 
     assert harness_accounts.harness_account_map()["codex"]["email"] == "person@example.test"

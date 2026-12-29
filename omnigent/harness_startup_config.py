@@ -28,8 +28,8 @@ Precedence (first non-empty wins):
   3. ``[]``
 
 ``harness.codex-native.app_server`` (``command`` plus optional ``args``)
-wraps the Codex the host starts rather than the terminal (:func:`codex_command`):
-each session's app-server, the model and account probes, and background titles.
+wraps the Codex the host starts rather than the terminal: each session's
+app-server, the model and account probes, and background titles.
 Omnigent appends the Codex arguments itself (``app-server …`` for sessions and
 probes, ``exec …`` for background titles), so the wrapper must pass its
 arguments through to Codex. No env var outranks it.
@@ -321,24 +321,6 @@ def resolve_codex_app_server_command(cfg: Mapping[str, object]) -> tuple[str, ..
     """
     _, overrides = resolve_harness_config(cfg)
     return tuple((overrides.get("codex-native") or {}).get("app_server") or ())
-
-
-def codex_command(codex_path: str, cfg: Mapping[str, object] | None = None) -> tuple[str, ...]:
-    """Return the argv prefix for a Codex process the host starts: the configured app-server
-    wrapper (``harness.codex-native.app_server``), else *codex_path* alone.
-
-    Session app-servers, the model and account probes and background titles all start
-    through it. The caller appends the Codex arguments.
-
-    :param codex_path: The Codex binary to run without a wrapper, e.g. ``"/usr/local/bin/codex"``.
-    :param cfg: Effective config dict; ``None`` loads it.
-    :returns: e.g. ``("my-codex-wrapper", "--")``, or ``("/usr/local/bin/codex",)`` without one.
-    """
-    if cfg is None:
-        from omnigent.config import load_effective_config
-
-        cfg = load_effective_config()
-    return resolve_codex_app_server_command(cfg) or (codex_path,)
 
 
 def resolve_harness_command(

@@ -2192,10 +2192,9 @@ async def probe_codex_model_options(
         pinned_model = databricks.model
     codex_home = await asyncio.to_thread(_probe_codex_home, config_overrides)
     env["CODEX_HOME"] = str(codex_home)
-    from omnigent.harness_startup_config import codex_command
-
     # model/list may call the provider, so the probe starts Codex the way sessions do.
-    executable, *launch_args = await asyncio.to_thread(codex_command, resolved_codex)
+    configured = await asyncio.to_thread(_configured_app_server_command)
+    executable, *launch_args = configured or (resolved_codex,)
     async with _discovery_app_server_client(
         codex_path=executable,
         env=env,

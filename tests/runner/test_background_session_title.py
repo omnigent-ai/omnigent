@@ -7,6 +7,7 @@ import json
 import stat
 import threading
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
@@ -15,11 +16,7 @@ from typing import Any
 import httpx
 import pytest
 
-from omnigent import harness_startup_config
 from omnigent.harness_plugins import BackgroundTitleGeneratorSpec
-
-# Bound at import, before the autouse fixture replaces it with a config-blind stub.
-from omnigent.harness_startup_config import codex_command as _real_codex_command
 from omnigent.harnesses.codex_native.app_server import NativeCodexLaunch
 from omnigent.inner.codex_executor import _provider_codex_config_overrides
 from omnigent.runner import create_runner_app
@@ -1108,6 +1105,7 @@ async def test_codex_native_title_prefers_title_model_over_session_sources(
 async def test_codex_native_title_starts_through_the_app_server_wrapper(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
+    _no_configured_codex_app_server_command: Callable[[], tuple[str, ...]],
 ) -> None:
     """The title's Codex starts through the configured app-server wrapper, keeping its config."""
     commands: list[list[str]] = []
@@ -1145,7 +1143,10 @@ async def test_codex_native_title_starts_through_the_app_server_wrapper(
     )
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
     # The autouse stub ignores the user's config; this test reads it as hosts do.
-    monkeypatch.setattr(harness_startup_config, "codex_command", _real_codex_command)
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server._configured_app_server_command",
+        _no_configured_codex_app_server_command,
+    )
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
 
     await codex_native_titles.generate_background_title(

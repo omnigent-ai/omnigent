@@ -21,7 +21,6 @@ _logger = logging.getLogger("omnigent.runner.background_titles.codex_native")
 
 async def generate_background_title(context: BackgroundTitleContext) -> str | None:
     """Generate a title with an isolated native Codex exec process."""
-    from omnigent.harness_startup_config import codex_command
     from omnigent.harnesses.codex_native.app_server import (
         build_codex_native_server,
         prepare_codex_provider_config,
@@ -116,10 +115,8 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
             f"{instructions} Do not use tools.\n<user_message>\n{context.prompt}\n</user_message>"
         )
         env = {**native_server.env, "CODEX_HOME": str(codex_home)}
-        # The title's Codex calls the provider too, so it starts through the configured command.
-        executable, *wrapper_args = await asyncio.to_thread(
-            codex_command, native_server.codex_path
-        )
+        # The title's Codex calls the provider too, so it starts the way sessions do.
+        executable, *wrapper_args = native_server.app_server_command or (native_server.codex_path,)
         process = await asyncio.create_subprocess_exec(
             executable,
             *wrapper_args,

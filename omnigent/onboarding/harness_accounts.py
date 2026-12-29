@@ -37,10 +37,10 @@ class _StdioJsonRpc:
         self._cancel_event = cancel_event
         self._next_id = 1
         self._lines: Queue[str | None] = Queue()
-        from omnigent.harness_startup_config import codex_command
+        from omnigent.harnesses.codex_native.app_server import _configured_app_server_command
 
         self._proc = subprocess.Popen(
-            [*codex_command(codex), "app-server"],
+            [*(_configured_app_server_command() or (codex,)), "app-server"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

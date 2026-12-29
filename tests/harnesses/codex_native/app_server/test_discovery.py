@@ -353,8 +353,7 @@ async def test_probe_codex_model_options_starts_through_the_app_server_wrapper(
     )
     monkeypatch.setattr(codex_native_app_server, "_clean_codex_env", lambda: {"PATH": "/bin"})
     monkeypatch.setattr(
-        "omnigent.harness_startup_config.codex_command",
-        lambda codex_path, cfg=None: ("wrap", "--", codex_path),
+        codex_native_app_server, "_configured_app_server_command", lambda: ("wrap", "--")
     )
     monkeypatch.setattr(
         codex_native_app_server, "_start_codex_model_discovery_process", _fake_start
@@ -363,7 +362,7 @@ async def test_probe_codex_model_options_starts_through_the_app_server_wrapper(
     with pytest.raises(_Started):
         await codex_native_app_server.probe_codex_model_options(codex_path="/test/codex")
 
-    assert started == [("wrap", ["--", "/test/codex"])]
+    assert started == [("wrap", ["--"])]
 
 
 @pytest.mark.parametrize("reader", ["probe", "catalog", "reprobe"])

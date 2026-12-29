@@ -613,17 +613,10 @@ def _no_configured_codex_app_server_command(
     :param monkeypatch: Fixture used to stub the config read.
     :returns: The real config reader, for a test that exercises it.
     """
-    from omnigent import harness_startup_config
     from omnigent.harnesses.codex_native import app_server
 
     real = app_server._configured_app_server_command
     monkeypatch.setattr(app_server, "_configured_app_server_command", lambda: ())
-    real_codex_command = harness_startup_config.codex_command
-    monkeypatch.setattr(
-        harness_startup_config,
-        "codex_command",
-        lambda codex_path, cfg=None: real_codex_command(codex_path, {} if cfg is None else cfg),
-    )
     return real
 
 
