@@ -62,6 +62,7 @@ from omnigent.factory.managed_tasks import LIVE_RULE_PROVIDERS, PROVIDERS, Conne
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
+from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
 from omnigent.server.scheduled.fire import check_continued_session
 from omnigent.stores.permission_store import PermissionStore
@@ -400,15 +401,20 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
         provider = PROVIDERS[rule.provider]
         placement = await _placement(request, caller, rule_payload(rule), provider)
-        await factory.slack_manager_executor.run(
-            ensure_manager,
-            factory,
-            caller.project,
-            rule_target(rule),
-            manager_agent_resolver(request, caller, placement, provider),
-            placement=placement,
-        )
-        return await rule_view_after(request, caller, rule.id)
+
+        async def repair_and_register() -> dict[str, Any]:
+            await factory.slack_manager_executor.run(
+                ensure_manager,
+                factory,
+                caller.project,
+                rule_target(rule),
+                manager_agent_resolver(request, caller, placement, provider),
+                placement=placement,
+            )
+            return await rule_view_after(request, caller, rule.id)
+
+        # A request cancelled during the Repair waits for it, so its watcher is still registered.
+        return await await_joined(repair_and_register())
 
     async def change_desired_state(
         request: Request, rule_id: str, caller: BetaCaller, desired_state: str
@@ -416,10 +422,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         factory = request.app.state.factory
         rules = ConnectionRuleStore(factory.beta)
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
-        await asyncio.to_thread(
-            set_desired_state, factory, rule_target(rule), desired_state, actor=caller.user_id
-        )
-        return await rule_view_after(request, caller, rule.id)
+
+        async def change_and_register() -> dict[str, Any]:
+            await asyncio.to_thread(
+                set_desired_state, factory, rule_target(rule), desired_state, actor=caller.user_id
+            )
+            return await rule_view_after(request, caller, rule.id)
+
+        return await await_joined(change_and_register())
 
     @router.post(base + "/{rule_id}/pause")
     async def pause_connection_rule(

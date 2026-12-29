@@ -346,9 +346,11 @@ async def test_a_watcher_with_no_place_to_run_saves_nothing(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancelled", [False, True])
-async def test_a_save_registers_its_watcher_with_a_legacy_scheduler(
-    make: Any, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+@pytest.mark.parametrize(
+    ("step", "cancelled"), [("save", False), ("save", True), ("repair", True)]
+)
+async def test_a_save_or_repair_registers_its_watcher_with_a_legacy_scheduler(
+    make: Any, monkeypatch: pytest.MonkeyPatch, step: str, cancelled: bool
 ) -> None:
     app, client, project = await rule_project(make)
     # With durable dispatch off, this scheduler loads tasks only when it starts.
@@ -357,18 +359,30 @@ async def test_a_save_registers_its_watcher_with_a_legacy_scheduler(
     app.state.scheduled_task_scheduler = scheduler
     loop = asyncio.get_running_loop()
     request: list[asyncio.Task[httpx.Response]] = []
-    stored = connection_rule_reads.save_rule
+    executor = app.state.factory.slack_manager_executor
+    run = executor.run
 
-    def cancelled_after_the_write(*args: Any) -> None:
-        stored(*args)
-        # The client goes away once the rule and its watcher are stored.
-        loop.call_soon_threadsafe(request[0].cancel)
+    async def cancelled_after_the_write(func: Any, *args: Any, **kwargs: Any) -> Any:
+        def write(*inner: Any, **named: Any) -> Any:
+            written = func(*inner, **named)
+            # The client goes away once the watcher is stored.
+            loop.call_soon_threadsafe(request[0].cancel)
+            return written
 
-    if cancelled:
-        monkeypatch.setattr(connection_rule_reads, "save_rule", cancelled_after_the_write)
+        return await run(write, *args, **kwargs)
+
     await scheduler.start()
     try:
-        request.append(asyncio.create_task(save(client, project, _body())))
+        first = (await save(client, project, _body())).json()["id"] if step == "repair" else None
+        replaced = [task.id for task in watchers(app)]
+        if cancelled:
+            monkeypatch.setattr(executor, "run", cancelled_after_the_write)
+        sent = (
+            client.post(_rules(project, first) + "/repair")
+            if first
+            else save(client, project, _body())
+        )
+        request.append(asyncio.create_task(sent))
         if cancelled:
             with pytest.raises(asyncio.CancelledError):
                 await request[0]
@@ -376,7 +390,7 @@ async def test_a_save_registers_its_watcher_with_a_legacy_scheduler(
             response = await request[0]
             assert response.status_code == 200, response.text
         [task] = watchers(app)
-        assert scheduler.next_run_at(task.id) is not None
+        assert task.id not in replaced and scheduler.next_run_at(task.id) is not None
     finally:
         scheduler.stop()
 
