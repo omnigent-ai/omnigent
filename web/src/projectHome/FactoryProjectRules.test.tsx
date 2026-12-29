@@ -415,14 +415,21 @@ it.each([false, true])(
     const messages: string[] = [];
     const observer = new MutationObserver(() => messages.push(alert.textContent ?? ""));
     observer.observe(alert, { childList: true, characterData: true, subtree: true });
+    const readerLabels: string[] = [];
     // Flush the successful query before the Retry promise settles so batching cannot hide a stale alert.
-    notifyManager.setScheduler((notify) => flushSync(notify));
+    notifyManager.setScheduler((notify) => {
+      flushSync(notify);
+      readerLabels.push(screen.getByRole("list", { name: "Board readers" }).textContent ?? "");
+    });
     try {
       finishRetry({ data: [], next_cursor: null });
       await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
       expect(screen.queryByRole("button", { name: "Retry loading projects" })).toBeNull();
       expect(screen.getByRole("combobox", { name: "Add a project" })).toBeEnabled();
       expect(messages.join("\n")).not.toContain("Could not load shared projects");
+      expect(readerLabels.join("\n")).not.toContain("(name not loaded)");
+      expect(readerLabels.some((label) => label.includes("Loading project name…"))).toBe(true);
+      expect(screen.getByText("Unavailable project")).toBeVisible();
     } finally {
       notifyManager.setScheduler(defaultScheduler);
       observer.disconnect();
@@ -431,9 +438,14 @@ it.each([false, true])(
   },
 );
 
-it.each(["loading", "failed", "truncated"] as const)(
+it.each([
+  ["loading", "Loading project name…", "Remove Loading project name… (project)"],
+  ["failed", "project (name not loaded)", "Remove project (name not loaded)"],
+  ["truncated", "project (name not loaded)", "Remove project (name not loaded)"],
+  ["unavailable", "Unavailable project", "Remove Unavailable project (project)"],
+] as const)(
   "keeps unresolved readers identifiable while the scan is %s in read and edit mode",
-  async (state) => {
+  async (state, label, removeLabel) => {
     let requests = 0;
     let finishScan!: () => void;
     const pending = new Promise<void>((resolve) => {
@@ -447,21 +459,20 @@ it.each(["loading", "failed", "truncated"] as const)(
         return Response.json({ error: { message: "Unavailable" } }, { status: 500 });
       return { data: [], next_cursor: state === "truncated" ? `page-${requests + 1}` : null };
     });
-    const id = "saved-reader";
+    const id = "project";
     renderRules("rules_section=people", LEVEL_MANAGE, { board_readers: [id] }, true);
-    const label = state === "loading" ? "Loading project name…" : `${id} (name not loaded)`;
     await screen.findByText(label);
     for (const edit of [false, true]) {
       if (edit) fireEvent.click(screen.getByRole("button", { name: "Edit board readers" }));
       const list = screen.getByRole("list", { name: "Board readers" });
       expect(within(list).getByText(label)).toBeVisible();
-      expect(within(list).queryByText("Unavailable project")).toBeNull();
+      if (state !== "unavailable")
+        expect(within(list).queryByText("Unavailable project")).toBeNull();
       expect(within(list).getByText(id)).not.toBeVisible();
       fireEvent.click(within(list).getByText("Project ID"));
       expect(within(list).getByText(id)).toBeVisible();
       expect(list.querySelector("[title]")).toBeNull();
       if (edit) {
-        const removeLabel = `Remove ${label}${label.includes(id) ? "" : ` (${id})`}`;
         expect(within(list).getByRole("button", { name: removeLabel })).toBeEnabled();
       }
     }

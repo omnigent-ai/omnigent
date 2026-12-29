@@ -74,7 +74,7 @@ export function FactoryBoardReadersField({
     projects.find((project) => project.id === id)?.name ??
     (shared.isSuccess && !shared.data.truncated && !retryingProjects
       ? "Unavailable project"
-      : shared.isFetching
+      : shared.isFetching || retryingProjects
         ? "Loading project name…"
         : `${id} (name not loaded)`);
   const unavailable = (id: string) => !projects.some((project) => project.id === id);
@@ -169,7 +169,7 @@ export function FactoryBoardReadersField({
                   <Button
                     size="sm"
                     variant="ghost"
-                    aria-label={`Remove ${name(id)}${unavailable(id) && !name(id).includes(id) ? ` (${id})` : ""}`}
+                    aria-label={`Remove ${name(id)}${unavailable(id) && name(id) !== `${id} (name not loaded)` ? ` (${id})` : ""}`}
                     disabled={save.isPending}
                     onClick={() => edit("remove", id)}
                   >
