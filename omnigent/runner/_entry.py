@@ -2153,8 +2153,8 @@ def create_app(
         OMNIGENT_SESSION_ENV_VALUE,
         OMNIGENT_SESSION_ENV_VAR,
         RUNNER_ID_ENV_VAR,
-        RUNNER_TUNNEL_TOKEN_HEADER,
         get_stable_runner_id,
+        runner_tunnel_headers,
     )
     from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 
@@ -2208,15 +2208,12 @@ def create_app(
             # — both reached from tool_dispatch over this client) requires a
             # trusted Origin; the runner sends none otherwise, so the sentinel is
             # what lets sys_session_create / sys_files_upload through. The factory
-            # folds the routing/slice-key headers in on top; we pass only the
-            # runner's tunnel-binding token (when present) alongside the Origin.
+            # folds the routing/slice-key headers in on top; we pass the runner's
+            # tunnel marker (always, so the server can tell a runner's relay from a
+            # person's input) and its tunnel-binding token when present.
             headers={
                 "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
-                **(
-                    {RUNNER_TUNNEL_TOKEN_HEADER: binding_token}
-                    if binding_token is not None
-                    else {}
-                ),
+                **runner_tunnel_headers(binding_token),
             },
             timeout=httpx.Timeout(5.0, read=None),
             # NOTE: ``follow_redirects`` deliberately stays False.

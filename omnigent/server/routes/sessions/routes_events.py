@@ -8,6 +8,7 @@ import binascii
 import contextlib
 import itertools
 import json
+import os
 import secrets
 import time
 import weakref
@@ -67,6 +68,7 @@ from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_MARKER_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
@@ -1201,6 +1203,67 @@ _TURN_STARTING_EVENT_TYPES = frozenset({"message", "session_message", _SLASH_COM
 _IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE}
 
 
+# Kill switch for the human-origin gate on codex-native "!command" shell (SEC-38889).
+_CODEX_SHELL_HUMAN_ORIGIN_ENV = "OMNIGENT_CODEX_SHELL_HUMAN_ORIGIN_ENABLED"
+# Leads a relayed "!command" so Codex reads it as model input, like orchestration_message.
+_NON_HUMAN_SHELL_INPUT_LABEL = "[Not run as a shell command: not typed by a person]"
+
+
+def _codex_shell_human_origin_enabled() -> bool:
+    """``OMNIGENT_CODEX_SHELL_HUMAN_ORIGIN_ENABLED=0`` restores owner-only shell authorization."""
+    return os.environ.get(_CODEX_SHELL_HUMAN_ORIGIN_ENV, "").strip() != "0"
+
+
+def _shell_authorization_withheld_by(
+    request: Request | _RunnerEventContext | StartupInputContext,
+    body: SessionEventInput,
+    human_input: bool,
+) -> str | None:
+    """The origin signal that keeps a "!command" from running as shell, or None for a person."""
+    if human_input:
+        return None
+    if isinstance(request, StartupInputContext):
+        return None if request.human_input else "saved_input_not_from_person"
+    if not isinstance(request, Request):
+        return "runner_event"
+    if body.workflow_run_id is not None:
+        return "workflow_run"
+    if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
+        return "orchestration_source_header"
+    if request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER):
+        return "runner_tunnel_header"
+    if request.headers.get(RUNNER_TUNNEL_MARKER_HEADER):
+        return "runner_tunnel_marker"
+    return "non_user_role"
+
+
+def _non_human_shell_input_as_model_input(content: object) -> object:
+    """Label the text Codex would classify as a "!command", so it reaches the model instead.
+
+    Mirrors ``shell_command_from_input``: the latest user message of a history, else a
+    string or a lone text block.
+    """
+    if isinstance(content, str):
+        return f"{_NON_HUMAN_SHELL_INPUT_LABEL}\n{content}"
+    if not isinstance(content, list):
+        return content
+    for index in range(len(content) - 1, -1, -1):
+        item = content[index]
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        inner = item.get("content")
+        if item.get("role") == "user" and isinstance(inner, (str, list)) and inner:
+            framed = {**item, "content": _non_human_shell_input_as_model_input(inner)}
+            return [*content[:index], framed, *content[index + 1 :]]
+    if (
+        len(content) == 1
+        and isinstance(content[0], dict)
+        and isinstance(content[0].get("text"), str)
+    ):
+        return [{**content[0], "text": f"{_NON_HUMAN_SHELL_INPUT_LABEL}\n{content[0]['text']}"}]
+    return content
+
+
 def _has_attachment_block(content: object) -> bool:
     """Return whether message *content* carries an image or file block."""
     return isinstance(content, list) and any(
@@ -2089,6 +2152,7 @@ def register_events_routes(
             and body.workflow_run_id is None
             and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
             and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+            and not request.headers.get(RUNNER_TUNNEL_MARKER_HEADER)
             and (
                 (body.type == "message" and body.data.get("role", "user") == "user")
                 or body.type == _SLASH_COMMAND_TYPE
@@ -2182,7 +2246,31 @@ def register_events_routes(
             await _require_access_and_level(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
-            native_shell_authorized = True
+            # Only a person may run it: a "!command" an agent, runner or automation relays
+            # with the owner's credentials is labelled so Codex hands it to the model
+            # instead of refusing it as unauthorized shell (SEC-38889).
+            withheld_by = (
+                _shell_authorization_withheld_by(request, body, human_input)
+                if _codex_shell_human_origin_enabled()
+                else None
+            )
+            if withheld_by is None:
+                native_shell_authorized = True
+            else:
+                body = body.model_copy(
+                    update={
+                        "data": {
+                            **body.data,
+                            "content": _non_human_shell_input_as_model_input(
+                                body.data.get("content")
+                            ),
+                        }
+                    }
+                )
+                _logger.info(
+                    "Native shell command from a non-human origin labelled as model input",
+                    extra={"session_id": session_id, "withheld_by": withheld_by},
+                )
         if body.type == "message" and await native_terminal(conv):
             _logger.info(
                 "Native input received before runner initialization",
@@ -2651,6 +2739,7 @@ def register_events_routes(
                 user_id=factory_message_actor if factory_message_actor is not None else user_id,
                 headers=request.headers,
                 first=False,
+                human_input=human_input,
                 user_authored=user_authored,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
