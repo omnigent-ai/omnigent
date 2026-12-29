@@ -54,8 +54,11 @@ from omnigent.entities.scheduled_task import (
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.managed_tasks import manager_ownership_policy, request_managed_tasks
-from omnigent.factory.slack_manager_edits import manager_mutation_guard
+from omnigent.factory.managed_tasks import (
+    manager_mutation_guard,
+    manager_ownership_policy,
+    request_managed_tasks,
+)
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime import pending_elicitations
@@ -73,6 +76,9 @@ from omnigent.server.proactive_agent import (
     PROACTIVE_AGENT_IDS,
     is_proactive_task,
     reject_proactive_agent_id,
+)
+from omnigent.server.project_session_cleanup import (
+    project_fence_options,
 )
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
@@ -195,6 +201,7 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.scheduled_task_store import (
     MAX_TRIGGER_CONFIG_CHARS,
     AutomationFailure,
+    LatestRunSummary,
     ScheduledTaskFirstRunMismatchError,
     ScheduledTaskStore,
     encode_mcp_services,
@@ -204,7 +211,10 @@ from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS,
     browser_agent_tools_creation_labels,
 )
-from omnigent.tools.builtins.timer import DURABLE_TIMER_MIN_SECONDS, validate_timer_set_args
+from omnigent.tools.builtins.timer import (
+    resolve_durable_timer_min_seconds,
+    validate_timer_set_args,
+)
 from omnigent.util.session_lifecycle import is_session_closed
 from omnigent.util.uuid import normalize_uuid
 
@@ -666,7 +676,7 @@ def _to_response(
     *,
     shareable: bool,
     hide_trigger_rrule: bool,
-    last_run_status: str | None = None,
+    last_run: LatestRunSummary | None = None,
     next_run_at: str | None = None,
     viewer_role: ScheduledTaskViewerRole = "owner",
     owner_display_name: str | None = None,
@@ -678,10 +688,10 @@ def _to_response(
         :func:`scheduled_task_shareable`.
     :param hide_trigger_rrule: Send a trigger automation's ``rrule`` as ``None``, from
         :func:`_hides_trigger_rrule`.
-    :param last_run_status: The status of the task's most recent run
-        (``succeeded`` / ``failed`` / ``skipped`` / ``running`` / ``scheduled``),
-        or ``None`` when the task has never run. Surfaced so the Tasks list can
-        render a completion badge without an extra per-row ``/runs`` fetch.
+    :param last_run: The task's most recent run, or ``None`` when it has never run. Its
+        status (``succeeded`` / ``failed`` / ``skipped`` / ``running`` / ``scheduled``)
+        and error code are surfaced so the Tasks list can render a completion badge
+        without an extra per-row ``/runs`` fetch.
     :param next_run_at: ISO-8601 timestamp of the task's next scheduled fire as
         computed by the live scheduler (the server's authoritative anchor), or
         ``None`` when the task is paused / not armed. Deliberately server-sourced
@@ -735,7 +745,8 @@ def _to_response(
         "project_id": task.project_id,
         "state": task.state,
         "last_run_at": task.last_run_at,
-        "last_run_status": last_run_status,
+        "last_run_status": last_run.status if last_run is not None else None,
+        "last_run_error_code": last_run.error_code if last_run is not None else None,
         "last_run_conversation_id": task.last_run_conversation_id,
         "next_run_at": next_run_at,
         "updated_at": task.updated_at,
@@ -1828,6 +1839,7 @@ def create_scheduled_tasks_router(
         owner: str,
         project_id: str | None,
         browser_labels: dict[str, str],
+        request: Request | None = None,
     ) -> Conversation:
         """Copy *source*, through its last finished reply, for the task's runs to start from."""
         # Its threads can commit after the request is cancelled; the copy is deleted once they do.
@@ -1840,6 +1852,7 @@ def create_scheduled_tasks_router(
                 owner=owner,
                 project_id=project_id,
                 browser_labels=browser_labels,
+                request=request,
             )
         )
         try:
@@ -1866,6 +1879,7 @@ def create_scheduled_tasks_router(
         owner: str,
         project_id: str | None,
         browser_labels: dict[str, str],
+        request: Request | None = None,
     ) -> Conversation:
         """Copy *source* and grant its owner the copy, deleting the copy if either fails."""
         from omnigent.server.scheduled.source_session import (
@@ -1905,6 +1919,10 @@ def create_scheduled_tasks_router(
                 agent_id=source.agent_id,
                 created_by=owner,
                 project_id=project_id,
+                **project_fence_options(
+                    getattr(request.app.state, "factory", None) if request is not None else None,
+                    owner,
+                ),
                 carry_history_into_native=carry,
                 # The copy, and so every run copied from it, takes its browser
                 # tools from the creating request, not from the source.
@@ -2480,6 +2498,7 @@ def create_scheduled_tasks_router(
                                     else {}
                                 ),
                             },
+                            request=request,
                         )
                     task, cancellation = await _save_allocated_task(
                         scheduled_task_id=task_id,
@@ -2671,7 +2690,7 @@ def create_scheduled_tasks_router(
         # Force-fail stale orphans FIRST so the completion badge below reports a
         # dead run as ``failed`` rather than a stuck ``running``.
         await asyncio.to_thread(force_fail_stale_runs, store, running)
-        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, task_ids)
+        latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, task_ids)
         hide_trigger_rrule = _hides_trigger_rrule(request)
         ownership = await asyncio.to_thread(request_managed_tasks, request, tasks)
         return await _encoded_task_list(
@@ -2682,7 +2701,7 @@ def create_scheduled_tasks_router(
                         managed_by=ownership.get(t.id),
                         shareable=scheduled_task_shareable(permission_store, t.id),
                         hide_trigger_rrule=hide_trigger_rrule,
-                        last_run_status=latest_status.get(t.id),
+                        last_run=latest_runs.get(t.id),
                         next_run_at=_next_run_at(t, request),
                     )
                     for t in tasks
@@ -2818,7 +2837,7 @@ def create_scheduled_tasks_router(
         ]
         ids = [task.id for task in tasks]
         # Reads one run per automation; a stale running run fails when its history is read.
-        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
+        latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, ids)
         names = await _owner_display_names(tasks)
         hide_trigger_rrule = _hides_trigger_rrule(request)
         ownership = await asyncio.to_thread(request_managed_tasks, request, tasks)
@@ -2830,7 +2849,7 @@ def create_scheduled_tasks_router(
                         managed_by=ownership.get(task.id),
                         shareable=scheduled_task_shareable(permission_store, task.id),
                         hide_trigger_rrule=hide_trigger_rrule,
-                        last_run_status=latest_status.get(task.id),
+                        last_run=latest_runs.get(task.id),
                         next_run_at=_next_run_at(task, request),
                         viewer_role="viewer",
                         owner_display_name=names.get(task.user_id or "", task.user_id),
@@ -2854,7 +2873,7 @@ def create_scheduled_tasks_router(
         task, role = await _require_readable(request, scheduled_task_id)
         running = await asyncio.to_thread(store.list_running_runs_for_tasks, [task.id])
         await asyncio.to_thread(force_fail_stale_runs, store, running)
-        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, [task.id])
+        latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, [task.id])
         owner_name = None
         if role == "viewer":
             owner_name = (await _owner_display_names([task])).get(task.user_id or "", task.user_id)
@@ -2862,7 +2881,7 @@ def create_scheduled_tasks_router(
             task,
             shareable=scheduled_task_shareable(permission_store, task.id),
             hide_trigger_rrule=_hides_trigger_rrule(request),
-            last_run_status=latest_status.get(task.id),
+            last_run=latest_runs.get(task.id),
             next_run_at=_next_run_at(task, request),
             viewer_role=role,
             owner_display_name=owner_name,
@@ -3842,14 +3861,12 @@ def create_scheduled_tasks_router(
                 )
             if cancellation is not None:
                 raise cancellation
-            latest_status = await asyncio.to_thread(
-                store.list_latest_run_status_for_tasks, [updated.id]
-            )
+            latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, [updated.id])
             return _to_response(
                 updated,
                 shareable=scheduled_task_shareable(permission_store, updated.id),
                 hide_trigger_rrule=_hides_trigger_rrule(request),
-                last_run_status=latest_status.get(updated.id),
+                last_run=latest_runs.get(updated.id),
                 next_run_at=_next_run_at(updated, request),
             )
         finally:
@@ -4221,9 +4238,10 @@ def create_scheduled_tasks_router(
                 f"a loop repeats at most every {LOOP_MAX_INTERVAL_SECONDS} seconds (7 days)",
                 code=ErrorCode.INVALID_INPUT,
             )
-        if seconds < DURABLE_TIMER_MIN_SECONDS:
+        durable_min_seconds = resolve_durable_timer_min_seconds()
+        if seconds < durable_min_seconds:
             raise OmnigentError(
-                f"The server saves timers of at least {DURABLE_TIMER_MIN_SECONDS} seconds; "
+                f"The server saves timers of at least {durable_min_seconds:g} seconds; "
                 "the runner keeps shorter ones",
                 code=ErrorCode.INVALID_INPUT,
             )

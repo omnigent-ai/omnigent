@@ -652,6 +652,7 @@ function ProjectHomeActionsMenu({
     isMobile ? factory.projectId : null,
     factory.owner,
     factory.reviewStage,
+    factory.mandate,
   )
     ? REVIEWER_SETUP_ATTENTION
     : null;

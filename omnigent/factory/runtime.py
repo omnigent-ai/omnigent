@@ -566,9 +566,6 @@ class FactoryRuntime:
         self.slack_manager_session_problem: (
             Callable[[ScheduledTask, Conversation], tuple[str, str] | None] | None
         ) = None
-        self.slack_manager_mutation_problem: (
-            Callable[[ScheduledTask, tuple[str, str], str], str | None] | None
-        ) = None
         self.slack_manager_preflight: Callable[..., str | None] | None = None
         # Reads a watcher's first-start marker on its link, or updates it while it holds.
         self.slack_manager_first_start: Callable[..., bool] | None = None
@@ -900,6 +897,7 @@ class FactoryRuntime:
         session_id: str | None = None,
         subject_id: str | None = None,
         props: dict[str, Any] | None = None,
+        author: str | None = None,
         event_id: str | None = None,
         created_at: int | None = None,
     ) -> None:
@@ -917,6 +915,7 @@ class FactoryRuntime:
                 session_id=session_id,
                 subject_id=subject_id,
                 props=props,
+                author=author,
                 event_id=event_id,
                 created_at=created_at,
             )
@@ -932,8 +931,12 @@ class FactoryRuntime:
         session_id: str | None = None,
         subject_id: str | None = None,
         props: dict[str, Any] | None = None,
+        author: str | None = None,
     ) -> None:
-        """Queue optional usage and its debug mirror without waiting for beta storage."""
+        """Queue optional usage and its debug mirror without waiting for beta storage.
+
+        *author* is a :func:`~omnigent.factory.access.author_kind`, logged but not stored.
+        """
         try:
             if not self.may_be_enabled() or not self.beta_ready():
                 return
@@ -966,6 +969,7 @@ class FactoryRuntime:
                         session_id=session_id,
                         subject_id=subject_id,
                         props=properties,
+                        author=author,
                         created_at=created_at,
                     )
                 )
@@ -1562,13 +1566,22 @@ class FactoryRuntime:
         *,
         conversation: Conversation | None = None,
         label_keys: tuple[str, ...] = LIVE_IDENTITY_LABEL_KEYS,
+        identities: dict[str, ProjectIdentity | None] | None = None,
+        expected_session_id: str | None = None,
     ) -> Conversation | None:
         """Resolve manager placement through keyed identity/session reads, without writes.
 
         A *conversation* already read, with :data:`LIVE_IDENTITY_LABEL_KEYS`, stands in for
         the router's session read when it's that session.
         """
-        lead = self.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+        cached = identities if identities is not None else {}
+
+        def identity(identity_id: str) -> ProjectIdentity | None:
+            if identity_id not in cached:
+                cached[identity_id] = self.identities.get_identity(project.id, identity_id)
+            return cached[identity_id]
+
+        lead = identity(LEAD_IDENTITY_UUID)
         if lead is None:
             return None
         settings = factory_settings(project.config)
@@ -1576,10 +1589,12 @@ class FactoryRuntime:
         selected = settings.get(ROUTER_SETTING)
         router = lead
         if isinstance(selected, str) and selected != lead.id and selected not in retired:
-            found = self.identities.get_identity(project.id, selected)
+            found = identity(selected)
             if found is not None:
                 router = found
         if router.id in retired:
+            return None
+        if expected_session_id is not None and router.active_session_id != expected_session_id:
             return None
         known = (
             conversation if conversation and conversation.id == router.active_session_id else None
@@ -2089,8 +2104,10 @@ class FactoryRuntime:
         )
         for key in known:
             wanted.pop(key)
-        for chunk in batched(wanted, MAX_LEVELS_BATCH):
-            projects.update(self._project_store.get_for_access(chunk))
+        from omnigent.server.session_sharing import session_policy_projects
+
+        # Within one access check, reuse the policy's row; project_active reads the flag live.
+        projects.update(session_policy_projects(self._project_store, list(wanted)))
         return {
             **known,
             **{key: project for key, project in projects.items() if self.project_active(project)},

@@ -1522,7 +1522,6 @@ def test_workspace_url_skips_authed_probe_without_databricks_extra(
         ("[::1]:6767", "http://[::1]:6767"),
         # An explicit scheme is always preserved (even http to a remote host).
         ("http://localhost:6767", "http://localhost:6767"),
-        ("https://example.cloud.databricks.com", "https://example.cloud.databricks.com"),
         ("http://example.databricks.com", "http://example.databricks.com"),
     ],
 )

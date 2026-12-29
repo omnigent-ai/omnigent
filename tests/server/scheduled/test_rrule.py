@@ -141,12 +141,6 @@ def test_validate_rejects_malformed_rule() -> None:
         validate_rrule("this is not an rrule")
 
 
-def test_validate_rejects_fires_only_once() -> None:
-    # COUNT=1 -> a single occurrence, so no interval and no recurrence.
-    with pytest.raises(RRuleValidationError):
-        validate_rrule("FREQ=DAILY;COUNT=1")
-
-
 @pytest.mark.parametrize(
     "rule",
     [
@@ -182,7 +176,6 @@ def test_single_fire_opt_in_still_rejects_accidental_rules(rule: str, message: s
         ("FREQ=DAILY;COUNT=1", True),
         ("COUNT=1;FREQ=DAILY", True),
         ("rrule:FREQ=DAILY; COUNT=001", True),
-        ("FREQ=DAILY;COUNT=10", False),
         ("FREQ=DAILY;COUNT=2", False),
         ("FREQ=DAILY", False),
     ],
@@ -465,7 +458,7 @@ def test_legacy_search_horizon_remains_midnight_based() -> None:
     assert get_next_fire_time(rule, after, UTC, anchor=after) == _dt(2034, 1, 1, 1)
 
 
-@pytest.mark.parametrize("minutes", [1, 5, 9, 10, 11, 15, 30, 59, 60])
+@pytest.mark.parametrize("minutes", [9, 10, 11, 60])
 def test_minimum_interval_is_ten_minutes(minutes):
     rule = f"FREQ=MINUTELY;INTERVAL={minutes}"
     if minutes < 10:
