@@ -145,6 +145,7 @@ from omnigent.runtime.conversation_events import (
 from omnigent.runtime.conversation_events import (
     routing_item_from_event as _routing_decision_item_from_sse,
 )
+from omnigent.runtime.disconnect_outcome import RUN_INTERRUPTION_ERROR_CODES
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server import (
@@ -308,6 +309,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     SUBAGENT_ROUTING_OVERRIDE_VALUES,
     _catalog_prefetch_tasks,
     _ErrorLabelWriteLock,
+    _interrupt_fenced_sessions,
     _logger,
     _managed_launch_tasks,
     _model_options_cache,
@@ -351,7 +353,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     user_session_stream,
 )
 from omnigent.server.runner_session_init import complete_session_init
-from omnigent.server.scheduled import session_triggers
+from omnigent.server.scheduled import run_outcome, session_triggers
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -427,6 +429,9 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
+    SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
     STARTUP_SETTLED_BY_LABEL,
@@ -6073,6 +6078,36 @@ def _notify_status_turn_end(
     )
 
 
+def _scheduled_policy_deny_hint(conv: Conversation) -> str | None:
+    """``policy_denied`` when the refused message can be the prompt of *conv*'s scheduled run.
+
+    A message refused once the run's agent has started is a follow-up, which says nothing
+    about the run's own prompt. Pass *conv* as read before the denial is saved: the saved
+    denial counts as agent activity.
+    """
+    run_id = conv.labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY) or conv.labels.get(
+        SCHEDULED_TASK_RUN_LABEL_KEY
+    )
+    if run_id and conv.labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) == run_id:
+        return None
+    return run_outcome.POLICY_DENIED
+
+
+def _persist_scheduled_idle(
+    session_id: str, *, turn_completed: bool, outcome_hint: str | None
+) -> None:
+    """Settle a scheduled run on an idle edge.
+
+    An idle nothing else explains is an interruption while this replica holds a Stop for
+    the session.
+    """
+    if outcome_hint is None and session_id in _interrupt_fenced_sessions:
+        outcome_hint = run_outcome.INTERRUPTED
+    session_live_state.persist_scheduled_run_completion(
+        session_id, "succeeded", turn_completed=turn_completed, outcome_hint=outcome_hint
+    )
+
+
 def _publish_status(
     session_id: str,
     status: str,
@@ -6093,6 +6128,7 @@ def _publish_status(
     reports_turn_end: bool = False,
     status_intake: int | None = None,
     status_at_intake: str | None = None,
+    scheduled_turn_outcome: str | None = None,
 ) -> None:
     """
     Publish a typed :class:`SessionStatusEvent` to the live stream and
@@ -6147,6 +6183,9 @@ def _publish_status(
         a turn finished, which session triggers report as ``turn.completed``. Idle
         also marks transcript lulls, PTY quiet, stops and undelivered input, so
         only a caller holding a terminal signal sets it.
+    :param scheduled_turn_outcome: Why an ``"idle"`` edge ended the turn, when the caller
+        knows, e.g. ``"policy_denied"``. Refines only a scheduled run's recorded outcome;
+        see :mod:`omnigent.server.scheduled.run_outcome`.
     """
     if status_intake is None:
         status_intake = _next_status_intake()
@@ -6163,8 +6202,8 @@ def _publish_status(
         # Completion belongs to the ended turn, even when a newer turn is running.
         # The store transitions a scheduled run only while that run is still running.
         if status == "idle" and scheduled_run_outcome != "failed":
-            session_live_state.persist_scheduled_run_completion(
-                session_id, "succeeded", turn_completed=turn_completed
+            _persist_scheduled_idle(
+                session_id, turn_completed=turn_completed, outcome_hint=scheduled_turn_outcome
             )
             if status_at_intake in ("running", "waiting") and persist_live_status:
                 _notify_status_turn_end(
@@ -6311,8 +6350,8 @@ def _publish_status(
             error="runner disappeared before the turn reached a terminal state",
         )
     elif status == "idle":
-        session_live_state.persist_scheduled_run_completion(
-            session_id, "succeeded", turn_completed=turn_completed
+        _persist_scheduled_idle(
+            session_id, turn_completed=turn_completed, outcome_hint=scheduled_turn_outcome
         )
     elif status == "failed":
         # Canonical server-side broken-turn signal: every server-originated
@@ -6530,13 +6569,6 @@ def _truncate_error_message_label(message: str) -> str:
     cause_line = _truncate_label(cause_line, budget - summary_reserve)
     summary = _truncate_label(summary, budget - len(cause_line))
     return f"{summary}{_ELIDED_LOG_LINES_MARKER}{cause_line}"
-
-
-# Failures that stop a turn because its host or runner went away, not because the
-# task failed; the Inbox asks the user to resume these.
-RUN_INTERRUPTION_ERROR_CODES = frozenset(
-    {"runner_disconnected", "runner_interrupted", "session_recovery_failed"}
-)
 
 
 async def _persist_session_status_error_labels(
@@ -14991,6 +15023,7 @@ __all__ = [
     "_runner_launch_owner",
     "_same_provider_family",
     "_same_provider_family_impl",
+    "_scheduled_policy_deny_hint",
     "_scope_muted_label_seed",
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",

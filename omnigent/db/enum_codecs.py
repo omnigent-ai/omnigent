@@ -160,6 +160,28 @@ SCHEDULED_TASK_RUN_PROMPT_DISPATCH: dict[str, int] = {
     "started": 2,
 }
 
+# How a run's turn or startup ended (omnigent.server.scheduled.run_outcome). The column has
+# no CHECK, so a new outcome needs no migration.
+SCHEDULED_TASK_RUN_EXECUTION_OUTCOME: dict[str, int] = {
+    "completed": 1,
+    "idle_unconfirmed": 2,
+    "interrupted": 3,
+    "policy_denied": 4,
+    "turn_failed": 5,
+    "runner_lost": 6,
+    "auth_required": 7,
+    "sandbox_boot_failed": 8,
+    "startup_failed": 9,
+}
+
+# The last transition a run's row recorded. No CHECK, like the outcome.
+SCHEDULED_TASK_RUN_DELIVERY_STAGE: dict[str, int] = {
+    "session_running": 1,
+    "prompt_delivered": 2,
+    "startup_failed": 3,
+    "turn_ended": 4,
+}
+
 # Journal entry kinds. The column has no CHECK, so a new kind needs no migration.
 JOURNAL_ENTRY_KIND: dict[str, int] = {
     "status": 1,
@@ -448,6 +470,34 @@ def decode_scheduled_task_run_prompt_dispatch(code: int) -> str:
     """Decode a ``scheduled_task_runs.prompt_dispatch`` int code to its name."""
     return _decode(
         SCHEDULED_TASK_RUN_PROMPT_DISPATCH, code, field="scheduled_task_runs.prompt_dispatch"
+    )
+
+
+def encode_scheduled_task_run_execution_outcome(name: str) -> int:
+    """Encode a ``scheduled_task_runs.execution_outcome`` name to its int code."""
+    return _encode(
+        SCHEDULED_TASK_RUN_EXECUTION_OUTCOME, name, field="scheduled_task_runs.execution_outcome"
+    )
+
+
+def decode_scheduled_task_run_execution_outcome(code: int) -> str:
+    """Decode a ``scheduled_task_runs.execution_outcome`` int code to its name."""
+    return _decode(
+        SCHEDULED_TASK_RUN_EXECUTION_OUTCOME, code, field="scheduled_task_runs.execution_outcome"
+    )
+
+
+def encode_scheduled_task_run_delivery_stage(name: str) -> int:
+    """Encode a ``scheduled_task_runs.delivery_stage`` name to its int code."""
+    return _encode(
+        SCHEDULED_TASK_RUN_DELIVERY_STAGE, name, field="scheduled_task_runs.delivery_stage"
+    )
+
+
+def decode_scheduled_task_run_delivery_stage(code: int) -> str:
+    """Decode a ``scheduled_task_runs.delivery_stage`` int code to its name."""
+    return _decode(
+        SCHEDULED_TASK_RUN_DELIVERY_STAGE, code, field="scheduled_task_runs.delivery_stage"
     )
 
 

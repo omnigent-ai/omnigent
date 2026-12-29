@@ -3249,6 +3249,39 @@ async def test_late_startup_failure_logs_only_a_transition(store, caplog, monkey
     )
 
 
+@pytest.mark.parametrize(
+    ("ending", "recorded"),
+    [
+        ("launch_failed", ("sandbox_boot_failed", "startup_failed")),
+        # Nobody saw this run end, so it keeps the last stage it reached.
+        ("given_up_on", (None, "session_running")),
+    ],
+)
+async def test_a_running_run_without_a_turn_end_records_what_was_seen(store, ending, recorded):
+    from omnigent.server.feature_flags import Feature
+    from omnigent.server.scheduled.run_reconciler import (
+        STALE_RUN_MAX_AGE_SECONDS,
+        force_fail_stale_runs,
+    )
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.scheduled_runs import recorded_outcome
+
+    claimed = _claim(store)
+    with serving_features({Feature.SCHEDULED_RUN_OUTCOMES}):
+        await claimed.lease.attach_session(_CONV_ID)
+        await claimed.lease.finish("running", conversation_id=_CONV_ID)
+        if ending == "launch_failed":
+            await fire_mod._fail_running_run(
+                _deps(store), _CONV_ID, "no sandbox", "sandbox_create_failed"
+            )
+        else:
+            later = int(claimed.clock.now()) + STALE_RUN_MAX_AGE_SECONDS
+            force_fail_stale_runs(store, _runs(store, claimed.task), now=later)
+    [run] = _runs(store, claimed.task)
+    assert run.status == "failed"
+    assert recorded_outcome(store, run.id) == recorded
+
+
 @pytest.mark.parametrize("stage", ["input_validation", "runner_start"])
 def test_stage_started_deduplicates_nested_scopes_per_run(caplog, stage):
     from omnigent.entities.scheduled_task import ScheduledRunLogContext

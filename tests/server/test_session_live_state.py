@@ -857,6 +857,8 @@ class _FakeScheduledTaskStore:
         finished_at: int,
         error: str | None = None,
         error_code: str | None = None,
+        execution_outcome: str | None = None,
+        delivery_stage: str | None = None,
     ):  # type: ignore[no-untyped-def]
         self.update_calls.append((run_id, status, error, error_code))
         return type("_Run", (), {"id": run_id, "status": status})()

@@ -506,7 +506,7 @@ from omnigent.server.sandbox_profile_launch import (
     record_profile,
     saved_profile,
 )
-from omnigent.server.scheduled import session_triggers
+from omnigent.server.scheduled import run_outcome, session_triggers
 from omnigent.server.schemas import (
     _MAX_MANAGED_WORKSPACES,
     AgentCost,
@@ -13882,6 +13882,12 @@ async def _relay_runner_stream_once(
                                 status_intake=status_intake,
                                 status_at_intake=status_at_intake,
                                 turn_completed=event.get("turn_completed") is True,
+                                # The cancelled response already lifted the Stop fence.
+                                scheduled_turn_outcome=(
+                                    run_outcome.INTERRUPTED
+                                    if pending_subagent_return_status == "cancelled"
+                                    else None
+                                ),
                                 failure_origin="relayed_runner_status",
                                 failure_intake=(
                                     failed_status_intake_attributes(
@@ -13938,6 +13944,7 @@ async def _relay_runner_stream_once(
                         _turn_first_token_s = None
                         _turn_tool_calls = 0
                         pending_subagent_return_id = None
+                        pending_subagent_return_status = "completed"
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")
                         if isinstance(_rid, str) and _rid:

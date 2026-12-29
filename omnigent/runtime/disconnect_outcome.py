@@ -30,6 +30,12 @@ from omnigent.debug_logging import debug_event
 
 _logger = logging.getLogger(__name__)
 
+# Failures that stop a turn because its host or runner went away, not because the
+# task failed; the Inbox asks the user to resume these.
+RUN_INTERRUPTION_ERROR_CODES = frozenset(
+    {"runner_disconnected", "runner_interrupted", "session_recovery_failed"}
+)
+
 # A turn that resumes later than this is not plausibly the same turn.
 _WATCH_TTL_S = 12 * 3600.0
 _MAX_WATCHES = 10_000

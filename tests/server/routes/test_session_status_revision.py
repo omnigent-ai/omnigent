@@ -193,7 +193,9 @@ async def test_duplicate_status_does_not_supersede_pending_transition(
             status,
         ]
         if status == "idle":
-            completed.assert_called_once_with(session_id, "succeeded", turn_completed=True)
+            completed.assert_called_once_with(
+                session_id, "succeeded", turn_completed=True, outcome_hint=None
+            )
             notified.assert_called_once_with(session_id)
     finally:
         orchestration._relinquish_session_live_state(session_id)
