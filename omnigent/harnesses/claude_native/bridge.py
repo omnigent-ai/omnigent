@@ -75,8 +75,6 @@ from omnigent._platform import IS_WINDOWS, is_wsl, stable_user_id
 from omnigent.claude_paths import claude_account_home_dir as _account_home_dir
 from omnigent.claude_paths import claude_joined_path as _claude_joined_path
 from omnigent.cli_invocation import cli_invocation
-from omnigent.harnesses.antigravity_native.bridge import bridge_root as _antigravity_bridge_root
-from omnigent.harnesses.antigravity_native.bridge import read_bridge_state
 from omnigent.harnesses.claude_native import (
     PEER_MESSAGE_WAKE_KIND,
     PEER_MESSAGE_WAKE_TEXT,
@@ -959,6 +957,12 @@ def _bridge_always_names_session(bridge_dir: Path) -> bool:
     :param bridge_dir: Bridge directory path.
     :returns: ``True`` under the Claude-native or antigravity-native root.
     """
+    # Deferred: the antigravity bridge pulls in httpx, and the hook entrypoint
+    # imports this module on every tool call.
+    from omnigent.harnesses.antigravity_native.bridge import (
+        bridge_root as _antigravity_bridge_root,
+    )
+
     return _under_claude_native_root(bridge_dir) or _absolute_syntactic_path(
         bridge_dir
     ).is_relative_to(_absolute_syntactic_path(_antigravity_bridge_root()))
@@ -2539,6 +2543,8 @@ def read_relay_active_session_id(bridge_dir: Path) -> str | None:
     active = read_active_session_id(bridge_dir)
     if active is not None:
         return active
+    from omnigent.harnesses.antigravity_native.bridge import read_bridge_state
+
     state = read_bridge_state(bridge_dir)
     return state.session_id if state is not None else None
 
