@@ -80,17 +80,17 @@ export function withPreviousPanelSession(state: unknown, sessionId: string) {
   return { ...stateRecord(state), [PREVIOUS_PANEL_SESSION_STATE]: sessionId };
 }
 
-const RESTORED_TICKET_STATE = "restoredTicket";
+const RESTORED_VIEW_STATE = "restoredView";
 
-/** The ticket this history entry reopened from memory rather than a link, if any. */
-export function restoredTicket(state: unknown): string | null {
-  const ticketId = stateRecord(state)[RESTORED_TICKET_STATE];
+/** For an entry that reopened a remembered view: the ticket it reopened, or "" for none. */
+export function restoredView(state: unknown): string | null {
+  const ticketId = stateRecord(state)[RESTORED_VIEW_STATE];
   return typeof ticketId === "string" ? ticketId : null;
 }
 
-/** *state* noting that this entry reopened *ticketId* from memory. */
-export function withRestoredTicket(state: unknown, ticketId: string) {
-  return { ...stateRecord(state), [RESTORED_TICKET_STATE]: ticketId };
+/** *state* noting that this entry reopened a remembered view, with *ticketId* if any. */
+export function withRestoredView(state: unknown, ticketId: string | null) {
+  return { ...stateRecord(state), [RESTORED_VIEW_STATE]: ticketId ?? "" };
 }
 
 const TEAM_EDITOR_RETURN_STATE = "teamEditorReturn";

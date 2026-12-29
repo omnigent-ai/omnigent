@@ -6860,10 +6860,12 @@ describe("Factory team session panel", () => {
         expect(localStorage.getItem(viewStorageKey)).toBeNull();
       });
 
-      it.each([
-        { view: "home", unavailable: "no linked Home space", betaAvailable: true },
-        { view: "rules", unavailable: "no Config beta", betaAvailable: false },
-      ])("reopens the session when the remembered $view has $unavailable", async (scenario) => {
+      it.each(
+        ["page load", "in-app link"].flatMap((arrival) => [
+          { arrival, view: "home", unavailable: "no linked Home space", betaAvailable: true },
+          { arrival, view: "rules", unavailable: "no Config beta", betaAvailable: false },
+        ]),
+      )("reopens the session on $arrival when $view has $unavailable", async (scenario) => {
         localStorage.setItem(viewStorageKey, scenario.view);
         localStorage.setItem(storageKey, "lead-1");
         serve({
@@ -6872,7 +6874,9 @@ describe("Factory team session panel", () => {
           betaAvailable: scenario.betaAvailable,
           override: serveRoster(),
         });
-        renderHome(true, undefined, withViews);
+        const fromLink = scenario.arrival === "in-app link";
+        renderHome(true, undefined, { ...withViews, ...(fromLink && { entries: ["/elsewhere"] }) });
+        if (fromLink) fireEvent.click(await screen.findByRole("link", { name: "Back to project" }));
 
         expect(await screen.findByTestId("project-session-panel")).toBeVisible();
         await waitFor(() => expect(location()).toBe("/projects/Payments?session=lead-1"));

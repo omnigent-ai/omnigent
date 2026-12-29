@@ -181,9 +181,9 @@ import {
   liveRoleForSession,
   projectBoardSessionPanelSearch,
   projectToolSearch,
-  restoredTicket,
+  restoredView,
   withLegacyFilesTool,
-  withRestoredTicket,
+  withRestoredView,
 } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
@@ -320,10 +320,7 @@ export function FactoryProjectGate({
   const returnTicket = returnTo?.ticketId ?? null;
   useLayoutEffect(() => {
     if (returnSearch === null) return;
-    replaceSearchParams(
-      returnSearch,
-      returnTicket === null ? location.state : withRestoredTicket(location.state, returnTicket),
-    );
+    replaceSearchParams(returnSearch, withRestoredView(location.state, returnTicket));
   }, [returnSearch, returnTicket, replaceSearchParams, location.state]);
   // Until the project's settings load, name the view the link asks for.
   const placeholderView =
@@ -493,8 +490,11 @@ function FactoryProjectHome({
     tab,
     ticketId,
     requestedSessionId,
-    // Restore on an initial arrival or an in-app link.
-    canRestore: navigationType === "PUSH" || initialNavigation,
+    // Restore on an initial arrival or an in-app link, including one the gate took to its view.
+    canRestore:
+      navigationType === "PUSH" ||
+      initialNavigation ||
+      (navigationType === "REPLACE" && restoredView(location.state) !== null),
   });
   useLayoutEffect(() => {
     const previous = panelLocation.current;
@@ -948,7 +948,7 @@ function FactoryProjectHome({
         ticketPreference.write("");
         if (
           panelRestore.current.restoredTicket === ticketId ||
-          restoredTicket(location.state) === ticketId
+          restoredView(location.state) === ticketId
         )
           closePanel();
       }
