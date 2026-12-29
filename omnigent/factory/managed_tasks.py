@@ -164,6 +164,20 @@ def document_provider(kind: str, payload: Mapping[str, Any]) -> ConnectionProvid
     return next((p for p in candidates if p.source == payload.get("provider")), None)
 
 
+def target_provider(target: WatcherTarget) -> ConnectionProvider:
+    """The provider *target* names, or its kind's only provider."""
+    provider = PROVIDERS.get(target.provider) if target.provider else None
+    provider = provider or document_provider(target.kind, {})
+    if provider is None:
+        raise ValueError(f"A {target.kind} target names its provider")
+    return provider
+
+
+def connection_label(provider: ConnectionProvider) -> str:
+    """How messages name one of *provider*'s connections, such as "Slack link"."""
+    return f"{provider.name} {provider.noun}"
+
+
 def manager_mutation_guard(request: Any, task: Any, action: str) -> Callable[[Any], None] | None:
     """Lock a watcher's Automations changes to its connection; None when nothing is locked."""
     target = watcher_target(task.prompt)

@@ -53,8 +53,14 @@ from omnigent.factory.beta.store import (
     Page,
     SqlAlchemyBetaFactoryStore,
     day_of,
+    held_claim,
 )
-from omnigent.factory.managed_tasks import SLACK
+from omnigent.factory.managed_tasks import (
+    SLACK,
+    WatcherTarget,
+    connection_label,
+    target_provider,
+)
 from omnigent.factory.mentions import person_display_name
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.sharing_policy import require_factory_sharing_allowed
@@ -366,40 +372,37 @@ def manager_operation_expired(operation: Any, now: float) -> bool:
 
 @contextmanager
 def manager_operation(
-    store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str, *, deleting: bool = False
+    store: SqlAlchemyBetaFactoryStore, target: WatcherTarget, *, deleting: bool = False
 ) -> Iterator[dict[str, Any]]:
-    """Serialize manager changes across servers, recovering abandoned work after ten minutes."""
+    """Serialize a watcher's changes across servers; abandoned work is recovered in ten minutes."""
+    label = connection_label(target_provider(target))
+    key = (target.project_id, target.kind, target.connection_id)
+    claim = held_claim(target.kind)
     started_at = int(store.now())
     marker = {"token": uuid.uuid4().hex, "started_at": started_at}
-    doc = store.get_doc(project_id, BINDING_KIND, binding_id)
+    doc = store.get_doc(*key)
     if doc is None:
-        raise OmnigentError("This project has no such Slack link", code=ErrorCode.NOT_FOUND)
+        raise OmnigentError(f"This project has no such {label}", code=ErrorCode.NOT_FOUND)
     if doc.payload.get("v") != 1:
-        raise OmnigentError("The Slack link version is not supported", code=ErrorCode.CONFLICT)
+        raise OmnigentError(f"The {label} version is not supported", code=ErrorCode.CONFLICT)
     previous = doc.payload.get("manager_operation")
-    if previous is not None and not (
-        isinstance(previous, dict)
-        and type(previous.get("started_at")) is int
-        and previous["started_at"] <= started_at - MANAGER_OPERATION_TIMEOUT_SECONDS
-    ):
-        raise OmnigentError("The Slack link is being changed; retry", code=ErrorCode.CONFLICT)
+    if previous is not None and not manager_operation_expired(previous, started_at):
+        raise OmnigentError(f"The {label} is being changed; retry", code=ErrorCode.CONFLICT)
     acquire = store.cleanup_claim_metadata if deleting else store.update_claim_metadata
     if not acquire(
-        project_id,
-        BINDING_KIND,
-        binding_id,
+        *key,
         {"manager_operation": marker},
-        claim_kind=CLAIM_KIND,
+        claim_kind=claim,
         expected_metadata={"manager_operation": previous},
     ):
-        raise OmnigentError("The Slack link is being changed; retry", code=ErrorCode.CONFLICT)
+        raise OmnigentError(f"The {label} is being changed; retry", code=ErrorCode.CONFLICT)
     release: dict[str, Any] = {"manager_operation": None}
     try:
-        current = store.get_doc(project_id, BINDING_KIND, binding_id)
+        current = store.get_doc(*key)
         if current is None:
-            raise OmnigentError("This project has no such Slack link", code=ErrorCode.NOT_FOUND)
+            raise OmnigentError(f"This project has no such {label}", code=ErrorCode.NOT_FOUND)
         if current.payload.get("manager_operation") != marker:
-            raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
+            raise OmnigentError(f"The {label} changed; retry", code=ErrorCode.CONFLICT)
         try:
             yield current.payload
         except _WatcherSelectionError as error:
@@ -416,17 +419,15 @@ def manager_operation(
         if not manager_operation_expired(marker, store.now()):
             try:
                 store.cleanup_claim_metadata(
-                    project_id,
-                    BINDING_KIND,
-                    binding_id,
+                    *key,
                     release,
-                    claim_kind=CLAIM_KIND,
+                    claim_kind=claim,
                     expected_metadata={"manager_operation": marker},
                 )
             except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError) as error:
                 # Cleanup must not replace the operation's result or its original error.
                 _logger.warning(
-                    "Could not release the Slack manager operation (%s)", type(error).__name__
+                    "Could not release the %s's operation (%s)", label, type(error).__name__
                 )
 
 
@@ -838,14 +839,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "Start the Lead, then use Repair to set up its Slack manager"
                     )
                     return found
-                found = await request.app.state.factory.slack_manager_executor.run(
+                started = await request.app.state.factory.slack_manager_executor.run(
                     ensure_manager,
                     request.app.state.factory,
                     caller.project,
-                    found["id"],
+                    WatcherTarget(caller.project.id, found["id"], BINDING_KIND),
                     manager_agent_resolver(request, caller, placement),
                     placement=placement,
                 )
+                found = _link_json(found["id"], started, request.app.state.factory)
             if found.get("manager_task_id"):
                 await sync_manager(request, found["manager_task_id"])
             current = await asyncio.to_thread(
@@ -891,7 +893,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise OmnigentError(
                     "This project has no such Slack link", code=ErrorCode.NOT_FOUND
                 )
-            with manager_operation(store, caller.project.id, key, deleting=True) as payload:
+            target = WatcherTarget(caller.project.id, key, BINDING_KIND)
+            with manager_operation(store, target, deleting=True) as payload:
                 task_id = payload.get("manager_task_id")
                 tasks = request.app.state.factory.slack_manager_tasks()
                 if task_id and tasks is None:
@@ -915,12 +918,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
                 require_current_binding()
                 cleanup_pending_manager(
-                    request.app.state.factory,
-                    caller.project.id,
-                    key,
-                    payload,
-                    actor=caller.user_id,
-                    provider=SLACK,
+                    request.app.state.factory, target, payload, actor=caller.user_id
                 )
                 retired = "manager_removed"
                 if task_id:
@@ -1027,15 +1025,16 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise
             except OmnigentError:
                 pass  # no runner to route to; Repair goes on here
-        found = await request.app.state.factory.slack_manager_executor.run(
+        started = await request.app.state.factory.slack_manager_executor.run(
             partial(repair_sandbox_manager, interrupt=interrupt) if sandbox else ensure_manager,
             request.app.state.factory,
             caller.project,
-            key,
+            WatcherTarget(caller.project.id, key, BINDING_KIND),
             manager_agent_resolver(request, caller, placement),
             placement=placement,
         )
-        residual = found.get("manager_residual")
+        residual = started.get("manager_residual")
+        found = _link_json(key, started, request.app.state.factory)
         await sync_manager(request, found["manager_task_id"])
         current = await asyncio.to_thread(
             beta(request).get_doc, caller.project.id, BINDING_KIND, key
@@ -1079,7 +1078,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     },
                 ):
                     found = synchronize_manager_state(
-                        request.app.state.factory, caller.project.id, key, owner=caller.user_id
+                        request.app.state.factory,
+                        WatcherTarget(caller.project.id, key, BINDING_KIND),
+                        owner=caller.user_id,
                     )
                     record(
                         store,

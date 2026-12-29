@@ -28,7 +28,7 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from omnigent.factory.beta.workers import run_sweep
-from omnigent.factory.managed_tasks import SLACK
+from omnigent.factory.managed_tasks import SLACK, WatcherTarget
 from omnigent.factory.runtime import BETA_RETENTION_INTERVAL_SECONDS, FactoryRuntime
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
@@ -362,7 +362,7 @@ def test_displaced_watcher_cleanup_deletes_only_its_generated_watcher(
     runtime.slack_manager_tasks = lambda: tasks
     if kind == "retargeted":
         task = tasks.update(original, prompt="Owner's unrelated work")
-    cleanup_pending_manager(runtime, project, binding, payload, actor=None, provider=SLACK)
+    cleanup_pending_manager(runtime, WatcherTarget(project, binding, BINDING), payload, actor=None)
     assert tasks.get(original) == (task if kind == "retargeted" else None)
     assert store.get_doc(project, BINDING, binding).payload["manager_pending_retirement"] is None
     runtime._stores.pop("beta")
