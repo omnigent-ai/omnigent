@@ -1678,6 +1678,9 @@ class _ChildTurnHarnessClient(_BlockingHarnessClient):
         "running-before-repeat-report",
         "repeated-report-two-messages",
         "repeated-report-live-dispatch",
+        "stale-turn-replayed-during-message",
+        "failure-replaces-held-completion",
+        "failure-after-delivered-completion",
         "message-turn-ends-unidentified",
         "message-beside-refused-message",
         "send-beside-refused-message",
@@ -1706,12 +1709,13 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     reaches the parent once, as the message's reply, and leaves no running dispatch;
     a repeat of the delivered turn's report during the send is never taken as that
     reply, nor is a repeat of the new turn's own report, beside a second message or once
-    delivered to a live dispatch. A message during which a report arrives that it doesn't
-    keep is not tracked, as on main: the running turn ending, which may have taken the
-    message, or a native report naming no response id, which can't be told from a repeat.
-    A refused message changes nothing, beside another message or ``sys_session_send`` or
-    alone, and a report it held stays dropped; an unconfirmed or rejected one tracks no
-    turn.
+    delivered to a live dispatch, nor a stale replay of an ended turn. The turn's later
+    failure replaces a held completion, or drops it once delivered on its own, as on main.
+    A message during which a report arrives that it doesn't keep is not tracked, as on
+    main: the running turn ending, which may have taken the message, or a native report
+    naming no response id, which can't be told from a repeat. A refused message changes
+    nothing, beside another message or ``sys_session_send`` or alone, and a report it held
+    stays dropped; an unconfirmed or rejected one tracks no turn.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
@@ -1770,8 +1774,23 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                 )
                 assert resp.status_code == 204, resp.text
 
+            # In these rows the first turn is a native one that failed.
+            failed_first = (
+                "stale-turn-replayed-during-message",
+                "failure-replaces-held-completion",
+            )
+            stale = {"status": "failed", "output": "FIRST_DONE", "response_id": "codex_turn_1"}
+            late_failure = (
+                "failure-replaces-held-completion",
+                "failure-after-delivered-completion",
+            )
+
             async def finish_first_turn(_delay: float = 0.0) -> None:
-                await post_child_status({"status": "idle", "output": "FIRST_DONE"})
+                if followup in failed_first:
+                    await post_child_status({**stale, "status": "running"})
+                    await post_child_status(stale)
+                else:
+                    await post_child_status({"status": "idle", "output": "FIRST_DONE"})
 
             async def send_message(target: str, text: str) -> dict[str, Any]:
                 sent = await tool_dispatch.execute_tool(
@@ -1896,7 +1915,13 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     assert subagent_work.get_subagent_work(first_child_id) is first
                     assert server_client.patched == []
                 twice = ("repeated-report-two-messages", "repeated-report-live-dispatch")
-                repeats = ("repeat-report-during-message", "running-before-repeat-report", *twice)
+                repeats = (
+                    "repeat-report-during-message",
+                    "running-before-repeat-report",
+                    *twice,
+                    *failed_first,
+                    "failure-after-delivered-completion",
+                )
                 unnamed = "message-turn-ends-unidentified"
                 if followup in ("message-turn-ends-before-registering", unnamed, *repeats):
                     if followup == "repeated-report-live-dispatch":
@@ -1920,6 +1945,10 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         previous = {"status": "idle", "output": "FIRST_DONE"}
                         if followup == "repeat-report-during-message":
                             await post_child_status(previous)
+                        if followup == "stale-turn-replayed-during-message":
+                            # The ended first turn's edges are replayed, start included.
+                            await post_child_status({**stale, "status": "running"})
+                            await post_child_status(stale)
                         await post_child_status({"status": "running", **turn})
                         if followup == "running-before-repeat-report":
                             await post_child_status({**previous, "response_id": "codex_turn_1"})
@@ -1928,6 +1957,10 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         if followup in twice:
                             # The new turn's own report is repeated, as a retry would.
                             await post_child_status(done)
+                        if followup in late_failure:
+                            # The turn's real failure follows its held completion. After a
+                            # delivered completion it re-delivers that entry, as on main.
+                            await post_child_status({**done, "status": "failed"})
                     elif followup == unnamed:
                         # The message's native turn names no response id, so its dropped
                         # report can't be told from a repeat: the message tracks nothing.
@@ -1987,6 +2020,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                 "running-before-repeat-report",
                 "repeated-report-two-messages",
                 "repeated-report-live-dispatch",
+                *failed_first,
+                "failure-after-delivered-completion",
                 "message-turn-ends-unidentified",
             ):
                 second_resp = await client.post(
@@ -2005,8 +2040,9 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
             if not untracked:
                 await asyncio.wait_for(server_client.wake_seen.wait(), timeout=5.0)
             # No running dispatch stays open for a turn that already reported.
+            outcome = "failed" if followup in late_failure else "completed"
             entry = subagent_work.get_subagent_work(finished_child_id)
-            assert entry is not None and (entry.status, entry.delivered) == ("completed", True)
+            assert entry is not None and (entry.status, entry.delivered) == (outcome, True)
             gate.set()
     finally:
         gate.set()
@@ -2022,15 +2058,16 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     assert session_inbox.qsize() == len(expected), (
         f"Expected {expected} in the parent inbox, got {session_inbox.qsize()} items."
     )
-    outputs = [session_inbox.get_nowait()["output"] for _ in expected]
-    assert outputs == expected
+    items = [session_inbox.get_nowait() for _ in expected]
+    assert [item["output"] for item in items] == expected
+    assert items[-1]["status"] == outcome
     assert len(server_client.wake_posts) == len(expected), (
         f"Expected one wake per completion, got {len(server_client.wake_posts)} wake posts."
     )
     if not untracked:
         followup_text = server_client.wake_posts[1]["data"]["content"][0]["text"]
         title = "followup" if followup == "second-child" else "initial"
-        assert f"sub-agent codex/{title} finished (completed)" in followup_text
+        assert f"sub-agent codex/{title} finished ({outcome})" in followup_text
         assert "sys_read_inbox" in followup_text
     # The only label writes are dispatch stamps. A message's skips the spawn-tree usage
     # read; a sys_session_send's is main's request.
@@ -2040,6 +2077,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
         "message-to-waiting-child",
         "running-turn-ends-during-message",
         "repeated-report-live-dispatch",
+        "failure-after-delivered-completion",
         "message-turn-ends-unidentified",
     )
     params = None if followup == "send-beside-refused-message" else {"include_usage": "false"}

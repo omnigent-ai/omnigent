@@ -263,6 +263,7 @@ from omnigent.runner.subagent_work import (
     mark_subagent_work_started,
     mark_subagent_work_terminal,
     native_turn_response_id,
+    note_message_turn_ended,
     note_message_turn_started,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
@@ -7217,6 +7218,7 @@ def create_runner_app(
             confirmed_completion=confirmed_completion,
             confirmed_cancellation=confirmed_cancellation,
         )
+        note_message_turn_ended(child_session_id, turn)
         if ack.entry is not None and ack.delivered_now:
             _schedule_subagent_wake(ack.entry)
         if child_session_id in _message_send_holds:

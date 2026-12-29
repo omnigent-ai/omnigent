@@ -9,6 +9,7 @@ child→parent mapping used to mirror child status onto the parent stream.
 from __future__ import annotations
 
 import asyncio
+import collections
 import dataclasses
 import enum
 import functools
@@ -392,6 +393,7 @@ class MessageSendHold:
         or a native edge's response id.
     :param status: Terminal status of the held report, if one arrived.
     :param replay: Re-delivers the held report once a dispatch can take it.
+    :param kept_turn: The turn whose report is held, if any.
     :param unkept_report: Whether a report of the child arrived that this send didn't keep,
         delivered or dropped, which may have been the message's own turn ending.
     """
@@ -400,11 +402,16 @@ class MessageSendHold:
     turns: set[int | str] = dataclasses.field(default_factory=set)
     status: str | None = None
     replay: Callable[[], object] | None = None
+    kept_turn: int | str | None = None
     unkept_report: bool = False
 
 
 # In memory only, and ended by the send that began it, so it needs no teardown.
 _message_send_holds: dict[str, list[MessageSendHold]] = {}
+# The last few turns each own child reported ended, dropped with the child, so a replayed
+# start of one never joins a later message send.
+_ended_message_turns: dict[str, collections.deque[int | str]] = {}
+_ENDED_MESSAGE_TURNS_KEPT = 8
 
 
 def begin_message_send_hold(child_session_id: str) -> MessageSendHold:
@@ -417,10 +424,21 @@ def begin_message_send_hold(child_session_id: str) -> MessageSendHold:
 
 def note_message_turn_started(child_session_id: str, turn: int | str | None) -> None:
     """Record a turn of the child that began while its message sends are in flight."""
-    if turn is None:
+    if turn is None or turn in _ended_message_turns.get(child_session_id, ()):
         return
     for hold in _message_send_holds.get(child_session_id, ()):
         hold.turns.add(turn)
+
+
+def note_message_turn_ended(child_session_id: str, turn: int | str | None) -> None:
+    """Remember that an own child's turn reported its end."""
+    if turn is None or child_session_id not in _child_session_parents:
+        return
+    ended = _ended_message_turns.setdefault(
+        child_session_id, collections.deque(maxlen=_ENDED_MESSAGE_TURNS_KEPT)
+    )
+    if turn not in ended:
+        ended.append(turn)
 
 
 def end_message_send_hold(child_session_id: str, hold: MessageSendHold) -> None:
@@ -445,7 +463,8 @@ def hold_turn_report(
 
     A report of any other turn stays dropped, as a repeat of one already delivered is, and
     a delivered one stays delivered. Each send that doesn't keep the report is marked, and
-    a turn kept or delivered leaves every other send, so its repeat stays dropped.
+    a turn kept or delivered leaves every other send, so its repeat stays dropped. A turn
+    delivered after a send kept its report drops that report: the parent already has it.
     """
     holds = _message_send_holds.get(child_session_id, ())
     dropped = not ack.delivered_now and ack.reason in (
@@ -465,11 +484,14 @@ def hold_turn_report(
     )
     if keeper is not None:
         keeper.status, keeper.replay = status, replay
+        keeper.kept_turn = turn
     for hold in holds:
         if hold is not keeper:
             hold.unkept_report = True
             if turn is not None and (keeper is not None or ack.delivered_now):
                 hold.turns.discard(turn)
+            if turn is not None and ack.delivered_now and hold.kept_turn == turn:
+                hold.status = hold.replay = hold.kept_turn = None
 
 
 def register_subagent_work(
@@ -1901,6 +1923,7 @@ def unregister_child_session(child_session_id: str) -> None:
     :param child_session_id: Child session id to forget.
     """
     _child_session_parents.pop(child_session_id, None)
+    _ended_message_turns.pop(child_session_id, None)
 
 
 def _session_status_to_task_status(status: object) -> str | None:
