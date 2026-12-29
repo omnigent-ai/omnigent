@@ -1113,7 +1113,7 @@ def clear_manager_checkpoint(factory: FactoryRuntime, target: WatcherTarget, tas
 
 # A check in flight for less than this is waited out; an older one is stopped once.
 SETTLE_SECONDS = 15 * 60
-ALREADY_STARTING = "The Slack manager is already starting; check again in a few minutes"
+ALREADY_STARTING = "The watcher is already starting; check again in a few minutes"
 
 
 def repair_sandbox_manager(
