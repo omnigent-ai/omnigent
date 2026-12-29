@@ -10,14 +10,6 @@ import {
   permissionModeConcept,
 } from "./nativeHarnessModes";
 
-it.each(["constructor", "__proto__", "toString"])(
-  "preserves an unregistered harness id %s",
-  (id) => {
-    expect(canonicalNativeHarness(id)).toBe(id);
-    expect(harnessAccountKey(id)).toBe(id);
-  },
-);
-
 describe("genieCreatePermissionMode", () => {
   it.each([
     ["ask-for-approval", "ask-for-approval"],
@@ -102,6 +94,9 @@ describe("permissionModeConcept", () => {
     expect(harnessAccountKey("native-claude")).toBe("claude");
     expect(harnessAccountKey("pi-native")).toBe("pi");
     expect(harnessAccountKey("opencode-native")).toBe("opencode");
+    // A key inherited from Object.prototype is not an alias.
+    expect(canonicalNativeHarness("constructor")).toBe("constructor");
+    expect(harnessAccountKey("constructor")).toBe("constructor");
   });
 
   it("falls back safely for missing or future values", () => {

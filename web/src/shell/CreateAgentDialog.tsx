@@ -158,9 +158,12 @@ export function CreateAgentDialog({
     setImportError(null);
     try {
       const created = onCreate(fields.toInput());
-      // Only await a real promise so a synchronous onCreate still closes and
-      // resets within the same event.
-      if (created instanceof Promise) await created;
+      // Only await a promise so a synchronous onCreate still closes and resets
+      // within the same event. Check for `then`: a promise from another realm
+      // fails `instanceof Promise`.
+      if (created != null && typeof (created as { then?: unknown }).then === "function") {
+        await created;
+      }
       reset();
       onOpenChange(false);
     } catch (err) {
