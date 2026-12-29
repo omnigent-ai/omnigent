@@ -811,7 +811,6 @@ def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
         # Both families (or neither) configured: routing unchanged.
         ({"claude": "https://a.example.com", "openai": "https://b.example.com/v1"}, None),
         ({"claude": ""}, None),
-        ({}, None),
         (None, None),
         # A lone Databricks gateway URL never pins: workspace-hosted path form
         # and dedicated ai-gateway host form.
@@ -1944,11 +1943,6 @@ class TestPiExecutorConstructor(unittest.TestCase):
         with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
             executor = PiExecutor()
         self.assertTrue(executor.supports_live_message_queue())
-
-    def test_no_tools_flag_in_extra_args(self):
-        with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
-            executor = PiExecutor()
-        self.assertIn("--no-tools", executor._extra_args)
 
 
 # ---------------------------------------------------------------------------

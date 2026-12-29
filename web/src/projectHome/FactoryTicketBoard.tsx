@@ -73,6 +73,7 @@ import {
   sumTicketCounts,
   getReadState,
   getTicketSummary,
+  getTicketCounts,
   listTickets,
   setHomeSpace,
   ticketGroupings,
@@ -97,6 +98,7 @@ import {
 import { createStoredPreference } from "@/lib/storedChoicePreference";
 import { ApiError } from "@/lib/sessionsApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { TicketFilterMenu } from "./FactoryTicketFilterMenu";
@@ -108,6 +110,7 @@ import {
   ticketFiltersFromSearch,
   isExplicitNow,
   ticketFilterSearch,
+  ticketFilterRestrictions,
   withTicketFilters,
   writeSavedTicketFilters,
   type TicketFilters,
@@ -152,6 +155,7 @@ import {
   useReviewerSetupNeeded,
 } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { useRefreshSettingsOnRefusal, useReportRefusal } from "./useFactoryRefusal";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
 import { useFactoryUpdatesProject } from "./useTicketActivityPush";
@@ -1522,7 +1526,7 @@ export function FactoryTicketBoard({
   initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
-  /** Names each kind label by its id in the work rules. */
+  /** Configured kinds; an older settings response may not supply the registry. */
   kinds?: FactoryWorkRules["kinds"];
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
@@ -1614,13 +1618,23 @@ export function FactoryTicketBoard({
     currentArrival.viewerId === viewerId;
   // Until the saved state catches up with a new key, the saved choice for that key is read directly.
   const savedChoice = saved.key === filterKey ? saved.filters : readSavedTicketFilters(filterKey);
-  const requested: TicketFilters =
-    hasUrlFilters && urlBelongsHere
-      ? ticketFiltersFromSearch(searchParams)
-      : restoresSaved
-        ? savedChoice
-        : { owners: [] };
+  const requested = useMemo<TicketFilters>(
+    () =>
+      hasUrlFilters && urlBelongsHere
+        ? ticketFiltersFromSearch(searchParams)
+        : restoresSaved
+          ? savedChoice
+          : { owners: [] },
+    [hasUrlFilters, urlBelongsHere, searchParams, restoresSaved, savedChoice],
+  );
   const ownerSupported = groupings.includes("owner");
+  const kindSupported = groupings.includes("kind");
+  const unavailableKind = (kind: string | undefined) =>
+    kind !== undefined &&
+    ((groupingsReported && !kindSupported) ||
+      (kind !== "" && kinds !== undefined && !kinds.some((configured) => configured.id === kind)));
+  const kindLost = unavailableKind(requested.kind);
+  const savedKindLost = unavailableKind(savedChoice.kind);
   const ownerAllowed =
     requested.owners.every((id) => id === viewerId || id === "") || ownerCandidatesAvailable;
   const actionsAvailable = actionFiltersSupported && viewerId !== null;
@@ -1650,9 +1664,11 @@ export function FactoryTicketBoard({
       ? {
           needs: pendingFilters.needs,
           owners: ownerSupported ? pendingFilters.owners : [],
+          kind: kindSupported ? pendingFilters.kind : undefined,
         }
       : {
           needs: requested.needs,
+          kind: kindSupported && !kindLost ? requested.kind : undefined,
           owners: fallbackOwners ?? (ownerSupported && ownerAllowed ? requested.owners : []),
         };
   const appliedRef = useRef(applied);
@@ -1726,12 +1742,18 @@ export function FactoryTicketBoard({
     } else if (ownerLost) {
       // Owners this board can't filter by leave the URL; the remembered choice is only saved by
       // an explicit change.
-      replaceSearchParams(withTicketFilters(searchParams, { needs: requestedNeeds, owners: [] }));
+      replaceSearchParams(withTicketFilters(searchParams, { ...requested, owners: [] }));
+    } else if (kindLost || (searchParams.has("kind") && requested.kind === undefined)) {
+      replaceSearchParams(withTicketFilters(searchParams, { ...requested, kind: undefined }));
+    } else if (savedKindLost) {
+      const kept = { ...savedFilters, kind: undefined };
+      writeSavedTicketFilters(filterKey, kept);
+      setSaved({ key: filterKey, filters: kept });
     } else if (savedOwnersLost) {
       // An owner the viewer can no longer filter by also leaves the remembered choice, so it
       // doesn't return when eligibility does. Needs are kept as they were saved.
       const kept: TicketFilters = {
-        needs: savedFilters.needs,
+        ...savedFilters,
         owners: savedFilters.owners.filter((id) =>
           usableOwner(id, {
             viewerId,
@@ -1783,6 +1805,9 @@ export function FactoryTicketBoard({
     navigationType,
     ownerLost,
     savedOwnersLost,
+    kindLost,
+    savedKindLost,
+    requested,
     ownerCandidatesAvailable,
     ownerSupported,
     groupingsReported,
@@ -1818,6 +1843,7 @@ export function FactoryTicketBoard({
   const actions: TicketActions = actionsAvailable
     ? {
         needs: applied.needs,
+        kind: searchTerm === "" ? applied.kind : undefined,
         owner: applied.owners.length ? applied.owners.slice().sort() : undefined,
         onUnsupportedOwnerFilter: () => {
           // A reply for a request made before any newer choice is out of date.
@@ -1849,9 +1875,25 @@ export function FactoryTicketBoard({
   // itself; settings without the list (an older replica, say) only hide it meanwhile.
   const offered = chosenGroup !== null && groupings.includes(chosenGroup);
   if (chosenGroup !== null && !offered && groupingsReported) setChosenGroup(null);
-  const group = offered ? chosenGroup : null;
+  const conflicts = ticketFilterRestrictions(applied, null, false);
+  const group = offered && !(chosenGroup === "owner" && conflicts.groupOwner) ? chosenGroup : null;
+  const restrictions = ticketFilterRestrictions(applied, group, searchTerm !== "");
+  const onKindRefused = useRefreshSettingsOnRefusal(projectId);
+  const kindCounts = useQuery({
+    queryKey:
+      actions.kind === undefined
+        ? [...viewKey, "kind-filter", "inactive-counts"]
+        : [...viewKey, "group", "kind", "counts", "shared", [actions.kind]],
+    queryFn: ({ signal }) =>
+      getTicketCounts(projectId, "kind", [actions.kind ?? ""], signal, actions),
+    enabled: actions.kind !== undefined,
+    gcTime: 0,
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
+  });
+  useReportRefusal(kindCounts.error, onKindRefused, "kind");
   const summary = useQuery({
     queryKey: [...viewKey, "summary", actionFiltersSupported ? searchTerm : ""],
+    enabled: actions.kind === undefined,
     queryFn: ({ signal }) =>
       getTicketSummary(
         projectId,
@@ -1861,7 +1903,11 @@ export function FactoryTicketBoard({
       ),
     gcTime: 0,
   });
-  const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
+  const stageCounts =
+    actions.kind === undefined
+      ? summary.data?.stages
+      : kindCounts.data?.lanes.find((lane) => lane.value === actions.kind)?.stages;
+  const counts = new Map((stageCounts ?? []).map((stage) => [stage.id, stage]));
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
   const ends = endStages(stages);
   const phone = useIsMobileViewport();
@@ -1957,7 +2003,7 @@ export function FactoryTicketBoard({
       />
       {!tabOpen && (
         <div className="order-last ml-auto flex items-center gap-2">
-          {/* The filters apply to search results too, so they stay while Group hides. */}
+          {/* Owner and Needs apply during search; Kind stays selected for when search clears. */}
           {/* The menu's clear makes two changes in one event, so each reads the latest choice. */}
           {actionFiltersSupported && viewerId !== null && (
             <TicketFilterMenu
@@ -1968,13 +2014,23 @@ export function FactoryTicketBoard({
               onNeedsChange={(needs) => applyFilters({ ...appliedRef.current, needs })}
               ownerIds={applied.owners}
               onOwnerChange={(owners) => applyFilters({ ...appliedRef.current, owners })}
+              kind={applied.kind}
+              kinds={kinds}
+              onKindChange={(kind) => applyFilters({ ...appliedRef.current, kind })}
+              kindAvailable={kindSupported}
+              restrictions={restrictions}
               ownerAvailable={ownerSupported}
               ownerCandidatesAvailable={ownerCandidatesAvailable}
             />
           )}
           {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
           {searchTerm === "" && groupings.length > 0 && (
-            <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+            <TicketGroupMenu
+              groupings={groupings}
+              group={group}
+              onChange={setChosenGroup}
+              restrictions={restrictions}
+            />
           )}
         </div>
       )}
@@ -2027,6 +2083,7 @@ export function FactoryTicketBoard({
             finished={folded ? { stages: ends, onOpen: fold.open } : undefined}
             foldControlFor={fold.foldControlFor}
             group={group}
+            kinds={kinds}
             stageCounts={counts}
             renderCards={(tickets, emptyLabel, stage) => (
               <TicketCards
@@ -2131,6 +2188,7 @@ export function FactoryTicketBoard({
                   const stage = stages.find((candidate) => candidate.id === laneId)!;
                   return (
                     <TicketLane
+                      onKindRefused={onKindRefused}
                       actions={actions}
                       viewerId={viewerId}
                       inTab
@@ -2154,6 +2212,7 @@ export function FactoryTicketBoard({
                 const cancelled = stageOutcome(stages, stage) === "cancelled";
                 return (
                   <TicketLane
+                    onKindRefused={onKindRefused}
                     actions={actions}
                     viewerId={viewerId}
                     key={stage.id}
@@ -2261,6 +2320,7 @@ interface PageMarkers {
 }
 
 function TicketLane({
+  onKindRefused,
   actions,
   viewerId,
   projectId,
@@ -2281,6 +2341,7 @@ function TicketLane({
   selectedTicketId,
   overlayClearance,
 }: {
+  onKindRefused: () => void;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -2439,7 +2500,7 @@ function TicketLane({
       const cachedReads = queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey];
       const [tickets, reads] = await Promise.all([
         listTickets(projectId, stage.id, pageParam, actions, signal),
-        actions.needs || actions.owner !== undefined
+        actions.needs || actions.owner !== undefined || actions.kind !== undefined
           ? Promise.resolve<PageMarkers>({ data: [], deferred: false })
           : readMarkers(pageParam, cachedReads),
       ]);
@@ -2467,7 +2528,14 @@ function TicketLane({
     getNextPageParam: (page) => page.next_cursor,
     // A strip shows only the stage's count, so its cards load once it opens.
     enabled: !collapsed,
+    // As in grouped cells, a Kind refusal such as a 409 isn't retried.
+    ...(actions.kind === undefined
+      ? {}
+      : {
+          retry: (failures: number, error: Error) => failures < 3 && isRetryableRequestError(error),
+        }),
   });
+  useReportRefusal(actions.kind !== undefined ? lane.error : null, onKindRefused, "kind");
   const pages = lane.data?.pages ?? [];
   let content: ReactNode = (
     <TicketCards
