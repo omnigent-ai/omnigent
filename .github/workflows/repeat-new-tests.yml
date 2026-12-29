@@ -1,0 +1,71 @@
+name: Repeat new tests
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'tests/**/test_*.py'
+      - '!tests/browser_ui/**'
+      - '!tests/codex_parity/**'
+      - '!tests/e2e/**'
+      - '!tests/e2e_live/**'
+      - '!tests/e2e_ui/**'
+      - '!tests/integration/**'
+      - '.github/scripts/ci/repeat_new_tests.py'
+      - '.github/workflows/repeat-new-tests.yml'
+
+permissions:
+  contents: read
+
+env:
+  OMNIGENT_SKIP_WEB_UI: "true"
+  UV_INDEX_URL: https://pypi.org/simple
+  PIP_INDEX_URL: https://pypi.org/simple
+
+concurrency:
+  group: repeat-new-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    uses: ./.github/workflows/security-gate.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
+  repeat:
+    name: Repeat new tests (warning only)
+    needs: gate
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version-file: ".python-version"
+
+      - uses: ./.github/actions/setup-uv
+
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep bubblewrap tmux
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
+
+      - run: uv sync --locked --extra all --extra openshell --extra kubernetes --group test
+
+      - name: Repeat new and changed tests
+        continue-on-error: true
+        env:
+          OMNIGENT_TEST_TIMEOUT_SCALE: "4"
+        run: uv run --no-sync python .github/scripts/ci/repeat_new_tests.py HEAD^1

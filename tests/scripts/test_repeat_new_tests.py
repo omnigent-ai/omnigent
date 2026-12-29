@@ -1,0 +1,59 @@
+from __future__ import annotations
+
+import importlib
+import subprocess
+from pathlib import Path
+
+import pytest
+
+_SCRIPTS = Path(__file__).resolve().parents[2] / ".github/scripts/ci"
+
+_BEFORE = """
+def test_untouched():
+    assert False
+"""
+_AFTER = (
+    _BEFORE
+    + """
+def test_broken():
+    assert False
+
+class TestAdded:
+    def test_flaky(self):
+        from pathlib import Path
+        marker = Path("marker")
+        first = not marker.exists()
+        marker.touch()
+        assert first, "second run"
+"""
+)
+
+
+def test_warns_about_new_tests_that_fail_when_repeated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.syspath_prepend(str(_SCRIPTS))
+    script = importlib.import_module("repeat_new_tests")
+    monkeypatch.setattr(script, "RUNS", 3)
+    monkeypatch.setattr(script, "PARALLEL_RUNS", 1)
+    monkeypatch.setattr("sys.argv", ["repeat_new_tests.py", "HEAD^"])
+    monkeypatch.chdir(tmp_path)
+    git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    module = tmp_path / "tests/unit/test_sample.py"
+    module.parent.mkdir(parents=True)
+    for text in (_BEFORE, _AFTER):
+        module.write_text(text)
+        subprocess.run([*git, "add", "tests"], check=True)
+        subprocess.run([*git, "commit", "-qm", "change"], check=True)
+
+    script.main()
+
+    warnings = [line for line in capsys.readouterr().out.splitlines() if "::warning" in line]
+    path = "tests/unit/test_sample.py"
+    assert warnings == [
+        f"::warning file={path},line=9,title=Possibly flaky test::"
+        f"{path}::TestAdded::test_flaky failed 2 of 3 repeats: AssertionError: second run",
+        f"::warning file={path},line=5,title=Possibly flaky test::"
+        f"{path}::test_broken failed 3 of 3 repeats: assert False",
+    ]
