@@ -105,6 +105,12 @@ def _worker_spec(harness: str, **executor_kwargs: object) -> AgentSpec:
     )
 
 
+_CODEX_WRAPPER_CONFIG = (
+    "harness:\n  codex-native:\n    app_server:\n      command: wrap\n      args: [codex]\n"
+)
+
+
+@pytest.mark.parametrize("codex_wrapper", [False, True], ids=["direct", "codex-wrapper"])
 @pytest.mark.parametrize("cache_state", ["fresh", "stale", "missing"])
 @pytest.mark.parametrize(
     "provider_config",
@@ -112,11 +118,23 @@ def _worker_spec(harness: str, **executor_kwargs: object) -> AgentSpec:
     ids=["unconfigured", "subscription"],
 )
 def test_managed_claude_gateway_uses_native_catalog(
-    cache_state: str, provider_config: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    cache_state: str,
+    provider_config: str,
+    codex_wrapper: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _no_configured_codex_app_server_command: Callable[[], tuple[str, ...]],
 ) -> None:
     from omnigent.harnesses.claude_native.main import claude_catalog_fingerprint
+    from omnigent.harnesses.codex_native import app_server
     from omnigent.models import model_catalog_store
 
+    if codex_wrapper:
+        # A Codex app-server wrapper leaves the Claude catalog alone.
+        monkeypatch.setattr(
+            app_server, "_configured_app_server_command", _no_configured_codex_app_server_command
+        )
+        provider_config = provider_config.removeprefix("{}") + _CODEX_WRAPPER_CONFIG
     _isolate_config(monkeypatch, tmp_path, provider_config)
     managed_settings = tmp_path / "managed-settings.json"
     managed_settings.write_text(
@@ -158,6 +176,7 @@ def test_managed_claude_gateway_uses_native_catalog(
         [] if cache_state == "missing" else [model_id]
     )
     assert "no usable model provider" not in listing.note
+    assert "app-server command" not in listing.note
 
 
 @pytest.mark.parametrize("harness", ["claude-native", "native-claude", "claude-sdk"])
@@ -1851,6 +1870,75 @@ def test_sdk_workers_read_only_the_catalog_of_the_cli_they_launch(
 
     expected = _CLI_LOGIN_CLAUDE_IDS if harness == "claude-sdk" else _CLI_LOGIN_CODEX_IDS
     assert [model["id"] for model in row["models"]] == (expected if listed else [])
+
+
+_CODEX_GATEWAY_CONFIG = (
+    "providers:\n  gateway:\n    kind: cli-config\n    cli: codex\n"
+    "    model_provider: Gateway\n    default: true\n"
+)
+
+
+@pytest.mark.parametrize("cached", [True, False], ids=["cached", "unprobed"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])
+@pytest.mark.parametrize(
+    ("harness", "provider_config", "pin"),
+    [
+        pytest.param("codex", _CODEX_SUBSCRIPTION_CONFIG, _OPENAI_PIN, id="sdk-login"),
+        pytest.param(
+            "codex", _CODEX_GATEWAY_CONFIG, 'model_provider="Gateway"', id="sdk-cli-config"
+        ),
+        pytest.param(
+            "codex-native",
+            _CODEX_GATEWAY_CONFIG,
+            'model_provider="Gateway"',
+            id="native-cli-config",
+        ),
+        pytest.param(
+            "native-codex",
+            _CODEX_GATEWAY_CONFIG,
+            'model_provider="Gateway"',
+            id="native-alias-cli-config",
+        ),
+    ],
+)
+def test_wrapped_codex_catalog_is_verified_only_for_native_workers(
+    harness: str,
+    provider_config: str,
+    pin: str,
+    wrapped: bool,
+    cached: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _no_configured_codex_app_server_command: Callable[[], tuple[str, ...]],
+) -> None:
+    """The host probes Codex through its wrapper, which only native sessions start.
+
+    Other workers launch Codex directly, so they keep the ids unverified; an
+    unprobed catalog keeps its own note.
+    """
+    from omnigent.harnesses.codex_native import app_server
+    from omnigent.models import model_catalog_store
+
+    # The wrapper comes from the user config, as on a real host.
+    monkeypatch.setattr(
+        app_server, "_configured_app_server_command", _no_configured_codex_app_server_command
+    )
+    wrapper = _CODEX_WRAPPER_CONFIG if wrapped else ""
+    _isolate_config(monkeypatch, tmp_path, provider_config + wrapper)
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+    if cached:
+        model_catalog_store.write_catalog(
+            "codex-native",
+            _codex_fingerprint(pin),
+            [{"id": "gpt-6.1-sol", "isDefault": True}, {"id": "gpt-6-astra"}],
+        )
+
+    row = catalog_for_spec(_worker_spec(harness))["self"]
+
+    verified = cached and (not wrapped or harness in {"codex-native", "native-codex"})
+    assert [model["id"] for model in row["models"]] == (_CLI_LOGIN_CODEX_IDS if cached else [])
+    assert row["verified"] is verified
+    assert ("app-server command" in str(row["note"])) is (cached and not verified)
 
 
 def test_unconfigured_claude_sdk_without_a_token_login_lists_nothing(

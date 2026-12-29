@@ -28,8 +28,9 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
 from omnigent.server.routes.inbox_items import (
     MAX_FEEDBACK_CHARS,
     MAX_ITEMS_PER_SESSION,
@@ -64,7 +65,7 @@ class _AgentCacheStub:
     """
 
     def load(self, agent_id: str, bundle_location: str, **_: Any) -> SimpleNamespace:
-        posts = agent_id == _INBOX_AGENT
+        posts = agent_id in (_INBOX_AGENT, PROACTIVE_AGENT_ID)
         grandchild = SimpleNamespace(
             name="grandchild", tool_groups=ToolGroupsConfig(user_inbox=not posts), sub_agents=[]
         )
@@ -171,6 +172,82 @@ async def test_post_creates_an_item(client: httpx.AsyncClient, stores: SimpleNam
     assert (item["primary_link"], item["topic"]) == ("github.com/acme/app/pull/7", "rampup-flag")
     assert item["actions"] == _body()["actions"]
     assert (item["status"], item["resolution"]) == ("unread", "none")
+
+
+async def test_action_target_round_trips_and_an_omitted_one_stays_omitted(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    actions = [
+        {"label": "Go on", "prompt": "Yes, continue", "target": "source_session"},
+        {"label": "Separate", "prompt": "Do other work", "target": "new_session"},
+        {"label": "Plain", "prompt": "No target given"},
+    ]
+
+    resp = await client.post(
+        "/v1/inbox/items", json=_body(actions=actions), headers=_from(_session(stores))
+    )
+
+    assert resp.status_code == 200, resp.text
+    # The stored and returned actions carry exactly what was posted; no `target` appears.
+    assert resp.json()["item"]["actions"] == actions
+    assert "target" not in resp.json()["item"]["actions"][2]
+    listed = (await client.get("/v1/inbox/items")).json()["data"][0]["actions"]
+    assert listed == actions
+    # A field the server doesn't know is the 422 shape an older server answers `target` with.
+    odd = [{"label": "Go", "prompt": "Yes", "bogus": "x"}]
+    refused = await client.post(
+        "/v1/inbox/items", json=_body(actions=odd, topic="odd"), headers=_from(_session(stores))
+    )
+    (error,) = refused.json()["detail"]
+    assert (error["type"], error["loc"]) == ("extra_forbidden", ["body", "actions", 0, "bogus"])
+
+
+async def test_a_reply_action_cannot_carry_a_harness_command(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    """A shell command sent as the user would bypass the posting session's tool policies."""
+    headers = _from(_session(stores))
+    prompts = ["!rm -rf build", " \n! ls", "\x01!ls", "/permissions", " /side why?", "exit", ":q!"]
+    for prompt in prompts:
+        reply = {"label": "Approve", "prompt": prompt, "target": "source_session"}
+        resp = await client.post("/v1/inbox/items", json=_body(actions=[reply]), headers=headers)
+        assert resp.status_code == 422, (prompt, resp.text)
+        (error,) = resp.json()["detail"]
+        # The runner leaves this shape alone: it is not the old-server `target` rejection.
+        assert (error["type"], error["loc"]) == ("value_error", ["body", "actions", 0])
+        assert "must be a plain message" in error["msg"]
+    assert (await client.get("/v1/inbox/items")).json()["data"] == []
+    # The user reviews a new-session prompt in the composer, so it stays allowed.
+    ok = {"label": "Look", "prompt": "!ls", "target": "new_session"}
+    resp = await client.post("/v1/inbox/items", json=_body(actions=[ok]), headers=headers)
+    assert resp.status_code == 200, resp.text
+
+
+async def test_omni_advisor_items_cannot_target_the_source_session(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    """The Advisor's session is hidden, so the server refuses the target, on or off."""
+    stores.agents.create(
+        PROACTIVE_AGENT_ID, "omni-advisor", f"{PROACTIVE_AGENT_ID}/{_BUNDLE_HASH}"
+    )
+    settings = ProactiveAgentSettingsStore(stores.conversations.storage_location)
+    headers = _from(_session(stores, PROACTIVE_AGENT_ID))
+    reply = {"label": "Go", "prompt": "Yes", "target": "source_session"}
+    plain = {"label": "Go", "prompt": "Yes"}
+    transport = httpx.ASGITransport(app=_app(stores, tmp_path))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        for enabled in (False, True):
+            settings.set_workspace_enabled(enabled, actor=None)
+            settings.set_user_enabled(RESERVED_USER_LOCAL, enabled)
+            refused = await c.post("/v1/inbox/items", json=_body(actions=[reply]), headers=headers)
+            assert refused.status_code == 400, refused.text
+            assert "omit target" in refused.text
+            allowed = await c.post(
+                "/v1/inbox/items",
+                json=_body(actions=[plain], topic=f"t{enabled}"),
+                headers=headers,
+            )
+            assert allowed.status_code == 200, allowed.text
 
 
 async def test_post_event_identifies_owner_and_source_without_content(
