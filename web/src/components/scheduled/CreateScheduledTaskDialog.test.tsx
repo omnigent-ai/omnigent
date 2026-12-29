@@ -25,7 +25,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   CreateScheduledTaskDialog,
   isInsidePopper,
@@ -2184,7 +2184,10 @@ describe("CreateScheduledTaskDialog sandbox mode", () => {
         expect(screen.getByTestId("task-permission-trigger")).toBeDisabled();
         expect(screen.getByTestId("task-model-trigger")).toHaveTextContent("Sonnet");
         expect(screen.getByTestId("task-effort-trigger")).toHaveTextContent("Medium");
-        expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Accept edits");
+        // The session reports no mode here, so the locked control defers to it.
+        expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent(
+          "Set by the session",
+        );
         expect(screen.getByTestId("agent-picker-stub")).toHaveAttribute(
           "data-trigger-details",
           "Model:Sonnet|Effort:Medium",
@@ -3276,7 +3279,10 @@ describe("CreateScheduledTaskDialog model + effort controls", () => {
         fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
         expect(screen.getByTestId("task-model-trigger")).toHaveTextContent("Sonnet");
         expect(screen.getByTestId("task-effort-trigger")).toHaveTextContent("Medium");
-        expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Plan");
+        // Back on the continued session, which reports no mode, the control defers to it.
+        expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent(
+          "Set by the session",
+        );
         expect(screen.getByTestId("agent-picker-stub")).toHaveAttribute(
           "data-trigger-details",
           "Model:Sonnet|Effort:Medium",
@@ -7280,6 +7286,37 @@ describe("automation harness settings", () => {
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input.permissionMode).toBeNull();
   });
+
+  it.each([
+    [{ "omnigent.codex_native.approval_mode": "approve-for-me" }, "Approve for me"],
+    [{}, "Set by the session"],
+  ])(
+    "shows a continued Codex session's own mode, not the automation's saved one (%j)",
+    (labels, shown) => {
+      const agent = mockHarness("codex-native");
+      sourceSnapshot.current = { id: "conv_1", labels };
+      onTestFinished(() => {
+        sourceSnapshot.current = null;
+      });
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({
+            agentId: agent.id,
+            hostId: "host_1",
+            sessionMode: "continue",
+            sessionId: "conv_1",
+            permissionMode: "full-access",
+          })}
+        />,
+      );
+      const permission = screen.getByTestId("task-permission-trigger");
+      expect(permission).toBeDisabled();
+      expect(permission).toHaveTextContent(shown);
+      expect(permission).not.toHaveTextContent("Full Access");
+    },
+  );
 
   it.each([
     [false, null],

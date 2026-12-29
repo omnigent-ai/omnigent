@@ -206,7 +206,7 @@ import { Link } from "@/lib/routing";
 import { inferHostSshTarget } from "@/lib/editorLinks";
 import { useSession } from "@/hooks/useSession";
 import { claudePermissionModeFromSession } from "@/lib/claudePermissionMode";
-import { codexApprovalModeFromSession } from "@/lib/codexApprovalMode";
+import { codexApprovalModeFromSession, codexApprovalModeLabel } from "@/lib/codexApprovalMode";
 import type { AutomationSourceSession } from "@/lib/automationFromSession";
 import { DEFAULT_AUTOMATION_PROJECT } from "@/lib/automationSessions";
 import type { Session } from "@/lib/types";
@@ -1712,16 +1712,36 @@ function ScheduledTaskDialogContent({
   const permissionOptions = harnessSettings.permissions.filter(
     (option) => harnessSettings.harness === "claude-native" || option.value !== "default",
   );
+  // A continued session runs in its own live mode, not the automation's saved one.
+  const { session: continuedSession } = useSession(
+    reusesExistingSession ? (editingTask?.sessionId ?? null) : null,
+  );
+  let continuedSessionPermission: string | null = null;
+  if (harnessSettings.harness === "claude-native") {
+    continuedSessionPermission = claudePermissionModeFromSession(continuedSession);
+  } else if (harnessSettings.harness === "codex-native") {
+    continuedSessionPermission = codexApprovalModeFromSession(continuedSession);
+  }
+  const shownPermission = reusesExistingSession
+    ? (continuedSessionPermission ?? "")
+    : displayedPermission;
   const permissionSelectValue =
-    displayedPermission === "" ||
-    (harnessSettings.harness !== "claude-native" && displayedPermission === "default")
+    shownPermission === "" ||
+    (harnessSettings.harness !== "claude-native" && shownPermission === "default")
       ? PERMISSION_SELECT_DEFAULT
-      : displayedPermission;
-  const permissionLabel =
-    permissionSelectValue === PERMISSION_SELECT_DEFAULT
-      ? "Default permissions"
-      : (permissionOptions.find((option) => option.value === permissionSelectValue)?.label ??
-        permissionSelectValue);
+      : shownPermission;
+  let permissionLabel: string;
+  if (reusesExistingSession && continuedSessionPermission === null) {
+    permissionLabel = "Set by the session";
+  } else if (permissionSelectValue === PERMISSION_SELECT_DEFAULT) {
+    permissionLabel = "Default permissions";
+  } else {
+    permissionLabel =
+      permissionOptions.find((option) => option.value === permissionSelectValue)?.label ??
+      (harnessSettings.harness === "codex-native"
+        ? codexApprovalModeLabel(permissionSelectValue)
+        : permissionSelectValue);
+  }
   // Set across the whole submit, which may first find or create a project.
   const [submitting, setSubmitting] = useState(false);
   // Changes on every open and close. A Save from an earlier opening, such as one still in
