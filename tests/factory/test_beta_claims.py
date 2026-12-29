@@ -109,6 +109,30 @@ def test_a_binding_and_its_claim_are_written_moved_and_deleted_together(
     assert _unlink(store, project, binding) is None
 
 
+def test_watcher_metadata_writes_take_the_claim_their_kind_holds(
+    store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    """A kind that holds no claim takes metadata writes as a plain compare; a binding can't."""
+    assert beta_store.held_claim(BINDING) == CLAIM and beta_store.held_claim("note") is None
+    store.put_doc(project, "note", "n1", {"v": 1, "manager_operation": None})
+    write = partial(store.update_claim_metadata, project, "note", "n1", claim_kind=None)
+    assert not write({"manager_task_id": "t1"}, expected_metadata={"manager_operation": "x"})
+    assert write({"manager_task_id": "t1"}, expected_metadata={"manager_operation": None})
+    released = store.cleanup_claim_metadata(
+        project,
+        "note",
+        "n1",
+        {"manager_task_id": None},
+        claim_kind=None,
+        expected_metadata={"manager_task_id": "t1"},
+    )
+    assert released and store.get_doc(project, "note", "n1").payload["manager_task_id"] is None
+    binding = uuid.uuid4().hex
+    _link(store, project, binding, "C0PLAIN")
+    with pytest.raises(beta_store.BetaStoreError):
+        store.update_claim_metadata(project, BINDING, binding, {"x": 1}, claim_kind=None)
+
+
 def test_a_moved_binding_locks_both_claims_before_any_counter(
     store: SqlAlchemyBetaFactoryStore, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
