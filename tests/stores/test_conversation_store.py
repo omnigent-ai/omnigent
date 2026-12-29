@@ -11469,6 +11469,8 @@ def test_pending_count_period_uses_one_update(
     store.factory_pending_periods_enabled = lambda: enabled
     session_id = store.create_conversation().id
     start = int(clock())
+    enabled = False
+    store.set_pending_elicitation_count(session_id, 0)
     with engine.begin() as connection:
         connection.execute(
             update(SqlConversationMetadata)
@@ -11481,9 +11483,9 @@ def test_pending_count_period_uses_one_update(
         (True, 1, start),
         (True, 0, None),
         (True, 1, start + 4),
-        (False, 0, start + 4),
+        (False, 0, None),
         (True, 1, start + 6),
-        (False, 0, start + 6),
+        (False, 0, None),
     ):
         with recorded_statements(db_uri, own_work_only=True) as statements:
             store.set_pending_elicitation_count(session_id, count)
@@ -11506,9 +11508,64 @@ def test_pending_count_period_uses_one_update(
         ] == (
             ["pending_elicitation_since", "pending_elicitation_count"]
             if enabled
-            else ["pending_elicitation_count"]
+            else ["pending_elicitation_count", "pending_elicitation_since"]
         )
         clock.now += 1
+
+
+def test_pending_count_survives_a_cached_column_inspection_failure(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """A failed schema read must not block prompt answers or retry on every count write."""
+    from omnigent.db.query_context import current_query_name
+
+    store = conversation_store
+    session_id = store.create_conversation().id
+    engine = get_or_create_engine(db_uri)
+    failed_reads: list[str] = []
+
+    def refuse_inspection(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if current_query_name() == "omnigent.conversation_store.inspect_pending_period_column":
+            failed_reads.append(statement)
+            raise OperationalError(statement, {}, RuntimeError("schema read unavailable"))
+
+    event.listen(engine, "before_cursor_execute", refuse_inspection)
+    try:
+        for count in (0, 1, 0):
+            store.set_pending_elicitation_count(session_id, count)
+    finally:
+        event.remove(engine, "before_cursor_execute", refuse_inspection)
+    saved = store.get_conversation(session_id)
+    assert saved is not None and saved.pending_elicitation_count == 0
+    assert len(failed_reads) == 1
+
+
+def test_pending_period_restarts_after_answering_while_factory_is_off(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prompt opened while Factory is off must not inherit an earlier answered period."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    store = conversation_store
+    enabled = True
+    store.factory_pending_periods_enabled = lambda: enabled
+    session_id = store.create_conversation().id
+    store.set_pending_elicitation_count(session_id, 1)
+    first = store.get_conversation(session_id, factory_pending_period=True)
+    assert first is not None and first.pending_elicitation_since == int(clock())
+    enabled = False
+    clock.now += 3600
+    store.set_pending_elicitation_count(session_id, 0)
+    store.set_pending_elicitation_count(session_id, 1)
+    enabled = True
+    clock.now += 1
+    store.set_pending_elicitation_count(session_id, 2)
+    reopened = store.get_conversation(session_id, factory_pending_period=True)
+    assert reopened is not None and reopened.pending_elicitation_since >= int(clock())
 
 
 def test_live_state_columns_round_trip_without_bumping_updated_at(

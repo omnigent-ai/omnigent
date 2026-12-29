@@ -289,6 +289,43 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
 
 
 @pytest.mark.parametrize(
+    ("age", "expected"), [(0, "waiting for approval"), (1800, "waiting on a prompt")]
+)
+async def test_role_sessions_report_the_current_prompt_period(
+    board: Any, db_uri: str, age: int, expected: str
+) -> None:
+    """Lead and assignee summaries must load the prompt start rather than lose its age."""
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.db.utils import get_or_create_engine, now_epoch
+
+    client, app, project_id = board
+    identities = app.state.factory.identities
+    role = identities.create_identity(project_id, actor_user_id=ALICE, name="Builder")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    for identity_id in (LEAD_IDENTITY_UUID, role.id):
+        session_id = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+        conversations.set_conversation_project(session_id, project_id)
+        conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
+        assert identities.set_active_session(project_id, identity_id, session_id)
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlConversationMetadata)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == session_id,
+                )
+                .values(pending_elicitation_count=1, pending_elicitation_since=now_epoch() - age)
+            )
+    response = await client.get(
+        _url(project_id), params={"include_sessions": True}, headers=AS_ALICE
+    )
+    assert response.status_code == 200, response.text
+    rows = {row["id"]: row for row in response.json()["data"]}
+    for identity_id in (LEAD, role.id):
+        assert rows[identity_id]["active_session"]["state"] == expected
+
+
+@pytest.mark.parametrize(
     ("startup", "requested_host", "sandbox_placement", "providers"),
     [
         ("pending", False, True, True),

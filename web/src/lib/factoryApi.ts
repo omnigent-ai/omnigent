@@ -384,14 +384,10 @@ export interface TicketEvent {
   created_at: number;
 }
 
-export const FACTORY_PROMPT_WAIT_SECONDS = 30 * 60;
-
 export interface TicketSession {
   session_id: string;
   involvement: string | null;
   state?: string;
-  /** Current prompt period's age at read time; absent on older servers. */
-  pending_seconds?: number | null;
 }
 
 /**

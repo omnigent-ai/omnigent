@@ -277,13 +277,6 @@ def name_linked_sessions(
         row["redacted"] = not readable
         session = named.sessions[session_id] if readable else None
         row["state"] = _agent_state(session, now) if session else "unknown"
-        row["pending_seconds"] = (
-            max(0, now - session.pending_elicitation_since)
-            if session
-            and (session.pending_elicitation_count or 0) > 0
-            and session.pending_elicitation_since is not None
-            else None
-        )
     return page
 
 

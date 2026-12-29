@@ -185,6 +185,7 @@ def test_agent_store_never_names_project_id(
 def test_conversation_store_agent_rows_never_name_project_id(
     no_column_db_uri: str, statements: list[str], fresh_workspace: int
 ) -> None:
+    """Ordinary session writes, including answering prompts, work before Factory columns exist."""
     conversations = SqlAlchemyConversationStore(no_column_db_uri)
     agents = SqlAlchemyAgentStore(no_column_db_uri)
     with workspace_scope(fresh_workspace):
@@ -207,6 +208,10 @@ def test_conversation_store_agent_rows_never_name_project_id(
         conversations.set_pending_elicitation_count(created.conversation.id, 1)
         assert (
             conversations.get_conversation(created.conversation.id).pending_elicitation_count == 1
+        )
+        conversations.set_pending_elicitation_count(created.conversation.id, 0)
+        assert (
+            conversations.get_conversation(created.conversation.id).pending_elicitation_count == 0
         )
         assert agents.get(created.agent.id) == created.agent
         assert conversations.count_sessions_for_agent(created.agent.id, 10) == 1

@@ -2150,6 +2150,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # session_permissions, comments, omnigent_conversation_metadata,
         # session_journal_entries, session_journal_heads.
         self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
+        self._pending_elicitation_since_exists: bool | None = None
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.conversation_store",
@@ -9269,6 +9270,26 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .where(*conditions)
                 .values(pending_elicitation_count=count)
             )
+            if count <= 0:
+                if self._pending_elicitation_since_exists is None:
+                    self._pending_elicitation_since_exists = False
+                    try:
+                        with query_name_scope(
+                            "omnigent.conversation_store.inspect_pending_period_column"
+                        ):
+                            columns = inspect(self._engine).get_columns(
+                                "omnigent_conversation_metadata"
+                            )
+                        self._pending_elicitation_since_exists = any(
+                            column["name"] == "pending_elicitation_since" for column in columns
+                        )
+                    except SQLAlchemyError:
+                        _logger.debug(
+                            "Could not inspect the pending prompt period column", exc_info=True
+                        )
+                # Answering while Factory is off still ends the period on upgraded databases.
+                if self._pending_elicitation_since_exists:
+                    statement = statement.values(pending_elicitation_since=None)
 
         def write(session: Session) -> None:
             session.execute(statement)

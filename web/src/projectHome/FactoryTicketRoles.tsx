@@ -3,7 +3,15 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // read under the viewer's own access reports it (unavailable when it can't be read),
 // and a way into its chat.
 
-import { useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon } from "lucide-react";
 import { awaitingStateCopy, SessionStateBadge } from "@/components/SessionStateBadge";
@@ -15,7 +23,6 @@ import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
 import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
 import { StreamedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
 import {
-  FACTORY_PROMPT_WAIT_SECONDS,
   factoryKeys,
   listTicketSessions,
   type IdentityPage,
@@ -37,6 +44,8 @@ import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
 
 /** How often an open ticket rereads session status while HTTP polling is active. */
 const SESSION_STATUS_REFRESH_MS = 30_000;
+// Each infinite-query refresh rereads every page, so bound periodic requests.
+const MAX_ROSTER_REFRESH_PAGES = 2;
 const LEAD_INVOLVEMENT = "Coordinates work and handles questions";
 const ROLE_ROW_CLASS =
   "col-span-full grid min-w-0 grid-cols-subgrid items-center gap-y-0.5 rounded-lg px-2 py-2 text-sm";
@@ -227,53 +236,23 @@ function statusText(
   return status.charAt(0).toUpperCase() + status.slice(1);
 }
 
-/** Age a live prompt period from the server's duration, without relying on clock agreement. */
-function usePromptWaiting(
-  count: number | undefined,
-  pendingSeconds: number | null | undefined,
-  receivedAt: number,
-): boolean {
-  const period = useRef<{ receivedAt: number; start: number | null }>({
-    receivedAt: 0,
-    start: null,
-  });
-  const [waiting, setWaiting] = useState(false);
-  useEffect(() => {
-    const now = Date.now();
-    if (period.current.receivedAt !== receivedAt) {
-      period.current = {
-        receivedAt,
-        start: pendingSeconds == null ? null : receivedAt - pendingSeconds * 1000,
-      };
-    }
-    // Seeing zero ends the fetched period; a later prompt starts its own wait.
-    if (count === 0) period.current.start = null;
-    else if (count !== undefined && period.current.start === null) period.current.start = now;
-    const threshold =
-      count && period.current.start !== null
-        ? period.current.start + FACTORY_PROMPT_WAIT_SECONDS * 1000
-        : null;
-    setWaiting(threshold !== null && now >= threshold);
-    if (threshold === null || now >= threshold) return;
-    const timer = setTimeout(() => setWaiting(true), threshold - now);
-    return () => clearTimeout(timer);
-  }, [count, pendingSeconds, receivedAt]);
-  return Boolean(count && waiting);
-}
-
 function SessionCard({
   card,
   askStatus,
-  pendingSeconds,
-  receivedAt,
+  serverState,
+  serverReceivedAt,
+  onRefreshNeededChange,
+  onPromptAnswered,
   returnFocus,
   onFocusReturned,
 }: {
   card: TicketRoleCard & { sessionId: string };
   /** Shown when the card's session raised the ticket's open question and has no other status. */
   askStatus: string | null;
-  pendingSeconds?: number | null;
-  receivedAt: number;
+  serverState?: string;
+  serverReceivedAt?: number;
+  onRefreshNeededChange: (sessionId: string, needed: boolean) => void;
+  onPromptAnswered: () => void;
   /** Its chat just closed, so focus comes back here once. */
   returnFocus: boolean;
   onFocusReturned?: () => void;
@@ -296,11 +275,29 @@ function SessionCard({
   const respond = live && state?.kind === "awaiting";
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
   const sessionStatus = statusText(unavailable, session ?? undefined, state?.kind);
-  const promptWaiting = usePromptWaiting(
-    session ? (state?.kind === "awaiting" ? state.count : 0) : undefined,
-    pendingSeconds,
-    receivedAt,
-  );
+  const count = session ? (state?.kind === "awaiting" ? state.count : 0) : undefined;
+  const lastZeroAt = useRef(0);
+  const previousCount = useRef(count);
+  useEffect(() => {
+    const answered = count === 0 && (previousCount.current ?? 0) > 0;
+    previousCount.current = count;
+    if (count === 0) {
+      lastZeroAt.current = Date.now();
+      if (answered && serverState !== undefined) onPromptAnswered();
+    }
+  });
+  const awaiting = live && count !== undefined && count > 0;
+  // A server row from before an answered prompt cannot age its replacement.
+  const promptWaiting =
+    awaiting &&
+    serverState === "waiting on a prompt" &&
+    serverReceivedAt !== undefined &&
+    serverReceivedAt > lastZeroAt.current;
+  const refreshNeeded = awaiting && !promptWaiting && serverState !== undefined;
+  useEffect(() => {
+    onRefreshNeededChange(card.sessionId, refreshNeeded);
+    return () => onRefreshNeededChange(card.sessionId, false);
+  }, [card.sessionId, refreshNeeded, onRefreshNeededChange]);
   const status =
     respond && state?.kind === "awaiting"
       ? promptWaiting
@@ -406,19 +403,63 @@ export function FactoryTicketRoles({
   returnFocusSessionId?: string | null;
   onFocusReturned?: () => void;
 }) {
-  const identities = useFactoryIdentities(projectId);
+  const [sessionsNeedingRefresh, setSessionsNeedingRefresh] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const onRefreshNeededChange = useCallback((sessionId: string, needed: boolean) => {
+    setSessionsNeedingRefresh((previous) => {
+      if (previous.has(sessionId) === needed) return previous;
+      const next = new Set(previous);
+      if (needed) next.add(sessionId);
+      else next.delete(sessionId);
+      return next;
+    });
+  }, []);
+  const queryClient = useQueryClient();
   const sessions = useInfiniteQuery({
     queryKey: [...factoryKeys.ticket(projectId, ticketId), "sessions"],
-    queryFn: ({ pageParam }) => listTicketSessions(projectId, ticketId, pageParam),
+    queryFn: async ({ pageParam }) => {
+      const page = await listTicketSessions(projectId, ticketId, pageParam);
+      return { ...page, receivedAt: Date.now() };
+    },
+    refetchInterval: (query) =>
+      sessionsNeedingRefresh.size > 0 &&
+      (query.state.data?.pages.length ?? 0) <= MAX_ROSTER_REFRESH_PAGES
+        ? 60_000
+        : false,
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
   });
+  const identities = useQuery({
+    ...factoryIdentitiesOptions(projectId),
+    refetchInterval:
+      sessionsNeedingRefresh.size > 0 &&
+      (sessions.data?.pages.length ?? 0) <= MAX_ROSTER_REFRESH_PAGES
+        ? 60_000
+        : false,
+  });
+  const { refetch: refetchSessions } = sessions;
+  const { refetch: refetchIdentities } = identities;
+  // Cancel pre-answer reads before they can age the next prompt.
+  const onPromptAnswered = useCallback(() => {
+    // Read live fetch state; a render-time snapshot can miss a read that just started.
+    const fetching = (queryKey: readonly unknown[]) =>
+      queryClient.isFetching({ queryKey, exact: true }) > 0;
+    if (fetching([...factoryKeys.ticket(projectId, ticketId), "sessions"])) void refetchSessions();
+    if (fetching(factoryIdentitiesOptions(projectId).queryKey)) void refetchIdentities();
+  }, [queryClient, projectId, ticketId, refetchSessions, refetchIdentities]);
   function retrySessions() {
     if (sessions.isFetchNextPageError) void sessions.fetchNextPage();
     else void sessions.refetch();
   }
   const links = sessions.data?.pages.flatMap((page) => page.data) ?? [];
-  const pendingSeconds = new Map(links.map((link) => [link.session_id, link.pending_seconds]));
+  const serverRows = new Map(
+    sessions.data?.pages.flatMap((page) =>
+      page.data.map(
+        (link) => [link.session_id, { state: link.state, receivedAt: page.receivedAt }] as const,
+      ),
+    ),
+  );
   // Only a question raised by a session marks that session's card.
   const askSessionId = ask?.reason === "question" ? (ask.raised_by_session_id ?? null) : null;
   const cards = ticketRoleCards({ identities: identities.data, links, labels, askSessionId });
@@ -449,25 +490,35 @@ export function FactoryTicketRoles({
         </div>
       )}
       <ul className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-x-2.5 @xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto]">
-        {cards.map((card) => (
-          <li
-            key={card.sessionId ?? `role:${card.role?.id}`}
-            className="col-span-full grid min-w-0 grid-cols-subgrid"
-          >
-            {card.sessionId !== null ? (
-              <SessionCard
-                card={{ ...card, sessionId: card.sessionId }}
-                askStatus={card.sessionId === askSessionId ? askStatus : null}
-                pendingSeconds={pendingSeconds.get(card.sessionId)}
-                receivedAt={sessions.dataUpdatedAt}
-                returnFocus={card.sessionId === returnFocusSessionId}
-                onFocusReturned={onFocusReturned}
-              />
-            ) : (
-              card.role && <UnboundRoleCard card={{ ...card, role: card.role }} />
-            )}
-          </li>
-        ))}
+        {cards.map((card) => {
+          const activeSession = card.role?.active_session;
+          const serverRow =
+            (card.sessionId ? serverRows.get(card.sessionId) : undefined) ??
+            (activeSession?.id === card.sessionId
+              ? { state: activeSession.state, receivedAt: identities.dataUpdatedAt }
+              : undefined);
+          return (
+            <li
+              key={card.sessionId ?? `role:${card.role?.id}`}
+              className="col-span-full grid min-w-0 grid-cols-subgrid"
+            >
+              {card.sessionId !== null ? (
+                <SessionCard
+                  card={{ ...card, sessionId: card.sessionId }}
+                  askStatus={card.sessionId === askSessionId ? askStatus : null}
+                  serverState={serverRow?.state}
+                  serverReceivedAt={serverRow?.receivedAt}
+                  onRefreshNeededChange={onRefreshNeededChange}
+                  onPromptAnswered={onPromptAnswered}
+                  returnFocus={card.sessionId === returnFocusSessionId}
+                  onFocusReturned={onFocusReturned}
+                />
+              ) : (
+                card.role && <UnboundRoleCard card={{ ...card, role: card.role }} />
+              )}
+            </li>
+          );
+        })}
       </ul>
       {sessions.isError && (
         <div role="alert" className="px-2 text-sm text-muted-foreground">
