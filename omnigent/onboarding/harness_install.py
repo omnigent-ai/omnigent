@@ -866,7 +866,7 @@ def harness_cli_unusable_reason(harness: str) -> str | None:
         return None
     version = last[0]
     if version is None:
-        return f"{spec.binary} --version printed no version"
+        return f"{spec.binary} --version failed or printed no usable version"
     if _version_in_range(spec, version):
         return None
     return f"{spec.binary} {version} is outside the supported range {_version_range_str(spec)}"
@@ -982,7 +982,7 @@ _VERSION_PROBE_CACHE_TTL_S = 60.0
 _LOGIN_PROBE_CACHE_TTL_S = 120.0
 _PROBE_CACHE_MAX_ENTRIES = 64
 # The last completed version-range probe per binary signature: its version, or
-# None when it exited nonzero or printed no version, with an expiry on the
+# None when it failed to start, exited nonzero or printed no version, with an expiry on the
 # monotonic clock; a timeout removes the entry. Readiness never reads it. It hands
 # the readiness outcome to :func:`harness_cli_unusable_reason`, so a refusal
 # names the cause without probing the CLI again.

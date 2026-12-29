@@ -2995,6 +2995,8 @@ async def test_handle_launch_refusal_waits_on_a_hung_cli_once(
     probe_timeouts: list[object] = []
 
     def _hung_version(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[-1] == "models":  # agy's login status: not signed in
+            return subprocess.CompletedProcess(argv, 1, "", "")
         if argv[1:] != ["--version"]:
             raise AssertionError(f"unexpected subprocess: {argv!r}")
         probe_timeouts.append(kwargs.get("timeout"))
@@ -3011,7 +3013,7 @@ async def test_handle_launch_refusal_waits_on_a_hung_cli_once(
     monkeypatch.delenv("OMNIGENT_GEMINI_API_KEY", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(gemini_auth, "gemini_login_detected", lambda: False)
+    monkeypatch.setattr(gemini_auth, "GEMINI_OAUTH_CRED_PATHS", (tmp_path / "oauth_creds.json",))
 
     result = await host._handle_launch(
         HostLaunchRunnerFrame(

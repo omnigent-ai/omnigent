@@ -2203,13 +2203,18 @@ def test_missing_harness_cli_lets_a_slow_kimi_through_sub_agent_dispatch(
 
 
 def _version_probe(
-    output: str, probes: list[list[str]], returncode: int = 0
+    output: str, probes: list[list[str]], returncode: int = 0, start_error: OSError | None = None
 ) -> Callable[..., object]:
-    """Fake ``run_isolated`` whose ``--version`` prints *output*, recording each probe."""
+    """Fake ``run_isolated`` whose ``--version`` prints *output*, recording each probe.
+
+    :param start_error: Raised instead, as when the executable can't be started.
+    """
 
     def _run(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
         if argv[1:] == ["--version"]:
             probes.append(argv)
+            if start_error is not None:
+                raise start_error
             return subprocess.CompletedProcess(
                 args=argv, returncode=returncode, stdout=output, stderr=""
             )
@@ -2264,14 +2269,22 @@ def test_harness_cli_unusable_reason_names_both_range_bounds(
 
 
 @pytest.mark.parametrize(
-    ("output", "returncode"),
-    [("not a version\n", 0), ("{min_version}\n", 1)],
-    ids=["unparseable-output", "nonzero-exit"],
+    ("output", "returncode", "start_error"),
+    [
+        ("not a version\n", 0, None),
+        ("{min_version}\n", 1, None),
+        ("", 0, FileNotFoundError("bad interpreter")),
+    ],
+    ids=["unparseable-output", "nonzero-exit", "start-error"],
 )
-def test_harness_cli_unusable_reason_names_unparseable_version_output(
-    output: str, returncode: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_harness_cli_unusable_reason_names_a_failed_version_probe(
+    output: str,
+    returncode: int,
+    start_error: OSError | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A CLI whose ``--version`` fails or prints no version is named as such, from one probe.
+    """A ``--version`` that can't start, fails or prints no version is named, from one probe.
 
     A failed probe isn't cached, so the reason must come from the readiness probe's
     outcome: a second ``--version`` could hold the refusal past the launch deadline.
@@ -2281,11 +2294,15 @@ def test_harness_cli_unusable_reason_names_unparseable_version_output(
     monkeypatch.setattr(
         hi,
         "run_isolated",
-        _version_probe(output.format(min_version=spec.min_version), probes, returncode),
+        _version_probe(
+            output.format(min_version=spec.min_version), probes, returncode, start_error
+        ),
     )
 
     assert hi.missing_harness_cli("claude-native", hi.READINESS_CLI_PROBE_TIMEOUT_S) is spec
-    assert hi.harness_cli_unusable_reason("claude-native") == "claude --version printed no version"
+    assert hi.harness_cli_unusable_reason("claude-native") == (
+        "claude --version failed or printed no usable version"
+    )
     assert len(probes) == 1
 
 
@@ -2301,31 +2318,21 @@ def _hung_version_probe(probe_timeouts: list[object]) -> Callable[..., object]:
     return _run
 
 
-def test_harness_cli_unusable_reason_none_for_a_hung_cli(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A hung ``--version`` leaves the version unknown, not wrong, so the CLI isn't blamed."""
-    _claude_on_path(tmp_path, monkeypatch)
-    probe_timeouts: list[object] = []
-    monkeypatch.setattr(hi, "run_isolated", _hung_version_probe(probe_timeouts))
-
-    assert hi.harness_cli_installed(ANTHROPIC_FAMILY, hi.READINESS_CLI_PROBE_TIMEOUT_S) is False
-    assert hi.harness_cli_unusable_reason("claude-native") is None
-    assert probe_timeouts == [hi.READINESS_CLI_PROBE_TIMEOUT_S]
-
-
 def test_harness_cli_unusable_reason_judges_a_cli_again_once_it_answers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each readiness probe replaces the last outcome the reason is read from.
 
-    A CLI that timed out and then answers is judged on its version again, and one
-    that then hangs again isn't blamed for the version it printed before.
+    A hung ``--version`` leaves the version unknown, not wrong, so the CLI isn't
+    blamed. A CLI that timed out and then answers is judged on its version again,
+    and one that then hangs again isn't blamed for the version it printed before.
     """
     spec = _claude_on_path(tmp_path, monkeypatch)
-    monkeypatch.setattr(hi, "run_isolated", _hung_version_probe([]))
-    assert hi.harness_cli_installed(ANTHROPIC_FAMILY) is False
+    probe_timeouts: list[object] = []
+    monkeypatch.setattr(hi, "run_isolated", _hung_version_probe(probe_timeouts))
+    assert hi.harness_cli_installed(ANTHROPIC_FAMILY, hi.READINESS_CLI_PROBE_TIMEOUT_S) is False
     assert hi.harness_cli_unusable_reason("claude-native") is None
+    assert probe_timeouts == [hi.READINESS_CLI_PROBE_TIMEOUT_S]
     probes: list[list[str]] = []
     monkeypatch.setattr(hi, "run_isolated", _version_probe("0.0.1 (Claude Code)\n", probes))
 
