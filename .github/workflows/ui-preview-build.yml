@@ -16,8 +16,8 @@ on:
 permissions: {}
 
 concurrency:
-  group: ui-preview-build-${{ github.event.pull_request.number || 'main' }}
-  cancel-in-progress: true
+  group: ui-preview-build-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
