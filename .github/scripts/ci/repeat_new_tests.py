@@ -39,14 +39,23 @@ def changed_tests(base: str) -> dict[str, int]:
         for start, count in re.findall(r"^@@ \S+ \+(\d+),?(\d*) @@", section, re.M):
             changed.update(range(int(start), int(start) + int(count or 1)))
         module = ast.parse(Path(path[1]).read_text())
-        classes = [node for node in module.body if isinstance(node, ast.ClassDef)]
+        classes = [
+            node
+            for node in module.body
+            if isinstance(node, ast.ClassDef)
+            and (
+                node.name.startswith("Test")
+                or "TestCase" in " ".join(map(ast.unparse, node.bases))
+            )
+        ]
         for scope in [module, *classes]:
             prefix = f"{path[1]}::" + (f"{scope.name}::" if scope in classes else "")
             for node in scope.body:
-                if (
-                    isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-                    and node.name.startswith("test")
-                    and changed.intersection(range(node.lineno, node.end_lineno + 1))
+                if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                    continue
+                first = min(part.lineno for part in [node, *node.decorator_list])
+                if node.name.startswith("test") and changed.intersection(
+                    range(first, node.end_lineno + 1)
                 ):
                     tests[prefix + node.name] = node.lineno
     return tests
@@ -79,9 +88,12 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as directory:
         logs = [Path(directory, f"{run}.log") for run in range(RUNS)]
         with ThreadPoolExecutor(PARALLEL_RUNS) as pool:
+            runs = []
             for run, log in enumerate(logs):
                 first = run * len(tests) // PARALLEL_RUNS % len(tests)
-                pool.submit(run_once, tests[first:] + tests[:first], log, deadline)
+                runs.append(pool.submit(run_once, tests[first:] + tests[:first], log, deadline))
+        for run in runs:
+            run.result()
         for log in filter(Path.exists, logs):
             text = log.read_text(errors="replace")
             results = re.findall(r"^(tests/.+?::.+) (PASSED|FAILED|ERROR)\b", text, re.M)

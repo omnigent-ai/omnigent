@@ -18,6 +18,10 @@ _AFTER = (
 def test_broken():
     assert False
 
+class Helper:
+    def test_connection(self):
+        pass
+
 class TestAdded:
     def test_flaky(self):
         from pathlib import Path
@@ -52,7 +56,7 @@ def test_warns_about_new_tests_that_fail_when_repeated(
     warnings = [line for line in capsys.readouterr().out.splitlines() if "::warning" in line]
     path = "tests/unit/test_sample.py"
     assert warnings == [
-        f"::warning file={path},line=9,title=Possibly flaky test::"
+        f"::warning file={path},line=13,title=Possibly flaky test::"
         f"{path}::TestAdded::test_flaky failed 2 of 3 repeats: AssertionError: second run",
         f"::warning file={path},line=5,title=Possibly flaky test::"
         f"{path}::test_broken failed 3 of 3 repeats: assert False",

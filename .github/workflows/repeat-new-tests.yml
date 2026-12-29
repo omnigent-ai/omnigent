@@ -65,7 +65,6 @@ jobs:
       - run: uv sync --locked --extra all --extra openshell --extra kubernetes --group test
 
       - name: Repeat new and changed tests
-        continue-on-error: true
         env:
           OMNIGENT_TEST_TIMEOUT_SCALE: "4"
         run: uv run --no-sync python .github/scripts/ci/repeat_new_tests.py HEAD^1

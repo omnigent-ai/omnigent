@@ -134,7 +134,7 @@ jobs:
           # `labeled` trigger is in-progress/green and skipped -- no double-run.
           WORKFLOWS=(
             "Lint" "CI" "E2E Tests" "E2E UI Tests" "Integration Tests"
-            "web Tests" "Polly AI Review"
+            "web Tests" "Polly AI Review" "Repeat new tests"
           )
 
           for wf in "${WORKFLOWS[@]}"; do
