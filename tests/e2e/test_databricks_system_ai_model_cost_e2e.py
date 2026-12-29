@@ -16,7 +16,8 @@ from tests._helpers.live_server import HarnessCredentials, start_live_server, te
 from tests._helpers.model_catalog import offline_catalog_isolated, seed_offline_catalog
 from tests._helpers.session import bundle_files, post_session_bundle
 
-pytestmark = offline_catalog_isolated
+# Pricing exact ``system.ai.`` catalog keys ships in 0.28.0; older servers leave them unpriced.
+pytestmark = [offline_catalog_isolated, pytest.mark.min_server_version("0.28.0")]
 
 _OWNER_EMAIL = "system-ai-cost-owner@e2e.test"
 _AGENT_NAME = "e2e-system-ai-model-cost"
