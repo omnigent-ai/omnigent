@@ -39,6 +39,7 @@ from omnigent.factory.beta.watcher_health import (
     run_refusal,
     start_failed_reason,
     watcher_health,
+    watcher_session_label_keys,
     watcher_session_usable,
 )
 from omnigent.factory.beta.watcher_ownership import is_current_watcher, watcher_owned
@@ -214,7 +215,9 @@ def _observed_health(
         shared = has_scheduled_task_grants(factory.slack_manager_permissions, task.id)
         conversations = factory.conversation_store
         if conversations and task.session_id:
-            source = conversations.get_conversation(task.session_id)
+            source = conversations.get_conversation(
+                task.session_id, label_keys=watcher_session_label_keys()
+            )
         usable = source is not None and _usable_manager_session(factory, task, source=source)
     return watcher_health(
         provider,

@@ -28,8 +28,6 @@ from omnigent.stores.conversation_store import (
 WatcherState = Literal["needs_repair", "starting", "paused", "healthy", "lead_not_started"]
 WatcherAction = Literal["repair_watcher", "reconnect_account", "delivery_recovery"]
 GrantObservation = Literal["ok", "revoked", "unknown"]
-# The session labels the failed-start check reads; a caller's bounded session read includes them.
-STARTUP_LABEL_KEYS = (STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
 # The connection marks the one watcher whose first start creates its session on its first fire.
 INITIALIZING_FIELD = "manager_initializing"
 START_FAILURE_FIELD = "manager_start_failure"
@@ -75,6 +73,20 @@ def watcher_matches(
         and task.state not in ("deleted", "completed")
         and watcher_target(task.prompt) == target
         and all(getattr(task, name) == value for name, value in (canonical or {}).items())
+    )
+
+
+def watcher_session_label_keys() -> tuple[str, ...]:
+    """The session labels health reads, so a bounded session read includes them."""
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+    from omnigent.server.scheduled.fire import continued_session_label_keys
+
+    return (
+        *continued_session_label_keys(),
+        MANAGER_TARGET_LABEL,
+        STARTUP_LABEL,
+        STARTUP_SETTLED_BY_LABEL,
+        *STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     )
 
 
