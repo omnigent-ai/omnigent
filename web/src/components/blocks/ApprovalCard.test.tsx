@@ -7,6 +7,7 @@ import {
   render,
   renderHook,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import type { ComponentProps } from "react";
@@ -3647,7 +3648,7 @@ describe("ApprovalCard — automation change review", () => {
     return queryClient;
   }
 
-  function storedTaskResponse(status = 200, task = STORED_TASK) {
+  function storedTaskResponse(status = 200, task: object = STORED_TASK) {
     return new Response(JSON.stringify(status === 200 ? task : { detail: "Not found" }), {
       status,
       headers: { "Content-Type": "application/json" },
@@ -3682,8 +3683,8 @@ describe("ApprovalCard — automation change review", () => {
     ]);
     const changes = screen.getByTestId("scheduled-task-changes");
     expect(changes).toHaveTextContent("Permission mode: agent default → approve-for-me");
-    expect(changes).toHaveTextContent("Schedule: FREQ=DAILY;BYHOUR=9 → FREQ=DAILY;BYHOUR=17");
-    expect(changes).toHaveTextContent("Unchanged: Time zone, Agent");
+    expect(changes).toHaveTextContent("Schedule: Every day at 9:00 AM → Every day at 5:00 PM");
+    expect(changes).toHaveTextContent("Unchanged: Time zone, Agent, Machine");
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/v1/scheduled-tasks/st_review");
     // The review cuts long settings, so the request stays one click away.
     expect(screen.queryByText(/"arguments"/)).toBeNull();
@@ -3698,7 +3699,7 @@ describe("ApprovalCard — automation change review", () => {
     {
       case: "a name that holds another setting",
       settings: "name=Nightly, timezone=Asia/Tokyo",
-      rows: ["Unchanged: Permission mode, Schedule, Agent"],
+      rows: ["Unchanged: Permission mode, Schedule, Agent, Machine"],
     },
     {
       case: "a repeated setting",
@@ -3720,6 +3721,44 @@ describe("ApprovalCard — automation change review", () => {
       .getAllByRole("listitem")
       .map((row) => row.textContent);
     expect(shown).toEqual(rows);
+  });
+
+  const HOSTS = [
+    { host_id: "host_laptop", name: "Laptop", owner: "owner@example.com", status: "online" },
+    { host_id: "host_build", name: "Build box", owner: "owner@example.com", status: "offline" },
+  ];
+  it.each([
+    {
+      case: "a move to another host by name",
+      settings: "host_id=host_build",
+      row: "Machine: Laptop → Build box",
+    },
+    {
+      case: "a move to a sandbox",
+      settings: "execution_target=managed_sandbox",
+      row: "Machine: Laptop → New Sandbox",
+    },
+    {
+      case: "rules that read the same in words",
+      settings: "rrule=FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+      row: "Schedule: FREQ=DAILY;BYHOUR=9 → FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+    },
+  ])("shows $case", async ({ settings, row }) => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.endsWith("/v1/hosts")
+        ? new Response(JSON.stringify({ hosts: HOSTS }), { status: 200 })
+        : storedTaskResponse(200, { ...STORED_TASK, host_id: "host_laptop" }),
+    );
+    renderReview(
+      reviewMessage(
+        "update scheduled task st_review",
+        "agent default (no task override)",
+        settings,
+      ),
+    );
+
+    const changes = await screen.findByTestId("scheduled-task-changes");
+    await waitFor(() => expect(within(changes).getAllByRole("listitem")[0]).toHaveTextContent(row));
   });
 
   it("folds a saved workflow's run that a new agent may rewrite", async () => {

@@ -4,11 +4,19 @@
 import { useQuery } from "@tanstack/react-query";
 import { ChevronRightIcon } from "lucide-react";
 import { useState } from "react";
+import { taskMachineLabel } from "@/components/scheduled/taskMachineLabel";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { useHosts } from "@/hooks/useHosts";
 import { retryRunStats, scheduledTaskKey } from "@/hooks/useScheduledTasks";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { sandboxOptionLabel } from "@/lib/capabilities";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { parseSavedWorkflowRun } from "@/lib/savedWorkflowRun";
-import { compareScheduledTaskSettings, type ScheduledTaskReview } from "@/lib/scheduledTaskReview";
+import {
+  compareScheduledTaskSettings,
+  type ScheduledTaskPlacement,
+  type ScheduledTaskReview,
+} from "@/lib/scheduledTaskReview";
 import { getScheduledTask } from "@/lib/scheduledTasksApi";
 import { TextLineDiff } from "@/projectHome/TextLineDiff";
 import { ElicitationMessage } from "./ElicitationMessage";
@@ -65,7 +73,18 @@ function StoredTaskChanges({
   });
   // A copy cached before this card may predate an earlier change, so compare a fresh read only.
   const current = task.isFetchedAfterMount && task.status === "success" ? task.data : null;
-  if (current === null) {
+  const compared = current && compareScheduledTaskSettings(review.summary, current);
+  const machine = compared?.machine;
+  // Host names only for a move to or from a pinned host; the chat page usually has the list.
+  const { data: hosts } = useHosts({
+    enabled:
+      machine != null &&
+      [machine.from, machine.to].some(
+        ({ executionTarget, hostId }) => executionTarget === "connected_host" && hostId !== null,
+      ),
+  });
+  const info = useServerInfo();
+  if (current === null || compared === null) {
     return (
       <>
         {task.isError && (
@@ -77,7 +96,16 @@ function StoredTaskChanges({
       </>
     );
   }
-  const { changed, unchanged } = compareScheduledTaskSettings(review.summary, current);
+  const { unchanged } = compared;
+  const sandboxLabel = sandboxOptionLabel(info !== "loading" ? info.sandbox_provider : null);
+  const machineLabel = (placement: ScheduledTaskPlacement) =>
+    taskMachineLabel({ ...placement, viewerRole: current.viewerRole }, hosts, sandboxLabel);
+  const changed = machine
+    ? [
+        ...compared.changed,
+        { label: "Machine", from: machineLabel(machine.from), to: machineLabel(machine.to) },
+      ]
+    : compared.changed;
   const sameText = current.prompt === review.instructions;
   // A new agent may start a saved workflow another way, so the server can rewrite its run.
   const rewritable =

@@ -2,7 +2,8 @@
 // `_scheduled_task_review` writes after the policy's name: a request line, its permission and
 // settings lines, then "Full automation instructions:", the instructions, and "Approve?".
 
-import type { ScheduledTask } from "@/lib/scheduledTasksApi";
+import { describeSchedule } from "@/lib/scheduleText";
+import type { ScheduledTask, ScheduledTaskExecutionTarget } from "@/lib/scheduledTasksApi";
 
 /** The policies that ask before an automation change; both write the same review. */
 export const SCHEDULED_TASK_REVIEW_POLICIES: ReadonlySet<string> = new Set([
@@ -108,15 +109,23 @@ export interface ScheduledTaskSettingChange {
   to: string;
 }
 
+/** Where a task's runs go: a fresh sandbox, or a connected host, pinned or not. */
+export interface ScheduledTaskPlacement {
+  executionTarget: ScheduledTaskExecutionTarget;
+  hostId: string | null;
+}
+
 export interface ComparedSettings {
   changed: ScheduledTaskSettingChange[];
   /** Labels of the compared settings the update leaves as they are. */
   unchanged: string[];
+  /** Where the update moves the task's runs, when it moves them. */
+  machine: { from: ScheduledTaskPlacement; to: ScheduledTaskPlacement } | null;
 }
 
 /**
- * The permission mode, schedule, time zone and agent an update's *summary* changes on *task*.
- * A setting the text can't show for certain is left out of both lists.
+ * The permission mode, schedule, time zone, agent and machine an update's *summary* changes on
+ * *task*. A setting the text can't show for certain is left out of both lists.
  */
 export function compareScheduledTaskSettings(
   summary: string,
@@ -124,6 +133,7 @@ export function compareScheduledTaskSettings(
 ): ComparedSettings {
   const changed: ScheduledTaskSettingChange[] = [];
   const unchanged: string[] = [];
+  let machine: ComparedSettings["machine"] = null;
   const lines = summary.split("\n");
   const permissionAt = lines[1]?.startsWith(LEGACY_PREFIX) ? 2 : 1;
   const settingsLine = lines.slice(permissionAt + 1).join("\n");
@@ -136,13 +146,18 @@ export function compareScheduledTaskSettings(
     !lines[permissionAt]?.startsWith(PERMISSION_PREFIX) ||
     !settingsLine.startsWith(SETTINGS_PREFIX)
   ) {
-    return { changed, unchanged };
+    return { changed, unchanged, machine };
   }
   const compare = (label: string, requested: string | null | undefined, current: string) => {
     // A value the server cut can't tell a change past the cut from none.
-    if (requested === null || requested?.endsWith("...")) return;
-    if (requested === undefined || requested === current) unchanged.push(label);
-    else changed.push({ label, from: current, to: requested });
+    if (requested === null || requested?.endsWith("...")) return null;
+    if (requested === undefined || requested === current) {
+      unchanged.push(label);
+      return null;
+    }
+    const change = { label, from: current, to: requested };
+    changed.push(change);
+    return change;
   };
   compare(
     "Permission mode",
@@ -150,14 +165,63 @@ export function compareScheduledTaskSettings(
     task.permissionMode ?? "agent default",
   );
   const settings = requestedSettings(settingsLine.slice(SETTINGS_PREFIX.length));
-  if (settings === null) return { changed, unchanged };
+  if (settings === null) return { changed, unchanged, machine };
   // A trigger replaces the schedule in a way the settings line can't show as a value.
-  if (!settings.has("trigger_config")) {
-    compare("Schedule", settings.get("rrule"), settingText(task.rrule));
+  if (!settings.has("trigger_config") && task.triggerConfig == null) {
+    const schedule = compare("Schedule", settings.get("rrule"), settingText(task.rrule));
+    if (schedule) {
+      const zone = settings.get("timezone");
+      const from = describeSchedule(task.rrule, task.timezone);
+      const to = describeSchedule(
+        schedule.to,
+        zone && !zone.endsWith("...") ? zone : task.timezone,
+      );
+      // Rules that read the same in words show as they are written.
+      if (from !== to) Object.assign(schedule, { from, to });
+    }
   }
   compare("Time zone", settings.get("timezone"), settingText(task.timezone));
   compare("Agent", settings.get("agent_id"), settingText(task.agentId));
-  return { changed, unchanged };
+  const placement = requestedPlacement(settings, task);
+  if (placement !== null) {
+    const current = placementOf(task.executionTarget, task.hostId);
+    const same =
+      placement === undefined ||
+      (placement.executionTarget === current.executionTarget &&
+        placement.hostId === current.hostId);
+    if (same) unchanged.push("Machine");
+    else machine = { from: current, to: placement };
+  }
+  return { changed, unchanged, machine };
+}
+
+/**
+ * Where *settings* move *task*'s runs: undefined when they leave them where they are, null when
+ * the text can't say for certain.
+ */
+function requestedPlacement(
+  settings: Map<string, string | null>,
+  task: ScheduledTask,
+): ScheduledTaskPlacement | null | undefined {
+  const target = settings.get("execution_target");
+  const host = settings.get("host_id");
+  if (target === undefined && host === undefined) return undefined;
+  // The server refuses a null host or another target, so neither says where runs would go.
+  if (target === null || host === null || host?.endsWith("...") || host === "None") return null;
+  if (target !== undefined && target !== "connected_host" && target !== "managed_sandbox") {
+    return null;
+  }
+  // A task moved off a sandbox doesn't keep the sandbox's host.
+  const keptHost = task.executionTarget === "managed_sandbox" ? null : task.hostId;
+  return placementOf(target ?? task.executionTarget, host ?? keptHost);
+}
+
+/** A placement as runs see it: a sandbox has no pinned host. */
+function placementOf(
+  executionTarget: ScheduledTaskExecutionTarget,
+  hostId: string | null,
+): ScheduledTaskPlacement {
+  return { executionTarget, hostId: executionTarget === "managed_sandbox" ? null : hostId };
 }
 
 /**
