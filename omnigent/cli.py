@@ -13130,15 +13130,7 @@ def host_stop_session(
         to config/local discovery.
     :param force: Continue after individual stop failures.
     """
-    if server is None:
-        server = _host_group_option(ctx, "server")
-    resolved_server = _resolve_host_server(server)
-    if resolved_server is None:
-        resolved_server = local_server_url_if_healthy()
-        if resolved_server is None:
-            raise click.ClickException(
-                "No server was supplied and no local Omnigent server is reachable."
-            )
+    resolved_server = _host_session_server(ctx, server)
     for session_id in session_ids:
         try:
             _stop_session_on_server(
@@ -13151,6 +13143,185 @@ def host_stop_session(
             click.echo(f"Failed to stop session {session_id!r}.", err=True)
             continue
         click.echo(f"Stopped session {session_id}.")
+
+
+def _host_session_server(ctx: click.Context, server: str | None) -> str:
+    """
+    Resolve the server that owns the sessions a ``host`` subcommand acts on.
+
+    Order: the subcommand's ``--server``, the ``host`` group's ``--server``,
+    config, then an already-running local server. Never starts a server.
+
+    :param ctx: Click context carrying group-level options.
+    :param server: The subcommand's ``--server`` value, or ``None``.
+    :returns: Server base URL, e.g. ``"https://omnigent.example.com"``.
+    :raises click.ClickException: If no server is configured or reachable.
+    """
+    if server is None:
+        server = _host_group_option(ctx, "server")
+    resolved = _resolve_host_server(server) or local_server_url_if_healthy()
+    if resolved is None:
+        raise click.ClickException(
+            "No server was supplied and no local Omnigent server is reachable."
+        )
+    return resolved
+
+
+@host.command("attach")
+@click.argument("session_id")
+@click.option(
+    "--workspace",
+    required=True,
+    help="Directory to run the session in. With --host, an absolute path on that host.",
+)
+@click.option(
+    "--host",
+    "host_id",
+    default=None,
+    metavar="HOST_ID",
+    help="Host to run the session on. Defaults to this machine's host.",
+)
+@click.option("--server", default=None, help="Server that owns the session.")
+@click.pass_context
+def host_attach(
+    ctx: click.Context,
+    session_id: str,
+    workspace: str,
+    host_id: str | None,
+    server: str | None,
+) -> None:
+    """
+    Start a runner for a session that has none, on an online host.
+
+    The command line for "Resume on a machine" in the web UI: it binds an
+    imported or otherwise unbound session to the host and asks it to launch
+    a runner, as the picker does. The first message waits for that runner.
+    A session that already has a runner is refused: once its host is
+    online, sending it a message resumes it there.
+
+    \b
+    Examples:
+      omnigent host attach conv_abc123 --workspace ~/proj
+      omnigent host attach conv_abc123 --workspace /srv/proj --host host_def456
+
+    \f
+    :param ctx: Click context carrying group-level options.
+    :param session_id: Session to run, e.g. ``"conv_abc123"``.
+    :param workspace: Directory the runner starts in, e.g. ``"/Users/me/proj"``.
+    :param host_id: Host to run on, e.g. ``"host_def456"``. ``None`` uses this
+        machine's host.
+    :param server: Omnigent server URL that owns the session. ``None`` falls
+        back to the ``host`` group option, config, then a running local server.
+    """
+    import asyncio
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    import httpx
+
+    from omnigent.chat import _remote_headers, _server_auth, _unparseable_proxy_env_error
+    from omnigent.host.daemon_launch import (
+        error_text,
+        launch_or_reuse_daemon_runner,
+        open_daemon_client,
+    )
+    from omnigent.host.identity import load_host_identity_if_present
+    from omnigent.native.native_terminal import url_component
+    from omnigent.util.server_url import display_server_url
+
+    if host_id is None:
+        identity = load_host_identity_if_present(_effective_global_config_path())
+        if identity is None:
+            raise click.ClickException(
+                "This machine is not a host. Pass --host HOST_ID, or run "
+                f"`{cli_invocation()} host` here first."
+            )
+        target_host = identity.host_id
+        workspace = str(Path(workspace).expanduser().resolve())
+    elif PurePosixPath(workspace).is_absolute() or PureWindowsPath(workspace).is_absolute():
+        # The path lives on the other host, so check its form without resolving it here.
+        target_host = host_id
+    else:
+        raise click.UsageError("--workspace must be an absolute path on the --host host.")
+
+    base_url = _host_session_server(ctx, server).rstrip("/")
+
+    launch_started = False
+
+    async def _attach() -> str:
+        # The same client setup as chat: the auth re-sends a request unkeyed after a
+        # wrong_replica miss, and finite timeouts keep a silent server from hanging.
+        async with open_daemon_client(
+            base_url,
+            _remote_headers(server_url=base_url, host_id=None),
+            target_host,
+            auth=_server_auth(server_url=base_url),
+            timeout=httpx.Timeout(30.0, read=120.0),
+        ) as client:
+            # Only runner_id is needed, so skip the items, liveness and usage reads.
+            resp = await client.get(
+                f"/v1/sessions/{url_component(session_id)}",
+                params={
+                    "include_items": "false",
+                    "include_liveness": "false",
+                    "include_live_status": "false",
+                    "include_usage": "false",
+                },
+            )
+            if resp.status_code != 200:
+                raise click.ClickException(
+                    f"Couldn't read session {session_id!r} ({resp.status_code}): "
+                    f"{error_text(resp)}"
+                )
+            try:
+                snapshot = resp.json()
+            except ValueError:
+                snapshot = None
+            if not isinstance(snapshot, dict):
+                raise click.ClickException(
+                    f"{display_server_url(base_url)} sent an unexpected reply for session "
+                    f"{session_id!r}. Check that --server points at an Omnigent server."
+                )
+            existing = snapshot.get("runner_id")
+            if existing:
+                # Its runner may be live on a replica this client can't see, or be
+                # shared with a parent or source session, so never replace it.
+                raise click.ClickException(
+                    f"Session {session_id!r} already has a runner ({existing}). Once its "
+                    "host is online, sending it a message resumes it there."
+                )
+            nonlocal launch_started
+            launch_started = True
+            # fresh=True: the session has no runner, so the helper only launches.
+            return await launch_or_reuse_daemon_runner(
+                client,
+                host_id=target_host,
+                session_id=session_id,
+                workspace=workspace,
+                fresh=True,
+            )
+
+    try:
+        runner_id = asyncio.run(_attach())
+    except httpx.InvalidURL as exc:
+        # Raised while building the client when a proxy env var can't be parsed.
+        raise _unparseable_proxy_env_error(base_url, exc) from exc
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
+        # No connection was made, so nothing reached the server.
+        raise click.ClickException(
+            f"Couldn't reach a server at {display_server_url(base_url)}: {exc}"
+        ) from exc
+    except httpx.TransportError as exc:
+        if not launch_started:
+            raise click.ClickException(
+                f"Lost the connection to {display_server_url(base_url)} ({exc!r}) before "
+                "anything was launched; try again."
+            ) from exc
+        # The launch request may have reached the server.
+        raise click.ClickException(
+            f"Lost the connection to {display_server_url(base_url)} ({exc!r}); the session "
+            "may already be running. Check it before attaching again."
+        ) from exc
+    click.echo(f"Runner {runner_id} is launching for session {session_id}.")
 
 
 @host.command("reset-id")
