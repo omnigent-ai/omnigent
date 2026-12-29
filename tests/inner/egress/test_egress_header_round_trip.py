@@ -44,6 +44,13 @@ def proxy(monkeypatch: pytest.MonkeyPatch) -> egress_proxy.EgressProxy:
     )
 
 
+def _without_header_verification(policy: email.policy.EmailPolicy) -> email.policy.EmailPolicy:
+    # verify_generated_headers exists only on Python 3.12.5+; earlier releases don't verify.
+    if hasattr(policy, "verify_generated_headers"):
+        return policy.clone(verify_generated_headers=False)
+    return policy
+
+
 @pytest.fixture
 def unverified_serializer(monkeypatch: pytest.MonkeyPatch) -> None:
     # Python 3.12's generator refuses a folded value itself (verify_generated_headers),
@@ -51,7 +58,7 @@ def unverified_serializer(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         egress_proxy,
         "_HTTP_HEADER_POLICY",
-        email.policy.HTTP.clone(utf8=True, verify_generated_headers=False),
+        _without_header_verification(email.policy.HTTP.clone(utf8=True)),
     )
 
 
@@ -83,7 +90,7 @@ def test_refolding_policy_refuses_a_message_id_with_encoded_line_break(
     monkeypatch.setattr(
         egress_proxy,
         "_HTTP_HEADER_POLICY",
-        email.policy.HTTP.clone(verify_generated_headers=False),
+        _without_header_verification(email.policy.HTTP),
     )
     headers = _block(f"Host: {HOST}".encode(), b"Message-ID: " + ENCODED_LINE_BREAK_MESSAGE_ID)
 
