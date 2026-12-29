@@ -1705,6 +1705,66 @@ def test_supervise_forwarder_resume_does_not_finish_a_just_started_turn(
     )
 
 
+@pytest.mark.parametrize("turn_listed", [True, False])
+def test_supervise_forwarder_reports_running_when_resume_predates_a_missed_start(
+    turn_listed: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missed start and a stale resume status must not leave a live turn shown as idle."""
+    _write_forwarder_bridge(tmp_path, active_turn_id=None, thread_id="thread_123")
+    active_during_turn: list[str | None] = []
+
+    class _MissedStartClient(_FreshThreadRaceClient):
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            response = await super().request(method, params)
+            if method == "thread/resume" and not turn_listed:
+                response["result"]["thread"]["turns"] = []
+            return response
+
+        async def iter_events(self):
+            yield {
+                "method": "thread/status/changed",
+                "params": {"threadId": "thread_123", "status": {"type": "active"}},
+            }
+            await self.resume_backfill_decided.wait()
+            item = _user_message_item("item_1", "Review the change.")
+            params = {"threadId": "thread_123", "turnId": "turn_abc", "item": item}
+            yield {"method": "item/started", "params": params}
+            bridge = read_bridge_state(tmp_path)
+            active_during_turn.append(bridge.active_turn_id if bridge else None)
+            yield _completed_event("turn_abc", thread_id="thread_123")
+            yield {"method": "item/completed", "params": params}
+
+    client = _MissedStartClient("interrupted")
+    original_post = codex_native_forwarder._post_resume_turn_status
+
+    async def _tracked_post(*args: Any, **kwargs: Any) -> None:
+        await original_post(*args, **kwargs)
+        client.resume_backfill_decided.set()
+
+    monkeypatch.setattr(codex_native_forwarder, "_post_resume_turn_status", _tracked_post)
+    posted: list[dict[str, Any]] = []
+
+    async def run() -> None:
+        await codex_native_forwarder.supervise_forwarder(
+            base_url="http://127.0.0.1:8000",
+            headers={},
+            session_id="conv_123",
+            bridge_dir=tmp_path,
+            app_server_url=str(tmp_path / "app-server.sock"),
+            thread_id="thread_123",
+            client=client,  # type: ignore[arg-type]
+            ap_transport=httpx.MockTransport(_capture_handler(posted)),
+        )
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
+
+    statuses = [
+        body["data"]["status"] for body in posted if body["type"] == "external_session_status"
+    ]
+    assert statuses == ["running", "idle"]
+    assert active_during_turn == ["turn_abc"]
+
+
 @pytest.mark.parametrize(
     ("active_turn_id", "turns", "live_end", "expected_statuses", "expected_active"),
     [
