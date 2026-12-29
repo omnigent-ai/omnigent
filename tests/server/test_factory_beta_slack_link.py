@@ -1727,12 +1727,16 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
     jira = saved_rule("jira", "EXAMPLE")
     key = (project, "connection_rule", jira.connection_id)
 
+    def saved() -> tuple[object, object]:
+        # Claiming the rule for a refused step still moves the document's updated_at.
+        return replace(factory.beta.get_doc(*key), updated_at=0), tasks.list()
+
     def refused(step: Callable[[], object]) -> None:
-        before = (factory.beta.get_doc(*key), tasks.list())
+        before = saved()
         with pytest.raises(OmnigentError) as refusal:
             step()
         assert refusal.value.message == "This server can't run this Jira watcher."
-        assert (factory.beta.get_doc(*key), tasks.list()) == before
+        assert saved() == before
 
     def start() -> None:
         ensure_manager(factory, record, jira, agent, placement=ManagerPlacement())
