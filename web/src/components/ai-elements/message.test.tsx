@@ -648,7 +648,21 @@ it("preserves ordinary code fences in reasoning", () => {
 describe("MessageResponse table fullscreen", () => {
   const tableMarkdown = "| Name | Value |\n| --- | --- |\n| Alpha | One |";
 
-  it("opens inside the embed root and closes from the fullscreen control", async () => {
+  it("opens inside the embed root, copies the table as TSV, and closes from the fullscreen control", async () => {
+    class FakeClipboardItem {
+      data: Record<string, Blob>;
+      constructor(data: Record<string, Blob>) {
+        this.data = data;
+      }
+    }
+    const write = vi
+      .fn<(items: [FakeClipboardItem]) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    Object.defineProperty(Navigator.prototype, "clipboard", {
+      configurable: true,
+      value: { write },
+    });
     const embedRoot = document.createElement("div");
     document.body.appendChild(embedRoot);
     setEmbedRoot(embedRoot);
@@ -661,6 +675,12 @@ describe("MessageResponse table fullscreen", () => {
     expect(dialog).toHaveAttribute("data-fullscreen-overlay");
     expect(document.documentElement).toHaveAttribute("data-fullscreen-overlay-open");
     expect(within(dialog).getByRole("cell", { name: "Alpha" })).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy table" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "TSV" }));
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    const [item] = write.mock.calls[0]![0];
+    expect(await item.data["text/plain"]!.text()).toBe("Name\tValue\nAlpha\tOne");
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Exit fullscreen" }));
     expect(within(embedRoot).queryByRole("dialog", { name: "View fullscreen" })).toBeNull();

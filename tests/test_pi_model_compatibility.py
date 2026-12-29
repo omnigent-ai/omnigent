@@ -360,8 +360,16 @@ def test_generic_model_ambiguous_catalog_does_not_guess_capability(monkeypatch, 
     ],
 )
 @pytest.mark.parametrize("catalog_available", [False, True])
+@pytest.mark.parametrize(
+    ("claude_url", "sdk_provider_adaptive"),
+    [
+        pytest.param("https://gateway.example/anthropic", False, id="generic"),
+        # A Databricks gateway surface also gets native Pi's provider default.
+        pytest.param("https://gateway.example/ai-gateway/anthropic", True, id="databricks"),
+    ],
+)
 def test_native_and_sdk_agree_on_anthropic_thinking(
-    model, requires_thinking, adaptive, catalog_available
+    model, requires_thinking, adaptive, catalog_available, claude_url, sdk_provider_adaptive
 ):
     from omnigent.harnesses.pi_native.credentials import PiProviderConfig
     from omnigent.inner.pi_executor import _build_models_json
@@ -379,12 +387,16 @@ def test_native_and_sdk_agree_on_anthropic_thinking(
     sdk = _build_models_json(
         "https://gateway.example",
         "synthetic",
-        {"claude": "https://gateway.example/anthropic"},
+        {"claude": claude_url},
         model=model,
         catalog_models=[catalog] if catalog_available else [],
     )["providers"]["databricks-anthropic"]
     assert native["compat"]["forceAdaptiveThinking"] is True
-    assert "forceAdaptiveThinking" not in sdk.get("compat", {})
+    sdk_compat = sdk.get("compat", {})
+    if sdk_provider_adaptive:
+        assert sdk_compat["forceAdaptiveThinking"] is True
+    else:
+        assert "forceAdaptiveThinking" not in sdk_compat
     for provider in (native, sdk):
         entry = next(row for row in provider["models"] if row["id"] == model)
         assert entry.get("compat", {}).get("forceAdaptiveThinking") is adaptive

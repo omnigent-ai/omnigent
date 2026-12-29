@@ -373,6 +373,39 @@ def test_code_block_wrap_toggle_controls_horizontal_overflow(
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
+def test_line_number_gutter_grows_per_snippet_and_aligns_wrapped_lines(
+    page: Page, chat_session_contract: ChatSessionContract
+) -> None:
+    """Crossing 100 lines widens only that snippet's gutter, including on wrapped lines."""
+    snippets = []
+    for count in (99, 100):
+        lines = [_LONG_WORD] + ["short"] * (count - 1)
+        snippets.append("```text\n" + "\n".join(lines) + "\n```")
+    _seed_assistant_message(chat_session_contract, "\n\n".join(snippets))
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(chat_session_contract.url)
+
+    bodies = page.locator(_CODE_BODY)
+    starts = []
+    for index, count in enumerate((99, 100)):
+        rows = bodies.nth(index).locator("pre > code > span")
+        expect(rows).to_have_count(count)
+        offsets = rows.evaluate_all("""rows => {
+            const left = rows[0].getBoundingClientRect().left;
+            const textOffsets = row => {
+                const range = document.createRange();
+                range.selectNodeContents(row.querySelector("span"));
+                return [...range.getClientRects()].filter(r => r.width).map(r => r.left - left);
+            };
+            return [...textOffsets(rows[0]), ...textOffsets(rows.at(-1))];
+        }""")
+        # At least two fragments of the long first line, then the last numbered line.
+        assert len(offsets) >= 3
+        assert offsets == pytest.approx([offsets[0]] * len(offsets), abs=1)
+        starts.append(offsets[0])
+    assert starts[1] > starts[0] + 1
+
+
 def test_code_block_highlights_against_the_built_bundle(
     page: Page,
     chat_session_contract: ChatSessionContract,
