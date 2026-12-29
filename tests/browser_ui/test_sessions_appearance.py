@@ -212,7 +212,7 @@ def test_custom_order_keeps_the_list_and_commits_on_drop(
         ),
     ],
 )
-def test_family_chevron_keeps_top_level_rows_in_one_column(
+def test_only_family_rows_reserve_space_for_the_chevron(
     page: Page,
     appearance_url: str,
     appearance_features: dict[str, bool],
@@ -221,7 +221,7 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
     show_harness: bool,
     phone: bool,
 ) -> None:
-    """Session content shares one column, with the family chevron in the leading gutter.
+    """Standalone titles start one step to the left of the family titles.
 
     On a phone, a tap in the parent's leading gutter, off the icon, toggles the family
     instead of opening the parent session.
@@ -300,7 +300,7 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
     assert content_left(lead, "Lead") == family_column
     assert content_left(plain_after, "Plain after") == column
     assert left(member.get_by_role("link")) >= row_column + 16
-    assert family_column == column
+    assert family_column == column + 24
 
     chevron = lead.get_by_role("button", name="Collapse session family")
     chevron_box = chevron.bounding_box()
