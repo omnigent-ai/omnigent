@@ -3,7 +3,8 @@ import { ApiError } from "./apiError";
 // client. Happy-path requests with a mocked `fetch`, plus error-path coverage
 // that surfaces the server's structured `{error: {message}}` shape.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import * as capabilities from "./capabilities";
 import {
   createProject,
   projectAfterCreateConflict,
@@ -217,6 +218,33 @@ describe("ticket cleanup", () => {
     expect((await deleteProjectTickets("p_1", true)).remaining).toBe(0);
     expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(["/v1/projects/p_1"]);
   });
+
+  const preview = ["/v1/projects/p_1", "/v1/projects/p_1/tickets:delete-all?dry_run=true"];
+  it.each([
+    { server: "has no ticket cleanup", cleanup: false, remaining: 0, calls: [] },
+    { server: "serves ticket cleanup", cleanup: true, remaining: 2, calls: preview },
+    { server: "doesn't say", cleanup: undefined, remaining: 2, calls: preview },
+    { server: "hasn't answered the probe", cleanup: null, remaining: 2, calls: preview },
+  ])(
+    "previews Factory tickets unless the server $server",
+    async ({ cleanup, remaining, calls }) => {
+      const cached = vi
+        .spyOn(capabilities, "getCachedServerInfo")
+        .mockReturnValue(
+          cleanup === null
+            ? null
+            : { ...capabilities.FALLBACK_SERVER_INFO, factory_ticket_cleanup: cleanup },
+        );
+      onTestFinished(() => cached.mockRestore());
+      fetchMock
+        .mockResolvedValueOnce(
+          mockResponse({ id: "p_1", name: "Project", config: { factory: { enabled: true } } }),
+        )
+        .mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 2 }));
+      expect((await deleteProjectTickets("p_1", true)).remaining).toBe(remaining);
+      expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(calls);
+    },
+  );
 
   it("previews tickets on a disabled Factory project before cleanup", async () => {
     fetchMock

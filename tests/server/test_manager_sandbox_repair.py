@@ -564,6 +564,36 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         await runner.aclose()
 
 
+# Guards that Repair stops the sandbox of the row it checked, even once that row is purged;
+# a reviewer misses it because the re-read just before retirement looks like the same row.
+@pytest.mark.asyncio
+async def test_repair_stops_the_checked_watchers_sandbox_after_its_row_is_purged(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old watcher's row goes after Repair saves its record and before it is retired."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    tasks, beta = app.state.scheduled_task_store, app.state.factory.beta
+    sandbox = _sandbox_id_under(app, watcher)
+    write = beta.update_claim_metadata
+    purged: list[Any] = []
+
+    def purge_after_the_record(*args: Any, **kwargs: Any) -> Any:
+        written = write(*args, **kwargs)
+        if "slack_recovery" in args[3]:
+            monkeypatch.setattr(beta, "update_claim_metadata", write)
+            tasks.delete(watcher.id)
+            purged.append(tasks.get(watcher.id))
+        return written
+
+    monkeypatch.setattr(beta, "update_claim_metadata", purge_after_the_record)
+    repaired = await _repair(client, project, binding)
+    assert repaired.status_code == 200, repaired.text
+    assert purged == [None]
+    assert sandbox is not None and sandbox in fake.terminated
+
+
 # Guards that every refusal comes before any write and leaves the old watcher polling; a
 # reviewer would miss it because each refusal is raised at a different step of Repair.
 @pytest.mark.asyncio
