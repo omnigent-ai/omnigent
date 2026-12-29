@@ -12,8 +12,8 @@ import { getScheduledTask } from "@/lib/scheduledTasksApi";
 import { TextLineDiff } from "@/projectHome/TextLineDiff";
 import { ElicitationMessage } from "./ElicitationMessage";
 
-const INSTRUCTIONS_CLASS =
-  "rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words";
+const INSTRUCTIONS_BOX = "rounded bg-muted px-2 py-1";
+const INSTRUCTIONS_TEXT = "font-mono text-sm text-foreground whitespace-pre-wrap break-words";
 
 export function ScheduledTaskChangeReview({
   review,
@@ -108,19 +108,24 @@ function Instructions({
       className="group flex flex-col gap-1 text-sm"
     >
       {folded && !open && (
-        <pre
-          className={`line-clamp-3 ${INSTRUCTIONS_CLASS}`}
-          data-testid="scheduled-task-instructions-start"
-        >
-          {text}
-        </pre>
+        // Padding outside the clamp, so the cut-off fourth line can't show through it.
+        <div className={INSTRUCTIONS_BOX}>
+          <pre
+            className={`line-clamp-3 ${INSTRUCTIONS_TEXT}`}
+            data-testid="scheduled-task-instructions-start"
+          >
+            {text}
+          </pre>
+        </div>
       )}
       <CollapsibleTrigger className="flex w-fit cursor-pointer items-center gap-1 text-muted-foreground hover:text-foreground">
         <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
         Show full instructions
       </CollapsibleTrigger>
       <CollapsibleContent>
-        <pre className={`max-h-64 overflow-y-auto ${INSTRUCTIONS_CLASS}`}>{text}</pre>
+        <pre className={`max-h-64 overflow-y-auto ${INSTRUCTIONS_BOX} ${INSTRUCTIONS_TEXT}`}>
+          {text}
+        </pre>
       </CollapsibleContent>
     </Collapsible>
   );
