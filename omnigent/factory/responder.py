@@ -200,7 +200,21 @@ def _event_line(event: TicketEvent, limit: int) -> str:
     title = changes.get("title", payload.get("title"))
     if isinstance(title, str):
         parts.append(f"title: {_field(title, limit)}")
-    others = sorted(key for key in changes if key not in ("labels", "stage_id", "title"))
+    # A change this line can't name still reads as "priority changed" below.
+    shown = {"labels", "stage_id", "title"}
+    priority = changes.get("priority")
+    if isinstance(priority, dict):
+        names = {0: "none", 1: "Urgent", 2: "High", 3: "Medium", 4: "Low"}
+        before, after = priority.get("before"), priority.get("after")
+        if (
+            isinstance(before, int)
+            and isinstance(after, int)
+            and before in names
+            and after in names
+        ):
+            parts.append(f"priority: {names[before]} → {names[after]}")
+            shown.add("priority")
+    others = sorted(key for key in changes if key not in shown)
     if others:
         parts.append(f"{', '.join(key.replace('_', ' ') for key in others)} changed")
     return "- " + ("; ".join(parts) if parts else event.kind)

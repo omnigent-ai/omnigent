@@ -48,6 +48,7 @@ import {
   type TicketSignOffs,
 } from "@/lib/factoryApi";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { writeAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
@@ -90,6 +91,13 @@ const TICKET = `${PROJECT}/tickets/${TICKET_ID}`;
 const LINKS = `${PROJECT}/slack/links`;
 const CONNECTIONS = `${PROJECT}/factory/connections`;
 const OWNER = "owner@example.com";
+/** Reply settings a connection reads with before anyone saves them. */
+const REPLIES = {
+  allow_lead_reply: true,
+  ask_ticket_link: false,
+  post_as_bot: false,
+  post_as_bot_available: false,
+};
 const PERSON = "reader@example.com";
 const PR = "https://github.com/example/repo/pull/7";
 const INFO = {
@@ -208,6 +216,7 @@ function serve({
     shareConflict: null as string | null,
     runConflict: "This watcher is being repaired; retry when repair finishes.",
     refuseLinks: false,
+    refuseReplySettings: false,
     ruleRows: [] as ConnectionRule[],
     ruleQueries: [] as URLSearchParams[],
     ruleGate: null as Promise<void> | null,
@@ -397,6 +406,21 @@ function serve({
       return json(
         page(data, rows.length > data.length ? `cursor:${data[data.length - 1].id}` : null),
       );
+    }
+    if (path.endsWith("/reply-settings") && method === "PUT") {
+      if (state.refuseReplySettings)
+        return json({ error: { code: "conflict", message: "Reply settings changed" } }, 409);
+      const row = [...state.links, ...state.ruleRows].find(
+        (current) => current.id === path.split("/").at(-2),
+      );
+      // The server stores Ask and Post as @omni off while Allow is off.
+      const allow = body.allow_lead_reply;
+      Object.assign(row!, {
+        allow_lead_reply: allow,
+        ask_ticket_link: allow && body.ask_ticket_link,
+        post_as_bot: allow && body.post_as_bot === true,
+      });
+      return json(row);
     }
     if (path === `${PROJECT}/factory/stages` && method === "PUT") {
       state.stages = body.stages;
@@ -598,6 +622,7 @@ function serve({
           created_manager_task_id: "watcher-task",
           desired_state: "active",
           manager_state: "active",
+          ...REPLIES,
         };
         state.links.push(link);
         return json(link, 201);
@@ -1205,7 +1230,7 @@ it.each([
     configured_count: 2,
     configured_count_more: false,
     source_scan_complete: true,
-    sources: [{ provider: "jira", automation_count: 1, states: ["active", "completed"] }],
+    sources: [{ provider: "jira", automation_count: 1, states: ["active", "paused"] }],
     slack_count: 1,
     slack_count_more: false,
   };
@@ -1274,7 +1299,7 @@ it.each([
       }
       server.connectionsError = null;
       fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-      expect(await screen.findByText("1 configured · Active, Completed")).toBeVisible();
+      expect(await screen.findByText("1 configured · Active, Paused")).toBeVisible();
       expect(screen.queryByRole("alert")).toBeNull();
       expect(reads()).toHaveLength(2);
       fireEvent.click(
@@ -1309,7 +1334,7 @@ it.each([
   if (mode === "owner") {
     expect(
       within(screen.getByRole("region", { name: "Jira" })).getByText(
-        "1 configured · Active, Completed",
+        "1 configured · Active, Paused",
       ),
     ).toBeVisible();
   }
@@ -1323,7 +1348,7 @@ it.each([
     await act(() =>
       view.client.invalidateQueries({ queryKey: factoryKeys.connections(PROJECT_ID) }),
     );
-    expect(await screen.findByText("1+ configured · Active, Completed")).toBeVisible();
+    expect(await screen.findByText("1+ configured · Active, Paused")).toBeVisible();
     expect(screen.getAllByText("Unknown")).toHaveLength(3);
     expect(screen.getByText("More source connections may exist.")).toBeVisible();
   }
@@ -1350,6 +1375,14 @@ it.each([
       fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
     }
     expect(await within(dialog).findByText("#project-updates")).toBeVisible();
+    fireEvent.click(within(dialog).getByText("Connection details", { exact: true }));
+    expect(within(dialog).getByRole("checkbox", { name: "Allow Lead to reply" })).toBeChecked();
+    for (const checkbox of within(dialog).getAllByRole("checkbox"))
+      expect(checkbox).toHaveProperty("disabled", !owner);
+    // The reply group reads nothing beyond what the page already loads.
+    expect(new Set(server.requests.filter((request) => request.startsWith("GET ")))).toEqual(
+      new Set([`GET ${CONNECTIONS}`, `GET ${PROJECT}/factory`, `GET ${LINKS}`]),
+    );
     if (!owner) {
       expect(
         within(dialog).getAllByText("Connection settings are read-only for your project role."),
@@ -3438,6 +3471,54 @@ it.each<{ levels?: FactoryShareLevel[]; owner: boolean; checkLayout?: boolean }>
   },
 );
 
+// The board link is rebased, and an embedding host's transform builds the URL.
+it.each([
+  {
+    host: "standalone",
+    transform: undefined,
+    expected: `${window.location.origin}/workspace/omni/projects/Payments?projectId=${PROJECT_ID}`,
+  },
+  {
+    host: "an embedding host",
+    transform: (path: string) => `https://host.example.com/embed#${path}`,
+    expected: `https://host.example.com/embed#/workspace/omni/projects/Payments?projectId=${PROJECT_ID}`,
+  },
+])("copies the board link from the share dialog ($host)", async ({ transform, expected }) => {
+  serve();
+  setOmnigentHostConfig({ transformShareLink: transform });
+  await resolveIdentity();
+  mount(
+    <RoutingProvider value={basenamedRouting("/workspace/omni")}>
+      <ShareOpener />
+    </RoutingProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Share" }));
+  const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
+  const copy = within(dialog).getByRole("button", { name: "Copy link" });
+  expect(copy.closest('[data-slot="dialog-footer"]')).toHaveClass("sm:justify-start");
+
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const setClipboard = (value: unknown) =>
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  try {
+    setClipboard(undefined);
+    Object.defineProperty(document, "execCommand", { configurable: true, value: () => false });
+    fireEvent.click(copy);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Couldn’t copy the link.");
+
+    setClipboard({ writeText });
+    fireEvent.click(copy);
+    expect(await within(dialog).findByRole("button", { name: "Copied" })).toBeInTheDocument();
+  } finally {
+    delete (document as { execCommand?: unknown }).execCommand;
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+  }
+  expect(writeText).toHaveBeenCalledWith(expected);
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+});
+
 // A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
 it("keeps pending sharing open until its error is visible", async () => {
   const server = serve();
@@ -3795,8 +3876,88 @@ function slackLink(id: string, channelId: string, name: string | null): SlackLin
     channel_name: name,
     linked_by: "owner@example.com",
     linked_at: 1,
+    ...REPLIES,
   };
 }
+
+// The owner's save sends the boxes as set; the page then shows the server's reply, or its last
+// values when the save is refused.
+it("saves Slack reply settings and shows what the server stored", async () => {
+  const server = serve({
+    links: [
+      {
+        ...slackLink("channel-link", "C0123ABCD", "project-updates"),
+        manager_state: "active",
+        ask_ticket_link: true,
+        post_as_bot: true,
+        post_as_bot_available: true,
+      },
+    ],
+  });
+  mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+  const settings = await openSlackConnections();
+  fireEvent.click(await within(settings).findByText("Connection details", { exact: true }));
+  const box = (name: string) => within(settings).getByRole("checkbox", { name });
+  const save = () =>
+    fireEvent.click(
+      within(settings).getByRole("button", { name: "Save reply settings for #project-updates" }),
+    );
+  server.refuseReplySettings = true;
+  fireEvent.click(box("Allow Lead to reply"));
+  save();
+  expect(await within(settings).findByRole("alert")).toHaveTextContent(
+    "Not saved: Reply settings changed",
+  );
+  expect(box("Allow Lead to reply")).toBeChecked();
+  server.refuseReplySettings = false;
+  fireEvent.click(box("Allow Lead to reply"));
+  for (const name of ["Ask Lead to post link to Factory ticket", "Post as @omni"]) {
+    expect(box(name)).toBeDisabled();
+    expect(box(name)).toBeChecked();
+  }
+  save();
+  await waitFor(() => expect(box("Post as @omni")).not.toBeChecked());
+  expect(box("Ask Lead to post link to Factory ticket")).not.toBeChecked();
+  expect(box("Allow Lead to reply")).not.toBeChecked();
+  expect(within(settings).queryByRole("alert")).toBeNull();
+  const sent = { allow_lead_reply: false, ask_ticket_link: true, post_as_bot: true };
+  expect(server.calls.filter((call) => call.method === "PUT")).toEqual([
+    expect.objectContaining({ path: `${LINKS}/channel-link/reply-settings`, body: sent }),
+    expect.objectContaining({ path: `${LINKS}/channel-link/reply-settings`, body: sent }),
+  ]);
+  expect(server.linkQueries).toHaveLength(1);
+});
+
+it("hides reply settings when an older server omits them", async () => {
+  const link = slackLink("channel-link", "C0123ABCD", "project-updates");
+  const rule = connectionRule("jira");
+  for (const row of [link, rule]) {
+    for (const key of ["allow_lead_reply", "ask_ticket_link", "post_as_bot"]) {
+      Reflect.deleteProperty(row, key);
+    }
+  }
+  const server = serve({ links: [link] });
+  server.ruleRows = [rule];
+  mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+  const slack = await openSlackConnections();
+  fireEvent.click(await within(slack).findByText("Connection details", { exact: true }));
+  expect(within(slack).queryByRole("group", { name: "Lead replies" })).toBeNull();
+  expect(within(slack).queryByRole("button", { name: /Save reply settings/ })).toBeNull();
+  fireEvent.keyDown(screen.getByRole("dialog", { name: "Connections · Slack" }), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  fireEvent.click(
+    await within(await screen.findByRole("region", { name: "Jira" })).findByRole("button", {
+      name: "Open",
+    }),
+  );
+  const jira = await screen.findByRole("dialog", { name: "Connections · Jira" });
+  await within(jira).findByText(rule.source_label);
+  fireEvent.click(within(jira).getByText("Connection details", { exact: true }));
+  expect(within(jira).queryByRole("group", { name: "Lead replies" })).toBeNull();
+  expect(within(jira).queryByRole("button", { name: /Save reply settings/ })).toBeNull();
+  expect(server.calls.filter((call) => call.method === "PUT")).toEqual([]);
+});
 
 // A failed provision must remain repairable without losing an accepted Pause.
 it("repairs failed provisioning without losing Pause", async () => {
@@ -4276,6 +4437,7 @@ function connectionRule(
     health: { state: action === "delivery_recovery" ? "lead_not_started" : "needs_repair" },
     events: ["pr_opened", "updated"],
     can_manage: false as const,
+    ...REPLIES,
   };
   return owner
     ? {
@@ -4294,6 +4456,7 @@ it.each(
   const server = serve();
   server.permissionLevel = owner ? LEVEL_MANAGE : LEVEL_READ;
   const rule = connectionRule(provider, owner);
+  rule.ask_ticket_link = true;
   const healthy = connectionRule(provider, owner, "healthy");
   healthy.health = healthy.can_manage ? { state: "healthy", action: null } : { state: "healthy" };
   healthy.desired_state = "active";
@@ -4360,14 +4523,41 @@ it.each(
       "href",
       provider === "github" ? "/settings/integrations" : "/settings/mcp",
     );
+  // Each rule shares Slack's reply group; the browser sends the boxes exactly as set.
+  expect(row.getByText("Events: PR opened, Updated")).not.toBeVisible();
+  fireEvent.click(row.getByText("Connection details", { exact: true }));
+  const box = (label: string) => row.getByRole("checkbox", { name: label });
+  const ask = "Ask Lead to post link to Factory ticket";
+  expect(box("Allow Lead to reply")).toBeChecked();
+  expect(box(ask)).toBeChecked();
+  expect(row.queryByRole("checkbox", { name: "Post as @omni" })).toBeNull();
+  if (owner) {
+    fireEvent.click(box("Allow Lead to reply"));
+    expect(box(ask)).toBeDisabled();
+    expect(box(ask)).toBeChecked();
+    fireEvent.click(
+      row.getByRole("button", { name: `Save reply settings for ${rule.source_label}` }),
+    );
+    await waitFor(() => expect(box(ask)).not.toBeChecked());
+    expect(box("Allow Lead to reply")).not.toBeChecked();
+    expect(server.calls.filter((call) => call.method === "PUT")).toMatchObject([
+      {
+        path: `${PROJECT}/connections/rules/${rule.id}/reply-settings`,
+        body: { allow_lead_reply: false, ask_ticket_link: true },
+      },
+    ]);
+    expect(Object.keys(server.calls.at(-1)!.body as object)).toHaveLength(2);
+    expect(server.ruleQueries).toHaveLength(1);
+  } else {
+    for (const checkbox of row.getAllByRole("checkbox")) expect(checkbox).toBeDisabled();
+    expect(row.queryByRole("button", { name: /Save reply settings/ })).toBeNull();
+  }
   // Row states, disclosure and refresh rules are shared; Jira covers them once.
   if (provider !== "jira") return;
   expect(within(connectionPage).queryByText(/Connect a host/)).toBeNull();
   expect(row.getByText("Paused · Needs repair")).toBeVisible();
   expect(within(connectionPage).getByText("Active")).toBeVisible();
   expect(within(connectionPage).getByText("Paused", { exact: true })).toBeVisible();
-  expect(row.getByText("Events: PR opened, Updated")).not.toBeVisible();
-  fireEvent.click(row.getByText("Connection details", { exact: true }));
   expect(row.getByText("Events: PR opened, Updated")).toBeVisible();
   expect(row.queryByText(/Destination/)).toBeNull();
   if (owner) {

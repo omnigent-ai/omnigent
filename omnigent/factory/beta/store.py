@@ -119,6 +119,7 @@ from omnigent.factory.beta.acceptance import (
     RecountDeliveryBacklogResult,
     TransitionDeliveryResult,
     WatcherCheckpoint,
+    authority_lost,
     checkpoint_reason,
     delivery_key,
     rule_authority_digest,
@@ -1329,12 +1330,7 @@ class SqlAlchemyBetaFactoryStore:
 
                 def authorizes(stored: dict[str, Any]) -> bool:
                     rule = read_connection_rule(stored)
-                    return (
-                        rule_authority_digest(rule) == current.authority_digest
-                        and rule.desired_state == "active"
-                        and rule.provider == current.provider
-                        and rule.provider_instance == current.provider_instance
-                    )
+                    return rule.desired_state == "active" and authority_lost(rule, current) is None
 
                 if (
                     owner is None

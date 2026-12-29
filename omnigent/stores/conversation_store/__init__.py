@@ -20,6 +20,7 @@ from omnigent.entities import (
     ConversationItem,
     NewConversationItem,
     PagedList,
+    Project,
     SessionPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
@@ -471,6 +472,34 @@ MAX_SESSION_FAMILY_MEMBERS = 100
 def family_pinned_label_key(user_id: str | None) -> str:
     """Derive the caller's family pin key within the label column's length limit."""
     return _scoped_pin_key(FAMILY_PIN_LABEL_PREFIX, user_id)
+
+
+def is_agent_created(labels: Mapping[str, str] | None) -> bool:
+    """Whether an agent created a session; role sessions count as made by people."""
+    labels = labels or {}
+    return CREATED_BY_SESSION_LABEL_KEY in labels and PROJECT_IDENTITY_LABEL_KEY not in labels
+
+
+def family_head_key(
+    member_id: str, family_id: str, *, archived: bool, created_at: float, labels: Mapping[str, str]
+) -> tuple[bool, bool, bool, float, str]:
+    """Order family members so the first heads it: active, then not agent-created, then founder."""
+    return (archived, is_agent_created(labels), member_id != family_id, created_at, member_id)
+
+
+def family_representative(members: Sequence[Conversation], family_id: str) -> Conversation | None:
+    """The member that lists for, moves and pins its family."""
+    return min(
+        members,
+        key=lambda member: family_head_key(
+            member.id,
+            family_id,
+            archived=member.archived,
+            created_at=member.created_at,
+            labels=member.labels or {},
+        ),
+        default=None,
+    )
 
 
 # Smallest and largest auto-compaction token counts a session may carry.
@@ -1140,7 +1169,11 @@ class ConversationStore(ABC):
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
         self.saved_message_delivery_enabled: Callable[[], bool] | None = None
-        self.runner_binding_project: Callable[[Conversation], str | None] | None = None
+        # Maps a launch's session to its Factory project, reading rows through the bind's own
+        # session.
+        self.runner_binding_project: (
+            Callable[[Conversation, Callable[[str], Project | None]], str | None] | None
+        ) = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
