@@ -1353,6 +1353,38 @@ describe("SpaceFrame", () => {
       expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
     });
 
+    it("asks again when a new revision of the viewer's own space wants more access", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const owned = { ...APP, owner_id: APP.viewer_id };
+      const first = connectWithSessions({
+        app: owned,
+        content: { capabilities: ["data.read", "sessions.read"] },
+      });
+      first.list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
+      first.view.unmount();
+
+      const second = connectWithSessions({
+        app: owned,
+        content: {
+          revision_id: "rev-2",
+          capabilities: ["data.read", "sessions.read", "tickets.read"],
+        },
+      });
+      second.list("r2");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+    });
+
     it("does not remember Don't allow or Not now: a fresh mount asks again", async () => {
       const fetchMock = vi.fn();
       vi.stubGlobal("fetch", fetchMock);
