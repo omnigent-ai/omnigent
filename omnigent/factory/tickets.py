@@ -1145,6 +1145,17 @@ def create_ticket(
     return _with_ask(factory, current, ticket)
 
 
+def _outcome_change(events: Sequence[TicketEvent]) -> str | None:
+    """The outcome a stage move gave the ticket, ``reopened`` if it left its end stage, or
+    ``None`` if its outcome didn't change, as when it moves between two done stages."""
+    move = next((e.payload for e in events if e.kind == "updated" and "stage" in e.payload), None)
+    if move is None:
+        return None
+    before = move.get("previous_stage", {}).get("outcome")
+    after = move["stage"].get("outcome")
+    return None if after == before else after or "reopened"
+
+
 def update_ticket(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -1348,7 +1359,7 @@ def update_ticket(
             session_id=caller.source_session_id,
             author=caller.author_kind,
             subject_id=ticket.id,
-            props={"changes": sorted(changes)},
+            props={"changes": sorted(changes), "outcome": _outcome_change(events)},
         )
     commented = next((event for event in events if event.kind == "comment"), None)
     if commented is not None:

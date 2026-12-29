@@ -33,7 +33,7 @@ _logger = logging.getLogger(__name__)
 EVENT_PROPERTIES: dict[str, frozenset[str]] = {
     "session.started": frozenset(),
     "ticket.filed": frozenset(),
-    "ticket.updated": frozenset({"changes"}),
+    "ticket.updated": frozenset({"changes", "outcome"}),
     "ticket.commented": frozenset({"audience"}),
     "ticket.asked": frozenset({"reason"}),
     "ticket.approved": frozenset({"action", "kind"}),
@@ -49,6 +49,7 @@ PROPERTY_VALUES = {
     "reason": frozenset({"question", "product-ok", "risk-ok", "owner-ok", "approved"}),
     "action": frozenset({"approve", "withdraw"}),
     "kind": frozenset({"builtin", "custom"}),
+    "outcome": frozenset({"done", "cancelled", "reopened"}),
 }
 #: Who caused an event, in the debug mirror only.
 AUTHOR_KINDS = frozenset({"person", "lead", "role", "agent"})
