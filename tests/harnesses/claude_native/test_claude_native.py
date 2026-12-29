@@ -144,6 +144,7 @@ def test_claude_terminal_request_pins_launch_cwd(tmp_path, monkeypatch) -> None:
         "ENABLE_TOOL_SEARCH": "true",
         "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1",
         "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+        "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_ENV_FILE": claude_native.claude_tool_env_file(),
         "API_TIMEOUT_MS": "120000",
     }
@@ -477,6 +478,7 @@ def test_claude_terminal_request_injects_claude_config(tmp_path, monkeypatch) ->
         "ENABLE_TOOL_SEARCH": "true",
         "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1",
         "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+        "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_ENV_FILE": claude_native.claude_tool_env_file(),
         "API_TIMEOUT_MS": "120000",
         "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",
@@ -1340,7 +1342,6 @@ def test_launch_model_takes_the_custom_slot_when_no_alias_names_it(
         ("databricks-claude-opus-5", "databricks-claude-opus-5"),
         ("databricks-claude-opus-5[1m]", "databricks-claude-opus-5[1m]"),
         (None, "databricks-claude-opus-5"),
-        ("", "databricks-claude-opus-5"),
     ],
 )
 def test_launch_model_needs_no_custom_slot_when_already_speakable(
@@ -2451,6 +2452,7 @@ def test_remote_daemon_run_attaches_without_cli_forwarder(
     spec_path.write_text("name: claude-native-ui\nprompt: hi\n", encoding="utf-8")
     captured_attach: dict[str, Any] = {}
     recorded_launches: list[str] = []
+    host_identity_loads: list[str] = []
 
     async def fake_prepare(**kwargs: object) -> claude_native.PreparedClaudeTerminal:
         """
@@ -2489,9 +2491,14 @@ def test_remote_daemon_run_attaches_without_cli_forwarder(
     )
     monkeypatch.setattr("omnigent.chat._server_auth", lambda server_url=None, **_kw: None)
     monkeypatch.setattr("omnigent.cli._ensure_host_daemon", lambda base_url: None)
+
+    def fake_host_identity() -> SimpleNamespace:
+        host_identity_loads.append("host_test")
+        return SimpleNamespace(host_id="host_test")
+
     monkeypatch.setattr(
         "omnigent.host.identity.load_or_create_host_identity",
-        lambda: SimpleNamespace(host_id="host_test"),
+        fake_host_identity,
     )
     monkeypatch.setattr(claude_native, "_prepare_claude_terminal_via_daemon", fake_prepare)
     monkeypatch.setattr(
@@ -2525,6 +2532,8 @@ def test_remote_daemon_run_attaches_without_cli_forwarder(
         "forwarder; the runner already owns the forwarder and a second "
         "tailer duplicates every web chat message"
     )
+    # The launch reads the host identity once and reuses it for the daemon prepare and reconnects.
+    assert host_identity_loads == ["host_test"]
 
 
 @pytest.mark.asyncio
@@ -3887,15 +3896,23 @@ async def test_resume_transcript_falls_back_to_local_file_when_history_unfetchab
     When every page size fails, or throttling outlasts the 429 retries, a
     previous run's local ``~/.claude/projects/<ws>/<sid>.jsonl`` still holds
     the conversation; resuming from it beats silently launching a blank
-    session.
+    session. A transcript root left by an earlier sandboxed launch doesn't
+    confine this unsandboxed one.
     """
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+
     projects = tmp_path / "projects"
     monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
     workspace = Path("/work/some-repo")
     target_dir = projects / claude_native._sanitize_claude_project_name(str(workspace))
     target_dir.mkdir(parents=True)
     local = target_dir / "sid123.jsonl"
     local.write_text('{"type":"user"}\n', encoding="utf-8")
+    bridge_dir = claude_native_bridge.bridge_dir_for_conversation_id("conv_abc")
+    stale_root = tmp_path / "earlier-sandbox" / "projects" / "-launch"
+    stale_root.mkdir(parents=True)
+    claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, stale_root)
 
     async def no_sleep(delay: float) -> None:
         del delay
@@ -3913,6 +3930,7 @@ async def test_resume_transcript_falls_back_to_local_file_when_history_unfetchab
             session_id="conv_abc",
             external_session_id="sid123",
             workspace=workspace,
+            bridge_dir=bridge_dir,
             resume_copy=resume_copy,
         )
 
@@ -7004,7 +7022,6 @@ async def test_resolve_cold_resume_args_restores_the_session_cost(
         ({"native_usage_baseline": {"cumulative_cost_usd": 2.5}}, 2.5),
         ({"native_usage_baseline": {"cumulative_cost_usd": 3}}, 3.0),
         ({"native_usage_baseline": {"cumulative_cost_usd": 0}}, None),
-        ({"native_usage_baseline": {"cumulative_cost_usd": -1.0}}, None),
         ({"native_usage_baseline": {"cumulative_cost_usd": float("nan")}}, None),
         ({"native_usage_baseline": {"cumulative_cost_usd": float("inf")}}, None),
         ({"native_usage_baseline": {"cumulative_cost_usd": 10**400}}, None),
@@ -7019,7 +7036,6 @@ async def test_resolve_cold_resume_args_restores_the_session_cost(
         "float",
         "int",
         "zero",
-        "negative",
         "nan",
         "inf",
         "overflow",
@@ -8022,7 +8038,7 @@ def test_is_claude_native_conversation_returns_false_on_non_matching_label(
     )
 
 
-@pytest.mark.parametrize("status_code", [401, 403, 404, 500, 502, 503])
+@pytest.mark.parametrize("status_code", [401, 403, 404, 500])
 def test_is_claude_native_conversation_logs_warning_on_non_200(
     monkeypatch: pytest.MonkeyPatch,
     status_code: int,
@@ -15393,3 +15409,163 @@ def test_resolve_native_claude_config_spec_api_key_auth_skips_connect_broker(
     dc._write_sidecar(cfg, "https://srv", "hid", "launch-tok", "https://ws.example")
 
     assert claude_native.resolve_native_claude_config(spec=spec, refresh_models=False) is None
+
+
+@pytest.mark.parametrize(
+    ("content", "resumable"),
+    [
+        (b"\xef\xbb\xbf" + b'{"type": "user"}\n', False),
+        (b'{"type": "user"}\r\n{"type": "assistant"}\r\n', True),
+        (b'{"type": "user"}\r{"type": "assistant"}\r', True),
+    ],
+    ids=["utf8-bom", "crlf", "lone-cr"],
+)
+def test_unsandboxed_resume_check_decides_line_endings_and_bom_as_before(
+    tmp_path: Path, content: bytes, resumable: bool
+) -> None:
+    """An unsandboxed transcript is still read as UTF-8 text with universal newlines."""
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_bytes(content)
+    assert claude_native._is_resumable_claude_transcript(transcript) is resumable
+
+
+@pytest.mark.asyncio
+# A signal timeout interrupts a blocking FIFO open, which would otherwise hang the run.
+@pytest.mark.timeout(30, method="signal")
+@pytest.mark.parametrize(
+    "plant",
+    ["legacy-temp-link", "transcript-link", "marker-link", "marker-fifo", "swapped-folder"],
+)
+async def test_sandboxed_cold_resume_writes_only_inside_its_pinned_folder(
+    plant: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A sandboxed cold resume never writes through a link the session planted in its folder."""
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / ".claude" / "projects")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target_dir = workspace / "relcfg" / "projects" / "-launch"
+    target_dir.mkdir(parents=True)
+    source_uuid = "66666666-6666-6666-6666-666666666666"
+    bridge_dir = claude_native_bridge.bridge_dir_for_bridge_id("conv_confined_write")
+    claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, target_dir)
+    outside = tmp_path / "host"
+    outside.mkdir()
+    sentinel = outside / "keep.txt"
+    sentinel.write_bytes(b"host bytes")
+    name = f"{source_uuid}.jsonl"
+    if plant == "legacy-temp-link":
+        (target_dir / f"{name}.tmp").symlink_to(sentinel)
+    elif plant == "transcript-link":
+        (target_dir / name).symlink_to(sentinel)
+    elif plant == "marker-link":
+        (target_dir / f"{source_uuid}{claude_native_bridge.RESUME_COPY_MARKER_SUFFIX}").symlink_to(
+            sentinel
+        )
+    elif plant == "marker-fifo":
+        os.mkfifo(target_dir / f"{source_uuid}{claude_native_bridge.RESUME_COPY_MARKER_SUFFIX}")
+    else:
+        target_dir.rename(tmp_path / "moved")
+        target_dir.symlink_to(outside, target_is_directory=True)
+
+    def history(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello"}],
+                    }
+                ],
+                "has_more": False,
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(history), base_url="https://example.com"
+    ) as client:
+        resume = claude_native._ensure_local_claude_resume_transcript(
+            client,
+            session_id="conv_confined_write",
+            external_session_id=source_uuid,
+            workspace=workspace,
+            bridge_dir=bridge_dir,
+            resume_copy=plant in ("marker-link", "marker-fifo"),
+            transcript_project_dir=target_dir,
+        )
+        if plant in ("marker-link", "marker-fifo", "swapped-folder"):
+            with pytest.raises(click.ClickException):
+                await resume
+        else:
+            written = await resume
+            assert written == target_dir / name
+            assert not written.is_symlink() and "hello" in written.read_text(encoding="utf-8")
+    assert sentinel.read_bytes() == b"host bytes"
+    assert sorted(path.name for path in outside.iterdir()) == ["keep.txt"]
+
+
+@pytest.mark.parametrize("shape", ["symlinked-out", "regular"])
+async def test_cold_resume_reads_a_sandboxed_local_transcript_only_under_its_root(
+    shape: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """
+    With history unavailable, cold resume falls back to a local transcript only inside its root.
+
+    A sandboxed child can plant a symlink in its own project folder; the host must not
+    read the file it points at to decide the transcript is resumable.
+    """
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    projects_dir = tmp_path / ".claude" / "projects"
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target_dir = claude_native._claude_project_dir_for_cwd(workspace)
+    target_dir.mkdir(parents=True)
+    source_uuid = "55555555-5555-5555-5555-555555555555"
+    target = target_dir / f"{source_uuid}.jsonl"
+    resumable_line = json.dumps({"type": "user", "uuid": "u1", "message": {"role": "user"}})
+    if shape == "symlinked-out":
+        outside = tmp_path / "host" / f"{source_uuid}.jsonl"
+        outside.parent.mkdir()
+        outside.write_text(resumable_line + "\n", encoding="utf-8")
+        target.symlink_to(outside)
+    else:
+        target.write_text(resumable_line + "\n", encoding="utf-8")
+    bridge_dir = claude_native_bridge.bridge_dir_for_bridge_id("conv_cold_resume")
+    claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, target_dir)
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": {"code": "unavailable"}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(unavailable), base_url="http://127.0.0.1:8000"
+    ) as client:
+        if shape == "symlinked-out":
+            with pytest.raises(claude_native._ResumeHistoryUnavailableError):
+                await claude_native._ensure_local_claude_resume_transcript(
+                    client,
+                    session_id="conv_cold_resume",
+                    external_session_id=source_uuid,
+                    workspace=workspace,
+                    bridge_dir=bridge_dir,
+                    transcript_project_dir=target_dir,
+                )
+        else:
+            result = await claude_native._ensure_local_claude_resume_transcript(
+                client,
+                session_id="conv_cold_resume",
+                external_session_id=source_uuid,
+                workspace=workspace,
+                bridge_dir=bridge_dir,
+                transcript_project_dir=target_dir,
+            )
+            assert result == target

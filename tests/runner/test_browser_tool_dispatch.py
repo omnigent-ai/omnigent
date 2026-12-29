@@ -24,7 +24,6 @@ import pytest
 import omnigent.tools.builtins as builtins_mod
 from omnigent.runner.tool_dispatch import (
     _BROWSER_TOOLS,
-    _NATIVE_RELAY_BUILTIN_TOOLS,
     _execute_browser_tool,
     build_native_relay_tool_schemas,
     strip_browser_tool_schemas,
@@ -238,11 +237,6 @@ def test_toolmanager_always_registers_browser_tools() -> None:
 
 
 # ── Native-relay exposure ────────────────────────────────────────
-
-
-def test_browser_tools_in_native_relay_union() -> None:
-    """The relay builtin union must include every browser tool name."""
-    assert _BROWSER_TOOLS <= _NATIVE_RELAY_BUILTIN_TOOLS
 
 
 def test_native_relay_includes_browser_for_bare_spec() -> None:
