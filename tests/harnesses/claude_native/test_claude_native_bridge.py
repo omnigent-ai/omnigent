@@ -12314,8 +12314,23 @@ def test_a_draft_scrolled_past_its_first_line_is_seen_by_its_end() -> None:
                 ]
             ),
         ),
+        # A titled session keeps its title on the same rule as the scroll count.
+        (
+            "Rebase the branch onto main, rerun the failing suite, and summarise which "
+            "tests still fail with a one-line cause for each.",
+            "\n".join(
+                [
+                    "✻ Worked for 6m 51s · done 10:18 PM",
+                    "─── ↑ 1 more " + "─" * 40 + " fix flaky suite ─",
+                    "  rerun the failing suite, and summarise which tests",
+                    "  still fail with a one-line cause for each.",
+                    "─" * 70,
+                    "  Opus 5.5 │ high │ 38.4k/1M │ ~/project",
+                ]
+            ),
+        ),
     ],
-    ids=["below-queued-messages", "sub-agent-wake-notice"],
+    ids=["below-queued-messages", "sub-agent-wake-notice", "titled-session"],
 )
 def test_a_draft_overflowing_a_narrow_input_box_is_seen_by_its_end(
     content: str, pane: str
@@ -12471,6 +12486,7 @@ def test_is_box_rule_accepts_rules(line: str) -> None:
         "t" * 39 + "… ─",  # no padding space before the text
         " " + "t" * 37 + " ───",  # more glyphs than Claude Code pads a label with
         " a │ b row filling label … ─",  # a vertical glyph inside the label
+        "─── ↑ 6 more " + "─" * 20 + " a │ b ─",  # a frame glyph inside a scrolled title
     ],
 )
 def test_is_box_rule_rejects_non_rules(line: str) -> None:
@@ -12485,6 +12501,7 @@ def test_is_box_rule_rejects_non_rules(line: str) -> None:
         ("  " + "─" * 40, 2),  # a rule typed into a draft, under the glyph
         ("─" * 30 + " my session ─", 0),
         (" Investigate the flaky billing webhook … ─", 0),  # padding, not indent
+        ("─── ↑ 6 more " + "─" * 20 + " my session ─", 0),  # scroll count beside a title
     ],
 )
 def test_box_rule_start_reports_the_rule_column(line: str, start: int) -> None:
