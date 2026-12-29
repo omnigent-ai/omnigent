@@ -5608,7 +5608,8 @@ async def _resume_managed_host(
         ``None`` to read it here, before the lock when another wake is in flight,
         otherwise from the first host read under the lock.
     """
-    # A released lock can still have queued wakes, so locked() misses contention.
+    # Entries include unforced is_online checks, so an overlapping forced wake may need
+    # one extra get_host. A released lock can still have queued wakes; locked() misses them.
     entries = _resume_entries.get(host_id, 0)
     _resume_entries[host_id] = entries + 1
     try:
@@ -5621,19 +5622,19 @@ async def _resume_managed_host(
         elif await asyncio.to_thread(host_store.is_online, host_id):
             return
 
-        def recovered(host: Host) -> bool:
-            # A forced wake's evidence is that the tunnel was gone when it read seen_at. A
-            # newer heartbeat means another wake has since recovered the host; waking it
-            # again would rotate its token and displace that wake's session. A wake that
-            # sets up its own session's workspace or classifier must still run.
+        def recovered(host: Host, launcher: SandboxHostLauncher) -> bool:
+            # A newer heartbeat avoids rotating another wake's token, unless this wake
+            # must prepare its session's workspace or stamp its agent's runner classifier.
             return (
                 force
                 and seen_at is not None
                 and host_is_live(host)
                 and host.updated_at > seen_at
                 and not (
-                    _wake_prepares_workspace(host.sandbox_provider)
-                    and (bool(repos) or agent_name is not None)
+                    (_wake_prepares_workspace(host.sandbox_provider) and bool(repos))
+                    or (
+                        agent_name is not None and launcher.capabilities.classifies_runner_by_agent
+                    )
                 )
             )
 
@@ -5663,7 +5664,7 @@ async def _resume_managed_host(
                 host, launcher, sandbox_id = target
                 if seen_at is None:
                     seen_at = host.updated_at
-                if not recovered(host):
+                if not recovered(host, launcher):
                     await wake(launcher, host, sandbox_id=sandbox_id)
                 return
             # One resume per host across replicas: a wake that loses the claim waits for the
@@ -5681,7 +5682,7 @@ async def _resume_managed_host(
                 fresh_host, fresh_launcher, fresh_sandbox_id = target
                 if seen_at is None:
                     seen_at = fresh_host.updated_at
-                if recovered(fresh_host) or (
+                if recovered(fresh_host, fresh_launcher) or (
                     observed_after is not None
                     and host_is_live(fresh_host)
                     and fresh_host.updated_at > observed_after
@@ -5701,7 +5702,7 @@ async def _resume_managed_host(
                 host, launcher, sandbox_id = target
                 if seen_at is None:
                     seen_at = host.updated_at
-                if recovered(host):
+                if recovered(host, launcher):
                     return
                 if observed_after is None:
                     observed_after = host.updated_at
@@ -5775,7 +5776,7 @@ async def _resume_managed_host(
                 if force:
                     if seen_at is not None:
                         current = await asyncio.to_thread(host_store.get_host, host_id)
-                        if current is not None and recovered(current):
+                        if current is not None and recovered(current, launcher):
                             return
                 elif await asyncio.to_thread(host_store.is_online, host_id):
                     return
@@ -5853,7 +5854,8 @@ def _wake_prepares_workspace(provider: str | None) -> bool:
     """Whether a wake of *provider*'s sandbox sets up the waking session's workspace.
 
     Agent-sandbox recreates its Pod and may lose HOME. Other resumable providers
-    retain their filesystem and do not need workspace prep.
+    retain their filesystem and do not need workspace prep. Runner classification
+    is separate: it depends on the launcher's capability, not the provider.
     """
     return provider == "agent_sandbox"
 

@@ -7,6 +7,7 @@ import shlex
 import sys
 import threading
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, ClassVar
@@ -23,7 +24,7 @@ from omnigent.onboarding.sandboxes.agent_sandbox_warm_pool import (
     WarmPoolHandle,
 )
 from omnigent.onboarding.sandboxes.base import RemoteCommandResult
-from omnigent.onboarding.sandboxes.types import RepoWorkspace
+from omnigent.onboarding.sandboxes.types import RepoWorkspace, SandboxCapabilities
 from omnigent.runtime import session_stream
 from omnigent.server import feature_flags
 from omnigent.server import managed_hosts as managed
@@ -120,6 +121,24 @@ class _RepositoryProvider(_WakeProvider):
             destination.mkdir(parents=True, exist_ok=True)
             (destination / "source").write_text(parts[-2])
         return result
+
+
+class _ClassifyingProvider(_WakeProvider):
+    """Record runner classifiers at the plain Kubernetes start boundary."""
+
+    provider: ClassVar[str] = "kubernetes"
+
+    def __init__(self, hosts: HostStore, running: bool | Exception | None) -> None:
+        super().__init__(hosts, running)
+        self.agent_names: list[str | None] = []
+
+    @property
+    def capabilities(self) -> SandboxCapabilities:
+        return replace(super().capabilities, classifies_runner_by_agent=True)
+
+    def start_host(self, sandbox_id: str, *, agent_name: str | None = None, **kwargs: Any) -> str:
+        self.agent_names.append(agent_name)
+        return super().start_host(sandbox_id, **kwargs)
 
 
 @pytest.fixture
@@ -554,6 +573,7 @@ async def test_incompatible_session_work_is_delivered_after_the_active_resume(
         running=False,
         provider_type=_RepositoryProvider,
     )
+    _age_heartbeat(db_uri, launch.host_id)
     provider._home = str(tmp_path)
     conversations = SqlAlchemyConversationStore(db_uri)
     sessions = [
@@ -691,6 +711,57 @@ class _QueuedWakeLock(asyncio.Lock):
 
 
 @pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
+async def test_overlapping_forced_wakes_stamp_the_second_agents_classifier(
+    db_uri: str, single_flight: bool, resume_features: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A waiting forced wake must stamp its agent's classifier after another agent recovers."""
+    if not single_flight:
+        serve_feature_flags(lambda: FeatureFlags())
+    hosts, provider, deployment, launch = await _launch(
+        db_uri, running=False, provider_type=_ClassifyingProvider
+    )
+    assert isinstance(provider, _ClassifyingProvider)
+    _age_heartbeat(db_uri, launch.host_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    sessions = [
+        conversations.create_conversation(host_id=launch.host_id, workspace=launch.workspace)
+        for _ in range(2)
+    ]
+    lock = _QueuedWakeLock()
+    monkeypatch.setitem(managed._resume_locks, launch.host_id, lock)
+    provider.resume_gate = threading.Event()
+
+    async def wake(index: int, agent_name: str) -> None:
+        # Queue distinct intents at the host lock independently of the outer flight registry.
+        await managed._resume_managed_host(
+            launch.host_id,
+            hosts,
+            deployment,
+            session_id=sessions[index].id,
+            repos=(),
+            force=True,
+            seen_at=None,
+            skip_if_running=False,
+            on_stage=None,
+            agent_name=agent_name,
+            slice_key_enabled=False,
+            launch_state=None,
+        )
+
+    tasks = [asyncio.create_task(wake(0, "first-agent"))]
+    try:
+        assert await asyncio.to_thread(provider.resume_entered.wait, 10)
+        tasks.append(asyncio.create_task(wake(1, "second-agent")))
+        await asyncio.wait_for(lock.queued.wait(), 5)
+    finally:
+        provider.resume_gate.set()
+        await asyncio.gather(*tasks)
+
+    assert provider.agent_names == [None, "first-agent", "second-agent"]
+    assert hosts.is_online(launch.host_id)
+
+
+@pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
 async def test_overlapping_forced_wakes_from_different_sessions_preserve_first_token(
     db_uri: str, single_flight: bool, resume_features: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -825,6 +896,7 @@ async def test_forced_wake_entering_lock_release_gap_preserves_recovered_host(
             serve_feature_flags(lambda: FeatureFlags())
         tasks.append(asyncio.create_task(wake()))
         await asyncio.wait_for(lock.queued.wait(), 5)
+        # Discard the queued wake's signal so the gap entrant must reach acquire itself.
         lock.acquiring.clear()
         tasks.append(asyncio.create_task(wake_in_gap()))
         provider.status_gate.set()
