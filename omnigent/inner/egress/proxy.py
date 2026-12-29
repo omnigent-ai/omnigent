@@ -116,26 +116,18 @@ _CREDENTIAL_INJECTION_FORBIDDEN_METHODS = frozenset({"TRACE", "OPTIONS"})
 _MAX_FORWARDS_METHODS = frozenset({"TRACE", "OPTIONS"})
 
 
-# ``email.policy.HTTP`` has ``utf8=False``, so a non-ASCII value is refolded
-# through the RFC 5322 header parsers on the way out, and some of them (an
-# invalid ``Message-ID``, for one) decode an encoded word into a raw line
-# break. ``utf8=True`` writes values back as sent; _serialize_http_headers
-# then checks the result so no Python release's folding can move a header
-# past the blank line that ends the block.
+# ``utf8=True`` writes non-ASCII values back as sent instead of refolding them
+# through the RFC 5322 header parsers; _serialize_http_headers checks the output.
 _HTTP_HEADER_POLICY = email.policy.HTTP.clone(utf8=True)
 
-# One header field line as forwarded. Values may carry the other control bytes
-# clients send (h11 and requests do), so those pass through; NUL and the bytes
-# that can end a line are refused. Field names may carry the RFC 9110
-# delimiters, which cannot end one either.
+# One forwarded header field line. NUL and bytes that can end a line are refused;
+# other control bytes in values and RFC 9110 delimiters in names pass through.
 _HEADER_FIELD_LINE = re.compile(
     rb"""[!#$%&'*+.^_`|~0-9A-Za-z\-"(),/;<=>?@\[\\\]{}]+:[^\x00\x0a-\x0d\x1c-\x1e]*"""
 )
 
-# Control bytes other than CR and LF that ``str.splitlines`` also breaks at.
-# The parser keeps them inside a value, but serialization can fold the value
-# at them into separate lines that each look like a header field, so the
-# upstream would see fields the proxy never checked.
+# Control bytes other than CR and LF that ``str.splitlines`` also breaks at;
+# serialization can fold a value there into lines that look like header fields.
 _SPLITLINES_ONLY_BREAKS = re.compile(rb"[\x0b\x0c\x1c-\x1e]")
 
 # RFC 9112 §5.2 lets a proxy replace each obs-fold (a line break followed by
@@ -1766,10 +1758,8 @@ class EgressProxy:
             for value in existing:
                 synthetic = self._extract_synthetic(value)
                 if synthetic is None:
-                    # A real/foreign Authorization the client set itself. With
-                    # no placeholder in the request it stays untouched (below).
-                    # Alongside a placeholder it is dropped rather than
-                    # re-serialized: the serializer would emit its decoded form.
+                    # A non-placeholder value the client set: kept when the request
+                    # has no placeholder (below), dropped alongside one (see docstring).
                     foreign += 1
                     continue
                 rules = self._cred_by_synthetic.get(synthetic)

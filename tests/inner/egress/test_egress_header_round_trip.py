@@ -175,10 +175,8 @@ def test_parser_rejects_control_bytes_serialization_would_split_at(proxy, byte: 
 def test_serializer_rejects_a_value_folded_into_extra_lines(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Python 3.12.3 folds a value at \x0b into extra lines that look like header
-    # fields, and the field-line check passes them, so only the one-line-per-header
-    # count refuses this. The stand-in emits that folded output on any interpreter,
-    # since 3.12.11 and 3.12.3 differ in what they fold.
+    # Some 3.12 releases fold at \x0b into lines that pass the field-line check; the
+    # stand-in emits that output on any interpreter, so only the line count refuses it.
     msg = egress_proxy._parse_http_headers(_block(b"Host: example.com"))
     msg.set_raw("X-Fold", "a\x0bContent-Length: 0")
     monkeypatch.setattr(
@@ -271,8 +269,8 @@ def test_serializer_refuses_nul_and_line_breaks_in_a_value(
 
 
 def test_obs_fold_is_joined_with_one_space_and_cannot_add_a_header() -> None:
-    # RFC 9112 §5.2: a proxy may replace each obs-fold with a space. The forged
-    # Authorization line stays inside the value, so the upstream sees one header.
+    # RFC 9112 §5.2: a proxy may replace each obs-fold with a space. The continuation
+    # line stays inside the value, so the upstream sees one header.
     raw = b"Host: example.com\r\nX-Folded: a\r\n b\r\n Authorization: forged\r\n\r\n"
 
     forwarded = egress_proxy.EgressProxy._force_connection_close(raw)
@@ -615,7 +613,7 @@ def test_malformed_block_gets_403_when_a_body_transform_rewrites_it(
 def test_placeholder_for_another_host_gets_403_and_never_reaches_upstream(
     placeholder_proxy, upstream, monkeypatch, transport
 ) -> None:
-    # The cross-host leak guard: a placeholder sent to an unbound host is refused, not forwarded.
+    # A placeholder sent to a host it isn't bound to is refused, not forwarded.
     _allow_destination(placeholder_proxy, monkeypatch)
     headers = _block(
         f"Host: {OTHER_HOST}".encode(), f"Authorization: Bearer {PLACEHOLDER}".encode()
