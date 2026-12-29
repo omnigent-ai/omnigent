@@ -128,7 +128,12 @@ export function TicketPriorityPicker({
   }
   return (
     <span className="flex min-w-0 flex-col items-start gap-1">
-      <Popover open={shown} onOpenChange={setOpen}>
+      <Popover
+        open={shown}
+        onOpenChange={(next) => {
+          if (!next || !write.isPending) setOpen(next);
+        }}
+      >
         <PopoverTrigger asChild>
           <Badge variant="outline" asChild>
             <button
@@ -136,8 +141,12 @@ export function TicketPriorityPicker({
               type="button"
               aria-label={`Priority: ${TICKET_PRIORITY_NAMES[priority]}`}
               aria-keyshortcuts="p"
-              disabled={write.isPending || !active}
-              className="cursor-pointer hover:bg-muted disabled:cursor-default disabled:opacity-50"
+              disabled={!active}
+              aria-disabled={write.isPending || undefined}
+              className={cn(
+                "cursor-pointer hover:bg-muted disabled:cursor-default disabled:opacity-50",
+                write.isPending && "cursor-default opacity-50",
+              )}
             >
               {chip}
             </button>

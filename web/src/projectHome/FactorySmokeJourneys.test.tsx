@@ -2209,7 +2209,7 @@ describe("Ticket priority", () => {
     },
   );
 
-  it("opens with P, selects a row and keeps the saved chip through pending writes and refusals", async () => {
+  it("returns focus after a keyboard pick and keeps the saved chip through pending writes and refusals", async () => {
     const server = serve();
     server.ticket.priority = 2;
     const view = mount(<TicketView />);
@@ -2225,11 +2225,15 @@ describe("Ticket priority", () => {
     server.editGate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    fireEvent.click(screen.getByRole("button", { name: "Priority: High" }));
-    fireEvent.click(await screen.findByRole("option", { name: "Urgent" }));
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Priority: High" })).toBeDisabled(),
-    );
+    const trigger = screen.getByRole("button", { name: "Priority: High" });
+    fireEvent.click(trigger);
+    await screen.findByRole("combobox", { name: "Change priority to…" });
+    await userEvent.keyboard("1");
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(trigger).not.toBeDisabled();
+    expect(trigger).toHaveAttribute("aria-disabled", "true");
+    await userEvent.keyboard("{Enter}");
+    expect(screen.queryByRole("combobox", { name: "Change priority to…" })).toBeNull();
     expect(server.ticket.priority).toBe(2);
     release();
     await screen.findByRole("button", { name: "Priority: Urgent" });
