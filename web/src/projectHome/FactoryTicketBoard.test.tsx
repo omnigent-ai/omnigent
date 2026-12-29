@@ -6732,15 +6732,22 @@ describe("Factory team session panel", () => {
         await waitFor(() => expect(localStorage.getItem(viewStorageKey)).toBe(tab));
         fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
         await screen.findByText("Elsewhere");
-        // Each view that stops being current on the way back; the Board must never pass by.
-        const leftViews: (string | null)[] = [];
-        const noteLeftViews = (records: MutationRecord[]) => {
-          for (const record of records)
-            if (record.oldValue === "page") leftViews.push(record.target.textContent);
+        // Each view drawn as current on the way back, switched to or inserted; never the Board.
+        const shownViews = new Set<string | null>();
+        const current = 'nav[aria-label="Project views"] a[aria-current="page"]';
+        const noteShownViews = (records: MutationRecord[]) => {
+          for (const { target, addedNodes, oldValue } of records) {
+            if (oldValue === "page") shownViews.add(target.textContent);
+            for (const node of [target, ...addedNodes])
+              if (node instanceof Element)
+                for (const link of [node, ...node.querySelectorAll(current)])
+                  if (link.matches(current)) shownViews.add(link.textContent);
+          }
         };
-        const viewChanges = new MutationObserver(noteLeftViews);
+        const viewChanges = new MutationObserver(noteShownViews);
         viewChanges.observe(document.body, {
           subtree: true,
+          childList: true,
           attributeFilter: ["aria-current"],
           attributeOldValue: true,
         });
@@ -6748,9 +6755,9 @@ describe("Factory team session panel", () => {
 
         expect(await screen.findByTestId(content)).toBeVisible();
         expect(currentView()).toBe(view);
-        noteLeftViews(viewChanges.takeRecords());
+        noteShownViews(viewChanges.takeRecords());
         viewChanges.disconnect();
-        expect(leftViews).toEqual([]);
+        expect([...shownViews]).toEqual([view]);
         const ticketSearch = state === "open" ? `&ticket=${TICKET_ID}` : "";
         await waitFor(() =>
           expect(location()).toBe(`/projects/Payments?tab=${tab}${ticketSearch}`),
@@ -6902,6 +6909,27 @@ describe("Factory team session panel", () => {
         await waitFor(() =>
           expect(location()).toBe(`/projects/Payments?tab=home&ticket=${TICKET_ID}`),
         );
+        expect(localStorage.getItem(viewStorageKey)).toBe("home");
+      });
+
+      it("comes back to the remembered Home through a project without Factory", async () => {
+        localStorage.setItem(viewStorageKey, "home");
+        const roster = serveRoster();
+        const ledger = { id: "ledger-project", name: "Ledger", factory_enabled: false };
+        serveViews((method, path) =>
+          path === "/v1/sessions/projects"
+            ? [200, [{ id: PROJECT_ID, name: "Payments" }, ledger]]
+            : roster(method, path),
+        );
+        renderHome(true, undefined, withViews);
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+
+        fireEvent.click(screen.getByRole("link", { name: "Open Ledger" }));
+        await waitFor(() => expect(screen.queryByTestId("factory-ticket-board")).toBeNull());
+        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?tab=home"));
         expect(localStorage.getItem(viewStorageKey)).toBe("home");
       });
     });

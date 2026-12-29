@@ -316,6 +316,8 @@ export function FactoryProjectGate({
   const waitingForViewer = arriving && viewerId === null;
   if (projectId !== null && arrivedProject !== projectId && returnTo === null && !waitingForViewer)
     setArrivedProject(projectId);
+  // A project without Factory ends the visit, so a link back is a new arrival.
+  if (!pending && projectId === null && arrivedProject !== null) setArrivedProject(null);
   const returnSearch = returnTo?.search.toString() ?? null;
   const returnTicket = returnTo?.ticketId ?? null;
   useLayoutEffect(() => {
