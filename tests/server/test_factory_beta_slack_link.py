@@ -957,8 +957,8 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
     assert shared.status_code == 200, shared.text
     task_path = f"/v1/scheduled-tasks/{automation.id}"
     assert (await client.get(task_path, headers=headers(BOB))).status_code == 200
-    # A collaborator's request carries no account generation for the owner, so a rule
-    # watcher must still read as managed for them, and stay theirs to view only.
+    # A rule's watcher reads as managed, and like a Slack link's it stays out of a
+    # collaborator's inherited reads.
     rule_id = uuid.uuid4().hex
     header = {"source": "jira", "factoryTarget": {"projectId": project, "ruleId": rule_id}}
     with app.state.factory_owner_scope(ALICE):
@@ -982,13 +982,12 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
     watcher_path = f"/v1/scheduled-tasks/{watcher.id}"
     shared_list = {"project_id": project}
     owner_detail = (await client.get(watcher_path)).json()["managed_by"]
-    reader_detail = (await client.get(watcher_path, headers=headers(BOB))).json()["managed_by"]
+    assert owner_detail is not None and owner_detail["connection_id"] == rule_id
+    assert (await client.get(watcher_path, headers=headers(BOB))).status_code == 404
     reader_list = (
         await client.get("/v1/scheduled-tasks/shared", params=shared_list, headers=headers(BOB))
     ).json()["scheduled_tasks"]
-    [reader_row] = [item["managed_by"] for item in reader_list if item["id"] == watcher.id]
-    assert owner_detail is not None and owner_detail["connection_id"] == rule_id
-    assert reader_detail == reader_row == owner_detail
+    assert watcher.id not in [item["id"] for item in reader_list]
     for state in ("active", "paused"):
         if state == "paused":
             paused = await client.post(f"{_links(project)}/{binding['id']}/pause")
@@ -1603,28 +1602,22 @@ async def test_unknown_binding_never_authorizes_task_retirement(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["github", "jira"])
-async def test_only_a_github_rule_watcher_is_skipped_without_a_pause(
-    make: Any, provider: str
+@pytest.mark.parametrize(("provider", "name"), [("github", "GitHub"), ("jira", "Jira")])
+async def test_a_rule_watcher_is_skipped_unpaused_before_any_beta_read(
+    make: Any, provider: str, name: str
 ) -> None:
-    """A newer server's GitHub rule watcher, also shaped as a Slack manager's, is skipped, not
-    paused, after the same link read. Another provider's header still reads as a Slack manager
-    whose link is missing."""
+    """No rule watcher runs on this server: its fire is skipped and the watcher stays active."""
     app, _client, project, _binding, task = await _manager(make)
     tasks = app.state.scheduled_task_store
-    rule = uuid.uuid4().hex
-    target = {"projectId": project, "bindingId": rule, "ruleId": rule}
-    header = {"source": "slack", "provider": provider, "factoryTarget": target}
+    header = {"source": provider, "factoryTarget": {"projectId": project, "ruleId": task.id}}
     prompt = f"<!-- omnigent-trigger v1 {json.dumps(header, separators=(',', ':'))} -->\nWatch"
     task = tasks.update(task.id, prompt=prompt)
-    # Factory is on, and no Slack link has the rule's id.
     with recorded_statements(engines=[sa.Engine]) as statements:
         delivered, run = await _fire(app, task)
     assert delivered == [] and run.status == "skipped"
-    github = provider == "github"
-    assert tasks.get(task.id).state == ("active" if github else "paused")
-    # Both read the link the header names before the skip or the pause.
-    assert any(table.startswith("beta_factory_") for table in _factory_tables(statements))
+    assert run.error == f"This server doesn't run {name} rule watchers yet; this run was skipped."
+    assert tasks.get(task.id).state == "active"
+    assert not any(table.startswith("beta_factory_") for table in _factory_tables(statements))
 
 
 @pytest.mark.asyncio

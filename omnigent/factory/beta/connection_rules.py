@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -19,8 +20,12 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     require_decoded_limit,
 )
-from omnigent.factory.connectors.types import RuleProvider
-from omnigent.factory.managed_tasks import RULE_PROVIDERS
+from omnigent.factory.connectors.types import (
+    SOURCE_SCOPED_ITEM_IDS,
+    RuleProvider,
+    SourceOccurrence,
+)
+from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS
 from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
@@ -103,6 +108,43 @@ def source_scope_key(provider: str, source_scope: dict[str, Any]) -> str | None:
     ):
         return f"{provider}:{source_id}"
     return None
+
+
+def parse_first_line(rule: ConnectionRule, line: str) -> SourceOccurrence | None:
+    """The occurrence a forward's first line names, or None when it isn't one of *rule*'s.
+
+    The URL is built from the rule, never taken from the line, whose text is untrusted.
+    """
+    provider = PROVIDERS[rule.provider]
+    definition, name_field = provider.first_line, provider.source_name
+    source = rule.source_scope.get(name_field) if name_field is not None else None
+    if definition is None or not isinstance(source, str):
+        return None
+    match = re.fullmatch(
+        f"{re.escape(provider.name)} ({definition.source_pattern})"
+        f"{re.escape(definition.separator)}([1-9][0-9]{{0,9}}) ([a-z_]{{1,64}}) (\\S{{1,2048}})",
+        line,
+    )
+    if match is None or match[1].casefold() != source.casefold() or match[3] not in rule.events:
+        return None
+    number = match[2]
+    item = f"{source}{definition.separator}{number}"
+    url = definition.url(rule.source_scope, item, number)
+    if url is None or match[4].casefold() != url.casefold():
+        return None
+    item_id = number if rule.provider in SOURCE_SCOPED_ITEM_IDS else item
+    source_id = rule.source_scope[SOURCE_ID_FIELDS[rule.provider]]
+    return SourceOccurrence(
+        rule.provider,
+        rule.provider_instance,
+        str(source_id),
+        item_id,
+        item_id,
+        match[3],
+        None,
+        "",
+        url,
+    )
 
 
 def _within_depth(value: Any, depth: int = RULE_MAX_DEPTH) -> bool:

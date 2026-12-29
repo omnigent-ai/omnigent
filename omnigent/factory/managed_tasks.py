@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from omnigent.factory.connectors.jira import browse_url
 from omnigent.factory.ticket_store import parse_id
 
 MAX_MANAGED_LOOKUPS = 500
@@ -21,6 +22,18 @@ _HEADER = re.compile(r"<!-- omnigent-trigger v1 ([^\n]*) -->\n")
 # A manager's header is under 500 characters; a longer one is never decoded.
 _MAX_HEADER_CHARS = 4096
 WatcherKind = Literal["slack_binding", "connection_rule"]
+
+
+@dataclass(frozen=True)
+class FirstLine:
+    """How a rule watcher's forward opens: "<name> <source><separator><number> <event> <url>"."""
+
+    #: Joins the source's readable name and the item's number, as "#" in "owner/repo#12".
+    separator: str
+    #: The readable source name's pattern, which a rule's save checks too.
+    source_pattern: str
+    #: The item's URL from the rule's stored scope, the item reference and its number.
+    url: Callable[[Mapping[str, Any], str, str], str | None]
 
 
 @dataclass(frozen=True)
@@ -47,6 +60,16 @@ class ConnectionProvider:
     repairable: bool = False
     #: Whether its replies can post as the Omnigent bot instead of the Lead's account.
     bot_sender: bool = False
+    #: The source_scope field holding the source's readable name, for prompts and first lines.
+    source_name: str | None = None
+    #: How its watcher's forwards open, or None without a rule watcher.
+    first_line: FirstLine | None = None
+    #: How its watcher picks the Owner's account, as personal automations do.
+    account_instructions: str = ""
+    #: What its watcher reads for each event it handles, keyed by CAPABILITIES' event names.
+    poll_instructions: Mapping[str, str] = field(default_factory=dict, hash=False)
+    #: Whether its rules may be saved and started.
+    live: bool = False
 
     def owner(self, payload: Mapping[str, Any]) -> str | None:
         """The account a document's watcher runs as, or None when it isn't a string."""
@@ -56,7 +79,7 @@ class ConnectionProvider:
         return value if isinstance(value, str) else None
 
 
-def _rule(source: str, name: str) -> ConnectionProvider:
+def _rule(source: str, name: str, source_name: str, **details: Any) -> ConnectionProvider:
     return ConnectionProvider(
         source,
         name,
@@ -66,7 +89,36 @@ def _rule(source: str, name: str) -> ConnectionProvider:
         "manager_task_id",
         ("account_ref", "principal_user_id"),
         None,
+        source_name=source_name,
+        **details,
     )
+
+
+#: triggerTemplates.ts's GITHUB_ACCOUNT_INSTRUCTIONS, which personal GitHub automations follow.
+GITHUB_ACCOUNT_INSTRUCTIONS = (
+    "Before using GitHub.com, verify which authenticated account can access the target "
+    "repository. Prefer your GitHub tools when they have the required access. With the GitHub "
+    "CLI, inspect gh auth status --hostname github.com and use a read-only repository lookup "
+    "to verify access. If the active account is wrong, choose an already authenticated "
+    "account authorized for that repository and scope its token to each gh command with "
+    "GH_TOKEN, obtained from gh auth token --hostname github.com --user <account> without "
+    "printing or recording it. Do not use gh auth switch: changing shared CLI state can "
+    "disrupt other sessions. Keep the verified account for reads and writes; do not treat an "
+    "access failure as no matches. If no configured account has access, report the blocker "
+    "without attempting to grant access."
+)
+_GITHUB = FirstLine(
+    "#",
+    r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}",
+    lambda scope, _item, number: f"https://github.com/{scope['repository']}/issues/{number}",
+)
+_JIRA = FirstLine(
+    "-",
+    r"[A-Z][A-Z0-9_]{1,9}",
+    lambda scope, item, _number: (
+        browse_url(scope["site_url"], item) if isinstance(scope.get("site_url"), str) else None
+    ),
+)
 
 
 #: Every provider, keyed by source. Rule providers stay in the order responses list them.
@@ -85,10 +137,36 @@ PROVIDERS = {
             repairable=True,
             bot_sender=True,
         ),
-        _rule("jira", "Jira"),
-        _rule("linear", "Linear"),
-        _rule("github", "GitHub"),
-        _rule("pagerduty", "PagerDuty"),
+        _rule(
+            "jira",
+            "Jira",
+            "project",
+            first_line=_JIRA,
+            poll_instructions={
+                "issue_created": (
+                    "List the issues created in Jira project {source} since your check time, "
+                    "oldest first, reading every result page. In JQL, give that time as a "
+                    'minute offset such as created >= "-95m", rounded up, never as days, '
+                    "hours or a date."
+                )
+            },
+        ),
+        _rule("linear", "Linear", "team"),
+        _rule(
+            "github",
+            "GitHub",
+            "repository",
+            first_line=_GITHUB,
+            account_instructions=GITHUB_ACCOUNT_INSTRUCTIONS,
+            poll_instructions={
+                "issue_opened": (
+                    "List the issues opened in {source} since your check time, oldest first, "
+                    "reading every result page. Pull requests are not issues: leave them out."
+                )
+            },
+            live=True,
+        ),
+        _rule("pagerduty", "PagerDuty", "service"),
     )
 }
 SLACK = PROVIDERS["slack"]
@@ -104,7 +182,7 @@ class WatcherTarget:
     project_id: str
     connection_id: str
     kind: WatcherKind
-    # The header's provider when it fits the kind; not part of the document's key.
+    # The header's provider; not part of the document's key.
     provider: str | None = field(default=None, compare=False)
 
 
@@ -127,26 +205,18 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
         return None
     if not isinstance(config, dict) or not isinstance(target := config.get("factoryTarget"), dict):
         return None
-    source = config.get("source")
-    project = target.get("projectId")
+    source, project = config.get("source"), target.get("projectId")
     binding, rule = target.get("bindingId"), target.get("ruleId")
-    github_rule = config.get("provider") == "github"
-    if binding is not None and not github_rule:
-        if source != "slack":
-            return None
-        connection, kind = binding, "slack_binding"
-    else:
-        # A GitHub rule's header also names a binding for older servers, and then its provider.
-        connection, kind = rule, "connection_rule"
-        source = "github" if github_rule else source
+    # A Slack link's header names its binding, and a rule's names the rule.
+    connection, kind = (rule, "connection_rule") if binding is None else (binding, "slack_binding")
+    provider = PROVIDERS.get(source) if isinstance(source, str) else None
+    if provider is None or provider.kind != kind:
+        return None
     if not isinstance(project, str) or not isinstance(connection, str):
         return None
     if parse_id(project) != project or parse_id(connection) != connection:
         return None
-    # A header's provider counts only for that provider's kind of watcher.
-    known = PROVIDERS.get(source) if isinstance(source, str) else None
-    provider = source if known is not None and known.kind == kind else None
-    return WatcherTarget(project, connection, kind, provider)
+    return WatcherTarget(project, connection, kind, provider.source)
 
 
 def watcher_header(config: Mapping[str, Any]) -> str:
@@ -177,6 +247,15 @@ def target_provider(target: WatcherTarget) -> ConnectionProvider:
     if provider is None:
         raise ValueError(f"A {target.kind} target names its provider")
     return provider
+
+
+def first_line_text(
+    provider: ConnectionProvider, source: str, number: str, event: str, url: str
+) -> str:
+    """A forward's first line, which the prompt also writes with placeholders."""
+    if provider.first_line is None:
+        raise ValueError(f"{provider.name} has no rule watcher")
+    return f"{provider.name} {source}{provider.first_line.separator}{number} {event} {url}"
 
 
 def connection_label(provider: ConnectionProvider) -> str:

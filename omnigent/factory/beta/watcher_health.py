@@ -141,6 +141,55 @@ def watcher_session_usable(
     )
 
 
+def observed_watcher_health(
+    provider: ConnectionProvider,
+    payload: dict[str, Any],
+    task: ScheduledTask | None,
+    *,
+    target: WatcherTarget,
+    session: Callable[[str], Conversation | None],
+    session_grants: Callable[
+        [Conversation], tuple[Sequence[SessionPermission], str | None] | None
+    ],
+    session_problem: Callable[[ScheduledTask, Conversation], tuple[str, str] | None],
+    task_has_grants: Callable[[str], bool],
+    lead_started: Callable[[], bool],
+    canonical: Mapping[str, Any] | None = None,
+    expected_agent: str | None = None,
+    can_manage: bool = False,
+) -> WatcherHealth:
+    """Read an owned watcher's task grants, then its session and continued-session check,
+    then judge it. Another account's task reads nothing more: its ownership decides."""
+    source: Conversation | None = None
+    shared = usable = False
+    if task is not None and watcher_owned(provider, payload, task):
+        owned: ScheduledTask = task
+        shared = task_has_grants(owned.id)
+        source = session(owned.session_id) if owned.session_id else None
+        if source is not None:
+            current: Conversation = source
+            usable = watcher_session_usable(
+                owned,
+                current,
+                target=f"{target.project_id}:{target.connection_id}",
+                grants=lambda: session_grants(current),
+                problem=lambda: session_problem(owned, current),
+            )
+    return watcher_health(
+        provider,
+        payload,
+        task,
+        source,
+        target=target,
+        lead_started=lead_started,
+        task_has_grants=shared,
+        session_usable=usable,
+        canonical=canonical,
+        expected_agent=expected_agent,
+        can_manage=can_manage,
+    )
+
+
 def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
     return f"The {provider.name} manager's sandbox didn't start: {reason}. {START_RETRY_ADVICE}"
 

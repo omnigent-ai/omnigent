@@ -196,12 +196,13 @@ async def prepare_private_manager_session(
     deps: FireDeps, task: ScheduledTask, project: Project
 ) -> Conversation:
     """Prepare an owner-only continuation for trusted Factory wiring, ignoring public defaults."""
-    from omnigent.factory.slack_trigger import ManagerHostUnavailableError, factory_target
+    from omnigent.factory.managed_tasks import watcher_target
+    from omnigent.factory.slack_trigger import ManagerHostUnavailableError
     from omnigent.server.scheduled import fire as _fire
 
-    target = factory_target(task.prompt)
-    if target is None or target[0] != project.id or task.session_mode != "continue":
-        raise OmnigentError("A Slack manager continuation is required", code=ErrorCode.CONFLICT)
+    target = watcher_target(task.prompt)
+    if target is None or target.project_id != project.id or task.session_mode != "continue":
+        raise OmnigentError("A watcher continuation is required", code=ErrorCode.CONFLICT)
     if task.execution_target == "connected_host" and task.host_id is None:
         raise OmnigentError("Start the Lead, then Repair the manager", code=ErrorCode.CONFLICT)
     try:

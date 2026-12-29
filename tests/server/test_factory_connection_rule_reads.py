@@ -23,7 +23,6 @@ from omnigent.factory.beta.connection_rule_reads import batch_session_permission
 from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
-from omnigent.factory.beta.slack_manager import _usable_manager_session
 from omnigent.factory.beta.store import (
     BetaRevisionConflictError,
     BetaStoreError,
@@ -803,7 +802,14 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
             hosts_by_id=host_store.get_hosts({conv.host_id}) if host_store else {},
         )
     )
-    expected = _usable_manager_session(factory, task, source=source)
+    # Slack's inputs: per-session reads through the factory's own store and check.
+    expected = source is not None and watcher_session_usable(
+        task,
+        source,
+        target="",
+        grants=lambda: store.list_direct_for_session(conv.id, limit=2) if store else None,
+        problem=lambda: factory.slack_manager_session_problem(task, source),
+    )
     actual = watcher_session_usable(
         task, source, target="", grants=lambda: grants, problem=lambda: problem
     )

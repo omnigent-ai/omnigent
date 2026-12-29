@@ -27,9 +27,8 @@ from omnigent.factory.beta.slack_manager import manager_lead_started
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.beta.watcher_health import (
     WatcherHealth,
-    watcher_health,
+    observed_watcher_health,
     watcher_session_label_keys,
-    watcher_session_usable,
 )
 from omnigent.factory.connectors.types import RuleProvider
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
@@ -63,12 +62,9 @@ def batch_session_permissions(
 
 def source_label(rule: ConnectionRule) -> str:
     """A display name for the rule's source that never shows account data."""
-    label = rule.scope_key
-    for key in ("label", "name", "project", "repository", "team", "service"):
-        value = rule.source_scope.get(key)
-        if isinstance(value, str) and value:
-            label = value
-            break
+    name_field = PROVIDERS[rule.provider].source_name
+    value = rule.source_scope.get(name_field) if name_field is not None else None
+    label = value if isinstance(value, str) and value else rule.scope_key
     if (
         "@" in label
         or "://" in label
@@ -161,41 +157,31 @@ def _views(
     result = []
     for rule in rules:
         task = tasks.get(rule.manager_task_id) if rule.manager_task_id else None
-        session = sessions.get(task.session_id) if task is not None and task.session_id else None
-        usable = False
-        if task is not None and session is not None:
-            # Defaults bind this rule's task and session; each callable runs within the call.
-            usable = watcher_session_usable(
-                task,
-                session,
-                target=f"{rule.project_id}:{rule.id}",
-                grants=lambda session=session: (
-                    (grants.get(session.id, []), None)
-                    if batched
-                    else permissions.list_direct_for_session(session.id, limit=2)
-                    if permissions is not None
-                    else None
-                ),
-                # For the SQL store, the exact direct owner grant is the owner access check.
-                problem=lambda task=task, session=session: check_continued_session(
-                    task,
-                    session,
-                    permission_store=None if batched else permissions,
-                    host_store=None,
-                    agents_by_id=agents,
-                    hosts_by_id=hosts,
-                ),
-            )
-        health = watcher_health(
+        health = observed_watcher_health(
             PROVIDERS[rule.provider],
             # Shallow: an unknown key may nest deeper than asdict can recurse.
             {**rule.extra, **vars(rule), "account_ref": vars(rule.account_ref)},
             task,
-            session,
             target=WatcherTarget(rule.project_id, rule.id, "connection_rule"),
+            session=sessions.get,
+            session_grants=lambda session: (
+                (grants.get(session.id, []), None)
+                if batched
+                else permissions.list_direct_for_session(session.id, limit=2)
+                if permissions is not None
+                else None
+            ),
+            # For the SQL store, the exact direct owner grant is the owner access check.
+            session_problem=lambda task, session: check_continued_session(
+                task,
+                session,
+                permission_store=None if batched else permissions,
+                host_store=None,
+                agents_by_id=agents,
+                hosts_by_id=hosts,
+            ),
+            task_has_grants=shared_tasks.__contains__,
             lead_started=lambda: lead_started,
-            task_has_grants=task is not None and task.id in shared_tasks,
-            session_usable=usable,
             expected_agent=project_agent,
             can_manage=can_manage,
         )
