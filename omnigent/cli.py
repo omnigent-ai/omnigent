@@ -138,6 +138,7 @@ from omnigent.util.uuid import normalize_uuid
 
 if TYPE_CHECKING:
     import httpx
+    from packaging.version import Version
 
     from omnigent.db.utils import SchemaOptions, SchemaPolicy
     from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
@@ -4127,6 +4128,7 @@ def _build_host_daemon_env(
         _RUNNER_ENV_ALLOWLIST_PREFIXES,
         RUNNER_ENV_PASSTHROUGH_ENV_VAR,
     )
+    from omnigent.host.extension import HOST_EXTENSION_ENV_VAR
     from omnigent.host.identity import (
         HOST_ID_ENV_VAR,
         HOST_NAME_ENV_VAR,
@@ -4171,6 +4173,7 @@ def _build_host_daemon_env(
             or key in local_server_env_vars
             or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_EXTENSION_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
@@ -4186,6 +4189,7 @@ def _build_host_daemon_env(
             if key in _RUNNER_ENV_ALLOWLIST
             or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_EXTENSION_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
@@ -9724,6 +9728,47 @@ def _reject_project_on_resume(project: str | None, *, resuming: bool) -> None:
 _PROJECT_AWARE_CREATE_MIN_SERVER = "0.22.0"
 
 
+def _parsed_server_version(reported: object) -> Version | None:
+    """
+    Parse a server-reported version string.
+
+    :param reported: The reported value, e.g. ``"0.22.0"``, ``"source"`` or ``None``.
+    :returns: The parsed version, or ``None`` when it isn't a valid version string.
+    """
+    from packaging.version import Version
+
+    if not isinstance(reported, str):
+        return None
+    try:
+        return Version(reported)
+    # ``InvalidVersion`` is a ``ValueError``; an oversized number raises a plain one.
+    except ValueError:
+        return None
+
+
+async def _server_info_version(client: httpx.AsyncClient) -> tuple[object, Version | None]:
+    """
+    Read ``server_version`` from ``GET /v1/info``, best effort.
+
+    :param client: Authenticated client pointed at the Omnigent server.
+    :returns: The reported value and its parsed version; ``(None, None)`` when
+        the request fails or the field is missing, and a ``None`` version when
+        the value isn't a valid version string.
+    """
+    import httpx
+
+    from omnigent.util.http_retry import wait_out_rate_limits
+
+    try:
+        resp = await wait_out_rate_limits(lambda: client.get("/v1/info"))
+        resp.raise_for_status()
+        payload = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return None, None
+    reported = payload.get("server_version") if isinstance(payload, dict) else None
+    return reported, _parsed_server_version(reported)
+
+
 async def _require_project_aware_session_create(client: httpx.AsyncClient) -> None:
     """
     Refuse ``--project`` before any write when the server can't file new sessions.
@@ -9733,16 +9778,17 @@ async def _require_project_aware_session_create(client: httpx.AsyncClient) -> No
         :data:`_PROJECT_AWARE_CREATE_MIN_SERVER` or reports no usable version.
     :raises httpx.HTTPError: When the version can't be fetched.
     """
-    from packaging.version import InvalidVersion, Version
+    from packaging.version import Version
 
-    resp = await client.get("/api/version")
-    resp.raise_for_status()
-    payload = resp.json()
-    reported = payload.get("version") if isinstance(payload, dict) else None
-    try:
-        server_version = Version(reported) if isinstance(reported, str) else None
-    except InvalidVersion:
-        server_version = None
+    # Managed servers answer ``/api/version`` with ``"source"`` but report the
+    # real version in ``/v1/info``; ``/api/version`` covers servers without it.
+    reported, server_version = await _server_info_version(client)
+    if server_version is None:
+        resp = await client.get("/api/version")
+        resp.raise_for_status()
+        payload = resp.json()
+        reported = payload.get("version") if isinstance(payload, dict) else None
+        server_version = _parsed_server_version(reported)
     if server_version is None:
         raise click.ClickException(
             "--project needs an Omnigent server that reports its version; "

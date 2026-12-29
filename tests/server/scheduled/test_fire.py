@@ -93,6 +93,7 @@ from omnigent.stores.conversation_store import (
     muted_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store import SessionPolicyNameConflict
@@ -622,6 +623,18 @@ class FakeHostStore:
     def get_host(self, host_id: str) -> _FakeHost | None:
         self.reads += 1
         return self.hosts.get(host_id)
+
+    def owner_may_have_online_host(
+        self, owner_id: str, *, user_hosts_only: bool = False, ttl_s: int | None = None
+    ) -> bool:
+        self.reads += 1
+        return any(
+            (host.user_id or RESERVED_USER_LOCAL) == owner_id
+            and not (user_hosts_only and host.sandbox_provider is not None)
+            and host_is_live(host, ttl_s=ttl_s)
+            for host in self.hosts.values()
+            if host is not None
+        )
 
     def list_hosts(self, owner: str) -> list[_FakeHost]:
         # Mirrors the real store: most-recently-active first. Insertion order in
@@ -1590,6 +1603,8 @@ async def test_fresh_factory_run_permission_mode(
         enabled_for=lambda owner: kind != "off",
         project_active=Mock(return_value=True),
         project=Mock(return_value=project),
+        beta_ready=lambda: True,
+        beta=SimpleNamespace(get_doc_after_gate=lambda *args: None),
         slack_manager_preflight=lambda *args, **kwargs: None,
         slack_manager_clear_checkpoint=None,
         slack_manager_first_start=None,
@@ -2261,38 +2276,70 @@ async def test_unset_host_resolves_owner_online_host_and_runs() -> None:
     assert store._rows["task_1"].host_id is None
 
 
+# A repeating task's scheduled run is skipped while its host is offline; a one-time
+# task's, or a Run now request's, has no later slot and still fails.
+_OFFLINE_HOST_OUTCOMES = pytest.mark.parametrize(
+    ("rrule", "run_now", "status"),
+    [
+        ("FREQ=HOURLY", False, "skipped"),
+        ("FREQ=HOURLY;COUNT=1", False, "failed"),
+        ("FREQ=HOURLY", True, "failed"),
+    ],
+    ids=["repeating", "one_time", "run_now"],
+)
+
+
+async def _fire_legacy(deps: FireDeps, *, run_now: bool, launch_dispatch: Any = None) -> None:
+    """Fire task_1 once on the legacy path, as its schedule or a Run now request would."""
+    if run_now:
+        await build_run_now(deps, launch_dispatch=launch_dispatch)(0, "task_1")
+    else:
+        await build_on_fire(deps, launch_dispatch=launch_dispatch)(0, "task_1")
+    await _drain()
+
+
 @pytest.mark.asyncio
-async def test_unset_host_no_online_host_records_failed() -> None:
-    """An unset host_id with no live host is an honest failure, not a no-op: it
-    records a failed run with the no_online_host code and creates no session."""
+@_OFFLINE_HOST_OUTCOMES
+async def test_unset_host_with_no_online_host_records_no_session(
+    rrule: str, run_now: bool, status: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unset host_id with no live host records the no_online_host run, not a no-op,
+    and creates no session."""
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(
-        rows={"task_1": _task(user_id="alice@example.com", host_id=None, workspace=None)}
+        rows={
+            "task_1": _task(user_id="alice@example.com", host_id=None, workspace=None, rrule=rrule)
+        }
     )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
         launched.append(conv)
 
-    on_fire = build_on_fire(
-        _deps(
-            store,
-            conversation_store=conv_store,
-            # Owner has a host, but it is offline (not in the registry).
-            host_store=FakeHostStore({"host_9": _FakeHost("host_9", "alice@example.com")}),
-            host_registry=FakeHostRegistry(online=set()),
-        ),
-        launch_dispatch=_launch,
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        # Owner has a host, but it is offline (not in the registry).
+        host_store=FakeHostStore({"host_9": _FakeHost("host_9", "alice@example.com")}),
+        host_registry=FakeHostRegistry(online=set()),
     )
-    await on_fire(0, "task_1")
-    await _drain()
+    with caplog.at_level(logging.INFO, logger=fire_mod._logger.name):
+        await _fire_legacy(deps, run_now=run_now, launch_dispatch=_launch)
 
     assert launched == []
     assert conv_store.created == []
-    assert len(store.runs) == 1
-    assert store.runs[0]["status"] == "failed"
-    assert store.runs[0]["error_code"] == "no_online_host"
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [
+        (status, "no_online_host")
+    ]
     assert store.runs[0]["conversation_id"] is None
+    if status == "skipped":
+        assert store.runs[0]["error"] == "No host was online, so this run was skipped."
+        # One INFO line and no warning: nothing is wrong with the automation.
+        assert all(
+            record.levelno == logging.INFO
+            for record in caplog.records
+            if record.name == fire_mod._logger.name
+        )
 
 
 @pytest.mark.asyncio
@@ -2603,25 +2650,63 @@ async def test_no_host_registry_records_failed_without_session() -> None:
 
 
 @pytest.mark.asyncio
-async def test_offline_connected_host_records_failed_without_session() -> None:
-    conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(user_id="alice@example.com")})
-
-    on_fire = build_on_fire(
-        _deps(
-            store,
-            conversation_store=conv_store,
-            host_store=FakeHostStore({"host_1": _FakeHost("host_1", "alice@example.com")}),
-            host_registry=FakeHostRegistry(online=set()),
-        )
+@pytest.mark.parametrize(
+    ("refusal", "status"),
+    [
+        ("host_not_found", "failed"),
+        ("host_not_owned", "failed"),
+        # An existing sandbox is never used, so it counts as no host at all.
+        ("existing_sandbox", "skipped"),
+    ],
+)
+async def test_unset_host_is_called_offline_only_when_no_usable_host_is_connected(
+    refusal: str, status: str
+) -> None:
+    """A connected host the owner can't use is a fault to show, not an offline host."""
+    owner = "alice@example.com" if refusal == "host_not_owned" else None
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(user_id=owner, host_id=None, workspace=None)}
     )
-    await on_fire(0, "task_1")
-    await _drain()
+    registry = FakeHostRegistry(online={"host_x"})
+    rows = {
+        "host_not_found": {},
+        "host_not_owned": {"host_x": _FakeHost("host_x", "bob@example.com")},
+        "existing_sandbox": {"host_x": _FakeHost("host_x", None, sandbox_provider="modal")},
+    }[refusal]
+    deps = _deps(store, host_store=FakeHostStore(rows), host_registry=registry)
+    if owner is not None:
+        # The connection says it's the owner's host; its row says otherwise.
+        registry.hosts = {"host_x": _FakeHost("host_x", owner)}
+
+    await _fire_legacy(deps, run_now=False)
+
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [
+        (status, "no_online_host")
+    ]
+
+
+@pytest.mark.asyncio
+@_OFFLINE_HOST_OUTCOMES
+# Without a workspace, resolving the host's home finds it offline; with one, the preflight.
+@pytest.mark.parametrize("workspace", ["/repo", None], ids=["workspace", "home_workspace"])
+async def test_offline_connected_host_records_no_session(
+    rrule: str, run_now: bool, status: str, workspace: str | None
+) -> None:
+    conv_store = FakeConversationStore()
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(user_id="alice@example.com", rrule=rrule, workspace=workspace)}
+    )
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_store=FakeHostStore({"host_1": _FakeHost("host_1", "alice@example.com")}),
+        host_registry=FakeHostRegistry(online=set()),
+    )
+    await _fire_legacy(deps, run_now=run_now)
 
     assert conv_store.created == []
-    assert len(store.runs) == 1
-    assert store.runs[0]["status"] == "failed"
-    assert store.runs[0]["error_code"] == "host_offline"
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [(status, "host_offline")]
     assert store.runs[0]["conversation_id"] is None
 
 

@@ -89,6 +89,7 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
 from tests._helpers.native_bridge import isolated_subprocess_bridge_root, write_dead_owner_marker
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
+from tests.budgets import budget
 
 
 @pytest.fixture(autouse=True)
@@ -1044,8 +1045,6 @@ def test_bridge_writers_preserve_concurrent_identity_and_model_updates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, updated_file: str
 ) -> None:
     """A delayed writer must not replace another writer's newer bridge metadata."""
-    from tests.budgets import budget
-
     bridge_dir = prepare_bridge_dir("conv_old", workspace=tmp_path)
     record_hook_event(
         bridge_dir,
@@ -19518,8 +19517,8 @@ async def test_relay_approval_outlives_execution_and_http_timeouts(
     """The real HTTP relay stays pending until its own approval is answered."""
     from omnigent.runner import pending_approvals
 
-    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.15)
-    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", 0.25)
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", budget(0.15))
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", budget(0.25))
     monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_HEARTBEAT_S", 0.02, raising=False)
     bridge_dir = prepare_bridge_dir("conv_approval_timeout", workspace=tmp_path)
     waiting, finished = asyncio.Event(), asyncio.Event()
@@ -19557,7 +19556,7 @@ async def test_relay_approval_outlives_execution_and_http_timeouts(
     try:
         await asyncio.wait_for(waiting.wait(), 2)
         with pytest.raises(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(call), 0.4)
+            await asyncio.wait_for(asyncio.shield(call), budget(0.4))
         assert effects == []
         assert pending_approvals.has_pending("conv_approval_timeout")
         assert pending_approvals.resolve("elicit_relay_timeout", approved)

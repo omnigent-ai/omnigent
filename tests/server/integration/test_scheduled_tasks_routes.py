@@ -515,7 +515,7 @@ async def test_a_full_host_refuses_another_pin_while_rotation_moves_tasks(
                 "list_owner_page",
                 "list_running_runs_for_tasks",
                 "update_run",
-                "list_latest_run_status_for_tasks",
+                "list_latest_runs_for_tasks",
             },
         ),
         (
@@ -525,7 +525,7 @@ async def test_a_full_host_refuses_another_pin_while_rotation_moves_tasks(
                 "get",
                 "list_running_runs_for_tasks",
                 "update_run",
-                "list_latest_run_status_for_tasks",
+                "list_latest_runs_for_tasks",
             },
         ),
         ("GET", "/{id}/runs", {"get", "list_runs", "update_run", "get_session_activity"}),
@@ -533,7 +533,7 @@ async def test_a_full_host_refuses_another_pin_while_rotation_moves_tasks(
         ("GET", "/inbox", {"list_inbox_failures"}),
         ("GET", "/{id}/run-stats", {"get", "list_run_statuses"}),
         ("GET", "/{id}/run-pull-requests", {"get", "list_runs"}),
-        ("PATCH", "/{id}", {"get", "update", "list_latest_run_status_for_tasks"}),
+        ("PATCH", "/{id}", {"get", "update", "list_latest_runs_for_tasks"}),
         ("DELETE", "/{id}", {"get", "delete"}),
         ("POST", "", {"create"}),
     ],
@@ -580,7 +580,7 @@ async def test_route_store_calls_leave_the_event_loop(
         "list_runs",
         "update_run",
         "list_running_runs_for_tasks",
-        "list_latest_run_status_for_tasks",
+        "list_latest_runs_for_tasks",
         "list_inbox_failures",
         "list_run_statuses",
     ):
@@ -643,14 +643,15 @@ async def test_slow_task_list_keeps_requests_responsive(auth_client, auth_app, m
 
     def blocked_list(*args, **kwargs):
         entered.set()
-        assert release.wait(5), "task listing blocked the event loop"
+        assert release.wait(budget(5)), "task listing blocked the event loop"
         return original(*args, **kwargs)
 
     monkeypatch.setattr(store, "list_owner_page", blocked_list)
     pending = asyncio.create_task(auth_client.get("/v1/scheduled-tasks", headers=_headers()))
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
-        response = await asyncio.wait_for(auth_client.get("/health"), timeout=2)
+        assert await asyncio.to_thread(entered.wait, budget(2))
+        # Health must answer while the list is parked; the timeouts only guard a hang.
+        response = await asyncio.wait_for(auth_client.get("/health"), timeout=budget(2))
         assert response.status_code == 200, response.text
         assert not pending.done()
     finally:
@@ -6057,7 +6058,7 @@ async def test_list_and_get_carry_last_run_status_and_next_run_at(
     ).json()
     task_id = created["id"]
     # A freshly created task has never run.
-    assert created["last_run_status"] is None
+    assert (created["last_run_status"], created["last_run_error_code"]) == (None, None)
     # It is armed on the scheduler, so next_run_at is a non-null ISO string.
     assert isinstance(created["next_run_at"], str)
 
@@ -6087,7 +6088,27 @@ async def test_list_and_get_carry_last_run_status_and_next_run_at(
 
     get_body = (await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())).json()
     assert get_body["last_run_status"] == "failed"
+    assert get_body["last_run_error_code"] is None
     assert isinstance(get_body["next_run_at"], str)
+
+    # A run skipped while the host was offline carries its code, for the card's label.
+    _seed_run(
+        db_uri,
+        task_id,
+        uuid.uuid4().hex,
+        scheduled_at=3000,
+        status="skipped",
+        error_code="host_offline",
+        conversation_id=None,
+    )
+    list_body = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()
+    row = next(t for t in list_body["scheduled_tasks"] if t["id"] == task_id)
+    get_body = (await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())).json()
+    for body in (row, get_body):
+        assert (body["last_run_status"], body["last_run_error_code"]) == (
+            "skipped",
+            "host_offline",
+        )
 
 
 async def test_paused_task_has_null_next_run_at(
