@@ -10,8 +10,10 @@ The test runs a real server and runner, the real ``codex`` CLI in tmux and the
 mock LLM as codex's model provider. Once the pane is up, the runner's Codex
 config becomes a FIFO with no writer, so opening it blocks like a hung mount. A
 session snapshot then asks the runner for the model list, which starts the
-write-back. The FIFO gaining a reader proves the write-back reached the read;
-meanwhile a probe lists the session's terminals, a request the runner answers.
+write-back. The FIFO gaining a reader proves the write-back reached the read; the
+test holds that reader blocked while a probe lists the session's terminals, a
+request the runner answers. The readable-config control runs the same flow without
+the fault. Both cases then require the write-back to store the catalog.
 
 Run with::
 
@@ -26,6 +28,8 @@ import json
 import os
 import shutil
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -77,28 +81,54 @@ def _codex_home(path: Path, config_toml: str) -> Path:
     return path
 
 
-def _fifo_has_reader(fifo: Path) -> bool:
-    """Whether some process has *fifo* open for reading, without blocking."""
-    try:
-        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-    except OSError as exc:
-        if exc.errno == errno.ENXIO:
-            return False
-        raise
-    os.close(fd)
-    return True
+class _HungConfig:
+    """Replaces *path* with a FIFO whose reader stays blocked until :meth:`release`."""
+
+    def __init__(self, path: Path, text: str) -> None:
+        self._path = path
+        self._text = text
+        self._writer: int | None = None
+        fifo = path.with_name(".config.fifo")
+        os.mkfifo(fifo)
+        os.replace(fifo, path)
+
+    def reader_blocked(self) -> bool:
+        """Whether a reader has opened the FIFO; keeps a data-less writer so it stays blocked."""
+        if self._writer is None:
+            try:
+                self._writer = os.open(self._path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                if exc.errno != errno.ENXIO:
+                    raise
+        return self._writer is not None
+
+    def release(self) -> None:
+        """Answer the blocked reader, then restore a regular config for later reads."""
+        if self._writer is not None:
+            try:
+                os.write(self._writer, self._text.encode("utf-8"))
+            finally:
+                os.close(self._writer)
+                self._writer = None
+        restored = self._path.with_name(".config.restored")
+        restored.write_text(self._text)
+        os.replace(restored, self._path)
 
 
-def _release_fifo(fifo: Path, text: str) -> None:
-    """Answer a blocked reader of *fifo* so its thread can finish."""
+@contextmanager
+def _maybe_hung_config(path: Path, text: str, *, hung: bool) -> Iterator[_HungConfig | None]:
+    hung_config = _HungConfig(path, text) if hung else None
     try:
-        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-    except OSError:
-        return
-    try:
-        os.write(fd, text.encode("utf-8"))
+        yield hung_config
     finally:
-        os.close(fd)
+        if hung_config is not None:
+            hung_config.release()
+
+
+def _stored_catalog_since(data_dir: Path, since: float) -> bool:
+    """Whether the runner stored a codex-native model catalog at or after *since*."""
+    catalogs = data_dir / "cache" / "model-catalogs"
+    return any(path.stat().st_mtime >= since for path in catalogs.glob("codex-native-*.json"))
 
 
 @pytest.mark.timeout(600)
@@ -174,12 +204,9 @@ def test_codex_catalog_write_back_keeps_runner_responsive(
             json={"terminal": "codex", "session_key": "main", "ensure_native_terminal": True},
         )
         assert launched.status_code == 200, f"launch failed: {launched.text}"
+        runner_data_dir = stack.runner_home / ".omnigent"
 
-        if hung_config:
-            fifo = runner_codex_home / ".config.fifo"
-            os.mkfifo(fifo)
-            os.replace(fifo, config_path)
-        try:
+        with _maybe_hung_config(config_path, config_toml, hung=hung_config) as hung:
             with (
                 rest_probe(
                     stack.base_url, f"/v1/sessions/{session_id}/resources/terminals"
@@ -188,28 +215,23 @@ def test_codex_catalog_write_back_keeps_runner_responsive(
             ):
                 probe.wait_for_samples(5)
                 started = probe.mark()
+                requested_at = time.time()
                 snapshot = client.get(f"/v1/sessions/{session_id}", params=_SNAPSHOT_PARAMS)
                 assert snapshot.status_code == 200, snapshot.text
-                if hung_config:
-                    poll_until(lambda: _fifo_has_reader(config_path), timeout_s=120)
-                else:
-                    poll_until(
-                        lambda: bool(
-                            client.get(
-                                f"/v1/sessions/{session_id}", params={"include_items": "false"}
-                            ).json()["model_options"]
-                        ),
-                        timeout_s=120,
-                        interval_s=1.0,
-                    )
+                if hung is not None:
+                    poll_until(hung.reader_blocked, timeout_s=120)
                 held_until = time.monotonic() + _HELD_S
                 poll_until(lambda: time.monotonic() >= held_until, timeout_s=_HELD_S + 5)
-                if hung_config:
-                    assert _fifo_has_reader(config_path), "the write-back read was released early"
+                if hung is not None:
+                    assert not _stored_catalog_since(runner_data_dir, requested_at), (
+                        "the catalog was stored while its config read was held"
+                    )
                 window = probe.window(started, probe.mark(), label="catalog write-back")
-        finally:
-            if hung_config:
-                _release_fifo(config_path, config_toml)
+        poll_until(
+            lambda: _stored_catalog_since(runner_data_dir, requested_at),
+            timeout_s=60,
+            interval_s=0.5,
+        )
 
     print(window.describe())
     assert_responsive(window, max_latency_s=_MAX_LATENCY_S, min_samples=5)
