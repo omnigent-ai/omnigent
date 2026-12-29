@@ -1123,6 +1123,7 @@ def create_ticket(
         project_id=caller.project.id,
         user_id=None if caller.source_session_id else caller.user_id,
         session_id=caller.source_session_id,
+        author=caller.author_kind,
         subject_id=ticket.id,
     )
     for event in recorded:
@@ -1137,6 +1138,7 @@ def create_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
             props=properties,
         )
@@ -1344,6 +1346,7 @@ def update_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
             props={"changes": sorted(changes)},
         )
@@ -1354,6 +1357,7 @@ def update_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
             props={"audience": commented.payload["audience"]},
         )
@@ -1363,6 +1367,7 @@ def update_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
             props={"reason": asked.payload["reason"]},
         )
@@ -1451,6 +1456,7 @@ def comment_on_ticket(
         project_id=caller.project.id,
         user_id=None if caller.source_session_id else caller.user_id,
         session_id=caller.source_session_id,
+        author=caller.author_kind,
         subject_id=ticket.id,
         props={"audience": event.payload["audience"]},
     )
