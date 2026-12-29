@@ -416,6 +416,9 @@ async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
 ) -> None:
     make_live(monkeypatch, provider)
     app, _, _, _, task = await saved_rule(make, provider)
+    _, scope, event = SOURCES[provider]
+    source = scope[PROVIDERS[provider].source_name]
+    assert PROVIDERS[provider].poll_instructions[event].format(source=source) in task.prompt
     prompts: list[str] = []
     delivered, run = await _fire(app, task, prompts=prompts)
     assert delivered == [(task.session_id, task.prompt)]
