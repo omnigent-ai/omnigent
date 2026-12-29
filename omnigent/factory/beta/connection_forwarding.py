@@ -16,7 +16,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from omnigent.entities.project import is_project_owner
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.acceptance import rule_authority_digest
 from omnigent.factory.beta.connection_rules import (
@@ -31,6 +30,7 @@ from omnigent.factory.connection_deliveries import ConnectionDelivery
 from omnigent.factory.instructions import fenced_data
 from omnigent.factory.managed_tasks import PROVIDERS, managed_task_run_allowed
 from omnigent.factory.session_messaging import FORWARDING_UNAVAILABLE, ForwardingDestination
+from omnigent.server.auth import canonical_owner
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
@@ -324,7 +324,9 @@ def reply_target(
     if rule.desired_state != "active":
         raise _no_reply("The forward's GitHub connection is paused")
     owner = record.get("owner")
-    if rule.account_ref.principal_user_id != owner or not is_project_owner(project, owner):
+    # Only a single-user server keeps an ownerless project's rules as the local user's.
+    project_owner = canonical_owner(project.user_id)
+    if rule.account_ref.principal_user_id != owner or project_owner != owner:
         raise _no_reply("The forward's GitHub connection has another owner now")
     if rule_authority_digest(rule) != record.get("authority_digest"):
         raise _no_reply("The forward's GitHub connection changed after it forwarded this issue")

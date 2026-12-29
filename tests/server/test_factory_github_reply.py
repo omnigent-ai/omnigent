@@ -13,8 +13,11 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.connection_forwarding import GITHUB_REPLY_AI_LINE, reply_target
 from omnigent.factory.beta.connection_rules import ConnectionAccountRef, ConnectionRuleStore
 from omnigent.factory.beta.reply_settings import REPLIES_OFF
+from omnigent.factory.beta.slack_threads import slot_tool
+from omnigent.factory.beta.tools import BetaToolCall
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from tests.server.helpers import create_test_session
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
@@ -209,6 +212,43 @@ async def test_a_rule_owner_who_no_longer_owns_the_project_refuses_the_reply(lea
         reply_target(env.factory, transferred, _key(env), "Thanks")
     assert refused.value.code == ErrorCode.FORBIDDEN
     assert "has another owner now; do not post" in refused.value.message
+
+
+@pytest.mark.parametrize("single_user", [True, False])
+async def test_an_ownerless_project_books_the_local_owners_reply_only_on_one_users_server(
+    github: Any, monkeypatch: pytest.MonkeyPatch, single_user: bool
+) -> None:
+    env = github
+    # Without auth the rule is saved, and so forwards, as the local user's.
+    _change_rule(env, account_ref=ConnectionAccountRef("example", RESERVED_USER_LOCAL))
+    env.app.state.factory_forwarded_caps_enabled = lambda: True
+    runner = _stub_runner(monkeypatch)
+    try:
+        sent = await _send(env, _event())
+        assert sent.is_success, sent.text
+    finally:
+        await runner.aclose()
+    if single_user:
+        monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    else:
+        monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+    # Such a project has no owner id. This server's has one, so the slot runs directly.
+    project = replace(env.factory.project(env.project), user_id=None)
+    lead = env.conversations.get_conversation(env.router)
+    call = BetaToolCall(
+        env.factory, lead, project, {"record_id": _key(env), "text": "Thanks, tracked."}, None
+    )
+    if single_user:
+        slot = json.loads(slot_tool(call))
+        assert (slot["target"], slot["url"]) == (f"{REPOSITORY}#12", URL)
+        assert _booked(env, slot["reservation"])["status"] == "pending"
+        return
+    # On a server for many people, an ownerless project's rule belongs to no one.
+    reads, recording = _doc_reads(env)
+    with recording, pytest.raises(OmnigentError) as refused:
+        slot_tool(call)
+    assert "has another owner now; do not post" in refused.value.message
+    assert reads == [FORWARD, RULE]
 
 
 @pytest.mark.parametrize("first", list(REFUSALS)[:-1])
