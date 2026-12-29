@@ -1144,9 +1144,9 @@ it("loads a readable null summary from the card's current detail read", async ()
 });
 
 it.each(["refetch", "invalidate"] as const)(
-  "keeps seeded cards when a roster %s reads names only",
+  "keeps seeded cards when a roster %s reads links only",
   async (operation) => {
-    /** Only the first roster read builds snapshots, and names-only refreshes preserve card data. */
+    /** Only the first roster read asks for names and snapshots, and later reads keep card data. */
     const { client, unmount, requests, detailRequests } = await renderSummaryRoster(true, true);
     const cardKey = ["conversation-backfill", "summary-0"];
     const before = client.getQueryState(cardKey)!;
@@ -1163,6 +1163,7 @@ it.each(["refetch", "invalidate"] as const)(
     });
     const rosters = requests.filter((url) => url.pathname.endsWith("/tickets/ticket/sessions"));
     expect(rosters.map((url) => url.searchParams.get("summaries"))).toEqual(["true", null]);
+    expect(rosters.map((url) => url.searchParams.get("names"))).toEqual(["true", null]);
     expect(detailRequests()).toHaveLength(0);
     expect(client.getQueryData(cardKey)).toBe(before.data);
     expect(client.getQueryState(cardKey)!.dataUpdatedAt).toBe(before.dataUpdatedAt);
@@ -1174,7 +1175,7 @@ it.each(["refetch", "invalidate"] as const)(
 it.each([1_000, 60_000])(
   "reopens a cached roster after %i ms without rebuilding summaries or duplicating card reads",
   async (elapsed) => {
-    /** Cached reopens use names only and each stale card gets at most its ordinary detail read. */
+    /** Cached reopens read links only, and each stale card gets at most its ordinary detail read. */
     const { client, mount, unmount, requests, detailRequests, rows } = await renderSummaryRoster(
       true,
       true,
@@ -1189,6 +1190,7 @@ it.each([1_000, 60_000])(
     });
     const rosters = requests.filter((url) => url.pathname.endsWith("/tickets/ticket/sessions"));
     expect(rosters.map((url) => url.searchParams.get("summaries"))).toEqual(["true", null]);
+    expect(rosters.map((url) => url.searchParams.get("names"))).toEqual(["true", null]);
     expect(
       detailRequests()
         .map((url) => url.pathname)

@@ -1374,7 +1374,7 @@ export function listTicketSessions(
     ticketPath(
       projectId,
       ticketId,
-      `/sessions${query({ after, limit: PAGE, names: "true", summaries: summaries ? "true" : undefined })}`,
+      `/sessions${query({ after, limit: PAGE, names: summaries ? "true" : undefined, summaries: summaries ? "true" : undefined })}`,
     ),
   );
 }
