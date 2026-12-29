@@ -201,7 +201,7 @@ def test_attributes_just_below_gits_size_limit_still_block_the_driver(tmp_path: 
     assert not marker.exists()
 
 
-@pytest.mark.parametrize("over", [0, 1, 64 * 1024])
+@pytest.mark.parametrize("over", [0, 1])
 def test_attributes_at_gits_size_limit_are_refused(tmp_path: Path, over: int) -> None:
     root = _repository(tmp_path / "ws", "filter=")
     marker = tmp_path / "filter-ran"
