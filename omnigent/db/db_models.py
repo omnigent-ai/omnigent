@@ -2417,6 +2417,10 @@ class SqlScheduledTaskRun(OmnigentBase):
         claimed it, as a stable int code: not started (1) or started (2).
         ``None`` on a run claimed by a release that doesn't record it, which
         proves nothing either way.
+    :param execution_outcome: How execution ended; ``None`` means not recorded,
+        never that the run succeeded.
+    :param delivery_stage: Last recorded transition; ``None`` means not recorded,
+        never that the run succeeded.
     """
 
     __tablename__ = "scheduled_task_runs"
@@ -2460,8 +2464,18 @@ class SqlScheduledTaskRun(OmnigentBase):
     trigger_kind: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     # Stable int code: not_started=1, started=2.
     prompt_dispatch: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    # Only explicit writers name these, so ordinary stores work before schema deployment.
+    execution_outcome: Mapped[int | None] = mapped_column(
+        SmallInteger().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+    delivery_stage: Mapped[int | None] = mapped_column(
+        SmallInteger().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
+        *sqlite_value_checks(
+            "scheduled_task_runs", integers=("execution_outcome", "delivery_stage")
+        ),
         CheckConstraint(
             "status IN (1, 2, 3, 4, 5, 6)",
             name="ck_scheduled_task_runs_dispatch_status",

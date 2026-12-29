@@ -206,6 +206,8 @@ def test_scheduled_task_runs_columns(db_engine: Engine) -> None:
         "lease_expires_at",
         "trigger_kind",
         "prompt_dispatch",
+        "execution_outcome",
+        "delivery_stage",
     }
 
 
