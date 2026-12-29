@@ -4347,6 +4347,8 @@ def create_app(
     app.state.space_sharing_available = lambda: (
         app.state.spaces_available() and app.state.feature_flags.enabled(Feature.SPACE_SHARING)
     )
+    # Optional async ``space_sharing_available`` for /v1/info, for a gate that blocks to read.
+    app.state.space_sharing_info = None
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
@@ -5610,6 +5612,13 @@ def create_app(
         if accounts_enabled and account_store is not None:
             users = await asyncio.to_thread(account_store.list_users)
             needs_setup = not any(u.has_password for u in users)
+        # A deployment whose gate reads over the network supplies an async reader for it.
+        space_sharing_info = app.state.space_sharing_info
+        space_sharing_available = (
+            await space_sharing_info()
+            if space_sharing_info is not None
+            else app.state.space_sharing_available()
+        )
         # databricks_features gates the Databricks-only UI hints (the
         # "Databricks Lakebox" connect tab). True only when the lakebox launcher
         # module is present; otherwise the SPA shows the provider-agnostic hints.
@@ -5822,14 +5831,13 @@ def create_app(
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
                 "spaces": app.state.spaces_available(),
-                "space_sharing": app.state.space_sharing_available()
-                and stores_space_grants(permission_store),
+                "space_sharing": space_sharing_available and stores_space_grants(permission_store),
                 "space_copy": app.state.spaces_available(),
                 # Templates are the owner's without sharing, so they need only spaces.
                 "space_templates": app.state.spaces_available(),
                 # Template pages and their use (/v1/spaces/templates/{id}, .../use). Off with
                 # space sharing, so clients offer no template links.
-                "space_template_links": app.state.space_sharing_available(),
+                "space_template_links": space_sharing_available,
                 "space_template_sample_data": app.state.spaces_available(),
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,

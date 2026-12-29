@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -2860,6 +2861,64 @@ async def test_turning_space_sharing_off_applies_to_a_running_server(
             f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
         )
         assert granted.status_code == 200, granted.text
+
+
+async def test_info_awaits_a_deployments_async_space_sharing_reader(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    app = _app(stores, tmp_path)
+    # Without a reader, /v1/info reads the gate itself.
+    assert app.state.space_sharing_info is None
+    loop_thread = threading.get_ident()
+    shared = False
+    reader_threads: list[int] = []
+
+    async def reader() -> bool:
+        reader_threads.append(threading.get_ident())
+        return shared
+
+    def blocking_gate() -> bool:
+        raise AssertionError("/v1/info called the synchronous gate")
+
+    app.state.space_sharing_info = reader
+    app.state.space_sharing_available = blocking_gate
+    async for client in _client(app):
+        info = (await client.get("/v1/info")).json()
+        assert info["space_sharing"] is False and info["space_template_links"] is False
+        shared = True
+        info = (await client.get("/v1/info")).json()
+        assert info["space_sharing"] is True and info["space_template_links"] is True
+    # Awaited on the loop, once per request: a coroutine needs no worker thread.
+    assert reader_threads == [loop_thread, loop_thread]
+
+
+async def test_space_grants_check_the_sharing_gate_off_the_event_loop(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    app = _app(stores, tmp_path)
+    loop_thread = threading.get_ident()
+    shared = False
+    gate_threads: list[int] = []
+
+    def gate() -> bool:
+        gate_threads.append(threading.get_ident())
+        return shared
+
+    async for client in _client(app):
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}"
+        app.state.space_sharing_available = gate
+        refused = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+        )
+        assert refused.status_code == 403, refused.text
+        assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
+        shared = True
+        granted = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+        )
+        assert granted.status_code == 200, granted.text
+    assert len(gate_threads) == 2 and loop_thread not in gate_threads
 
 
 async def test_owners_keep_their_own_templates_with_space_sharing_off(
