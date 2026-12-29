@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { infiniteQueryOptions, useInfiniteQuery } from "@tanstack/react-query";
 import { factoryFilesUnsupported, factoryKeys, listTicketAttachments } from "@/lib/factoryApi";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
@@ -12,6 +12,16 @@ import {
 } from "./ProjectFiles";
 import { ProjectLinkCreate } from "./ProjectLinks";
 import { ProjectFileViewer } from "./ProjectFileViewer";
+
+export function factoryTicketAttachmentsOptions(projectId: string, ticketId: string) {
+  return infiniteQueryOptions({
+    queryKey: factoryKeys.ticketAttachments(projectId, ticketId),
+    queryFn: ({ pageParam }) => listTicketAttachments(projectId, ticketId, pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
+  });
+}
 
 export function FactoryTicketAttachments({
   projectId,
@@ -30,11 +40,7 @@ export function FactoryTicketAttachments({
   const openFile = (id: string, action: ProjectFileAction = "view") =>
     setFileDialog({ id, action });
   const attachments = useInfiniteQuery({
-    queryKey: factoryKeys.ticketAttachments(projectId, ticketId),
-    queryFn: ({ pageParam }) => listTicketAttachments(projectId, ticketId, pageParam),
-    initialPageParam: null as string | null,
-    getNextPageParam: (page) => page.next_cursor,
-    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
+    ...factoryTicketAttachmentsOptions(projectId, ticketId),
   });
   const accessLost = fileReadDenied(attachments.error);
   const entries = accessLost

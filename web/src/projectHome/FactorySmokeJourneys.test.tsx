@@ -9,6 +9,7 @@ import {
   onlineManager,
   QueryClient,
   QueryClientProvider,
+  type DefaultOptions,
 } from "@tanstack/react-query";
 import {
   Link,
@@ -42,10 +43,12 @@ import {
   type ProjectIdentity,
   type SlackLink,
   type Ticket,
+  type TicketAttachment,
   type TicketEdit,
   type TicketEvent,
   type TicketPullRequestRead,
   type TicketSignOffs,
+  type TicketSession,
 } from "@/lib/factoryApi";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
@@ -59,6 +62,7 @@ import {
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import {
   decodeTriggerPrompt,
   triggerServiceName,
@@ -232,6 +236,12 @@ function serve({
     repairFails,
     ticket: newTicket(),
     ticketReadGate: null as Promise<void> | null,
+    ticketStatus: null as number | null,
+    sectionStatus: null as number | null,
+    attachmentFailureGate: null as Promise<void> | null,
+    ticketResponseRequestCount: 0,
+    attachments: [] as TicketAttachment[],
+    sessions: [] as TicketSession[],
     signOffs: null as TicketSignOffs | null,
     stages: structuredClone(STAGES),
     roles: structuredClone(ROLES),
@@ -478,6 +488,18 @@ function serve({
         ]),
       );
     if (path === TICKET) {
+      if (method === "GET") {
+        const ticket = state.ticketReadGate ? structuredClone(state.ticket) : state.ticket;
+        if (state.ticketReadGate) {
+          const gate = state.ticketReadGate;
+          state.ticketReadGate = null;
+          await gate;
+        }
+        state.ticketResponseRequestCount = state.requests.length;
+        if (state.ticketStatus !== null)
+          return json({ detail: "Ticket unavailable" }, state.ticketStatus);
+        return json(ticket);
+      }
       if (method === "PATCH") {
         if (state.refuseEdit)
           return json({ error: { code: "forbidden", message: "Edit refused" } }, 403);
@@ -489,14 +511,21 @@ function serve({
         const { outputs, ...edit } = body as TicketEdit;
         Object.assign(state.ticket, edit);
         if (outputs) state.outputs.push(...outputs.map(({ url }) => ({ url })));
-      } else if (state.ticketReadGate) {
-        const gate = state.ticketReadGate;
-        state.ticketReadGate = null;
-        const snapshot = structuredClone(state.ticket);
-        await gate;
-        return json(snapshot);
       }
       return json(state.ticket);
+    }
+    if (
+      state.sectionStatus !== null &&
+      ["events", "sessions", "attachments", "pull-requests"].some(
+        (section) => path === `${TICKET}/${section}`,
+      )
+    )
+      return json({ detail: "Section unavailable" }, state.sectionStatus);
+    if (path === `${TICKET}/attachments` && state.attachmentFailureGate) {
+      const gate = state.attachmentFailureGate;
+      state.attachmentFailureGate = null;
+      await gate;
+      return json({ detail: "Attachments unavailable" }, 503);
     }
     if (path === `${TICKET}/sign-offs` && method === "POST" && state.signOffs) {
       state.ticket.ask = null;
@@ -584,15 +613,9 @@ function serve({
             })),
         ),
       );
-    if (
-      [
-        `${TICKET}/sessions`,
-        `${TICKET}/attachments`,
-        `${PROJECT}/files`,
-        `${PROJECT}/files/folders`,
-      ].includes(path)
-    )
-      return json(page([]));
+    if (path === `${TICKET}/sessions`) return json(page(state.sessions));
+    if (path === `${TICKET}/attachments`) return json(page(state.attachments));
+    if ([`${PROJECT}/files`, `${PROJECT}/files/folders`].includes(path)) return json(page([]));
     if (path === `${PROJECT}/factory/shares`)
       return json({ ...page(state.shares), grantable_levels: state.grantableLevels });
     if (path.startsWith(`${PROJECT}/factory/shares/`)) {
@@ -685,7 +708,7 @@ function mount(
   children: ReactNode,
   entry = `/projects/Payments?ticket=${TICKET_ID}`,
   info: ServerInfo = INFO,
-  queryOptions: { retry?: number; retryDelay?: number } = {},
+  queryOptions: DefaultOptions["queries"] = {},
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, ...queryOptions }, mutations: { retry: false } },
@@ -2184,6 +2207,220 @@ describe("Ticket priority", () => {
     view.unmount();
     expect(fireEvent.keyDown(document.body, { key: "p" })).toBe(true);
   });
+});
+
+/** Independent section requests start while the ticket response is still pending. */
+it.each([true, false])(
+  "loads ticket sections in parallel (newest first: %s)",
+  async (newestFirst) => {
+    const server = serve();
+    let finishTicket!: () => void;
+    server.ticketReadGate = new Promise<void>((resolve) => {
+      finishTicket = resolve;
+    });
+    const view = mount(
+      <TicketView />,
+      undefined,
+      {
+        ...INFO,
+        factory_ticket_events_newest_first: newestFirst,
+      },
+      APP_QUERY_DEFAULTS,
+    );
+    try {
+      await waitFor(() => {
+        for (const section of ["events", "attachments", "pull-requests"])
+          expect(
+            server.requests.filter((request) => request === `GET ${TICKET}/${section}`),
+          ).toHaveLength(1);
+        expect(view.client.isFetching()).toBe(1);
+      });
+      expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+      expect(screen.queryByRole("region", { name: "Activity" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
+      expect(server.ticketResponseRequestCount).toBe(0);
+      expect(
+        server.requests.filter((request) => request === `GET ${TICKET}/sessions`),
+      ).toHaveLength(0);
+      expect(server.eventQueries).toHaveLength(1);
+      expect(server.eventQueries[0].get("newest_first")).toBe(newestFirst ? "true" : null);
+      expect(server.eventQueries[0].get("after")).toBeNull();
+    } finally {
+      await act(async () => finishTicket());
+    }
+  },
+);
+
+/** Activity waits while paused or deep-linked, then prefetches once that condition clears. */
+it.each(["paused", "deep link"])("starts Activity only after clearing %s", async (mode) => {
+  const server = serve();
+  let finishTicket!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    finishTicket = resolve;
+  });
+  function ActivityView() {
+    const [paused, setPaused] = useState(mode === "paused");
+    return (
+      <>
+        {mode === "paused" ? (
+          <button type="button" onClick={() => setPaused(false)}>
+            Resume activity
+          </button>
+        ) : (
+          <Link to={`?ticket=${TICKET_ID}`}>Latest activity</Link>
+        )}
+        <TicketView activityPaused={paused} />
+      </>
+    );
+  }
+  mount(
+    <ActivityView />,
+    `/projects/Payments?ticket=${TICKET_ID}${mode === "deep link" ? "&event=0" : ""}`,
+    INFO,
+    APP_QUERY_DEFAULTS,
+  );
+  try {
+    await waitFor(() => expect(server.requests).toContain(`GET ${TICKET}`));
+    expect(server.eventQueries).toHaveLength(0);
+    expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+    fireEvent.click(
+      screen.getByRole(mode === "paused" ? "button" : "link", {
+        name: mode === "paused" ? "Resume activity" : "Latest activity",
+      }),
+    );
+    await waitFor(() => expect(server.eventQueries).toHaveLength(1));
+    expect(server.ticketResponseRequestCount).toBe(0);
+  } finally {
+    await act(async () => finishTicket());
+  }
+});
+
+/** Prefetched sections reuse their reads while the roster still waits for the ticket. */
+it("renders ticket sections from cache with one request per resource", async () => {
+  const server = serve();
+  server.outputs.push({ url: PR });
+  server.sessions.push({ session_id: "linked-session", involvement: "Investigates the redirect" });
+  server.attachments.push({
+    event_id: "attachment-event",
+    position: 0,
+    user_id: OWNER,
+    session_id: null,
+    created_at: 1_700_000_000,
+    output: { file_id: "removed-file", filename: "redirect-notes.txt" },
+    file: null,
+  });
+  await resolveIdentity();
+  server.requests.length = 0;
+  let finishTicket!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    finishTicket = resolve;
+  });
+  const view = mount(<TicketView />, undefined, INFO, APP_QUERY_DEFAULTS);
+  try {
+    await waitFor(() => expect(view.client.isFetching()).toBe(1));
+  } finally {
+    await act(async () => finishTicket());
+  }
+  expect(await screen.findByText("Initial report")).toBeVisible();
+  expect(await screen.findByText(/redirect-notes.txt — File no longer available/)).toBeVisible();
+  expect(await screen.findByText("Investigates the redirect")).toBeVisible();
+  expect(await screen.findByRole("link", { name: /#7/ })).toHaveAttribute("href", PR);
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  for (const section of ["events", "attachments", "sessions", "pull-requests", "sign-offs"])
+    expect(
+      server.requests.filter((request) => request === `GET ${TICKET}/${section}`),
+    ).toHaveLength(1);
+  const activityIndex = server.requests.indexOf(`GET ${TICKET}/events`);
+  const waves = activityIndex < server.ticketResponseRequestCount ? 1 : 2;
+  const secondWave = server.requests.slice(server.ticketResponseRequestCount);
+  expect(server.requests).toHaveLength(9);
+  expect(waves).toBe(1);
+  expect(secondWave).toEqual([
+    `GET ${TICKET}/sessions`,
+    `GET ${TICKET}/pull-requests/status`,
+    `GET ${TICKET}/sign-offs`,
+    `POST ${TICKET}/seen`,
+  ]);
+});
+
+/** Refused section reads are not retried and stay hidden behind the ticket's error layout. */
+it.each([401, 403, 404])(
+  "keeps section errors hidden for a refused ticket (%s)",
+  async (status) => {
+    const server = serve();
+    server.ticketStatus = status;
+    server.sectionStatus = status;
+    const view = mount(<TicketView />, undefined, INFO, {
+      ...APP_QUERY_DEFAULTS,
+      retryDelay: 0,
+    });
+    expect(await screen.findByText("Couldn’t load this ticket.")).toBeVisible();
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+    expect(screen.queryByLabelText("Loading ticket")).toBeNull();
+    expect(screen.queryByText("Section unavailable")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Roles and sessions" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Activity" })).toBeNull();
+    for (const section of ["events", "attachments", "pull-requests"])
+      expect(
+        server.requests.filter((request) => request === `GET ${TICKET}/${section}`),
+      ).toHaveLength(1);
+    expect(server.requests.filter((request) => request === `GET ${TICKET}/sessions`)).toHaveLength(
+      0,
+    );
+    expect(server.requests.filter((request) => request === `GET ${TICKET}/sign-offs`)).toHaveLength(
+      0,
+    );
+  },
+);
+
+/** A mounted section retries its prefetched request's transient failure without refreshing the ticket. */
+it("recovers a joined attachment prefetch after one transient failure", async () => {
+  const server = serve();
+  server.attachments.push({
+    event_id: "recovered-attachment",
+    position: 0,
+    user_id: OWNER,
+    session_id: null,
+    created_at: 1_700_000_000,
+    output: { file_id: "removed-file", filename: "recovered-notes.txt" },
+    file: null,
+  });
+  let finishTicket!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    finishTicket = resolve;
+  });
+  let failAttachment!: () => void;
+  server.attachmentFailureGate = new Promise<void>((resolve) => {
+    failAttachment = resolve;
+  });
+  mount(<TicketView />, undefined, INFO, { ...APP_QUERY_DEFAULTS, retryDelay: 0 });
+  try {
+    await waitFor(() =>
+      expect(
+        server.requests.filter((request) => request === `GET ${TICKET}/attachments`),
+      ).toHaveLength(1),
+    );
+    expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+    await act(async () => finishTicket());
+    expect(await screen.findByRole("region", { name: "Attachments" })).toBeVisible();
+    expect(
+      server.requests.filter((request) => request === `GET ${TICKET}/attachments`),
+    ).toHaveLength(1);
+    await act(async () => failAttachment());
+    expect(await screen.findByText(/recovered-notes.txt — File no longer available/)).toBeVisible();
+    expect(
+      server.requests.filter((request) => request === `GET ${TICKET}/attachments`),
+    ).toHaveLength(2);
+    expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(1);
+  } finally {
+    await act(async () => {
+      finishTicket();
+      failAttachment();
+    });
+  }
 });
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {

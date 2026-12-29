@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
+  infiniteQueryOptions,
   useInfiniteQuery,
   useQueryClient,
   type InfiniteData,
@@ -118,6 +119,8 @@ export function useLoadedTicketEvents(projectId: string, ticketId: string): read
   const subscribe = useCallback(
     (onChange: () => void) =>
       client.getQueryCache().subscribe((event) => {
+        if (event.type.startsWith("observer")) return;
+        if (event.type === "added" && event.query.state.data === undefined) return;
         if (eventsPrefix.every((part, index) => event.query.queryKey[index] === part)) onChange();
       }),
     [client, eventsPrefix],
@@ -148,6 +151,33 @@ export function useLoadedTicketEvents(projectId: string, ticketId: string): read
       }
     return [...merged.values()].sort((left, right) => left.position - right.position);
   }, [cachedPages]);
+}
+
+export function factoryTicketActivityOptions(
+  client: QueryClient,
+  projectId: string,
+  ticketId: string,
+  loadsOlder: boolean,
+  incremental: boolean,
+) {
+  const queryKey = ticketEventsKey(projectId, ticketId, loadsOlder);
+  return infiniteQueryOptions({
+    queryKey,
+    queryFn: ({ pageParam }) =>
+      readActivityPage({
+        cached: client.getQueryData<ActivityData>(queryKey),
+        pageParam,
+        loadsOlder,
+        readPage: (after) => listTicketEvents(projectId, ticketId, after, loadsOlder),
+        readAfter: incremental
+          ? (position, after) => listTicketEvents(projectId, ticketId, after, false, position)
+          : undefined,
+      }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page, _pages, _param, params) =>
+      page.data.length > 0 && !params.includes(page.next_cursor) ? page.next_cursor : null,
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
+  });
 }
 
 /** Pages keep their history boundaries while the newest end gains committed events. */
@@ -347,20 +377,7 @@ export function useFactoryTicketActivity(
     ) ?? -1;
   const caughtUp = push.live && push.position !== null && latest >= push.position;
   const query = useInfiniteQuery({
-    queryKey,
-    queryFn: ({ pageParam }) =>
-      readActivityPage({
-        cached: client.getQueryData<ActivityData>(queryKey),
-        pageParam,
-        loadsOlder,
-        readPage: (after) => listTicketEvents(projectId, ticketId, after, loadsOlder),
-        readAfter: incremental
-          ? (position, after) => listTicketEvents(projectId, ticketId, after, false, position)
-          : undefined,
-      }),
-    initialPageParam: null as string | null,
-    getNextPageParam: (page, _pages, _param, params) =>
-      page.data.length > 0 && !params.includes(page.next_cursor) ? page.next_cursor : null,
+    ...factoryTicketActivityOptions(client, projectId, ticketId, loadsOlder, incremental),
     enabled: info !== "loading" && !push.removed && !windowActive,
     refetchInterval: caughtUp || windowActive ? false : ACTIVITY_REFRESH_INTERVAL_MS,
     refetchOnWindowFocus: false,
