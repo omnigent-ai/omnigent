@@ -79,6 +79,19 @@ def build_subagent_recovery(
             _session_sub_agent_names[conv_id] = name
         return name
 
+    def _work_names(snapshot: _SessionSnapshot) -> tuple[str, str]:
+        return (
+            snapshot.sub_agent_name or snapshot.agent_name or "sub-agent",
+            snapshot.sub_agent_name or "",
+        )
+
+    async def _resolve_work_names(conv_id: str) -> tuple[str, str] | None:
+        try:
+            snapshot = await _session_snapshot(conv_id)
+        except Exception:  # noqa: BLE001 — best-effort recovery
+            return None
+        return _work_names(snapshot) if snapshot.ok else None
+
     async def _ensure_subagent_work_entry(conv_id: str) -> _SubagentWorkEntry | None:
         existing = get_subagent_work(conv_id)
         if existing is not None:
@@ -92,18 +105,18 @@ def build_subagent_recovery(
         parent_id = snapshot.parent_session_id
         if not parent_id or parent_id == conv_id:
             return None
-        agent = snapshot.sub_agent_name or snapshot.agent_name or "sub-agent"
+        agent, title = _work_names(snapshot)
         return register_subagent_work(
             parent_session_id=parent_id,
             child_session_id=conv_id,
             agent=agent,
-            title=snapshot.sub_agent_name or "",
+            title=title,
             wrapper_label=snapshot.wrapper_label,
         )
 
     async def _parent_is_nested_subagent(entry: _SubagentWorkEntry) -> bool:
         """
-        Return whether an undelivered result's parent is itself a sub-agent.
+        Return whether an undelivered result's parent is a mirrored sub-agent.
 
         A mirrored claude-native sub-agent never runs on this runner, so its
         inbox never exists here and retrying its children's terminal status
@@ -111,16 +124,15 @@ def build_subagent_recovery(
         topology: the child's result reaches the parent natively inside the
         Claude process. The status is acknowledged and the entry kept, so a
         sub-agent parent that does run here later still receives it when its
-        inbox is created (``_deliver_retained_subagent_results``). An unreadable
-        parent snapshot reads as a top-level parent, so the retry contract still
-        covers a parent that lives elsewhere or is re-initializing after a
-        restart.
+        inbox is created (``_deliver_retained_subagent_results``). A nested
+        parent with its own runtime, or an unreadable parent snapshot, keeps
+        the retry contract so the server can deliver to the parent's runner.
 
         :param entry: Terminal work entry whose parent inbox was missing.
-        :returns: ``True`` when the parent's snapshot names its own parent.
+        :returns: ``True`` when the parent is a parent-owned sub-agent mirror.
         """
         snapshot = await _session_snapshot(entry.parent_session_id)
-        return snapshot.ok and snapshot.parent_session_id is not None
+        return snapshot.ok and snapshot.parent_session_id is not None and snapshot.parent_owned
 
     def _deliver_retained_subagent_results(parent_id: str) -> None:
         """
@@ -174,6 +186,7 @@ def build_subagent_recovery(
                     server_client=server_client,
                     parent_id=parent_id,
                     schedule_wake=_schedule_subagent_wake,
+                    resolve_work_names=_resolve_work_names,
                 )
             except (httpx.HTTPError, _SubagentRecoveryReadError, ValueError):
                 _logger.warning(

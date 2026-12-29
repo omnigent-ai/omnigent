@@ -10497,6 +10497,21 @@ def create_runner_app(
             status = data.get("status") if isinstance(data, dict) else None
             forwarded_output = data.get("output") if isinstance(data, dict) else None
             output = forwarded_output if isinstance(forwarded_output, str) else None
+            if status == "failed" and isinstance(data, dict) and data.get("provisional") is True:
+                # The server reports a child whose runner was lost; settle only an
+                # open dispatch, so the child's own later report can replace it.
+                entry = await _ensure_subagent_work_entry(conversation_id)
+                if entry is None or entry.status in _SUBAGENT_TERMINAL_STATUSES:
+                    return Response(status_code=204)
+                entry.provisional_failure = True
+                provisional_ack = _mark_subagent_terminal_and_wake(
+                    conversation_id,
+                    status="failed",
+                    output=output or "Error: native sub-agent turn failed",
+                )
+                return _subagent_delivery_not_confirmed_response(
+                    provisional_ack, is_runner_known_subagent=True
+                ) or Response(status_code=204)
             delivery_ack: _SubagentDeliveryAck | None = None
             recovered_entry: _SubagentWorkEntry | None = None
             terminal_status = None

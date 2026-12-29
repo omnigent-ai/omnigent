@@ -15765,7 +15765,7 @@ async def test_named_send_adopts_busy_child_as_running_not_launching(
             reaped = subagent_work.reap_stalled_subagent_launches(now=1301.0, timeout_s=180.0)
             assert reaped == [work]
             assert work.status == "failed"
-            assert work.launch_timed_out
+            assert work.provisional_failure
             assert subagent_work.reap_stalled_subagent_launches(now=1302.0, timeout_s=180.0) == []
     finally:
         subagent_work.unregister_subagent_work_for_session(child_id)
@@ -16006,7 +16006,7 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
                 notice = inbox.get_nowait()
                 assert notice["status"] == "failed"
                 assert "no turn start" in notice["output"]
-                assert work.launch_timed_out
+                assert work.provisional_failure
                 assert inbox.empty()
                 assert (
                     subagent_work.reap_stalled_subagent_launches(now=9000.0, timeout_s=180.0) == []
@@ -16046,7 +16046,7 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
                 assert response.status_code == 204, response.text
                 assert subagent_work.get_subagent_work(child_id) is work
                 assert work.status == "completed"
-                assert not work.launch_timed_out
+                assert not work.provisional_failure
                 result = inbox.get_nowait()
                 assert result["status"] == "completed"
                 assert result["output"] == "Fresh merge result."

@@ -824,6 +824,20 @@ _intentional_runner_stop_locks: WorkspaceScopedCache[str, asyncio.Lock] = Worksp
 )
 
 
+@dataclass
+class _StoppedTurnReport:
+    """Whether a Stop request's stopped sub-agent turn was reported to its parent's runner."""
+
+    sent: bool = False
+
+
+# A Stop request holds its entry until it returns, so the relay, the host stop and the
+# request report the stopped turn once.
+_stopped_turn_reports: WorkspaceScopedCache[str, _StoppedTurnReport] = WorkspaceScopedCache(
+    weakref.WeakValueDictionary
+)
+
+
 _FENCE_EXEMPT_EVENT_TYPES: frozenset[str] = frozenset(
     {
         "response.elicitation_request",
@@ -1437,6 +1451,7 @@ __all__ = [
     "_RelayHandle",
     "_RelayStatusSnapshot",
     "_RunnerStatusProbeBackoff",
+    "_StoppedTurnReport",
     "_browser_action_claim_events",
     "_browser_action_claims",
     "_browser_action_mac_chrome",
@@ -1486,6 +1501,7 @@ __all__ = [
     "_session_terminal_pending_cache",
     "_session_turn_end_notifications",
     "_shutdown_cancelled_managed_launch_tasks",
+    "_stopped_turn_reports",
     "_unbound_managed_launch_tasks",
     "deny_sentinel",
     "get_server_host_registry",

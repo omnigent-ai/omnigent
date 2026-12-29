@@ -264,6 +264,7 @@ from omnigent.server.routes._session_create_validation import (
 # bindings so a facade-level monkeypatch is honoured in this module too.
 from omnigent.server.routes._sessions.common import (  # noqa: F401
     _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
+    _ACP_SUBAGENT_ID_LABEL_KEY,
     _CLAUDE_NATIVE_HARNESS,
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
@@ -332,6 +333,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_status_cache,
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
+    _stopped_turn_reports,
     _unbound_managed_launch_tasks,
     genie_permission_turn_fields,
     get_caps,
@@ -387,6 +389,7 @@ from omnigent.server.routes._sessions.helpers import (
     _invalidate_runner_backed_snapshot_state,
     _is_acp_executor_harness,
     _is_codex_native_subagent,
+    _is_devin_native_subagent,
     _is_kiro_native_session,
     _is_native_interrupt_record,
     _labels_with_remembered_launch_mode,
@@ -1212,6 +1215,7 @@ async def _stop_host_runner_intentionally(
 
     # An unsuccessful concurrent stop must not roll back a delivered stop's intent.
     lock = _intentional_runner_stop_locks.setdefault(runner_id, asyncio.Lock())
+    settled_mid_turn: list[str] = []
     async with lock:
         statuses: dict[str, str | None] = {}
         after: str | None = None
@@ -1315,7 +1319,12 @@ async def _stop_host_runner_intentionally(
                 if settled and (handle is None or handle.runner_id == runner_id):
                     session_live_state.forget_live_status(related_id)
                     _publish_status(related_id, "idle", persist_live_status=False)
-        return acknowledged
+                    settled_mid_turn.append(related_id)
+    for related_id in settled_mid_turn:
+        await _report_subagent_outcome_to_parent_runner(
+            related_id, conversation_store, _STOPPED_SUBAGENT_STATUS, lost_runner_id=runner_id
+        )
+    return acknowledged
 
 
 async def _archive_stop(
@@ -6096,6 +6105,244 @@ async def _recover_subagent_status_forward_via_parent(
     )
 
 
+#: Outcome reported for a sub-agent whose turn a Stop ended.
+_STOPPED_SUBAGENT_STATUS: dict[str, Any] = {"status": "idle", "turn_outcome": "cancelled"}
+#: Labels that decide whether a sub-agent's results reach its parent through an inbox.
+_SUBAGENT_DELIVERY_LABEL_KEYS = (_CLAUDE_NATIVE_WRAPPER_LABEL_KEY, _ACP_SUBAGENT_ID_LABEL_KEY)
+
+
+def _is_missing_parent_inbox(runner_result: _RunnerForwardResult | None) -> bool:
+    """
+    Whether a runner answered that it holds no inbox for a sub-agent's parent.
+
+    :param runner_result: A runner's answer to an ``external_session_status``
+        forward, or ``None`` if it was unreached.
+    :returns: ``True`` for the runner's ``missing_parent_inbox`` 503.
+    """
+    if runner_result is None or runner_result.status_code != 503:
+        return False
+    try:
+        answer = json.loads(runner_result.body)
+    except ValueError:
+        return False
+    return (
+        isinstance(answer, dict)
+        and answer.get("error") == "subagent_delivery_not_confirmed"
+        and answer.get("reason") == "missing_parent_inbox"
+    )
+
+
+def _subagent_has_parent_inbox_work(child: Conversation) -> bool:
+    """Whether a sub-agent's results reach its parent through a runner inbox, not a mirror."""
+    from omnigent.server.child_session_recovery import is_parent_owned_subagent
+
+    return (
+        child.kind == "sub_agent"
+        and child.parent_conversation_id is not None
+        and not is_parent_owned_subagent(child)
+        and not _is_codex_native_subagent(child)
+        and not _is_devin_native_subagent(child)
+    )
+
+
+async def _post_subagent_status_to_parent_runner(
+    child: Conversation,
+    parent: Conversation | None,
+    runner_router: RunnerRouter | None,
+    data: Mapping[str, Any],
+    *,
+    unavailable_runner_id: str | None,
+) -> _RunnerForwardResult | None:
+    """
+    Deliver a sub-agent's status to its parent's runner when that is another runner.
+
+    A child whose turn ran on its own runner reports there, and that runner
+    holds no inbox for a parent running elsewhere. The parent's runner tracks
+    the result as it does for children it dispatched. A provisional failure goes
+    only to a runner that can replace it with the child's own later report.
+
+    :param child: The sub-agent whose status is delivered, loaded with at least
+        :data:`_SUBAGENT_DELIVERY_LABEL_KEYS`.
+    :param parent: The child's parent; only its runner binding is used.
+    :param runner_router: Router used to reach the parent's runner; ``None``
+        in in-process setups, where there is no other runner.
+    :param data: ``external_session_status`` data, e.g.
+        ``{"status": "idle", "turn_completed": True}``.
+    :param unavailable_runner_id: The runner that could not take the status; a
+        parent bound to it has no other runner to try.
+    :returns: The parent's runner's answer, or ``None`` when the status was not
+        sent: no other connected runner, one that would treat a provisional
+        failure as final, or a transport failure.
+    """
+    from omnigent.runner.subagent_work import CAP_PROVISIONAL_SUBAGENT_FAILURE
+
+    parent_runner_id = parent.runner_id if parent is not None else None
+    if (
+        runner_router is None
+        or parent is None
+        or parent_runner_id is None
+        or parent_runner_id == unavailable_runner_id
+        or not _subagent_has_parent_inbox_work(child)
+        or not runner_router.runner_is_online(parent_runner_id)
+    ):
+        return None
+    if data.get("provisional") is True and not runner_router.runner_has_capability(
+        parent_runner_id, CAP_PROVISIONAL_SUBAGENT_FAILURE
+    ):
+        return None
+    try:
+        client = await _get_runner_client(
+            parent.id, runner_router, conversation=parent, for_control=True
+        )
+    except OmnigentError:
+        return None
+    if client is None:
+        return None
+    try:
+        response = await client.post(
+            f"/v1/sessions/{child.id}/events",
+            json={"type": _EXTERNAL_SESSION_STATUS_TYPE, "data": dict(data)},
+            timeout=5.0,
+        )
+    except (httpx.HTTPError, ConnectionError):
+        _logger.warning(
+            "Sub-agent %s status did not reach its parent's runner %s",
+            child.id,
+            parent_runner_id,
+            exc_info=True,
+            extra={"session_id": child.id},
+        )
+        return None
+    return _RunnerForwardResult(status_code=response.status_code, body=response.text)
+
+
+def _parent_runner_took_status(result: _RunnerForwardResult | None) -> bool:
+    """Whether the parent's runner accepted a status or kept it for the parent's inbox."""
+    return result is not None and (result.status_code < 400 or _is_missing_parent_inbox(result))
+
+
+def _lost_runner_subagent_status(error: ErrorDetail) -> dict[str, Any]:
+    """A runner-loss failure the child's own later report may still replace."""
+    return {"status": "failed", "output": f"Error: {error.message}", "provisional": True}
+
+
+async def _report_subagent_outcome_to_parent_runner(
+    child_id: str,
+    conversation_store: ConversationStore,
+    data: Mapping[str, Any],
+    *,
+    lost_runner_id: str | None,
+    child: Conversation | None = None,
+) -> None:
+    """
+    Report a turn's outcome that the sub-agent's own runner can no longer send.
+
+    A child whose runner is lost or stopped mid-turn sends no terminal status,
+    so a parent running on another runner would wait forever. The report is
+    not retried, and the first path to report a Stop request's turn claims it.
+    A final outcome the parent's runner doesn't take is marked undelivered, so
+    the parent's next runner recovers it.
+
+    :param child_id: Sub-agent session id, e.g. ``"conv_child123"``.
+    :param conversation_store: Store used to read the child and its parent.
+    :param data: ``external_session_status`` data, e.g.
+        :data:`_STOPPED_SUBAGENT_STATUS`.
+    :param lost_runner_id: The child's runner that ended the turn.
+    :param child: The child, when already loaded with
+        :data:`_SUBAGENT_DELIVERY_LABEL_KEYS`.
+    """
+    runner_router = get_server_runner_router()
+    if runner_router is None:
+        return
+    stop_request = (
+        _stopped_turn_reports.get(child_id) if data == _STOPPED_SUBAGENT_STATUS else None
+    )
+    if stop_request is not None:
+        if stop_request.sent:
+            return
+        stop_request.sent = True
+    try:
+        if child is None:
+            child = await asyncio.to_thread(
+                conversation_store.get_conversation,
+                child_id,
+                label_keys=_SUBAGENT_DELIVERY_LABEL_KEYS,
+            )
+        if (
+            child is None
+            or child.parent_conversation_id is None
+            or not _subagent_has_parent_inbox_work(child)
+        ):
+            return
+        parent = await asyncio.to_thread(
+            conversation_store.get_conversation, child.parent_conversation_id, label_keys=()
+        )
+        # A parent on the same runner ended with it; its next runner starts afresh.
+        if parent is None or parent.runner_id == lost_runner_id:
+            return
+        result = await _post_subagent_status_to_parent_runner(
+            child, parent, runner_router, data, unavailable_runner_id=lost_runner_id
+        )
+        if _parent_runner_took_status(result) or data.get("provisional") is True:
+            return
+        _logger.info(
+            "Sub-agent %s outcome left for its parent's next runner to recover",
+            child_id,
+            extra={"session_id": child_id},
+        )
+        await _retain_subagent_result_for_parent_recovery(child_id, conversation_store)
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Reporting sub-agent %s outcome to its parent's runner failed",
+            child_id,
+            exc_info=True,
+            extra={"session_id": child_id},
+        )
+
+
+async def _retain_subagent_result_for_parent_recovery(
+    child_id: str, conversation_store: ConversationStore
+) -> None:
+    """
+    Mark a sub-agent's latest result undelivered, for its parent's next runner.
+
+    When a runner initializes a parent, it recovers each child result whose
+    dispatch id has no delivery receipt. A child the parent did not dispatch
+    has no current id, so it gets a fresh one.
+
+    :param child_id: Sub-agent session id, e.g. ``"conv_child123"``.
+    :param conversation_store: Store holding the child's labels.
+    """
+    from omnigent.runner.subagent_work import (
+        SUBAGENT_DELIVERED_ID_LABEL_KEY,
+        SUBAGENT_DISPATCH_ID_LABEL_KEY,
+        new_subagent_work_id,
+        undelivered_subagent_dispatch_id,
+    )
+
+    try:
+        labels = await asyncio.to_thread(
+            conversation_store.get_labels,
+            child_id,
+            (SUBAGENT_DISPATCH_ID_LABEL_KEY, SUBAGENT_DELIVERED_ID_LABEL_KEY),
+        )
+        if undelivered_subagent_dispatch_id(labels) is not None:
+            return
+        await asyncio.to_thread(
+            conversation_store.set_labels_if_match,
+            child_id,
+            {SUBAGENT_DISPATCH_ID_LABEL_KEY: labels.get(SUBAGENT_DISPATCH_ID_LABEL_KEY)},
+            {SUBAGENT_DISPATCH_ID_LABEL_KEY: new_subagent_work_id()},
+        )
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Could not keep sub-agent %s result for its parent's recovery",
+            child_id,
+            exc_info=True,
+            extra={"session_id": child_id},
+        )
+
+
 def _drive_terminal_resolved_elicitation(session_id: str, persisted: ConversationItem) -> None:
     """
     Feed a mirrored tool item into the terminal-resolved fast path.
@@ -6517,6 +6764,13 @@ async def _mark_runner_sessions_offline_once(
                     ):
                         session_live_state.forget_live_status(conv.id)
                         _publish_status(conv.id, "idle", persist_live_status=False)
+                        await _report_subagent_outcome_to_parent_runner(
+                            conv.id,
+                            conversation_store,
+                            _STOPPED_SUBAGENT_STATUS,
+                            lost_runner_id=stopped_runner_id,
+                            child=conv,
+                        )
                 if _intentional_stop_sessions.get(conv.id) == stopped_runner_id:
                     _intentional_stop_sessions.pop(conv.id, None)
             continue
@@ -6597,6 +6851,13 @@ async def _mark_runner_sessions_offline_once(
                 )
         await record_subagent_activity(
             conv.id, "returned", conversation_store, turn_id=turn_id, status="failed"
+        )
+        await _report_subagent_outcome_to_parent_runner(
+            conv.id,
+            conversation_store,
+            _lost_runner_subagent_status(error),
+            lost_runner_id=conv.runner_id,
+            child=conv,
         )
         await _persist_session_status_error_labels(
             conv.id, error, conversation_store, owner_runner_id=conv.runner_id
@@ -9827,6 +10088,7 @@ async def _persist_native_terminal_failure(
         conv,
         error,
         runner_router,
+        conversation_store,
     )
     return consumed.id
 
@@ -9924,7 +10186,9 @@ async def _persist_host_launch_failure_turn(
     )
     # A host-launched sub-agent that cannot start must wake its parent,
     # the same way a boot failure does — no-ops for top-level sessions.
-    await _forward_native_subagent_terminal_failure(session_id, conv, error, runner_router)
+    await _forward_native_subagent_terminal_failure(
+        session_id, conv, error, runner_router, conversation_store
+    )
     return consumed.id
 
 
@@ -9933,6 +10197,7 @@ async def _forward_native_subagent_terminal_failure(
     conv: Conversation,
     error: ErrorData,
     runner_router: RunnerRouter | None,
+    conversation_store: ConversationStore,
 ) -> None:
     """
     Wake the parent runner when a native sub-agent fails to boot its terminal.
@@ -9946,9 +10211,12 @@ async def _forward_native_subagent_terminal_failure(
     ``mark_subagent_work_terminal(status="failed")``, which marks the
     parent's work entry terminal and wakes the parent.
 
-    Callers have already stored and published the failed turn, so a forward
-    that doesn't land is logged rather than raised: failing the request would
-    only invite the sender to resend a message that was already taken.
+    When that runner can't take it, the edge goes to the parent's runner. If
+    neither does, the child's result is marked undelivered so the parent's next
+    runner recovers it. Callers have already stored and published the failed
+    turn, so a forward that doesn't land is logged rather than raised: failing
+    the request would only invite the sender to resend a message that was
+    already taken.
 
     No-ops for non-sub-agent sessions and for codex-internal sub-agents
     (tracked inside the same app-server thread tree, with no runner
@@ -9960,6 +10228,8 @@ async def _forward_native_subagent_terminal_failure(
     :param error: Boot error to relay to the parent as the turn result.
     :param runner_router: Router used to resolve the sub-agent's runner,
         or ``None`` (then the global client is used).
+    :param conversation_store: Store used to read the parent's binding and
+        mark the result undelivered.
     :returns: None.
     """
     if conv.kind != "sub_agent" or _is_codex_native_subagent(conv):
@@ -9975,6 +10245,33 @@ async def _forward_native_subagent_terminal_failure(
         runner_router,
         forward_body,
     )
+    if (
+        (runner_result is None or runner_result.status_code >= 400)
+        and conv.parent_conversation_id is not None
+        and _subagent_has_parent_inbox_work(conv)
+    ):
+        try:
+            parent = await asyncio.to_thread(
+                conversation_store.get_conversation, conv.parent_conversation_id, label_keys=()
+            )
+        except Exception:  # noqa: BLE001
+            _logger.warning(
+                "Could not read the parent of sub-agent %s that failed to start",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            parent = None
+        rerouted = await _post_subagent_status_to_parent_runner(
+            conv,
+            parent,
+            runner_router,
+            forward_body["data"],
+            unavailable_runner_id=conv.runner_id,
+        )
+        runner_result = rerouted or runner_result
+        if not _parent_runner_took_status(rerouted):
+            await _retain_subagent_result_for_parent_recovery(session_id, conversation_store)
     try:
         _require_external_status_forward(session_id, "failed", runner_result)
     except OmnigentError as exc:
@@ -13195,6 +13492,7 @@ async def _relay_runner_stream(
                 ),
             )
             if decision == "intentional_stop":
+                stopped_mid_turn = _session_status_cache.get(session_id) in _MID_TURN_STATUSES
                 # An expected drop must not erase a real failure reported during
                 # teardown: preserve its labels when the sticky status stays failed.
                 _publish_status(session_id, "idle")
@@ -13204,6 +13502,13 @@ async def _relay_runner_stream(
                         None,
                         conversation_store,
                     )
+                    if stopped_mid_turn:
+                        await _report_subagent_outcome_to_parent_runner(
+                            session_id,
+                            conversation_store,
+                            _STOPPED_SUBAGENT_STATUS,
+                            lost_runner_id=runner_id,
+                        )
             elif decision == "server_shutdown":
                 # This server closed the tunnel on its way down; the runner is
                 # reachable, just not by a process that stopped listening. The
@@ -13333,6 +13638,12 @@ async def _record_turn_lost_with_runner(
     if conversation is None or conversation.parent_conversation_id is not None:
         await record_subagent_activity(
             session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
+        )
+        await _report_subagent_outcome_to_parent_runner(
+            session_id,
+            conversation_store,
+            _lost_runner_subagent_status(_RUNNER_DISCONNECT_ERROR),
+            lost_runner_id=runner_id,
         )
     await _persist_session_status_error_labels(
         session_id,

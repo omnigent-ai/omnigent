@@ -1915,6 +1915,7 @@ async def _send_hello(
         CAP_FILESYSTEM_ATTACHMENTS,
     )
     from omnigent.runner.background_titles.service import CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS
+    from omnigent.runner.subagent_work import CAP_PROVISIONAL_SUBAGENT_FAILURE
     from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 
     await send_text(
@@ -1934,6 +1935,7 @@ async def _send_hello(
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
                     CAP_PROJECT_INSTRUCTION_REFRESH,
                     CAP_CONNECTION_DELIVERY_NOTICE,
+                    CAP_PROVISIONAL_SUBAGENT_FAILURE,
                     *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
                 ],
                 telemetry_opt_out=_tel_opt_out,

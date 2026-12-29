@@ -11665,7 +11665,7 @@ async def _cleanup_drained_subagent_work(
     from omnigent.runner import subagent_work as _subagent_work
 
     entry = _subagent_work.get_subagent_work(child_id)
-    if entry is not None and entry.work_id == work_id and entry.launch_timed_out:
+    if entry is not None and entry.work_id == work_id and entry.provisional_failure:
         return
     _subagent_work.unregister_subagent_work(
         child_id,
