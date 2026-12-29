@@ -132,7 +132,7 @@ export function TicketPriorityPicker({
   function choose(next: Priority) {
     if (!editable || !active || write.isPending) return;
     setOpen(false);
-    if (next !== priority) write.mutate({ priority: next });
+    write.mutate({ priority: next });
   }
   return (
     <span className="flex min-w-0 flex-col items-start gap-1">

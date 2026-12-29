@@ -232,6 +232,7 @@ function serve({
     ticket: newTicket(),
     ticketRows: null as Ticket[] | null,
     ticketPageGate: null as Promise<void> | null,
+    ticketReadGate: null as Promise<void> | null,
     signOffs: null as TicketSignOffs | null,
     stages: structuredClone(STAGES),
     roles: structuredClone(ROLES),
@@ -540,6 +541,12 @@ function serve({
         const { outputs, ...edit } = body as TicketEdit;
         Object.assign(state.ticket, edit);
         if (outputs) state.outputs.push(...outputs.map(({ url }) => ({ url })));
+      } else if (state.ticketReadGate) {
+        const gate = state.ticketReadGate;
+        state.ticketReadGate = null;
+        const snapshot = structuredClone(state.ticket);
+        await gate;
+        return json(snapshot);
       }
       return json(state.ticket);
     }
@@ -2276,21 +2283,21 @@ describe("Ticket priority", () => {
 
   it("returns focus after a keyboard pick and keeps the saved chip through pending writes and refusals", async () => {
     const server = serve();
-    server.ticket.priority = 2;
+    server.ticket.priority = 0;
     const view = mount(<TicketView />);
-    await screen.findByRole("button", { name: "Priority: High" });
+    await screen.findByRole("button", { name: "Priority: No priority" });
     fireEvent.keyDown(document.body, { key: "p" });
     const urgent = await screen.findByRole("option", { name: "Urgent" });
     server.refuseEdit = true;
     fireEvent.click(urgent);
     expect(await screen.findByRole("alert")).toHaveTextContent("Edit refused");
-    expect(screen.getByRole("button", { name: "Priority: High" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Priority: No priority" })).toBeVisible();
     server.refuseEdit = false;
     let release!: () => void;
     server.editGate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const trigger = screen.getByRole("button", { name: "Priority: High" });
+    const trigger = screen.getByRole("button", { name: "Priority: No priority" });
     fireEvent.click(trigger);
     await screen.findByRole("combobox", { name: "Change priority to…" });
     await userEvent.keyboard("1");
@@ -2299,12 +2306,26 @@ describe("Ticket priority", () => {
     expect(trigger).toHaveAttribute("aria-disabled", "true");
     await userEvent.keyboard("{Enter}");
     expect(screen.queryByRole("combobox", { name: "Change priority to…" })).toBeNull();
-    expect(server.ticket.priority).toBe(2);
+    expect(server.ticket.priority).toBe(0);
+    let releaseRefresh!: () => void;
+    server.ticketReadGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
     release();
-    await screen.findByRole("button", { name: "Priority: Urgent" });
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    await waitFor(() => expect(trigger).not.toHaveAttribute("aria-disabled", "true"));
+    expect(server.ticket.priority).toBe(1);
+    expect(trigger).toHaveAccessibleName("Priority: No priority");
+    await userEvent.click(trigger);
+    await screen.findByRole("combobox", { name: "Change priority to…" });
+    await userEvent.keyboard("0");
+    await waitFor(() => expect(server.ticket.priority).toBe(0));
+    releaseRefresh();
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(screen.getByRole("button", { name: "Priority: No priority" })).toBeVisible();
     expect(
       view.client.getQueryData<Ticket>(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.priority,
-    ).toBe(1);
+    ).toBe(0);
   });
 
   it.each([
