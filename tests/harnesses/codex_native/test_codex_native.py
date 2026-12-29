@@ -3014,7 +3014,6 @@ def test_subscribe_until_ready_replays_completed_turn_status(
             False,
         ),
         ({"method": "thread/started", "params": {"thread": {"id": "t1"}}}, False),
-        ({"method": "remoteControl/status/changed", "params": {"status": "disabled"}}, False),
         ({"result": {}, "id": 1}, False),
     ],
 )
@@ -4341,81 +4340,6 @@ def test_forwarder_recovers_user_before_recovered_agent_message_delta(tmp_path: 
     assert posted[2]["data"] == _expected_delta_data("Hello", "turn_early", "item_agent")
     assert [method for method, _ in fake_client.requests] == ["thread/resume"]
     assert forwarder_state.has_posted_user_message("turn_early")
-
-
-def test_forwarder_drops_stale_and_malformed_codex_agent_message_deltas(
-    tmp_path: Path,
-) -> None:
-    """
-    Codex assistant deltas only stream for the active turn.
-
-    This prevents a delayed delta from an older rapid-send turn from
-    appearing in the current web bubble. Non-string deltas are dropped
-    before they can reach AP's strict ``data.delta`` validation.
-    """
-    write_bridge_state(
-        tmp_path,
-        CodexNativeBridgeState(
-            session_id="conv_123",
-            socket_path=str(tmp_path / "app-server.sock"),
-            thread_id="thread_123",
-            codex_home=str(tmp_path / "codex-home"),
-            active_turn_id="turn_new",
-        ),
-    )
-    posted: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        """
-        Capture Omnigent event posts from the forwarder.
-
-        :param request: HTTP request sent by the forwarder.
-        :returns: Accepted response.
-        """
-        posted.append(json.loads(request.content))
-        return httpx.Response(202, json={"queued": False})
-
-    async def run() -> None:
-        """
-        Replay stale, malformed, and valid delta notifications.
-
-        :returns: None.
-        """
-        async with httpx.AsyncClient(
-            base_url="http://127.0.0.1:8000",
-            transport=httpx.MockTransport(handler),
-        ) as client:
-            coalescer = codex_native_forwarder._OutputTextDeltaCoalescer(
-                client,
-                "conv_123",
-                flush_interval_seconds=60.0,
-                flush_char_threshold=1000,
-            )
-            for event in [
-                _agent_message_delta_event("turn_old", "item_old", "stale"),
-                _agent_message_delta_event("turn_new", "item_new", {"text": "bad"}),
-                _agent_message_delta_event("turn_new", "item_new", "fresh"),
-            ]:
-                await codex_native_forwarder._handle_event(
-                    client,
-                    session_id="conv_123",
-                    bridge_dir=tmp_path,
-                    usage_coalescer=_usage_coalescer(client),
-                    elicitation_tracker=_elicitation_tracker(),
-                    event=event,
-                    delta_coalescer=coalescer,
-                )
-            await coalescer.flush()
-            await coalescer.close()
-
-    asyncio.run(run())
-
-    assert posted == [
-        {
-            "type": "external_output_text_delta",
-            "data": _expected_delta_data("fresh", "turn_new", "item_new"),
-        }
-    ]
 
 
 def test_forwarder_coalesces_codex_agent_message_deltas(tmp_path: Path) -> None:

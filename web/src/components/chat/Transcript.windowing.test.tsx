@@ -39,7 +39,7 @@ vi.mock("use-stick-to-bottom", async (importOriginal) => ({
 
 const viewport = 500;
 const rowHeight = 140;
-const gap = 16;
+const gap = 24;
 const bubbles = (session: string) =>
   Array.from({ length: 100 }, (_, index): Bubble => ({
     kind: "user",

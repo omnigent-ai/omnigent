@@ -383,6 +383,9 @@ class ServerInfoResponse(BaseModel):
     managed_sandboxes_enabled: bool
     factory_ticket_events_newest_first: bool = False
     durable_initial_input: bool = False
+    # Whether this server mounts its built-in user directory (``GET /auth/users``
+    # and the routes beside it), which the web app's Members page reads.
+    user_directory_available: bool
     ticket_activity_push: bool = False
     factory_project_updates: bool = False
     # Whether the per-project updates socket pushes ``settings_changed`` for ``changes``.
@@ -402,6 +405,8 @@ class ServerInfoResponse(BaseModel):
     public_sharing_enabled: bool
     public_sharing_max_level: Literal["read", "edit"] = "read"
     comment_sharing_enabled: bool
+    # Whether a grantee may leave a session shared with them (revoke their own grant).
+    session_leave_enabled: bool
     sibling_session_destinations: Literal[
         "current_host", "current_host_or_new_sandbox", "any_host"
     ] = "any_host"
@@ -2760,6 +2765,7 @@ def create_app(
     mount_factory_gateway: bool = False,
     import_save_concurrency: int | Callable[[], int] | None = None,
     activity_observer: ServerActivityObserver | None = None,
+    session_leave: DeploymentGate = True,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -3053,6 +3059,13 @@ def create_app(
         when the request was already keyed to the host.
     :param activity_observer: Receives a log of each operation
         :mod:`omnigent.server.activity_logging` lists. ``None`` logs nothing.
+    :param session_leave: Whether a grantee may leave a session shared with
+        them by revoking their own grant. Turn it off where grants come from an
+        access list outside this server, which a self-revoke can't change: the
+        route then refuses a self-revoke (403) and the web app offers no Leave.
+        A static bool or a zero-arg callable resolved per request; a callable
+        that raises counts as off. Reported by ``GET /v1/info`` as
+        ``session_leave_enabled``.
     :returns: A fully configured :class:`FastAPI` application.
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
@@ -4650,6 +4663,7 @@ def create_app(
     else:
         _comment_static = bool(comment_sharing)
         app.state.comment_sharing = lambda: _comment_static
+    app.state.session_leave = lambda: deployment_gate_enabled(session_leave, "session_leave")
     # Tracks in-flight background managed-host launches (POST
     # /v1/sessions returns before the sandbox exists) so a message
     # racing the provision can rendezvous instead of failing with
@@ -5602,6 +5616,9 @@ def create_app(
         # comment_sharing_enabled: whether comment-only grants may be created —
         # drives whether the Share modal offers the Comment level.
         comment_sharing_enabled = app.state.comment_sharing()
+        # session_leave_enabled: whether a grantee may leave a shared session —
+        # drives whether the web app offers Leave.
+        session_leave_enabled = app.state.session_leave()
         # server_version is the installed omnigent package version (same
         # source as /api/version), surfaced so the web UI can show it in the
         # session info popover alongside the per-session host version.
@@ -5682,6 +5699,7 @@ def create_app(
                 "factory_ticket_events_newest_first": app.state.factory is not None
                 and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
+                "user_directory_available": app.state.user_directory_available,
                 "ticket_activity_push": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
@@ -5700,6 +5718,7 @@ def create_app(
                 "public_sharing_enabled": public_sharing_enabled,
                 "public_sharing_max_level": app.state.public_sharing_max_level().value,
                 "comment_sharing_enabled": comment_sharing_enabled,
+                "session_leave_enabled": session_leave_enabled,
                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
                 "server_version": _server_version(),
                 "smart_routing_enabled": smart_routing_enabled,
@@ -7721,6 +7740,11 @@ def create_app(
             tags=["integrations"],
         )
 
+    # Whether the built-in user directory is mounted below. ``GET /v1/info``
+    # reports it, so the web app offers Members only where the page can load:
+    # not in header mode, and not for a custom provider, which gets no /auth routes.
+    app.state.user_directory_available = False
+
     # Mount the auth router that matches the active provider. OIDC and
     # accounts share the /auth prefix but expose different endpoints
     # under it (OIDC: /login, /callback, /logout, /cli-login, /cli-poll;
@@ -7779,6 +7803,7 @@ def create_app(
                 prefix="/auth",
                 tags=["auth"],
             )
+            app.state.user_directory_available = True
         elif isinstance(auth_provider, UnifiedAuthProvider):
             from omnigent.server.routes.auth import create_auth_router
 
@@ -7812,6 +7837,7 @@ def create_app(
                 prefix="/auth",
                 tags=["auth"],
             )
+            app.state.user_directory_available = True
         else:
             _logger.debug(
                 "Skipping built-in auth routes for custom provider %s",
