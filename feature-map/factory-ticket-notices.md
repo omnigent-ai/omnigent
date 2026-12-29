@@ -27,14 +27,11 @@ in the server's `OMNIGENT_FEATURES`. Enable Factory on the project, start its
 router and leave a role named QA without a session. The notices flag defaults
 off even with Factory enabled.
 
-For prompt-wait notices, the database must include `pending_elicitation_since`.
-Enable `factory` for the project owner and on the project, with its Lead set up
-and its selected router running. Keep `factory_digest_writes` enabled (it follows
-`factory` by default), the Factory background gate open, and the notifier running.
-If the notifier's `interval_scale` or `scan_interval` settings are supplied, neither
-may be negative. Beta storage must be ready for scans that use a database lease.
-Prompt notices do not require `factory_undelivered_notices` or
-`factory_agent_role_mentions`, and work with project reliability reminders disabled.
+For prompt notices, the database needs `pending_elicitation_since` (migration `9c27d4e8b6a1`).
+Include `factory` in `OMNIGENT_FEATURES` (`factory_digest_writes` follows it by default).
+Enable Factory on the project and keep its router session running.
+
+`factory_undelivered_notices` isn't needed for prompt notices.
 
 1. Comment `@QA please review` on an active ticket. The router can accept the
    fallback. Check the ticket for `Not delivered to QA: no available session`.
@@ -46,13 +43,10 @@ Prompt notices do not require `factory_undelivered_notices` or
 4. With no router session, comment `@QA please review` and wait out the
    24-hour pending window. The ticket shows `Not delivered to QA: notification
    expired`. See `test_expiry_names_the_mentioned_role_within_its_sql_budget`.
-5. Open a prompt in a project session and leave it unanswered for 30 minutes.
-   After the next board scan, check the router for one `Session … has been waiting
-   on a prompt since …` notice; overlapping prompts and scanner restarts must not
-   repeat it. Answer all prompts, then open another: it starts a new 30-minute
-   wait, including if the answers arrived while Factory was off. The clock-driven
-   `tests/factory/test_board_scan.py::test_prompt_period_notice_uses_durable_input_identity`
-   verifies the two notices without a real wait; the off/on sequence is covered by
+5. Open a prompt, wait 30 minutes, then check the router for one prompt-wait notice.
+   Answer all prompts; a new prompt starts a fresh 30-minute wait, even across Factory toggles.
+   Clock-driven coverage:
+   `tests/factory/test_board_scan.py::test_prompt_period_notice_uses_durable_input_identity` and
    `tests/stores/test_conversation_store.py::test_pending_period_starts_fresh_after_factory_off_zero_and_reenable`.
 
 ## Gotchas
