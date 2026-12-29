@@ -1,15 +1,17 @@
 // The new pull request page's header, in two rows: the way back, the PR's name, state and merge
-// status with where it's read in the top-right corner, then its sections and the panel's actions. It
+// status with the account its changes use in the top-right corner, then its sections and the panel's actions. It
 // measures what fits (see `pullRequestHeaderFit.ts`), so at any width every section, count and
 // status stays in view without scrolling.
 
 import { type ReactNode, useLayoutEffect, useRef } from "react";
 import {
   ArrowLeftIcon,
+  ChevronDownIcon,
   FileDiffIcon,
   GitCommitHorizontalIcon,
   type LucideIcon,
   MessagesSquareIcon,
+  UserRoundIcon,
 } from "lucide-react";
 
 import {
@@ -36,6 +38,13 @@ import { SHOW_ALL_PULL_REQUESTS_LABEL } from "@/shell/workspaceCommands/model";
 import type { GitProviderCopy } from "@/lib/gitProviders";
 
 import type { PullRequestDetailsState, PullRequestPreview } from "./detailsLayout";
+import { shownLogin } from "./pullRequestAccountScope";
+import {
+  ACCOUNT_TRIGGER_CLASS,
+  accountTriggerText,
+  PullRequestAccountTrigger,
+  type PullRequestHeaderAccount,
+} from "./PullRequestAccountTrigger";
 import {
   PullRequestChangeNotice,
   PullRequestLifecycleOwner,
@@ -214,6 +223,12 @@ export function PullRequestPageHeader({
               />
             </span>
           )}
+          {state.account && (
+            // The account the PR's changes use belongs to the PR as a whole: the top-right corner.
+            <div className="pr-page-header-source">
+              <PullRequestAccountTrigger account={state.account} fit={fit.source} />
+            </div>
+          )}
         </div>
         {/* The confirmations and ⌘K rows, on every tab. */}
         <PullRequestLifecycleOwner pr={state.lifecycle} active={state.active} />
@@ -245,6 +260,7 @@ export function PullRequestPageHeader({
           lifecycle={pr.state ? { state: pr.state, isDraft: pr.isDraft } : null}
           stack={state.stack}
           mergeStatus={mergeStatus}
+          account={state.account}
         />
       </div>
     </div>
@@ -464,13 +480,16 @@ function HeaderSizers({
   lifecycle,
   stack,
   mergeStatus,
+  account,
 }: {
   names: Record<PullRequestHeaderName, string>;
   sections: PullRequestPageSection[];
   lifecycle: { state: string; isDraft: boolean } | null;
   stack: PullRequestStackView | null;
   mergeStatus: HeaderMergeStatus | null;
+  account?: PullRequestHeaderAccount;
 }) {
+  const accountLogin = account ? shownLogin(account.info.auth.selected_account) : null;
   return (
     <span aria-hidden className="pr-page-header-sizers" data-header-sizers>
       {(["full", "repository", "number"] as const).map((length) => (
@@ -494,6 +513,14 @@ function HeaderSizers({
           >
             <MergeStatusBadgeFace status={mergeStatus.status} length={length} />
           </Badge>
+        ))}
+      {account &&
+        (["full", "short", "icon"] as const).map((form) => (
+          <span key={form} data-header-source={form} className={ACCOUNT_TRIGGER_CLASS}>
+            <UserRoundIcon className="size-3.5 shrink-0" />
+            {form !== "icon" && <span>{accountTriggerText(accountLogin, form)}</span>}
+            <ChevronDownIcon className="size-3 shrink-0" />
+          </span>
         ))}
       <SectionTabsMeasure tabs={sectionTabs(sections)} data-header-sections="" />
     </span>

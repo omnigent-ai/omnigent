@@ -316,7 +316,7 @@ async def test_invalid_workflow_creates_no_session(
     assert [session.id for session in conversations.list_conversations().data] == before
 
 
-@pytest.mark.parametrize("features", ["", "workflows,-workflows"])
+@pytest.mark.parametrize("features", ["-workflows", "workflows,-workflows"])
 async def test_disabling_workflows_blocks_api_and_tools_without_changing_saved_data(
     client: httpx.AsyncClient, app: FastAPI, db_uri: str, features: str
 ) -> None:
@@ -374,7 +374,7 @@ async def test_disabling_workflows_blocks_api_and_tools_without_changing_saved_d
         assert response.status_code == 200, response.text
         assert response.json()["error"]["message"] == "Workflows are disabled on this server"
 
-    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "workflows"})
+    app.state.feature_flags = resolve_feature_flags({})
     info = (await client.get("/v1/info")).json()
     assert info["features"]["workflows"] is True
     assert info["workflows"] is True and info["session_journal"] is True

@@ -21,6 +21,37 @@ class PullRequestError(ValueError):
     reason: str | None = None
 
 
+class RateLimitedError(PullRequestError):
+    """A read that failed because GitHub is rate limiting the host's login."""
+
+    reason = "rate_limited"
+
+    def __init__(self, host: str | None, retry_after_s: float | None = None) -> None:
+        where = f" on {host}" if host else ""
+        when = (
+            f"Reads resume in about {max(1, round(retry_after_s / 60))} min."
+            if retry_after_s is not None
+            else "Reads resume shortly."
+        )
+        super().__init__(f"GitHub is rate limiting the host's login{where}. {when}")
+        self.host = host
+
+
+SANDBOX_ACCOUNT_MESSAGE = (
+    "A sandbox makes changes only as its own GitHub account, so its account can't be"
+    " switched. Nothing was changed."
+)
+
+
+class SandboxAccountError(PullRequestError):
+    """An account switch on a sandbox host, whose writes ignore it; nothing was saved."""
+
+    reason = "sandbox_account"
+
+    def __init__(self) -> None:
+        super().__init__(SANDBOX_ACCOUNT_MESSAGE)
+
+
 class PullRequestChangedError(PullRequestError):
     """The pull request's head moved since the user saw it; nothing was written."""
 

@@ -1,10 +1,9 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
 import { ChevronRightIcon, Loader2Icon, SquareTerminalIcon } from "lucide-react";
 
 import { useAgentTurnActive } from "@/components/chat/chatBubbleParts";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { throttleAnimations } from "@/lib/throttledAnimations";
 import type { BackgroundTaskInfo } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/chatStore";
@@ -80,7 +79,11 @@ function TaskCommand({ command, label }: { command: string; label: string }) {
  * working cue (spinner + accessible name), since on a phone the end-of-thread
  * shimmer scrolls off screen.
  */
-export function BackgroundTaskIndicator({ className }: { className?: string }) {
+export const BackgroundTaskIndicator = memo(function BackgroundTaskIndicator({
+  className,
+}: {
+  className?: string;
+}) {
   const bgCount = useChatStore((s) => s.backgroundTaskCount);
   const bgTasks = useChatStore((s) => s.backgroundTasks);
   const conversationId = useChatStore((s) => s.conversationId);
@@ -145,7 +148,6 @@ export function BackgroundTaskIndicator({ className }: { className?: string }) {
           >
             {agentWorking ? (
               <Loader2Icon
-                ref={throttleAnimations}
                 data-testid="background-task-working"
                 className="size-3.5 animate-spin motion-reduce:animate-none"
                 aria-hidden="true"
@@ -237,4 +239,4 @@ export function BackgroundTaskIndicator({ className }: { className?: string }) {
       </Popover>
     </>
   );
-}
+});

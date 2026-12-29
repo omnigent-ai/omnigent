@@ -458,6 +458,12 @@ Fields:
     show the session as waiting, with its composer free. Each entry has
     the same shape as a `background_tasks` entry. Omitted otherwise.
 
+  waiting (boolean, optional)
+    `true` while the session's turn has ended but it waits on background
+    work, such as sub-agents or workers it started. `status` still reads
+    `"running"` then; clients that know this field treat the turn as
+    finished, so the composer is free. `false` otherwise.
+
   created_at (integer, required)
     Unix timestamp (seconds) when the session was created.
 
@@ -525,8 +531,11 @@ Fields:
     delivered, e.g. because the managed sandbox host did not come online.
     Same `{pending_id, content, created_by?}` shape as `pending_inputs`, in
     submission order. File blocks keep their `file_id`, so attachments stay
-    downloadable from this session. Clients show these as undelivered
-    messages; a `retry_session` that redelivers them removes them.
+    downloadable from this session. Each also carries `preceding_item_ids`
+    and `following_item_ids`: up to 20 ids each of the transcript items
+    saved just before it (newest first) and just after it (oldest first).
+    Clients show these as undelivered messages next to the nearest of those
+    items they render; a `retry_session` that redelivers them removes them.
 
   todos (array, default `[]`)
     Current native Plan/TODO list reported by a harness.
@@ -680,8 +689,14 @@ already uploaded or registered an agent. The response is the full
     immediately with `host_id` / `workspace` null, and they appear
     on `GET /v1/sessions/{id}` once the sandbox host registers. A
     message POSTed before the launch settles waits for it (and
-    reports the launch failure as 503 if it failed) instead of
-    failing with "no runner bound". 400 when the server has no
+    reports a settled launch failure as 409 `managed_launch_failed`,
+    including its recorded cause) instead of
+    failing with "no runner bound". A message that waits out a launch
+    still running (at create, or when a stopped sandbox is woken) gets
+    503 `sandbox_starting` if it sent
+    `x-omnigent-hold-when-host-offline: on`, otherwise 503
+    `runner_unavailable`. Neither case records the message, so it can
+    be sent again. 400 when the server has no
     `sandbox:` config or the configured provider lacks managed
     support. Deleting a managed session terminates its sandbox
     (best-effort), including a session deleted mid-provision.
@@ -1128,9 +1143,18 @@ Request body matches `SessionEventInput`:
                                   published `session.usage` event additionally
                                   carries `total_cost_usd` (cumulative session
                                   spend, USD) when the session is priced; it is
-                                  omitted when unpriced. The same value is seeded
-                                  on the session snapshot as `total_cost_usd`
-                                  (`null` when unpriced). With
+                                  omitted when unpriced. A context-only report
+                                  publishes the event without cost fields. A
+                                  cost report that lands while its spawn tree's
+                                  roll-up runs, or within about a second (longer
+                                  for large trees) after one, publishes only its
+                                  context fields at once, or nothing if it has
+                                  none; the tree's next roll-up publishes the
+                                  cost, and a failed deferred roll-up is logged
+                                  and dropped. Clients keep their cached cost
+                                  while the fields are absent. The priced total is
+                                  also seeded on the session snapshot as
+                                  `total_cost_usd` (`null` when unpriced). With
                                   `OMNIGENT_HIDE_COST=1` both omit the cost and
                                   carry `cost_hidden: true`, so clients clear a
                                   cached cost.
@@ -1183,12 +1207,17 @@ Request body matches `SessionEventInput`:
 {"queued": false}                           # "interrupt" and status/control bypasses
 {"queued": false, "item_id": "item_..."}    # "external_conversation_item"
 {"queued": true, "pending_id": "pending_..."} # native-terminal "message" (see below)
+{"queued": true, "rejected": true, "reason": "..."} # definitive native launch failure
 [{"queued": false, "item_id": "item_..."}, ...] # top-level event array
 
 400 Bad Request — unknown `type`, or `data` fails the per-type schema
 404 Not Found — no session with that id
 422 Unprocessable Entity — request body fails Pydantic validation
 ```
+
+**Definitive native launch failures** retain HTTP 202 and return `rejected: true`
+with a `reason`. The input was consumed as a failed turn; it is not queued for
+later delivery. Clients can report the failure and cancel associated future work.
 
 **Native-terminal `message` events return `pending_id`.** On
 claude-native / codex-native sessions a web-composer `message` is NOT
@@ -1222,7 +1251,24 @@ also settles the web messages still queued at that moment: they leave
 drains it without persisting a `native_prompt_not_recorded` error (an
 exact mirror of it still drains it normally, since the agent did record
 it). A message sent after the Stop, or an interrupt the runner did not
-accept, leaves the queue as it was. The internal terminal-observed
+accept, leaves the queue as it was. An interrupt the runner answers with
+an error status returns 503 `runner_unavailable` and emits no
+`session.interrupted`, since the turn is still running. When the runner
+cannot be reached at all, the route still emits `session.interrupted` so
+a client stuck on a gone runner can clear. `session.interrupted` names
+the turn the Stop targeted as `data.response_id` when the server knew
+it (the session's active response when the Stop arrived). When another
+turn is active by the time the runner answers (its response id differs
+from the stopped one), the server omits `session.interrupted` on both
+the accepted and the unreachable path, and does not settle the queued
+messages the Stop captured, since the newer turn may own them. The
+fence is left as it is on that path: the newer turn's running edge has
+already lifted it. Clients also ignore a `session.interrupted` whose
+`response_id` names a different, known active response, so an event
+from an older server or from a path the server cannot scope still does
+not finalize the wrong turn. A client with no active id, an event
+without `response_id` (a turn that had no id when stopped), or a
+matching id treats the event as the stop of its active turn. The internal terminal-observed
 envelopes also bypass the queue: `external_conversation_item`
 appends/broadcasts an already-observed item and returns its stored
 `item_id`, while `external_output_text_delta` publishes a transient
@@ -1298,6 +1344,35 @@ Request body matches `SessionForkRequest`:
     its transcript from the truncated items instead of resuming the
     source's full native transcript. When null or omitted, the full
     history is copied.
+
+  continuation (boolean, default false)
+    The fork carries the source's conversation on, as a terminal
+    `/rewind` does, rather than starting a new one. It is shared as the
+    source is: the source's grants are copied before the fork is returned
+    (public access only where the server's sharing policy still allows
+    it) instead of applying the creation defaults. Only the source's
+    owner may ask (403 otherwise). A history of more than 10000 items, or
+    a source with more than 100 grants, is refused with 400 instead of
+    being copied in part; a grant the sharing policy no longer allows for
+    the source's working directory (an unknown one counts as not allowed
+    under the restricted policy) is not copied. Refused with 400 unless
+    `GET /v1/info` reports `session_fork_continuation: true`. Cannot be
+    combined with `side_chat`. With `empty: true` (only valid with
+    `continuation`, and not with `up_to_response_id`) none of the history is
+    copied, as for a rewind to before the first prompt; the fork is still
+    shared as the source is.
+
+  side_chat (boolean, default false)
+    Creates the fork as a side chat: hidden from the session list,
+    listed by `GET /v1/sessions/{source_id}/side_chats`, and allowed
+    only for the owner of the source's root session (403 otherwise).
+    The fork records the source response it branched from in the
+    `omnigent.side_chat.source_response_id` label only when
+    `up_to_response_id` is given (a side chat from that response, copying
+    history only up to it). The list endpoint returns it as
+    `source_response_id` on each entry (null when the side chat was not
+    started from a response), so clients can link a response to its side
+    chats. Only the owner gets any entries.
 
   host_type (string, "external" | "managed", default "external")
     How the fork's host is obtained. `"external"` (the default, and
@@ -1396,7 +1471,9 @@ Content-Type: application/json
 {
   "sandbox_provider": "modal",                          // optional
   "host_id": "0123456789abcdef0123456789abcdef",        // optional
-  "workspace": "https://github.com/org/repo#main"       // optional
+  "workspace": "https://github.com/org/repo#main",      // optional
+  "sandbox_profile_id": "build",                        // optional
+  "sandbox_profile_revision": "2026.10"                 // optional
 }
 
 Request body matches `SessionManagedHostRequest`. Each field means what
@@ -1417,13 +1494,21 @@ it does on a `host_type: "managed"` fork:
     sandbox as the session's working directory; null gives the
     session an empty sandbox.
 
+  sandbox_profile_id / sandbox_profile_revision (string | null, optional)
+    Sandbox profile for a session with no host and no saved profile,
+    such as an import, sent only when `GET /v1/info` reports
+    `managed_host_sandbox_profile`. Saved like a create-time
+    selection; null takes the provider's default. A session that
+    already has a profile keeps it.
+
 202 Accepted — body matches `SessionResponse`, with `host_id` and
   `workspace` null and `sandbox_status` reporting the launch.
 
 400 Bad Request — the session is a sub-agent or side chat, has no
   agent binding, already runs in a sandbox, or asks for a sandbox
   this server has not configured or whose provider manages sandbox
-  profiles
+  profiles; or names a sandbox profile for a session that has a host
+  or a different saved profile
 403 / 404 — the caller does not own the session, or (403) the server's
   nested-agent destination policy keeps this session off new sandboxes
 409 Conflict — a runner is still bound, the session has no host to
@@ -1604,7 +1689,7 @@ stream and surface queue/interrupt semantics.
 | `session.codex_approval_mode` | `SessionCodexApprovalModeEvent` | `{type, conversation_id, approval_mode: "ask-for-approval" \| "approve-for-me" \| "full-access" \| "read-only"}` |
 | `session.background_tasks` | `SessionBackgroundTasksEvent` | `{type, conversation_id, background_task_count: int, background_tasks: BackgroundTaskInfo[]}` |
 | `session.input.consumed` | `SessionInputConsumedEvent` | `{type, data: {queued_item_id, type, data, position}}` (nested envelope) |
-| `session.interrupted` | `SessionInterruptedEvent` | `{type, data: {requested_at, queued_item_id?: null}}` (nested envelope) |
+| `session.interrupted` | `SessionInterruptedEvent` | `{type, data: {requested_at, response_id?: string, queued_item_id?: null}}` (nested envelope; `response_id` is the Stopped turn, see above) |
 | `session.created` | `SessionCreatedEvent` | `{type, conversation_id: <parent>, child_conversation_id, agent_id, ...}` — emitted on the PARENT session's stream when a sub-agent is spawned. |
 
 > **Note on `session.input.consumed`:** This event name and payload
@@ -1671,6 +1756,18 @@ across turns, transient races during reconnect are bounded to the
 in-flight HTTP roundtrip rather than the full turn duration. Clients
 should rely on `session.input.consumed` events and item-id dedupe
 against the snapshot to reconcile accepted inputs.
+
+User message items and `session.input.consumed` may carry `origin` (for example,
+`"loop"`). It identifies a generated prompt: it can label the message, but must
+not acknowledge an unrelated human send via FIFO. Reconnect should reconcile
+snapshot-replayed entries by `pending_inputs` ids, since native transcript text
+can differ from the submitted content.
+
+Native slash-command receipts carry `cleared_pending_id`: a string names the
+acknowledged entry; null means the server correlated no pending entry (including
+expired correlation); absent means a legacy receipt. A client may reconcile a
+unique, accepted local command by text when its id is unavailable, but should
+preserve ambiguous duplicates and unsent drafts. Correlation is ephemeral.
 
 Native shell-mode inputs (`!cmd`) settle when the matching `terminal_command`
 input is persisted. Its output does not acknowledge an input, and no

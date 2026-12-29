@@ -111,7 +111,7 @@ describe("the comment while it's edited", () => {
     expect(screen.getByRole("textbox", { name: "Edit comment" })).toBeDisabled();
   });
 
-  it("offers Keep Mine and Load Latest when GitHub's text changed", () => {
+  it("offers Keep mine and Load latest when GitHub's text changed", () => {
     const state = editing(
       { editing: { text: "Mine", expected: "Before" }, conflict: { current: "Theirs" } },
       {},
@@ -123,8 +123,8 @@ describe("the comment while it's edited", () => {
     ).toBeVisible();
     // Save waits for a choice, so it never silently overwrites theirs.
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Keep Mine" }));
-    fireEvent.click(screen.getByRole("button", { name: "Load Latest" }));
+    fireEvent.click(screen.getByRole("button", { name: "Keep mine" }));
+    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
     expect(state.actions!.keepMine).toHaveBeenCalled();
     expect(state.actions!.loadLatest).toHaveBeenCalled();
   });
@@ -147,12 +147,12 @@ describe("a change GitHub didn't confirm", () => {
     },
   };
 
-  it("says so in one short line, with Check Again and Open on GitHub", () => {
+  it("says so in one short line, with Check again and Open on GitHub", () => {
     const open = vi.fn();
     const state = editing({ unknown }, {}, { unconfirmed: true });
     show(state, open);
     expect(screen.getByRole("status")).toHaveTextContent("GitHub didn’t confirm this change.");
-    fireEvent.click(screen.getByRole("button", { name: "Check Again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     fireEvent.click(screen.getByRole("button", { name: "Open on GitHub" }));
     expect(state.actions!.checkAgain).toHaveBeenCalled();
     expect(open).toHaveBeenCalled();
@@ -165,14 +165,14 @@ describe("a change GitHub didn't confirm", () => {
 });
 
 describe("text kept after the comment was deleted", () => {
-  it("shows it with Copy Text and Discard", () => {
+  it("shows it with Copy text and Discard", () => {
     const state = editing({ tombstone: { text: "My edit" } }, {}, { kept: true });
     show(state);
     expect(
       screen.getByText("This comment was deleted on GitHub. Your edit wasn’t saved."),
     ).toBeVisible();
     expect(screen.getByText("My edit")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Copy Text" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy text" }));
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
     expect(state.actions!.copyKept).toHaveBeenCalled();
     expect(state.actions!.discardKept).toHaveBeenCalled();
@@ -200,7 +200,7 @@ describe("the confirmations", () => {
     expect(state.confirmDelete).not.toHaveBeenCalled();
   });
 
-  it("asks before discarding changed text, with Keep Editing focused", async () => {
+  it("asks before discarding changed text, with Keep editing focused", async () => {
     const state = editing(
       { editing: { text: "Changed", expected: "Before" } },
       { discardAsked: true },
@@ -210,7 +210,7 @@ describe("the confirmations", () => {
     expect(
       screen.getByRole("dialog", { name: "Discard your changes to this comment?" }),
     ).toBeVisible();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Keep Editing" })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Keep editing" })).toHaveFocus());
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
     expect(state.confirmDiscard).toHaveBeenCalled();
   });

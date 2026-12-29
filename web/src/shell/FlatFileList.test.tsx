@@ -67,24 +67,6 @@ describe("FlatFileList runner-offline state", () => {
 });
 
 describe("FlatFileList status / download alignment", () => {
-  it("shows file size using the same caption treatment as the Files tree", () => {
-    renderList({
-      files: [
-        {
-          path: "src/app.ts",
-          name: "app.ts",
-          status: "modified",
-          bytes: 2048,
-          modified_at: null,
-          lines_added: null,
-          lines_removed: null,
-        },
-      ],
-    });
-
-    expect(screen.getByText("2.0 KB")).toHaveClass("text-sm", "text-muted-foreground");
-  });
-
   it("keeps status separate while actions replace the far-right file size", () => {
     renderList({
       files: [
@@ -115,15 +97,16 @@ describe("FlatFileList status / download alignment", () => {
 });
 
 describe("FlatFileList line-change counter", () => {
-  it("renders +added and −removed when both counts are present", () => {
+  it("shows edit time in the recent sort and keeps size and change counts in the tooltip", async () => {
     renderList({
+      sort: "recent",
       files: [
         {
           path: "src/app.ts",
           name: "app.ts",
           status: "modified",
           bytes: 2048,
-          modified_at: null,
+          modified_at: Math.floor(Date.now() / 1000) - 240,
           lines_added: 12,
           lines_removed: 3,
         },
@@ -132,6 +115,15 @@ describe("FlatFileList line-change counter", () => {
 
     expect(screen.getByText("+12")).toBeInTheDocument();
     expect(screen.getByText("−3")).toBeInTheDocument();
+    expect(screen.getByText("4m")).toBeInTheDocument();
+    expect(screen.queryByText("2.0 KB")).not.toBeInTheDocument();
+
+    fireEvent.focus(screen.getByRole("button", { name: "src/app.ts" }));
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("src/app.ts");
+    expect(tooltip).toHaveTextContent("Modified");
+    expect(tooltip).toHaveTextContent("+12 −3");
+    expect(tooltip).toHaveTextContent("2.0 KB");
   });
 
   it("shows only −removed for a deleted file (added is 0)", () => {

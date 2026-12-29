@@ -72,6 +72,10 @@ import { resetCodeHostContextReads } from "@/lib/codeHostContext";
 import { resetWorkspaceFastTrackForTests } from "@/lib/workspaceFastTrack";
 import { AttachPullRequestDialog } from "./AttachPullRequestDialog";
 import {
+  LINK_PULL_REQUEST_INPUT_LABEL,
+  LinkPullRequestInline,
+} from "./pullRequestLinks/LinkPullRequestInline";
+import {
   resetPullRequestIntentsForTests,
   useSessionPullRequestIntentStore,
 } from "@/store/sessionPullRequestIntents";
@@ -879,5 +883,138 @@ describe("a typed number resolved from the checkout's repositories", () => {
     const input = await renderDialog();
     await userEvent.type(input, "#5");
     expect(await screen.findByRole("option", { name: /acme\/tools#5/ })).toBeVisible();
+  });
+});
+describe("the empty Pull Requests list's inline Link a PR", () => {
+  /** The empty list's Link a PR, beside the picker every other entry point opens. */
+  function renderInline() {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <TooltipProvider>
+          <LinkPullRequestInline sessionId="current" />
+          <AttachPullRequestDialog />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+  }
+
+  async function openField() {
+    await userEvent.click(screen.getByRole("button", { name: "Link a PR" }));
+    const input = screen.getByRole("textbox", { name: LINK_PULL_REQUEST_INPUT_LABEL });
+    expect(input).toHaveFocus();
+    return input;
+  }
+
+  it("links a typed number in place, in one step, as the picker does", async () => {
+    // A host account with GitHub suggestions on offer, which the field doesn't show or read.
+    signInHost();
+    const githubQuery = installFastTrackShell({
+      ok: true,
+      data: { repository: [suggestion(30, "Speed up search")] },
+    });
+    state.attach.mockResolvedValue({
+      ...state.info,
+      selected_pr_url: "https://github.com/acme/app/pull/42",
+    });
+    renderInline();
+    const input = await openField();
+    expect(screen.queryByRole("combobox", { name: "Link a pull request" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Link" })).toBeDisabled();
+    await userEvent.type(input, "#42{Enter}");
+    expect(state.attach).toHaveBeenCalledTimes(1);
+    expect(state.attach).toHaveBeenCalledWith({
+      url: "https://github.com/acme/app/pull/42",
+      action: "attach",
+    });
+    expect(await screen.findByRole("button", { name: "Link a PR" })).toBeVisible();
+    expect(usePullRequestAttachStore.getState().lastAttached).toEqual({
+      sessionId: "current",
+      url: "https://github.com/acme/app/pull/42",
+    });
+    expect(state.toast).toHaveBeenCalledWith("Linked acme/app#42");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(githubQuery.mock.calls.map(([operation]) => operation)).not.toContain(
+      "pull_request_suggestions",
+    );
+  });
+
+  it("links a pasted link with the Link button, and ignores a repeat while it's pending", async () => {
+    let answer: (value: unknown) => void = () => {};
+    state.attach.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    renderInline();
+    const input = await openField();
+    await userEvent.type(input, "https://github.com/acme/app/pull/7");
+    await userEvent.click(screen.getByRole("button", { name: "Link" }));
+    const pending = screen.getByRole("button", { name: "Linking…" });
+    expect(pending).toBeDisabled();
+    await userEvent.type(input, "{Enter}");
+    expect(state.attach).toHaveBeenCalledTimes(1);
+    await act(async () =>
+      answer({ ...state.info, selected_pr_url: "https://github.com/acme/app/pull/7" }),
+    );
+    expect(await screen.findByRole("button", { name: "Link a PR" })).toBeVisible();
+  });
+
+  it("closes on Cancel or Escape, keeping the draft the picker shares", async () => {
+    renderInline();
+    const input = await openField();
+    await userEvent.type(input, "#7");
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("textbox", { name: LINK_PULL_REQUEST_INPUT_LABEL })).toBeNull();
+    const reopened = await openField();
+    expect(reopened).toHaveValue("#7");
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("textbox", { name: LINK_PULL_REQUEST_INPUT_LABEL })).toBeNull();
+    act(() => openPullRequestAttach("current"));
+    expect(await screen.findByRole("combobox", { name: "Link a pull request" })).toHaveValue("#7");
+    expect(state.attach).not.toHaveBeenCalled();
+  });
+
+  it("keeps the field and the draft with the host's error, until the draft changes", async () => {
+    state.attach.mockRejectedValue(hostRefusal("You don’t have access to acme/app#42."));
+    renderInline();
+    const input = await openField();
+    await userEvent.type(input, "#42{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "You don’t have access to acme/app#42.",
+    );
+    expect(input).toHaveValue("#42");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    await userEvent.type(input, "3");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each([
+    ["an already linked PR", "#1", "That pull request is already linked to this session."],
+    [
+      "text that names no PR",
+      "not a link",
+      "Paste a link like https://github.com/acme/app/pull/123, or type #123.",
+    ],
+  ])("explains %s without linking", async (_case, typed, message) => {
+    renderInline();
+    const input = await openField();
+    await userEvent.type(input, `${typed}{Enter}`);
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(state.attach).not.toHaveBeenCalled();
+    await userEvent.type(input, "x");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("asks for the host instead of linking while it's disconnected", async () => {
+    state.serveable = false;
+    renderInline();
+    const input = await openField();
+    await userEvent.type(input, "#42{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "To link a PR, please reconnect the session’s host.",
+    );
+    expect(state.attach).not.toHaveBeenCalled();
   });
 });

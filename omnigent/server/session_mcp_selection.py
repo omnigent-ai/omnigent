@@ -18,7 +18,12 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.mcp_selection import MCP_SELECTION_PREFIX, registry_selection_labels
+from omnigent.mcp_selection import (
+    FACTORY_MCP_SELECTION,
+    FACTORY_MCP_SERVICE,
+    MCP_SELECTION_PREFIX,
+    registry_selection_labels,
+)
 from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES, MCP_REGISTRY_SERVICE_ID_PATTERN
 
 if TYPE_CHECKING:
@@ -75,7 +80,7 @@ class RegistryMcpSelection:
         unique = _unique_services(services)
         owner = user_id or RESERVED_USER_LOCAL
         for service in unique:
-            if not _REGISTRY_SERVICE_ID.match(service):
+            if not _REGISTRY_SERVICE_ID.match(service) or service == FACTORY_MCP_SERVICE:
                 raise OmnigentError(
                     f"Invalid MCP service id {service!r}", code=ErrorCode.INVALID_INPUT
                 )
@@ -98,7 +103,9 @@ class RegistryMcpSelection:
         return tuple(
             key.removeprefix(MCP_SELECTION_PREFIX)
             for key, value in labels.items()
-            if key.startswith(MCP_SELECTION_PREFIX) and value == "1"
+            if key.startswith(MCP_SELECTION_PREFIX)
+            and value == "1"
+            and key != FACTORY_MCP_SELECTION
         )
 
 

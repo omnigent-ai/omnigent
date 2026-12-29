@@ -22,6 +22,8 @@ function makeRegistry() {
   const sent = []; // { channel, payload }
   const attached = [];
   const detached = [];
+  const visibilityAtAttach = [];
+  const visibilityAtDetach = [];
   const visibility = []; // booleans passed to any view's setVisible, in order
   const makeStubView = () => ({
     setBounds() {},
@@ -39,12 +41,18 @@ function makeRegistry() {
   const registry = createBrowserViewRegistry({
     WebContentsViewCtor: () => makeStubView(),
     createBoundsController: createBrowserViewBoundsController,
-    attachToHost: (view) => attached.push(view),
-    detachFromHost: (view) => detached.push(view),
+    attachToHost: (view) => {
+      visibilityAtAttach.push(visibility.at(-1));
+      attached.push(view);
+    },
+    detachFromHost: (view) => {
+      visibilityAtDetach.push(visibility.at(-1));
+      detached.push(view);
+    },
     sendToRenderer: (channel, payload) => sent.push({ channel, payload }),
     getHostZoomFactor: () => 1,
   });
-  return { registry, sent, attached, detached, visibility };
+  return { registry, sent, attached, detached, visibility, visibilityAtAttach, visibilityAtDetach };
 }
 
 describe("browserViewRegistry — view cap", () => {
@@ -131,6 +139,25 @@ describe("browserViewRegistry — first-navigate activation signal", () => {
       (s) => s.channel === "browser-host-active-changed" && s.payload.conversationId === "conv_1",
     );
     assert.equal(active.length, 1);
+  });
+
+  it("hides before removing and restores retained views before attaching", () => {
+    for (const target of [null, "browser-tab:conv_1:docs", "missing"]) {
+      ctx = makeRegistry();
+      ctx.registry.openOrNavigate("conv_1", "https://example.com");
+      ctx.registry.openOrNavigate("browser-tab:conv_1:docs", "https://docs.example.com");
+      ctx.registry.setActive("conv_1");
+      ctx.registry.setActive(target);
+      assert.deepEqual(ctx.visibilityAtDetach, [false]);
+      ctx.registry.setActive("conv_1");
+      assert.ok(ctx.visibilityAtAttach.every((visible) => visible === true));
+    }
+    ctx.registry.get("conv_1").view.setVisible = () => {
+      throw new Error("destroyed");
+    };
+    const removed = ctx.detached.length;
+    ctx.registry.setActive(null);
+    assert.equal(ctx.detached.length, removed + 1);
   });
 
   it("has() reports view existence for the re-mount probe", () => {
@@ -519,6 +546,7 @@ function makeEventCapturingRegistry(extra = {}) {
   const clipboardWrites = []; // copyTextToClipboard payloads
   const externalOpens = []; // openUrlExternal payloads
   const menus = []; // showContextMenu item lists
+  const copyImageCalls = []; // webContents.copyImageAt(x, y) invocations
   let copyCalls = 0; // webContents.copy() invocations
   let handlers; // { [event]: fn } for the single created view
   let windowOpenHandler;
@@ -536,6 +564,9 @@ function makeEventCapturingRegistry(extra = {}) {
           close() {},
           copy() {
             copyCalls += 1;
+          },
+          copyImageAt(x, y) {
+            copyImageCalls.push([x, y]);
           },
           removeListener() {},
           on(event, fn) {
@@ -564,6 +595,7 @@ function makeEventCapturingRegistry(extra = {}) {
     clipboardWrites,
     externalOpens,
     menus,
+    copyImageCalls,
     copyCalls: () => copyCalls,
     fire: (event, targetUrl) => {
       const ev = {
@@ -1043,7 +1075,7 @@ describe("browserViewRegistry — network-layer agent guard (DNS + connected add
         assert.equal(await registry.shouldCancelAgentResponse(request, partition), true);
         assert.deepEqual(
           registry.agentRequestHeaders({ ...request, requestHeaders: {} }, partition),
-          { requestHeaders: { "Cache-Control": "no-cache" } },
+          { requestHeaders: { "Cache-Control": "no-cache", "X-Omnigent-Agent-Browser": "1" } },
         );
       }),
     );
@@ -1412,8 +1444,11 @@ describe("browserViewRegistry — network-layer agent guard (DNS + connected add
     registry.openOrNavigate("browser-tab:conv_1:t1", "https://example.com/");
     const requestHeaders = { Accept: "text/html", "cache-control": "max-age=0" };
     const agentHeaders = (headers) =>
-      registry.agentRequestHeaders({ webContentsId: idOf("conv_1"), requestHeaders: headers })
-        .requestHeaders;
+      registry.agentRequestHeaders({
+        webContentsId: idOf("conv_1"),
+        requestHeaders: headers,
+        url: "https://example.com/",
+      }).requestHeaders;
     // Existing directives are kept; no-cache is added once, matched case-insensitively.
     assert.deepEqual(agentHeaders(requestHeaders), {
       Accept: "text/html",
@@ -1433,6 +1468,35 @@ describe("browserViewRegistry — network-layer agent guard (DNS + connected add
       {},
       "the direct registry tab without opts.agent keeps normal caching",
     );
+  });
+
+  it("marks agent requests to loopback names so a single-user Omnigent server can refuse them", () => {
+    const { registry, idOf } = makeNetworkGuardRegistry();
+    registry.openOrNavigate("conv_1", "https://example.com/", undefined, { agent: true });
+    registry.openOrNavigate("browser-tab:conv_1:t1", "https://example.com/");
+    const headersFor = (url, webContentsId = idOf("conv_1"), requestHeaders = {}) =>
+      registry.agentRequestHeaders({ webContentsId, requestHeaders, url }).requestHeaders;
+    for (const url of [
+      "http://localhost:5173/",
+      "http://127.0.0.1:8080/api",
+      "http://[::1]:3000/",
+      "ws://localhost:5173/socket",
+      "http://app.localhost:4000/",
+    ]) {
+      assert.equal(headersFor(url)["X-Omnigent-Agent-Browser"], "1", url);
+    }
+    // Public sites never see it; a page can't forge or drop it.
+    assert.equal(headersFor("https://example.com/")["X-Omnigent-Agent-Browser"], undefined);
+    assert.deepEqual(
+      headersFor("https://example.com/", idOf("conv_1"), { "x-omnigent-agent-browser": "0" }),
+      { "Cache-Control": "no-cache" },
+    );
+    assert.deepEqual(
+      headersFor("http://localhost:5173/", idOf("conv_1"), { "X-OMNIGENT-AGENT-BROWSER": "0" }),
+      { "Cache-Control": "no-cache", "X-Omnigent-Agent-Browser": "1" },
+    );
+    // A view without the agent policy keeps its requests as they are.
+    assert.equal(headersFor("http://localhost:5173/", idOf("browser-tab:conv_1:t1")), undefined);
   });
 
   it("leaves direct unenforced views and unattributed requests without a partition alone", async () => {
@@ -1627,6 +1691,57 @@ describe("browserViewRegistry — pane context menu", () => {
     fireContextMenu({ linkURL: "", selectionText: "   " });
     assert.equal(menus.length, 0);
   });
+
+  it("offers Copy Image over an image and routes it to copyImageAt", () => {
+    const { registry, fireContextMenu, menus, copyImageCalls } = makeEventCapturingRegistry();
+    registry.openOrNavigate("conv_1", "https://example.com/", undefined, { agent: true });
+    fireContextMenu({
+      linkURL: "",
+      selectionText: "",
+      mediaType: "image",
+      hasImageContents: true,
+      x: 12,
+      y: 34,
+    });
+    assert.equal(menus.length, 1, "an image right-click must pop a menu");
+    assert.deepEqual(
+      menus[0].map((item) => item.label),
+      ["Copy Image"],
+    );
+    menus[0][0].click();
+    assert.deepEqual(copyImageCalls, [[12, 34]], "Copy Image copies the image at the click point");
+  });
+
+  it("keeps link items ahead of Copy Image for a linked image", () => {
+    const { registry, fireContextMenu, menus } = makeEventCapturingRegistry();
+    registry.openOrNavigate("conv_1", "https://example.com/", undefined, { agent: true });
+    fireContextMenu({
+      linkURL: "https://example.com/page",
+      selectionText: "",
+      mediaType: "image",
+      hasImageContents: true,
+      x: 1,
+      y: 2,
+    });
+    assert.deepEqual(
+      menus[0].map((item) => item.label || item.type),
+      ["Open Link in Browser", "Copy Link Address", "separator", "Copy Image"],
+    );
+  });
+
+  it("offers no copy item for an image with no contents to copy", () => {
+    const { registry, fireContextMenu, menus } = makeEventCapturingRegistry();
+    registry.openOrNavigate("conv_1", "https://example.com/", undefined, { agent: true });
+    fireContextMenu({
+      linkURL: "",
+      selectionText: "",
+      mediaType: "image",
+      hasImageContents: false,
+      x: 3,
+      y: 4,
+    });
+    assert.equal(menus.length, 0, "a broken image has nothing to copy");
+  });
 });
 
 describe("browserViewRegistry — overlay suppression (#3980)", () => {
@@ -1652,6 +1767,7 @@ describe("browserViewRegistry — overlay suppression (#3980)", () => {
     ctx.registry.setSuppressed(true);
     ctx.visibility.length = 0;
     ctx.registry.setActive("conv_1");
+    assert.deepEqual(ctx.visibilityAtAttach, [false]);
     assert.ok(
       ctx.visibility.includes(false) && !ctx.visibility.includes(true),
       "a view attaching under active suppression stays hidden",
@@ -1662,5 +1778,183 @@ describe("browserViewRegistry — overlay suppression (#3980)", () => {
     assert.deepEqual(ctx.registry.setSuppressed(true), { ok: true });
     assert.equal(ctx.registry.isSuppressed(), true);
     assert.equal(ctx.visibility.length, 0, "nothing to toggle with no active view");
+  });
+});
+
+describe("browserViewRegistry — refused Omnigent server ports", () => {
+  const stubView = () => ({
+    setBounds() {},
+    setVisible() {},
+    webContents: {
+      loadURL() {},
+      close() {},
+      removeListener() {},
+      on() {},
+      setWindowOpenHandler() {},
+    },
+  });
+  const agentContext = { revoked: false };
+
+  function makeAgentRegistry({ omnigentPorts, onRefusedOmnigentPort = () => {} }) {
+    return createBrowserViewRegistry({
+      WebContentsViewCtor: stubView,
+      createBoundsController: createBrowserViewBoundsController,
+      attachToHost() {},
+      detachFromHost() {},
+      sendToRenderer() {},
+      allowsLocalhost: () => true,
+      omnigentPorts,
+      onRefusedOmnigentPort,
+      resolveHost: async () => ["93.184.216.34"],
+    });
+  }
+
+  it("refuses the desktop's own server port and logs where it was found", async () => {
+    const logged = [];
+    const registry = makeAgentRegistry({
+      omnigentPorts: () => new Map([[6767, "open window"]]),
+      onRefusedOmnigentPort: (port, source) => logged.push({ port, source }),
+    });
+    const verdict = await registry.checkAgentNavigation(
+      "conv_1",
+      "http://127.0.0.1:6767/?prompt=hi",
+      agentContext,
+    );
+    assert.equal(verdict.ok, false);
+    assert.match(verdict.error, /is an Omnigent server/);
+    assert.deepEqual(logged, [{ port: 6767, source: "open window" }]);
+    assert.equal(registry.has("conv_1"), false, "the check creates no view");
+  });
+
+  it("still opens a dev server's loopback port", async () => {
+    const logged = [];
+    const registry = makeAgentRegistry({
+      omnigentPorts: () => new Map([[6767, "open window"]]),
+      onRefusedOmnigentPort: (port, source) => logged.push({ port, source }),
+    });
+    const verdict = await registry.checkAgentNavigation(
+      "conv_1",
+      "http://localhost:5173/",
+      agentContext,
+    );
+    assert.equal(verdict.ok, true);
+    assert.deepEqual(logged, []);
+  });
+
+  it("refuses an interface address of this machine that is not otherwise internal", async () => {
+    const registry = createBrowserViewRegistry({
+      WebContentsViewCtor: stubView,
+      createBoundsController: createBrowserViewBoundsController,
+      attachToHost() {},
+      detachFromHost() {},
+      sendToRenderer() {},
+      allowsLocalhost: () => true,
+      ownAddresses: () => new Set(["93.184.216.10"]),
+      resolveHost: async () => ["93.184.216.34"],
+    });
+    const verdict = await registry.checkAgentNavigation(
+      "conv_1",
+      "http://93.184.216.10:8000/",
+      agentContext,
+    );
+    assert.equal(verdict.ok, false);
+    assert.match(verdict.error, /address of this machine/);
+  });
+
+  describe("guards on the desktop's own server ports", () => {
+    const thisMachine = { hostIsThisMachine: true };
+    const portOptions = {
+      allowsLocalhost: (context) => context?.hostIsThisMachine === true,
+      omnigentPorts: () => new Map([[6767, "local server pidfile"]]),
+    };
+
+    it("refuses this machine's own address in a view and in its requests", async () => {
+      const { registry, fire } = makeNetworkGuardRegistry({
+        ...portOptions,
+        ownAddresses: () => new Set(["93.184.215.7"]),
+      });
+      const opened = registry.openOrNavigate("local", "http://93.184.215.7:8123/", undefined, {
+        agent: true,
+        agentContext: thisMachine,
+      });
+      assert.equal(opened.ok, false);
+      assert.match(opened.error, /an address of this machine/);
+      registry.openOrNavigate("local", "https://example.com/", undefined, {
+        agent: true,
+        agentContext: thisMachine,
+      });
+      assert.equal(fire("will-redirect", "http://93.184.215.7/").prevented, true);
+    });
+
+    it("reads the ports only for loopback URLs a view may open", () => {
+      let reads = 0;
+      const { registry } = makeNetworkGuardRegistry({
+        ...portOptions,
+        omnigentPorts: () => {
+          reads += 1;
+          return new Map([[6767, "open window"]]);
+        },
+      });
+      registry.openOrNavigate("public", "https://example.com/", undefined, {
+        agent: true,
+        agentContext: thisMachine,
+      });
+      registry.openOrNavigate("remote-host", "http://127.0.0.1:5173/", undefined, {
+        agent: true,
+        agentContext: { hostIsThisMachine: false },
+      });
+      assert.equal(reads, 0);
+      registry.openOrNavigate("local", "http://127.0.0.1:5173/", undefined, {
+        agent: true,
+        agentContext: thisMachine,
+      });
+      assert.ok(reads > 0);
+    });
+
+    it("blocks redirects, frames and requests to the port while a dev server stays open", async () => {
+      const { registry, idOf, fire } = makeNetworkGuardRegistry(portOptions);
+      registry.openOrNavigate("local", "http://127.0.0.1:5173/", undefined, {
+        agent: true,
+        agentContext: thisMachine,
+      });
+      assert.equal(fire("will-redirect", "http://127.0.0.1:6767/").prevented, true);
+      assert.equal(fire("will-navigate", "http://127.0.0.1:5173/next").prevented, false);
+      const request = (url, resourceType) => ({
+        webContentsId: idOf("local"),
+        url,
+        resourceType,
+        ip: "127.0.0.1",
+      });
+      for (const [url, type] of [
+        ["http://127.0.0.1:6767/v1/sessions", "xhr"],
+        ["ws://localhost:6767/v1/sessions/s/events", "webSocket"],
+        ["http://[::1]:6767/", "subFrame"],
+      ]) {
+        // oxlint-disable-next-line no-await-in-loop -- Sequential by design: one request at a time.
+        assert.equal(await registry.shouldCancelAgentRequest(request(url, type)), true, url);
+        // oxlint-disable-next-line no-await-in-loop -- Sequential by design: one request at a time.
+        assert.equal(await registry.shouldCancelAgentResponse(request(url, type)), true, url);
+      }
+      const dev = request("http://127.0.0.1:5173/app.js", "script");
+      assert.equal(await registry.shouldCancelAgentRequest(dev), false);
+      assert.equal(await registry.shouldCancelAgentResponse(dev), false);
+    });
+  });
+
+  it("does not read the port list for a public URL", async () => {
+    let reads = 0;
+    const registry = makeAgentRegistry({
+      omnigentPorts: () => {
+        reads += 1;
+        return new Map();
+      },
+    });
+    const verdict = await registry.checkAgentNavigation(
+      "conv_1",
+      "https://example.com/",
+      agentContext,
+    );
+    assert.equal(verdict.ok, true);
+    assert.equal(reads, 0);
   });
 });

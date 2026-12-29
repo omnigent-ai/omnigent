@@ -14,7 +14,8 @@ class SessionPermission:
     :param conversation_id: The session this grant applies to,
         e.g. ``"conv_abc123"``.
     :param level: Numeric permission level: ``1`` = read,
-        ``2`` = edit, ``3`` = manage. Comparison is ``>=``.
+        ``2`` = edit, ``3`` = manage, ``4`` = owner, ``5`` = comment.
+        Compare levels with ``omnigent.server.auth.level_rank``, never ``>=``.
     """
 
     user_id: str
@@ -56,18 +57,18 @@ class WorkflowPermission:
 
 
 @dataclasses.dataclass(frozen=True)
-class GadgetPermission:
-    """A single permission grant on a gadget.
+class SpacePermission:
+    """A single permission grant on a space.
 
-    The gadget's owner holds no grant; ownership is ``Gadget.owner_id``.
+    The space's owner holds no grant; ownership is ``Space.owner_id``.
 
     :param user_id: The grantee, a user or group, e.g. ``"alice@example.com"``.
-    :param gadget_id: The gadget this grant applies to.
+    :param space_id: The space this grant applies to.
     :param level: Numeric permission level: ``1`` read, ``2`` edit, ``3`` manage.
     """
 
     user_id: str
-    gadget_id: str
+    space_id: str
     level: int
 
 
@@ -84,9 +85,10 @@ class ResolvedAccess:
     :param is_admin: Whether the user has the global admin flag set.
     :param user_grant_level: The user's own grant level on the
         conversation (``1`` = read, ``2`` = edit, ``3`` = manage,
-        ``4`` = owner), or ``None`` if they have no direct grant.
+        ``4`` = owner, ``5`` = comment), or ``None`` if they have no
+        direct grant.
     :param public_grant_level: The ``"__public__"`` sentinel grant level
-        on the conversation (same ``1``–``4`` scale), or ``None`` if the
+        on the conversation (same ``1``–``5`` scale), or ``None`` if the
         session is not public.
     """
 

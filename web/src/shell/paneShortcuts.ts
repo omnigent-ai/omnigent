@@ -45,19 +45,19 @@ const PANE_BINDINGS = {
     macOnly({ mod: true, alt: true, key: "ArrowDown" }),
   ),
   "terminal.resizeLeft": {
-    label: "Move Divider Left",
+    label: "Move divider left",
     chords: macOnly({ mod: true, ctrl: true, key: "ArrowLeft" }),
   },
   "terminal.resizeRight": {
-    label: "Move Divider Right",
+    label: "Move divider right",
     chords: macOnly({ mod: true, ctrl: true, key: "ArrowRight" }),
   },
   "terminal.resizeUp": {
-    label: "Move Divider Up",
+    label: "Move divider up",
     chords: macOnly({ mod: true, ctrl: true, key: "ArrowUp" }),
   },
   "terminal.resizeDown": {
-    label: "Move Divider Down",
+    label: "Move divider down",
     chords: macOnly({ mod: true, ctrl: true, key: "ArrowDown" }),
   },
   "terminal.equalize": labeled(

@@ -194,17 +194,38 @@ def test_custom_order_keeps_the_list_and_commits_on_drop(
     )
 
 
-@pytest.mark.parametrize("in_project", [False, True], ids=["sessions", "project"])
-@pytest.mark.parametrize("show_harness", [False, True], ids=["titles-only", "harness-icons"])
-def test_family_chevron_keeps_top_level_rows_in_one_column(
+@pytest.mark.parametrize(
+    ("in_project", "show_harness", "phone"),
+    [
+        pytest.param(False, False, False, id="sessions-titles-only"),
+        pytest.param(False, True, False, id="sessions-harness-icons"),
+        pytest.param(True, False, False, id="project-titles-only"),
+        pytest.param(True, True, False, id="project-harness-icons"),
+        pytest.param(
+            False,
+            False,
+            True,
+            marks=pytest.mark.browser_context_args(
+                viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True
+            ),
+            id="phone",
+        ),
+    ],
+)
+def test_only_family_rows_reserve_space_for_the_chevron(
     page: Page,
     appearance_url: str,
     appearance_features: dict[str, bool],
     browser_contract: BrowserContract,
     in_project: bool,
     show_harness: bool,
+    phone: bool,
 ) -> None:
-    """Top-level rows share one column; the in-row chevron aligns a parent with its members."""
+    """Standalone titles start one step to the left of the family titles.
+
+    On a phone, a tap in the parent's leading gutter, off the icon, toggles the family
+    instead of opening the parent session.
+    """
     project = "Example project"
     if show_harness:
         appearance_features["sidebar_grouping_ui"] = True
@@ -221,7 +242,8 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
             "created_at": 100 - index,
             "updated_at": 100 - index,
             "status": "idle",
-            "labels": {"omni_project": project} if in_project else {},
+            "project_id": "example-project" if in_project else None,
+            "labels": {},
             "permission_level": None,
             "family": family,
         }
@@ -246,8 +268,14 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
         }
 
     browser_contract.json("/v1/sessions", session_list)
-    browser_contract.json("/v1/sessions/projects", [{"id": None, "name": project}])
+    browser_contract.json("/v1/sessions/projects", [{"id": "example-project", "name": project}])
     page.goto(appearance_url)
+    if phone:
+        page.get_by_role("button", name="Open sidebar").tap()
+        page.wait_for_function(
+            "document.querySelector('aside[aria-label=\"Conversations\"]')"
+            ".getBoundingClientRect().x > -1"
+        )
     if in_project:
         page.get_by_role("button", name=re.compile(rf"^{project}")).click()
     plain_before, lead, member, plain_after = (
@@ -272,22 +300,34 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
     assert content_left(lead, "Lead") == family_column
     assert content_left(plain_after, "Plain after") == column
     assert left(member.get_by_role("link")) >= row_column + 16
-    assert family_column >= column + 16
+    assert family_column == column + 24
 
     chevron = lead.get_by_role("button", name="Collapse session family")
     chevron_box = chevron.bounding_box()
     assert chevron_box
     assert chevron_box["x"] >= row_column
     assert chevron_box["x"] + chevron_box["width"] <= family_column
-    chevron.click()
+    lead_box = lead.get_by_role("link").bounding_box()
+    assert lead_box
+
+    def toggle(button: Locator) -> None:
+        if not phone:
+            button.click()
+            return
+        # The row's leading edge: off the 14px icon, where a loose fingertip lands.
+        page.touchscreen.tap(row_column + 3, lead_box["y"] + lead_box["height"] / 2)
+
+    toggle(chevron)
     expect(member).to_have_count(0)
     expand = lead.get_by_role("button", name="Expand session family")
     expect(expand).to_be_visible()
     assert content_left(lead, "Lead") == family_column
     assert content_left(plain_after, "Plain after") == column
 
-    expand.click()
+    toggle(expand)
     expect(member.get_by_role("link")).to_be_visible()
+    # Neither tap opened the parent session.
+    expect(page).not_to_have_url(re.compile(r"/c/"))
     assert content_left(lead, "Lead") == family_column
     assert content_left(member, "Member") == family_column
 
@@ -428,15 +468,6 @@ def _pick_workspace_panel_default(page: Page, value: str) -> None:
     card = page.get_by_test_id(f"workspace-panel-default-{value}")
     card.click()
     expect(card).to_have_attribute("aria-checked", "true")
-
-
-def test_sidebar_font_size_card_is_removed(page: Page, appearance_url: str) -> None:
-    """The dedicated Sidebar font size card is no longer rendered."""
-    base_url = appearance_url
-    _open_appearance(page, base_url)
-
-    expect(page.get_by_role("group", name="Sidebar settings", exact=True)).to_have_count(0)
-    expect(page.get_by_test_id("sidebar-font-size-input")).to_have_count(0)
 
 
 def test_appearance_reset_restores_defaults(page: Page, appearance_url: str) -> None:

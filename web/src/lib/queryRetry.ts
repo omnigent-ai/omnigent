@@ -1,5 +1,5 @@
-import { WRONG_REPLICA_CODE } from "@/lib/identity";
-import { ApiError } from "@/lib/sessionsApi";
+import { ApiError, WRONG_REPLICA_CODE } from "@/lib/apiError";
+import { rateLimitWaitMs } from "@/lib/throttleWindow";
 
 // Pacing for automatic query retries. The delay doubles from 1 s up to 30 s and
 // is jittered to 50–150% of that, so clients that failed together (a pod
@@ -15,6 +15,8 @@ export const RETRY_AFTER_JITTER = 0.25;
 
 // Client errors that a retry can fix: request timeout, too early, throttled.
 const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429]);
+// Refusals the same request meets again: no session, no access, no such route.
+const LASTING_REFUSAL_STATUSES = new Set([401, 403, 404]);
 
 /**
  * Whether repeating a failed request can succeed.
@@ -35,14 +37,30 @@ export function isRetryableRequestError(error: unknown): boolean {
 }
 
 /**
+ * Whether the server refused a request for good: no session, no access, or no
+ * such route. A read that hits one stops polling and hides what it showed.
+ *
+ * @param error - The query's or request's error.
+ * @returns `true` for an `ApiError` with status 401, 403 or 404.
+ */
+export function isLastingRefusal(error: unknown): error is ApiError & { status: 401 | 403 | 404 } {
+  return error instanceof ApiError && LASTING_REFUSAL_STATUSES.has(error.status);
+}
+
+/**
  * Delay before retry number `failureCount + 1`; the default `retryDelay` for
  * every query.
  *
  * @param failureCount - Failures so far, starting at 0.
  * @param error - The failure, whose Retry-After takes precedence.
- * @returns The jittered delay in milliseconds.
+ * @returns The jittered delay in milliseconds, never shorter than the page's
+ *   open rate-limit window.
  */
 export function queryRetryDelay(failureCount: number, error: unknown): number {
+  return Math.max(ownRetryDelay(failureCount, error), rateLimitWaitMs());
+}
+
+function ownRetryDelay(failureCount: number, error: unknown): number {
   if (error instanceof ApiError && error.retryAfterMs !== null) {
     // Every throttled client got the same hint; stretch it by up to a quarter
     // so they don't all return in the same second.

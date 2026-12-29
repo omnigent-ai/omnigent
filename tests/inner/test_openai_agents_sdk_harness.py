@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pytest
 
 from omnigent.inner import openai_agents_sdk_harness
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 
 
@@ -55,7 +56,7 @@ def test_create_app_returns_fastapi_with_required_routes() -> None:
     test passes without ``openai-agents`` installed.
     """
     app = openai_agents_sdk_harness.create_app()
-    paths = {route.path for route in app.routes}  # type: ignore[attr-defined]
+    paths = {route.path for route in iter_effective_routes(app.routes)}
     # Session-keyed harness API: liveness probe + single
     # discriminated-event endpoint per §The Harness API Subset.
     assert "/health" in paths
@@ -123,28 +124,6 @@ def test_executor_factory_reads_databricks_profile_env(
     assert captured["gateway_auth_command"] == "printf token"
     assert captured["reasoning_item_id_policy"] is None
     # ``use_responses`` defaults True when env var absent.
-    assert captured["use_responses"] is True
-
-
-def test_executor_factory_use_responses_default_true(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``use_responses`` defaults to ``True`` when the env var is unset."""
-    monkeypatch.delenv("HARNESS_OPENAI_AGENTS_MODEL", raising=False)
-    monkeypatch.delenv("HARNESS_OPENAI_AGENTS_USE_RESPONSES", raising=False)
-    monkeypatch.delenv("HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY", raising=False)
-
-    captured: dict[str, Any] = {}
-
-    def _fake_init(self: Any, **kwargs: Any) -> None:
-        captured.update(kwargs)
-
-    with patch(
-        "omnigent.inner.openai_agents_sdk_harness.OpenAIAgentsSDKExecutor.__init__",
-        _fake_init,
-    ):
-        openai_agents_sdk_harness._build_openai_agents_sdk_executor()
-
     assert captured["use_responses"] is True
 
 

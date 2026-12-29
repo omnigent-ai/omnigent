@@ -17,13 +17,14 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import batched
 from typing import cast
 
-from sqlalchemy import Engine, case, or_, select, true, update
+from sqlalchemy import Engine, bindparam, case, func, or_, select, true, update
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from omnigent.db.account_authority import require_active_account, session_account_owner_query
 from omnigent.db.db_models import (
@@ -37,31 +38,101 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import decode_host_status, encode_host_status
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
+from omnigent.server.feature_flags import (
+    managed_resume_single_flight_enabled,
+    rotation_moves_scheduled_tasks_enabled,
+)
 
 # A host is considered live only if its row was touched (connect or
-# heartbeat) within this window. The host tunnel's ping loop writes a
-# heartbeat every PING_INTERVAL_S (30s); three missed heartbeats means
-# the host is gone. This freshness gate is the safety net for every
-# path that never runs set_offline — hard crash, OOM, deploy/replica
-# restart, silent network drop, or a connect that died after the online
-# upsert. It must stay >= the tunnel's ping-miss window
-# (PING_INTERVAL_S * PING_MISS_THRESHOLD) so a healthy host that is
-# still heart-beating is never falsely aged out.
+# heartbeat) within this window. The host tunnel writes a heartbeat with
+# every ping (every PING_INTERVAL_S, 30s, by default). A deployment's slower
+# cadence is capped at this window minus PING_INTERVAL_S (host_ping_interval_s),
+# so a connected host's row stays inside this window at any cadence. This freshness
+# gate is the safety net for every path that never runs set_offline — hard
+# crash, OOM, deploy/replica restart, silent network drop, or a connect that
+# died after the online upsert. It must stay >= the tunnel's ping-miss window
+# at the default cadence (PING_INTERVAL_S * PING_MISS_THRESHOLD). A deployment
+# can configure another window (create_app(host_liveness_ttl_s=...)) for the
+# host list and detail, the absent-host answer and the import offline message
+# (host_is_live's ttl_s); every other check keeps this one.
 HOST_LIVENESS_TTL_S = 90
 
 # Expire recovery ownership after a minute without renewal.
 _MANAGED_RECOVERY_LEASE_S = 60
+# Most scheduled tasks one host may have pinned; a host-id rotation moves at most this many.
+HOST_PINNED_TASK_LIMIT = 10_000
+# Most ids one rotation UPDATE names.
+_ROTATION_UPDATE_CHUNK = 500
+# Lifecycle lease kinds, keyed by host: a sandbox relaunch, or an in-place resume.
+MANAGED_RECOVERY_LEASE = "recovery"
+MANAGED_RESUME_LEASE = "resume"
+
+_SELECT_HOST_DISCONNECT_ROW = (
+    select(SqlHost)
+    .options(load_only(SqlHost.status, SqlHost.updated_at, raiseload=True))
+    .where(
+        SqlHost.workspace_id == bindparam("workspace_id"),
+        SqlHost.host_id == bindparam("host_id"),
+        SqlHost.deleted_at.is_(None),
+    )
+    .with_for_update()
+)
+_SELECT_HOST_RENEWAL_AUTHORITY = select(SqlHost.user_id, SqlHost.account_generation).where(
+    SqlHost.workspace_id == bindparam("workspace_id"),
+    SqlHost.host_id == bindparam("host_id"),
+)
 
 
 class _HostOwnershipError(IntegrityError):
     """An ownership refusal, not a retryable insert conflict."""
+
+
+class HostNameConflictError(ValueError):
+    """A host name is held by another row of the same user.
+
+    Not an ``IntegrityError``: the clash persists across retries, so the
+    connect path must fail once and tell the host to stop reconnecting.
+    """
+
+
+def _raise_if_name_held(session: Session, *, host_id: str, user_id: str, name: str) -> None:
+    """Refuse a write that would violate ``uq_hosts_workspace_user_id_name``.
+
+    The unique key covers tombstoned rows too, so a deleted managed host can
+    block a name until its provider cleanup finishes.
+    """
+    holder = session.execute(
+        select(SqlHost)
+        .prefix_with("/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql")
+        .with_hint(SqlHost, "FORCE INDEX (uq_hosts_workspace_user_id_name)", dialect_name="mysql")
+        .where(
+            SqlHost.workspace_id == current_workspace_id(),
+            SqlHost.user_id == user_id,
+            SqlHost.name == name,
+            SqlHost.host_id != host_id,
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    if holder is None:
+        return
+    if holder.deleted_at is not None:
+        raise HostNameConflictError(
+            f"host name {name!r} is still held by a host being deleted; "
+            "retry once its cleanup completes, or rename this host"
+        )
+    raise HostNameConflictError(
+        f"host name {name!r} is already used by another host of this user "
+        f"(host_id {holder.host_id!r}); rename one of the two hosts in its config.yaml"
+    )
 
 
 @dataclass
@@ -119,25 +190,32 @@ ManagedSandboxScanCursor = tuple[str, int, str]
 ManagedSandboxScanRow = tuple[int, Host]
 
 
-def host_is_live(host: Host, now: int | None = None) -> bool:
+def host_is_live(host: Host, now: int | None = None, ttl_s: int | None = None) -> bool:
     """
     Return whether a :class:`Host` is online and recently seen.
 
     Pure helper over an already-loaded entity (no DB access), so
     callers that already hold a :class:`Host` — or a list of them —
     don't re-query per row. A host is live only when its ``status`` is
-    ``"online"`` **and** its last-seen (``updated_at``) is within
-    :data:`HOST_LIVENESS_TTL_S`; the freshness half is what catches a
-    host that died without a graceful disconnect.
+    ``"online"`` **and** its last-seen (``updated_at``) is within the
+    freshness window; the freshness half is what catches a host that
+    died without a graceful disconnect.
 
     :param host: The host entity to evaluate.
     :param now: Unix epoch seconds to measure freshness against;
         defaults to the current time. Pass an explicit value to
         classify many hosts against one consistent clock.
+    :param ttl_s: Freshness window in seconds; a row older than this is
+        aged out even if still ``"online"``. Defaults to
+        :data:`HOST_LIVENESS_TTL_S`. The host list and detail, the
+        absent-host answer and the import offline message pass the
+        deployment's configured window here; every other caller keeps the
+        default.
     :returns: ``True`` when the host is online and fresh.
     """
     ref = now if now is not None else now_epoch()
-    return host.status == "online" and host.updated_at >= ref - HOST_LIVENESS_TTL_S
+    window = ttl_s if ttl_s is not None else HOST_LIVENESS_TTL_S
+    return host.status == "online" and host.updated_at >= ref - window
 
 
 _logger = logging.getLogger(__name__)
@@ -209,11 +287,15 @@ def hash_host_launch_token(token: str) -> str:
 
 def _delete_host_row(session: Session, row: SqlHost) -> None:
     session.delete(row)
+    keys = ["recovery:" + row.host_id, "retained_sandbox:" + row.host_id]
+    if managed_resume_single_flight_enabled():
+        # A replica that died mid-resume leaves its expired resume lease behind.
+        keys.append(f"{MANAGED_RESUME_LEASE}:{row.host_id}")
     session.execute(
         sql_delete(SqlPreference).where(
             SqlPreference.workspace_id == current_workspace_id(),
             SqlPreference.user_id == "__host_lifecycle__",
-            SqlPreference.key.in_(["recovery:" + row.host_id, "retained_sandbox:" + row.host_id]),
+            SqlPreference.key.in_(keys),
         )
     )
 
@@ -260,8 +342,43 @@ def delete_unused_host_in_session(session: Session, row: SqlHost) -> Host | None
     return delete_host_in_session(session, row)
 
 
-def host_has_bindings_in_session(session: Session, row: SqlHost) -> bool:
-    """Check session and retained-task bindings while holding the host lock."""
+def require_room_for_pinned_task(session: Session, host_id: str) -> None:
+    """Refuse a new scheduled-task pin on a host that already has the most allowed.
+
+    Off unless ``rotation_moves_scheduled_tasks`` is on, so a rotation can move them all.
+    The count reads at most ``HOST_PINNED_TASK_LIMIT`` ids on the (workspace_id, host_id)
+    index. It isn't locked, so concurrent pins can pass it together; a rotation moves at
+    most the limit either way.
+
+    :raises OmnigentError: ``conflict`` when the host is at the limit.
+    """
+    if not rotation_moves_scheduled_tasks_enabled():
+        return
+    pinned_ids = (
+        select(SqlScheduledTask.id)
+        .where(
+            SqlScheduledTask.workspace_id == current_workspace_id(),
+            SqlScheduledTask.host_id == host_id,
+        )
+        .limit(HOST_PINNED_TASK_LIMIT)
+        .subquery()
+    )
+    pinned = session.scalar(select(func.count()).select_from(pinned_ids)) or 0
+    if pinned >= HOST_PINNED_TASK_LIMIT:
+        raise OmnigentError(
+            f"This host already has the maximum of {HOST_PINNED_TASK_LIMIT:,} "
+            "scheduled tasks pinned to it",
+            code=ErrorCode.CONFLICT,
+        )
+
+
+def host_has_bindings_in_session(
+    session: Session, row: SqlHost, *, except_conversation_id: str | None = None
+) -> bool:
+    """Check session and retained-task bindings while holding the host lock.
+
+    :param except_conversation_id: A session to ignore, e.g. the one being retired.
+    """
     from omnigent.db.enum_codecs import encode_scheduled_task_state
 
     # Current reads see admissions committed after a MySQL REPEATABLE READ snapshot.
@@ -280,14 +397,14 @@ def host_has_bindings_in_session(session: Session, row: SqlHost) -> bool:
         )
         if task is not None and task.state != encode_scheduled_task_state("deleted"):
             return True
+    bound_filters = [
+        SqlConversationMetadata.workspace_id == current_workspace_id(),
+        SqlConversationMetadata.host_id == row.host_id,
+    ]
+    if except_conversation_id is not None:
+        bound_filters.append(SqlConversationMetadata.id != except_conversation_id)
     bound = session.scalar(
-        select(SqlConversationMetadata.id)
-        .where(
-            SqlConversationMetadata.workspace_id == current_workspace_id(),
-            SqlConversationMetadata.host_id == row.host_id,
-        )
-        .limit(1)
-        .with_for_update()
+        select(SqlConversationMetadata.id).where(*bound_filters).limit(1).with_for_update()
     )
     return bound is not None
 
@@ -300,14 +417,16 @@ class HostStore:
         ``"sqlite:///hosts.db"``.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
         Initialize the host store.
 
         :param storage_location: SQLAlchemy database URI, e.g.
             ``"sqlite:///hosts.db"``.
         """
-        self._engine: Engine = get_or_create_engine(storage_location)
+        self._engine: Engine = get_or_create_engine(
+            storage_location, **schema_options(schema_policy)
+        )
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.host_store",
@@ -431,6 +550,8 @@ class HostStore:
                     )
                 # Known host_id (same user_id, or reown opted in): update
                 # user_id/name in case they changed, then refresh status and timestamp.
+                if row.user_id != user_id or row.name != name:
+                    _raise_if_name_held(session, host_id=host_id, user_id=user_id, name=name)
                 row.user_id = user_id
                 row.account_generation = generation
                 row.name = name
@@ -458,7 +579,11 @@ class HostStore:
                     return reowned
 
             existing_by_name = session.execute(
-                select(SqlHost).where(
+                select(SqlHost)
+                .with_hint(
+                    SqlHost, "FORCE INDEX (uq_hosts_workspace_user_id_name)", dialect_name="mysql"
+                )
+                .where(
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.user_id == user_id,
                     SqlHost.name == name,
@@ -478,6 +603,9 @@ class HostStore:
                     harnesses_json,
                 )
                 return _row_to_host(row)
+
+            # No live holder remains, so only a tombstone can hold the name.
+            _raise_if_name_held(session, host_id=host_id, user_id=user_id, name=name)
 
             # Genuinely new host: plain INSERT.
             row = SqlHost(
@@ -510,7 +638,7 @@ class HostStore:
         now: int,
         harnesses_json: str | None,
     ) -> SqlHost:
-        """Replace a host row's host_id while repointing its conversations.
+        """Replace a host row's host_id while repointing its conversations and tasks.
 
         ``host_id`` is now part of the PK, so an in-place UPDATE is not
         possible via the ORM. The rotation is:
@@ -520,6 +648,8 @@ class HostStore:
         3. DELETE the old row (host_id was the PK member being changed).
         4. INSERT a new row with the new host_id, preserving ``created_at``.
         5. Reattach the captured conversations to the new host_id.
+        6. While ``rotation_moves_scheduled_tasks`` is on, repoint the owner's scheduled
+           tasks pinned to the old host_id, so their runs don't fail with host_not_found.
 
         All steps run inside the caller's transaction so a failure rolls
         the whole upsert back.
@@ -601,7 +731,60 @@ class HostStore:
             )
             session.flush()
 
+        if rotation_moves_scheduled_tasks_enabled():
+            HostStore._repoint_rotated_scheduled_tasks(
+                session, user_id=user_id, old_host_id=old_host_id, new_host_id=new_host_id
+            )
         return new_row
+
+    @staticmethod
+    def _repoint_rotated_scheduled_tasks(
+        session: Session, *, user_id: str | None, old_host_id: str, new_host_id: str
+    ) -> None:
+        """Move the scheduled tasks pinned to a rotated host onto its new host_id.
+
+        A task's run only accepts a host its owner owns, so only this owner's tasks
+        and owner-less ones (from servers without accounts) move. One read on the
+        (workspace_id, host_id) index returns at most ``HOST_PINNED_TASK_LIMIT + 1``
+        pins; at most ``HOST_PINNED_TASK_LIMIT`` move, by primary key, and any past
+        that stay on the old id.
+
+        :param session: The rotation's active session.
+        :param user_id: The host's owner, or ``None`` for an owner-less host.
+        :param old_host_id: The host_id being retired, e.g. ``"3f2a..."``.
+        :param new_host_id: The host_id the host reconnected with.
+        """
+        workspace_id = current_workspace_id()
+        pinned = session.execute(
+            select(SqlScheduledTask.id, SqlScheduledTask.user_id)
+            .where(
+                SqlScheduledTask.workspace_id == workspace_id,
+                SqlScheduledTask.host_id == old_host_id,
+            )
+            .limit(HOST_PINNED_TASK_LIMIT + 1)
+        ).all()
+        if len(pinned) > HOST_PINNED_TASK_LIMIT:
+            _logger.warning(
+                "host %s rotated to %s with more than %d pinned scheduled tasks; "
+                "the rest stay on the old host id",
+                old_host_id,
+                new_host_id,
+                HOST_PINNED_TASK_LIMIT,
+            )
+        # Other owners' tasks could never run on this host, so they stay where they are.
+        movable = sorted(row.id for row in pinned if row.user_id in (user_id, None))
+        for chunk in batched(movable[:HOST_PINNED_TASK_LIMIT], _ROTATION_UPDATE_CHUNK):
+            session.execute(
+                update(SqlScheduledTask)
+                .where(
+                    SqlScheduledTask.workspace_id == workspace_id,
+                    SqlScheduledTask.id.in_(chunk),
+                    SqlScheduledTask.host_id == old_host_id,
+                )
+                .values(host_id=new_host_id)
+            )
+        if movable:
+            session.flush()
 
     def _reown_host_id(
         self,
@@ -694,13 +877,8 @@ class HostStore:
 
         def write(session: Session) -> None:
             row = session.execute(
-                select(SqlHost)
-                .where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    SqlHost.host_id == host_id,
-                    SqlHost.deleted_at.is_(None),
-                )
-                .with_for_update()
+                _SELECT_HOST_DISCONNECT_ROW,
+                {"workspace_id": current_workspace_id(), "host_id": host_id},
             ).scalar_one_or_none()
             # A timed-out worker must not write after a reconnect. Once locked,
             # any later reconnect waits for this transaction to finish.
@@ -753,9 +931,9 @@ class HostStore:
 
         Bumps ``updated_at`` to now so the liveness freshness gate
         (see :data:`HOST_LIVENESS_TTL_S`) keeps treating the host as
-        online. Called from the host tunnel's ping loop every
-        ``PING_INTERVAL_S``. Does not change ``status`` — a host whose
-        ping loop is running is, by construction, still ``"online"``.
+        online. Called from the host tunnel's heartbeat writer with every
+        ping. Does not change ``status`` — a host whose ping loop is running
+        is, by construction, still ``"online"``.
 
         A managed tunnel also renews its current launch token. Only an already
         authenticated connection may request renewal, including after expiry;
@@ -799,7 +977,10 @@ class HostStore:
                     ),
                 )
                 if token_ttl_s is not None:
-                    row = session.get(SqlHost, (current_workspace_id(), host_id))
+                    row = session.execute(
+                        _SELECT_HOST_RENEWAL_AUTHORITY,
+                        {"workspace_id": current_workspace_id(), "host_id": host_id},
+                    ).one_or_none()
                     if row is None:
                         return
                     require_active_account(session, row.user_id, generation=row.account_generation)
@@ -836,6 +1017,33 @@ class HostStore:
         """
         row = self.get_host(host_id)
         return row is not None and host_is_live(row)
+
+    def owner_may_have_online_host(
+        self, owner_id: str, *, user_hosts_only: bool = False, ttl_s: int | None = None
+    ) -> bool:
+        """Refuse only when a bounded owner scan proves no host is live.
+
+        More than twenty rows leaves liveness unknown, preserving ordinary creation.
+        ``user_hosts_only`` leaves out server-managed sandboxes; ``ttl_s`` is the
+        liveness window, as in :func:`host_is_live`.
+        """
+        with self._session("owner_may_have_online_host") as session:
+            rows = session.scalars(
+                select(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.user_id == owner_id,
+                )
+                .order_by(SqlHost.name)
+                .limit(21)
+            ).all()
+            now = now_epoch()
+            hosts = (_row_to_host(row) for row in rows if row.deleted_at is None)
+            return len(rows) > 20 or any(
+                host_is_live(host, now, ttl_s)
+                for host in hosts
+                if not (user_hosts_only and host.sandbox_provider is not None)
+            )
 
     def online_host_ids(self, host_ids: list[str]) -> set[str]:
         """
@@ -918,6 +1126,7 @@ class HostStore:
         with self._session("list_current_managed_sandbox_hosts_page") as session:
             stmt = (
                 select(SqlHost)
+                .with_hint(SqlHost, "FORCE INDEX (ix_hosts_sandbox_scan)", dialect_name="mysql")
                 .where(SqlHost.sandbox_id.is_not(None))
                 .order_by(
                     SqlHost.sandbox_id.asc(),
@@ -959,6 +1168,11 @@ class HostStore:
         with self._session("list_terminating_managed_sandbox_hosts_page") as session:
             stmt = (
                 select(SqlHost)
+                .with_hint(
+                    SqlHost,
+                    "FORCE INDEX (ix_hosts_terminating_sandbox_scan)",
+                    dialect_name="mysql",
+                )
                 .where(SqlHost.terminating_sandbox_id.is_not(None))
                 .order_by(
                     SqlHost.terminating_sandbox_id.asc(),
@@ -977,6 +1191,20 @@ class HostStore:
                 )
             rows = session.execute(stmt).scalars().all()
             return [(row.workspace_id, _row_to_host(row)) for row in rows]
+
+    def get_hosts(self, host_ids: set[str]) -> dict[str, Host]:
+        """Fetch the requested non-deleted hosts in the current workspace."""
+        if not host_ids:
+            return {}
+        with self._session("load_hosts") as session:
+            rows = session.scalars(
+                select(SqlHost).where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id.in_(host_ids),
+                    SqlHost.deleted_at.is_(None),
+                )
+            )
+            return {row.host_id: _row_to_host(row) for row in rows}
 
     def get_host(self, host_id: str, *, include_deleted: bool = False) -> Host | None:
         """
@@ -1011,19 +1239,25 @@ class HostStore:
         :param name: The would-be display name, e.g. ``"managed-a1b2c3d4"``.
         :returns: ``True`` when either key is taken in this workspace.
         """
+        in_workspace = SqlHost.workspace_id == current_workspace_id()
+        # Two point lookups, one per key: the primary key for host_id and the
+        # (user_id, name) unique key. One WHERE that ORs the keys can seek only
+        # the workspace prefix, so MySQL reads every host row in the workspace.
         with self._session("select_host_identity_taken") as session:
-            row = session.execute(
-                select(SqlHost.host_id)
-                .where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    or_(
-                        SqlHost.host_id == host_id,
-                        (SqlHost.user_id == user_id) & (SqlHost.name == name),
-                    ),
+            return bool(
+                session.scalar(
+                    select(
+                        or_(
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.host_id == host_id)
+                            .exists(),
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.user_id == user_id, SqlHost.name == name)
+                            .exists(),
+                        )
+                    )
                 )
-                .limit(1)
-            ).first()
-            return row is not None
+            )
 
     def reserve_sandbox_host(
         self, *, host_id: str, name: str, user_id: str, provider: str
@@ -1198,8 +1432,13 @@ class HostStore:
 
         return run_write_transaction(self._session_immediate, "register_managed_host", write)
 
-    def claim_managed_recovery(self, host: Host, token: str) -> bool:
-        """Lease recovery by host identity, so siblings and replicas share one launch."""
+    def claim_managed_recovery(
+        self, host: Host, token: str, *, lease: str = MANAGED_RECOVERY_LEASE
+    ) -> bool:
+        """Lease recovery by host identity, so siblings and replicas share one launch.
+
+        *lease* names the kind of recovery, so a resume and a relaunch hold separate leases.
+        """
 
         def write(session: Session) -> bool:
             row = session.get(
@@ -1207,9 +1446,9 @@ class HostStore:
             )
             if row is None or row.deleted_at is not None:
                 raise ValueError(f"managed host {host.host_id!r} no longer exists")
-            key = (current_workspace_id(), "__host_lifecycle__", "recovery:" + host.host_id)
-            lease = session.get(SqlPreference, key)
-            value = json.loads(lease.value) if lease is not None else {}
+            key = (current_workspace_id(), "__host_lifecycle__", f"{lease}:{host.host_id}")
+            row_lease = session.get(SqlPreference, key)
+            value = json.loads(row_lease.value) if row_lease is not None else {}
             if value.get("expires", 0) > now_epoch():
                 return False
             if row.sandbox_id != host.sandbox_id:
@@ -1219,12 +1458,12 @@ class HostStore:
             value = json.dumps(
                 {"token": token, "expires": now_epoch() + _MANAGED_RECOVERY_LEASE_S}
             )
-            if lease is None:
+            if row_lease is None:
                 session.add(
                     SqlPreference(workspace_id=key[0], user_id=key[1], key=key[2], value=value)
                 )
             else:
-                lease.value = value
+                row_lease.value = value
             return True
 
         return run_write_transaction(self._lifecycle_session, "claim_managed_recovery", write)
@@ -1237,26 +1476,34 @@ class HostStore:
         finished: bool = False,
         workspace: str | None = None,
         sandbox_id: str | None = None,
+        lease: str = MANAGED_RECOVERY_LEASE,
     ) -> bool:
-        """Renew or finish only this lease, retaining the result for waiting siblings."""
+        """Renew or finish only this lease.
+
+        A finished relaunch keeps its result for waiting siblings. Nothing reads a
+        resume's result, so a finished resume deletes its lease row.
+        """
 
         def write(session: Session) -> bool:
             host = session.get(SqlHost, (current_workspace_id(), host_id), with_for_update=True)
-            lease = session.get(
+            row = session.get(
                 SqlPreference,
-                (current_workspace_id(), "__host_lifecycle__", "recovery:" + host_id),
+                (current_workspace_id(), "__host_lifecycle__", f"{lease}:{host_id}"),
             )
-            if host is None or host.deleted_at is not None or lease is None:
+            if host is None or host.deleted_at is not None or row is None:
                 return False
-            value = json.loads(lease.value)
+            value = json.loads(row.value)
             # A canceled heartbeat's database write can finish after completion.
             if value.get("token") != token or value.get("expires", 0) == 0:
                 return False
+            if finished and lease == MANAGED_RESUME_LEASE:
+                session.delete(row)
+                return True
             if finished:
                 value.update(expires=0, workspace=workspace, sandbox_id=sandbox_id)
             else:
                 value["expires"] = now_epoch() + _MANAGED_RECOVERY_LEASE_S
-            lease.value = json.dumps(value)
+            row.value = json.dumps(value)
             return True
 
         return run_write_transaction(self._lifecycle_session, "update_managed_recovery", write)

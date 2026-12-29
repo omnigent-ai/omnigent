@@ -351,31 +351,61 @@ async def test_list_models_unwraps_location_envelope() -> None:
     await client.aclose()
 
 
-async def test_list_providers() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/api/provider"
-        return httpx.Response(
-            200, json={"location": {"directory": "/repo"}, "data": [{"id": "opencode"}]}
-        )
+class _RecordingHandler:
+    """MockTransport handler that records each request and returns one response."""
 
+    def __init__(self, response: httpx.Response) -> None:
+        self.response = response
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self.response
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "item"),
+    [
+        ("list_providers", "/api/provider", {"id": "opencode"}),
+        (
+            "list_integrations",
+            "/api/integration",
+            {"id": "openai", "connections": [{"type": "credential", "id": "cred_1"}]},
+        ),
+    ],
+    ids=["providers", "integrations"],
+)
+async def test_list_providers(method: str, path: str, item: dict[str, object]) -> None:
+    """Both list routes unwrap the response and skip non-object entries."""
+    handler = _RecordingHandler(
+        httpx.Response(200, json={"location": {"directory": "/repo"}, "data": [item, "junk"]})
+    )
     client = _client(handler)
-    assert await client.list_providers() == [{"id": "opencode"}]
+    assert await getattr(client, method)() == [item]
+    assert [(r.method, r.url.path) for r in handler.requests] == [("GET", path)]
     await client.aclose()
 
 
 async def test_connect_provider_key() -> None:
-    seen: dict[str, object] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["path"] = request.url.path
-        seen["body"] = json.loads(request.content)
-        return httpx.Response(204)
-
+    """Send only the key by default and include supplied key form fields."""
+    handler = _RecordingHandler(httpx.Response(204))
     client = _client(handler)
     assert await client.connect_provider_key("anthropic", "sk-test") is True
-    assert seen == {
-        "path": "/api/integration/anthropic/connect/key",
-        "body": {"key": "sk-test"},
+    assert (
+        await client.connect_provider_key(
+            "azure", "sk-test", label="API key", answer={"resourceName": "res"}
+        )
+        is True
+    )
+    anthropic, azure = handler.requests
+    assert anthropic.method == azure.method == "POST"
+    assert anthropic.url.path == "/api/integration/anthropic/connect/key"
+    assert json.loads(anthropic.content) == {"key": "sk-test"}
+    assert azure.url.path == "/api/integration/azure/connect/key"
+    assert json.loads(azure.content) == {
+        "key": "sk-test",
+        "label": "API key",
+        "answer": {"resourceName": "res"},
     }
     await client.aclose()
 
@@ -534,53 +564,32 @@ async def test_prompt_defaults_to_steer_without_files() -> None:
     await client.aclose()
 
 
-async def test_seed_context_records_without_resuming() -> None:
+async def test_seed_context_posts_synthetic_without_resuming() -> None:
     requests: list[tuple[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append((request.url.path, json.loads(request.content)))
-        return httpx.Response(200, json={"data": {"id": "msg_1", "type": "user"}})
+        return httpx.Response(200, json={"data": {"id": "msg_1", "type": "synthetic"}})
 
     client = _client(handler)
-    await client.seed_context("ses_1", "prior transcript")
+    await client.seed_context("ses_1", "prior transcript", description="Restored")
+    # A user prompt with resume=false stays pending and joins the next turn.
     assert requests == [
-        ("/api/session/ses_1/prompt", {"text": "prior transcript", "resume": False})
+        (
+            "/api/session/ses_1/synthetic",
+            {"text": "prior transcript", "description": "Restored", "resume": False},
+        )
     ]
     await client.aclose()
 
 
-async def test_seed_context_falls_back_to_synthetic_on_rejection() -> None:
-    requests: list[tuple[str, object]] = []
-
+async def test_seed_context_raises_on_rejection() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        requests.append((request.url.path, json.loads(request.content)))
-        if request.url.path.endswith("/prompt"):
-            return httpx.Response(
-                400, json={"_tag": "InvalidRequestError", "message": "resume unsupported"}
-            )
-        return httpx.Response(200, json={"data": {"id": "msg_2", "type": "synthetic"}})
-
-    client = _client(handler)
-    await client.seed_context("ses_1", "ctx")
-    assert [path for path, _ in requests] == [
-        "/api/session/ses_1/prompt",
-        "/api/session/ses_1/synthetic",
-    ]
-    assert requests[1][1] == {"text": "ctx", "resume": False}
-    await client.aclose()
-
-
-async def test_seed_context_server_error_is_not_retried() -> None:
-    requests: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request.url.path)
-        return httpx.Response(500, json={"_tag": "UnknownError", "message": "boom"})
+        return httpx.Response(404, json={"_tag": "SessionNotFoundError", "message": "gone"})
 
     client = _client(handler)
     with pytest.raises(OpenCodeClientError):
-        await client.seed_context("ses_1", "ctx")
-    assert requests == ["/api/session/ses_1/prompt"]
+        await client.seed_context("ses_1", "ctx", description="Restored")
     await client.aclose()
 
 

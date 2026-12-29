@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { getGoal, type Goal } from "@/lib/goalApi";
+import { getGoal, type Goal, type GoalReadResponse } from "@/lib/goalApi";
 
 const GOAL_POLL_INTERVAL_MS = 5_000;
 const GOAL_POLL_MAX_DELAY_MS = 60_000;
@@ -85,7 +85,7 @@ export function useGoalState(
     [binding],
   );
   const readGoal = useCallback(
-    async (strict: boolean) => {
+    async (strict: boolean): Promise<GoalReadResponse> => {
       if (!binding || activeBinding.current !== binding) {
         throw new Error("Goal is unavailable for this session.");
       }
@@ -95,7 +95,7 @@ export function useGoalState(
         activeBinding.current === binding && version > lastSuccessfulVersion.current;
       try {
         const response = await getGoal(binding.conversationId, { strict });
-        if (response.available === false) return false;
+        if (response.available === false) return response;
         if (isCurrent()) {
           lastSuccessfulVersion.current = version;
           setSnapshot((current) => {
@@ -112,11 +112,12 @@ export function useGoalState(
             return { binding, goal: response.goal, revision: version };
           });
         }
+        return response;
       } catch (error) {
         if (activeBinding.current === binding && lastSuccessfulVersion.current < version)
           throw error;
       }
-      return true;
+      return { available: false };
     },
     [binding],
   );
@@ -138,6 +139,7 @@ export function useGoalState(
     let inFlight = false;
     let timer: number | undefined;
     let pollDelay = GOAL_POLL_INTERVAL_MS;
+    let emptyReads = 0;
     let activityRetryUntil = 0;
     if (!binding) {
       setSnapshot(null);
@@ -157,12 +159,18 @@ export function useGoalState(
       inFlight = true;
       let available = false;
       try {
-        available = await readGoal(false);
+        const response = await readGoal(false);
+        if (response.available !== false) {
+          available = true;
+          emptyReads = response.goal === null ? emptyReads + 1 : 0;
+        }
       } catch {
         // Keep the last snapshot; opening the dialog surfaces read failures.
       } finally {
+        if (!available) emptyReads = 0;
+        // Keep one quick empty follow-up for goals created during native startup.
         pollDelay =
-          available || Date.now() < activityRetryUntil
+          (available && emptyReads < 2) || Date.now() < activityRetryUntil
             ? GOAL_POLL_INTERVAL_MS
             : Math.min(pollDelay * 2, GOAL_POLL_MAX_DELAY_MS);
         inFlight = false;

@@ -2,7 +2,6 @@
 // conversations, drafts or viewed marks, which stay with All changes. Gaps in what the shell
 // could prove say so, and point to All changes.
 
-import { SearchIcon } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 
 import { DiffReview, type DiffReviewSourceLayer } from "@/components/diff-review/DiffReview";
@@ -12,9 +11,7 @@ import { Button } from "@/components/ui/button";
 import { useSavedWrapLines } from "@/hooks/useSavedWrapLines";
 import { useFindSurface } from "@/lib/findRouting";
 import type { StackComparison } from "@/lib/pullRequestStacks/stackCompare";
-import { FIND_IN_CHANGES_LABEL } from "@/components/diff-review/diffReviewCommands";
 import { PULL_REQUEST_FIND_HIGHLIGHTS } from "@/components/diff-review/findHighlight";
-import { IconButton } from "@/shell/PullRequestPanelControls";
 import {
   type StackRepositories,
   stackComparisonFileActions,
@@ -132,15 +129,6 @@ export function PullRequestStackOnlyReview({
     findHighlightNames: PULL_REQUEST_FIND_HIGHLIGHTS,
     onLineSelection,
     selectedLines,
-    toolbar: (
-      <IconButton
-        label={FIND_IN_CHANGES_LABEL}
-        onClick={openFind}
-        className="size-7 text-muted-foreground"
-      >
-        <SearchIcon className="size-4" />
-      </IconButton>
-    ),
   };
 
   const notes = [

@@ -261,23 +261,20 @@ function source(shared: WorkingCopyChanges, overrides: Partial<LocalComparisonIn
       {
         id: "compare-automatic",
         label: "Automatic",
-        name: "Automatic",
         checked: false,
         unavailableReason: null,
         run: vi.fn(),
       },
       {
         id: "compare-head",
-        label: "Uncommitted Changes",
-        name: "Uncommitted changes",
+        label: "Uncommitted changes",
         checked: true,
         unavailableReason: null,
         run: vi.fn(),
       },
       {
         id: "refresh-changes",
-        label: "Refresh Changes",
-        name: "Refresh changes",
+        label: "Refresh changes",
         unavailableReason: null,
         run: vi.fn(),
       },
@@ -946,8 +943,8 @@ describe("the Commits and Changes tabs", () => {
       const toolbar = render(
         <TooltipProvider>{props.presentation!.toolbar!(toolbarProps)}</TooltipProvider>,
       );
-      fireEvent.pointerDown(screen.getByRole("button", { name: "Diff options" }), { button: 0 });
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Wrap long lines" }));
+      fireEvent.click(screen.getByRole("button", { name: "Diff options" }));
+      fireEvent.click(screen.getByRole("switch", { name: "Wrap long lines" }));
       toolbar.unmount();
     };
     const lastBody = () => mocks.body.mock.lastCall![0] as WorkingCopyDiffReviewBodyProps;
