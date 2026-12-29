@@ -138,6 +138,7 @@ from omnigent.util.uuid import normalize_uuid
 
 if TYPE_CHECKING:
     import httpx
+    from packaging.version import Version
 
     from omnigent.db.utils import SchemaOptions, SchemaPolicy
     from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
@@ -759,6 +760,8 @@ _USER_LEVEL_ONLY_CONFIG_KEYS: frozenset[str] = frozenset(
     {"server", "default_agent", "session_title_instructions"}
 )
 _BOOLEAN_CONFIG_KEYS: frozenset[str] = frozenset({_AUTO_OPEN_CONVERSATION_CONFIG_KEY})
+# A non-empty value overrides the ``server`` config key (see :func:`_load_effective_config`).
+_SERVER_ENV_VAR = "OMNIGENT_SERVER"
 _CONFIG_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _CONFIG_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _ConfigValue: TypeAlias = (
@@ -938,9 +941,18 @@ def _load_effective_config() -> dict[str, Any]:  # type: ignore[explicit-any]
     arguments, which remain user-owned. Projects may select the default harness.
     :func:`omnigent.config._merge_effective_config` applies this boundary.
 
+    The ``OMNIGENT_SERVER`` env var overrides the ``server`` key, so a wrapper
+    can point every subcommand at one server by exporting a single env var
+    instead of adding ``--server`` to each command. Callers check an explicit
+    ``--server`` before falling back to this config, so it wins over the env var.
+
     :returns: Merged config dict.
     """
-    return resolve_effective_config(_load_global_config(), _load_local_config()).config
+    cfg = resolve_effective_config(_load_global_config(), _load_local_config()).config
+    server_env = os.environ.get(_SERVER_ENV_VAR)
+    if server_env:
+        cfg["server"] = server_env
+    return cfg
 
 
 def _peek_default_agent_harness(target: str) -> str | None:
@@ -4116,6 +4128,7 @@ def _build_host_daemon_env(
         _RUNNER_ENV_ALLOWLIST_PREFIXES,
         RUNNER_ENV_PASSTHROUGH_ENV_VAR,
     )
+    from omnigent.host.extension import HOST_EXTENSION_ENV_VAR
     from omnigent.host.identity import (
         HOST_ID_ENV_VAR,
         HOST_NAME_ENV_VAR,
@@ -4160,6 +4173,7 @@ def _build_host_daemon_env(
             or key in local_server_env_vars
             or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_EXTENSION_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
@@ -4175,6 +4189,7 @@ def _build_host_daemon_env(
             if key in _RUNNER_ENV_ALLOWLIST
             or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_EXTENSION_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
@@ -5179,7 +5194,10 @@ def server(
             )
         port = _picked
 
-    if pair_lease is not None and listener is None:
+    # "localhost" is left to uvicorn, which binds both its IPv4 and IPv6 addresses.
+    if listener is None and (
+        pair_lease is not None or (_is_canonical_local_server and host == "127.0.0.1")
+    ):
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])
@@ -5471,12 +5489,13 @@ def server(
 
         account_store = SqlAlchemyAccountStore(db_uri, **schema_kwargs)
 
-    from omnigent.process_logging import configure_process_logging
+    from omnigent.process_logging import configure_process_logging, quiet_http_client_loggers
 
     server_log_path = configure_process_logging(
         "server",
         logger_names=("omnigent", "uvicorn", "uvicorn.error", "uvicorn.access"),
     )
+    quiet_http_client_loggers()
 
     app = create_app(
         plane=plane,
@@ -8457,6 +8476,7 @@ def session(ctx: click.Context) -> None:
       omnigent session export --id conv_abc123
       omnigent session export --id conv_abc123 --output transcript.jsonl
       omnigent session export --id conv_abc123 --server https://myserver.com
+      omnigent session delete --status failed --older-than 7d
     """
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
@@ -9068,6 +9088,343 @@ def session_create(
             _report(False)
             raise
     _report(text is not None)
+
+
+_AGE_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+
+def _parse_age(value: str) -> int:
+    """
+    Parse an ``--older-than`` age such as ``"7d"`` into seconds.
+
+    :param value: A positive whole number followed by ``s``, ``m``, ``h``,
+        ``d`` or ``w``, e.g. ``"12h"``.
+    :returns: The age in seconds, e.g. ``43200`` for ``"12h"``.
+    :raises click.BadParameter: If the value has no known unit or no
+        positive count.
+    """
+    count, unit = value[:-1], value[-1:].lower()
+    if unit not in _AGE_UNIT_SECONDS or not count.isdigit() or int(count) == 0:
+        raise click.BadParameter(
+            f"{value!r} is not an age like 30m, 12h, 7d or 2w.", param_hint="--older-than"
+        )
+    return int(count) * _AGE_UNIT_SECONDS[unit]
+
+
+@contextlib.contextmanager
+def _session_api_client(server: str | None) -> Iterator[Any]:  # type: ignore[explicit-any]  # httpx imported lazily
+    """Yield an authenticated client for ``/v1/sessions`` on the resolved server."""
+    from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import RateLimitRetryingClient
+
+    resolved = _resolve_attach_server_url(server, _load_effective_config().get("server"))
+    if resolved is None:
+        resolved = ServerUrl(ensure_local_omnigent_server().url)
+    base_url = resolved.api_base
+    with RateLimitRetryingClient(
+        base_url=base_url,
+        headers=_remote_headers(server_url=base_url, host_id=None, org_id=resolved.org_id),
+        timeout=90.0,
+        trust_env=_trust_env_for(base_url),
+    ) as client:
+        yield client
+
+
+def _api_error_message(resp: Any) -> str:  # type: ignore[explicit-any]  # httpx.Response
+    """The server's error message for a failed response, or its status line."""
+    try:
+        body = resp.json()
+        message = body.get("error", {}).get("message") or body.get("detail")
+    except (ValueError, AttributeError):  # non-JSON, or JSON of an unexpected shape
+        message = None
+    return str(message) if message else f"HTTP {resp.status_code}"
+
+
+def _list_owned_sessions(  # type: ignore[explicit-any]  # httpx client imported lazily
+    client: Any,
+    *,
+    project: str | None,
+    title: str | None,
+    include_archived: bool,
+) -> list[dict[str, Any]]:  # type: ignore[explicit-any]  # JSON rows
+    """
+    Fetch every top-level session the caller owns that matches the server-side filters.
+
+    :param client: Client from :func:`_session_api_client`.
+    :param project: Project name to match, ``""`` for unfiled sessions, or
+        ``None`` for any project.
+    :param title: Case-insensitive title substring, or ``None``.
+    :param include_archived: Whether archived sessions are included.
+    :returns: Session list rows, newest first.
+    :raises click.ClickException: If a page request fails.
+    """
+    params: dict[str, str | int] = {
+        "limit": 200,
+        "kind": "default",
+        "visibility": "mine",
+        "include_archived": "true" if include_archived else "false",
+    }
+    if project is not None:
+        params["project"] = project
+    if title:
+        params["search_query"] = title
+        params["search_scope"] = "title"
+    rows: list[dict[str, Any]] = []  # type: ignore[explicit-any]  # JSON rows
+    after: str | None = None
+    while True:
+        resp = client.get("/v1/sessions", params={**params, **({"after": after} if after else {})})
+        if not resp.is_success:
+            raise click.ClickException(f"Could not list sessions: {_api_error_message(resp)}")
+        page = resp.json()
+        rows.extend(page.get("data", []))
+        after = page.get("last_id")
+        if not page.get("has_more") or after is None:
+            return rows
+
+
+def _select_sessions_to_delete(  # type: ignore[explicit-any]  # JSON rows
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    statuses: Sequence[str],
+    older_than_s: int | None,
+    now: float,
+) -> list[Mapping[str, Any]]:  # type: ignore[explicit-any]  # JSON rows
+    """
+    Keep the rows matching ``--status`` and ``--older-than``.
+
+    Running sessions are kept only when ``statuses`` names ``running``, so a
+    broad filter never stops live work.
+
+    :param rows: Session list rows from :func:`_list_owned_sessions`.
+    :param statuses: Statuses to match, e.g. ``["failed"]``; empty matches
+        every status except ``running``.
+    :param older_than_s: Minimum seconds since the session's last update,
+        or ``None`` for any age.
+    :param now: Current Unix time in seconds.
+    :returns: The matching rows, in input order.
+    """
+    selected = []
+    for row in rows:
+        status = row.get("status")
+        if statuses and status not in statuses:
+            continue
+        if not statuses and status == "running":
+            continue
+        if older_than_s is not None and now - int(row.get("updated_at", now)) < older_than_s:
+            continue
+        selected.append(row)
+    return selected
+
+
+def _describe_session_row(row: Mapping[str, Any], now: float) -> str:  # type: ignore[explicit-any]  # JSON row
+    """One preview line: id, status, time since the last update, and title."""
+    idle_s = max(0, int(now - int(row.get("updated_at", now))))
+    if idle_s >= 86400:
+        age = f"{idle_s // 86400}d"
+    elif idle_s >= 3600:
+        age = f"{idle_s // 3600}h"
+    else:
+        age = f"{idle_s // 60}m"
+    session_id, status = row.get("id", "?"), row.get("status", "?")
+    return f"  {session_id:<32} {status:<8} {age:>5}  {row.get('title') or ''}"
+
+
+def _delete_sessions(  # type: ignore[explicit-any]  # httpx client imported lazily
+    client: Any, session_ids: Sequence[str], *, delete_branch: bool
+) -> None:
+    """
+    Delete each session, report each result, and fail if any delete failed.
+
+    A session the server no longer has counts as skipped, not failed.
+
+    :param client: Client from :func:`_session_api_client`.
+    :param session_ids: Sessions to delete, e.g. ``["conv_abc123"]``.
+    :param delete_branch: Also remove each session's server-created
+        worktree and branch.
+    :raises click.ClickException: If at least one delete failed.
+    """
+    from omnigent.harnesses.claude_native.bridge import url_component
+
+    params = {"delete_branch": "true"} if delete_branch else None
+    deleted = skipped = failed = 0
+    for session_id in session_ids:
+        resp = client.delete(f"/v1/sessions/{url_component(session_id)}", params=params)
+        if resp.is_success:
+            deleted += 1
+            click.echo(f"Deleted {session_id}")
+        elif resp.status_code == 404:
+            skipped += 1
+            click.echo(f"Skipped {session_id}: not found")
+        else:
+            failed += 1
+            click.echo(f"Failed {session_id}: {_api_error_message(resp)}", err=True)
+    summary = f"Deleted {deleted}, skipped {skipped}, failed {failed}."
+    if failed:
+        raise click.ClickException(summary)
+    click.echo(summary)
+
+
+def _can_show_picker() -> bool:
+    """Whether stdin and stdout are both a terminal, so a full-screen list can run."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _pick_sessions_to_delete(  # type: ignore[explicit-any]  # JSON rows
+    rows: Sequence[Mapping[str, Any]], now: float
+) -> list[str] | None:
+    """
+    Let the user tick sessions to delete in a full-screen checkbox list.
+
+    :param rows: Candidate session rows, shown in order.
+    :param now: Current Unix time in seconds, for each row's idle time.
+    :returns: The ticked session ids, in list order; ``None`` on cancel.
+    """
+    from prompt_toolkit.shortcuts import checkboxlist_dialog
+    from prompt_toolkit.styles import Style
+
+    from omnigent._terminal_picker_theme import PICKER_ACCENT
+
+    chosen: list[str] | None = checkboxlist_dialog(
+        title="Delete sessions",
+        text="Space ticks a session. Tab moves to the buttons. Nothing is deleted until Delete.",
+        ok_text="Delete",
+        values=[(str(row["id"]), _describe_session_row(row, now).strip()) for row in rows],
+        style=Style.from_dict({"checkbox-selected": f"{PICKER_ACCENT} bold"}),
+    ).run()
+    return chosen
+
+
+@session.command("delete")
+@click.argument("session_ids", nargs=-1, metavar="[SESSION_ID]...")
+@click.option(
+    "--project",
+    default=None,
+    metavar="NAME",
+    help='Only sessions in this project; "" matches sessions in no project.',
+)
+@click.option(
+    "--status",
+    "statuses",
+    multiple=True,
+    type=click.Choice(["idle", "waiting", "failed", "running"]),
+    help="Only sessions with this status. Repeat for more than one. "
+    "Running sessions are matched only when named.",
+)
+@click.option(
+    "--older-than",
+    default=None,
+    metavar="AGE",
+    help="Only sessions with no activity for AGE, e.g. 30m, 12h, 7d or 2w.",
+)
+@click.option("--title", default=None, help="Only sessions whose title contains this text.")
+@click.option("--include-archived", is_flag=True, help="Also match archived sessions.")
+@click.option(
+    "--delete-branch",
+    is_flag=True,
+    help="Also remove the git worktree and branch the server created for each session.",
+)
+@click.option(
+    "--pick",
+    is_flag=True,
+    help="Choose which matching sessions to delete from a checkbox list.",
+)
+@click.option("--dry-run", is_flag=True, help="List the matching sessions without deleting.")
+@click.option("--yes", "-y", is_flag=True, help="Delete the matching sessions without asking.")
+@click.option(
+    "--server",
+    default=None,
+    help=(
+        "Omnigent server URL. "
+        "Defaults to the configured server, or a local server already running."
+    ),
+)
+def session_delete(
+    session_ids: tuple[str, ...],
+    project: str | None,
+    statuses: tuple[str, ...],
+    older_than: str | None,
+    title: str | None,
+    include_archived: bool,
+    delete_branch: bool,
+    pick: bool,
+    dry_run: bool,
+    yes: bool,
+    server: str | None,
+) -> None:
+    """Delete sessions you own, by id, by filter, or from a list.
+
+    With SESSION_IDs, deletes those sessions. Otherwise lists your sessions
+    that match every filter given, then asks before deleting them. With
+    --pick, you tick the ones to delete from that list instead; --pick needs
+    no filter. Deleting a session stops it and its sub-agents and removes its
+    history and files.
+
+    \b
+    Examples:
+      omnigent session delete conv_abc123 conv_def456
+      omnigent session delete --status failed --older-than 7d
+      omnigent session delete --project "Nightly runs" --status failed --yes
+      omnigent session delete --older-than 30d --dry-run
+      omnigent session delete --pick --status failed
+    """
+    has_filter = (
+        project is not None
+        or bool(statuses)
+        or older_than is not None
+        or bool(title)
+        or include_archived
+    )
+    if session_ids and has_filter:
+        raise click.UsageError("Pass session ids or filters, not both.")
+    if session_ids and pick:
+        raise click.UsageError("--pick chooses from a list, so it can't take session ids.")
+    if pick and yes:
+        raise click.UsageError("--pick asks which sessions to delete, so it can't take --yes.")
+    if pick and not _can_show_picker():
+        raise click.UsageError("--pick needs an interactive terminal.")
+    if not session_ids and not has_filter and not pick:
+        raise click.UsageError(
+            "Pass session ids, --pick, or at least one of --project, --status, "
+            "--older-than, --title or --include-archived."
+        )
+    older_than_s = _parse_age(older_than) if older_than is not None else None
+
+    with _session_api_client(server) as client:
+        if session_ids:
+            if dry_run:
+                click.echo("\n".join(f"Would delete {sid}" for sid in session_ids))
+                return
+            _delete_sessions(client, session_ids, delete_branch=delete_branch)
+            return
+
+        now = time.time()
+        rows = _list_owned_sessions(
+            client, project=project, title=title, include_archived=include_archived
+        )
+        selected = _select_sessions_to_delete(
+            rows, statuses=statuses, older_than_s=older_than_s, now=now
+        )
+        if not selected:
+            click.echo("No sessions match.")
+            return
+        if pick:
+            picked = _pick_sessions_to_delete(selected, now)
+            if not picked:
+                click.echo("Nothing deleted.")
+                return
+            if dry_run:
+                click.echo("\n".join(f"Would delete {sid}" for sid in picked))
+                return
+            _delete_sessions(client, picked, delete_branch=delete_branch)
+            return
+        click.echo(f"{len(selected)} session(s) match:")
+        for row in selected:
+            click.echo(_describe_session_row(row, now))
+        if dry_run:
+            return
+        if not yes:
+            click.confirm(f"Delete these {len(selected)} session(s)?", abort=True)
+        _delete_sessions(client, [str(row["id"]) for row in selected], delete_branch=delete_branch)
 
 
 # Shared option help for ``run`` and the harness commands. These are the same
@@ -9709,6 +10066,47 @@ def _reject_project_on_resume(project: str | None, *, resuming: bool) -> None:
 _PROJECT_AWARE_CREATE_MIN_SERVER = "0.22.0"
 
 
+def _parsed_server_version(reported: object) -> Version | None:
+    """
+    Parse a server-reported version string.
+
+    :param reported: The reported value, e.g. ``"0.22.0"``, ``"source"`` or ``None``.
+    :returns: The parsed version, or ``None`` when it isn't a valid version string.
+    """
+    from packaging.version import Version
+
+    if not isinstance(reported, str):
+        return None
+    try:
+        return Version(reported)
+    # ``InvalidVersion`` is a ``ValueError``; an oversized number raises a plain one.
+    except ValueError:
+        return None
+
+
+async def _server_info_version(client: httpx.AsyncClient) -> tuple[object, Version | None]:
+    """
+    Read ``server_version`` from ``GET /v1/info``, best effort.
+
+    :param client: Authenticated client pointed at the Omnigent server.
+    :returns: The reported value and its parsed version; ``(None, None)`` when
+        the request fails or the field is missing, and a ``None`` version when
+        the value isn't a valid version string.
+    """
+    import httpx
+
+    from omnigent.util.http_retry import wait_out_rate_limits
+
+    try:
+        resp = await wait_out_rate_limits(lambda: client.get("/v1/info"))
+        resp.raise_for_status()
+        payload = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return None, None
+    reported = payload.get("server_version") if isinstance(payload, dict) else None
+    return reported, _parsed_server_version(reported)
+
+
 async def _require_project_aware_session_create(client: httpx.AsyncClient) -> None:
     """
     Refuse ``--project`` before any write when the server can't file new sessions.
@@ -9718,16 +10116,17 @@ async def _require_project_aware_session_create(client: httpx.AsyncClient) -> No
         :data:`_PROJECT_AWARE_CREATE_MIN_SERVER` or reports no usable version.
     :raises httpx.HTTPError: When the version can't be fetched.
     """
-    from packaging.version import InvalidVersion, Version
+    from packaging.version import Version
 
-    resp = await client.get("/api/version")
-    resp.raise_for_status()
-    payload = resp.json()
-    reported = payload.get("version") if isinstance(payload, dict) else None
-    try:
-        server_version = Version(reported) if isinstance(reported, str) else None
-    except InvalidVersion:
-        server_version = None
+    # Managed servers answer ``/api/version`` with ``"source"`` but report the
+    # real version in ``/v1/info``; ``/api/version`` covers servers without it.
+    reported, server_version = await _server_info_version(client)
+    if server_version is None:
+        resp = await client.get("/api/version")
+        resp.raise_for_status()
+        payload = resp.json()
+        reported = payload.get("version") if isinstance(payload, dict) else None
+        server_version = _parsed_server_version(reported)
     if server_version is None:
         raise click.ClickException(
             "--project needs an Omnigent server that reports its version; "
@@ -13069,15 +13468,7 @@ def host_stop_session(
         to config/local discovery.
     :param force: Continue after individual stop failures.
     """
-    if server is None:
-        server = _host_group_option(ctx, "server")
-    resolved_server = _resolve_host_server(server)
-    if resolved_server is None:
-        resolved_server = local_server_url_if_healthy()
-        if resolved_server is None:
-            raise click.ClickException(
-                "No server was supplied and no local Omnigent server is reachable."
-            )
+    resolved_server = _host_session_server(ctx, server)
     for session_id in session_ids:
         try:
             _stop_session_on_server(
@@ -13090,6 +13481,185 @@ def host_stop_session(
             click.echo(f"Failed to stop session {session_id!r}.", err=True)
             continue
         click.echo(f"Stopped session {session_id}.")
+
+
+def _host_session_server(ctx: click.Context, server: str | None) -> str:
+    """
+    Resolve the server that owns the sessions a ``host`` subcommand acts on.
+
+    Order: the subcommand's ``--server``, the ``host`` group's ``--server``,
+    config, then an already-running local server. Never starts a server.
+
+    :param ctx: Click context carrying group-level options.
+    :param server: The subcommand's ``--server`` value, or ``None``.
+    :returns: Server base URL, e.g. ``"https://omnigent.example.com"``.
+    :raises click.ClickException: If no server is configured or reachable.
+    """
+    if server is None:
+        server = _host_group_option(ctx, "server")
+    resolved = _resolve_host_server(server) or local_server_url_if_healthy()
+    if resolved is None:
+        raise click.ClickException(
+            "No server was supplied and no local Omnigent server is reachable."
+        )
+    return resolved
+
+
+@host.command("attach")
+@click.argument("session_id")
+@click.option(
+    "--workspace",
+    required=True,
+    help="Directory to run the session in. With --host, an absolute path on that host.",
+)
+@click.option(
+    "--host",
+    "host_id",
+    default=None,
+    metavar="HOST_ID",
+    help="Host to run the session on. Defaults to this machine's host.",
+)
+@click.option("--server", default=None, help="Server that owns the session.")
+@click.pass_context
+def host_attach(
+    ctx: click.Context,
+    session_id: str,
+    workspace: str,
+    host_id: str | None,
+    server: str | None,
+) -> None:
+    """
+    Start a runner for a session that has none, on an online host.
+
+    The command line for "Resume on a machine" in the web UI: it binds an
+    imported or otherwise unbound session to the host and asks it to launch
+    a runner, as the picker does. The first message waits for that runner.
+    A session that already has a runner is refused: once its host is
+    online, sending it a message resumes it there.
+
+    \b
+    Examples:
+      omnigent host attach conv_abc123 --workspace ~/proj
+      omnigent host attach conv_abc123 --workspace /srv/proj --host host_def456
+
+    \f
+    :param ctx: Click context carrying group-level options.
+    :param session_id: Session to run, e.g. ``"conv_abc123"``.
+    :param workspace: Directory the runner starts in, e.g. ``"/Users/me/proj"``.
+    :param host_id: Host to run on, e.g. ``"host_def456"``. ``None`` uses this
+        machine's host.
+    :param server: Omnigent server URL that owns the session. ``None`` falls
+        back to the ``host`` group option, config, then a running local server.
+    """
+    import asyncio
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    import httpx
+
+    from omnigent.chat import _remote_headers, _server_auth, _unparseable_proxy_env_error
+    from omnigent.host.daemon_launch import (
+        error_text,
+        launch_or_reuse_daemon_runner,
+        open_daemon_client,
+    )
+    from omnigent.host.identity import load_host_identity_if_present
+    from omnigent.native.native_terminal import url_component
+    from omnigent.util.server_url import display_server_url
+
+    if host_id is None:
+        identity = load_host_identity_if_present(_effective_global_config_path())
+        if identity is None:
+            raise click.ClickException(
+                "This machine is not a host. Pass --host HOST_ID, or run "
+                f"`{cli_invocation()} host` here first."
+            )
+        target_host = identity.host_id
+        workspace = str(Path(workspace).expanduser().resolve())
+    elif PurePosixPath(workspace).is_absolute() or PureWindowsPath(workspace).is_absolute():
+        # The path lives on the other host, so check its form without resolving it here.
+        target_host = host_id
+    else:
+        raise click.UsageError("--workspace must be an absolute path on the --host host.")
+
+    base_url = _host_session_server(ctx, server).rstrip("/")
+
+    launch_started = False
+
+    async def _attach() -> str:
+        # The same client setup as chat: the auth re-sends a request unkeyed after a
+        # wrong_replica miss, and finite timeouts keep a silent server from hanging.
+        async with open_daemon_client(
+            base_url,
+            _remote_headers(server_url=base_url, host_id=None),
+            target_host,
+            auth=_server_auth(server_url=base_url),
+            timeout=httpx.Timeout(30.0, read=120.0),
+        ) as client:
+            # Only runner_id is needed, so skip the items, liveness and usage reads.
+            resp = await client.get(
+                f"/v1/sessions/{url_component(session_id)}",
+                params={
+                    "include_items": "false",
+                    "include_liveness": "false",
+                    "include_live_status": "false",
+                    "include_usage": "false",
+                },
+            )
+            if resp.status_code != 200:
+                raise click.ClickException(
+                    f"Couldn't read session {session_id!r} ({resp.status_code}): "
+                    f"{error_text(resp)}"
+                )
+            try:
+                snapshot = resp.json()
+            except ValueError:
+                snapshot = None
+            if not isinstance(snapshot, dict):
+                raise click.ClickException(
+                    f"{display_server_url(base_url)} sent an unexpected reply for session "
+                    f"{session_id!r}. Check that --server points at an Omnigent server."
+                )
+            existing = snapshot.get("runner_id")
+            if existing:
+                # Its runner may be live on a replica this client can't see, or be
+                # shared with a parent or source session, so never replace it.
+                raise click.ClickException(
+                    f"Session {session_id!r} already has a runner ({existing}). Once its "
+                    "host is online, sending it a message resumes it there."
+                )
+            nonlocal launch_started
+            launch_started = True
+            # fresh=True: the session has no runner, so the helper only launches.
+            return await launch_or_reuse_daemon_runner(
+                client,
+                host_id=target_host,
+                session_id=session_id,
+                workspace=workspace,
+                fresh=True,
+            )
+
+    try:
+        runner_id = asyncio.run(_attach())
+    except httpx.InvalidURL as exc:
+        # Raised while building the client when a proxy env var can't be parsed.
+        raise _unparseable_proxy_env_error(base_url, exc) from exc
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
+        # No connection was made, so nothing reached the server.
+        raise click.ClickException(
+            f"Couldn't reach a server at {display_server_url(base_url)}: {exc}"
+        ) from exc
+    except httpx.TransportError as exc:
+        if not launch_started:
+            raise click.ClickException(
+                f"Lost the connection to {display_server_url(base_url)} ({exc!r}) before "
+                "anything was launched; try again."
+            ) from exc
+        # The launch request may have reached the server.
+        raise click.ClickException(
+            f"Lost the connection to {display_server_url(base_url)} ({exc!r}); the session "
+            "may already be running. Check it before attaching again."
+        ) from exc
+    click.echo(f"Runner {runner_id} is launching for session {session_id}.")
 
 
 @host.command("reset-id")

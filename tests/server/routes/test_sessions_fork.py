@@ -64,6 +64,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
+    ConversationStore,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -149,6 +150,8 @@ class _ConversationStore:
     :param conversations: Pre-populated map of id → Conversation.
     :param items_by_conv: Pre-populated map of conv_id → item list.
     """
+
+    create_background_task = ConversationStore.create_background_task
 
     def __init__(
         self,
