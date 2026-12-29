@@ -643,14 +643,15 @@ async def test_slow_task_list_keeps_requests_responsive(auth_client, auth_app, m
 
     def blocked_list(*args, **kwargs):
         entered.set()
-        assert release.wait(5), "task listing blocked the event loop"
+        assert release.wait(budget(5)), "task listing blocked the event loop"
         return original(*args, **kwargs)
 
     monkeypatch.setattr(store, "list_owner_page", blocked_list)
     pending = asyncio.create_task(auth_client.get("/v1/scheduled-tasks", headers=_headers()))
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
-        response = await asyncio.wait_for(auth_client.get("/health"), timeout=2)
+        assert await asyncio.to_thread(entered.wait, budget(2))
+        # Health must answer while the list is parked; the timeouts only guard a hang.
+        response = await asyncio.wait_for(auth_client.get("/health"), timeout=budget(2))
         assert response.status_code == 200, response.text
         assert not pending.done()
     finally:
