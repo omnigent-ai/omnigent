@@ -1398,15 +1398,22 @@ describe("Factory files", () => {
     expect(preview.getByRole("table")).toBeVisible();
   });
 
-  it("keeps a project Markdown file over the large-preview size as plain text", async () => {
-    const state = await serve();
-    state.content = `# Execution design\n\n${"Confirm each item before claiming readiness. ".repeat(6000)}`;
-    mount();
-    await mode("Preview");
-    const preview = within(await screen.findByRole("region", { name: "File preview" }));
-    expect(await preview.findByText(/^# Execution design/)).toBeVisible();
-    expect(preview.queryByRole("heading", { name: "Execution design" })).toBeNull();
-  });
+  // The multibyte file is under 256 Ki characters but over 256 KiB of UTF-8.
+  it.each([
+    ["ASCII", "Confirm each item before claiming readiness. ".repeat(6000)],
+    ["multibyte", "确认每一项后再声明就绪。\n".repeat(8000)],
+  ])(
+    "keeps a project Markdown file over the large-preview size as plain text (%s)",
+    async (_, body) => {
+      const state = await serve();
+      state.content = `# Execution design\n\n${body}`;
+      mount();
+      await mode("Preview");
+      const preview = within(await screen.findByRole("region", { name: "File preview" }));
+      expect(await preview.findByText(/^# Execution design/)).toBeVisible();
+      expect(preview.queryByRole("heading", { name: "Execution design" })).toBeNull();
+    },
+  );
 
   // Closing a menu must not return focus to its trigger while Find is accepting input.
   it("keeps Find focused after the File actions menu closes", async () => {
