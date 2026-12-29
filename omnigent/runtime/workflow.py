@@ -7,6 +7,7 @@ All durably checkpointed for crash recovery.
 from __future__ import annotations
 
 import asyncio
+import configparser
 import json
 import logging
 import os
@@ -1648,7 +1649,12 @@ def _configure_direct_databricks_codex(
             raise HarnessConfigurationError(
                 f"Direct Codex gateway conflicts with {name}; unset it and retry."
             )
-    host = _databricks_gateway_host(provider.profile)
+    try:
+        host = _databricks_gateway_host(provider.profile)
+    except (configparser.Error, UnicodeError):
+        raise HarnessConfigurationError(
+            "The Databricks profile configuration is malformed. Fix the configuration and retry."
+        ) from None
     if not host:
         raise HarnessConfigurationError(
             "Databricks Codex requires a workspace host. Check the provider profile and retry."
@@ -1672,6 +1678,11 @@ def _configure_direct_databricks_codex(
             _, agent_state = (
                 _load_codex_provider_state(provider.profile) if provider.profile else (None, None)
             )
+        except configparser.Error:
+            raise HarnessConfigurationError(
+                "The Databricks profile configuration is malformed. "
+                "Fix the configuration and retry."
+            ) from None
         except (OSError, ValueError):
             agent_state = None
         env["HARNESS_CODEX_MODEL"] = (agent_state.model if agent_state is not None else None) or (
