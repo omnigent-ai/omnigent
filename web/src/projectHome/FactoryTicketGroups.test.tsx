@@ -170,6 +170,7 @@ it("keeps a grouped card list out of unrelated layout commits", async () => {
     name: "Synthetic grouped ticket",
   });
   await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(rendered).toHaveBeenCalled();
   rendered.mockClear();
   const reads = requests.length;
   fireEvent.click(screen.getByRole("button", { name: "Change clearance" }));

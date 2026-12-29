@@ -22,81 +22,88 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("guards identities request timing and the hidden memoized card’s stall threshold", async () => {
-  vi.useFakeTimers();
-  const started = Date.now();
-  const requests: { at: number; url: string }[] = [];
-  const identities = {
-    data: [{ id: "lead", name: "Lead", active_session_id: null }],
-    router_identity_id: null,
-  };
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
-      requests.push({ at: Date.now() - started, url: String(input) });
-      return Response.json(identities);
-    }),
-  );
-  const client = new QueryClient({
-    defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
-  });
-  client.setQueryData(factoryKeys.identities("project"), identities, {
-    updatedAt: started - 31_000,
-  });
-  const status: TicketCardStatus = {
-    observed_at: started / 1000,
-    receivedAt: started,
-    wait: null,
-    agents: [],
-    agents_total: 0,
-    agents_total_capped: false,
-    stall: { idle_since: started / 1000 - 1799, after_s: 1800 },
-  };
-  render(
-    <QueryClientProvider client={client}>
-      <CardStatusProvider projectId="project" enabled visible>
-        <MemoryRouter>
-          <div hidden>
-            <TicketCards
-              tickets={[
-                {
-                  id: "synthetic",
-                  title: "Synthetic ticket",
-                  description: "",
-                  stage_id: "open",
-                  latest_update: null,
-                  requested_by: "owner@example.com",
-                  last_position: 0,
-                  labels: [],
-                  related_ids: [],
-                  comment_count: 0,
-                  updated_at: started / 1000,
-                  card_status: status,
-                },
-              ]}
-              unread={[]}
-              selectedTicketId={null}
-              emptyLabel="Empty"
-            />
-          </div>
-        </MemoryRouter>
-      </CardStatusProvider>
-    </QueryClientProvider>,
-  );
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(999);
-  });
-  expect(screen.queryByTestId("factory-card-stall")).not.toBeInTheDocument();
-  expect(requests).toEqual([]);
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(1);
-  });
-  expect(screen.getByTestId("factory-card-stall")).toHaveTextContent("Stalled");
-  expect(requests).toEqual([
-    { at: 1000, url: "/v1/projects/project/identities?limit=100&include_sessions=true" },
-  ]);
-  client.clear();
-});
+it.each(["status consumer", "memoized card"])(
+  "guards identities request timing at the hidden stall threshold through a %s",
+  async (path) => {
+    vi.useFakeTimers();
+    const started = Date.now();
+    const requests: { at: number; url: string }[] = [];
+    const identities = {
+      data: [{ id: "lead", name: "Lead", active_session_id: null }],
+      router_identity_id: null,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        requests.push({ at: Date.now() - started, url: String(input) });
+        return Response.json(identities);
+      }),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+    });
+    client.setQueryData(factoryKeys.identities("project"), identities, {
+      updatedAt: started - 31_000,
+    });
+    const status: TicketCardStatus = {
+      observed_at: started / 1000,
+      receivedAt: started,
+      wait: null,
+      agents: [],
+      agents_total: 0,
+      agents_total_capped: false,
+      stall: { idle_since: started / 1000 - 1799, after_s: 1800 },
+    };
+    render(
+      <QueryClientProvider client={client}>
+        <CardStatusProvider projectId="project" enabled visible>
+          <MemoryRouter>
+            <div hidden>
+              {path === "status consumer" ? (
+                <TicketCardStall ticketId="synthetic" status={status} />
+              ) : (
+                <TicketCards
+                  tickets={[
+                    {
+                      id: "synthetic",
+                      title: "Synthetic ticket",
+                      description: "",
+                      stage_id: "open",
+                      latest_update: null,
+                      requested_by: "owner@example.com",
+                      last_position: 0,
+                      labels: [],
+                      related_ids: [],
+                      comment_count: 0,
+                      updated_at: started / 1000,
+                      card_status: status,
+                    },
+                  ]}
+                  unread={[]}
+                  selectedTicketId={null}
+                  emptyLabel="Empty"
+                />
+              )}
+            </div>
+          </MemoryRouter>
+        </CardStatusProvider>
+      </QueryClientProvider>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(999);
+    });
+    expect(screen.queryByTestId("factory-card-stall")).not.toBeInTheDocument();
+    expect(requests).toEqual([]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByTestId("factory-card-stall")).toHaveTextContent("Stalled");
+    expect(requests).toEqual([
+      { at: 1000, url: "/v1/projects/project/identities?limit=100&include_sessions=true" },
+    ]);
+    client.clear();
+  },
+);
 
 it("renders clock consumers only when their text or mount state changes", async () => {
   vi.useFakeTimers();
@@ -324,6 +331,7 @@ it("bounds hover and focus renders to related cards across lanes", () => {
   view.rerender(board(false));
   expect(cards[31]).not.toHaveClass("bg-muted/30");
   view.rerender(board());
+  // Existing behavior: remount under a resting pointer leaves related highlight off until re-entry.
   expect(cards[31]).not.toHaveClass("bg-muted/30");
   fireEvent.mouseEnter(view.container.querySelector('[data-slot="ticket-card"]')!);
   expect(cards[31]).toHaveClass("bg-muted/30");

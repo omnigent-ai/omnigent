@@ -13438,6 +13438,11 @@ describe("Pinned final result", () => {
     });
     expect(recorded).toHaveLength(reads + 1);
     expect(retry).toBeDisabled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_100);
+    });
+    expect(retry).toBeEnabled();
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(1);
     client.clear();
   });
 
@@ -13451,6 +13456,7 @@ describe("Pinned final result", () => {
       await vi.advanceTimersByTimeAsync(60_100);
     });
     expect(retry).toBeDisabled();
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(2);
     vi.setSystemTime(Date.now() + 40 * 24 * 60 * 60 * 1000);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2_147_483_647);
@@ -16369,6 +16375,104 @@ it("keeps eight raw search characters outside board rendering until the existing
   );
   client.clear();
 });
+
+it.each([false, true])(
+  "guards exact refresh requests and hidden-tab catch-up (Kind: %s)",
+  async (kind) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
+    const started = Date.now();
+    identity.owner = "owner@example.com";
+    const log: { at: number; endpoint: string }[] = [];
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      extraSettings: () => ({
+        ticket_filters: true,
+        ticket_filter_groups: kind ? ["owner", "kind"] : ["owner"],
+        ticket_action_filters: { needs: ["input", "you"], unknown_counts: true },
+        ...(kind
+          ? { work_rules: { format: 3, approvals: [], kinds: [{ id: "bug", name: "Defect" }] } }
+          : {}),
+      }),
+      override: (method, path, _body, url) => {
+        if (method === "GET" && (path.includes("/tickets") || path.endsWith("/read-state")))
+          log.push({ at: Date.now() - started, endpoint: path.split(PROJECT_ID)[1] + url.search });
+        if (kind && path.endsWith("/tickets/counts"))
+          return [
+            200,
+            {
+              group: "kind",
+              lanes: [
+                {
+                  value: "bug",
+                  stages: [
+                    { id: "open", count: 1, more: false },
+                    { id: "done", count: 0, more: false },
+                  ],
+                },
+              ],
+            },
+          ];
+        if (kind && path.endsWith("/tickets") && url.searchParams.has("kind"))
+          return [
+            200,
+            {
+              group: "kind",
+              value: "bug",
+              data:
+                url.searchParams.get("stage_id") === "open"
+                  ? [ticket({ labels: [{ key: "kind", value: "bug" }] })]
+                  : [],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    const client = renderHome(true, kind ? "/projects/Payments?kind=bug" : "/projects/Payments");
+    // Let query notifications commit between steps on both supported React versions.
+    for (let elapsed = 0; elapsed < 1000; elapsed += 100) {
+      // eslint-disable-next-line no-await-in-loop -- Each step lets React commit the next query.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+    }
+    expect(screen.getByRole("link", { name: "Fix the login redirect" })).toBeInTheDocument();
+    const refreshAt = log.find(({ endpoint }) => endpoint.startsWith("/tickets?"))!.at + 30_000;
+    log.length = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(refreshAt - (Date.now() - started) - 1);
+    });
+    expect(log).toEqual([]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    const tick = [
+      ...(kind ? [] : ["/read-state?stage_id=done&limit=50", "/read-state?stage_id=open&limit=50"]),
+      `/tickets?stage_id=done&limit=50${kind ? "&kind=bug" : ""}`,
+      `/tickets?stage_id=open&limit=50${kind ? "&kind=bug" : ""}`,
+      kind ? "/tickets/counts?group=kind&value=bug" : "/tickets/summary",
+    ].sort();
+    expect(log.map(({ endpoint }) => endpoint).sort()).toEqual(tick);
+    expect(log.every(({ at }) => at === refreshAt)).toBe(true);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    fireEvent(document, new Event("visibilitychange"));
+    log.length = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(31_000);
+    });
+    expect(log).toEqual([]);
+    visibility.mockReturnValue("visible");
+    await act(async () => {
+      fireEvent(document, new Event("visibilitychange"));
+    });
+    expect(log.map(({ endpoint }) => endpoint).sort()).toEqual(tick);
+    expect(log.every(({ at }) => at === refreshAt + 31_000)).toBe(true);
+    client.clear();
+  },
+);
 
 it("guards filtered search outcomes and lane refresh timing", async () => {
   vi.useFakeTimers();
