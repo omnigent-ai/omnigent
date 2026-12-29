@@ -203,9 +203,12 @@ def test_stage_moves_log_the_outcome_a_ticket_reached(service: Any) -> None:
     filed = tickets.create_ticket(factory, owner, title="Private title")
     # Filing straight into an end stage finishes nothing, so it logs no outcome.
     tickets.create_ticket(factory, owner, title="Private import", stage_id="done")
+    # Usage is delivered on a worker thread, so wait for each event before the next write.
+    _events(factory, project)
     with capture_debug_rows("server") as rows:
         for stage in ("done", "shipped", "open", "cancelled", "done"):
             tickets.update_ticket(factory, owner, filed["id"], stage_id=stage)
+            _events(factory, project)
         tickets.update_ticket(factory, owner, filed["id"], title="Private new title")
         events = _events(factory, project)
     mirrors = [row["attributes"] for row in rows if row.get("event_name") == "factory_usage"]
