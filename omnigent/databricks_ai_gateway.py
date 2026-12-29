@@ -96,6 +96,29 @@ def is_databricks_ai_gateway_url(base_url: str) -> bool:
     return path.startswith("/ai-gateway/")
 
 
+def is_databricks_anthropic_url(base_url: str) -> bool:
+    """Return ``True`` for a Databricks Anthropic Messages base URL.
+
+    That is a Unity Gateway URL (:func:`is_databricks_ai_gateway_url`) or a
+    workspace's ``/serving-endpoints/anthropic`` endpoint, under the same https
+    and trusted-host rules, so a look-alike host at that path is rejected.
+
+    :param base_url: An Anthropic base URL, e.g.
+        ``"https://<workspace>.cloud.databricks.com/serving-endpoints/anthropic"``.
+    :returns: ``True`` iff the URL is an https Databricks Anthropic endpoint.
+    """
+    if is_databricks_ai_gateway_url(base_url):
+        return True
+    parsed = urlparse(base_url)
+    hostname = parsed.hostname
+    return (
+        parsed.scheme == "https"
+        and hostname is not None
+        and _under_trusted_domain(hostname.lower())
+        and parsed.path.rstrip("/") == "/serving-endpoints/anthropic"
+    )
+
+
 # Usage-attribution headers the Unity Gateway reads: the coding agent, and the
 # client surfaces as a comma-separated list, outermost first.
 CODING_AGENT_HEADER: Final[str] = "Databricks-Custom-Coding-Agent"

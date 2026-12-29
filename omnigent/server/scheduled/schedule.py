@@ -208,6 +208,18 @@ RETRYABLE_STARTUP_ERROR_CODES = frozenset(
     }
 )
 
+# A repeating task's scheduled run records these skipped, not failed: its next slot runs
+# once the host is back.
+HOST_OFFLINE_ERROR_CODES = frozenset({"host_offline", "no_online_host"})
+
+
+def is_scheduled_trigger_key(trigger_key: str | None) -> bool:
+    """Whether a run tries a scheduled occurrence, not a Run now request or an event."""
+    return (
+        trigger_key is not None and trigger_kind(original_trigger_key(trigger_key)) == "schedule"
+    )
+
+
 # A startup whose runner launched but couldn't connect while its host reported it alive,
 # as under a rate limit. It never started, so it is deferred with backoff, not dropped.
 RATE_LIMITED_STARTUP_ERROR_CODE = "rate_limited"

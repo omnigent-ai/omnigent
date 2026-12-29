@@ -1,7 +1,7 @@
 // Which of a Factory board's lanes show as narrow strips, and which lane a phone shows,
 // remembered per project in this browser.
 
-import { useState } from "react";
+import { useCallback, useState } from "react";
 
 /** A person's choice per lane: true collapsed, false open. A lane they never toggled is absent. */
 export type LanePreferences = Readonly<Record<string, boolean>>;
@@ -48,14 +48,17 @@ function storedPreferences(stored: unknown): LanePreferences {
 export function useLanePreferences(projectId: string) {
   const key = storageKey("collapsed", projectId);
   const [preferences, setPreferences] = useState(() => storedPreferences(readJson(key, {})));
-  const setCollapsed = (laneId: string, collapsed: boolean) => {
-    // Built on the latest choices, so two toggles before a render both stay.
-    setPreferences((current) => {
-      const next = { ...current, [laneId]: collapsed };
-      writeJson(key, next);
-      return next;
-    });
-  };
+  const setCollapsed = useCallback(
+    (laneId: string, collapsed: boolean) => {
+      // Built on the latest choices, so two toggles before a render both stay.
+      setPreferences((current) => {
+        const next = { ...current, [laneId]: collapsed };
+        writeJson(key, next);
+        return next;
+      });
+    },
+    [key],
+  );
   return [preferences, setCollapsed] as const;
 }
 

@@ -30,6 +30,7 @@ user files, never a space's::
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -39,6 +40,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, cast
@@ -142,6 +144,8 @@ DRAFTS_ROOT = "drafts"
 # Their space session and its open actions.
 USER_SESSION_ROOT = "session"
 SHARE_MODES = ("space", "template")
+# Spaces one listing reads at once: enough to flatten a page, few enough for a store's limits.
+_LIST_CONCURRENCY = 8
 MAX_PINNED_SPACES = 50
 # Other people's spaces the viewer opened, newest first: "Shared with you" where the store
 # can't list shares. Reopening one within the interval doesn't rewrite the list.
@@ -1155,7 +1159,11 @@ class SpaceService:
     def _settings(self, space: Space) -> dict:
         """The space's settings, ``{"mode", "name", "owner_id", "owner_registration"}``; a
         space from before they were kept reads as space mode with its metadata's name."""
-        current = self._state(space).get("settings", "current")
+        return self._settings_from(space, self._state(space).get("settings", "current"))
+
+    @staticmethod
+    def _settings_from(space: Space, current: Document | None) -> dict:
+        """:meth:`_settings` from the settings head *current*, already read."""
         value = current.value if current is not None and isinstance(current.value, dict) else {}
         return {
             "mode": value.get("mode") if value.get("mode") in SHARE_MODES else "space",
@@ -1167,8 +1175,9 @@ class SpaceService:
     def _reconciled_settings(self, space: Space) -> dict:
         """The settings, first bringing their name in line with the metadata's (the one a
         rename writes first) when a rename stopped between the two. Best effort."""
-        settings = self._settings(space)
+        # One read of the head serves both the settings and the name check.
         stored = self._state(space).get("settings", "current")
+        settings = self._settings_from(space, stored)
         if stored is not None and stored.value.get("name") != space.name:
             if fences_another_space(space.id):
                 # Read under a fence admitted for another space: the repair is a write to this
@@ -1232,6 +1241,7 @@ class SpaceService:
 
     def _app(self, space: Space, permissions: SpacePermissions) -> dict:
         publication = self._publication(space)
+        settings = self._reconciled_settings(space)
         return {
             "id": space.id,
             "name": space.name,
@@ -1243,10 +1253,12 @@ class SpaceService:
             "published_revision": publication["value"]["revision_id"] if publication else None,
             "version": publication["version"] if publication else None,
             "permissions": permissions.to_dict(),
-            "share_mode": self._reconciled_settings(space)["mode"],
+            "share_mode": settings["mode"],
             "template_id": self.store.template_id(space.id),
             "draft": self._draft(space, publication),
-            "pending_revision_id": self._pending_revision(space, permissions, publication),
+            "pending_revision_id": self._pending_revision(
+                space, permissions, publication, settings["mode"]
+            ),
         }
 
     def _note_pending(self, space: Space, revision_id: str) -> None:
@@ -1298,13 +1310,13 @@ class SpaceService:
         _log.warning("could not update a template's pending draft", exc_info=True)
 
     def _pending_revision(
-        self, space: Space, permissions: SpacePermissions, publication: dict | None
+        self, space: Space, permissions: SpacePermissions, publication: dict | None, mode: str
     ) -> str | None:
         """The viewer's newest draft of a template they may publish, while it is unpublished;
         ``None`` otherwise, so a space's response reads the same for everyone else. Publishing
         clears it (:meth:`_clear_pending`), so an older revision republished later doesn't bring
         it back."""
-        if not permissions.publish or self._settings(space)["mode"] != "template":
+        if not permissions.publish or mode != "template":
             return None
         current = ImmutableDocumentStore(
             self._own(space), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
@@ -1462,10 +1474,31 @@ class SpaceService:
         )
         # One batched lookup for the page, not one per space.
         permissions = self.access.permissions_many(self.viewer.user_id, owned)
-        return {
-            "items": [self._app(space, permissions[space.id]) for space in owned],
-            "next_cursor": next_cursor,
-        }
+        return {"items": self._apps(owned, permissions), "next_cursor": next_cursor}
+
+    def _apps(
+        self, spaces: Sequence[Space], permissions: dict[str, SpacePermissions]
+    ) -> list[dict]:
+        """:meth:`_app` for each of *spaces*, in their order, a few at a time: on a remote
+        store each is several round trips. The first failure in that order is raised, as one
+        at a time; spaces not started by then are not read."""
+        if len(spaces) < 2:
+            return [self._app(space, permissions[space.id]) for space in spaces]
+        with ThreadPoolExecutor(
+            max_workers=min(len(spaces), _LIST_CONCURRENCY), thread_name_prefix="space-list"
+        ) as pool:
+            # Each in a copy of the request's context: its write fence, workspace and caller.
+            futures = [
+                pool.submit(
+                    contextvars.copy_context().run, self._app, space, permissions[space.id]
+                )
+                for space in spaces
+            ]
+            try:
+                return [future.result() for future in futures]
+            finally:
+                for future in futures:
+                    future.cancel()
 
     def get(self, app_id: str) -> dict:
         return self._app(*self._resolve(app_id))

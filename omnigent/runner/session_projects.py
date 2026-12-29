@@ -397,7 +397,7 @@ async def _patch_session(
 
 
 async def _server_checks_source(client: httpx.AsyncClient, flag: str) -> bool:
-    """Whether ``/v1/info`` says the server refuses these writes from an edit-shared source."""
+    """Whether ``/v1/info`` says the server checks the calling session for these writes."""
     try:
         info = await client.get("/v1/info", timeout=30.0)
         body = info.json() if info.status_code == 200 else None
@@ -410,7 +410,8 @@ def _unchecked_server_error(tool_name: str, where: str) -> str:
     return json.dumps(
         {
             "error": f"{tool_name}: this Omnigent server cannot check the calling "
-            f"session's sharing before changing {where}; upgrade the server or use "
+            f"session's runner binding and ownership before changing {where}; "
+            "upgrade the server or use "
             "the sidebar"
         }
     )
@@ -477,9 +478,9 @@ async def execute_session_update(
     A sub-agent session anywhere in the owner's trees can only be archived, which
     also closes it like ``sys_session_close`` so its parent can reuse its name.
     The calling session is sent as the orchestration source on every write, so
-    the server refuses both the update and any project creation from a session
-    shared with edit access. A project is created only after the session is
-    known to be updatable.
+    the server checks that the caller owns it and that it runs on its bound runner
+    before the update and any project creation. A project is created only after
+    the session is known to be updatable.
 
     :param args: Tool arguments: ``session_id`` plus any of ``project``
         (``""`` unfiles), ``title``, ``pinned`` and ``archived``.

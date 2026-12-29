@@ -2,31 +2,136 @@
 
 import asyncio
 import contextlib
+import gc
 import io
 import json
 import os
 import sys
 import threading
+import traceback
+import types
+from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from omnigent.harnesses.claude_native import bridge, hook
+from omnigent.inner.datamodel import TerminalEnvSpec
 from omnigent.runner import create_runner_app
 from omnigent.runner import session_instructions as instructions
-from omnigent.runner.resource_registry import SessionResourceRegistry
+from omnigent.runner.resource_registry import CLAUDE_NATIVE_TERMINAL_ROLE, SessionResourceRegistry
 from omnigent.runner.session_instructions_refresh import refresh_only
 from omnigent.runtime.project_instructions_notice import (
+    PROJECT_INSTRUCTIONS_REMOVED_NOTICE,
     PROJECT_INSTRUCTIONS_SESSION_START_NOTICE,
+    PROJECT_INSTRUCTIONS_UPDATED_NOTICE,
+    SAVED_OUTPUT_PREVIEW_NOTICE,
     compose_project_instructions_update,
+    deliver_claude_instructions_update,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.native_bridge import isolate_native_bridge_roots
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _sse
 from tests.runner.helpers import make_test_terminal_instance
+
+
+def _where_work_waits() -> str:
+    """Name each suspended coroutine in repo code and each thread's innermost lines."""
+    root = Path(__file__).resolve().parents[2]
+
+    def place(frame: Any) -> str:
+        path = Path(frame.f_code.co_filename)
+        name = path.relative_to(root) if path.is_relative_to(root) else path.name
+        return f"{name}:{frame.f_lineno} {frame.f_code.co_name}"
+
+    frames = (
+        getattr(work, "cr_frame", None) or getattr(work, "ag_frame", None)
+        for work in gc.get_objects()
+        # An exact type check, since isinstance on a dead weakref proxy raises.
+        if type(work) in (types.CoroutineType, types.AsyncGeneratorType)
+    )
+    suspended = sorted(
+        place(frame)
+        for frame in frames
+        if frame is not None
+        and Path(frame.f_code.co_filename).is_relative_to(root)
+        and ".venv" not in Path(frame.f_code.co_filename).parts
+    )
+    threads = [
+        " < ".join(place(entry) for entry, _ in list(traceback.walk_stack(frame))[:6])
+        for frame in sys._current_frames().values()
+    ]
+    return "\n".join(["suspended:", *suspended, "threads:", *threads])
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [PROJECT_INSTRUCTIONS_UPDATED_NOTICE, PROJECT_INSTRUCTIONS_REMOVED_NOTICE],
+    ids=["update", "removal"],
+)
+def test_instruction_notices_preserve_the_rest_of_the_context(notice: str) -> None:
+    assert "still applies" in notice
+    assert "your system prompt and launch context" in notice
+    assert SAVED_OUTPUT_PREVIEW_NOTICE in notice
+
+
+def test_instruction_notices_only_change_previously_supplied_guidance() -> None:
+    notice = PROJECT_INSTRUCTIONS_REMOVED_NOTICE.lower()
+    assert "guidance omnigent supplied earlier, at launch or in a later notice" in notice
+    assert "no longer applies" in notice
+    for term in ("mandate", "charter", "persona", "project instructions"):
+        assert term not in notice
+    assert (
+        "replaces only the matching guidance Omnigent supplied earlier"
+        in PROJECT_INSTRUCTIONS_UPDATED_NOTICE
+    )
+
+
+def test_session_start_notice_keeps_its_exact_text() -> None:
+    assert PROJECT_INSTRUCTIONS_SESSION_START_NOTICE == (
+        "Omnigent: this session's project instructions changed after it launched. The current "
+        "versions below replace the matching mandate, role charter or persona, and related "
+        "guidance in your system prompt and launch context; the rest still applies. Follow "
+        "them from now on. If this is a saved-output preview, read the whole saved file now.\n\n"
+    )
+
+
+@pytest.mark.parametrize("text", [None, ""], ids=["missing", "empty"])
+def test_removal_delivery_stays_retryable_until_completed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str | None
+) -> None:
+    isolate_native_bridge_roots(tmp_path / "bridges", monkeypatch)
+    for state in ("_latest", "_given", "_pending"):
+        monkeypatch.setattr(instructions, state, {})
+    session_id = "conv_removal"
+    bridge_dir = bridge.prepare_bridge_dir(session_id, workspace=tmp_path)
+    instructions.remember_given_instructions(session_id, "Earlier guidance.")
+    instructions.remember_session_instructions(session_id, "")
+    for _ in range(2):
+        assert (
+            instructions.session_instructions_update(session_id)
+            == PROJECT_INSTRUCTIONS_REMOVED_NOTICE
+        )
+        instructions.mark_delivery_unresolved(session_id)
+        deliver_claude_instructions_update(bridge_dir, text)
+        instructions.remember_pending_instructions(session_id, None)
+        pending_file = bridge_dir / bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE
+        assert pending_file.read_text() == PROJECT_INSTRUCTIONS_REMOVED_NOTICE
+        assert (
+            bridge_dir / bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE
+        ).read_text() == PROJECT_INSTRUCTIONS_REMOVED_NOTICE
+        # A cancelled turn can consume the notice without accepting the removal.
+        pending_file.unlink()
+        assert instructions._given[session_id] == "Earlier guidance."
+        assert instructions._pending[session_id] is None
+    instructions.remember_given_instructions(session_id, None)
+    assert instructions._given[session_id] is None
+    assert session_id not in instructions._pending
+    assert instructions.session_instructions_update(session_id) is None
 
 
 @pytest.mark.parametrize(
@@ -36,6 +141,10 @@ from tests.runner.helpers import make_test_terminal_instance
         "undelivered",
         "restart",
         "clear",
+        "retired-before-claim",
+        "registry-relaunch",
+        "registry-relaunch-transfer",
+        "registry-relaunch-other-role",
         "relaunch",
         "revert",
         "revert-after-consumed",
@@ -54,6 +163,7 @@ async def test_hidden_update_lifecycle(
     monkeypatch.setattr("omnigent.harnesses.devin_native.bridge._BRIDGE_ROOT", tmp_path / "devin")
     for state in ("_latest", "_given", "_pending"):
         monkeypatch.setattr(instructions, state, {})
+    monkeypatch.setattr(instructions, "_retired", set())
     old_text = "Old mandate. 日本語"
     new_text = "New mandate. 日本語 <guidance>✓</guidance>" * 300
     store = SqlAlchemyConversationStore(db_uri)
@@ -114,7 +224,73 @@ async def test_hidden_update_lifecycle(
 
             instructions.remember_session_instructions(session_id, old_text)
             instructions.remember_given_instructions(session_id, old_text)
-            if mode == "clear":
+            if mode.startswith("registry-relaunch"):
+                instructions.transfer_session_instructions(session_id, "conv_replacement")
+                instance = make_test_terminal_instance("claude", "main", tmp_path)
+                launch = AsyncMock(return_value=instance)
+                monkeypatch.setattr(instance, "start_idle_watcher_thread", lambda **_kwargs: None)
+                launch_terminal = partial(
+                    registry.launch_required_terminal,
+                    session_id=session_id,
+                    terminal_name="claude",
+                    session_key="main",
+                    spec=TerminalEnvSpec(command="claude"),
+                    resource_role=(
+                        None
+                        if mode == "registry-relaunch-other-role"
+                        else CLAUDE_NATIVE_TERMINAL_ROLE
+                    ),
+                )
+                with monkeypatch.context() as failed_launch:
+                    failed_launch.setattr(registry.terminal_registry, "launch", launch)
+                    for error in (RuntimeError("Launch failed."), asyncio.CancelledError()):
+                        launch.side_effect = error
+                        with pytest.raises(type(error)):
+                            await launch_terminal()
+                        assert instructions.claim_instructions_publication(session_id) == 0
+                registry.terminal_registry._by_conversation[session_id] = {
+                    ("claude", "main"): instance
+                }
+                if mode == "registry-relaunch-transfer":
+                    registry.set_session_background_publisher(lambda *_args: None)
+                    registry._terminal_roles[(session_id, "terminal_claude_main")] = (
+                        CLAUDE_NATIVE_TERMINAL_ROLE
+                    )
+                    is_alive = instance.is_alive
+
+                    async def transfer_during_liveness() -> bool:
+                        monkeypatch.setattr(instance, "is_alive", is_alive)
+                        moved = await registry.transfer_terminal(
+                            session_id, "conv_replacement", "terminal_claude_main"
+                        )
+                        assert moved is not None
+                        return True
+
+                    monkeypatch.setattr(instance, "is_alive", transfer_during_liveness)
+                await launch_terminal()
+                if mode != "registry-relaunch":
+                    assert instructions.claim_instructions_publication(session_id) == 0
+                    return
+            if mode == "retired-before-claim":
+                from omnigent.runtime.host_restart import HostRestartNotices
+
+                source = session_id
+                suspended, release = asyncio.Event(), asyncio.Event()
+                apply = HostRestartNotices.apply
+
+                async def hold_before_claim(
+                    notices: Any, conversation_id: str, *args: Any, **kwargs: Any
+                ) -> Any:
+                    if conversation_id == source:
+                        suspended.set()
+                        await release.wait()
+                    return await apply(notices, conversation_id, *args, **kwargs)
+
+                monkeypatch.setattr(HostRestartNotices, "apply", hold_before_claim)
+                await refresh(new_text)
+                source_turn = asyncio.create_task(turn())
+                await asyncio.wait_for(suspended.wait(), timeout=10)
+            if mode in {"clear", "retired-before-claim"}:
                 registry.terminal_registry._by_conversation[session_id] = {
                     ("claude", "main"): make_test_terminal_instance("claude", "main", tmp_path)
                 }
@@ -122,6 +298,9 @@ async def test_hidden_update_lifecycle(
                 target = store.create_conversation(
                     agent_id="a" * 32, labels={bridge.BRIDGE_ID_LABEL_KEY: bridge_id}
                 ).id
+                if mode == "retired-before-claim":
+                    instructions.remember_given_instructions(target, old_text)
+                    instructions.transfer_session_instructions(target, source)
                 moved = await client.post(
                     f"/v1/sessions/{session_id}/resources/terminals/terminal_claude_main/transfer",
                     json={"target_session_id": target},
@@ -129,6 +308,25 @@ async def test_hidden_update_lifecycle(
                 assert moved.status_code == 200
                 session_id = target
                 bridge.write_active_session_id(bridge_dir, target)
+                if mode == "retired-before-claim":
+                    try:
+                        await refresh("Newest mandate.")
+                        await turn()
+                        assert instructions._given[target] == "Newest mandate."
+                    finally:
+                        release.set()
+                        await source_turn
+                    for name in (
+                        bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+                        bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
+                    ):
+                        assert (bridge_dir / name).read_text().endswith("Newest mandate.")
+                    assert instructions._given[source] == old_text
+                    assert source not in instructions._pending
+                    deleted = await client.delete(f"/v1/sessions/{source}")
+                    assert deleted.status_code == 200
+                    assert instructions.claim_instructions_publication(source) > 0
+                    return
                 await turn()
                 assert context("instructions-update") == context("startup-context") == ""
             await refresh(new_text)
@@ -160,7 +358,9 @@ async def test_hidden_update_lifecycle(
                     task = asyncio.create_task(turn())
                     if mode == "cancel-delivery":
                         # The cancelled turn keeps its slot while its writer is still running.
-                        assert await asyncio.to_thread(cancel_sent.wait, 10)
+                        if not await asyncio.to_thread(cancel_sent.wait, 10):
+                            # Shows whether a turn await or another thread held the write back.
+                            raise AssertionError(_where_work_waits())
                         for _ in range(20):
                             await asyncio.sleep(0)
                         assert not task.done()
