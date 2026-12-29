@@ -7840,6 +7840,10 @@ function ConversationRowImpl({
   const viewerId = useContext(ViewerIdContext);
   const resolvedViewerId = useContext(ResolvedViewerIdContext);
   const isOwner = isOwnedByViewer(conversation, viewerId);
+  // When pins hold only the viewer's own sessions, pinning someone else's
+  // session is refused, so its row offers no Pin.
+  const { pinsIncludeShared, sharedAvailable } = useContext(SidebarConfigContext);
+  const canPin = isOwner || (pinsIncludeShared && sharedAvailable);
   // Server-wide sharing kill switch (OMNIGENT_SHARING_MODE=off) reported by
   // /v1/info — disables the row's Share item even for managers. Fail open
   // (share enabled) while the capability probe is still loading. From context.
@@ -8163,7 +8167,7 @@ function ConversationRowImpl({
     canStop,
     canMarkUnread,
     currentProject,
-    onTogglePinned,
+    onTogglePinned: canPin ? onTogglePinned : undefined,
     onMarkUnread: () => markConversationUnread(conversation.id, conversation.updated_at),
     onMarkRead: () => markConversationRead(conversation.id, conversation.updated_at),
     onProjectAssigned,
@@ -8508,6 +8512,7 @@ function ConversationRowImpl({
           {/* Archived rows omit the pin entirely: pinning is meaningless there
               (archive outranks pin), so there's no pin action even on hover. */}
           {showQuickActions &&
+            canPin &&
             !isArchived &&
             !roleActionsHidden &&
             !familyIndented &&
