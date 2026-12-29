@@ -141,7 +141,7 @@ def test_task_run_reads_by_status_seek_the_task_status_index(db_uri: str) -> Non
             run_hints = [hint for hint in _hints(reads) if hint[0] == "scheduled_task_runs"]
             assert run_hints and set(run_hints) == {seek}
 
-        # A later occurrence is one bounded seek per status, not an IN list.
+        # A later occurrence is one statement: the IN list seeks one range per status.
         run = SqlScheduledTaskRun(
             workspace_id=workspace_id,
             scheduled_task_id=task.id,
@@ -150,8 +150,8 @@ def test_task_run_reads_by_status_seek_the_task_status_index(db_uri: str) -> Non
         )
         with _mysql_reads(store._engine) as reads:
             assert not scheduled._has_later_occurrence(session, run)
-        assert _hints(reads) == [seek] * len(scheduled._NOT_SKIPPED_STATUSES)
-        assert not any("status IN" in statement for statement in reads)
+        assert len(reads) == 1
+        assert _hints(reads) == [seek]
         session.rollback()
 
 

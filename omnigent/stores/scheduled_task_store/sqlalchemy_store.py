@@ -347,23 +347,18 @@ def _has_later_occurrence(session: Session, run: SqlScheduledTaskRun) -> bool:
     first_due = _occurrence_due_at(session, run)
     if first_due is None:
         return True
-    # One seek per status: with an IN list on status, MySQL's LIMIT can't bound the
-    # scheduled_at range read.
-    return any(
-        session.scalar(
-            _seek_task_status(select(SqlScheduledTaskRun.id))
-            .where(
-                SqlScheduledTaskRun.workspace_id == run.workspace_id,
-                SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
-                SqlScheduledTaskRun.status == status,
-                SqlScheduledTaskRun.trigger_kind == _SCHEDULE_KIND,
-                SqlScheduledTaskRun.scheduled_at > first_due,
-            )
-            .limit(1)
+    later = session.scalar(
+        _seek_task_status(select(SqlScheduledTaskRun.id))
+        .where(
+            SqlScheduledTaskRun.workspace_id == run.workspace_id,
+            SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
+            SqlScheduledTaskRun.status.in_(_NOT_SKIPPED_STATUSES),
+            SqlScheduledTaskRun.trigger_kind == _SCHEDULE_KIND,
+            SqlScheduledTaskRun.scheduled_at > first_due,
         )
-        is not None
-        for status in _NOT_SKIPPED_STATUSES
+        .limit(1)
     )
+    return later is not None
 
 
 def _schedule_retry(
