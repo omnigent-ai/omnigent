@@ -1,9 +1,11 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   clearUnsentSends,
   forgetUnsentSend,
+  peekQueuedSends,
   peekUnsentSends,
+  rememberQueuedSends,
   rememberUnsentSend,
 } from "./unsentSends";
 
@@ -39,5 +41,32 @@ describe("unsent-send records", () => {
     rememberUnsentSend("conv_1", { stableId: "s1", text: "one, edited", authorId: "user_a" });
 
     expect(peekUnsentSends("conv_1").map((r) => r.text)).toEqual(["one, edited"]);
+  });
+});
+
+describe("unsent-send records in the phone apps", () => {
+  afterEach(() => {
+    clearUnsentSends();
+    delete (window as unknown as { omnigentNative?: unknown }).omnigentNative;
+    window.localStorage.clear();
+  });
+
+  it.each(["ios", "android"])("keep a queued message across a relaunch of the %s app", (kind) => {
+    (window as unknown as { omnigentNative?: unknown }).omnigentNative = { kind };
+    rememberQueuedSends("conv_1", [{ stableId: "s1", text: "held", authorId: "user_a" }]);
+    rememberUnsentSend("conv_1", { stableId: "s2", text: "posting", authorId: "user_a" });
+
+    // A relaunched WebView starts with empty sessionStorage.
+    window.sessionStorage.clear();
+
+    expect(peekQueuedSends("conv_1").map((r) => r.text)).toEqual(["held"]);
+    expect(peekUnsentSends("conv_1").map((r) => r.text)).toEqual(["posting"]);
+  });
+
+  it("keeps a browser tab's records out of localStorage", () => {
+    rememberQueuedSends("conv_1", [{ stableId: "s1", text: "held", authorId: "user_a" }]);
+
+    expect(window.localStorage.length).toBe(0);
+    expect(peekQueuedSends("conv_1").map((r) => r.text)).toEqual(["held"]);
   });
 });

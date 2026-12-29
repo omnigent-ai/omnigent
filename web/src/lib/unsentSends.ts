@@ -1,6 +1,8 @@
-// Sends this tab hasn't seen answered, and queued messages, per session in sessionStorage.
+// Sends this tab hasn't seen answered, and queued messages, per session in sessionStorage
+// (localStorage in the phone apps, see `recordStorage`).
 // The server can hold a POST for minutes (a sandbox launch or wake) without persisting
 // it, and the queue lives in memory, so a reload would otherwise lose the text.
+import { isAndroidShell, isIOSShell } from "./nativeBridge";
 import { isPageHiding } from "./pageLifecycle";
 import { readComposerDraft, type StoredReplyDraft } from "./replyDraft";
 
@@ -40,10 +42,20 @@ function parseQueue(entry: unknown): UnsentSend[] | null {
   return sends.length > 0 ? sends : null;
 }
 
+/**
+ * Where the records live. A phone app's WebView starts each launch with empty sessionStorage,
+ * and the OS closes a backgrounded app at will, so the app keeps them in localStorage. It has
+ * one WebView, so no other tab can offer back a message it still holds. A browser keeps
+ * sessionStorage's per-tab scope for that reason.
+ */
+function recordStorage(): Storage {
+  return isIOSShell() || isAndroidShell() ? window.localStorage : window.sessionStorage;
+}
+
 function read<T>(key: string, parse: (entry: unknown) => T | null): Record<string, T> {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.sessionStorage.getItem(key);
+    const raw = recordStorage().getItem(key);
     const entries: unknown = raw ? JSON.parse(raw) : {};
     if (typeof entries !== "object" || entries === null || Array.isArray(entries)) return {};
     const records: Record<string, T> = {};
@@ -60,8 +72,9 @@ function read<T>(key: string, parse: (entry: unknown) => T | null): Record<strin
 function write(records: Record<string, unknown>, key: string): void {
   if (typeof window === "undefined") return;
   try {
-    if (Object.keys(records).length === 0) window.sessionStorage.removeItem(key);
-    else window.sessionStorage.setItem(key, JSON.stringify(records));
+    const storage = recordStorage();
+    if (Object.keys(records).length === 0) storage.removeItem(key);
+    else storage.setItem(key, JSON.stringify(records));
   } catch {
     // Storage full or unavailable: a reload mid-send loses the text, as before.
   }
