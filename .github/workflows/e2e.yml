@@ -222,8 +222,7 @@ jobs:
 
       - name: Install tmux
         run: |
-          sudo apt-get update
-          sudo apt-get install -y tmux
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
 
       - name: Install OpenCode CLI
         if: matrix.harness == 'opencode'
