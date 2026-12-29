@@ -1003,7 +1003,7 @@ describe("leave a shared session", () => {
   /** Switch to the "Shared with me" tab, where non-owned rows live. */
   it("offers Leave on a shared row and calls the mutation after confirming", () => {
     mockConversations([{ ...CONV, owner: "other@example.com" }]);
-    renderSidebar();
+    renderSidebar(undefined, serverInfo({ session_leave_enabled: true }));
     openSharedTab();
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
@@ -1033,7 +1033,7 @@ describe("leave a shared session", () => {
       },
       { ...CONV, owner: "other@example.com", permission_level: 1 },
     ]);
-    renderSidebar();
+    renderSidebar(undefined, serverInfo({ session_leave_enabled: true }));
     openSharedTab();
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
@@ -1061,7 +1061,7 @@ describe("leave a shared session", () => {
     // anything. Leave takes that slot — so exactly ONE destructive item shows,
     // and it is never a disabled Delete.
     mockConversations([{ ...CONV, owner: "other@example.com" }]);
-    renderSidebar();
+    renderSidebar(undefined, serverInfo({ session_leave_enabled: true }));
     openSharedTab();
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
@@ -1081,6 +1081,22 @@ describe("leave a shared session", () => {
 
     expect(screen.queryByTestId("leave-conversation")).toBeNull();
     expect(screen.getByTestId("delete-conversation")).toBeInTheDocument();
+  });
+
+  // Leave shows only when the server advertises it. The model's parity case
+  // covers a server that turns leaving off; these are the states it can't reach.
+  it.each([
+    ["while /v1/info loads", undefined],
+    ["on a server that omits the field", serverInfo()],
+  ])("greys the owner-only Delete instead of Leave %s", (_when, info) => {
+    mockConversations([{ ...CONV, owner: "other@example.com" }]);
+    renderSidebar(undefined, info);
+    openSharedTab();
+
+    fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
+
+    expect(screen.queryByTestId("leave-conversation")).toBeNull();
+    expect(screen.getByTestId("delete-conversation")).toHaveAttribute("aria-disabled", "true");
   });
 });
 
