@@ -76,6 +76,13 @@ export interface OutputFilePathMatch {
 
 // The line a Python traceback names after a quoted path: `File "/ws/app.py", line 12`.
 const TRACEBACK_LINE = /^, line (\d+)/;
+// git diff's file headers, whose paths carry an `a/` or `b/` side prefix that isn't on disk.
+const DIFF_HEADER = /^(?:diff --git |--- |\+\+\+ )/;
+
+/** How many leading characters of a diff header's path are git's `a/` or `b/` side prefix. */
+function diffSidePrefixLength(inDiffHeader: boolean, path: string): number {
+  return inDiffHeader && /^[ab]\/./.test(path) ? 2 : 0;
+}
 
 /**
  * Every file path cited in one line of plain output, such as a terminal row, in order.
@@ -84,8 +91,14 @@ const TRACEBACK_LINE = /^, line (\d+)/;
 export function outputFilePathsInLine(line: string): OutputFilePathMatch[] {
   const matches: OutputFilePathMatch[] = [];
   const quotedSpans: [number, number][] = [];
-  for (const { index, value: quoted } of acceptedQuotedValues(line, isOutputFilePathCitation)) {
-    const start = index + 1;
+  const inDiffHeader = DIFF_HEADER.test(line);
+  const isCitation = (path: string) =>
+    !(inDiffHeader && path === "/dev/null") &&
+    isOutputFilePathCitation(path.slice(diffSidePrefixLength(inDiffHeader, path)));
+  for (const { index, value } of acceptedQuotedValues(line, isCitation)) {
+    const prefixLength = diffSidePrefixLength(inDiffHeader, value);
+    const quoted = value.slice(prefixLength);
+    const start = index + 1 + prefixLength;
     const end = start + quoted.length;
     const tracebackLine = line.slice(end + 1).match(TRACEBACK_LINE);
     const citation =
@@ -98,9 +111,11 @@ export function outputFilePathsInLine(line: string): OutputFilePathMatch[] {
   for (const token of line.matchAll(UNQUOTED_TOKEN)) {
     const start = token.index;
     if (quotedSpans.some(([spanStart, spanEnd]) => start >= spanStart && start < spanEnd)) continue;
-    const citation = citationInToken(token[0]);
-    if (isOutputFilePathCitation(citation)) {
-      matches.push({ start, end: start + citation.length, citation });
+    const tokenCitation = citationInToken(token[0]);
+    if (isCitation(tokenCitation)) {
+      const prefixLength = diffSidePrefixLength(inDiffHeader, tokenCitation);
+      const citation = tokenCitation.slice(prefixLength);
+      matches.push({ start: start + prefixLength, end: start + tokenCitation.length, citation });
     }
   }
   return matches.sort((left, right) => left.start - right.start);

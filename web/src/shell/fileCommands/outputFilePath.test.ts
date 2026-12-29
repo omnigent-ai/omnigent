@@ -148,6 +148,16 @@ describe("outputFilePathsInLine", () => {
     ['  File "/home/u/ws/My Tools/run.py", line 7, in main', ["/home/u/ws/My Tools/run.py:7"]],
     ["can't open 'docs/Design Notes.md': not found", ["docs/Design Notes.md"]],
     ["see https://example.com/docs/a.md and/or 1/2", []],
+    // git diff headers drop their a/ and b/ side prefixes; other lines keep them.
+    ["diff --git a/src/app.ts b/src/app.ts", ["src/app.ts", "src/app.ts"]],
+    ["--- a/src/app.ts", ["src/app.ts"]],
+    ["+++ b/src/app.ts", ["src/app.ts"]],
+    [
+      'diff --git "a/docs/Design Notes.md" "b/docs/Design Notes.md"',
+      ["docs/Design Notes.md", "docs/Design Notes.md"],
+    ],
+    ["--- /dev/null", []],
+    ["see a/b.txt", ["a/b.txt"]],
   ])("finds the paths in %j", (line, expected) => {
     expect(citations(line)).toEqual(expected);
   });
