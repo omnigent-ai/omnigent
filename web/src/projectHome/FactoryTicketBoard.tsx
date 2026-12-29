@@ -307,6 +307,7 @@ export function FactoryProjectGate({
     (navigationType === "PUSH" || initialNavigation) &&
     !composer &&
     !searchParams.has("tab") &&
+    !hasTicketFilterParams(searchParams) &&
     !PROJECT_PANEL_PARAMS.some((name) => searchParams.has(name));
   const returnTo =
     projectId !== null && arriving && viewerId !== null

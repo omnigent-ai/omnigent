@@ -6775,9 +6775,10 @@ describe("Factory team session panel", () => {
       });
 
       it.each([
-        { link: "ticket", search: `ticket=${NEW_TICKET_ID}`, view: null },
-        { link: "tab", search: "tab=rules", view: "rules" },
-      ])("lets an explicit $link link win over the remembered Home", async ({ search, view }) => {
+        { link: "ticket", search: `ticket=${NEW_TICKET_ID}`, view: null, url: "" },
+        { link: "tab", search: "tab=rules", view: "rules", url: "" },
+        { link: "filter", search: "needs=you", view: null, url: `&ticket=${TICKET_ID}` },
+      ])("lets an explicit $link link beat the remembered Home", async ({ search, view, url }) => {
         localStorage.setItem(viewStorageKey, "home");
         localStorage.setItem(ticketStorageKey, `ticket=${TICKET_ID}`);
         serveViews();
@@ -6792,7 +6793,7 @@ describe("Factory team session panel", () => {
         }
         await waitFor(() => expect(localStorage.getItem(viewStorageKey)).toBe(view));
         expect(currentView()).toBe(view === "rules" ? "Config" : "Board");
-        expect(location()).toBe(`/projects/Payments?${search}`);
+        expect(location()).toBe(`/projects/Payments?${search}${url}`);
       });
 
       it("comes back to the remembered view without a ticket it can't read", async () => {
