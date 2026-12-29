@@ -822,7 +822,9 @@ _ONE_TASK_PLAN = {
 }
 
 
-@pytest.mark.parametrize("origin", ["interactive", "automation_source", "interactive_worker"])
+@pytest.mark.parametrize(
+    "origin", ["interactive", "automation_source", "interactive_worker", "orphaned_worker"]
+)
 async def test_a_workflow_question_marks_its_task_and_returns_the_answer(
     client: httpx.AsyncClient, db_uri: str, origin: str
 ) -> None:
@@ -837,9 +839,19 @@ async def test_a_workflow_question_marks_its_task_and_returns_the_answer(
     labels = {}
     if origin == "automation_source":
         labels[SCHEDULED_TASK_SOURCE_LABEL_KEY] = uuid.uuid4().hex
-    elif origin == "interactive_worker":
+    elif origin in ("interactive_worker", "orphaned_worker"):
         labels[CREATED_BY_SESSION_LABEL_KEY] = _session(db_uri)
-    session_id = _session(db_uri, labels=labels)
+    if origin == "orphaned_worker":
+        # The worker gets its creator label at creation; then the creator is deleted.
+        conversations = SqlAlchemyConversationStore(db_uri)
+        worker = conversations.create_conversation(
+            labels=labels, runner_id=token_bound_runner_id(_RUNNER_TOKEN)
+        )
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, worker.id, 4)
+        await conversations.delete_conversation(labels[CREATED_BY_SESSION_LABEL_KEY])
+        session_id = worker.id
+    else:
+        session_id = _session(db_uri, labels=labels)
     client.headers.update(_runner(session_id))
     published: list[dict[str, object]] = []
 
@@ -1030,8 +1042,22 @@ async def test_a_human_turn_after_a_continued_automation_restores_interactive_at
 )
 @pytest.mark.parametrize(
     "lineage",
-    [(), ("parent",), ("creator",), ("creator", "creator"), ("parent", "creator", "parent")],
-    ids=["automation", "subagent", "worker", "nested-worker", "mixed-descendant"],
+    [
+        (),
+        ("parent",),
+        ("creator",),
+        ("creator", "creator"),
+        ("parent", "creator", "parent"),
+        ("deleted-creator",),
+    ],
+    ids=[
+        "automation",
+        "subagent",
+        "worker",
+        "nested-worker",
+        "mixed-descendant",
+        "orphaned-worker",
+    ],
 )
 async def test_automation_workflows_cannot_wait_for_user_input(
     client: httpx.AsyncClient, db_uri: str, automation_label: str, lineage: tuple[str, ...]
@@ -1045,6 +1071,17 @@ async def test_automation_workflows_cannot_wait_for_user_input(
 
     session_id = _session(db_uri, labels={automation_label: uuid.uuid4().hex})
     for edge in lineage:
+        if edge == "deleted-creator":
+            # The worker keeps the labels it copied at creation after its creator is deleted.
+            conversations = SqlAlchemyConversationStore(db_uri)
+            worker = conversations.create_conversation(
+                labels={CREATED_BY_SESSION_LABEL_KEY: session_id},
+                runner_id=token_bound_runner_id(_RUNNER_TOKEN),
+            )
+            SqlAlchemyPermissionStore(db_uri).grant(ALICE, worker.id, 4)
+            await conversations.delete_conversation(session_id)
+            session_id = worker.id
+            continue
         session_id = _session(
             db_uri,
             parent_conversation_id=session_id if edge == "parent" else None,
