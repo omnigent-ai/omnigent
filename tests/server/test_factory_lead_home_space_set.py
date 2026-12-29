@@ -929,6 +929,19 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
         (second, first),
         (third, second),
     ]
+    assert [
+        (
+            a["space_caller"],
+            a["space_link_target"],
+            a["space_link_action"],
+            a["space_link_changed"],
+        )
+        for a in audited
+    ] == [
+        ("agent", "factory_project", "link", "true"),
+        ("agent", "factory_project", "replace", "true"),
+        ("agent", "factory_project", "replace", "true"),
+    ]
     assert {a["source_session_id"] for a in audited} == {lead[ORCHESTRATION_SOURCE_HEADER]}
 
 

@@ -1,5 +1,5 @@
 import { memo, useEffect, useState } from "react";
-import { CheckIcon, LogOutIcon, PlusIcon, SettingsIcon } from "lucide-react";
+import { CheckIcon, LogOutIcon, PlusIcon, RotateCwIcon, SettingsIcon } from "lucide-react";
 import { toast } from "sonner";
 import { signOutOfBrowserSession } from "@/lib/accountsApi";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -80,12 +80,21 @@ function serverKey(url: string): string | null {
   }
 }
 
+/** Workspace selector (`?o=`) of a server URL, or "" when it names none. */
+function workspaceOf(url: string): string {
+  try {
+    return new URL(url).searchParams.get("o") ?? "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Profile control pinned to the sidebar's bottom in browsers and native shells.
  *
  * A profile trigger (avatar + identity + current server) opens the existing
  * server menu, with Settings above it and Sign out below it. The adjacent gear
- * links directly to Settings.
+ * links directly to Settings. The Android shell also offers "Reload".
  *
  * This deliberately lives at the bottom of the sidebar rather than in the
  * chat surface's top strip. The macOS shell hides the native title bar
@@ -136,8 +145,14 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
   // it by origin + workspace, since several workspaces can share that host.
   const currentServer = info.currentServer ?? null;
   const currentKey = currentServer === null ? null : serverKey(currentServer);
+  // On the page's own origin, the workspace (or its absence) tells servers apart.
+  const currentOnPageOrigin =
+    currentServer !== null && originOf(currentServer) === info.currentOrigin;
   const isCurrent = (url: string) =>
-    originOf(url) === info.currentOrigin || (currentKey !== null && serverKey(url) === currentKey);
+    currentOnPageOrigin
+      ? serverKey(url) === currentKey
+      : originOf(url) === info.currentOrigin ||
+        (currentKey !== null && serverKey(url) === currentKey);
   const currentIsManaged = managed.some(isCurrent);
   const managedNames = new Map(Object.entries(info.managedServerNames ?? {}));
   const managedLabel = (url: string) => managedNames.get(url) ?? hostOf(url);
@@ -161,6 +176,21 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
       !managed.some((managedUrl) => recentFor(managedUrl) === url)
     );
   });
+  // A host listed with several workspaces shows the workspace, so its rows differ.
+  const listed = [currentServer ?? info.currentOrigin, ...managed, ...recentOthers.map(shownAs)];
+  const sharedHosts = new Set(
+    listed
+      .filter((url) =>
+        listed.some(
+          (other) => hostOf(other) === hostOf(url) && workspaceOf(other) !== workspaceOf(url),
+        ),
+      )
+      .map(hostOf),
+  );
+  const addressOf = (url: string) =>
+    sharedHosts.has(hostOf(url)) && workspaceOf(url) !== ""
+      ? `${hostOf(url)} · ${workspaceOf(url)}`
+      : hostOf(url);
   const currentManaged = managed.find(isCurrent);
   // Name and host come from the same URL, so they always describe one server.
   const currentAddress = hostOf(currentServer ?? info.currentOrigin);
@@ -294,7 +324,7 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
                           // No organization name: the server's own, beside its host.
                           <ServerLabel
                             name={ownName(url)}
-                            host={hostOf(url)}
+                            host={addressOf(url)}
                             className={current ? "font-medium" : undefined}
                           />
                         )}
@@ -312,7 +342,7 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
                       <CheckIcon className="size-4 shrink-0" />
                       <ServerLabel
                         name={currentOwnName}
-                        host={currentAddress}
+                        host={addressOf(currentServer ?? info.currentOrigin)}
                         className="font-medium"
                       />
                     </DropdownMenuItem>
@@ -324,12 +354,22 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
                       onSelect={() => void switchServer(url)}
                     >
                       <span className="size-4 shrink-0" aria-hidden="true" />
-                      <ServerLabel name={ownName(shownAs(url))} host={hostOf(shownAs(url))} />
+                      <ServerLabel name={ownName(shownAs(url))} host={addressOf(shownAs(url))} />
                     </DropdownMenuItem>
                   ))}
                 </>
               ) : null}
               <DropdownMenuSeparator />
+              {info.offersReload ? (
+                <DropdownMenuItem
+                  className="gap-2"
+                  onSelect={() => window.location.reload()}
+                  data-testid="sidebar-server-reload"
+                >
+                  <RotateCwIcon className="size-4 shrink-0" />
+                  Reload
+                </DropdownMenuItem>
+              ) : null}
               <DropdownMenuItem className="gap-2" onSelect={() => openServerSetup()}>
                 <PlusIcon className="size-4 shrink-0" />
                 Connect to new server…

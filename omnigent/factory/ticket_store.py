@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import Any, Generic, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast
 
 from sqlalchemy import (
     LargeBinary,
@@ -360,6 +360,7 @@ class Ticket:
     updated_at: int
     owner_id: str | None = None
     number: int | None = None
+    priority: int = 0
 
 
 @dataclass(frozen=True)
@@ -532,6 +533,7 @@ class TicketChange:
     the same write, so the reply and those marks are saved or fail together.
     """
 
+    priority: int | None = None
     owner_id: str | None = None
     title: str | None = None
     description: str | None = None
@@ -688,6 +690,7 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
         title=row.title,
         description=row.description,
         stage_id=row.stage_id,
+        priority=row.priority,
         labels=list(row.labels or []),
         related_ids=_unpack_related(row.related_ids),
         latest_update=row.latest_update,
@@ -703,7 +706,7 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
 
 def _ticket_select(*, include_number: bool) -> Any:
     """Select tickets with their rollout-safe optional number explicitly loaded."""
-    statement = select(SqlProjectTicket)
+    statement = select(SqlProjectTicket).options(undefer(SqlProjectTicket.priority))
     return statement.options(undefer(SqlProjectTicket.number)) if include_number else statement
 
 
@@ -982,6 +985,7 @@ class SqlAlchemyProjectTicketStore:
         title: str,
         description: str,
         actor: EventActor,
+        priority: int = 0,
         stage_id: str | None = None,
         choose_stage: StageChoice | None = None,
         check_project: Callable[[Session, Project], None] | None = None,
@@ -1050,6 +1054,7 @@ class SqlAlchemyProjectTicketStore:
                 title=title,
                 description=description,
                 stage_id=stage,
+                priority=priority,
                 labels=checked_labels,
                 related_ids=packed_related,
                 latest_update="",
@@ -1063,6 +1068,8 @@ class SqlAlchemyProjectTicketStore:
             if numbers_ready:
                 session.add(row)
             created = {**(payload or {}), **attribution, **recorded}
+            if priority:
+                created["priority"] = priority
             event_rows = [_event_row(row, 0, "created", created, actor, now, self._session_ids)]
             session.add(event_rows[0])
             for kind, event_payload in recorded_events:
@@ -1081,6 +1088,7 @@ class SqlAlchemyProjectTicketStore:
                             title=row.title,
                             description=row.description,
                             stage_id=row.stage_id,
+                            priority=row.priority,
                             tags=row.labels,
                             related_ids=row.related_ids,
                             latest_update=row.latest_update,
@@ -1400,6 +1408,7 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         *,
         stage_id: str | None = None,
+        order: Literal["newest", "priority"] = "newest",
         owner: OwnerSelection = None,
         kind: str | None = None,
         stage_ids: Sequence[str] = (),
@@ -1411,6 +1420,7 @@ class SqlAlchemyProjectTicketStore:
         return self._list_tickets(
             project_id,
             stage_id=stage_id,
+            order=order,
             owner=owner,
             kind=kind,
             stage_ids=stage_ids,
@@ -1655,6 +1665,7 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         *,
         stage_id: str | None = None,
+        order: Literal["newest", "priority"] = "newest",
         owner: OwnerSelection = None,
         kind: str | None = None,
         stage_ids: Sequence[str] = (),
@@ -1665,6 +1676,7 @@ class SqlAlchemyProjectTicketStore:
         return self._list_tickets(
             project_id,
             stage_id=stage_id,
+            order=order,
             owner=owner,
             kind=kind,
             stage_ids=stage_ids,
@@ -1678,6 +1690,7 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         *,
         stage_id: str | None = None,
+        order: Literal["newest", "priority"] = "newest",
         owner: OwnerSelection = None,
         kind: str | None = None,
         stage_ids: Sequence[str] = (),
@@ -1685,8 +1698,10 @@ class SqlAlchemyProjectTicketStore:
         limit: int = 50,
         include_roles: bool = False,
     ) -> tuple[Page[Ticket], dict[str, str | EnvelopeDecodeError]]:
-        """A project's tickets newest first, optionally in one stage and one indexed lane.
+        """A project's tickets, optionally in one stage and one indexed lane.
 
+        Newest first by default; priority order requires a stage and no lane, and merges
+        bounded ranges of ``ix_project_tickets_stage_priority`` in work order.
         Unfiltered, served by ``ix_project_tickets_stage`` or ``ix_project_tickets_created``.
         With *owner* or *kind* (see :func:`ticket_filter`), each stage is one range of
         the corresponding filter index: *stage_id*, or else each of the project's
@@ -1699,6 +1714,16 @@ class SqlAlchemyProjectTicketStore:
         """
         project_id = _require_id(project_id, "project")
         limit = _page_limit(limit, TICKET_PAGE_MAX)
+        if order not in ("newest", "priority"):
+            raise TicketStoreError("Choose newest or priority order")
+        if order == "priority":
+            if stage_id is None or owner is not None or kind is not None:
+                raise TicketStoreError(
+                    "priority order requires stage_id and no owner or kind filter"
+                )
+            return self._list_by_priority(
+                project_id, stage_id, after, limit, include_roles=include_roles
+            )
         lane = ticket_filter(owner=owner, kind=kind)
         cursor = None
         if after is not None:
@@ -1749,6 +1774,76 @@ class SqlAlchemyProjectTicketStore:
             rows, names = self._open_page(session, stmt, project_id, include_roles=include_roles)
         tickets = [_ticket(row) for row in rows[:limit]]
         next_cursor = ticket_cursor(tickets[-1]) if len(rows) > limit and tickets else None
+        return Page(tickets, next_cursor), names
+
+    def _list_by_priority(
+        self,
+        project_id: str,
+        stage_id: str,
+        after: str | None,
+        limit: int,
+        *,
+        include_roles: bool,
+    ) -> tuple[Page[Ticket], dict[str, str | EnvelopeDecodeError]]:
+        """Merge five bounded index ranges, then open only the requested page in one query."""
+        levels = (1, 2, 3, 4, 0)
+        cursor = None
+        first = 0
+        if after is not None:
+            prefix, level, created_at, last_id = _split_cursor(after, 4)
+            priority = _cursor_int(level, bits=32)
+            if prefix != "p" or priority not in levels:
+                raise TicketStoreError("malformed priority cursor")
+            first = levels.index(priority)
+            cursor = (_cursor_int(created_at), _require_id(last_id, "cursor"))
+        ranges = []
+        for index, priority in enumerate(levels[first:]):
+            statement = (
+                select(SqlProjectTicket.priority, SqlProjectTicket.created_at, SqlProjectTicket.id)
+                .where(
+                    SqlProjectTicket.workspace_id == current_workspace_id(),
+                    SqlProjectTicket.project_id == project_id,
+                    SqlProjectTicket.stage_id == stage_id,
+                    SqlProjectTicket.priority == priority,
+                    *(self._newest_after(cursor) if index == 0 else ()),
+                )
+                .with_hint(
+                    SqlProjectTicket,
+                    "FORCE INDEX (ix_project_tickets_stage_priority)",
+                    dialect_name="mysql",
+                )
+                .order_by(SqlProjectTicket.created_at.desc(), SqlProjectTicket.id.desc())
+                .limit(limit + 1)
+            )
+            ranges.append(select(statement.subquery()))
+        candidates = (union_all(*ranges) if len(ranges) > 1 else ranges[0]).subquery()
+
+        def ordering(columns: Any) -> tuple[Any, ...]:
+            return (
+                case((columns.priority == 0, 5), else_=columns.priority),
+                columns.created_at.desc(),
+                columns.id.desc(),
+            )
+
+        page = select(candidates).order_by(*ordering(candidates.c)).limit(limit + 1).subquery()
+        statement = (
+            _ticket_select(include_number=self._ticket_numbers_ready())
+            .with_hint(SqlProjectTicket, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+            .where(
+                *_project_scope(project_id),
+                SqlProjectTicket.id.in_(select(page.c.id)),
+            )
+            .order_by(*ordering(SqlProjectTicket))
+        )
+        with self._session("list_priority_tickets") as session:
+            rows, names = self._open_page(
+                session, statement, project_id, include_roles=include_roles
+            )
+        tickets = [_ticket(row) for row in rows[:limit]]
+        next_cursor = None
+        if len(rows) > limit and tickets:
+            last = tickets[-1]
+            next_cursor = f"p:{last.priority}:{ticket_cursor(last)}"
         return Page(tickets, next_cursor), names
 
     def _open_page(
@@ -3924,7 +4019,7 @@ def _label_edit_routine(
 def _changed_fields(row: SqlProjectTicket, change: TicketChange) -> dict[str, Any]:
     """The columns *change* sets to a new value, in their stored form."""
     changed: dict[str, Any] = {}
-    for name in ("title", "description", "stage_id", "owner_id"):
+    for name in ("title", "description", "stage_id", "owner_id", "priority"):
         value = getattr(change, name)
         if value is not None and value != getattr(row, name):
             changed[name] = value

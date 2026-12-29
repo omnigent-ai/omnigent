@@ -259,7 +259,12 @@ import {
   type ProjectPrefillConfig,
   type ProjectPrefillState,
 } from "./projectPrefill";
-import { getCliServerUrl, getOmnigentHostConfig, getOmnigentServerIdentity } from "@/lib/host";
+import {
+  getCliServerUrl,
+  getOmnigentConnectHostCommand,
+  getOmnigentHostConfig,
+  getOmnigentServerIdentity,
+} from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { readLastAgentId, writeLastAgentId } from "@/lib/agentPreferences";
 import {
@@ -726,6 +731,9 @@ export function ConnectHostInstructions({
   // Lakebox option never flashes in.
   const databricksFeatures = info !== "loading" && info.databricks_features;
   const quotedServerUrl = quoteShellArgument(serverUrl);
+  // A host-configured connect command is the whole command, shown as is.
+  const hostCommand =
+    getOmnigentConnectHostCommand()?.trim() || `omni host --server ${quotedServerUrl}`;
   const sshConnectAvailable = useSshConnectAvailable();
   return (
     <div className="flex flex-col gap-4 rounded-lg border border-dashed border-border p-4">
@@ -741,10 +749,7 @@ export function ConnectHostInstructions({
             </TabsTrigger>
           </TabsList>
           <TabsContent value="local">
-            <CliCommandBlock
-              command={`omni host --server ${quotedServerUrl}`}
-              testIdPrefix="connect-host"
-            />
+            <CliCommandBlock command={hostCommand} testIdPrefix="connect-host" />
           </TabsContent>
           <TabsContent value="lakebox" className="flex flex-col gap-1.5">
             <CliCommandBlock
@@ -758,10 +763,7 @@ export function ConnectHostInstructions({
           </TabsContent>
         </Tabs>
       ) : (
-        <CliCommandBlock
-          command={`omni host --server ${quotedServerUrl}`}
-          testIdPrefix="connect-host"
-        />
+        <CliCommandBlock command={hostCommand} testIdPrefix="connect-host" />
       )}
       {sshConnectAvailable && <SshConnectForm onConnected={onSshConnected} />}
     </div>
@@ -3066,9 +3068,6 @@ function NewChatLandingContent({
   // Declared after textareaRef so dictation can place the caret after the
   // text it inserts (and insert at the caret rather than the draft's end).
   const dictation = useDictationInsert(message, setMessage, textareaRef);
-  // The CSS max-height keeps the reference's 180px scrolling cap while the
-  // shared hook continues to grow from the one-row minimum.
-  useAutoGrowTextarea(textareaRef, message, 9);
 
   // The chip inserter comes from useMentionBrowser, set up further down.
   const attachPastedFilesRef = useRef<
@@ -3856,6 +3855,7 @@ function NewChatLandingContent({
       if (!floating) return;
     }
 
+    if (info === "loading") return;
     if (managedSandboxesEnabled) {
       setSandboxSelected(true);
       setSandboxProvider(defaultSandboxProvider());
@@ -5076,6 +5076,7 @@ function NewChatLandingContent({
       ? {
           testId: "new-chat-landing-agent-efforts",
           header: selectedNativeHarness === "pi-native" ? "Thinking level" : "Effort",
+          unselectedLabel: routingOn ? SMART_ROUTING_LABEL : undefined,
           choices: [
             {
               key: "__default__",
@@ -5107,7 +5108,7 @@ function NewChatLandingContent({
       : undefined;
   const { preview, dismissPreview } = useComposerConfigCycleHotkeys(
     modelSection?.choices,
-    effortSection?.choices ?? fusionSections?.[1]?.choices.filter(({ key }) => key !== "__fast__"),
+    effortSection?.choices ?? fusionSections?.[1]?.choices,
     !!selectedAgent &&
       isEntryConfigurable(selectedAgent) &&
       !noExecutionTargetSelected &&
@@ -6279,6 +6280,10 @@ function NewChatLandingContent({
     clearText: () => setMessage(""),
   });
   const pendingSkillCompletion = slashCompletion.pendingCompletion;
+
+  // Measure after slash completion restores the caret. React briefly puts it at the end.
+  // CSS caps the growing textarea at 180px.
+  useAutoGrowTextarea(textareaRef, message, 9);
 
   // Always-visible skill pills for the allowlisted orchestrators, fed by
   // the same bundled-skills list as the "/" menu.

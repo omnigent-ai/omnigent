@@ -979,17 +979,23 @@ def test_every_route_naming_a_session_carries_the_scope(multi_user_app: FastAPI)
     assert unscoped == []
 
 
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller_on", "caller_off"])
 async def test_a_persons_requests_never_reach_the_scope(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    caller_on: bool,
 ) -> None:
     """Calls without runner headers skip the scope inline, so the list and session reads
     don't add a trip to a worker thread, even with Factory on."""
     _set_factory(multi_user_app, True)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
+    if not caller_on:
+        multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+            enabled_features=multi_user_app.state.feature_flags.enabled_features
+        )
 
     def unreachable(*_args: object, **_kwargs: object) -> Any:
         raise AssertionError("the agent scope ran for a person's request")
@@ -998,8 +1004,10 @@ async def test_a_persons_requests_never_reach_the_scope(
     monkeypatch.setattr(AgentSessionScope, "source", unreachable)
     with recorded_statements(db_uri, own_work_only=True) as statements:
         assert alice["other_session"] in _listed(await client.get(_LIST, headers=_as_user(ALICE)))
-    assert len(statements) == 10, statements
-    assert not any(
+    # With her own flag on, the project ACL adds an owner read for each of the page's two
+    # boundary roots and one project read. Off, the list runs main's statements.
+    assert len(statements) == (13 if caller_on else 10), statements
+    assert (2 if caller_on else 0) == sum(
         "FROM (SELECT session_permissions.user_id AS user_id" in statement
         for statement in statements
     ), statements
@@ -1447,7 +1455,8 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     with recorded_statements(db_uri, own_work_only=True) as statements:
         page = await client.get("/v1/sessions", params=params, headers=headers)
     assert _listed(page) == {first}
-    assert len(statements) == 23, statements
+    # Alice's flag is on and Bob holds grants on her filed rows: one project ACL read.
+    assert len(statements) == 24, statements
     with recorded_statements(db_uri, own_work_only=True) as statements:
         denied = await client.get(
             "/v1/sessions", params={**params, "after": first}, headers=headers
@@ -1462,7 +1471,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     with recorded_statements(db_uri, own_work_only=True) as statements:
         continuation = await client.get("/v1/sessions", params=following, headers=headers)
     assert _listed(continuation) == {last}
-    assert len(statements) == 35, statements
+    assert len(statements) == 36, statements
     for changed, caller in (
         (following, _as_user(BOB)),
         ({**following, "order": "desc" if order == "asc" else "asc"}, headers),
@@ -1470,10 +1479,17 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     ):
         invalid = await client.get("/v1/sessions", params=changed, headers=caller)
         assert invalid.status_code == 400 and hidden not in invalid.text
-        if caller == headers:
-            assert invalid.json()["error"]["details"] == {"private_cursor": True}
-        else:
-            assert "details" not in invalid.json()["error"]
+        # Bob's own flag is on, so his list resolves private cursors too.
+        assert invalid.json()["error"]["details"] == {"private_cursor": True}
+    flags = multi_user_app.state.feature_flags
+    multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+        enabled_features=flags.enabled_features
+    )
+    invalid = await client.get("/v1/sessions", params=following, headers=_as_user(BOB))
+    multi_user_app.state.feature_flags = flags
+    # Off, his list keeps main's plain stale cursor.
+    assert invalid.status_code == 400 and hidden not in invalid.text
+    assert "details" not in invalid.json()["error"]
 
     # Side chats disappear before agent scope, so their boundary rows must be checked too.
     store = SqlAlchemyConversationStore(db_uri)
@@ -1494,7 +1510,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
         and "SELECT session_permissions.workspace_id" in statement
     ]
     assert grant_reads == []
-    assert len(statements) == 32, statements
+    assert len(statements) == 33, statements
     store.delete_label(hidden, "omnigent.side_chat")
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
@@ -1524,7 +1540,8 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     )
     assert _listed(children) == {child}
     assert page.json()["data"][0]["permission_level"] == LEVEL_OWNER
-    assert children.json()["data"][0]["permission_level"] == LEVEL_READ
+    # With Alice's flag on, the child follows the project ACL of its root, which she owns.
+    assert children.json()["data"][0]["permission_level"] == LEVEL_OWNER
 
     root_key = uuid_to_bytes(first)
     grant_reads: list[str] = []
