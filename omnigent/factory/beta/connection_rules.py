@@ -38,6 +38,8 @@ _logger = logging.getLogger(__name__)
 RULE_MAX_DEPTH = 16
 #: Most rules a project holds; the store refuses a new rule past it.
 RULE_CAP = DOC_KINDS["connection_rule"].cap
+#: What a write says when the rule changed under it.
+RULE_CHANGED = "The connection rule changed; read it again"
 
 
 class ConnectionRuleUnreadableError(BetaUnreadableDocumentError):
@@ -237,7 +239,7 @@ class ConnectionRuleStore:
                 rule.id,
                 stored,
                 insert_only=True,
-                conflict_message="The connection rule changed; read it again",
+                conflict_message=RULE_CHANGED,
             )
         return self._store.update_doc(
             rule.project_id,
@@ -248,7 +250,7 @@ class ConnectionRuleStore:
             matches=lambda current: (
                 current.get("v") == 1 and current.get("revision") == expected_revision
             ),
-            conflict_message="The connection rule changed; read it again",
+            conflict_message=RULE_CHANGED,
         )
 
     def list_by_project(

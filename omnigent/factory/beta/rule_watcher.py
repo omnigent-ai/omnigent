@@ -6,7 +6,11 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.connection_rules import ConnectionRule, ConnectionRuleStore
+from omnigent.factory.beta.connection_rules import (
+    RULE_CHANGED,
+    ConnectionRule,
+    ConnectionRuleStore,
+)
 from omnigent.factory.beta.slack_manager import ensure_manager, retire_and_delete
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.managed_tasks import WatcherTarget
@@ -34,7 +38,7 @@ def rule_payload(rule: ConnectionRule) -> dict[str, Any]:
 
 
 def _changed() -> OmnigentError:
-    return OmnigentError("The connection rule changed; retry", code=ErrorCode.CONFLICT)
+    return OmnigentError(RULE_CHANGED, code=ErrorCode.CONFLICT)
 
 
 def save_rule(
