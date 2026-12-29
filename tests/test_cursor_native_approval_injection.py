@@ -208,6 +208,29 @@ def test_a_filled_composer_under_an_answered_gate_is_not_a_prompt() -> None:
     assert _approval_prompt_pending(composer) is True
 
 
+def test_the_last_line_of_a_multiline_draft_marks_the_composer_without_a_footer() -> None:
+    content = "first line of the draft\nsecond line\nthird line of the draft"
+    # Only the end of the draft is still visible; there is no footer to recognise.
+    pane = RUN_GATE + "  ⬢ Ran it.\n\n" + "    third line of the draft\n"
+
+    assert _approval_prompt_pending(pane, draft_needles=_draft_needles(content)) is False
+    assert _approval_prompt_pending(pane) is True
+
+
+def test_a_short_withheld_draft_does_not_skip_the_settle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A short needle appears in unrelated text; it must not end the wait for the input box.
+    pane = "  Trust this workspace?\n  Choose ok to continue\n"
+    sent: list[tuple[str, ...]] = []
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *args: pane)
+    monkeypatch.setattr(bridge, "_run_tmux", lambda socket_path, *args: sent.append(args))
+    monkeypatch.setattr(bridge, "_POLL_INTERVAL_S", 0.001)
+
+    bridge._settle_pane("sock", "cursor:0", timeout_s=0.05, draft_needles=("ok",))
+    assert ("send-keys", "-t", "cursor:0", "a") in sent
+
+
 @pytest.mark.parametrize(
     "below",
     [
@@ -351,6 +374,12 @@ def test_enter_is_withheld_when_the_pane_turns_unreadable_after_the_paste(
         _inject(tmp_path)
     assert cursor.pasted()
     assert "Enter" not in cursor.sent_keys()
+    # Once the pane reads again, a different message replaces the withheld draft.
+    cursor.on_paste = None
+    cursor.readable = True
+
+    _inject(tmp_path, "second message")
+    assert cursor.submitted == ["second message"]
 
 
 def test_an_accept_hint_far_up_the_scrollback_does_not_block() -> None:

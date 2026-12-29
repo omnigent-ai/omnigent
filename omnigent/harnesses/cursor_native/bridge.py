@@ -776,8 +776,11 @@ def _settle_pane(
         if any(marker in pane for marker in _IDLE_MARKERS):
             return
         # A draft hides the placeholder, but the draft left by a withheld send, or
-        # the composer's footer, shows the input box is up.
-        if any(needle in pane for needle in draft_needles) or _composer_footer_shown(pane):
+        # the composer's footer, shows the input box is up. Match the draft as a composer
+        # row near the bottom: a short needle or scrollback text matches almost any pane.
+        if any(
+            _draft_row(line, draft_needles) for line in _tail_rows(pane)
+        ) or _composer_footer_shown(pane):
             return
         # One-shot, only when no input marker is up (so a later transcript that
         # merely echoes the phrase can't spray repeated keystrokes into the TUI).
