@@ -47,6 +47,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.stores import host_store as host_store_module
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, Host, HostStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import FakeSandboxLauncher, HostStartInvocation
 
@@ -458,6 +459,7 @@ async def test_explicit_repair_waits_for_a_deferring_automatic_flight(
     automatic_force: bool,
     repair_skip: bool,
     cancelled: int | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     hosts, provider, deployment, launch = await _launch(db_uri, running=False)
     _age_heartbeat(db_uri, launch.host_id)
@@ -479,6 +481,14 @@ async def test_explicit_repair_waits_for_a_deferring_automatic_flight(
     tasks = [automatic]
     try:
         assert await asyncio.to_thread(provider.status_entered.wait, 10)
+        read_host = hosts.get_host
+        repair_reads: list[Host | None] = []
+
+        def record_read(host_id: str) -> Host | None:
+            repair_reads.append(read_host(host_id))
+            return repair_reads[-1]
+
+        monkeypatch.setattr(hosts, "get_host", record_read)
         tasks.extend(
             asyncio.create_task(
                 resume_managed_host(
@@ -492,7 +502,8 @@ async def test_explicit_repair_waits_for_a_deferring_automatic_flight(
             )
             for state in repairs
         )
-        await asyncio.sleep(0)
+        # A repair still reading the host when the flight ends would start its own later.
+        await poll_until_async(lambda: len(repair_reads) == len(repairs))
         if cancelled is not None:
             tasks[cancelled].cancel()
             with pytest.raises(asyncio.CancelledError):
