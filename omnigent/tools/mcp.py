@@ -224,10 +224,9 @@ def databricks_bearer_url_permitted(url: str, workspace_host: str) -> bool:
 def _require_url_on_profile_workspace(url: str | None, workspace_host: str, profile: str) -> None:
     """Refuse to attach a profile's workspace bearer to an MCP URL off that workspace.
 
-    The URL comes from the agent spec, which may be authored by another user
-    (a shared, forked or adopted bundle), while the bearer belongs to whoever
-    runs it. Binding the destination to the profile's own workspace keeps the
-    spec from naming where that credential is sent. A no-op while the gate is off.
+    The URL comes from the agent spec and the bearer from the runner's profile, so
+    the destination is scoped to that profile's workspace host (or an
+    owner-allowed host). A no-op while the gate is off.
     """
     if not mcp_databricks_auth_host_binding_enabled():
         return

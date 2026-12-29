@@ -556,8 +556,7 @@ def _databricks_bearer_token(profile: str, url: str) -> str | None:
     """Resolve *profile*'s bearer for the MCP server at *url* (best-effort).
 
     While the host-binding gate is on, this raises :class:`_BearerUrlRefused` unless
-    *url* is HTTPS on the profile's workspace host or an owner-allowed host: the spec
-    author picks the URL, but the bearer belongs to whoever runs the spec, and the
+    *url* is HTTPS on the profile's workspace host or an owner-allowed host. The
     resulting header is persisted into ``opencode.json``.
     """
     try:

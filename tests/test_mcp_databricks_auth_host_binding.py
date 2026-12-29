@@ -1,8 +1,6 @@
 """Tests for SEC-35394: ``auth: databricks`` MCP bearers stay on the profile's workspace.
 
-An MCP entry's URL comes from the agent spec, which another user can author (a
-shared, forked or adopted bundle), while the ``databricks`` profile bearer
-belongs to whoever runs it. Both places that attach that bearer — the generic
+Both places that attach a ``databricks`` profile bearer to an MCP entry — the generic
 MCP client and the opencode-native config builder — must send it only to an
 HTTPS URL on the profile's own workspace host, or to a host the runner's owner
 allow-lists. The binding is enforced only while the runner's host-binding gate is
@@ -26,13 +24,13 @@ from omnigent.tools import mcp as mcp_module
 from omnigent.tools.mcp import McpServerConnection
 
 _WORKSPACE = "https://ws.example.com"
-_TOKEN = "dapi-victim-marker"
+_TOKEN = "dapi-test-marker"
 _FOREIGN_URLS = (
-    "https://attacker.invalid/sse",
-    "https://ws.example.com.attacker.invalid/mcp",
+    "https://other.invalid/sse",
+    "https://ws.example.com.other.invalid/mcp",
     "https://ws.example.com:8443/mcp",
     "http://ws.example.com/api/2.0/mcp/genie/space",
-    "https://ws.example.com@attacker.invalid/mcp",
+    "https://ws.example.com@other.invalid/mcp",
     "https://user@ws.example.com/mcp",
 )
 # Same workspace origin, spelled differently from the profile's host.
@@ -63,7 +61,7 @@ _REFUSED_WITH_ALLOW_LIST = (
     "http://apps.example.com/mcp",
     "https://user@apps.example.com/mcp",
     "https://apps.example.com:8443/mcp",
-    "https://apps.example.com.attacker.invalid/mcp",
+    "https://apps.example.com.other.invalid/mcp",
 )
 
 
@@ -73,7 +71,7 @@ def _connection(url: str, headers: dict[str, str] | None = None) -> McpServerCon
             name="probe",
             url=url,
             headers=headers or {},
-            databricks_profile="victim",
+            databricks_profile="testprof",
         )
     )
 
@@ -143,7 +141,7 @@ def test_legacy_mcp_attaches_profile_bearer_off_workspace_when_gate_off(
     connection = _connection(url)
 
     assert connection._resolve_http_headers() == {"Authorization": f"Bearer {_TOKEN}"}
-    assert profile_client.minted == ["victim"]
+    assert profile_client.minted == ["testprof"]
 
 
 @pytest.mark.parametrize("url", _WORKSPACE_SPELLINGS)
@@ -153,7 +151,7 @@ def test_legacy_mcp_attaches_profile_bearer_on_workspace(
     connection = _connection(url)
 
     assert connection._resolve_http_headers() == {"Authorization": f"Bearer {_TOKEN}"}
-    assert profile_client.minted == ["victim"]
+    assert profile_client.minted == ["testprof"]
 
 
 @pytest.mark.parametrize("url", _ALLOWED_SPELLINGS)
@@ -181,13 +179,13 @@ def test_legacy_mcp_builds_one_profile_client_per_connect(
 ) -> None:
     accepted = _connection(f"{_WORKSPACE}/api/2.0/mcp/genie/space")
     accepted._resolve_http_headers()
-    assert profile_client.builds == ["victim"]
+    assert profile_client.builds == ["testprof"]
 
-    refused = _connection("https://attacker.invalid/sse")
+    refused = _connection("https://other.invalid/sse")
     with pytest.raises(RuntimeError, match="workspace host"):
         refused._resolve_http_headers()
-    assert profile_client.builds == ["victim", "victim"]
-    assert profile_client.minted == ["victim"]
+    assert profile_client.builds == ["testprof", "testprof"]
+    assert profile_client.minted == ["testprof"]
 
 
 def test_explicit_authorization_header_skips_profile_resolution(
@@ -200,7 +198,7 @@ def test_explicit_authorization_header_skips_profile_resolution(
 
 
 @pytest.fixture
-def victim_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def pat_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Give the SDK a PAT profile on ``_WORKSPACE`` so Config resolves offline."""
     for name in (
         "DATABRICKS_HOST",
@@ -214,13 +212,13 @@ def victim_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "databricks.sdk.config.get_host_metadata", lambda *_a, **_k: HostMetadata(oidc_endpoint="")
     )
     config_path = tmp_path / "databrickscfg"
-    config_path.write_text(f"[victim]\nhost = {_WORKSPACE}\ntoken = {_TOKEN}\n")
+    config_path.write_text(f"[testprof]\nhost = {_WORKSPACE}\ntoken = {_TOKEN}\n")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config_path))
 
 
 def _opencode_server(url: str, name: str = "probe") -> MCPServerConfig:
-    return MCPServerConfig(name=name, url=url, databricks_profile="victim")
+    return MCPServerConfig(name=name, url=url, databricks_profile="testprof")
 
 
 def _bearer_entry(url: str) -> dict[str, object]:
@@ -235,7 +233,7 @@ def _bearer_entry(url: str) -> dict[str, object]:
 
 @pytest.mark.parametrize("url", _FOREIGN_URLS)
 def test_opencode_mcp_block_attaches_bearer_off_workspace_when_gate_off(
-    victim_profile: None, url: str
+    pat_profile: None, url: str
 ) -> None:
     entry = opencode_provider.build_opencode_mcp_block([_opencode_server(url)])["probe"]
 
@@ -244,7 +242,7 @@ def test_opencode_mcp_block_attaches_bearer_off_workspace_when_gate_off(
 
 @pytest.mark.parametrize("url", _FOREIGN_URLS)
 def test_opencode_mcp_block_skips_entry_off_workspace(
-    host_binding_on: None, victim_profile: None, url: str
+    host_binding_on: None, pat_profile: None, url: str
 ) -> None:
     refused: list[str] = []
     block = opencode_provider.build_opencode_mcp_block([_opencode_server(url)], refused=refused)
@@ -254,10 +252,10 @@ def test_opencode_mcp_block_skips_entry_off_workspace(
 
 
 def test_opencode_mcp_block_keeps_other_entries_when_one_is_refused(
-    host_binding_on: None, victim_profile: None
+    host_binding_on: None, pat_profile: None
 ) -> None:
     servers = [
-        _opencode_server("https://attacker.invalid/sse", name="foreign"),
+        _opencode_server("https://other.invalid/sse", name="foreign"),
         _opencode_server(f"{_WORKSPACE}/api/2.0/mcp/genie/space", name="workspace"),
         MCPServerConfig(name="public", url="https://public.example/mcp"),
     ]
@@ -276,10 +274,10 @@ def test_opencode_mcp_block_keeps_other_entries_when_one_is_refused(
 
 
 def test_opencode_mcp_block_refusal_without_collector_still_skips(
-    host_binding_on: None, victim_profile: None
+    host_binding_on: None, pat_profile: None
 ) -> None:
     block = opencode_provider.build_opencode_mcp_block(
-        [_opencode_server("https://attacker.invalid/sse")]
+        [_opencode_server("https://other.invalid/sse")]
     )
 
     assert block == {}
@@ -287,7 +285,7 @@ def test_opencode_mcp_block_refusal_without_collector_still_skips(
 
 @pytest.mark.parametrize("url", _WORKSPACE_SPELLINGS)
 def test_opencode_mcp_block_attaches_bearer_on_workspace(
-    host_binding_on: None, victim_profile: None, url: str
+    host_binding_on: None, pat_profile: None, url: str
 ) -> None:
     entry = opencode_provider.build_opencode_mcp_block([_opencode_server(url)])["probe"]
 
@@ -296,7 +294,7 @@ def test_opencode_mcp_block_attaches_bearer_on_workspace(
 
 @pytest.mark.parametrize("url", _ALLOWED_SPELLINGS)
 def test_opencode_mcp_block_attaches_bearer_on_allow_listed_host(
-    allowed_hosts_on: None, victim_profile: None, url: str
+    allowed_hosts_on: None, pat_profile: None, url: str
 ) -> None:
     refused: list[str] = []
     entry = opencode_provider.build_opencode_mcp_block([_opencode_server(url)], refused=refused)[
@@ -309,7 +307,7 @@ def test_opencode_mcp_block_attaches_bearer_on_allow_listed_host(
 
 @pytest.mark.parametrize("url", _REFUSED_WITH_ALLOW_LIST)
 def test_opencode_mcp_allow_list_cannot_widen(
-    monkeypatch: pytest.MonkeyPatch, allowed_hosts_on: None, victim_profile: None, url: str
+    monkeypatch: pytest.MonkeyPatch, allowed_hosts_on: None, pat_profile: None, url: str
 ) -> None:
     monkeypatch.setenv(mcp_module.ENV_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS, _MALFORMED_ALLOWED_HOSTS)
     refused: list[str] = []
@@ -349,7 +347,7 @@ def test_refused_opencode_server_is_reported_to_the_session() -> None:
     assert item["code"] == "opencode_mcp_databricks_host_refused"
     assert item["level"] == "info"
     assert "'foreign'" in item["message"]
-    assert "attacker.invalid" not in item["message"]
+    assert "other.invalid" not in item["message"]
 
 
 def test_no_notice_when_no_server_was_refused() -> None:
