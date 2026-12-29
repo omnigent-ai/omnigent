@@ -254,12 +254,14 @@ async def test_discover_copilot_models_enforces_single_deadline_and_cleans_up_la
 async def test_discover_copilot_models_sync_returns_empty_on_timeout_without_blocking(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import asyncio
+    import threading
     import time
 
-    release = __import__("threading").Event()
+    release = threading.Event()
 
     async def _slow_discover(**kwargs: Any) -> tuple[cmd.CopilotDiscoveredModel, ...]:
-        await __import__("asyncio").to_thread(release.wait, 5.0)
+        await asyncio.to_thread(release.wait, 5.0)
         return ()
 
     monkeypatch.setattr(cmd, "discover_copilot_models", _slow_discover)
