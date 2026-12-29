@@ -3611,13 +3611,18 @@ describe("ApprovalCard — automation change review", () => {
   });
 
   // The card text the policy engine writes for a scheduled-task create or update.
-  function reviewMessage(request: string, permission: string, settings: string) {
+  function reviewMessage(
+    request: string,
+    permission: string,
+    settings: string,
+    instructions = NEW_INSTRUCTIONS,
+  ) {
     return [
       `__check_scheduled_task_change: Agent wants to ${request}.`,
       `Task permission setting: ${permission}`,
       `Settings: ${settings}`,
       "Full automation instructions:",
-      NEW_INSTRUCTIONS,
+      instructions,
       "Approve?",
     ].join("\n");
   }
@@ -3640,8 +3645,8 @@ describe("ApprovalCard — automation change review", () => {
     );
   }
 
-  function storedTaskResponse(status = 200) {
-    return new Response(JSON.stringify(status === 200 ? STORED_TASK : { detail: "Not found" }), {
+  function storedTaskResponse(status = 200, task = STORED_TASK) {
+    return new Response(JSON.stringify(status === 200 ? task : { detail: "Not found" }), {
       status,
       headers: { "Content-Type": "application/json" },
     });
@@ -3678,7 +3683,10 @@ describe("ApprovalCard — automation change review", () => {
     expect(changes).toHaveTextContent("Schedule: FREQ=DAILY;BYHOUR=9 → FREQ=DAILY;BYHOUR=17");
     expect(changes).toHaveTextContent("Unchanged: Time zone, Agent");
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/v1/scheduled-tasks/st_review");
+    // The review cuts long settings, so the request stays one click away.
     expect(screen.queryByText(/"arguments"/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Show request" }));
+    expect(screen.getByText(/"arguments"/)).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Show full instructions" }));
     expect(screen.queryByText(fullText)).toBeNull();
@@ -3698,6 +3706,24 @@ describe("ApprovalCard — automation change review", () => {
     const changes = await screen.findByTestId("scheduled-task-changes");
     expect(changes).toHaveTextContent("Unchanged: Permission mode, Schedule, Time zone");
     expect(changes).not.toHaveTextContent("Agent");
+  });
+
+  it("folds a saved workflow's run that a new agent may rewrite", async () => {
+    const run = '/workflow Run the saved workflow "Triage" (ID 0123456789abcdef0123456789abcdef).';
+    fetchMock.mockResolvedValue(storedTaskResponse(200, { ...STORED_TASK, prompt: run }));
+    renderReview(
+      reviewMessage(
+        "update scheduled task st_review",
+        "agent default (no task override)",
+        "agent_id=ag_2",
+        run,
+      ),
+    );
+
+    const changes = await screen.findByTestId("scheduled-task-changes");
+    expect(changes).toHaveTextContent("Agent: ag_1 → ag_2");
+    expect(changes).not.toHaveTextContent("The instructions are unchanged.");
+    expect(screen.getByTestId("scheduled-task-instructions-start")).toHaveTextContent(run);
   });
 
   it("shows two policies' joined reviews as the server wrote them", () => {

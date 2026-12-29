@@ -223,18 +223,28 @@ function FileEditApproval({
         </p>
       )}
       <FileEditDiffView diff={diff} />
-      <Collapsible className="group text-sm">
-        <CollapsibleTrigger className="flex cursor-pointer items-center gap-1 text-muted-foreground hover:text-foreground">
-          <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
-          Show request
-        </CollapsibleTrigger>
-        <CollapsibleContent className="pt-2">
-          <ToolValueView value={toolInput} />
-        </CollapsibleContent>
-      </Collapsible>
+      <ShowRequest>
+        <ToolValueView value={toolInput} />
+      </ShowRequest>
     </div>
   );
 }
+
+/** A request's arguments, folded behind "Show request". */
+function ShowRequest({ children }: { children: ReactNode }) {
+  return (
+    <Collapsible className="group text-sm">
+      <CollapsibleTrigger className="flex cursor-pointer items-center gap-1 text-muted-foreground hover:text-foreground">
+        <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
+        Show request
+      </CollapsibleTrigger>
+      <CollapsibleContent className="pt-2">{children}</CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+const PREVIEW_CLASS =
+  "max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words";
 
 // The narrow (touch) layout has no hover tooltip, so the label wraps there to show
 // the whole rule; the wide layout keeps one line and relies on the tooltip.
@@ -699,8 +709,7 @@ export function ApprovalCard({
     isMultiChoice ||
     isSchemaForm ||
     isCodexCommandApproval ||
-    fileEditDiff !== null ||
-    scheduledTaskReview !== null
+    fileEditDiff !== null
       ? ""
       : formatPreview(contentPreview);
   const execPolicyAmendment =
@@ -959,11 +968,7 @@ export function ApprovalCard({
               : "This request stays pending until Kiro confirms your decision."}
           </span>
           {readOnly && <ElicitationMessage message={message} className="whitespace-pre-line" />}
-          {formattedPreview && (
-            <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
-              {formattedPreview}
-            </pre>
-          )}
+          {formattedPreview && <pre className={PREVIEW_CLASS}>{formattedPreview}</pre>}
           {fileEditDiff && fileEdit && (
             <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
           )}
@@ -1294,12 +1299,13 @@ export function ApprovalCard({
             )}
             {shellCommand !== null ? (
               <ShellCommandView subject={shellCommand} preview={formattedPreview} />
+            ) : scheduledTaskReview && formattedPreview ? (
+              // The review cuts long settings; the request holds them whole.
+              <ShowRequest>
+                <pre className={PREVIEW_CLASS}>{formattedPreview}</pre>
+              </ShowRequest>
             ) : (
-              formattedPreview && (
-                <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
-                  {formattedPreview}
-                </pre>
-              )
+              formattedPreview && <pre className={PREVIEW_CLASS}>{formattedPreview}</pre>
             )}
             {cwd && <WorkingDirectory cwd={cwd} />}
             {fileEditDiff && fileEdit && (

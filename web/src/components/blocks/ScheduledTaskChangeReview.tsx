@@ -7,6 +7,7 @@ import { useState } from "react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { scheduledTaskKey } from "@/hooks/useScheduledTasks";
 import { isRetryableRequestError } from "@/lib/queryRetry";
+import { parseSavedWorkflowRun } from "@/lib/savedWorkflowRun";
 import { compareScheduledTaskSettings, type ScheduledTaskReview } from "@/lib/scheduledTaskReview";
 import { getScheduledTask } from "@/lib/scheduledTasksApi";
 import { TextLineDiff } from "@/projectHome/TextLineDiff";
@@ -65,6 +66,10 @@ function StoredTaskChanges({
   const current = task.isFetchedAfterMount && task.status === "success" ? task.data : null;
   if (current === null) return <Instructions {...instructions} folded />;
   const { changed, unchanged } = compareScheduledTaskSettings(review.summary, current);
+  const sameText = current.prompt === review.instructions;
+  // A new agent may start a saved workflow another way, so the server can rewrite its run.
+  const rewritable =
+    sameText && parseSavedWorkflowRun(current.prompt) !== null && !unchanged.includes("Agent");
   return (
     <div className="flex flex-col gap-2 text-sm" data-testid="scheduled-task-changes">
       {(changed.length > 0 || unchanged.length > 0) && (
@@ -80,7 +85,7 @@ function StoredTaskChanges({
           )}
         </ul>
       )}
-      {current.prompt === review.instructions ? (
+      {rewritable ? null : sameText ? (
         <p className="text-muted-foreground">The instructions are unchanged.</p>
       ) : (
         <TextLineDiff
@@ -89,7 +94,7 @@ function StoredTaskChanges({
           testId="scheduled-task-change-diff"
         />
       )}
-      <Instructions {...instructions} folded={false} />
+      <Instructions {...instructions} folded={rewritable} />
     </div>
   );
 }
