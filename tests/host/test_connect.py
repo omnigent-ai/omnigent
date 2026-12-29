@@ -2949,10 +2949,14 @@ async def test_handle_launch_refusal_names_a_missing_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A refusal for an absent CLI says so, so the user knows the fix."""
+    import omnigent._platform as platform
+
     host = _make_host_process()
     workspace = tmp_path / "project"
     workspace.mkdir()
     monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: None)
+    # An installed CLI in a global install dir must not satisfy the lookup.
+    monkeypatch.setattr(platform, "_cli_fallback_dirs", lambda: ())
 
     result = await host._handle_launch(
         HostLaunchRunnerFrame(
@@ -3001,7 +3005,12 @@ async def test_handle_launch_refusal_waits_on_a_hung_cli_once(
     )
     monkeypatch.setattr(harness_install, "run_isolated", _hung_version)
     monkeypatch.setattr(harness_install, "_VERSION_PROBE_CACHE", {})
-    monkeypatch.setattr(harness_install, "_VERSION_PROBE_TIMEOUTS", {})
+    monkeypatch.setattr(harness_install, "_LAST_VERSION_PROBE", {})
+    # No Gemini credential from the environment, config or a login.
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OMNIGENT_GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(gemini_auth, "gemini_login_detected", lambda: False)
 
     result = await host._handle_launch(
