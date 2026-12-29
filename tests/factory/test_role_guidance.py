@@ -615,3 +615,18 @@ def test_the_router_gets_no_home_space_guidance() -> None:
     router = SimpleNamespace(id="router-id", is_lead=False)
     text = for_session(router, router_id="router-id", spaces_on=True)
     assert HOME_SPACE_HEADING not in text
+
+
+@ROLE_TEXTS
+def test_roles_follow_human_ticket_priorities(text: str) -> None:
+    """Guard queue precedence and human authority in Lead, router and worker instructions."""
+    flat = _flat(text)
+    for required in (
+        "Urgent, High, Medium, Low, then none",
+        "keeping today's order within a level",
+        "unless the project mandate, the role's instructions or a person says otherwise",
+        '`ticket_list` with `order: "priority"` for a stage',
+        "Don't change a ticket's priority on your own; only when a person asks",
+        "Filing at a requester's stated priority counts as that request",
+    ):
+        assert required in flat

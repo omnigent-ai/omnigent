@@ -51,6 +51,7 @@ from omnigent.inner.executor import (
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.runtime.harnesses import _scaffold
 from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
 
 _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
 _NEXT_CASCADE_ID = "5d9a5a0e-00ad-4bd3-97f1-f09ddb08635b"
@@ -2255,7 +2256,7 @@ def test_interrupt_reports_a_turn_agy_did_not_stop(
 
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
     monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
-    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", budget(0.3))
     executor = _executor(tmp_path)
 
     async def _drive() -> tuple[list[ExecutorEvent], bool]:

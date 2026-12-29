@@ -466,6 +466,46 @@ describe("useAutoGrowTextarea", () => {
     expect(ta.scrollTop).toBe(0);
   });
 
+  it("reads the offsets before pinning and the sized box after releasing", () => {
+    // A read that follows a style write forces a layout of its own. Offsets read
+    // before the pin share the layout the wrapper's rect already took, and the
+    // release lands before the readback, so the caller's next read is free.
+    const { getByTestId } = render(<Harness value="two\nlines" />);
+    const ta = getByTestId("ta") as HTMLTextAreaElement;
+    const wrapper = getByTestId("wrapper") as HTMLDivElement;
+    wrapper.getBoundingClientRect = () => ({ height: 100 }) as DOMRect;
+    stubScrollHeight(ta, 40);
+    const reads: { property: string; pinned: boolean }[] = [];
+    let scrollTop = 30;
+    const record = (property: string) =>
+      reads.push({ property, pinned: wrapper.style.height !== "" });
+    Object.defineProperty(ta, "scrollTop", {
+      configurable: true,
+      get: () => {
+        record("scrollTop");
+        return scrollTop;
+      },
+      set: (value: number) => {
+        scrollTop = value;
+      },
+    });
+    Object.defineProperty(ta, "clientHeight", {
+      configurable: true,
+      get: () => {
+        record("clientHeight");
+        return 20;
+      },
+    });
+    roCallback?.([], {} as ResizeObserver);
+
+    expect(reads).toEqual([
+      { property: "scrollTop", pinned: false },
+      { property: "clientHeight", pinned: false },
+    ]);
+    // The offset still comes back, bounded by the sized box.
+    expect(scrollTop).toBe(20);
+  });
+
   it("reports growth only after the measurement guards are released", () => {
     // A caller reacts to growth by re-pinning a sibling viewport (the
     // transcript under a growing composer) in the same task as the height

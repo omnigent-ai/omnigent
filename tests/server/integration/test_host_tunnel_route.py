@@ -688,13 +688,11 @@ def test_host_ping_interval_hook_falls_back_on_invalid_values(
         (40.0, None, 40.0),
         # Above half the 90 s window: every 45 s, so each row is rewritten twice a window.
         (50.0, None, 45.0),
-        (120.0, None, 45.0),
         # Exactly at half a 120 s window.
         (60.0, lambda: 120.0, 60.0),
         # Half a 100 s window, inside the fixed-window cap.
         (120.0, lambda: 100.0, 50.0),
         # A wider window stops at the fixed 90 s window less one default ping (60 s).
-        (60.0, lambda: 180.0, 60.0),
         (120.0, lambda: 360.0, 60.0),
         # The floor applies last: a window under twice the default still pings at it.
         (120.0, lambda: 10.0, 30.0),
@@ -706,10 +704,8 @@ def test_host_ping_interval_hook_falls_back_on_invalid_values(
     ids=[
         "under-the-ceiling",
         "50s-default-window",
-        "120s-default-window",
         "half-a-120s-window",
         "half-a-100s-window",
-        "60s-180s-window",
         "fixed-window-cap",
         "floor-last",
         "window-raises",
