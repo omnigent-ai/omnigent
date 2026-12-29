@@ -7798,7 +7798,7 @@ async def _maybe_relaunch_managed_sandbox(
         launch = watch.joinable()
         if launch is None:
             if unattended:
-                _raise_if_unattended_relaunch_backing_off(tracker, session_id)
+                await _raise_if_unattended_relaunch_backing_off(tracker, session_id)
             await _raise_if_managed_wake_misses_host_tunnel(
                 conv=conv, host=host, request=request, app_state=app_state
             )
@@ -8029,7 +8029,7 @@ async def _managed_host_connected_elsewhere(
     return elsewhere
 
 
-def _raise_if_unattended_relaunch_backing_off(
+async def _raise_if_unattended_relaunch_backing_off(
     tracker: ManagedLaunchTracker, session_id: str
 ) -> None:
     """
@@ -8039,7 +8039,7 @@ def _raise_if_unattended_relaunch_backing_off(
     :param session_id: Session/conversation identifier.
     :raises OmnigentError: 503 naming the failure count, last error and wait.
     """
-    backoff = tracker.unattended_backoff(session_id)
+    backoff = await tracker.load_unattended_backoff(session_id)
     if backoff is None:
         return
     streak, seconds_left = backoff

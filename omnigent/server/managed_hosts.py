@@ -208,6 +208,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import logging
 import math
 import os
@@ -226,6 +227,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 import click
 from fastapi import HTTPException
 
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.utils import builtin_agent_id, now_epoch
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -814,6 +816,67 @@ class LaunchFailureStreak:
     retry_after: float
 
 
+# A session's failure streak, kept on the session so every replica, and this one after
+# a restart, backs off from the same count. Server-owned, so clients can't reset it.
+MANAGED_LAUNCH_FAILURES_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "managed_launch_failures.v1"
+_PERSISTED_STREAK_ERROR_MAX_LEN = 160
+_PERSISTED_STREAK_WRITE_ATTEMPTS = 3
+
+
+class LaunchFailureStreakStore(Protocol):
+    """The conversation store methods the tracker keeps failure streaks with."""
+
+    def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]: ...
+
+    def set_labels_if_match(
+        self,
+        conversation_id: str,
+        expected: dict[str, str | None],
+        updates: dict[str, str],
+    ) -> bool: ...
+
+    def delete_label(self, conversation_id: str, key: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class _PersistedStreak:
+    failures: int
+    error: str
+    retry_after_epoch: float
+
+
+def _encode_persisted_streak(streak: _PersistedStreak) -> str:
+    error = streak.error[:_PERSISTED_STREAK_ERROR_MAX_LEN]
+    while True:
+        value = json.dumps(
+            {
+                "failures": streak.failures,
+                "retry_after": round(streak.retry_after_epoch, 3),
+                "error": error,
+            },
+            separators=(",", ":"),
+        )
+        # Escaping can lengthen the error past what a label holds.
+        if len(value) <= LABEL_VALUE_MAX_LEN or not error:
+            return value
+        error = error[: len(error) // 2]
+
+
+def _decode_persisted_streak(raw: str | None) -> _PersistedStreak | None:
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        failures = int(data["failures"])
+        retry_after = float(data["retry_after"])
+        error = str(data.get("error", ""))
+    except (ValueError, TypeError, KeyError):
+        return None
+    if failures < 1:
+        return None
+    return _PersistedStreak(failures=failures, error=error, retry_after_epoch=retry_after)
+
+
 def unattended_relaunch_backoff_s(failures: int) -> float:
     """
     How long unattended callers wait after *failures* consecutive failed launches.
@@ -845,19 +908,36 @@ class ManagedLaunchTracker:
     is the only trace of why) until the process restarts or a new
     launch for the same session begins. Consecutive failures are also
     counted per session until a launch succeeds, so unattended callers
-    can back off (:meth:`unattended_backoff`).
+    can back off (:meth:`unattended_backoff`). With a *streak_store* the
+    count is also saved on the session, so another replica, or this one
+    after a restart, continues it (:meth:`load_unattended_backoff`).
     """
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        streak_store: LaunchFailureStreakStore | None = None,
+    ) -> None:
         """
         Initialize the empty session-id → launch index.
 
         :param clock: Monotonic clock for failure backoff deadlines; tests pass a fake.
+        :param wall_clock: Epoch clock for saved deadlines, which other processes read.
+        :param streak_store: Where failure streaks are saved; ``None`` keeps them in
+            this process only.
         """
         self._by_session: dict[str, ManagedLaunch] = {}
         self._failure_streaks: dict[str, LaunchFailureStreak] = {}
         self._watches: dict[str, list[ManagedLaunchWatch]] = {}
         self._clock = clock
+        self._wall_clock = wall_clock
+        self._streak_store = streak_store
+        # The streak each session's label holds, as this process last read or wrote it.
+        self._saved_streaks: dict[str, LaunchFailureStreak] = {}
+        # Per session, the latest save; each waits for the one before, so saves land in order.
+        self._streak_saves: dict[str, asyncio.Task[None]] = {}
 
     def begin(self, session_id: str) -> None:
         """
@@ -920,6 +1000,7 @@ class ManagedLaunchTracker:
         :param session_id: Session/conversation identifier.
         """
         self._failure_streaks.pop(session_id, None)
+        self._schedule_streak_save(session_id)
         entry = self._by_session.pop(session_id, None)
         if entry is not None:
             entry.settled.set()
@@ -945,6 +1026,7 @@ class ManagedLaunchTracker:
                 error=error,
                 retry_after=self._clock() + unattended_relaunch_backoff_s(failures),
             )
+            self._schedule_streak_save(session_id)
         entry.error = error
         entry.settled.set()
 
@@ -963,6 +1045,122 @@ class ManagedLaunchTracker:
         if seconds_left <= 0:
             return None
         return streak, seconds_left
+
+    async def load_unattended_backoff(
+        self, session_id: str
+    ) -> tuple[LaunchFailureStreak, float] | None:
+        """
+        :meth:`unattended_backoff`, after taking up the streak saved on the session.
+
+        A longer saved streak means launches failed on another replica, or here
+        before a restart, and replaces this process's count.
+
+        :param session_id: Session/conversation identifier.
+        :returns: As :meth:`unattended_backoff`.
+        """
+        store = self._streak_store
+        # While this process's own save is pending, its count is the newer one.
+        if store is not None and session_id not in self._streak_saves:
+            try:
+                labels = await asyncio.to_thread(
+                    store.get_labels, session_id, (MANAGED_LAUNCH_FAILURES_LABEL_KEY,)
+                )
+            except Exception:
+                _logger.warning(
+                    "Could not read the saved launch failures of session %s",
+                    session_id,
+                    exc_info=True,
+                )
+            else:
+                saved = _decode_persisted_streak(labels.get(MANAGED_LAUNCH_FAILURES_LABEL_KEY))
+                if saved is not None:
+                    self._adopt_saved_streak(session_id, saved)
+        return self.unattended_backoff(session_id)
+
+    def _adopt_saved_streak(self, session_id: str, saved: _PersistedStreak) -> None:
+        retry_after = self._clock() + (saved.retry_after_epoch - self._wall_clock())
+        local = self._failure_streaks.get(session_id)
+        if local is not None and (local.failures, local.retry_after) >= (
+            saved.failures,
+            retry_after,
+        ):
+            return
+        adopted = LaunchFailureStreak(
+            failures=saved.failures, error=saved.error, retry_after=retry_after
+        )
+        self._failure_streaks[session_id] = adopted
+        self._saved_streaks[session_id] = adopted
+
+    def _schedule_streak_save(self, session_id: str) -> None:
+        if self._streak_store is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(
+            self._save_streak(session_id, self._streak_saves.get(session_id)),
+            name=f"managed-launch-streak-save:{session_id}",
+        )
+        self._streak_saves[session_id] = task
+
+        def forget(done: asyncio.Task[None]) -> None:
+            if self._streak_saves.get(session_id) is done:
+                del self._streak_saves[session_id]
+
+        task.add_done_callback(forget)
+
+    async def _save_streak(self, session_id: str, previous: asyncio.Task[None] | None) -> None:
+        if previous is not None:
+            # It logs its own failure; this save writes the latest state either way.
+            with suppress(Exception):
+                await previous
+        try:
+            await self._write_streak(session_id)
+        except Exception:
+            _logger.warning(
+                "Could not save the launch failures of session %s", session_id, exc_info=True
+            )
+
+    async def _write_streak(self, session_id: str) -> None:
+        store = self._streak_store
+        assert store is not None
+        key = MANAGED_LAUNCH_FAILURES_LABEL_KEY
+        for _ in range(_PERSISTED_STREAK_WRITE_ATTEMPTS):
+            streak = self._failure_streaks.get(session_id)
+            if streak is None:
+                await asyncio.to_thread(store.delete_label, session_id, key)
+                self._saved_streaks.pop(session_id, None)
+                return
+            if self._saved_streaks.get(session_id) is streak:
+                return
+            labels = await asyncio.to_thread(store.get_labels, session_id, (key,))
+            if self._failure_streaks.get(session_id) is not streak:
+                continue
+            raw = labels.get(key)
+            saved = _decode_persisted_streak(raw)
+            if saved is not None and saved.failures >= streak.failures:
+                # Another replica counted failures this one never saw; this failure
+                # comes after them.
+                failures = saved.failures + 1
+                streak = LaunchFailureStreak(
+                    failures=failures,
+                    error=streak.error,
+                    retry_after=self._clock() + unattended_relaunch_backoff_s(failures),
+                )
+                self._failure_streaks[session_id] = streak
+            value = _encode_persisted_streak(
+                _PersistedStreak(
+                    failures=streak.failures,
+                    error=streak.error,
+                    retry_after_epoch=self._wall_clock() + (streak.retry_after - self._clock()),
+                )
+            )
+            if await asyncio.to_thread(
+                store.set_labels_if_match, session_id, {key: raw}, {key: value}
+            ):
+                self._saved_streaks[session_id] = streak
+                return
 
 
 @dataclass

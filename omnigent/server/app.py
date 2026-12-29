@@ -4724,7 +4724,7 @@ def create_app(
     # it regardless of whether managed hosts are configured.
     from omnigent.server.managed_hosts import ManagedLaunchTracker
 
-    app.state.managed_launches = ManagedLaunchTracker()
+    app.state.managed_launches = ManagedLaunchTracker(streak_store=conversation_store)
     app.state.server_metrics = server_metrics
     app.state.server_metrics_otel = server_metrics_otel
     # Optional deployment-configured host liveness window. A zero-arg callable is

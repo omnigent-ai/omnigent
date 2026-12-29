@@ -7863,6 +7863,137 @@ async def test_unattended_relaunch_backs_off_after_failed_launches(
     ]
 
 
+def _saved_launch_failures(store: SqlAlchemyConversationStore, session_id: str) -> str | None:
+    from omnigent.server.managed_hosts import MANAGED_LAUNCH_FAILURES_LABEL_KEY
+
+    key = MANAGED_LAUNCH_FAILURES_LABEL_KEY
+    return store.get_labels(session_id, (key,)).get(key)
+
+
+def _fail_launch(tracker: ManagedLaunchTracker, session_id: str) -> None:
+    tracker.begin(session_id)
+    tracker.fail(session_id, "managed host did not come online within 120s")
+
+
+async def test_launch_failure_streak_is_shared_through_the_session(db_uri: str) -> None:
+    """
+    Replicas and restarted servers continue a session's failure streak from its label.
+
+    Each tracker stands for one server process, with its own monotonic clock; they
+    share the database and the wall clock.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    wall = [1_700_000_000.0]
+    first = ManagedLaunchTracker(
+        clock=lambda: 50.0 + wall[0], wall_clock=lambda: wall[0], streak_store=store
+    )
+    second = ManagedLaunchTracker(
+        clock=lambda: wall[0] - 9_000.0, wall_clock=lambda: wall[0], streak_store=store
+    )
+
+    _fail_launch(first, session_id)
+    await poll_until_async(
+        lambda: '"failures":1' in (_saved_launch_failures(store, session_id) or "")
+    )
+    _fail_launch(first, session_id)
+    await poll_until_async(
+        lambda: '"failures":2' in (_saved_launch_failures(store, session_id) or "")
+    )
+
+    # A process that never saw those launches backs off for the second failure's wait.
+    wall[0] += 60
+    backoff = await second.load_unattended_backoff(session_id)
+    assert backoff is not None
+    streak, seconds_left = backoff
+    assert streak.failures == 2
+    assert "did not come online" in streak.error
+    assert seconds_left == pytest.approx(30 * 60 - 60)
+
+    # Its own failure continues the count.
+    _fail_launch(second, session_id)
+    await poll_until_async(
+        lambda: '"failures":3' in (_saved_launch_failures(store, session_id) or "")
+    )
+    # A process holding an older count still counts its failure after the saved ones.
+    _fail_launch(first, session_id)
+    await poll_until_async(
+        lambda: '"failures":4' in (_saved_launch_failures(store, session_id) or "")
+    )
+    backoff = await first.load_unattended_backoff(session_id)
+    assert backoff is not None
+    assert backoff[0].failures == 4
+
+    # A success anywhere clears the saved streak, so a restarted process starts fresh.
+    second.begin(session_id)
+    second.finish(session_id)
+    await poll_until_async(lambda: _saved_launch_failures(store, session_id) is None)
+    restarted = ManagedLaunchTracker(wall_clock=lambda: wall[0], streak_store=store)
+    assert await restarted.load_unattended_backoff(session_id) is None
+
+
+async def test_saved_launch_failure_streak_past_its_wait_does_not_hold_back(db_uri: str) -> None:
+    """A saved streak whose wait ran out lets an automation try again, and its next
+    failure waits longer."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    wall = [1_700_000_000.0]
+    before = ManagedLaunchTracker(wall_clock=lambda: wall[0], streak_store=store)
+    _fail_launch(before, session_id)
+    await poll_until_async(lambda: _saved_launch_failures(store, session_id) is not None)
+
+    wall[0] += 15 * 60 + 1
+    after = ManagedLaunchTracker(
+        clock=lambda: wall[0], wall_clock=lambda: wall[0], streak_store=store
+    )
+    assert await after.load_unattended_backoff(session_id) is None
+    _fail_launch(after, session_id)
+    await poll_until_async(
+        lambda: '"failures":2' in (_saved_launch_failures(store, session_id) or "")
+    )
+    backoff = await after.load_unattended_backoff(session_id)
+    assert backoff is not None
+    assert backoff[1] == pytest.approx(30 * 60)
+
+
+async def test_saved_launch_failure_streak_fits_a_label_and_is_server_owned(db_uri: str) -> None:
+    """A long failure detail is cut to fit the label, which clients can't write or clear."""
+    from omnigent.chrome_browser_desktop_binding import server_owned_label
+    from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
+    from omnigent.server.managed_hosts import MANAGED_LAUNCH_FAILURES_LABEL_KEY
+
+    assert server_owned_label(MANAGED_LAUNCH_FAILURES_LABEL_KEY)
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    tracker = ManagedLaunchTracker(streak_store=store)
+    tracker.begin(session_id)
+    tracker.fail(session_id, '"\\\u00e9' * 400)
+    await poll_until_async(lambda: _saved_launch_failures(store, session_id) is not None)
+    saved = _saved_launch_failures(store, session_id)
+    assert saved is not None
+    assert len(saved) <= LABEL_VALUE_MAX_LEN
+
+    restarted = ManagedLaunchTracker(streak_store=store)
+    backoff = await restarted.load_unattended_backoff(session_id)
+    assert backoff is not None
+    assert backoff[0].failures == 1
+
+
+async def test_unreadable_saved_launch_failure_streak_is_ignored(db_uri: str) -> None:
+    """A label this server can't parse neither holds the session back nor stops a save."""
+    from omnigent.server.managed_hosts import MANAGED_LAUNCH_FAILURES_LABEL_KEY
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    store.set_labels(session_id, {MANAGED_LAUNCH_FAILURES_LABEL_KEY: "not json"})
+    tracker = ManagedLaunchTracker(streak_store=store)
+    assert await tracker.load_unattended_backoff(session_id) is None
+    _fail_launch(tracker, session_id)
+    await poll_until_async(
+        lambda: '"failures":1' in (_saved_launch_failures(store, session_id) or "")
+    )
+
+
 # ── Gensee sandbox provider ─────────────────────────────────
 
 
