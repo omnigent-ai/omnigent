@@ -2,11 +2,14 @@
 
 import asyncio
 import contextlib
+import gc
 import io
 import json
 import os
 import sys
 import threading
+import traceback
+import types
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +34,35 @@ from omnigent.terminals import TerminalRegistry
 from tests._helpers.native_bridge import isolate_native_bridge_roots
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _sse
 from tests.runner.helpers import make_test_terminal_instance
+
+
+def _where_work_waits() -> str:
+    """Name each suspended coroutine in repo code and each thread's innermost lines."""
+    root = Path(__file__).resolve().parents[2]
+
+    def place(frame: Any) -> str:
+        path = Path(frame.f_code.co_filename)
+        name = path.relative_to(root) if path.is_relative_to(root) else path.name
+        return f"{name}:{frame.f_lineno} {frame.f_code.co_name}"
+
+    frames = (
+        getattr(work, "cr_frame", None) or getattr(work, "ag_frame", None)
+        for work in gc.get_objects()
+        # An exact type check, since isinstance on a dead weakref proxy raises.
+        if type(work) in (types.CoroutineType, types.AsyncGeneratorType)
+    )
+    suspended = sorted(
+        place(frame)
+        for frame in frames
+        if frame is not None
+        and Path(frame.f_code.co_filename).is_relative_to(root)
+        and ".venv" not in Path(frame.f_code.co_filename).parts
+    )
+    threads = [
+        " < ".join(place(entry) for entry, _ in list(traceback.walk_stack(frame))[:6])
+        for frame in sys._current_frames().values()
+    ]
+    return "\n".join(["suspended:", *suspended, "threads:", *threads])
 
 
 @pytest.mark.parametrize(
@@ -230,7 +262,9 @@ async def test_hidden_update_lifecycle(
                     task = asyncio.create_task(turn())
                     if mode == "cancel-delivery":
                         # The cancelled turn keeps its slot while its writer is still running.
-                        assert await asyncio.to_thread(cancel_sent.wait, 10)
+                        if not await asyncio.to_thread(cancel_sent.wait, 10):
+                            # Shows whether a turn await or another thread held the write back.
+                            raise AssertionError(_where_work_waits())
                         for _ in range(20):
                             await asyncio.sleep(0)
                         assert not task.done()
