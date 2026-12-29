@@ -1,0 +1,57 @@
+name: Temporary Merge Ready lookup check
+on:
+  push:
+    branches: [claude/project-thread-vyaxld]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  lookup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: 6248a075ace180b3daec23dc5c2eb3a4cf5f66ff
+          sparse-checkout: .github/workflows
+          persist-credentials: false
+      - name: Run the real lookup step against open PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          cat > "$RUNNER_TEMP/check.py" <<'PY'
+          import json, os, re, subprocess, tempfile, time
+          from concurrent.futures import ThreadPoolExecutor
+          import yaml
+          repo = os.environ["REPO"]
+          workflow = yaml.safe_load(open(".github/workflows/merge-ready.yml"))
+          step = next(s for s in workflow["jobs"]["evaluate"]["steps"] if s.get("id") == "ctx")["run"]
+          pulls = []
+          for page in (1, 2, 3):
+              pulls += json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/pulls?state=open&sort=updated&direction=desc&per_page=100&page={page}"]))
+          forks = [p for p in pulls if (p["head"]["repo"] or {}).get("full_name") != repo][:100]
+          own = [p for p in pulls if (p["head"]["repo"] or {}).get("full_name") == repo][:20]
+          def lookup(case):
+              expected, sha, event = case
+              values = {"github.event_name": event, "github.event.workflow_run.head_sha": sha}
+              script = re.sub(r"\$\{\{ (.*?) \}\}", lambda m: values.get(m[1], ""), step)
+              output = tempfile.mktemp()
+              start = time.time()
+              result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
+                                      env={**os.environ, "WF_PRS": "[]", "CHECK_RUN_SHA": sha, "GITHUB_OUTPUT": output})
+              got = open(output).read().split() if os.path.exists(output) else []
+              return expected, event, got[:1], result.returncode, result.stderr[-300:], time.time() - start
+          cases = [(f"pr={p['number']}", p["head"]["sha"], event) for p in forks + own for event in ("workflow_run", "check_run")]
+          cases += [("skip=true", "0" * 40, "workflow_run"), ("skip=true", "0" * 40, "check_run")]
+          with ThreadPoolExecutor(20) as pool:
+              results = list(pool.map(lookup, cases))
+          wrong = [r for r in results if r[2] != [r[0]]]
+          times = sorted(r[5] for r in results)
+          print(f"RESULT forks={len(forks)} own={len(own)} correct={len(results) - len(wrong)}/{len(results)} median={times[len(times)//2]:.2f}s max={times[-1]:.2f}s")
+          for row in wrong:
+              print("WRONG", row)
+          raise SystemExit(bool(wrong))
+          PY
+          python3 -c "import yaml" || pip install --quiet pyyaml
+          python3 "$RUNNER_TEMP/check.py"
