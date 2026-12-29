@@ -380,26 +380,63 @@ export async function runOnMacChrome(
   }
 }
 
-const macChromeOffers = new Set<string>();
+// A session's offer in this window: the answer still to come, or "made" once it came.
+const macChromeOffers = new Map<string, Promise<boolean> | "made">();
 
 /**
  * Offer this desktop's Mac Chrome for a session no desktop runs yet: once per
  * session and window, only to its owner, only where Chrome can run, and only
  * if the user was never asked. A session unbound after an answer stays as it is.
+ * True once the user allowed it and the session is bound to this device; actions
+ * that came while the dialog was open hear that answer, later ones `false`.
  */
-export async function offerMacChrome(
+export function offerMacChrome(
   mac: MacChromeBridge,
   sessionId: string,
   deviceId: string,
-): Promise<void> {
-  if (macChromeOffers.has(sessionId)) return;
-  macChromeOffers.add(sessionId);
-  if ((await mac.consent(sessionId, "get").catch(() => false)) !== null) return;
-  if (mac.available && !(await mac.available().catch(() => ({ ok: false }))).ok) return;
-  // Unbound and owned by this user, or nothing to offer.
-  if ((await sessionBinding(sessionId)) !== null) return;
-  const allowed = (await mac.consent(sessionId, "ask").catch(() => false)) === true;
-  if (allowed) await bindSession(sessionId, deviceId);
+): Promise<boolean> {
+  const offer = macChromeOffers.get(sessionId);
+  if (offer === "made") return Promise.resolve(false);
+  if (offer) return offer;
+  const asked = (async () => {
+    if ((await mac.consent(sessionId, "get").catch(() => false)) !== null) return false;
+    if (mac.available && !(await mac.available().catch(() => ({ ok: false }))).ok) return false;
+    // Unbound and owned by this user, or nothing to offer.
+    if ((await sessionBinding(sessionId)) !== null) return false;
+    const allowed = (await mac.consent(sessionId, "ask").catch(() => false)) === true;
+    return allowed && (await bindSession(sessionId, deviceId));
+  })()
+    .catch(() => false)
+    .finally(() => macChromeOffers.set(sessionId, "made"));
+  macChromeOffers.set(sessionId, asked);
+  return asked;
+}
+
+/**
+ * Whether the server would let this device's Mac Chrome run an action it published for
+ * a session no desktop ran yet, now that this window holds its embedded lease and bound
+ * the session. A `mac_chrome` claim on it is always refused, taking no lease, but the
+ * owner-only checks come before the binding's: `not_bound` says it is still on and the
+ * session still takes only its owner's input; `shared`, `not_owner` or `turned_off` don't.
+ */
+async function macChromeStillAllowed(
+  sessionId: string,
+  actionId: string,
+  deviceId: string,
+): Promise<boolean> {
+  let refused: string | null = null;
+  const claimed = await claimAction(
+    sessionId,
+    actionId,
+    { executor: "mac_chrome", device_id: deviceId },
+    (reason) => {
+      refused = reason;
+    },
+  );
+  // A lease it took can't be: the action's lease is this window's already.
+  if (claimed !== null || refused !== "not_bound") return false;
+  // Nor is the binding checked there: another desktop may have taken the session since.
+  return (await sessionBinding(sessionId)) === deviceId;
 }
 
 /** POST the atomic claim FIRST. The server does a check-and-set: the winning
@@ -466,23 +503,13 @@ export const MAC_CHROME_CONSENT_PENDING_ERROR =
 const CONSENT_ANSWER_MARGIN_MS = 2_000;
 
 /** The user's answer to the consent dialog, or "pending" when it hasn't come by `by`. */
-async function macConsentBy(
-  mac: MacChromeBridge,
-  sessionId: string,
-  by: number,
-): Promise<boolean | "pending"> {
+async function consentBy(answer: Promise<boolean>, by: number): Promise<boolean | "pending"> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<"pending">((resolve) => {
     timer = setTimeout(() => resolve("pending"), Math.max(0, by - Date.now()));
   });
   try {
-    return await Promise.race([
-      mac
-        .consent(sessionId, "ask")
-        .then((answer) => answer === true)
-        .catch(() => false),
-      late,
-    ]);
+    return await Promise.race([answer.catch(() => false), late]);
   } finally {
     clearTimeout(timer);
   }
@@ -574,6 +601,44 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       // The Mac claim, if this desktop won it, and whether the Mac's Chrome runs the action.
       let macToken: string | null = null;
       let runsOnMac = false;
+      /**
+       * Whether the Mac's Chrome runs this held action, given the user's answer: `null` when
+       * the agent was answered instead (the dialog still open as its time ran out, its time
+       * gone, its tools refused), so nothing runs.
+       */
+      const startsOnMac = async (
+        answered: Promise<boolean>,
+        post: (result: ActionResult) => Promise<void>,
+      ): Promise<boolean | null> => {
+        // A dialog still open as the agent's time runs out is said so, not a bare timeout.
+        const answer = await consentBy(answered, deadlineAt - CONSENT_ANSWER_MARGIN_MS);
+        if (answer === "pending") {
+          await post({ ok: false, error: MAC_CHROME_CONSENT_PENDING_ERROR });
+          return null;
+        }
+        if (!answer || cancelled) return false;
+        // The answer may have come after the agent was told this timed out: then it doesn't run.
+        if (Date.now() >= deadlineAt) {
+          await post({ ok: false, error: AGENT_ACTION_EXPIRED_ERROR });
+          return null;
+        }
+        // The window's advanced-tools switch and the session's tools gate it, as they do embedded.
+        const refused =
+          actions === null
+            ? RELAY_LOAD_ERROR
+            : await actions.macChromeToolsError(
+                sourceConversationId,
+                evt.action,
+                evt.args,
+                deadlineAt,
+              );
+        if (refused) {
+          await post({ ok: false, error: refused });
+          return null;
+        }
+        notifyMacChromeAction(sourceConversationId, evt.action);
+        return true;
+      };
       if (mac && deviceId && boundHere) {
         const saved = await mac.consent(sourceConversationId, "get").catch(() => null);
         declined =
@@ -601,49 +666,46 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
             await post({ ok: false, error: MAC_CHROME_REVOKED_ERROR });
             return;
           }
-          // Asked once the action is held: the server waits only a moment for a claim. A dialog
-          // still open as the agent's time runs out is said so, not a bare timeout.
-          const answer = await macConsentBy(
-            mac,
-            sourceConversationId,
-            deadlineAt - CONSENT_ANSWER_MARGIN_MS,
+          // Asked once the action is held: the server waits only a moment for a claim.
+          const runs = await startsOnMac(
+            mac.consent(sourceConversationId, "ask").then((answer) => answer === true),
+            post,
           );
-          if (answer === "pending") {
-            await post({ ok: false, error: MAC_CHROME_CONSENT_PENDING_ERROR });
-            return;
-          }
-          if (!answer || cancelled) {
-            noteEmbeddedFallback(sourceConversationId, evt.action);
-          } else {
-            // The answer may have come after the agent was told this timed out: then it doesn't run.
-            if (Date.now() >= deadlineAt) {
-              await post({ ok: false, error: AGENT_ACTION_EXPIRED_ERROR });
-              return;
-            }
-            // The window's advanced-tools switch and the session's tools gate it, as they do embedded.
-            const refused =
-              actions === null
-                ? RELAY_LOAD_ERROR
-                : await actions.macChromeToolsError(
-                    sourceConversationId,
-                    evt.action,
-                    evt.args,
-                    deadlineAt,
-                  );
-            if (refused) {
-              await post({ ok: false, error: refused });
-              return;
-            }
-            notifyMacChromeAction(sourceConversationId, evt.action);
-            runsOnMac = true;
-          }
+          if (runs === null) return;
+          if (!runs) noteEmbeddedFallback(sourceConversationId, evt.action);
+          runsOnMac = runs;
         }
       }
       // Claim FIRST — only the winner proceeds, so two windows can't double-execute.
       const claimToken = macToken ?? (await claimAction(sourceConversationId, evt.actionId));
       if (!claimToken) return;
+      // A session no desktop runs yet: its owner is asked before its first action runs, so on
+      // Allow that action runs on this Mac's Chrome too. A Mac claim can't hold it (the server
+      // takes only the binding it had when it published the action), so it runs under this
+      // window's embedded lease, taken first for the same reason as above. That lease skips
+      // the claim's owner-only recheck, so it runs on the Mac only once the session is bound
+      // here and the server still answers a Mac claim with nothing but the missing binding.
+      if (
+        !macToken &&
+        mac &&
+        deviceId &&
+        evt.boundDevice == null &&
+        !macChromeRevoked(sourceConversationId)
+      ) {
+        const post = async (result: ActionResult) => {
+          emitBrowserActionSettled(evt, sourceConversationId, result);
+          await postResult(sourceConversationId, evt.actionId, claimToken, result);
+        };
+        const allowed = offerMacChrome(mac, sourceConversationId, deviceId).then(
+          (bound) => bound && macChromeStillAllowed(sourceConversationId, evt.actionId, deviceId),
+        );
+        const runs = await startsOnMac(allowed, post);
+        if (runs === null) return;
+        runsOnMac = runs;
+      }
       // Routed, but run embedded here: declined, the Mac claim refused, or another desktop's.
-      if (!macToken && routedByRelay(evt)) noteEmbeddedFallback(sourceConversationId, evt.action);
+      if (!runsOnMac && !macToken && routedByRelay(evt))
+        noteEmbeddedFallback(sourceConversationId, evt.action);
       let notice = macRefusal ? macChromeRefusalNotice(macRefusal) : undefined;
       // browser_tabs can open a URL, so it establishes provenance too.
       const navigates = navigatesAgentBrowser(evt.action);
@@ -779,9 +841,6 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       const posted: ActionResult = notice ? { ...result, notice } : result;
       emitBrowserActionSettled(evt, sourceConversationId, posted);
       await postResult(sourceConversationId, evt.actionId, claimToken, posted);
-      // A session no desktop runs yet: offer this one, for its later actions.
-      if (mac && deviceId && evt.boundDevice == null)
-        void offerMacChrome(mac, sourceConversationId, deviceId);
     };
 
     const unsubscribe = onBrowserActionRequest(handler);

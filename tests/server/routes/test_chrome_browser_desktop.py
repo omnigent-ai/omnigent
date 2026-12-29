@@ -914,6 +914,35 @@ async def test_a_binding_made_after_the_action_does_not_count(
 
 
 @pytest.mark.usefixtures("_keep_action_claimable")
+@pytest.mark.parametrize("shared", [False, True])
+async def test_an_unbound_actions_mac_claim_still_says_whether_the_session_is_shared(
+    auth_client: httpx.AsyncClient, session_id: str, db_uri: str, shared: bool
+) -> None:
+    # The relay runs a session's first action on the Mac's Chrome under its embedded lease,
+    # and only when this answer is `not_bound`: the owner checks must come before it.
+    request_task, event = await _park(auth_client, session_id)
+    try:
+        assert event is not None
+        assert event["bound_device"] is None
+        embedded = await _claim(auth_client, session_id, event["action_id"])
+        assert embedded["claimed"] is True
+        if shared:
+            _share(db_uri, session_id)
+        await _bind(auth_client, session_id, "device-1")
+        claim = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
+        assert claim == {"claimed": False, "refused": "shared" if shared else "not_bound"}
+        # It took no lease: the embedded one still resolves the action.
+        result = await auth_client.post(
+            f"/v1/sessions/{session_id}/browser/action_result/{event['action_id']}",
+            json={"result": {"ok": True}, "claim_token": embedded["claim_token"]},
+            headers=_OWNER,
+        )
+        assert result.json() == {"resolved": True}
+    finally:
+        await _abandon(request_task)
+
+
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     "rebinds",
     [

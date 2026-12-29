@@ -227,7 +227,7 @@ server or the host. The Mac needs the desktop app and Google Chrome in
 - **One profile.** All of your sessions on a server share one Chrome profile on
   the Mac, so a sign-in serves them all. Each session has its own tabs.
 - **Agents.** A session's agent uses this Chrome only after you allow it for that
-  session, on its first browser action; an action whose dialog is still open as
+  session, on its first browser action, which then runs there too; an action whose dialog is still open as
   its time runs out tells the agent it's waiting for you. **⋯** > **Stop this
   session's agent using this Chrome** takes that back: the agent's browser
   actions are refused at once until you choose **⋯** > **Let this session's

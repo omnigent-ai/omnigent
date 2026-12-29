@@ -89,7 +89,8 @@ export async function macChromeDeviceId(): Promise<string | null> {
 }
 
 /**
- * Whether the relay decides where this action runs: a desktop's Mac Chrome may.
+ * Whether the relay decides where this action runs: a desktop's Mac Chrome may, the
+ * bound one's or, for a session no desktop runs yet, this one's once its owner allows it.
  * It says which once it has the claim: `onMacChromeAction` for the Mac's Chrome,
  * `onEmbeddedFallback` for the embedded browser, so nothing else predicts it.
  */
@@ -97,7 +98,8 @@ export function routedByRelay(event: {
   macChromeEligible?: boolean;
   boundDevice?: string | null;
 }): boolean {
-  return event.macChromeEligible === true && typeof event.boundDevice === "string";
+  if (event.macChromeEligible !== true) return false;
+  return typeof event.boundDevice === "string" || macChromeBridge() !== null;
 }
 
 type MacChromeActionListener = (sessionId: string, action: string) => void;
