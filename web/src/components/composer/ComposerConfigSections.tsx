@@ -106,7 +106,7 @@ function EffortSlider({ section }: { section: ComposerConfigSection }) {
       {section.leading}
       {choices.length > 0 && (
         <Slider.Root
-          className="composer-effort-slider relative mx-2 flex h-8 touch-none items-center select-none"
+          className="composer-effort-slider mobile-touch-target relative mx-2 flex h-8 touch-none items-center select-none"
           min={0}
           max={Math.max(1, choices.length - 1)}
           step={1}
@@ -144,7 +144,7 @@ function EffortSlider({ section }: { section: ComposerConfigSection }) {
             {choices.map((choice, stop) => (
               <DropdownMenuCheckboxItem
                 key={choice.key}
-                className="composer-effort-stop"
+                className="composer-effort-stop mobile-touch-target"
                 checked={choice.checked}
                 disabled={choice.disabled}
                 data-testid={choice.testId}

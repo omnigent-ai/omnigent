@@ -642,6 +642,14 @@ def test_picker_rows_follow_the_row_grid(
         assert fill["x"] + fill["width"] == pytest.approx(handle["x"] + handle["width"] / 2, abs=1)
         stops = [box(stop) for stop in efforts.get_by_role("menuitemcheckbox").all()]
         assert len(stops) >= 2
+        if viewport == PHONE:
+            rail = box(efforts.locator(".composer-effort-slider"))
+            for target in [rail, *stops]:
+                assert target["width"] >= 44 and target["height"] >= 44
+            selected_stop = box(efforts.get_by_role("menuitemcheckbox", checked=True))
+            assert selected_stop["x"] + selected_stop["width"] / 2 == pytest.approx(
+                handle["x"] + handle["width"] / 2, abs=1
+            )
         for left, right in pairwise(stops):
             assert right["x"] > left["x"]
             assert right["y"] == pytest.approx(left["y"], abs=TOLERANCE)

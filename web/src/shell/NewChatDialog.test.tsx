@@ -1401,6 +1401,19 @@ function mockModelQueries(
   );
 }
 
+async function serveModelCatalogsAndSessionCreate(catalogs: Record<string, unknown[]>) {
+  const actual = await vi.importActual<typeof UseHostsModule>("@/hooks/useHosts");
+  useHostModelOptionsMock.mockImplementation(actual.useHostModelOptions);
+  authenticatedFetchMock.mockImplementation(async (url, init) => {
+    const harness = String(url).match(
+      /^\/v1\/hosts\/host_1\/harnesses\/([^/]+)\/model-options$/,
+    )?.[1];
+    if (harness && catalogs[harness]) return Response.json({ models: catalogs[harness] });
+    if (url === "/v1/sessions" && init?.method === "POST") return Response.json({ id: "conv_new" });
+    return new Response(null, { status: 404 });
+  });
+}
+
 // Shared mock setup for the landing-screen tests: one online host (host_1,
 // auto-selected), two agents (Claude Code default + Codex), inert
 // directory-session / runner-health / filesystem stubs, and a persisted
@@ -5325,14 +5338,17 @@ describe("NewChatLandingScreen", () => {
     { label: "High", effort: "high" },
     { label: "Default", effort: undefined },
   ])("submits the selected Codex model with $label effort", async ({ label, effort }) => {
-    authenticatedFetchMock.mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: "conv_new" }),
-    } as unknown as Response);
+    await serveModelCatalogsAndSessionCreate({
+      "claude-native": CLAUDE_MODEL_OPTIONS_RESULT.data,
+      "codex-native": CODEX_MODEL_OPTIONS_RESULT.data,
+    });
     renderLanding();
-    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.pointerDown(await screen.findByTestId("new-chat-landing-agent-select"), {
+      button: 0,
+    });
     clickAgentConfig("a2");
 
+    await screen.findByTestId("new-chat-landing-agent-model-databricks-gpt-5-6");
     const slider = screen.getByRole("slider", { name: "Effort" });
     expect(slider).toHaveAttribute("aria-valuetext", "Default");
     expect(screen.getByTestId("new-chat-landing-agent-effort-low")).toBeTruthy();
@@ -5642,59 +5658,47 @@ describe("NewChatLandingScreen", () => {
       priority: false,
       ...over,
     });
-    const devinWithFusion = {
-      ...SUCCESS_QUERY_STATE,
-      data: [
-        { id: "swe-2", displayName: "SWE-2", isDefault: true },
-        {
-          id: "fusion",
-          displayName: "Fusion",
-          fusion: {
-            default: "fusion-fable-medium-swe2medium",
-            combos: [
-              fusionCombo({ modelUid: "fusion-fable-medium-swe2medium" }),
-              fusionCombo({
-                modelUid: "fusion-fable-medium-swe2high",
-                sidekick: "swe-2-high",
-                sidekickLabel: "SWE-2 High",
-              }),
-              fusionCombo({
-                modelUid: "fusion-fable-high-swe2high",
-                effort: "high",
-                sidekick: "swe-2-high",
-                sidekickLabel: "SWE-2 High",
-              }),
-              fusionCombo({
-                modelUid: "fusion-fable-high-fast-swe2high",
-                effort: "high",
-                fast: true,
-                sidekick: "swe-2-high",
-                sidekickLabel: "SWE-2 High",
-              }),
-            ],
-          },
+    const devinModels = [
+      { id: "swe-2", displayName: "SWE-2", isDefault: true },
+      {
+        id: "fusion",
+        displayName: "Fusion",
+        fusion: {
+          default: "fusion-fable-medium-swe2medium",
+          combos: [
+            fusionCombo({ modelUid: "fusion-fable-medium-swe2medium" }),
+            fusionCombo({
+              modelUid: "fusion-fable-medium-swe2high",
+              sidekick: "swe-2-high",
+              sidekickLabel: "SWE-2 High",
+            }),
+            fusionCombo({
+              modelUid: "fusion-fable-high-swe2high",
+              effort: "high",
+              sidekick: "swe-2-high",
+              sidekickLabel: "SWE-2 High",
+            }),
+            fusionCombo({
+              modelUid: "fusion-fable-high-fast-swe2high",
+              effort: "high",
+              fast: true,
+              sidekick: "swe-2-high",
+              sidekickLabel: "SWE-2 High",
+            }),
+          ],
         },
-      ],
-    };
+      },
+    ];
     mockAgents([
       testAgent("a3", "devin-native-ui", { display_name: "Devin", harness: "devin-native" }),
     ]);
     mockHosts([{ ...host("online"), configured_harnesses: { "devin-native": true } } as Host]);
-    useHostModelOptionsMock.mockImplementation(
-      (_hostId, harness) =>
-        (harness === "devin-native"
-          ? devinWithFusion
-          : CLAUDE_MODEL_OPTIONS_RESULT) as unknown as ReturnType<typeof useHostModelOptions>,
-    );
-    authenticatedFetchMock.mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: "conv_new" }),
-    } as unknown as Response);
+    await serveModelCatalogsAndSessionCreate({ "devin-native": devinModels });
     renderLanding();
     openAgentModels("a3");
 
     // Selecting Fusion reveals the Lead / Effort / Sidekick sections.
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-fusion"));
+    fireEvent.click(await screen.findByTestId("new-chat-landing-agent-model-fusion"));
     expect(screen.getByTestId("new-chat-landing-agent-fusion-leads")).toBeTruthy();
     expect(screen.getByTestId("new-chat-landing-agent-fusion-sidekicks")).toBeTruthy();
     expect(screen.getByTestId("new-chat-landing-agent-fusion-lead-claude-fable-5.1")).toBeTruthy();

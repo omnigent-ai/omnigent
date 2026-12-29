@@ -590,6 +590,10 @@
   place-items: center;
   padding: 0;
   background: transparent;
+  @variant max-md {
+    /* Grow the hit area equally on both sides so each dot stays aligned with the thumb. */
+    margin-inline: calc((1.25rem - 44px) / 2);
+  }
 }
 .composer-effort-stop [data-slot="dropdown-menu-checkbox-item-indicator"] {
   display: none;

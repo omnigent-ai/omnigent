@@ -159,14 +159,26 @@ describe("HarnessPickerConfigRow hover", () => {
     vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(popperSize(220));
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(popperSize(150));
     const trigger = screen.getByRole("button", { name: "Configure session" });
-    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(new DOMRect(300, triggerY, 80, 32));
+    const triggerBounds = vi.spyOn(trigger, "getBoundingClientRect");
+    triggerBounds.mockReturnValue(new DOMRect(300, triggerY, 80, 32));
     openPicker();
     const row = screen.getByTestId("model-row");
-    vi.spyOn(row, "getBoundingClientRect").mockReturnValue(new DOMRect(300, rowY, 280, 32));
+    const rowBounds = vi.spyOn(row, "getBoundingClientRect");
+    rowBounds.mockReturnValue(new DOMRect(300, rowY, 280, 32));
     fireEvent.click(row);
     const menu = screen.getByTestId("model-menu");
     await waitFor(() => expect(menu.parentElement?.style.transform).toBe(transform));
     expect(menu).toHaveAttribute("data-side", side);
+    if (triggerY === 12) {
+      // Moving the open parent toward the bottom flips it above its trigger.
+      triggerBounds.mockReturnValue(new DOMRect(300, 716, 80, 32));
+      rowBounds.mockReturnValue(new DOMRect(300, 600, 280, 32));
+      fireEvent(window, new Event("resize"));
+      await waitFor(() => expect(screen.getByTestId("picker")).toHaveAttribute("data-side", "top"));
+      await waitFor(() =>
+        expect(menu.parentElement?.style.transform).toBe("translate(592px, 491px)"),
+      );
+    }
   });
 
   it("preserves keyboard submenu navigation and Escape dismissal", () => {
