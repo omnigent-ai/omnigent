@@ -1742,6 +1742,34 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
 
 
 @pytest.mark.asyncio
+async def test_repair_refuses_another_owners_watcher_before_checking_its_host(make: Any) -> None:
+    """Repair checks a saved watcher's host only for a watcher the project's owner holds."""
+    app, client, project, binding, task = await _manager(make)
+    factory = app.state.factory
+    with app.state.factory_owner_scope(BOB):
+        foreign = app.state.scheduled_task_store.create(
+            uuid.uuid4().hex,
+            "Slack watcher",
+            task.prompt,
+            task.rrule,
+            BOB,
+            task.agent_id,
+            "UTC",
+            session_mode="continue",
+            host_id=task.host_id,
+        )
+    key = (project, slack_link.BINDING_KIND, binding["id"])
+    assert factory.beta.update_claim_metadata(
+        *key, {"manager_task_id": foreign.id}, claim_kind=slack_link.CLAIM_KIND
+    )
+    before = factory.beta.get_doc(*key)
+    refused = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["message"] == "The watcher changed; retry"
+    assert factory.beta.get_doc(*key) == before
+
+
+@pytest.mark.asyncio
 async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     """Settings owns state and canonical rebuilding, while Automations exposes only reads."""
     from omnigent.factory.beta.slack_manager import manager_configuration
