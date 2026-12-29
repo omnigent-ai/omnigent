@@ -42,20 +42,27 @@ from omnigent.factory.beta.connection_rules import ConnectionRule, ConnectionRul
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DOC_KINDS
 from omnigent.factory.beta.receipt_delivery import ReceiptDelivery, deliver_receipt
 from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore, day_of
+from omnigent.factory.connection_deliveries import CAP_CONNECTION_DELIVERY_NOTICE
 from omnigent.factory.connectors.types import (
     CheckpointState,
     PageResult,
     SourceOccurrence,
     interrupted_page,
 )
+from omnigent.inner.native_attachments import framework_notices
 from omnigent.planes.api import PLANE_API_HEADER, PLANE_API_VERSION
 from omnigent.planes.http_client import HttpTurnDelivery
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import _damage, _docs
 from tests.factory.test_mysql_index_hints import _query_hints
+from tests.server.helpers import register_test_runner
+from tests.server.test_factory_beta_slack_forwarding import _fake_runner
+from tests.server.test_factory_beta_slack_forwarding import manager as manager
+from tests.server.test_factory_beta_slack_link import make as make
 from tests.server.test_factory_connection_rule_ownership import _rule, _task
 from tests.server.test_factory_connection_rule_ownership import connections as connections
 from tests.server.test_server_plane import ALICE, _project_with_lead_session
@@ -379,6 +386,7 @@ async def test_a_receipt_is_one_router_turn_and_its_answer_is_recorded(
     sent = json.loads(turn.content)
     assert (sent["stable_id"], sent["text"]) == (receipt.dedup_key[:32], "New issue")
     assert (sent["automatic"], sent["user_id"]) == ("connection_delivery", ALICE)
+    assert sent["connection_delivery"]["record_id"] == receipt.dedup_key
     # Sent as the receipt's principal, at the account's current generation.
     assert (scoped_user, scoped_generation) == (ALICE, GENERATION)
     stored = PendingDelivery.from_payload(receipts(beta, rule)[0].payload)
@@ -410,6 +418,47 @@ async def test_a_receipt_waits_without_a_live_router(routed: Routed, db_uri: str
     assert (await routed.send(receipt)).state == "pending"
     assert routed.turns == []
     assert PendingDelivery.from_payload(receipts(beta, rule)[0].payload).state == "pending"
+
+
+async def test_a_delivered_receipt_reaches_the_lead_with_its_connection_notice(
+    manager: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, sent = manager, []
+    # A current runner confirms the Lead's terminal is up once it's set up.
+    ready = httpx.Response(201, json={"session_init_protocol_version": 2, "terminal_ready": True})
+    runner = _fake_runner(monkeypatch, sent, {"/v1/sessions": ready})
+    env.conversations.update_conversation(env.router, harness_override="claude-native")
+    env.conversations.set_runner_id(env.router, "lead-runner")
+    register_test_runner(env.app, "lead-runner", capabilities=[CAP_CONNECTION_DELIVERY_NOTICE])
+    rule = _rule(env.project, _task(env.tasks), "jira", "current")
+    owner = env.factory.project(env.project).user_id
+    rule = replace(
+        rule,
+        provider_instance=RESTRICTED,
+        account_ref=replace(rule.account_ref, principal_user_id=owner),
+    )
+    assert ConnectionRuleStore(env.beta).put(rule)
+    receipt = env.beta.accept_forwarded(rule, rule.manager_task_id, occurrence()).receipt
+    try:
+        delivered = await deliver_receipt(
+            env.factory,
+            env.app.state.deliver_factory_turn,
+            env.app.state.factory_owner_scope,
+            env.project,
+            receipt,
+            "New issue",
+        )
+        assert delivered.state == "delivered"
+        await poll_until_async(
+            lambda: any("New issue" in json.dumps(body) for body in sent), timeout_s=5
+        )
+        [body] = [body for body in sent if "New issue" in json.dumps(body)]
+        notices = "\n".join(framework_notices(body["content"]))
+        assert f'Connection: "{rule.id}"' in notices, notices
+        assert f'Delivery record: "{receipt.dedup_key}"' in notices
+        assert 'Provider: "jira"' in notices
+    finally:
+        await runner.aclose()
 
 
 @pytest.mark.parametrize(
