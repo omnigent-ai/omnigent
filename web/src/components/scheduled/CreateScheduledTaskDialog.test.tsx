@@ -6351,6 +6351,33 @@ describe("editing template prompts", () => {
     for (const key of ["sessionId", "permissionMode"]) expect(input).not.toHaveProperty(key);
   });
 
+  it("shows a polling session's live mode that this server's picker doesn't offer", () => {
+    const task = scheduledTask({
+      prompt: original,
+      agentId: "ag_claude_native",
+      permissionMode: "plan",
+      sessionMode: "continue",
+      sessionId: "poller",
+    });
+    sourceSnapshot.current = {
+      id: "poller",
+      labels: { "omnigent.claude_native.permission_mode": "bypassPermissions" },
+    };
+    onTestFinished(() => {
+      sourceSnapshot.current = null;
+    });
+    render(
+      <CapabilitiesProvider
+        info={{ ...REFUSES_APPROVAL_SKIPPING, scheduled_task_session_modes: true }}
+      >
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={task} />
+      </CapabilitiesProvider>,
+    );
+    const permission = screen.getByTestId("task-polling-permission-trigger");
+    expect(permission).toBeDisabled();
+    expect(permission).toHaveTextContent("bypassPermissions");
+  });
+
   it("changes the polling session's settings on edit only for a new polling session", async () => {
     const saved = updateTriggerWorkerSettings(original, {
       agentId: "ag_claude_native",
