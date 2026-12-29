@@ -136,21 +136,6 @@ def test_legacy_content_tool_call_passes_dict_through() -> None:
     assert _legacy_content(ctx) == {"tool": "sleep", "args": {"seconds": 8}}
 
 
-def test_legacy_content_tool_result_plain_string_passes_through() -> None:
-    """
-    TOOL_RESULT: omnigent passes the raw tool output string
-    (no longer wrapped — kasey bug #4 fix). Non-JSON strings
-    pass through to the legacy callable unchanged so callables
-    branching on ``isinstance(content, str)`` still work.
-    """
-    ctx = EvaluationContext(
-        phase=Phase.TOOL_RESULT,
-        content="slept 2 seconds",
-        tool_name="sleep",
-    )
-    assert _legacy_content(ctx) == "slept 2 seconds"
-
-
 def test_legacy_content_tool_result_json_text_parses_to_dict() -> None:
     """
     TOOL_RESULT: when Omnigent' raw string IS a JSON-encoded

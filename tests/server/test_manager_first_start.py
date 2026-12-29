@@ -437,12 +437,14 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
 ) -> None:
     from omnigent.entities import ErrorData, NewConversationItem
     from omnigent.server.routes import sessions
+    from omnigent.server.scheduled import fire as fire_module
     from omnigent.server.startup_inputs import ManagedStartupInputs, session_inputs
 
     app, client, project, binding, task, fake = await _first_start(make)
     startup = session_inputs(app) if left == "unmarked" else FakeStartupInputs()
     assert startup is not None
     monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=1))
+    monkeypatch.setattr(fire_module, "_LAUNCH_START_WAIT_S", 0.5)
     await _fire_on_sandbox(app, task, fake=fake, startup=startup)
     tasks = app.state.scheduled_task_store
     failed_session = tasks.get(task.id).session_id
