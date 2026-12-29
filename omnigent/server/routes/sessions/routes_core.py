@@ -3174,7 +3174,11 @@ def register_core_routes(
             host_type=parsed_metadata.host_type,
         )
         _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
-        _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
+        _reject_server_reserved_label_seed(
+            parsed_metadata.labels,
+            at_creation=True,
+            seeds_initial_items=bool(getattr(parsed_metadata, "initial_items", None)),
+        )
         if project_resolution.launch_labels:
             parsed_metadata.labels = {
                 **(parsed_metadata.labels or {}),

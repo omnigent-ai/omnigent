@@ -1231,6 +1231,13 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
             :returns: HTTP 200 response with fork labels.
             """
             del timeout
+            # The runner verifies the fork source before cloning.
+            if url == f"/v1/sessions/{source_id}":
+                return httpx.Response(
+                    200,
+                    json={"external_session_id": source_thread},
+                    request=httpx.Request("GET", url),
+                )
             assert url == f"/v1/sessions/{session_id}"
             assert params == {
                 "include_items": "false",
@@ -1542,6 +1549,13 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
                         "external_session_id": None,
                         "labels": labels,
                     },
+                    request=httpx.Request("GET", url),
+                )
+            # The runner verifies the fork source before cloning.
+            if url == f"/v1/sessions/{source_id}":
+                return httpx.Response(
+                    200,
+                    json={"external_session_id": source_thread},
                     request=httpx.Request("GET", url),
                 )
             assert url == f"/v1/sessions/{session_id}/items"

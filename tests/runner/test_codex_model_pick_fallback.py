@@ -222,6 +222,18 @@ async def codex_launch_harness(
 
     def request(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
+            # The runner verifies a fork source before cloning it.
+            labels = snapshot.get("labels") or {}
+            source_id = labels.get("omnigent.fork.source_id")
+            if source_id and request.url.path == f"/v1/sessions/{source_id}":
+                return httpx.Response(
+                    200,
+                    json={
+                        "external_session_id": labels.get(
+                            "omnigent.fork.source_external_session_id"
+                        )
+                    },
+                )
             assert request.url.path == f"/v1/sessions/{_SESSION_ID}"
             return httpx.Response(200, json=snapshot)
         if request.method == "PATCH" and set(json.loads(request.content)) == {

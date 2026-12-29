@@ -176,6 +176,7 @@ from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     AUTO_COMPACT_WINDOW_REQUEST_KEY,
+    FORK_SOURCE_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
 )
 from omnigent.stores.file_store import FileStore
@@ -2750,7 +2751,7 @@ def register_resources_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         await require_session_scope(request, target_session_id)
-        await _validate_session(target_session_id, request, LEVEL_OWNER)
+        target_conv = await _validate_session(target_session_id, request, LEVEL_OWNER)
 
         user_id = _get_user_id(request, auth_provider)
         # Sub-agents inherit their parent's host; check the host the terminal runs on.
@@ -2806,6 +2807,20 @@ def register_resources_routes(
                 conv.host_id,
                 conv.workspace,
                 conv.git_branch,
+            )
+        # A native /clear continues its predecessor here, and creation strips
+        # client-sent fork labels, so the fork lineage is carried from the
+        # owned predecessor instead. A /fork rotation's target has its own.
+        fork_source_id = conv.labels.get(FORK_SOURCE_LABEL_KEY)
+        if (
+            fork_source_id
+            and fork_source_id != target_session_id
+            and FORK_SOURCE_LABEL_KEY not in target_conv.labels
+        ):
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                target_session_id,
+                {FORK_SOURCE_LABEL_KEY: fork_source_id},
             )
 
         # Announce both sides back to back on the loop, as the synchronous calls

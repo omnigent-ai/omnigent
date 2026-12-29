@@ -3009,6 +3009,7 @@ def _clone_claude_transcript(
     source_external_session_id: str,
     target_external_session_id: str,
     clone_workspace: Path,
+    source_workspace: Path,
     side_chat_boundary: _SideChatCloneBoundary | None = None,
 ) -> Path | None:
     """
@@ -3056,7 +3057,13 @@ def _clone_claude_transcript(
     """
     if not _CLAUDE_SESSION_ID_RE.fullmatch(target_external_session_id):
         return None
-    source = _find_claude_transcript(source_external_session_id)
+    if not _CLAUDE_SESSION_ID_RE.fullmatch(source_external_session_id):
+        return None
+    # Scoped to the verified source workspace: look up the transcript only in
+    # this session's project dir.
+    source = _claude_project_dir_for_cwd(source_workspace) / f"{source_external_session_id}.jsonl"
+    if not source.is_file():
+        source = None
     if source is None:
         return None
     target_dir = _claude_project_dir_for_cwd(clone_workspace)
@@ -3369,14 +3376,44 @@ def _claude_project_dir_for_cwd(cwd: Path) -> Path:
     return _claude_projects_dir() / _sanitize_claude_project_name(str(cwd))
 
 
+# Claude Code keeps this many sanitized characters of a long project path and
+# appends a hash of the whole path, so distinct long paths get distinct dirs.
+_CLAUDE_PROJECT_NAME_MAX_CHARS = 200
+
+
 def _sanitize_claude_project_name(path: str) -> str:
     """
     Sanitize an absolute path the way Claude names project dirs.
 
+    Ports Claude Code's rule, which works on UTF-16 code units as JavaScript
+    strings do: each non-alphanumeric unit becomes ``-``, and a result over
+    :data:`_CLAUDE_PROJECT_NAME_MAX_CHARS` is cut there and suffixed with
+    ``-`` and the base-36 absolute value of a 32-bit ``h * 31 + unit`` hash
+    of the original path.
+
     :param path: Absolute path, e.g. ``"/home/me/repo"``.
     :returns: Sanitized name, e.g. ``"-home-me-repo"``.
     """
-    return re.sub(r"[^A-Za-z0-9]", "-", path)
+    encoded = path.encode("utf-16-le", "surrogatepass")
+    units = [int.from_bytes(encoded[i : i + 2], "little") for i in range(0, len(encoded), 2)]
+    sanitized = "".join(
+        chr(unit) if chr(unit).isascii() and chr(unit).isalnum() else "-" for unit in units
+    )
+    if len(sanitized) <= _CLAUDE_PROJECT_NAME_MAX_CHARS:
+        return sanitized
+    digest = 0
+    for unit in units:
+        digest = (digest * 31 + unit) & 0xFFFFFFFF
+    if digest >= 1 << 31:
+        digest -= 1 << 32
+    digest = abs(digest)
+    suffix = ""
+    while True:
+        digest, remainder = divmod(digest, 36)
+        suffix = "0123456789abcdefghijklmnopqrstuvwxyz"[remainder] + suffix
+        if digest == 0:
+            break
+    return f"{sanitized[:_CLAUDE_PROJECT_NAME_MAX_CHARS]}-{suffix}"
 
 
 def _record_launch_for_fresh_session(session_id: str) -> None:

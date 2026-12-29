@@ -46,6 +46,7 @@ if TYPE_CHECKING:
         CodexNativeAppServer,
     )
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.harnesses.hermes_native.forwarder import _ForwardState as _HermesForwardState
     from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
     from omnigent.harnesses.opencode_native.client import OpenCodeClient
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
@@ -1217,6 +1218,46 @@ def _claude_session_workspace(session_workspace: str | None) -> Path:
     return workspace
 
 
+def _claude_fork_source_workspace(
+    source_workspace: str | None, source_external_session_id: str
+) -> Path | None:
+    """Workspace whose Claude project dir holds a verified fork source's transcript.
+
+    The source launched in the directory :func:`_claude_session_workspace` picked: its
+    stored workspace, or this runner's default when it had none or its launch predated
+    the init envelope. Only those two project dirs are searched, never every one.
+
+    :param source_workspace: The source session's stored workspace from the server.
+    :param source_external_session_id: The server-verified Claude session id.
+    :returns: The resolved workspace, or ``None`` when neither dir holds the transcript.
+    """
+    from omnigent.harnesses.claude_native.main import (
+        _CLAUDE_SESSION_ID_RE,
+        _claude_project_dir_for_cwd,
+    )
+
+    if not _CLAUDE_SESSION_ID_RE.fullmatch(source_external_session_id):
+        return None
+    candidates: list[Path] = []
+    if source_workspace:
+        candidates.append(Path(source_workspace).expanduser())
+    runner_default = os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
+    with contextlib.suppress(OSError):
+        candidates.append(Path(runner_default).expanduser() if runner_default else Path.cwd())
+    for candidate in candidates:
+        # An inaccessible workspace or a symlink loop rules out only that candidate.
+        try:
+            resolved = candidate.resolve()
+            transcript = (
+                _claude_project_dir_for_cwd(resolved) / f"{source_external_session_id}.jsonl"
+            )
+            if transcript.is_file():
+                return resolved
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
 def _codex_session_workspace(session_workspace: str | None) -> Path:
     """
     Resolve the cwd for a runner-owned Codex terminal.
@@ -1931,6 +1972,173 @@ async def _opencode_native_launch_config(
     )
 
 
+_HERMES_STATE_READ_ATTEMPTS = 3
+_HERMES_STATE_READ_BACKOFF_S = 0.2
+
+
+def _hermes_session_max_message_id(db_path: Path, hermes_session_id: str) -> int | None:
+    """Highest ``messages.id`` of a session in a Hermes ``state.db``.
+
+    :returns: ``None`` when there is no store or it does not hold the session, and
+        ``0`` for a session without messages.
+    :raises sqlite3.Error: When the store exists but cannot be read.
+    """
+    import sqlite3
+
+    if not db_path.is_file():
+        return None
+    con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+    try:
+        if (
+            con.execute("SELECT 1 FROM sessions WHERE id = ?", (hermes_session_id,)).fetchone()
+            is None
+        ):
+            return None
+        row = con.execute(
+            "SELECT MAX(id) FROM messages WHERE session_id = ?", (hermes_session_id,)
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+    finally:
+        con.close()
+
+
+def _read_hermes_session_max_message_id(db_path: Path, hermes_session_id: str) -> int | None:
+    """:func:`_hermes_session_max_message_id`, retrying a transient read error.
+
+    A locked or briefly unreadable store must not read as a missing session: the
+    relaunch would then start fresh and lose the fork's native history for good.
+
+    :raises OmnigentError: When the store stays unreadable through every attempt.
+    """
+    import sqlite3
+
+    for attempt in range(1, _HERMES_STATE_READ_ATTEMPTS + 1):
+        try:
+            return _hermes_session_max_message_id(db_path, hermes_session_id)
+        except (OSError, sqlite3.Error) as exc:
+            if attempt == _HERMES_STATE_READ_ATTEMPTS:
+                raise OmnigentError(
+                    f"Could not read Hermes session {hermes_session_id!r} from its state store "
+                    f"({type(exc).__name__}); refusing to relaunch it as a fresh session.",
+                    category=ErrorCategory.RUNNER,
+                    impact=ErrorImpact.BLOCKING,
+                    phase=ErrorPhase.HARNESS_SETUP,
+                ) from exc
+            time.sleep(_HERMES_STATE_READ_BACKOFF_S * attempt)
+    raise AssertionError("unreachable: the final attempt raises")
+
+
+def _hermes_resume_forward_state(
+    prior: _HermesForwardState,
+    hermes_session_id: str,
+    max_message_id: int,
+    launch_epoch_s: float,
+) -> _HermesForwardState:
+    """Forwarder cursor for a relaunch that resumes *hermes_session_id*.
+
+    A prior cursor that tailed the same session is kept, so rows written after the
+    last mirrored one are still mirrored. Otherwise the cursor starts past the
+    session's existing rows, which Omnigent already has from the fork.
+    """
+    from omnigent.harnesses.hermes_native.forwarder import _ForwardState
+
+    same_session = prior.hermes_session_id == hermes_session_id
+    return _ForwardState(
+        hermes_session_id=hermes_session_id,
+        last_id=prior.last_id if same_session else max_message_id,
+        partial_row_id=prior.partial_row_id if same_session else 0,
+        partial_row_items=prior.partial_row_items if same_session else 0,
+        launch_epoch_s=launch_epoch_s,
+    )
+
+
+async def _verify_fork_provenance(
+    server_client: httpx.AsyncClient | None,
+    *,
+    session_id: str,
+    fork_source_id: str | None,
+    fork_source_external_id: str | None,
+) -> tuple[bool, str | None]:
+    """Confirm with the server that *fork_source_id* owns *fork_source_external_id*.
+
+    Returns ``(ok, source_workspace)``. Fails closed: without a server client, a source
+    id, or a matching server-side source, callers must not clone local state. Transient
+    server failures are retried; a source still bound to the id its import supplied
+    is refused because that ``external_session_id`` is client-written.
+
+    :raises OmnigentError: When transient failures outlast the retries. That is not a
+        refusal: launching without the clone would record a fresh native session, after
+        which no later launch clones the inherited history.
+    """
+    from omnigent.session_import.models import IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY
+
+    def _refuse(reason: str) -> tuple[bool, str | None]:
+        _logger.warning(
+            "Refusing native fork clone for session=%s: %s",
+            session_id,
+            reason,
+            extra={"session_id": session_id},
+        )
+        return False, None
+
+    if server_client is None:
+        return _refuse("no server client to verify fork source")
+    if not fork_source_id or not fork_source_external_id:
+        return _refuse("missing fork source id or external session id")
+    resp: httpx.Response | None = None
+    transient_failure: str | None = None
+    for attempt in range(1, _LAUNCH_CONFIG_FETCH_ATTEMPTS + 1):
+        if attempt > 1:
+            await asyncio.sleep(
+                min(
+                    _LAUNCH_CONFIG_FETCH_BACKOFF_BASE_S * (2 ** (attempt - 2)),
+                    _LAUNCH_CONFIG_FETCH_BACKOFF_CAP_S,
+                )
+            )
+        try:
+            resp = await server_client.get(
+                f"/v1/sessions/{urllib.parse.quote(fork_source_id, safe='')}",
+                params=_SESSION_METADATA_PARAMS,
+                timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
+            )
+        except httpx.HTTPError as exc:
+            transient_failure = type(exc).__name__
+            continue
+        if resp.status_code == 429 or resp.status_code in _LAUNCH_CONFIG_RETRYABLE_STATUS:
+            transient_failure = f"HTTP {resp.status_code}"
+            continue
+        transient_failure = None
+        break
+    if transient_failure is not None or resp is None:
+        raise OmnigentError(
+            f"Could not verify fork source {fork_source_id!r} for {session_id!r}: "
+            f"{transient_failure}.",
+            category=ErrorCategory.SERVER,
+            impact=ErrorImpact.BLOCKING,
+            phase=ErrorPhase.HARNESS_SETUP,
+        )
+    if resp.status_code != 200:
+        return _refuse(f"source {fork_source_id} returned HTTP {resp.status_code}")
+    try:
+        payload = resp.json()
+    except ValueError:
+        return _refuse("source payload is not JSON")
+    if not isinstance(payload, dict):
+        return _refuse("source payload is not an object")
+    if payload.get("external_session_id") != fork_source_external_id:
+        return _refuse(f"source {fork_source_id} external_session_id mismatch")
+    labels = payload.get("labels")
+    # An import through /v1/imports binds the client's own id (recorded in
+    # IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY), and the binding is write-once, so
+    # it never changes. An import without that label was bound later by its
+    # first native launch, as any other session is.
+    if isinstance(labels, dict) and IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY in labels:
+        return _refuse(f"source {fork_source_id} is bound to a client-written import id")
+    raw_ws = payload.get("workspace")
+    source_workspace = raw_ws if isinstance(raw_ws, str) and raw_ws else None
+    return True, source_workspace
+
+
 def _prepare_opencode_native_fork(
     launch_config: _OpenCodeNativeLaunchConfig,
     *,
@@ -2339,9 +2547,23 @@ async def _auto_create_opencode_terminal(
     # A forked clone copies the source conversation's DB before its own server
     # opens it, so the source session can be forked natively.
     # The snapshot copies a whole SQLite DB, so it runs off the event loop.
+    _opencode_fork_verified = False
+    if (
+        not fresh
+        and launch_config.external_session_id is None
+        and launch_config.fork_carry_history
+        and launch_config.fork_source_id
+        and launch_config.fork_source_external_id
+    ):
+        _opencode_fork_verified, _ = await _verify_fork_provenance(
+            server_client,
+            session_id=session_id,
+            fork_source_id=launch_config.fork_source_id,
+            fork_source_external_id=launch_config.fork_source_external_id,
+        )
     fork_source_session_id = (
         None
-        if fresh
+        if fresh or not _opencode_fork_verified
         else await asyncio.to_thread(
             _prepare_opencode_native_fork,
             launch_config,
@@ -4355,10 +4577,15 @@ async def _auto_create_hermes_terminal(
         write_policy_hook_config,
         write_tmux_target,
     )
+    from omnigent.harnesses.hermes_native.forwarder import (
+        _read_state as _read_hermes_forward_state,
+    )
     from omnigent.harnesses.hermes_native.forwarder import clear_hermes_bridge_state
     from omnigent.harnesses.hermes_native.status import clear_hermes_status_state
 
     bridge_dir = bridge_dir_for_session_id(session_id)
+    # Kept for a fork relaunch below, which resumes the session this cursor tailed.
+    _prior_hermes_forward_state = _read_hermes_forward_state(bridge_dir)
     clear_hermes_bridge_state(bridge_dir)
     # Likewise drop the idle poster state so a stale posted-count from a prior
     # terminal can't make the new forwarder skip (or re-fire) the
@@ -4392,9 +4619,22 @@ async def _auto_create_hermes_terminal(
     # HERMES_HOME env var.
     _hermes_home_path = read_hermes_home(bridge_dir)
     # Fork with history: clone the source Hermes session's state.db into the
-    # new session's HERMES_HOME so the TUI loads the prior conversation context
-    # under a fresh session id (true fork, not a shared --resume).
-    if launch_config.fork_carry_history and launch_config.fork_source_external_id:
+    # new session's HERMES_HOME once while external_session_id is unset and
+    # the server has confirmed the fork source.
+    if (
+        launch_config.external_session_id is None
+        and launch_config.fork_carry_history
+        and launch_config.fork_source_external_id
+    ):
+        _hermes_fork_ok, _ = await _verify_fork_provenance(
+            server_client,
+            session_id=session_id,
+            fork_source_id=launch_config.fork_source_id,
+            fork_source_external_id=launch_config.fork_source_external_id,
+        )
+    else:
+        _hermes_fork_ok = False
+    if _hermes_fork_ok and launch_config.fork_source_external_id:
         from omnigent.harnesses.hermes_native.bridge import (
             clone_hermes_session,
             mint_hermes_session_id,
@@ -4408,54 +4648,95 @@ async def _auto_create_hermes_terminal(
         )
         _source_hermes_home = read_hermes_home(_source_bridge) if _source_bridge else None
         _source_db = _source_hermes_home / "state.db" if _source_hermes_home else None
-        if _source_db is not None and _source_db.is_file():
+        _target_db = _hermes_home_path / "state.db" if _hermes_home_path else None
+        # No external id is persisted yet, so any state.db here is an earlier
+        # attempt that may be partial or unpersisted. clone_hermes_session replaces
+        # it, so a retry re-clones and re-seeds the cursor instead of duplicating.
+        if _source_db is not None and _source_db.is_file() and _target_db is not None:
             _target_session_id = mint_hermes_session_id()
-            _target_db = _hermes_home_path / "state.db" if _hermes_home_path else None
-            if _target_db is not None:
-                try:
-                    _clone_max_id = await asyncio.to_thread(
-                        clone_hermes_session,
-                        _source_db,
-                        _target_db,
-                        launch_config.fork_source_external_id,
-                        _target_session_id,
-                        workspace=workspace,
+            try:
+                _clone_max_id = await asyncio.to_thread(
+                    clone_hermes_session,
+                    _source_db,
+                    _target_db,
+                    launch_config.fork_source_external_id,
+                    _target_session_id,
+                    workspace=workspace,
+                )
+                hermes_args.extend(["--resume", _target_session_id])
+                # Pre-seed the forwarder cursor past cloned messages so
+                # the forwarder only mirrors NEW messages (Omnigent already
+                # has the cloned ones from the fork item copy).
+                if _clone_max_id > 0:
+                    from omnigent.harnesses.hermes_native.forwarder import (
+                        _ForwardState,
+                        _write_state,
                     )
-                    hermes_args.extend(["--resume", _target_session_id])
-                    # Pre-seed the forwarder cursor past cloned messages so
-                    # the forwarder only mirrors NEW messages (Omnigent already
-                    # has the cloned ones from the fork item copy).
-                    if _clone_max_id > 0:
-                        from omnigent.harnesses.hermes_native.forwarder import (
-                            _ForwardState,
-                            _write_state,
-                        )
 
-                        _write_state(
-                            bridge_dir,
-                            _ForwardState(
-                                hermes_session_id=_target_session_id,
-                                last_id=_clone_max_id,
-                                launch_epoch_s=launch_epoch_s,
-                            ),
-                        )
-                    _logger.info(
-                        "Cloned hermes session %s -> %s for fork; session=%s",
-                        launch_config.fork_source_external_id,
-                        _target_session_id,
-                        session_id,
-                        extra={"session_id": session_id},
+                    _write_state(
+                        bridge_dir,
+                        _ForwardState(
+                            hermes_session_id=_target_session_id,
+                            last_id=_clone_max_id,
+                            launch_epoch_s=launch_epoch_s,
+                        ),
                     )
-                except Exception:
-                    _logger.warning(
-                        "Failed to clone hermes session for fork; launching fresh; session=%s",
-                        session_id,
-                        exc_info=True,
-                        extra={"session_id": session_id},
-                    )
-                    # Remove broken state.db so Hermes starts fresh.
-                    if _target_db.exists():
-                        _target_db.unlink()
+                _logger.info(
+                    "Cloned hermes session %s -> %s for fork; session=%s",
+                    launch_config.fork_source_external_id,
+                    _target_session_id,
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+            except Exception:
+                _logger.warning(
+                    "Failed to clone hermes session for fork; launching fresh; session=%s",
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+                # Remove broken state.db so Hermes starts fresh.
+                if _target_db.exists():
+                    _target_db.unlink()
+    elif (
+        launch_config.external_session_id
+        and launch_config.fork_carry_history
+        and launch_config.fork_source_external_id
+    ):
+        # A fork relaunch resumes the clone still in this HERMES_HOME, if any, and
+        # seeds the cursor with its id: discovery skips a session started earlier.
+        _resume_db = _hermes_home_path / "state.db" if _hermes_home_path else None
+        # An unreadable store raises here rather than reading as "missing", so a
+        # transient SQLite error cannot relaunch the fork as a fresh session.
+        _resume_max_id = (
+            await asyncio.to_thread(
+                _read_hermes_session_max_message_id,
+                _resume_db,
+                launch_config.external_session_id,
+            )
+            if _resume_db is not None and _resume_db.is_file()
+            else None
+        )
+        if _resume_max_id is not None:
+            from omnigent.harnesses.hermes_native.forwarder import _write_state
+
+            hermes_args.extend(["--resume", launch_config.external_session_id])
+            _write_state(
+                bridge_dir,
+                _hermes_resume_forward_state(
+                    _prior_hermes_forward_state,
+                    launch_config.external_session_id,
+                    _resume_max_id,
+                    launch_epoch_s,
+                ),
+            )
+        else:
+            _logger.warning(
+                "Hermes fork session %s is not in this HERMES_HOME; launching fresh; session=%s",
+                launch_config.external_session_id,
+                session_id,
+                extra={"session_id": session_id},
+            )
     # If a per-session HERMES_HOME was written (policy hook), pass it via env
     # so the TUI picks up the hook config alongside its own approval prompt.
     _hermes_terminal_env: dict[str, str] = {}
@@ -6458,6 +6739,20 @@ async def _auto_create_codex_terminal(
     fork_rebuild_required = False
     if (
         launch_config.external_session_id is None
+        and launch_config.fork_source_external_id is not None
+        and launch_config.fork_source_id is not None
+    ):
+        _codex_fork_ok, _ = await _verify_fork_provenance(
+            server_client,
+            session_id=session_id,
+            fork_source_id=launch_config.fork_source_id,
+            fork_source_external_id=launch_config.fork_source_external_id,
+        )
+    else:
+        _codex_fork_ok = False
+    if (
+        _codex_fork_ok
+        and launch_config.external_session_id is None
         and launch_config.fork_source_external_id is not None
         and launch_config.fork_source_id is not None
     ):
@@ -10371,6 +10666,7 @@ class _ClaudeSessionLaunchMetadata:
     #: The owner's remembered approval-skipping or auto-accept choice, which gates relaunch.
     owner_permission_mode: str | None = None
     external_session_id: str | None = None
+    fork_source_id: str | None = None
     fork_source_external_id: str | None = None
     fork_carry_history: bool = False
     #: The session's own recorded cost, which a cold resume restores into Claude.
@@ -10409,10 +10705,12 @@ def _claude_launch_metadata_from_envelope(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+        FORK_SOURCE_LABEL_KEY,
         SIDE_CHAT_LABEL_KEY,
     )
 
     snapshot = session_init.snapshot
+    fork_source_id = snapshot.labels.get(FORK_SOURCE_LABEL_KEY)
     fork_source = snapshot.labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY)
     routing_class = routing_class_from_snapshot(
         cost_control_mode=snapshot.cost_control_mode_override,
@@ -10428,6 +10726,9 @@ def _claude_launch_metadata_from_envelope(
         terminal_launch_args=_factory_launch_args(snapshot.model_dump(), "claude-native"),
         owner_permission_mode=snapshot.labels.get("omnigent.claude_native.launch_permission_mode"),
         external_session_id=snapshot.external_session_id,
+        fork_source_id=(
+            fork_source_id if isinstance(fork_source_id, str) and fork_source_id else None
+        ),
         fork_source_external_id=(
             fork_source if isinstance(fork_source, str) and fork_source else None
         ),
@@ -10449,6 +10750,7 @@ async def _load_legacy_claude_launch_metadata(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+        FORK_SOURCE_LABEL_KEY,
         SIDE_CHAT_LABEL_KEY,
     )
 
@@ -10474,6 +10776,7 @@ async def _load_legacy_claude_launch_metadata(
     external_session_id = snapshot.get("external_session_id")
     labels = snapshot.get("labels")
     labels = labels if isinstance(labels, dict) else {}
+    fork_source_id = labels.get(FORK_SOURCE_LABEL_KEY)
     fork_source = labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY)
     cost_control_mode = snapshot.get("cost_control_mode_override")
     harness_override = snapshot.get("harness_override")
@@ -10501,6 +10804,9 @@ async def _load_legacy_claude_launch_metadata(
             external_session_id
             if isinstance(external_session_id, str) and external_session_id
             else None
+        ),
+        fork_source_id=(
+            fork_source_id if isinstance(fork_source_id, str) and fork_source_id else None
         ),
         fork_source_external_id=(
             fork_source if isinstance(fork_source, str) and fork_source else None
@@ -10883,6 +11189,7 @@ async def _auto_create_claude_terminal(
             ),
         )
     session_external_id = launch_metadata.external_session_id
+    fork_source_id = launch_metadata.fork_source_id
     fork_source_external_id = launch_metadata.fork_source_external_id
     fork_carry_history = launch_metadata.fork_carry_history
 
@@ -10950,41 +11257,49 @@ async def _auto_create_claude_terminal(
                 exc_info=True,
             )
     elif session_external_id is None and fork_source_external_id is not None:
-        # Forked clone with no native session yet: clone the SOURCE's
-        # local Claude transcript into the clone's OWN project dir under a
-        # uuid we assign — rewriting per-record sessionId/cwd — then launch
-        # plain ``--resume <our_uuid>``. Writing the file ourselves before
-        # launch means the forwarder's ``start_at_end`` seeks past the
-        # copied prefix (no double-render), and placing it in the clone's
-        # own project dir means cwd-scoped ``--resume`` finds it in any
-        # dir/worktree. Only viable when the source transcript exists on
-        # THIS host; otherwise the stored-item fallback below rebuilds it.
-        # See designs/FORK_SESSION_UX.md.
+        # Forked clone with no native session yet: confirm the fork source with the
+        # server before cloning its Claude transcript from its workspace project dir.
         from omnigent.harnesses.claude_native.main import (
             _clone_claude_transcript,
             _SideChatCloneBoundary,
         )
 
+        _claude_fork_ok, _claude_source_ws = await _verify_fork_provenance(
+            server_client,
+            session_id=session_id,
+            fork_source_id=fork_source_id,
+            fork_source_external_id=fork_source_external_id,
+        )
         our_uuid = str(uuid.uuid4())
         _clone_workspace = Path(workspace).resolve()
         try:
-            _cloned = _clone_claude_transcript(
-                source_external_session_id=fork_source_external_id,
-                target_external_session_id=our_uuid,
-                clone_workspace=_clone_workspace,
-                # The clone carries the boundary record itself, written before
-                # the file is published. When it cannot be placed the clone is
-                # not written, so the item-history rebuild below takes over and
-                # inherited history is never resumed unfenced.
-                side_chat_boundary=(
-                    _SideChatCloneBoundary(
-                        omnigent_session_id=session_id,
-                        text=reference_boundary,
-                        bridge_dir=bridge_dir,
-                    )
-                    if reference_boundary
-                    else None
-                ),
+            _claude_source_dir = (
+                _claude_fork_source_workspace(_claude_source_ws, fork_source_external_id)
+                if _claude_fork_ok
+                else None
+            )
+            _cloned = (
+                _clone_claude_transcript(
+                    source_external_session_id=fork_source_external_id,
+                    target_external_session_id=our_uuid,
+                    clone_workspace=_clone_workspace,
+                    source_workspace=_claude_source_dir,
+                    # The clone carries the boundary record itself, written before
+                    # the file is published. When it cannot be placed the clone is
+                    # not written, so the item-history rebuild below takes over and
+                    # inherited history is never resumed unfenced.
+                    side_chat_boundary=(
+                        _SideChatCloneBoundary(
+                            omnigent_session_id=session_id,
+                            text=reference_boundary,
+                            bridge_dir=bridge_dir,
+                        )
+                        if reference_boundary
+                        else None
+                    ),
+                )
+                if _claude_source_dir is not None
+                else None
             )
         except Exception:  # best-effort; fall back to stored items
             _cloned = None

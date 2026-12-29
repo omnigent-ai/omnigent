@@ -12751,6 +12751,7 @@ def _reject_server_reserved_label_seed(
     labels: dict[str, str] | None,
     *,
     at_creation: bool = False,
+    seeds_initial_items: bool = False,
 ) -> None:
     """
     Reject a client-supplied label map that touches server-internal keys.
@@ -12763,6 +12764,8 @@ def _reject_server_reserved_label_seed(
     :param at_creation: Whether a session is being created, when a continuation
         may carry its predecessor's browser-tool label and copied startup, loop and
         lifecycle attribution labels are discarded.
+    :param seeds_initial_items: Whether the create seeds ``initial_items``, the
+        only create on which ``omnigent.fork.carry_history`` is kept.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
@@ -13010,6 +13013,21 @@ def _reject_server_reserved_label_seed(
             f"{MANAGED_SANDBOX_LABEL_NAMESPACE}* namespace and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
+    fork_label_keys = [
+        key for key in labels if key == "omnigent.fork" or key.startswith("omnigent.fork.")
+    ]
+    if fork_label_keys and not at_creation:
+        raise OmnigentError(
+            "Fork provenance labels (omnigent.fork.*) are server-owned",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # Native /clear and `omnigent session import` send a fork's labels on create,
+    # so drop them there instead of rejecting. carry_history stays only when the
+    # create seeds initial_items, which rebuilds from the session's own items.
+    for key in fork_label_keys:
+        if key == "omnigent.fork.carry_history" and seeds_initial_items:
+            continue
+        del labels[key]
     # The codex side-chat child's thread id is what the follow-up path drives
     # ``turn/start`` on (via the parent's bridge). It is written by the server at
     # sub-agent registration; a client seed would let a caller repoint a child at

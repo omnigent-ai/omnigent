@@ -4421,6 +4421,10 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
 
     session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
     source_uuid = "11111111-1111-1111-1111-111111111111"
+    # The runner verifies the fork source with the server before cloning, and looks the
+    # transcript up only in the source workspace's project dir.
+    source_id = "0123456789abcdef0123456789abcdef"
+    source_workspace = (tmp_path / "old-workspace").resolve()
     workspace = tmp_path / "chosen-workspace"
     workspace.mkdir()
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
@@ -4438,7 +4442,9 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
         "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", forwarder
     )
 
-    source_path = tmp_path / "projects" / "old-workspace" / f"{source_uuid}.jsonl"
+    source_path = (
+        claude_native._claude_project_dir_for_cwd(source_workspace) / f"{source_uuid}.jsonl"
+    )
     source_text = json.dumps(
         {
             "type": "user",
@@ -4479,6 +4485,11 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
             if external_id:
                 patched_ids.append(external_id)
             return httpx.Response(200, json={})
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{source_id}":
+            return httpx.Response(
+                200,
+                json={"external_session_id": source_uuid, "workspace": str(source_workspace)},
+            )
         assert request.url.path == f"/v1/sessions/{session_id}/items"
         history_requests.append(request.url.path)
         if history_unavailable:
@@ -4486,6 +4497,7 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
         return httpx.Response(200, json={"data": history_items, "has_more": False})
 
     labels = {
+        "omnigent.fork.source_id": source_id,
         "omnigent.fork.source_external_session_id": source_uuid,
         "omnigent.fork.carry_history": "1",
     }
