@@ -76,6 +76,7 @@ from omnigent.spaces.documents import (
     Conflict,
     CorruptData,
     Document,
+    DocumentPage,
     ImmutableDocumentStore,
     InvalidInput,
     NotFound,
@@ -1766,7 +1767,8 @@ class SpaceService:
         shared = set(revision["collections"]) - set(revision.get("collection_scopes", {}))
         records = self._records_of(space, shared) if include_data else []
         # A copy of a space made from a template comes from that template too.
-        return self._create_copy(name, revision, records, self._source_of(space))
+        source = self._source_of(space, copying=True)
+        return self._create_copy(name, revision, records, source)
 
     def _create_copy(
         self,
@@ -1827,18 +1829,23 @@ class SpaceService:
             # Discoverable before it is published: a read meanwhile may have cached it half made.
             self._made(copied.id)
 
-    def _source_of(self, space: Space) -> dict | None:
+    def _source_of(self, space: Space, *, copying: bool = False) -> dict | None:
         """The template a space was made from, as recorded when it was made, or ``None``.
 
         Spaces made before the name and publisher were recorded have only the template and
         revision IDs; those fields read as ``None``.
+
+        :param copying: Raise when the origin can't be read right now, since a copy made
+            without it would never get it back. A damaged one is ``None`` either way.
         """
         try:
             document = self._state(space).get("template", "source")
         except NotFound:
             return None
-        except (StoreError, OSError):
-            # The origin is extra: a space still opens and copies without it.
+        except (StoreError, OSError) as exc:
+            if copying and not isinstance(exc, CorruptData):
+                raise
+            # The origin is extra: a space opens without it, and copies without a damaged one.
             _log.warning("could not read a space's template origin", exc_info=True)
             return None
         value = document.value if document is not None else None
@@ -3588,18 +3595,22 @@ class SpaceService:
         # Viewer records are in the viewer's own files.
         with self._writing_own_files() if viewer_write else contextlib.nullcontext():
             result = self._rpc(space, permissions, revision, publication, method, params)
-        if not for_agent:
-            return self._for_space_code(space, result)
-        answer = self._for_space_code(space, self._with_authors(result))
-        # The store filled the page before it had authors. Where they make it too long, read
-        # fewer records from the same cursor, so the next cursor follows the last one returned.
-        while method == "data.v1.list" and len(answer["items"]) > 1:
-            fits = _items_within(answer, _AGENT_PAGE_BYTES)
-            if fits == len(answer["items"]):
-                break
-            smaller = {**params, "limit": max(fits, 1)}
-            result = self._rpc(space, permissions, revision, publication, method, smaller)
-            answer = self._for_space_code(space, self._with_authors(result))
+        if isinstance(result, DocumentPage):
+            if for_agent:
+                return self._agent_page(space, result)
+            result = result.to_dict()
+        elif for_agent:
+            result = self._with_authors(result)
+        return self._for_space_code(space, result)
+
+    def _agent_page(self, space: Space, page: DocumentPage) -> dict:
+        """*page* with each record's authors. The store filled it before it had them, so where
+        they make it too long it ends early, and its cursor continues after its last record."""
+        answer = self._for_space_code(space, self._with_authors(page.to_dict()))
+        fits = max(_items_within(answer, _AGENT_PAGE_BYTES), 1)
+        if fits < len(answer["items"]):
+            answer["items"] = answer["items"][:fits]
+            answer["next_cursor"] = page.cursor_after(fits)
         return answer
 
     def _committed_hook(
@@ -3774,7 +3785,7 @@ class SpaceService:
             # ledger keep the one-at-a-time read.
             return store.list(
                 collection, params.get("limit", 100), params.get("cursor"), bulk=True
-            ).to_dict()
+            )
         record_id = params.get("id")
         if method == "data.v1.create" and record_id is None:
             # Stable across retries of one logical operation, unlike a fresh record ID.

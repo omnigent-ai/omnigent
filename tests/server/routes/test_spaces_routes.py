@@ -41,7 +41,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-from omnigent.stores.space_store.local import LocalSpaceStore
+from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
 from omnigent.telemetry.anon import anon_user_id
 from omnigent.telemetry.installation_id import get_installation_id
 from omnigent.util.uuid import normalize_uuid
@@ -702,10 +702,11 @@ async def test_an_agent_writes_only_from_a_private_session(
 
 
 async def test_an_agent_pages_through_every_record_with_its_authors(
-    client: httpx.AsyncClient, stores: SimpleNamespace
+    client: httpx.AsyncClient, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Who wrote each record lengthens a page that was already full; it still fits the answer
-    limit, and the next page starts after the last record returned."""
+    limit without reading the records again, and the next page starts after the last record
+    returned. A browser's page names no one."""
     space = await _published(client)
     base = f"/v1/spaces/{space['id']}"
     granted = await client.put(
@@ -731,12 +732,32 @@ async def test_an_agent_pages_through_every_record_with_its_authors(
     agent = _as(
         ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
     )
+    reads: list[str] = []
+    real = LocalSpaceFiles.read_json_raw
+
+    def counting(self: LocalSpaceFiles, path: str) -> tuple[dict, bytes]:
+        reads.append(path)
+        return real(self, path)
+
+    monkeypatch.setattr(LocalSpaceFiles, "read_json_raw", counting)
+    browser = await client.post(
+        f"{base}/rpc", json=_rpc(space, "list", limit=200), headers=_as(ALICE)
+    )
+    full = browser.json()["result"]
+    assert "authors_note" not in full and all("authors" not in item for item in full["items"])
+    record_reads = sorted(path for path in reads if "record-" in path)
+    assert record_reads
+
     read: list[dict] = []
     cursor: str | None = None
     while True:
+        reads.clear()
         page = await client.post(
             f"{base}/rpc", json=_rpc(space, "list", limit=200, cursor=cursor), headers=agent
         )
+        if cursor is None:
+            assert len(page.json()["result"]["items"]) < len(full["items"])
+            assert sorted(path for path in reads if "record-" in path) == record_reads
         assert page.status_code == 200, page.text
         read += page.json()["result"]["items"]
         cursor = page.json()["result"]["next_cursor"]

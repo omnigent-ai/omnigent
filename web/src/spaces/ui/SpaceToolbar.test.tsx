@@ -170,6 +170,21 @@ describe("Share and the ⋯ menu", () => {
     expect(within(details).getByText("Course planner, published by Ada")).toBeInTheDocument();
     unmount();
 
+    // A space made before the template's name was recorded has only its IDs, which aren't shown.
+    const old = spaceFixture({ id: "old", name: "Old course" });
+    transport.fetch.mockImplementation(async () =>
+      Response.json({ ...old, origin: { template_id: "t1", revision_id: "r1" } }),
+    );
+    const legacy = renderWithSpaces(
+      <SpaceActions space={old} onDeleted={vi.fn()} shareInMenu={false} />,
+    );
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(await within(details).findByText("A template")).toBeInTheDocument();
+    expect(details).not.toHaveTextContent("t1");
+    legacy.unmount();
+
     // A space already read, and made from nothing, asks for nothing more and has no row.
     transport.fetch.mockClear();
     const plain = spaceFixture({ id: "plain", name: "Board", origin: null });

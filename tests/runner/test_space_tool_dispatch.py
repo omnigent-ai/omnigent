@@ -276,6 +276,9 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
     )
     drafts = await _call(server, "sys_space_comment_list", space_id=space_id, status="draft")
     assert [item["id"] for item in drafts["items"]] == [comment.json()["id"]]
+    assert drafts["items"][0]["author"] == {"you": True} and drafts["authors_note"]
+    in_browser = (await server.get(f"/v1/spaces/{space_id}/comments")).json()
+    assert "authors_note" not in in_browser and "author" not in in_browser["items"][0]
     await _call(server, "sys_space_rename", space_id=space_id, name="Launch board")
     addressed = await _call(
         server,

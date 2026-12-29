@@ -15,6 +15,7 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
 )
+from omnigent.stores.space_store.local import LocalSpaceFiles
 from tests._helpers.file_access import posix_path
 from tests.spaces.conftest import ON_PRODUCTION_HANDLES, READ, Fixture, person
 
@@ -1093,3 +1094,29 @@ def test_an_unreadable_origin_never_stops_a_space_opening_or_being_copied(
     assert user.describe(made["id"])["origin"] is None
     copy = user.copy(made["id"], {})
     assert user.get(copy["id"])["origin"] is None
+
+
+def test_a_copy_waits_for_an_origin_that_cannot_be_read_right_now(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A copy made without its origin would never get it back, so a passing storage failure
+    fails the copy; the space itself still opens."""
+    app = publish_template(spaces)
+    user = spaces.service(2)
+    made = user.use_template(app["template_id"], {})
+    before = [item["id"] for item in user.list_owned()["items"]]
+    real = LocalSpaceFiles.read_json_raw
+
+    def failing(self: LocalSpaceFiles, path: str) -> tuple[dict, bytes]:
+        if "template/source" in path:
+            raise OSError("storage is briefly unavailable")
+        return real(self, path)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(LocalSpaceFiles, "read_json_raw", failing)
+        assert user.get(made["id"])["origin"] is None
+        with pytest.raises(OSError, match="briefly unavailable"):
+            user.copy(made["id"], {})
+    assert [item["id"] for item in user.list_owned()["items"]] == before
+    copy = user.copy(made["id"], {})
+    assert user.get(copy["id"])["origin"]["template_id"] == app["template_id"]
