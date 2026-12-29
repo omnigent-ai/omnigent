@@ -92,7 +92,7 @@ async def test_sub_agent_rebinds_to_relaunched_root_runner(
     assert saved.host_id is None
 
 
-async def test_root_relaunch_reads_only_the_labels_it_uses(
+async def test_root_relaunch_reads_the_root_once_with_only_the_labels_it_uses(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
@@ -136,11 +136,14 @@ async def test_root_relaunch_reads_only_the_labels_it_uses(
     assert [conv.id for conv in relaunched] == [root.id]
     # The wake still gets the labels it routes by.
     assert relaunched[0].labels == {REQUESTED_HOST_ID_LABEL_KEY: _HOST_ID}
-    label_reads = [
+    selects = [
         " ".join(sql.lower().split()).replace('"', "").replace("`", "")
         for sql in statements
-        if sql.lstrip().upper().startswith("SELECT") and "conversation_labels" in sql.lower()
+        if sql.lstrip().upper().startswith("SELECT")
     ]
+    # One root read serves the heal's probes, the relaunch checks and the owner walk.
+    assert sum(sql.startswith("select conversations.") for sql in selects) == 1
+    label_reads = [sql for sql in selects if "conversation_labels" in sql]
     assert label_reads
     for sql in label_reads:
         assert "conversation_labels.key in (" in sql, sql

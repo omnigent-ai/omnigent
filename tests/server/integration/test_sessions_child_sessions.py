@@ -2853,6 +2853,20 @@ async def test_subagent_wakes_root_runner_when_no_ancestor_runner_is_live(
     async def _live_after_relaunch(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient | None:
         return fake_runner if relaunched else None
 
+    child_reads_after_relaunch: list[tuple[str, ...] | None] = []
+    read_conversation = SqlAlchemyConversationStore.get_conversation
+
+    def _recording_read(
+        store: SqlAlchemyConversationStore,
+        conversation_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> Conversation | None:
+        if relaunched and conversation_id == child["id"]:
+            child_reads_after_relaunch.append(label_keys)
+        return read_conversation(store, conversation_id, label_keys=label_keys)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", _recording_read)
     ensure = AsyncMock(side_effect=_ensure)
     monkeypatch.setattr(routes_events_module, "ensure_runner_connected", ensure)
     monkeypatch.setattr(routes_events_module, "_get_runner_client", _live_after_relaunch)
@@ -2878,6 +2892,9 @@ async def test_subagent_wakes_root_runner_when_no_ancestor_runner_is_live(
     woken = [call.kwargs["session_id"] for call in ensure.await_args_list]
     root_id = child["parent_session_id"]
     assert woken == ([root_id] if event_type == "message" else [child["id"], root_id])
+    if event_type == "retry_session":
+        # Retry refreshes only the rebound runner and keeps the labels it already read.
+        assert child_reads_after_relaunch[:1] == [()]
 
 
 @pytest.mark.parametrize("event_type", ["message", "retry_session"])

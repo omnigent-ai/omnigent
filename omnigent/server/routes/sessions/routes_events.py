@@ -12,7 +12,7 @@ import secrets
 import time
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Never, cast, get_args
 
 import httpx
@@ -1049,21 +1049,34 @@ async def _reattach_subagent_runner(
     from omnigent.server.child_session_recovery import _restorable
 
     tunnel_registry = getattr(app_state, "tunnel_registry", None)
-    client = await _heal_subagent_runner_binding_via_parent(
-        conv, runner_router, tunnel_registry, conversation_store
-    )
     root_id = conv.root_conversation_id
     if (
-        client is not None
-        or conv.host_id is not None
+        conv.host_id is not None
         or not root_id
         or root_id == conv.id
         or _side_chat_source_id(conv) is not None
     ):
-        return client
-    root = await asyncio.to_thread(
-        conversation_store.get_conversation, root_id, label_keys=_ROOT_RELAUNCH_LABEL_KEYS
+        return await _heal_subagent_runner_binding_via_parent(
+            conv, runner_router, tunnel_registry, conversation_store
+        )
+    # The heal reads ancestors with the labels a relaunch needs, so the root is read once.
+    ancestry: dict[str, Conversation | None] = {}
+    client = await _heal_subagent_runner_binding_via_parent(
+        conv,
+        runner_router,
+        tunnel_registry,
+        conversation_store,
+        ancestry=ancestry,
+        label_keys=_ROOT_RELAUNCH_LABEL_KEYS,
     )
+    if client is not None:
+        return client
+    if root_id in ancestry:
+        root = ancestry[root_id]
+    else:
+        root = await asyncio.to_thread(
+            conversation_store.get_conversation, root_id, label_keys=_ROOT_RELAUNCH_LABEL_KEYS
+        )
     if (
         root is None
         or not _restorable(root)
@@ -1076,7 +1089,7 @@ async def _reattach_subagent_runner(
         )
     ):
         return None
-    root_client, _ = await ensure_runner_connected(
+    root_client, root = await ensure_runner_connected(
         session_id=root_id,
         conv=root,
         app_state=app_state,
@@ -1087,8 +1100,9 @@ async def _reattach_subagent_runner(
     )
     if root_client is None:
         return None
+    # The wake returns the root's current binding, which the heal reuses.
     return await _heal_subagent_runner_binding_via_parent(
-        conv, runner_router, tunnel_registry, conversation_store
+        conv, runner_router, tunnel_registry, conversation_store, ancestry={root_id: root}
     )
 
 
@@ -1139,12 +1153,13 @@ async def _recover_retry_session(
                 request=request,
             )
             if runner_client is not None:
+                # The heal changes only the runner binding; the labels read above still hold.
                 refreshed = await asyncio.to_thread(
-                    conversation_store.get_conversation, session_id
+                    conversation_store.get_conversation, session_id, label_keys=()
                 )
                 if refreshed is None:
                     raise _session_not_found()
-                conv = refreshed
+                conv = replace(refreshed, labels=conv.labels)
         if runner_client is None:
             runner_client, conv = await _recover_side_chat_runner_via_source(
                 conv,
