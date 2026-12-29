@@ -588,6 +588,15 @@ it.each([
   );
 });
 
+it.each([
+  [{ session_leave_enabled: true }, true],
+  [{ session_leave_enabled: false }, false],
+  // Leave shows only when the server advertises it.
+  [{ sharing_mode: "on" }, false],
+])("parses session_leave_enabled fail closed for %j", async (body, expected) => {
+  expect((await probe(body)).session_leave_enabled).toBe(expected);
+});
+
 describe("resolveServerInfo user_directory_available", () => {
   // Only an explicit false rules Members out. A server that predates the field
   // omits it, and Members then follows the usual admin and single-user rules.

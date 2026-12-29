@@ -7051,7 +7051,9 @@ export function ConversationMenuItems({
           always-dead row; Leave is the action that row should have offered all
           along, so it reuses the slot, the trash icon, and the destructive
           styling rather than adding a button beneath it. Single-user mode has no
-          sharing, so it keeps the plain owner Delete. */}
+          sharing, so it keeps the plain owner Delete. Leave shows only when the
+          server advertises it; until then, or where grants come from outside the
+          server, the owner-only Delete comes back, greyed with its reason like Archive. */}
       {isOwner || isSingleUser ? (
         <C.Item
           className="mobile-touch-target"
@@ -7062,6 +7064,25 @@ export function ConversationMenuItems({
           <Trash2Icon className="size-3.5" />
           Delete
         </C.Item>
+      ) : info === "loading" || info.session_leave_enabled !== true ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <div>
+              <C.Item
+                className="mobile-touch-target"
+                data-testid="delete-conversation"
+                variant="destructive"
+                disabled
+              >
+                <Trash2Icon className="size-3.5" />
+                Delete
+              </C.Item>
+            </div>
+          </TooltipTrigger>
+          <TooltipContent side="left">
+            Only the session owner can delete this session
+          </TooltipContent>
+        </Tooltip>
       ) : (
         <C.Item
           className="mobile-touch-target"

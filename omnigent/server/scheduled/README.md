@@ -935,7 +935,7 @@ whether new loops are enabled. Cancellation remains available when creation is o
   The wake meets the session's REQUEST-phase input policies first: a deny, or an ASK
   no one can answer, skips that firing (`timer_policy_denied`). A runner that can't
   be reached or declines the wake fails the firing (`launch_failed`), which is not
-  retried.
+  retried, except when the session's host is connected to another replica (below).
 - **Hosts.** The replica that owns a timer's saved route claims its firings. The route
   is the session's host, or `None` (the workspace's default route) when the session's
   host is a managed sandbox that doesn't route by its own ID on a host-sharded
@@ -951,6 +951,17 @@ whether new loops are enabled. Cancellation remains available when creation is o
   sandbox's route, so while the sandbox is live a firing runs on whichever of the two
   routes holds its tunnel; once it is offline the firing wakes it from the workspace
   route.
+  When the session's host is connected to another replica on the firing's own route,
+  the wake is refused before it starts, so a retry never restarts the host, and the
+  firing is recorded `skipped` (`host_on_another_replica`). It comes due again after
+  the deferred-start backoff: a one-shot until 30 minutes past its time, a repeating
+  timer until just before the next tick after the claimed one. Past that it fails. A
+  managed host whose provider reports its sandbox stopped is still woken, and so is any
+  managed host in a deployment that doesn't shard host traffic. A refusal that may have
+  come after the runner took the prompt fails (`host_on_another_replica`) and is never
+  resent, so a wake can't arrive twice. The `timer_host_retries` release feature is on by default;
+  turning it off (`-timer_host_retries`) skips the early refusal and fails such a
+  firing (`launch_failed`) instead.
 - **History.** A timer claims one firing at a time and keeps only its newest run. It
   never stamps `last_run_at`, and a spent one-shot is deleted. The automations list
   (unless `kind=all`) and the Inbox leave timers out, and PATCH, Run now, clone and
