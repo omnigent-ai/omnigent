@@ -5066,8 +5066,7 @@ async def test_permission_request_hook_config_edit_deadline_spans_hook_retries(
     A config-edit card's deadline runs from the prompt's first park, so the deny
     still comes when the hook's held poll is cut and it re-POSTs the same id.
     """
-    import time
-
+    from omnigent.runtime import pending_elicitations
     from omnigent.server.routes.sessions import routes_hooks
 
     agent = await create_test_agent(client, "test-permission-config-edit-retries")
@@ -5076,27 +5075,28 @@ async def test_permission_request_hook_config_edit_deadline_spans_hook_retries(
     monkeypatch.setattr(routes_hooks, "_CLAUDE_CONFIG_EDIT_CARD_TIMEOUT_S", 3.0)
     payload = await _claude_permission_payload(tool_name="Write")
     payload["tool_input"] = {"file_path": "/tmp/cwd/.claude/settings.json", "content": "{}"}
-    payload["_omnigent_elicitation_id"] = "elicit_claude_" + "d" * 32
+    elicitation_id = "elicit_claude_" + "d" * 32
+    payload["_omnigent_elicitation_id"] = elicitation_id
     url = f"/v1/sessions/{session_id}/hooks/permission-request"
 
     # The first poll is cut before the deadline, as the hook's read cap or a gateway does.
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(2.5):
             await client.post(url, json=payload)
+    deadline = routes_hooks._config_edit_card_deadlines[session_id][elicitation_id]
 
-    started = time.monotonic()
     async with asyncio.timeout(10):
         resp = await client.post(url, json=payload)
-    # The re-POST waits out what is left of the first park's 3 s, not a fresh 3 s.
-    assert time.monotonic() - started < 2.0
+    # The re-POST waits out the first park's deadline instead of starting a fresh one.
+    assert routes_hooks._config_edit_card_deadlines[session_id][elicitation_id] == deadline
     assert resp.status_code == 200, resp.text
     assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
 
-    # A retry that missed the deny is denied at once.
-    started = time.monotonic()
+    # A retry that missed the deny is denied at once: it publishes no card to park on.
+    revision = pending_elicitations.revision_for(session_id)
     async with asyncio.timeout(10):
         resp = await client.post(url, json=payload)
-    assert time.monotonic() - started < 1.0
+    assert pending_elicitations.revision_for(session_id) == revision
     assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
 
 

@@ -310,7 +310,9 @@ implements them separately, so a fix for one harness does not reach the others.
   Sessions can add to or override these host defaults. Project config can
   choose the default harness, but commands and arguments come only from user config.
   Codex's `harness.codex-native.app_server` (`command` plus `args`) is a separate,
-  config-file-only wrapper for its session app-servers; unset runs Codex directly.
+  config-file-only wrapper for its session app-servers, its model and account probes,
+  and background titles. Omnigent appends the Codex arguments (`app-server …`, or
+  `exec …` for titles), so the wrapper must pass them through. Unset runs Codex directly.
   Other harnesses keep their credential card only.
 - `skill-contents`: open plain or plugin skills to read their SKILL.md markdown,
   with loading, truncation, unavailable-host, and older-server states.
@@ -387,8 +389,10 @@ memory off, the same sessions show no memory tools and no note. A session shared
 with someone who can add input refuses the memory tools.
 
 Open **Settings > Manage memory**, or search Settings for "memory" and select
-**Managed memory**. View the saved note. On a backend that supports search, enter
-words to find ranked matches or a leading `/` to filter by path prefix. Other
+**Managed memory**. Notes show as folders built from their paths; open the folders
+on the note's path, which load as they open, and select the note to read it. On a
+backend that supports search, enter words to find a flat list of ranked matches
+or a leading `/` to filter by path prefix. Other
 backends offer path-prefix filtering. Turn off **Use managed memory**. The
 current session can no longer read or write memories, but its chat history stays
 intact. New Claude Code and Codex sessions follow their own memory settings and

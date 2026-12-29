@@ -2419,10 +2419,6 @@ describe("Factory project navigation", () => {
     };
   }
 
-  function memoryRow(path: string) {
-    return within(screen.getByRole("heading", { name: path }).closest("[data-memory-row]")!);
-  }
-
   it("opens Memory for a reader and retries a failed entry as literal text", async () => {
     const reader = serveReaderMemory({ delayEntry: true });
     const { recorded, listReads } = reader;
@@ -2434,9 +2430,10 @@ describe("Factory project navigation", () => {
     expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
     expect(memory).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("heading", { name: "Memory" })).toHaveFocus();
-    await screen.findByRole("heading", { name: "/project/notes" });
-    expect(screen.getByRole("heading", { name: "/identities/reviewer/checkpoint" })).toBeVisible();
-    fireEvent.click(memoryRow("/project/notes").getByRole("button", { name: "View memory" }));
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    expect(screen.getByRole("button", { name: "identities" })).toBeVisible();
+    const notes = screen.getByRole("button", { name: "notes" });
+    fireEvent.click(notes);
     expect(screen.getByRole("heading", { name: "/project/notes" })).toHaveFocus();
     await screen.findByText("Loading memory...");
     await waitFor(() => expect(reader.finishEntry).toBeTypeOf("function"));
@@ -2448,10 +2445,12 @@ describe("Factory project navigation", () => {
     expect(recorded.find(({ path }) => path.startsWith(`${readerMemoryBase}/entry?`))?.path).toBe(
       `${readerMemoryBase}/entry?path=%2Fproject%2Fnotes`,
     );
-    expect(listReads()).toHaveLength(1);
-    const hide = memoryRow("/project/notes").getByRole("button", { name: "View memory" });
-    fireEvent.click(hide);
-    expect(hide).toHaveAttribute("aria-expanded", "false");
+    expect(listReads().map(({ path }) => path)).toEqual([
+      `${readerMemoryBase}/entries?path_prefix=%2F&page_size=50`,
+      `${readerMemoryBase}/entries?path_prefix=%2Fproject&page_size=50`,
+    ]);
+    fireEvent.click(notes);
+    expect(notes).toHaveAttribute("aria-pressed", "false");
     expect(screen.queryByText(literalText)).toBeNull();
     expect(screen.queryByRole("button", { name: "Delete selected memories" })).toBeNull();
     expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
@@ -2463,16 +2462,18 @@ describe("Factory project navigation", () => {
   it("pages a reader's Memory list through failures and retry", async () => {
     const { recorded, listReads } = serveReaderMemory();
     fireEvent.click(await screen.findByRole("tab", { name: "Memory" }));
-    await screen.findByRole("heading", { name: "/project/notes" });
+    await screen.findByRole("button", { name: "identities" });
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     const retry = await screen.findByRole("button", { name: "Retry loading memories" });
     expect(screen.getByRole("alert")).toHaveTextContent("Could not load memories.");
     fireEvent.click(retry);
-    expect(await screen.findByRole("heading", { name: "/project/later" })).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    expect(screen.queryByRole("button", { name: "identities" })).toBeNull();
+    expect(screen.getByRole("button", { name: "later" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
-    expect(await screen.findByRole("heading", { name: "/project/notes" })).toBeVisible();
-    expect(screen.getByRole("heading", { name: "/identities/reviewer/checkpoint" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "identities" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "later" })).toBeNull();
     expect(
       listReads()
         .slice(0, 3)
@@ -2487,41 +2488,36 @@ describe("Factory project navigation", () => {
     ).toEqual([]);
   });
 
-  it("restores a reader's Memory entry across keyboard navigation, reopen and ticket search", async () => {
+  it("returns focus to the rail on Close and Escape, and reopens a reader's Memory entry", async () => {
     const { recorded } = serveReaderMemory();
     const views = within(await screen.findByRole("navigation", { name: "Project views" }));
     const memory = screen.getByRole("tab", { name: "Memory" });
     fireEvent.click(memory);
-    await screen.findByRole("heading", { name: "/project/notes" });
-    const view = memoryRow("/project/notes").getByRole("button", { name: "View memory" });
-    act(() => view.focus());
+    expect(screen.getByRole("dialog", { name: "Memory" })).toBeVisible();
+    expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    act(() => screen.getByRole("button", { name: "notes" }).focus());
     await userEvent.setup().keyboard("{Enter}");
     expect(await screen.findByText(literalText)).toBeVisible();
     expect(screen.getByRole("heading", { name: "/project/notes" })).toHaveFocus();
-    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
-    fireEvent.click(screen.getByRole("button", { name: "Close memory" }));
-    expect(memory).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(memory).toHaveFocus());
     expect(memory).toHaveAttribute("aria-selected", "false");
-    expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Memory" })).toBeNull();
     expect(screen.getByTestId("location").textContent).not.toContain("tool=");
+    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
     fireEvent.click(memory);
     expect(memory).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByText(literalText)).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("heading", { name: "/project/notes" }), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Memory" })).toBeNull();
+    await waitFor(() => expect(memory).toHaveFocus());
     expect(
       recorded.filter(({ method, path }) => path.startsWith(readerMemoryBase) && method !== "GET"),
     ).toEqual([]);
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
-      target: { value: "login redirect" },
-    });
-    advanceTicketSearch();
-    expect(await screen.findByRole("region", { name: "Ticket search results" })).toBeVisible();
-    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
-    expect(screen.getByRole("tabpanel", { name: "Memory" })).toBeVisible();
   });
 
-  it("cancels a stale Memory refresh when another tool opens and restores the selected entry", async () => {
+  it("cancels a stale Memory refresh when Memory closes and restores the selected entry", async () => {
     const memoryBase = `/v1/projects/${PROJECT_ID}/memory`;
     let refreshing = false;
     let finishRefresh: ((reply: Reply) => void) | undefined;
@@ -2545,10 +2541,14 @@ describe("Factory project navigation", () => {
       },
     });
     const client = renderHome(true, "/projects/Payments?tool=memory");
-    await screen.findByRole("heading", { name: "/project/notes" });
-    fireEvent.click(memoryRow("/project/notes").getByRole("button", { name: "View memory" }));
+    const closeMemory = async () => {
+      fireEvent.keyDown(screen.getByRole("heading", { name: "/project/notes" }), { key: "Escape" });
+      await waitFor(() => expect(screen.getByRole("tab", { name: "Memory" })).toHaveFocus());
+    };
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    fireEvent.click(screen.getByRole("button", { name: "notes" }));
     expect(await screen.findByText("Cached memory")).toBeVisible();
-    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    await closeMemory();
     await act(() =>
       client.invalidateQueries({ queryKey: factoryKeys.memory(PROJECT_ID), refetchType: "none" }),
     );
@@ -2559,19 +2559,19 @@ describe("Factory project navigation", () => {
       .mocked(fetch)
       .mock.calls.filter(([input]) => String(input).startsWith(`${memoryBase}/entries?`))
       .at(-1)?.[1]?.signal;
-    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
-    expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
+    await closeMemory();
     await waitFor(() => expect(refreshSignal?.aborted).toBe(true));
     await act(async () => finishRefresh!([200, { entries: [], next_page_token: null }]));
     refreshing = false;
     fireEvent.click(screen.getByRole("tab", { name: "Memory" }));
     expect(await screen.findByText("Cached memory")).toBeVisible();
+    // The root list on each open, the folder once, and the refresh that was cancelled.
     expect(recorded.filter(({ path }) => path.startsWith(`${memoryBase}/entries?`))).toHaveLength(
-      3,
+      4,
     );
   });
 
-  it("opens Memory full-screen from a phone's project menu and closes with Escape", async () => {
+  it("opens Memory as a dialog from a phone's project menu and closes with Escape", async () => {
     viewport.phone = true;
     mockProjectFolderMenu();
     serve({
@@ -2587,16 +2587,17 @@ describe("Factory project navigation", () => {
     await screen.findByTestId("factory-ticket-board");
     openProjectMenu();
     fireEvent.click(await screen.findByRole("menuitem", { name: "Memory" }));
-    const panel = await screen.findByRole("tabpanel", { name: "Memory" });
-    expect(panel).toHaveClass("fixed", "inset-0");
-    expect(within(panel).getByRole("heading", { name: "Memory" })).toHaveFocus();
-    expect(await within(panel).findByText("No memories on this page.")).toBeVisible();
-    expect(screen.getByTestId("factory-ticket-board")).not.toBeVisible();
-    expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
-    fireEvent.keyDown(within(panel).getByRole("heading"), { key: "Escape" });
-    expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus();
+    const dialog = await screen.findByRole("dialog", { name: "Memory" });
+    const heading = within(dialog).getByRole("heading", { name: "Memory" });
+    await waitFor(() => expect(heading).toHaveFocus());
+    expect(await within(dialog).findByText("No memories on this page.")).toBeVisible();
     expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
+    fireEvent.keyDown(heading, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Memory" })).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus(),
+    );
   });
 
   it.each(["tool=memory"])("keeps Memory unavailable without beta support: %s", async (search) => {

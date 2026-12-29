@@ -46,6 +46,10 @@ for _test_env_name in tuple(os.environ):
     if _test_env_name.startswith("OMNIGENT_DEBUG_LOG_"):
         os.environ.pop(_test_env_name)
 
+# A developer's exported OMNIGENT_SERVER overrides the configured server for
+# every command, so tests and their subprocesses must not inherit it.
+os.environ.pop("OMNIGENT_SERVER", None)
+
 # Skip the synchronous api.litellm.ai/model_catalog HTTP fallback during
 # tests. Hardened CI runners can't reach the public internet, so every
 # workflow startup that misses litellm's local registry would otherwise
@@ -635,7 +639,7 @@ def _no_configured_codex_app_server_command(
     Run Codex directly unless a test configures an app-server wrapper.
 
     The wrapper is read from the user's ``~/.omnigent/config.yaml``, so without
-    this every native Codex session launch would depend on the machine.
+    this every host-started Codex would depend on the machine.
 
     :param monkeypatch: Fixture used to stub the config read.
     :returns: The real config reader, for a test that exercises it.
