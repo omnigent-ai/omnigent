@@ -29,6 +29,7 @@ type StreamdownPlugins = typeof BASE_STREAMDOWN_PLUGINS & { math?: MathPlugin };
 
 let mathStreamdownPlugins: StreamdownPlugins | null = null;
 let mathPluginsPromise: Promise<StreamdownPlugins> | null = null;
+const mathPluginListeners = new Set<() => void>();
 
 function loadMathStreamdownPlugins(): Promise<StreamdownPlugins> {
   mathPluginsPromise ??= (async () => {
@@ -44,6 +45,7 @@ function loadMathStreamdownPlugins(): Promise<StreamdownPlugins> {
         // rewritten to `$$…$$` by `normalizeExplicitMathDelimiters`.
         math: createMathPlugin({ singleDollarTextMath: false }),
       };
+      for (const listener of mathPluginListeners) listener();
       return mathStreamdownPlugins;
     } catch (error) {
       mathPluginsPromise = null;
@@ -60,6 +62,7 @@ export function useStreamdownPlugins(source: unknown): StreamdownPlugins {
   useEffect(() => {
     if (!needsMath) return;
     let active = true;
+    mathPluginListeners.add(rerender);
     void loadMathStreamdownPlugins().then(
       () => {
         if (active) rerender();
@@ -70,6 +73,7 @@ export function useStreamdownPlugins(source: unknown): StreamdownPlugins {
     );
     return () => {
       active = false;
+      mathPluginListeners.delete(rerender);
       window.removeEventListener("online", rerender);
     };
   }, [needsMath, attempt]);
