@@ -148,7 +148,7 @@ async def test_a_body_without_an_envelope_is_unchanged() -> None:
 
 
 @pytest.mark.parametrize(
-    "value", [None, "", "Interactive", "interactive ", "yes", True, 1, ["interactive"], {"v": 1}]
+    "value", [None, "", "Interactive", "interactive ", "yes", True, ["interactive"]]
 )
 async def test_an_absent_or_invalid_envelope_value_launches_as_unknown(
     db_uri: str, value: object

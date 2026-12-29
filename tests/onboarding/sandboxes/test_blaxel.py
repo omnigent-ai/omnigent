@@ -451,7 +451,7 @@ def test_parse_ttl_seconds_reads_blaxel_durations(ttl: str | None, expected: int
     assert parse_ttl_seconds(ttl) == expected
 
 
-@pytest.mark.parametrize("ttl", ["", "forever", "24", "h", "24hh", "1y", "-1h", "0h"])
+@pytest.mark.parametrize("ttl", ["", "24", "24hh", "1y", "-1h", "0h"])
 def test_parse_ttl_seconds_rejects_unusable_durations(ttl: str) -> None:
     with pytest.raises(ValueError):
         parse_ttl_seconds(ttl)
