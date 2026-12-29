@@ -416,12 +416,23 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 code=ErrorCode.CONFLICT,
             )
         placement = await _watcher_placement(factory, caller)
-        saved = await factory.slack_manager_executor.run(
-            _save_rule, factory, caller.project, rule, agent_id, placement
-        )
-        if saved.manager_task_id is not None:
-            # A legacy scheduler loads tasks only at startup, so register it as Slack's routes do.
-            await sync_manager(request, saved.manager_task_id)
+
+        async def save_and_register() -> ConnectionRule:
+            saved = await factory.slack_manager_executor.run(
+                _save_rule, factory, caller.project, rule, agent_id, placement
+            )
+            if saved.manager_task_id is not None:
+                # A legacy scheduler loads tasks only at startup; register it as Slack's routes do.
+                await sync_manager(request, saved.manager_task_id)
+            return saved
+
+        # A request cancelled during the save waits for it, so its watcher is still registered.
+        work = asyncio.ensure_future(save_and_register())
+        try:
+            saved = await asyncio.shield(work)
+        except asyncio.CancelledError:
+            await asyncio.wait([work])
+            raise
         return (await views(request, caller, [saved]))[0]
 
     @router.put(base + "/{rule_id}/reply-settings")

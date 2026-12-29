@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import replace
 from typing import Any
@@ -11,7 +12,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from omnigent.factory.beta import rule_watcher
+from omnigent.factory.beta import connection_rule_reads, rule_watcher
 from omnigent.factory.beta.connection_rule_reads import _RULE_ID_NAMESPACE
 from omnigent.factory.beta.connection_rules import ConnectionRuleStore
 from omnigent.factory.beta.kinds import DOC_KINDS
@@ -109,18 +110,36 @@ async def test_the_owner_saves_a_rule_whose_watcher_continues_beside_the_lead(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
 async def test_a_save_registers_its_watcher_with_a_legacy_scheduler(
-    make: Any, db_uri: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, cancelled: bool
 ) -> None:
     app, client, project = await rule_project(make, db_uri)
     # With automations_v2 off, this scheduler loads tasks only when it starts.
     scheduler = ScheduledTaskScheduler(app.state.scheduled_task_store, AsyncMock())
     app.state.scheduled_task_dispatch_enabled = False
     app.state.scheduled_task_scheduler = scheduler
+    loop = asyncio.get_running_loop()
+    request: list[asyncio.Task[httpx.Response]] = []
+    save_rule = connection_rule_reads._save_rule
+
+    def cancelled_after_the_write(*args: Any) -> Any:
+        saved = save_rule(*args)
+        # The client goes away once the rule and its watcher are stored.
+        loop.call_soon_threadsafe(request[0].cancel)
+        return saved
+
+    if cancelled:
+        monkeypatch.setattr(connection_rule_reads, "_save_rule", cancelled_after_the_write)
     await scheduler.start()
     try:
-        response = await save(client, project, _body())
-        assert response.status_code == 200, response.text
+        request.append(asyncio.create_task(save(client, project, _body())))
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError):
+                await request[0]
+        else:
+            response = await request[0]
+            assert response.status_code == 200, response.text
         [task] = watchers(app)
         assert scheduler.next_run_at(task.id) is not None
     finally:
