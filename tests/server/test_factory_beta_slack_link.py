@@ -9,6 +9,7 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -1651,50 +1652,93 @@ async def test_a_rule_watchers_fire_is_judged_against_its_rule(
 
 
 @pytest.mark.asyncio
-async def test_a_jira_rule_is_refused_at_start_repair_and_resume(make: Any) -> None:
-    """Start and Repair read the live check the fire reads, before writing anything, and
-    Resume leaves the watcher of a provider this server can't run paused."""
-    from omnigent.factory.beta.slack_manager import ensure_manager, set_desired_state
+async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -> None:
+    """Start and both Repairs read the live check the fire reads before writing anything: a
+    Jira rule's are refused and Resume leaves its watcher paused, while a GitHub rule's
+    sandbox Repair replaces its watcher from the rule."""
+    from omnigent.factory.beta.slack_manager import (
+        ensure_manager,
+        repair_sandbox_manager,
+        set_desired_state,
+        watcher_configuration,
+    )
 
     app, _client, project, _binding, task = await _manager(make)
     factory, tasks = app.state.factory, app.state.scheduled_task_store
-    owner = factory.project(project).user_id
-    rule = ConnectionRule(
-        id=uuid.uuid4().hex,
-        project_id=project,
-        provider="jira",
-        provider_instance="example",
-        source_scope={PROVIDERS["jira"].source_name: "EXAMPLE"},
-        scope_key="example",
-        account_ref=ConnectionAccountRef("example", owner),
-        events=list(PROVIDERS["jira"].poll_instructions),
-        filters={},
-        desired_state="active",
-        revision=1,
-        created_by=owner,
-        created_at=1,
-        request_key=uuid.uuid4().hex,
+    record = factory.project(project)
+    owner, agent = record.user_id, task.agent_id
+
+    def saved_rule(provider: str, source: str) -> WatcherTarget:
+        rule = ConnectionRule(
+            id=uuid.uuid4().hex,
+            project_id=project,
+            provider=provider,
+            provider_instance="example",
+            source_scope={PROVIDERS[provider].source_name: source},
+            scope_key="example",
+            account_ref=ConnectionAccountRef("example", owner),
+            events=list(PROVIDERS[provider].poll_instructions),
+            filters={},
+            desired_state="active",
+            revision=1,
+            created_by=owner,
+            created_at=1,
+            request_key=uuid.uuid4().hex,
+        )
+        assert ConnectionRuleStore(factory.beta).put(rule, expected_revision=None)
+        return WatcherTarget(project, rule.id, "connection_rule", provider)
+
+    sandbox = ManagerPlacement(execution_target="managed_sandbox")
+    interrupted: list[str] = []
+    github = saved_rule("github", "example/widgets")
+    first = ensure_manager(factory, record, github, agent, placement=sandbox)
+    repaired = await asyncio.to_thread(
+        repair_sandbox_manager,
+        factory,
+        record,
+        github,
+        agent,
+        placement=sandbox,
+        interrupt=interrupted.append,
     )
-    assert ConnectionRuleStore(factory.beta).put(rule, expected_revision=None)
-    target = WatcherTarget(project, rule.id, "connection_rule", "jira")
-    header = {"source": "jira", "factoryTarget": {"projectId": project, "ruleId": rule.id}}
-    for start in ("first", "repair"):
-        if start == "repair":
-            prompt = f"<!-- omnigent-trigger v1 {json.dumps(header)} -->\nWatch"
-            task = tasks.update(task.id, prompt=prompt, state="paused")
-            changes = {"manager_task_id": task.id, "desired_state": "paused"}
-            assert factory.beta.update_claim_metadata(
-                project, "connection_rule", rule.id, changes, claim_kind=None
-            )
-        before = (factory.beta.get_doc(project, "connection_rule", rule.id), tasks.list())
-        with pytest.raises(OmnigentError) as refused:
-            ensure_manager(
-                factory, factory.project(project), target, "unused", placement=ManagerPlacement()
-            )
-        assert refused.value.message == "This server can't run this Jira watcher."
-        assert (factory.beta.get_doc(project, "connection_rule", rule.id), tasks.list()) == before
-    resumed = set_desired_state(factory, target, "active", actor=owner)
+    built = watcher_configuration(github, repaired)
+    assert built is not None and repaired["manager_task_id"] != first["manager_task_id"]
+    assert tasks.get(repaired["manager_task_id"]).prompt == built[1]["prompt"]
+
+    jira = saved_rule("jira", "EXAMPLE")
+    key = (project, "connection_rule", jira.connection_id)
+
+    def refused(step: Callable[[], object]) -> None:
+        before = (factory.beta.get_doc(*key), tasks.list())
+        with pytest.raises(OmnigentError) as refusal:
+            step()
+        assert refusal.value.message == "This server can't run this Jira watcher."
+        assert (factory.beta.get_doc(*key), tasks.list()) == before
+
+    def start() -> None:
+        ensure_manager(factory, record, jira, agent, placement=ManagerPlacement())
+
+    refused(start)
+    header = {
+        "source": "jira",
+        "factoryTarget": {"projectId": project, "ruleId": jira.connection_id},
+    }
+    task = tasks.update(
+        task.id, prompt=f"<!-- omnigent-trigger v1 {json.dumps(header)} -->\nWatch"
+    )
+    assert factory.beta.update_claim_metadata(*key, {"manager_task_id": task.id}, claim_kind=None)
+    # Its current watcher is active, and a refused Repair neither pauses nor interrupts it.
+    refused(
+        lambda: repair_sandbox_manager(
+            factory, record, jira, agent, placement=sandbox, interrupt=interrupted.append
+        )
+    )
+    task = tasks.update(task.id, state="paused")
+    assert factory.beta.update_claim_metadata(*key, {"desired_state": "paused"}, claim_kind=None)
+    refused(start)
+    resumed = set_desired_state(factory, jira, "active", actor=owner)
     assert resumed["desired_state"] == "active" and tasks.get(task.id).state == "paused"
+    assert interrupted == []
 
 
 @pytest.mark.asyncio

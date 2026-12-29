@@ -59,6 +59,7 @@ from omnigent.factory.managed_tasks import (
     is_connection_watcher,
     start_failed_reason,
     target_provider,
+    watcher_scope,
     watcher_target,
 )
 from omnigent.factory.project_settings import factory_enabled
@@ -1112,6 +1113,12 @@ def repair_sandbox_manager(
     changed = f"The {connection_label(provider)} changed; retry Repair"
     try:
         with manager_operation(factory.beta, target) as payload:
+            built = watcher_configuration(target, payload)
+            if built is None:
+                raise OmnigentError(unsupported_watcher(provider), code=ErrorCode.CONFLICT)
+            # The recovery record keeps the channel or source the watcher is built for.
+            scope = watcher_scope(built[1]["prompt"])
+            assert scope is not None
             cleanup_pending_manager(factory, target, payload, actor=project.user_id)
             operation = payload["manager_operation"]
             task_id: str | None = payload.get("manager_task_id")
@@ -1139,10 +1146,12 @@ def repair_sandbox_manager(
                 if payload.get(INITIALIZING_FIELD) == task.id:
                     _refuse_a_start_in_flight(tasks, task)
                 # The watcher still exists, so its own transcript is the newest state.
-                recovery = _settle_and_read(factory, tasks, task, payload, interrupt, recovery)
+                recovery = _settle_and_read(
+                    factory, tasks, task, payload, interrupt, recovery, scope
+                )
             elif recovery is None:
                 recovery = fallback_record(
-                    payload["channel_id"], payload.get(CHECKPOINT_FIELD), payload.get("linked_at")
+                    scope, payload.get(CHECKPOINT_FIELD), payload.get("linked_at")
                 )
             changes: dict[str, Any] = {RECOVERY_FIELD: {**recovery, "task_id": task_id}}
             if recovery.get("complete") and recovery.get("checked_through"):
@@ -1225,6 +1234,7 @@ def _settle_and_read(
     payload: dict[str, Any],
     interrupt: Callable[[str], None],
     record: dict[str, Any] | None,
+    scope: str,
 ) -> dict[str, Any]:
     """Pause the watcher, let its check finish, then read its record before any deletion.
 
@@ -1233,7 +1243,7 @@ def _settle_and_read(
     target = watcher_target(task.prompt)
     assert target is not None
     _pause_repair_snapshot(tasks, task, target)
-    return _settled_record(factory, tasks, task, payload, interrupt, record)
+    return _settled_record(factory, tasks, task, payload, interrupt, record, scope)
 
 
 def _settled_record(
@@ -1243,6 +1253,7 @@ def _settled_record(
     payload: dict[str, Any],
     interrupt: Callable[[str], None],
     record: dict[str, Any] | None,
+    scope: str,
 ) -> dict[str, Any]:
     from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
 
@@ -1290,13 +1301,13 @@ def _settled_record(
     fallback = (
         {**record, "older": True}
         if record is not None
-        else fallback_record(payload["channel_id"], stored, payload.get("linked_at"))
+        else fallback_record(scope, stored, payload.get("linked_at"))
     )
     found = (
         read_recovery_record(
             conversations,
             session_id,
-            payload["channel_id"],
+            scope,
             stored,
             datetime.now(UTC),
             fallback=fallback,

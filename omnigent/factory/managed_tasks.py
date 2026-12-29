@@ -191,8 +191,8 @@ class WatcherTarget:
     provider: str | None = field(default=None, compare=False)
 
 
-def watcher_target(prompt: str) -> WatcherTarget | None:
-    """Read a bounded header; the document, rather than its text, proves ownership."""
+def _header_settings(prompt: str) -> dict[str, Any] | None:
+    """The settings of *prompt*'s watcher header, read only within its bound."""
     if not prompt.startswith(_HEADER_PREFIX):
         return None
     end = prompt.find("\n", 0, _MAX_HEADER_CHARS)
@@ -208,7 +208,13 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
         config = json.loads(match[1])
     except (ValueError, TypeError):
         return None
-    if not isinstance(config, dict) or not isinstance(target := config.get("factoryTarget"), dict):
+    return config if isinstance(config, dict) else None
+
+
+def watcher_target(prompt: str) -> WatcherTarget | None:
+    """Read a bounded header; the document, rather than its text, proves ownership."""
+    config = _header_settings(prompt)
+    if config is None or not isinstance(target := config.get("factoryTarget"), dict):
         return None
     source, project = config.get("source"), target.get("projectId")
     binding, rule = target.get("bindingId"), target.get("ruleId")
@@ -222,6 +228,13 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
     if parse_id(project) != project or parse_id(connection) != connection:
         return None
     return WatcherTarget(project, connection, kind, provider.source)
+
+
+def watcher_scope(prompt: str) -> str | None:
+    """The channel or source *prompt*'s watcher header watches."""
+    config = _header_settings(prompt)
+    scope = config.get("scope") if config is not None else None
+    return scope if isinstance(scope, str) else None
 
 
 def watcher_header(config: Mapping[str, Any]) -> str:
