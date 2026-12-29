@@ -16,9 +16,7 @@ def test_default_database_fixture_runs_migrations(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     _worker_db_uri: str,
-    _sqlite_db_template: Path | None,
 ) -> None:
-    assert _sqlite_db_template is None
     if _worker_db_uri:
         assert request.getfixturevalue("db_uri") == _worker_db_uri
         return

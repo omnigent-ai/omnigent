@@ -61,6 +61,13 @@ def watcher_owned(
     return owns_scheduled_task(task, scheduled_task_owner_id(provider.owner(payload)))
 
 
+def is_current_watcher(
+    provider: ConnectionProvider, payload: Mapping[str, Any], task: ScheduledTask
+) -> bool:
+    """Whether *task* is the watcher its connection both created and still names."""
+    return payload.get("manager_task_id") == task.id == payload.get(provider.created_task_field)
+
+
 def management_documents(
     session: Session, tasks: Iterable[ScheduledTask]
 ) -> dict[WatcherTarget, dict[str, Any] | None]:

@@ -48,6 +48,7 @@ from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_wake
 from omnigent.server.app import create_app
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import (
     HostConnection,
     HostLaunchResult,
@@ -276,6 +277,7 @@ async def wake_environment(
     agent_id: str | None = None,
     conversation_id: str | None = None,
     app: FastAPI | None = None,
+    owner: str = "owner@example.com",
 ) -> AsyncIterator[_WakeEnv]:
     """Keep storage, routing and tunnel registries real; fake only the remote processes."""
     hosts, store = (
@@ -304,9 +306,7 @@ async def wake_environment(
         serving.append(asyncio.create_task(peer.serve()))
 
     def register(start: HostStartInvocation) -> None:
-        hosts.upsert_on_connect(
-            start.host_id, start.host_name, "owner@example.com", managed_token=start.token
-        )
+        hosts.upsert_on_connect(start.host_id, start.host_name, owner, managed_token=start.token)
         loop.call_soon_threadsafe(attach, start)
 
     provider = provider_factory(can_resume=resumable, on_host_start=register)
@@ -323,7 +323,7 @@ async def wake_environment(
     profile = catalog.resolve("build", user_id="owner@example.com") if catalog else None
     launch = await launch_managed_host(
         config=deployment_with_sandbox_profile(deployment, profile),
-        owner="owner@example.com",
+        owner=owner,
         host_store=hosts,
     )
     conv = store.create_conversation(
@@ -1097,6 +1097,201 @@ async def test_pinned_recreation_refusal_after_binding_preserves_the_winner(
             event.remove(engine, "before_cursor_execute", pause_admission)
             await collector.stop()
             _session_sandbox_status_cache.pop(env.conv.id, None)
+
+
+@pytest.mark.parametrize(
+    ("resumable", "cleanup"),
+    [(True, "unfile"), (False, "archive"), (False, "archive-unfile")],
+    ids=["resume-gone-unfile", "relaunch-archive", "relaunch-archive-unfile"],
+)
+async def test_recreation_binds_no_runner_to_a_session_cleanup_unfiled(
+    sqlite_db_uri: str, resumable: bool, cleanup: str
+) -> None:
+    """A sandbox recreation binds only under the read its wake or relaunch started from."""
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.project_session_cleanup import runner_binding_project
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    async with wake_environment(
+        sqlite_db_uri, resumable=resumable, provider_factory=_ProvisionBarrierProvider
+    ) as env:
+        env.stop_host()
+        provider = env.provider
+        assert isinstance(provider, _ProvisionBarrierProvider)
+        projects = SqlAlchemyProjectStore(sqlite_db_uri)
+        factory = FactoryRuntime(
+            sqlite_db_uri,
+            enabled_for=lambda _owner: True,
+            may_be_enabled=lambda: True,
+            access_provider=SqlProjectShareProvider(sqlite_db_uri),
+            conversation_store=env.store,
+            project_store=projects,
+        )
+        project_id = uuid4().hex
+        projects.create(project_id, "Board", None)
+        factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+        # Wired as the app wires it.
+        env.store.runner_binding_project = lambda member, read_project: runner_binding_project(
+            factory, member, refuse_missing=True, read_project=read_project
+        )
+        env.state.factory = factory
+        assert env.store.set_conversation_project(env.conv.id, project_id)
+        env.conv = env.session()
+        provider.block_provision = True
+        task = asyncio.create_task(_start(env, "background"))
+        try:
+            # The sandbox is gone; cleanup fences the session while its recreation provisions.
+            assert await asyncio.to_thread(provider.entered.wait, 5)
+            if cleanup.startswith("archive"):
+                assert env.store.archive_conversation_if_project(
+                    env.conv.id, expected_project_id=project_id
+                )
+            if cleanup.endswith("unfile"):
+                assert env.store.set_conversation_project(env.conv.id, None)
+            provider.release.set()
+            await asyncio.wait_for(task, 10)
+        finally:
+            provider.release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            factory.close()
+        assert len(provider.allocations) == 2
+        assert env.session().runner_id is None
+        assert all(not peer.started for peer in env.peers)
+
+
+@pytest.mark.parametrize(
+    "entry", ["compact", "message", "create", "bundle", "fork", "move", "create-gate-off"]
+)
+async def test_a_cleanup_archive_while_a_sandbox_provisions_binds_no_runner(
+    db_uri: str, tmp_path: Path, runtime_init: None, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    """A relaunch after a wake, and a managed create, bind under the read they began with."""
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.server.routes import sessions as sessions_routes
+
+    gate_off = entry.endswith("-gate-off")
+    entry = entry.removesuffix("-gate-off")
+    launches: list[dict[str, Any]] = []
+    launch_runner = sessions_routes._launch_runner_on_host
+
+    async def record_launch(*args: Any, **kwargs: Any) -> Any:
+        launches.append(kwargs)
+        return await launch_runner(*args, **kwargs)
+
+    monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", record_launch)
+    for timeout in ("_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", "_HOST_RECONNECT_GRACE_S"):
+        monkeypatch.setattr(f"omnigent.server.routes.sessions.{timeout}", 0.05)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifacts.put("test/bundle", build_agent_bundle("wake-test"))
+    agents = SqlAlchemyAgentStore(db_uri)
+    agent = agents.create(uuid4().hex, "wake-test", "test/bundle")
+    projects = SqlAlchemyProjectStore(db_uri)
+    app = create_app(
+        feature_flags=FeatureFlags(frozenset() if gate_off else frozenset({Feature.FACTORY})),
+        agent_store=agents,
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        host_store=HostStore(db_uri),
+        project_store=projects,
+    )
+    async with wake_environment(
+        db_uri,
+        provider_factory=_ProvisionBarrierProvider,
+        agent_id=agent.id,
+        app=app,
+        owner=RESERVED_USER_LOCAL,
+    ) as env:
+        provider = env.provider
+        assert isinstance(provider, _ProvisionBarrierProvider)
+        project_id = uuid4().hex
+        projects.create(project_id, "Board", None)
+        app.state.factory.settings.update(
+            project_id, actor_user_id=None, changes={"enabled": True}
+        )
+        provider.block_provision = True
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server"
+        ) as client:
+            if entry in ("create", "fork", "move"):
+                moving = env.store.create_conversation(agent_id=agent.id, project_id=project_id)
+                if entry == "fork":
+                    assert env.store.set_conversation_project(env.conv.id, project_id)
+                managed = {"host_type": "managed"}
+                path, body = {
+                    "create": (
+                        "/v1/sessions",
+                        {**managed, "agent_id": agent.id, "project_id": project_id},
+                    ),
+                    "fork": (f"/v1/sessions/{env.conv.id}/fork", managed),
+                    "move": (f"/v1/sessions/{moving.id}/managed-host", {}),
+                }[entry]
+                started = await client.post(path, json=body)
+                assert started.status_code in (201, 202), started.text
+                session_id, sent = started.json()["id"], None
+            elif entry == "bundle":
+                started = await client.post(
+                    "/v1/sessions",
+                    data={
+                        "metadata": json.dumps({"host_type": "managed", "project_id": project_id})
+                    },
+                    files={
+                        "bundle": (
+                            "agent.tar.gz",
+                            build_agent_bundle("wake-test"),
+                            "application/gzip",
+                        )
+                    },
+                )
+                assert started.status_code == 201, started.text
+                session_id, sent = started.json()["session_id"], None
+            else:
+                session_id = env.conv.id
+                assert env.store.set_conversation_project(session_id, project_id)
+                env.stop_host()
+                event = (
+                    {"type": "compact", "data": {}}
+                    if entry == "compact"
+                    else {
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "Hi"}],
+                        },
+                    }
+                )
+                sent = asyncio.create_task(
+                    client.post(f"/v1/sessions/{session_id}/events", json=event)
+                )
+            try:
+                # Cleanup archives the session while its sandbox provisions.
+                assert await asyncio.to_thread(provider.entered.wait, 10)
+                assert env.store.archive_conversation_if_project(
+                    session_id, expected_project_id=project_id
+                )
+                provider.release.set()
+                if sent is not None:
+                    # A request that bound a runner waits on it; the asserts below report that.
+                    await asyncio.wait({sent}, timeout=10)
+                launch = app.state.managed_launches.get(session_id)
+                if launch is not None:
+                    await asyncio.wait_for(launch.settled.wait(), 10)
+            finally:
+                provider.release.set()
+                if sent is not None:
+                    sent.cancel()
+                    await asyncio.gather(sent, return_exceptions=True)
+        current = env.store.get_conversation(session_id)
+        assert current is not None and current.archived
+        if gate_off:
+            # With the Factory gate off, the bind gets no launch read and cleanup refuses nothing.
+            assert launches and all("original_launch" not in kwargs for kwargs in launches)
+            assert current.runner_id is not None
+            return
+        assert current.runner_id is None
+        assert all(not peer.started for peer in env.peers)
 
 
 @pytest.mark.parametrize("profiled", [False, True], ids=["unprofiled", "profiled"])

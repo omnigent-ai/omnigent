@@ -1166,6 +1166,34 @@ def _scheduled_task_change_verdict(
     }
 
 
+def watcher_approval_skip(
+    fallback: Callable[[PolicyEvent], PolicyResponse],
+    watchers_skip: Callable[[], bool],
+) -> Callable[[PolicyEvent], PolicyResponse]:
+    """Let a ``sys_watch_set`` run without its card once *watchers_skip* says so.
+
+    *watchers_skip* is called only for a watcher call, so other tools read nothing.
+    Everything else, and a watcher it declines, goes to *fallback*.
+
+    :param fallback: The ordinary consent rule for the session.
+    :param watchers_skip: Zero-argument check that the session's chain qualifies.
+    :returns: A policy callable for :class:`FunctionPolicy`.
+    """
+
+    def review(event: PolicyEvent) -> PolicyResponse:
+        if (
+            event.get("type") == "tool_call"
+            and event.get("target") == "sys_watch_set"
+            and watchers_skip()
+        ):
+            data = event.get("data")
+            args = data.get("arguments") if isinstance(data, dict) else None
+            return _watch_review(args if isinstance(args, dict) else {}, ask=False)
+        return fallback(event)
+
+    return review
+
+
 def role_automation_review(
     *,
     source: Any,

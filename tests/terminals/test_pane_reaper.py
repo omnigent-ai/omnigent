@@ -29,6 +29,8 @@ from omnigent.terminals.pane_reaper import (
     NativePaneReaper,
     PaneRef,
     resolve_native_pane_idle_timeout_s,
+    resolve_native_pane_reaper_interval_s,
+    resolve_pane_output_busy_window_s,
     resolve_sub_agent_pane_idle_timeout_s,
 )
 from omnigent.terminals.registry import TerminalRegistry
@@ -689,3 +691,31 @@ async def test_runner_reap_leaves_a_pane_a_turn_reused_while_it_waited(
         forwarder.cancel()
         await asyncio.gather(forwarder, return_exceptions=True)
         native_runtime._AUTO_FORWARDER_TASKS.pop(conv, None)
+
+
+def test_busy_window_and_reaper_interval_default_when_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_NATIVE_PANE_OUTPUT_BUSY_WINDOW_S", raising=False)
+    monkeypatch.delenv("OMNIGENT_TEST_NATIVE_PANE_REAPER_INTERVAL_S", raising=False)
+    assert resolve_pane_output_busy_window_s() == 120.0
+    assert resolve_native_pane_reaper_interval_s() == 60.0
+
+
+def test_busy_window_and_reaper_interval_read_the_test_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_TEST_NATIVE_PANE_OUTPUT_BUSY_WINDOW_S", "5")
+    monkeypatch.setenv("OMNIGENT_TEST_NATIVE_PANE_REAPER_INTERVAL_S", "1")
+    assert resolve_pane_output_busy_window_s() == 5.0
+    assert resolve_native_pane_reaper_interval_s() == 1.0
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-1", "", "nan", "inf", "-inf"])
+def test_busy_window_and_reaper_interval_ignore_an_unusable_override(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_TEST_NATIVE_PANE_OUTPUT_BUSY_WINDOW_S", bad)
+    monkeypatch.setenv("OMNIGENT_TEST_NATIVE_PANE_REAPER_INTERVAL_S", bad)
+    assert resolve_pane_output_busy_window_s() == 120.0
+    assert resolve_native_pane_reaper_interval_s() == 60.0

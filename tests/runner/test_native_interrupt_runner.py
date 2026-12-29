@@ -34,6 +34,7 @@ from omnigent.runner.native import interrupt as interrupt_mod
 from omnigent.runner.native import orchestration
 from omnigent.runner.native.interrupt import NativeInterruptRunner
 from tests._helpers.native_bridge import isolate_native_bridge_roots
+from tests.budgets import budget
 
 
 @dataclass
@@ -225,8 +226,8 @@ def _install_agy_rpc(
         lambda *_args, **_kw: None if outcome == "missing-port" else 52548,
     )
     if outcome == "still-running":
-        # Only the timeout case needs a shortened budget.
-        monkeypatch.setattr(interrupt_mod, "_ANTIGRAVITY_INTERRUPT_DEADLINE_S", 0.25)
+        # Only the timeout case needs a shortened budget; it must still cover the cancel.
+        monkeypatch.setattr(interrupt_mod, "_ANTIGRAVITY_INTERRUPT_DEADLINE_S", budget(0.25))
     elif outcome == "stopped":
         # The fake is idle immediately after cancel; no real polling delay is needed.
         monkeypatch.setattr(interrupt, "_STOP_POLL_INTERVAL_S", 0.0)

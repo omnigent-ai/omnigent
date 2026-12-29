@@ -19,6 +19,7 @@ from typing import TypeVar
 
 from omnigent.entities import (
     Account,
+    Project,
     ResolvedAccess,
     ScheduledTaskPermission,
     SessionPermission,
@@ -470,6 +471,33 @@ class PermissionStore(ABC):
         """
         ...
 
+    def check_access_with_snapshot(
+        self, user_id: str | None, root_id: str, required_level: int, *, project_id: str | None
+    ) -> tuple[bool, Callable[[], ResolvedAccess]]:
+        """:meth:`check_access` on a root, and a getter of the grants its live project leaves."""
+        # Called as stores that predate its keywords take it; the getter reads the grants again.
+        options = {"project_id": project_id} if project_id else {}
+
+        def snapshot() -> ResolvedAccess:
+            access = self.resolve_access(user_id, root_id)
+            return self.filter_session_access(
+                user_id, root_id, access, project_id=project_id, factory_project=True
+            )
+
+        return self.check_access(user_id, root_id, required_level, **options), snapshot
+
+    def factory_projects(self, project_ids: list[str]) -> dict[str, Project]:
+        """The projects among *project_ids* the live Factory policy governs; none read when off."""
+        from omnigent.server.session_sharing import factory_projects
+
+        return factory_projects(self.storage_location, project_ids)
+
+    def session_policy_project(self, project_id: str) -> Project | None:
+        """The project row this access check already read, whatever its flags; no store read."""
+        from omnigent.server.session_sharing import read_session_policy_project
+
+        return read_session_policy_project(self.storage_location, project_id)
+
     def filter_session_access(
         self,
         user_id: str | None,
@@ -477,6 +505,7 @@ class PermissionStore(ABC):
         access: ResolvedAccess,
         *,
         project_id: str | None,
+        factory_project: bool | None = None,
     ) -> ResolvedAccess:
         """Keep ownership and inherited access, ignoring session shares in Factory projects.
 
@@ -484,6 +513,7 @@ class PermissionStore(ABC):
         providing folder inheritance must override this to retain that inherited
         level. No grant rows are deleted. Only a granted non-owner in a project
         incurs one project primary-key read, and none while Factory is off.
+        A list page that already decided the project passes *factory_project* and reads nothing.
         """
         del user_id, conversation_id
         from omnigent.server.auth import LEVEL_OWNER
@@ -499,7 +529,11 @@ class PermissionStore(ABC):
             )
         ):
             return access
-        if project_id not in factory_project_ids(self.storage_location, [project_id]):
+        if factory_project is None:
+            factory_project = project_id in factory_project_ids(
+                self.storage_location, [project_id]
+            )
+        if not factory_project:
             return access
         return ResolvedAccess(access.is_admin, None, None)
 
