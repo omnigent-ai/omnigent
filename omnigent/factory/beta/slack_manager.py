@@ -36,11 +36,10 @@ from omnigent.factory.beta.watcher_health import (
     START_FAILURE_FIELD,
     WatcherHealth,
     manager_operation_expired,
+    observed_watcher_health,
     run_refusal,
     start_failed_reason,
-    watcher_health,
     watcher_session_label_keys,
-    watcher_session_usable,
 )
 from omnigent.factory.beta.watcher_ownership import is_current_watcher, watcher_owned
 from omnigent.factory.beta.watcher_prompt import (
@@ -76,7 +75,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
 )
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation, Project, ScheduledTask
+    from omnigent.entities import Project, ScheduledTask
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.permission_store import PermissionStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -212,29 +211,27 @@ def _observed_health(
     lead_started: Callable[[], bool],
 ) -> WatcherHealth:
     """Read an owned watcher's grants and session, then judge it against *payload*."""
-    provider = target_provider(target)
     built = watcher_configuration(target, payload)
     if built is None:
         return WatcherHealth("needs_repair")
-    source = None
-    shared = usable = False
-    if task is not None and watcher_owned(provider, payload, task):
-        shared = has_scheduled_task_grants(factory.slack_manager_permissions, task.id)
-        conversations = factory.conversation_store
-        if conversations and task.session_id:
-            source = conversations.get_conversation(
-                task.session_id, label_keys=watcher_session_label_keys()
-            )
-        usable = source is not None and _usable_manager_session(factory, task, source=source)
-    return watcher_health(
-        provider,
+    conversations, permissions = factory.conversation_store, factory.slack_manager_permissions
+    check = factory.slack_manager_session_problem
+    return observed_watcher_health(
+        target_provider(target),
         payload,
         task,
-        source,
         target=target,
+        session=lambda session_id: (
+            conversations.get_conversation(session_id, label_keys=watcher_session_label_keys())
+            if conversations
+            else None
+        ),
+        session_grants=lambda source: (
+            permissions.list_direct_for_session(source.id, limit=2) if permissions else None
+        ),
+        session_problem=lambda task, source: check(task, source) if check else None,
+        task_has_grants=lambda task_id: has_scheduled_task_grants(permissions, task_id),
         lead_started=lead_started,
-        task_has_grants=shared,
-        session_usable=usable,
         canonical=built[1],
     )
 
@@ -368,28 +365,6 @@ def _pause_unbound_task(
             recheck(current)
 
     tasks.update(task.id, state="paused", guard=unchanged)
-
-
-def _usable_manager_session(
-    factory: FactoryRuntime, task: ScheduledTask, *, source: Conversation | None = None
-) -> bool:
-    """Read one watcher's session, its direct grants and its continued-session problem."""
-    conversations = factory.conversation_store
-    if source is None and conversations and task.session_id:
-        source = conversations.get_conversation(task.session_id)
-    if source is None:
-        return False
-    permissions = factory.slack_manager_permissions
-    check = factory.slack_manager_session_problem
-    return watcher_session_usable(
-        task,
-        source,
-        target=":".join(factory_target(task.prompt) or ()),
-        grants=lambda: (
-            permissions.list_direct_for_session(source.id, limit=2) if permissions else None
-        ),
-        problem=lambda: check(task, source) if check else None,
-    )
 
 
 def _prepare_manager_session(
