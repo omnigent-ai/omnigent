@@ -3751,6 +3751,17 @@ describe("ApprovalCard — automation change review", () => {
       stored: { host_id: "host_laptop" },
       rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
     },
+    {
+      case: "a new workspace for a reminder in its session's sandbox",
+      settings: "workspace=https://example.com/other.git",
+      stored: {
+        kind: "reminder",
+        execution_target: "managed_sandbox",
+        host_id: "host_sandbox",
+        workspace: "https://example.com/repo.git",
+      },
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
   ])("leaves out settings that $case makes ambiguous", async ({ settings, stored, rows }) => {
     fetchMock.mockResolvedValue(storedTaskResponse(200, { ...STORED_TASK, ...stored }));
     renderReview(

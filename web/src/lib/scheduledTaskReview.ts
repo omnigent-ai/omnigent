@@ -49,6 +49,8 @@ const SETTING_ORDER = [
 ];
 // Free text ahead of the compared settings, which could hold what reads as one of them.
 const FREE_TEXT_SETTINGS: ReadonlySet<string> = new Set(["name", "trigger_config", "workspace"]);
+// The settings that move a reminder off its session's sandbox.
+const PLACEMENT_SETTINGS = ["host_id", "workspace", "execution_target", "base_branch"];
 // The item the server writes in place of the settings it leaves out.
 const SETTINGS_CUT = ", ...";
 // Text the server writes in place of a prompt it will rewrite or that the request left out.
@@ -194,9 +196,14 @@ export function compareScheduledTaskSettings(
     next?.executionTarget === "connected_host" &&
     next.hostId === null &&
     mayContinueSession(settings, task);
+  // A reminder in its session's sandbox leaves it when an update sets, or may set, where it runs.
+  const mayLeaveSessionSandbox =
+    task.executionTarget === "managed_sandbox" &&
+    task.hostId !== null &&
+    (settingsLine.endsWith(SETTINGS_CUT) || PLACEMENT_SETTINGS.some((key) => settings.has(key)));
   if (next !== null && !sessionHost) {
     if (next.executionTarget === current.executionTarget && next.hostId === current.hostId) {
-      unchanged.push("Machine");
+      if (!mayLeaveSessionSandbox) unchanged.push("Machine");
     } else {
       machine = { from: current, to: next };
     }
