@@ -10634,6 +10634,18 @@ def terminal_failure_tail(message: str) -> str:
     return f"{prefix}{tail}" if prefix else ""
 
 
+def _terminal_dialog_region(pane: str) -> list[str]:
+    """
+    Return the non-blank rows below the last box rule, or the pane tail when none is drawn.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: The rows a dialog occupies, headline first.
+    """
+    lines = [line for line in pane.splitlines() if line.strip()]
+    last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)
+    return lines[last_rule + 1 :] if last_rule is not None else lines[-_DIALOG_SCAN_TAIL_LINES:]
+
+
 def _terminal_dialog_headline(pane: str) -> str | None:
     """
     Name the dialog holding Claude Code's terminal, or ``None``.
@@ -10657,9 +10669,7 @@ def _terminal_dialog_headline(pane: str) -> str | None:
         _composer_row(pane) is not None and not _dialog_controls_below_composer(pane)
     ):
         return None
-    lines = [line for line in pane.splitlines() if line.strip()]
-    last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)
-    region = lines[last_rule + 1 :] if last_rule is not None else lines[-_DIALOG_SCAN_TAIL_LINES:]
+    region = _terminal_dialog_region(pane)
     footer = next((line for line in reversed(region) if _DIALOG_FOOTER_RE.search(line)), None)
     if footer is None:
         return None
@@ -10671,13 +10681,52 @@ def _terminal_dialog_headline(pane: str) -> str | None:
     return " ".join(region[0].strip().strip("│").split())[:120]
 
 
+def _dialog_choices(region: list[str]) -> tuple[str, ...]:
+    """
+    Read every choice of a dialog's ``❯`` list, whichever one is selected.
+
+    Choices are the rows next to the selected one whose text starts in its text
+    column; the paragraph and footer start further left.
+
+    :param region: Dialog rows from :func:`_terminal_dialog_region`.
+    :returns: The choices as drawn without numbering, e.g.
+        ``("No, start without it", "Yes, add it")``; empty when nothing is selected.
+    """
+    selected = next(
+        (i for i, row in enumerate(region) if row.lstrip("│ ").startswith(_CLAUDE_PROMPT_GLYPH)),
+        None,
+    )
+    if selected is None:
+        return ()
+    row = region[selected]
+    after_glyph = row.index(_CLAUDE_PROMPT_GLYPH) + len(_CLAUDE_PROMPT_GLYPH)
+    column = len(row) - len(row[after_glyph:].lstrip())
+
+    def is_choice(line: str) -> bool:
+        return (
+            not line[:column].strip("│ ")
+            and bool(line[column : column + 1].strip())
+            and not _DIALOG_FOOTER_RE.search(line)
+        )
+
+    first = selected
+    while first > 0 and is_choice(region[first - 1]):
+        first -= 1
+    last = selected
+    while last + 1 < len(region) and is_choice(region[last + 1]):
+        last += 1
+    return tuple(
+        re.sub(r"^\d+\.\s*", "", line[column:].strip().rstrip("│").strip())
+        for line in region[first : last + 1]
+    )
+
+
 def _added_directory_refusal(pane: str) -> ClaudeAddDirectoryPrompt | None:
     """
     Describe Claude Code's add-directory question on *pane*, or return ``None``.
 
     The question is a dialog :func:`_terminal_dialog_headline` names: its headline,
-    the directory on the next text row, a paragraph, then the choices from the
-    selected ``❯`` row to the first blank row or footer.
+    the directory on the same or the next row, a paragraph, then the choices.
 
     :param pane: Captured pane text from :func:`_capture_pane`.
     :returns: The refusal naming the directory and choices, or ``None`` when no
@@ -10686,29 +10735,17 @@ def _added_directory_refusal(pane: str) -> ClaudeAddDirectoryPrompt | None:
     headline = _terminal_dialog_headline(pane)
     if headline is None or not headline.startswith(_ADDED_DIRECTORY_HEADLINE):
         return None
-    rows = [line.strip().strip("│").strip() for line in pane.splitlines()]
-    start = max(index for index, row in enumerate(rows) if row.startswith(headline))
-    directory = headline[len(_ADDED_DIRECTORY_HEADLINE) :].strip(" :") or next(
-        (row for row in rows[start + 1 :] if row), ""
-    )
-    options: list[str] = []
-    for row in rows[start + 1 :]:
-        if row.startswith(_CLAUDE_PROMPT_GLYPH):
-            options = [row]
-        elif options and row and not _DIALOG_FOOTER_RE.search(row):
-            options.append(row)
-        elif options:
-            break
-    choices = tuple(
-        re.sub(r"^\d+\.\s*", "", option.removeprefix(_CLAUDE_PROMPT_GLYPH).strip())
-        for option in options
-    )
+    region = _terminal_dialog_region(pane)
+    rows = [" ".join(row.strip().strip("│").split()) for row in region[:2]]
+    directory = rows[0][len(_ADDED_DIRECTORY_HEADLINE) :].strip(" :")
+    if not directory and len(rows) > 1:
+        directory = rows[1]
     return ClaudeAddDirectoryPrompt(
         f"Claude Code is waiting for an answer in its terminal ({headline}), so the "
         "message was not delivered. Open the terminal, choose whether to add the "
         "directory, then resend your message." + _format_terminal_failure_tail(pane),
         directory=directory[:200] or None,
-        options=choices,
+        options=_dialog_choices(region),
     )
 
 

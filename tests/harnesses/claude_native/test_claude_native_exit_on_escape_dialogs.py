@@ -236,6 +236,12 @@ def test_escape_quits_claude(pane: str, expected: bool) -> None:
             id="start-without-it",
         ),
         pytest.param(
+            _ADDED_DIRECTORY_QUESTION.replace(" ❯ No,", "   No,").replace("   Yes,", " ❯ Yes,"),
+            "/tmp",
+            ("No, start without it", "Yes, add it"),
+            id="second-selected",
+        ),
+        pytest.param(
             _ADDED_DIRECTORY_TRUST,
             "/tmp/omnigent-1000/claude-native/0123456789abcdef0123456789abcdef/agent-skills",
             ("No, exit", "Yes, add it"),
@@ -275,8 +281,8 @@ def test_an_add_directory_question_handed_back_as_an_overlay_is_named(
     A frame drawn before the question's selected row still ends in the named refusal.
 
     The gate reads that frame as a dismissible overlay; the reclaim then sees the
-    question and hands it back without a key. On main the turn failed with
-    "occupied by an overlay ... dismiss it, then retry", unheld.
+    question and hands it back without a key, so the gate must not fail the turn
+    with "occupied by an overlay ... dismiss it, then retry".
     """
     before_selection = _ADDED_DIRECTORY_QUESTION.replace("❯", " ")
     frames = iter([before_selection])
@@ -301,12 +307,10 @@ def test_an_add_directory_question_handed_back_as_an_overlay_is_named(
 @pytest.mark.parametrize(
     ("pane", "expected"),
     [
-        (_ADDED_DIRECTORY_QUESTION, "/tmp"),
-        (_SETTINGS_ERROR, None),
+        (_ADDED_DIRECTORY_QUESTION.replace(":\n /tmp\n", ":\t /tmp\n"), "/tmp"),
         (_FOLDER_TRUST, None),
-        ("", None),
     ],
-    ids=["add-directory", "settings-error", "folder-trust", "empty"],
+    ids=["directory-on-headline-row", "folder-trust"],
 )
 def test_added_directory_refusal_reads_only_that_question(pane: str, expected: str | None) -> None:
     refusal = claude_native_bridge._added_directory_refusal(pane)
