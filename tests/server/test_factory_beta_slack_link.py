@@ -1666,6 +1666,30 @@ async def test_a_rule_watchers_fire_is_judged_against_its_rule(
     assert tasks.get(task.id).state == "paused"
 
 
+def _saved_rule(
+    factory: Any, project: str, owner: str, provider: str, source: str
+) -> WatcherTarget:
+    """Store a rule on *source*, as a save would, and return its watcher's target."""
+    rule = ConnectionRule(
+        id=uuid.uuid4().hex,
+        project_id=project,
+        provider=provider,
+        provider_instance="example",
+        source_scope={PROVIDERS[provider].source_name: source},
+        scope_key="example",
+        account_ref=ConnectionAccountRef("example", owner),
+        events=list(PROVIDERS[provider].poll_instructions),
+        filters={},
+        desired_state="active",
+        revision=1,
+        created_by=owner,
+        created_at=1,
+        request_key=uuid.uuid4().hex,
+    )
+    assert ConnectionRuleStore(factory.beta).put(rule, expected_revision=None)
+    return WatcherTarget(project, rule.id, "connection_rule", provider)
+
+
 @pytest.mark.asyncio
 async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -> None:
     """Start and both Repairs read the live check the fire reads before writing anything: a
@@ -1683,29 +1707,9 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
     record = factory.project(project)
     owner, agent = record.user_id, task.agent_id
 
-    def saved_rule(provider: str, source: str) -> WatcherTarget:
-        rule = ConnectionRule(
-            id=uuid.uuid4().hex,
-            project_id=project,
-            provider=provider,
-            provider_instance="example",
-            source_scope={PROVIDERS[provider].source_name: source},
-            scope_key="example",
-            account_ref=ConnectionAccountRef("example", owner),
-            events=list(PROVIDERS[provider].poll_instructions),
-            filters={},
-            desired_state="active",
-            revision=1,
-            created_by=owner,
-            created_at=1,
-            request_key=uuid.uuid4().hex,
-        )
-        assert ConnectionRuleStore(factory.beta).put(rule, expected_revision=None)
-        return WatcherTarget(project, rule.id, "connection_rule", provider)
-
     sandbox = ManagerPlacement(execution_target="managed_sandbox")
     interrupted: list[str] = []
-    github = saved_rule("github", "example/widgets")
+    github = _saved_rule(factory, project, owner, "github", "example/widgets")
     first = ensure_manager(factory, record, github, agent, placement=sandbox)
     # Its run ended with a reply in the rule's format, which has no Slack threads.
     session = factory.conversation_store.create_conversation()
@@ -1733,7 +1737,7 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
     assert tasks.get(repaired["manager_task_id"]).prompt == built[1]["prompt"]
     assert not {"slack_recovery", "slack_checked_through", "manager_residual"} & repaired.keys()
 
-    jira = saved_rule("jira", "EXAMPLE")
+    jira = _saved_rule(factory, project, owner, "jira", "EXAMPLE")
     key = (project, "connection_rule", jira.connection_id)
 
     def refused(step: Callable[[], object]) -> None:
@@ -1767,6 +1771,45 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
     resumed = set_desired_state(factory, jira, "active", actor=owner)
     assert resumed["desired_state"] == "active" and tasks.get(task.id).state == "paused"
     assert interrupted == []
+
+
+@pytest.mark.asyncio
+async def test_a_rules_sandbox_repair_retires_only_a_watcher_its_operation_holds(
+    make: Any,
+) -> None:
+    """A deleted watcher's sandbox Repair saves no Slack record, and a Repair whose marker
+    another operation took over leaves the watcher in place."""
+    from omnigent.factory.beta.slack_manager import ensure_manager, repair_sandbox_manager
+
+    app, _client, project, _binding, task = await _manager(make)
+    factory, tasks = app.state.factory, app.state.scheduled_task_store
+    record = factory.project(project)
+    github = _saved_rule(factory, project, record.user_id, "github", "example/widgets")
+    sandbox = ManagerPlacement(execution_target="managed_sandbox")
+
+    def repair(placement: ManagerPlacement) -> dict[str, Any]:
+        return repair_sandbox_manager(
+            factory, record, github, task.agent_id, placement=placement, interrupt=lambda _: None
+        )
+
+    first = ensure_manager(factory, record, github, task.agent_id, placement=sandbox)
+    tasks.delete(first["manager_task_id"])
+    rebuilt = await asyncio.to_thread(repair, sandbox)
+    assert rebuilt["manager_task_id"] != first["manager_task_id"]
+    assert not {"slack_recovery", "slack_checked_through", "manager_residual"} & rebuilt.keys()
+
+    def take_over(_task: object) -> None:
+        marker = {"token": uuid.uuid4().hex, "started_at": int(factory.beta.now())}
+        changed = {"manager_operation": marker}
+        assert factory.beta.update_claim_metadata(
+            project, "connection_rule", github.connection_id, changed, claim_kind=None
+        )
+
+    with pytest.raises(OmnigentError) as stale:
+        repair(replace(sandbox, guard=take_over))
+    assert stale.value.message.endswith(" changed; retry Repair")
+    survivor = tasks.get(rebuilt["manager_task_id"])
+    assert survivor is not None and survivor.state != "deleted"
 
 
 @pytest.mark.asyncio

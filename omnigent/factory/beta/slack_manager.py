@@ -1178,18 +1178,20 @@ def repair_sandbox_manager(
                 recovery = fallback_record(
                     scope, payload.get(CHECKPOINT_FIELD), payload.get("linked_at")
                 )
+            changes: dict[str, Any] = {}
             if recovery is not None:
-                changes: dict[str, Any] = {RECOVERY_FIELD: {**recovery, "task_id": task_id}}
+                changes[RECOVERY_FIELD] = {**recovery, "task_id": task_id}
                 if recovery.get("complete") and recovery.get("checked_through"):
                     changes[CHECKPOINT_FIELD] = recovery["checked_through"]
-                if not factory.beta.update_claim_metadata(
-                    *key,
-                    changes,
-                    claim_kind=claim,
-                    expected_metadata={"manager_task_id": task_id, "manager_operation": operation},
-                ):
-                    raise OmnigentError(changed, code=ErrorCode.CONFLICT)
-                payload.update(changes)
+            # With or without a record, only a watcher this operation still holds is retired.
+            if not factory.beta.update_claim_metadata(
+                *key,
+                changes,
+                claim_kind=claim,
+                expected_metadata={"manager_task_id": task_id, "manager_operation": operation},
+            ):
+                raise OmnigentError(changed, code=ErrorCode.CONFLICT)
+            payload.update(changes)
             if task_id is not None:
                 retire_watcher(
                     factory,
