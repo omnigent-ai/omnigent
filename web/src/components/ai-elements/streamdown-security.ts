@@ -4,6 +4,7 @@ import type { MathPlugin } from "@streamdown/math";
 import { mermaid } from "./mermaidPlugin";
 import { defaultRehypePlugins, type LinkSafetyConfig, type StreamdownProps } from "streamdown";
 import { lazyCodePlugin } from "./lazyCodePlugin";
+import { isChunkLoadError, reloadAfterChunkError } from "@/lib/chunkLoadRecovery";
 
 type StreamdownRehypePlugins = NonNullable<StreamdownProps["rehypePlugins"]>;
 type StreamdownRehypePlugin = StreamdownRehypePlugins[number];
@@ -67,8 +68,10 @@ export function useStreamdownPlugins(source: unknown): StreamdownPlugins {
       () => {
         if (active) rerender();
       },
-      () => {
-        if (active) window.addEventListener("online", rerender, { once: true });
+      (error: unknown) => {
+        if (!active) return;
+        if (isChunkLoadError(error)) reloadAfterChunkError();
+        window.addEventListener("online", rerender, { once: true });
       },
     );
     return () => {
