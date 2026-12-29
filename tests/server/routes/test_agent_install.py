@@ -31,6 +31,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, UnifiedAuthProvider
 from omnigent.server.routes._session_create_validation import require_user_agent_visible
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
+from omnigent.spec.types import ApiKeyAuth
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -57,7 +58,12 @@ def conversation_store(db_uri: str) -> SqlAlchemyConversationStore:
 
 
 def _app(
-    agent_store, artifact_store, tmp_path: Path, auth_provider, conversation_store=None
+    agent_store,
+    artifact_store,
+    tmp_path: Path,
+    auth_provider,
+    conversation_store=None,
+    agent_cache: AgentCache | None = None,
 ) -> FastAPI:
     app = FastAPI()
 
@@ -68,7 +74,7 @@ def _app(
     app.include_router(
         create_builtin_agents_router(
             agent_store,
-            AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+            agent_cache or AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
             artifact_store=artifact_store,
             conversation_store=conversation_store,
             auth_provider=auth_provider,
@@ -752,6 +758,59 @@ async def test_install_publishes_to_the_cache_under_the_install_lock(client, mon
     assert (await _install(client, ALICE, "orion", "v1")).status_code == 200
     assert (await _install(client, ALICE, "orion", "v2")).status_code == 200
     assert held == [True, True]
+
+
+async def test_install_warms_the_cache_without_expanding_env_references(
+    agent_store, artifact_store, tmp_path, monkeypatch
+) -> None:
+    """A user agent's ``${VAR}`` references stay literal in the cache its install warms.
+
+    User agents are tenant input, so neither the spec a session launch reads nor the
+    listing's refill of a cold cache may carry values from the server environment.
+    """
+    monkeypatch.setenv("INSTALL_EXECUTOR_KEY", "server-env-key")
+    monkeypatch.setenv("INSTALL_EXECUTOR_URL", "https://server-env.invalid/v1")
+    key_ref, url_ref = "${INSTALL_EXECUTOR_KEY}", "${INSTALL_EXECUTOR_URL}"
+    executor = {
+        "harness": "openai-agents",
+        "model": "gpt-4o",
+        "auth": {"type": "api_key", "api_key": key_ref, "base_url": url_ref},
+    }
+    config = json.dumps({"name": "orion", "prompt": "Orion", "executor": executor}).encode()
+    bundle = io.BytesIO()
+    with tarfile.open(fileobj=bundle, mode="w:gz") as tar:
+        member = tarfile.TarInfo("omnigent.yaml")
+        member.size = len(config)
+        tar.addfile(member, io.BytesIO(config))
+    cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    provider = UnifiedAuthProvider(source="header", local_single_user=False)
+    app = _app(agent_store, artifact_store, tmp_path, provider, agent_cache=cache)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        installed = await client.post(
+            "/v1/agents",
+            headers=ALICE,
+            files={"bundle": ("bundle.tar.gz", bundle.getvalue(), "application/gzip")},
+        )
+        assert installed.status_code == 200, installed.text
+        agent = agent_store.get(installed.json()["id"])
+        assert agent is not None and not agent.operator_authored
+        warmed = cache.peek_spec(agent.id, agent.bundle_location)
+        launched = cache.load(agent.id, agent.bundle_location).spec
+        # A cold cache, as after a restart, is refilled by the listing.
+        cache.evict(agent.id)
+        listed = await client.get("/v1/agents", params={"scope": "user"}, headers=ALICE)
+        assert listed.status_code == 200, listed.text
+        refilled = cache.peek_spec(agent.id, agent.bundle_location)
+
+    assert "server-env" not in installed.text
+    assert "server-env" not in listed.text
+    for spec in (warmed, launched, refilled):
+        assert spec is not None and spec.executor is not None
+        auth = spec.executor.auth
+        assert isinstance(auth, ApiKeyAuth)
+        assert (auth.api_key, auth.base_url) == (key_ref, url_ref)
 
 
 async def test_my_agents_page_with_after(client) -> None:
