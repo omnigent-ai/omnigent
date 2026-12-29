@@ -3456,6 +3456,31 @@ async def test_a_timer_firing_wakes_its_session(store, repeat, session) -> None:
     assert (saved.state, saved.last_run_at, saved.host_id) == ("active", None, _HOST_ID)
 
 
+@pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
+async def test_a_timer_wake_the_runner_holds_is_running_until_its_turn_ends(store, repeat) -> None:
+    claimed = _claim_timer(store, repeat=repeat)
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        progress = fire_mod._PROMPT_SEND_PROGRESS.get()
+        assert progress is not None
+        await progress.begin()
+        progress.held = True
+
+    sessions = _ExistingConversationStore(_timer_session())
+    deps = _timer_deps(store, conversation_store=sessions)
+    await ClaimedRunExecutor(deps, launch_dispatch=dispatch).fire(claimed.task, claimed.lease)
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.conversation_id, run.error_code) == ("running", _CONV_ID, None)
+    # The session's turn ending is what settles it.
+    assert store.get_running_run_by_conversation(_CONV_ID).id == run.id
+    store.update_run(run.id, status="succeeded", finished_at=int(claimed.clock.now()))
+    if repeat:
+        assert [r.status for r in _runs(store, claimed.task)] == ["succeeded"]
+    else:
+        # A one-shot timer leaves nothing behind once its held wake is decided.
+        assert store.get(claimed.task.id) is None
+
+
 @pytest.mark.parametrize(
     ("late_s", "wait_s"),
     [(0, (15, 30)), (45, (30, 60)), (100, (60, 120)), (130, (120, 240)), (900, (150, 300))],

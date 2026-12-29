@@ -272,6 +272,8 @@ class _PromptSendProgress:
     started: bool = False
     # A failure a retry would only repeat, such as a wake the server is backing off from.
     retry_would_repeat: bool = False
+    # The runner holds the prompt behind a turn under way instead of starting one on it.
+    held: bool = False
 
     async def begin(self) -> None:
         """Record the dispatch, then mark the send as begun."""
@@ -1852,7 +1854,8 @@ async def _continue_session(
         await clear_manager_checkpoint_after_send(deps.app_state)
     finally:
         _PROMPT_SEND_PROGRESS.reset(progress_token)
-    await recorder.finish("succeeded", conversation_id=session_id)
+    # A held prompt is only dispatched: the session's turn ending settles its run.
+    await recorder.finish("running" if progress.held else "succeeded", conversation_id=session_id)
     _logger.info("scheduled fire: task %s continued session %s", task.id, session_id)
 
 
@@ -4246,6 +4249,8 @@ async def _send_prompt(
         )
         if result.accepted:
             log_prompt_sent(conv.id, dispatch_id=dispatch_id)
+            if progress is not None:
+                progress.held = result.held
         else:
             log_delivery(
                 "scheduled_run_prompt_not_accepted",
@@ -5267,7 +5272,12 @@ async def _fire_timer(
             error_code="launch_failed",
         )
         return
-    await recorder.finish("succeeded", conversation_id=conv.id)
+    # A held wake is only dispatched: the session's turn ending settles its run.
+    progress = _PROMPT_SEND_PROGRESS.get()
+    await recorder.finish(
+        "running" if progress is not None and progress.held else "succeeded",
+        conversation_id=conv.id,
+    )
 
 
 class ClaimedRunExecutor:
