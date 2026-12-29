@@ -8010,7 +8010,7 @@ def inject_user_message(
     rejects that guess ("Unknown command: /<name>") it drops the whole
     message without calling the model, so after such a submit the pane
     is watched briefly for the rejection and the message is re-delivered
-    escaped (space prefix) as plain user text — the message is never
+    escaped (backslash prefix) as plain user text — the message is never
     silently swallowed. A recognized skill prints no rejection and runs
     exactly as before. Such a command's arguments are pasted after its
     ``/name `` has rendered: pasted together, arguments that collapse into
@@ -14278,7 +14278,7 @@ def _attachment_transcript_items_from_entry(
         item_type="message",
         data={
             "role": "user",
-            "content": [{"type": "input_text", "text": _unwrap_pasted_content_markers(prompt)}],
+            "content": [{"type": "input_text", "text": _mirrored_user_text(prompt)}],
         },
         response_id=_response_id_from_source(source_key),
         agent_message_candidate=_is_agent_notification_text(
@@ -14663,16 +14663,33 @@ def _escape_slash_command_text(content: str) -> str:
     """
     Return *content* escaped so it is treated as plain user text.
 
-    Inserts a space immediately before the leading slash. Claude Code sees
-    a non-slash first character, so the input is submitted as a regular
-    message, while the user still sees their original slash. An invisible
-    prefix does not work: Claude Code strips invisible characters before
-    it parses the command.
+    Inserts a backslash immediately before the leading slash, so Claude Code
+    submits the input as a regular message. Whitespace and invisible prefixes
+    do not work: Claude Code strips both before it parses the command.
+    :func:`_unescape_slash_command_text` restores the text for the mirror.
     """
-    match = re.match(r"^(\s*)(/)(.*)$", content, re.DOTALL)
+    match = re.match(r"^(\s*)(/.*)$", content, re.DOTALL)
     if not match:
         return content
-    return f"{match.group(1)} {match.group(2)}{match.group(3)}"
+    return f"{match.group(1)}\\{match.group(2)}"
+
+
+def _unescape_slash_command_text(text: str) -> str:
+    r"""
+    Undo :func:`_escape_slash_command_text` on a prompt Claude Code recorded.
+
+    :param text: User prompt text, e.g. ``"\/permissions"``.
+    :returns: The text as the person typed it, e.g. ``"/permissions"``.
+    """
+    match = re.match(r"^(\s*)\\/\S", text)
+    if match is None:
+        return text
+    return match.group(1) + text[match.end(1) + 1 :]
+
+
+def _mirrored_user_text(text: str) -> str:
+    """Return a recorded user prompt as the person sent it, for the chat mirror."""
+    return _unescape_slash_command_text(_unwrap_pasted_content_markers(text))
 
 
 def _escape_unsupported_slash_command(content: str) -> str:
@@ -15343,9 +15360,7 @@ def _user_transcript_items_from_entry(
                 item_type="message",
                 data={
                     "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": _unwrap_pasted_content_markers(content)}
-                    ],
+                    "content": [{"type": "input_text", "text": _mirrored_user_text(content)}],
                 },
                 response_id=fallback_response_id,
                 agent_message_candidate=_is_agent_notification_text(
@@ -15397,9 +15412,7 @@ def _user_transcript_items_from_entry(
                 or _is_system_reminder_text(text, origin=entry.get("origin"))
             ):
                 continue
-            user_blocks.append(
-                {"type": "input_text", "text": _unwrap_pasted_content_markers(text)}
-            )
+            user_blocks.append({"type": "input_text", "text": _mirrored_user_text(text)})
             saw_user_text = True
             continue
         if block_type != "tool_result":

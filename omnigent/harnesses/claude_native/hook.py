@@ -26,6 +26,7 @@ from omnigent.harnesses.claude_native.bridge import (
     CLAUDE_STARTUP_CONTEXT_FILE,
     CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
     _offset_after_last_main_reply,
+    _unescape_slash_command_text,
     approval_wait_marker_path,
     declined_project_mcp_warning,
     hold_approval_wait_marker,
@@ -1555,7 +1556,10 @@ def _context_matches_prompt(prompt_path: Path, payload: str) -> bool:
         prompt = json.loads(payload).get("prompt")
     except (ValueError, AttributeError):
         return False
-    return isinstance(prompt, str) and " ".join(prompt.split()) == " ".join(expected.split())
+    if not isinstance(prompt, str):
+        return False
+    prompt = _unescape_slash_command_text(prompt)
+    return " ".join(prompt.split()) == " ".join(expected.split())
 
 
 def _parse_evaluate_policy_args(argv: list[str]) -> argparse.Namespace:

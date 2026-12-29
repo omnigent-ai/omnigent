@@ -30,8 +30,8 @@ _CLAUDE_MOCK_MODEL = "claude-sonnet-4-20250514"
 # the reported session state.
 _LOGIN_EXPIRED_LINE = "Login expired · Please run /login"
 
-# A dropped command must never reach the model as space-prefixed prose.
-_ESCAPED_LOGIN = " /login"
+# A dropped command must never reach the model as escaped prose.
+_ESCAPED_LOGIN = "\\/login"
 
 # claude-native auto-launch + first-run pre-accept + first mock turn.
 _FIRST_TURN_TIMEOUT_MS = 180_000
@@ -178,10 +178,10 @@ def test_login_slash_is_not_silently_spent_on_the_model(
     escaped_at_model = False
     deadline = time.monotonic() + _LOGIN_TURN_WATCH_S
     while time.monotonic() < deadline:
-        if any(text == _ESCAPED_LOGIN for text in _user_item_texts(base_url, session_id)):
+        if any(text.strip() == "/login" for text in _user_item_texts(base_url, session_id)):
             escaped_in_transcript = True
             break
-        # Match the whole JSON string: "Please run /login" also contains " /login".
+        # Match the whole JSON string, not a longer message that contains it.
         if json.dumps(_ESCAPED_LOGIN) in _captured_request_blob(mock_llm_server_url):
             escaped_at_model = True
             break
@@ -189,8 +189,7 @@ def test_login_slash_is_not_silently_spent_on_the_model(
 
     if escaped_in_transcript or escaped_at_model:
         where = (
-            "the canonical transcript recorded the composer's /login as the "
-            f"escaped prose message {_ESCAPED_LOGIN!r}"
+            "the canonical transcript recorded the composer's /login as a user message"
             if escaped_in_transcript
             else f"the model received a request carrying {_ESCAPED_LOGIN!r}"
         )
