@@ -14719,7 +14719,7 @@ def _record_escaped_prompt(bridge_dir: Path, text: str) -> None:
     recent = [*read_escaped_prompts(bridge_dir), " ".join(text.split())]
     try:
         _write_json_file(path, {"prompts": recent[-_ESCAPED_PROMPTS_LIMIT:]})
-    except OSError:
+    except (OSError, RuntimeError):
         _logger.warning("claude-native: could not record an escaped prompt", exc_info=True)
 
 

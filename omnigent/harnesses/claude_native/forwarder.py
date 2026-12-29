@@ -6985,8 +6985,8 @@ async def _forward_available_items(
         dedupe.pending_settled_response_id,
         dedupe.pending_settled_at,
         end_offset,
-        *((transcript_root,) if transcript_root is not None else ()),
-        **({"escaped_prompts": escaped_prompts} if escaped_prompts else {}),
+        transcript_root=transcript_root,
+        escaped_prompts=escaped_prompts,
     )
     items = result.items
     if not items:
