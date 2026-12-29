@@ -209,6 +209,11 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
+from omnigent.server.disconnect_evidence import (
+    drop_fields,
+    note_runner_continued_elsewhere,
+    recent_runner_drop,
+)
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
@@ -6609,6 +6614,7 @@ async def _mark_runner_sessions_offline_once(
         if _runner_stamp_is_live_elsewhere(
             stamp=binding[1], reference_stamp=conv.runner_last_seen
         ):
+            note_runner_continued_elsewhere(conv.runner_id)
             _relinquish_session_live_state(conv.id)
             _logger.info(
                 "Runner %s renewed liveness for session %s during offline sweep; "
@@ -13126,6 +13132,8 @@ async def _relay_runner_stream(
     # Intake and tunnel connection here when the outage began; see the failure below.
     outage_intake: int | None = None
     outage_generation: int | None = None
+    # Wall-clock start of the attempt whose stream the outage cut; its drop is no older.
+    outage_attempt_started_at = 0.0
     retries = 0
 
     def _on_stream_ready() -> None:
@@ -13166,6 +13174,7 @@ async def _relay_runner_stream(
 
     while True:
         started = loop.time()
+        attempt_started_at = time.time()
         try:
             await _relay_runner_stream_once(
                 session_id,
@@ -13189,6 +13198,7 @@ async def _relay_runner_stream(
                 outage_turn_id = _session_active_response_cache.get(session_id)
                 outage_intake = _next_status_intake()
                 outage_generation = _relay_connection_generation(runner_client)
+                outage_attempt_started_at = attempt_started_at
                 _logger.info(
                     "Relay: runner transport lost for session=%s (intentional=%s, grace=%.1fs)",
                     session_id,
@@ -13257,6 +13267,9 @@ async def _relay_runner_stream(
                 decision = "failed_mid_turn"
             else:
                 decision = "idle_no_failure"
+            drop = drop_fields(
+                recent_runner_drop(outage_runner_id, since=outage_attempt_started_at)
+            )
             # One row per outage outcome: which branch below fired, how long the
             # runner was gone against the grace, and how many retries it got.
             _logger.warning(
@@ -13280,6 +13293,7 @@ async def _relay_runner_stream(
                     retries=retries,
                     telemetry_schema=_RELAY_TELEMETRY_SCHEMA,
                     **shutdown_state.disconnect_attributes(outage_runner_id),
+                    **drop,
                 ),
             )
             if decision == "intentional_stop":
@@ -13305,6 +13319,7 @@ async def _relay_runner_stream(
             elif decision in ("live_elsewhere", "handed_off"):
                 # The runner re-tunnelled to another replica before this one
                 # noticed the drop; that replica now owns the turn.
+                note_runner_continued_elsewhere(outage_runner_id)
                 _relinquish_session_live_state(session_id)
                 _logger.info(
                     "Relay: runner live on another replica for session=%s; no failure to report",
@@ -13346,6 +13361,7 @@ async def _relay_runner_stream(
                     conversation_store,
                     runner_id,
                     status_intake=outage_intake if reconnected else None,
+                    disconnect_evidence=drop,
                 )
             return
 
@@ -13367,7 +13383,10 @@ def _host_recovery_owns_turn(recovery: SessionRecovery | None, conv: Conversatio
 
 
 def _publish_turn_lost_with_runner(
-    session_id: str, *, status_intake: int | None = None
+    session_id: str,
+    *,
+    status_intake: int | None = None,
+    disconnect_evidence: Mapping[str, str] | None = None,
 ) -> tuple[int, str | None] | None:
     """
     Publish a failed status for a turn whose runner is gone, as a runner disconnect.
@@ -13376,6 +13395,7 @@ def _publish_turn_lost_with_runner(
     truncation.
 
     :param status_intake: The observation's intake, so newer edges still win.
+    :param disconnect_evidence: Drop attributes for the failure row, e.g. its close code.
     :returns: The failure's intake and the turn it ended, or ``None`` if it didn't apply.
     """
     if status_intake is None:
@@ -13393,6 +13413,7 @@ def _publish_turn_lost_with_runner(
         _RUNNER_DISCONNECT_ERROR,
         failure_origin="runner_disconnected_mid_turn",
         status_intake=status_intake,
+        disconnect_evidence=disconnect_evidence,
     )
     if _session_status_cache.get(session_id) != "failed":
         return None
@@ -13444,9 +13465,12 @@ async def _fail_turn_lost_with_runner(
     runner_id: str | None,
     *,
     status_intake: int | None = None,
+    disconnect_evidence: Mapping[str, str] | None = None,
 ) -> None:
     """Fail a turn whose runner is gone, as a runner disconnect, recording it if it applied."""
-    failure = _publish_turn_lost_with_runner(session_id, status_intake=status_intake)
+    failure = _publish_turn_lost_with_runner(
+        session_id, status_intake=status_intake, disconnect_evidence=disconnect_evidence
+    )
     if failure is not None:
         await _record_turn_lost_with_runner(session_id, conversation_store, runner_id, failure)
 

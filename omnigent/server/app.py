@@ -142,7 +142,15 @@ from omnigent.server.background_session_titles import (
     install_coordinator as install_background_title_coordinator,
 )
 from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
-from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
+from omnigent.server.disconnect_evidence import (
+    DisconnectEvidence,
+    drop_attributes,
+    drop_fields,
+    note_runner_continued_elsewhere,
+    recent_runner_drop,
+    record_runner_connection,
+    remember_runner_drop,
+)
 from omnigent.server.feature_flags import (
     DeploymentGate,
     Feature,
@@ -6618,6 +6626,7 @@ def create_app(
         if _runner_live_on_another_replica_from_conversations(
             affected, runner_id, reference_stamp
         ):
+            note_runner_continued_elsewhere(runner_id)
             for conv in affected:
                 _relinquish_session_live_state(conv.id)
             _logger.info(
@@ -6646,6 +6655,7 @@ def create_app(
             if _runner_live_on_another_replica_from_conversations(
                 affected, runner_id, reference_stamp
             ):
+                note_runner_continued_elsewhere(runner_id)
                 for conv in affected:
                     _relinquish_session_live_state(conv.id)
                 return
@@ -6664,6 +6674,7 @@ def create_app(
                     and conv.live_status in ("idle", "failed")
                 ):
                     # Another replica settled this turn while this replica kept its old cache.
+                    note_runner_continued_elsewhere(runner_id)
                     _relinquish_session_live_state(conv.id)
                     _clear_departed_runner_background_work(conv, int(time.time()))
                     continue
@@ -7030,6 +7041,14 @@ def create_app(
         from omnigent.server.routes.sessions import _note_runner_idle_shutdown
 
         idle_shutdown = connection.peer_close_reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+        evidence = DisconnectEvidence.from_session(connection)
+        # The runner is alive and re-tunnels elsewhere on our shutdown or a handoff.
+        handed_off = (
+            shutdown_state.server_shutting_down()
+            or shutdown_state.runner_handoff_reason(runner_id) is not None
+        )
+        # A relay or reconnect that fails the turn later reads this drop back.
+        remember_runner_drop(runner_id, evidence, handed_off=handed_off)
         _logger.info(
             "Runner disconnected",
             extra=debug_event(
@@ -7051,10 +7070,7 @@ def create_app(
         # Graceful disconnect: clear the persisted liveness stamp so other replicas
         # flip offline at once. Not on our own shutdown or a handoff: the runner is
         # alive and re-tunnels elsewhere, which must not settle its turns to idle.
-        if (
-            shutdown_state.server_shutting_down()
-            or shutdown_state.runner_handoff_reason(runner_id) is not None
-        ):
+        if handed_off:
             session_live_state.touch_runner_liveness([runner_id])
         else:
             session_live_state.clear_runner_liveness(runner_id)
@@ -7067,7 +7083,7 @@ def create_app(
                 runner_id,
                 reference_stamp,
                 idle_shutdown=idle_shutdown,
-                evidence=DisconnectEvidence.from_session(connection),
+                evidence=evidence,
             ),
             name=f"runner-disconnect-grace-{runner_id}",
         )
@@ -7169,6 +7185,7 @@ def create_app(
         )
         from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
         from omnigent.server.routes._sessions.orchestration import (
+            RUNNER_DISCONNECT_GRACE_S,
             _host_recovery_owns_turn,
             _publish_turn_lost_with_runner,
             _record_turn_lost_with_runner,
@@ -7184,6 +7201,21 @@ def create_app(
             return
         # Status edges applied after this point come from work on this connection.
         connect_intake = _next_status_intake()
+        # A turn this reconnect finds lost was ended by the previous connection's drop,
+        # however long a host hold kept it; fall back to the grace when that is unknown.
+        # Skip a drop the runner continued on another replica after; the turn may have run there.
+        previous_connected_at = record_runner_connection(runner_id, connection.connected_at)
+        lost_turn_drop = drop_fields(
+            recent_runner_drop(
+                runner_id,
+                since=(
+                    connection.connected_at - RUNNER_DISCONNECT_GRACE_S
+                    if previous_connected_at is None
+                    else previous_connected_at
+                ),
+                include_handoffs=False,
+            )
+        )
         _logger.info(
             "Runner connected",
             extra=debug_event("runner_connected", runner_id=runner_id),
@@ -7478,7 +7510,11 @@ def create_app(
                                 )
                         # No await from here to the publish.
                         failure = (
-                            _publish_turn_lost_with_runner(conv.id, status_intake=connect_intake)
+                            _publish_turn_lost_with_runner(
+                                conv.id,
+                                status_intake=connect_intake,
+                                disconnect_evidence=lost_turn_drop,
+                            )
                             if owner is not None
                             and owner.runner_id == runner_id
                             and owner.host_id == conv.host_id
