@@ -502,7 +502,9 @@ async def _refresh_claude_permission_hook_auth(
             token = await asyncio.to_thread(auth_token_factory)
             if token and token != last_token:
                 headers = databricks_request_headers(server_url, bearer_token=token)
-                if update_permission_hook_auth_headers(bridge_dir, headers):
+                if await asyncio.to_thread(
+                    update_permission_hook_auth_headers, bridge_dir, headers
+                ):
                     last_token = token
         except asyncio.CancelledError:
             raise
