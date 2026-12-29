@@ -301,7 +301,7 @@ def pause_unbound_manager(
     label = connection_label(provider)
     key = (target.project_id, target.kind, target.connection_id)
     project = factory.project(target.project_id, refresh_gate=False)
-    reason = f"The {label} or its project is no longer available; the manager is paused."
+    reason = f"The {label} or its project is no longer available; the watcher is paused."
     if project is not None and factory_enabled(project.config):
         if binding is not None and binding.get("v") == 1:
             generated = is_current_watcher(provider, binding, task)
@@ -506,7 +506,7 @@ def stop_manager(
             return "manager_reference_cleared"
         if target is not None and snapshot is None:
             raise _ManagerRetirementConflict(
-                f"The {provider.name} manager changed; retry", code=ErrorCode.CONFLICT
+                f"The {provider.name} watcher changed; retry", code=ErrorCode.CONFLICT
             )
     if document.get(provider.created_task_field) != task_id:
         # Only a watcher its connection created may be deleted; any other automation stays.
@@ -653,7 +653,7 @@ def cleanup_pending_manager(
         )
     task_id = pending["task_id"]
     if task_id == payload.get("manager_task_id"):
-        raise OmnigentError(f"The {provider.name} manager changed; retry", code=ErrorCode.CONFLICT)
+        raise OmnigentError(f"The {provider.name} watcher changed; retry", code=ErrorCode.CONFLICT)
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
@@ -1361,7 +1361,7 @@ def _audit(
 def _require_owner(task: ScheduledTask, owner: str | None, provider: ConnectionProvider) -> None:
     if not owns_scheduled_task(task, scheduled_task_owner_id(owner), include_deleted=True):
         raise OmnigentError(
-            f"The {provider.name} manager belongs to another owner", code=ErrorCode.CONFLICT
+            f"The {provider.name} watcher belongs to another owner", code=ErrorCode.CONFLICT
         )
 
 

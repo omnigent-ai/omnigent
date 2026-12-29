@@ -72,7 +72,7 @@ class ConnectionProvider:
     account_instructions: str = ""
     #: What its watcher reads for each event it handles, keyed by CAPABILITIES' event names.
     poll_instructions: Mapping[str, str] = field(default_factory=dict, hash=False)
-    #: Whether its rules may be saved and started.
+    #: Whether this server runs its rules' watchers; every step refuses any other provider's.
     live: bool = False
 
     def owner(self, payload: Mapping[str, Any]) -> str | None:

@@ -94,7 +94,7 @@ async def manager_fire_preflight(
     preflight = factory.slack_manager_preflight
     if preflight is None:
         return None, (
-            f"{provider.name} manager preparation is unavailable.",
+            f"{provider.name} watcher preparation is unavailable.",
             "factory_slack_binding_unavailable",
         )
     if not factory.beta_ready():
@@ -102,7 +102,7 @@ async def manager_fire_preflight(
         if not project_owned:
             return None, refusal
         raise OmnigentError(
-            f"{provider.name} manager storage is temporarily unavailable", code=ErrorCode.CONFLICT
+            f"{provider.name} watcher storage is temporarily unavailable", code=ErrorCode.CONFLICT
         )
     # Resolving factory.beta can wait on a lock worker threads hold, so it runs off the loop too.
     doc = await asyncio.to_thread(
