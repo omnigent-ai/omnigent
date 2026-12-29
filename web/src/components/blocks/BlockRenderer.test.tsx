@@ -725,7 +725,9 @@ describe("BlockRenderer dispatch", () => {
       expect(firstButton.querySelector(".animate-spin")).toBeInTheDocument();
 
       rerender(view([pending, tool(2)]));
-      expect(screen.getByText("1 tool running")).toHaveClass("motion-safe:shimmer");
+      expect(
+        within(screen.getByRole("button", { name: "Tool 1" })).getByText("Tool 1"),
+      ).toHaveClass("motion-safe:shimmer");
       const calls = [first, tool(2), tool(3), tool(4), tool(5)];
       rerender(view(calls));
       const heading = screen.getByRole("button", { name: "Called 4 tools" });
