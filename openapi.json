@@ -32428,10 +32428,21 @@
                   "as_template": {
                     "type": "boolean"
                   },
+                  "builtin_template": {
+                    "type": "string"
+                  },
                   "description": {
                     "type": "string"
                   },
                   "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "new_dialog_builtin_template",
+                      "new_dialog_custom",
+                      "session_rail"
+                    ],
                     "type": "string"
                   }
                 },
