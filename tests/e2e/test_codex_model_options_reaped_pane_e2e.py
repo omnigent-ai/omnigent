@@ -9,9 +9,10 @@ keeps reading snapshots doesn't send the runner a burst of requests every few se
 Once the pane is back, the picker must fill again.
 
 The test runs a real server and runner, the real ``codex`` CLI in tmux, and the mock LLM
-as codex's model provider. The runner reaps a pane 70 s after its 120 s output-busy
-window, checking every 60 s, so the test first waits about 4 min for the reap. It counts
-the server's own requests to the runner from the server log.
+as codex's model provider. Production reaps a pane after a 120 s output-busy window and
+a long idle timeout, checking every 60 s. This test shortens those three clocks through
+env the runner already reads or a test-only override, then counts the server's own
+requests to the runner from the server log.
 
 Run with::
 
@@ -34,12 +35,13 @@ from tests._helpers.native_session import create_native_session
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 
-# Servers hold off a failed catalog fetch from 0.26.0; the compat CI pins older
-# servers and runners.
+# Servers hold off a failed catalog fetch from 0.26.0 and log each runner answer
+# from 0.28.0. Runners need 0.28.0 for the test-only busy-window and scan-interval
+# overrides; older runners keep the production clocks. Compat CI pins older builds.
 pytestmark = [
     pytest.mark.posix_only,
-    pytest.mark.min_server_version("0.26.0"),
-    pytest.mark.min_runner_version("0.26.0"),
+    pytest.mark.min_server_version("0.28.0"),
+    pytest.mark.min_runner_version("0.28.0"),
     pytest.mark.skipif(
         shutil.which("codex") is None or shutil.which("tmux") is None,
         reason="requires real Codex and tmux binaries",
@@ -97,12 +99,8 @@ def _write_codex_config(tmp_path: Path, mock_llm_server_url: str) -> dict[str, s
 def _runner_asks(server_log: Path, session_id: str) -> list[str]:
     """The HTTP status of every model-options request the server sent the runner."""
     text = server_log.read_text(errors="replace") if server_log.exists() else ""
-    needle = f"HTTP Request: GET http://runner/v1/sessions/{session_id}/model-options "
-    return [
-        line.rsplit("HTTP/1.1 ", 1)[-1].split(" ", 1)[0]
-        for line in text.splitlines()
-        if needle in line
-    ]
+    needle = f"Runner model-options answer for {session_id}: HTTP "
+    return [line.split(needle, 1)[1].split()[0] for line in text.splitlines() if needle in line]
 
 
 @pytest.mark.timeout(900)
@@ -120,7 +118,8 @@ def test_reaped_codex_pane_snapshots_hold_off_failed_model_list_fetches(
         server_runner(
             tmp_path / "stack",
             base_env=base_env,
-            server_env=native_env,
+            # The server logs each runner model-options answer at DEBUG.
+            server_env={**native_env, "OMNIGENT_LOG_LEVEL": "DEBUG"},
             server_cwd=_REPO_ROOT,
             poll_interval=0.1,
         ) as stack,
@@ -136,7 +135,9 @@ def test_reaped_codex_pane_snapshots_hold_off_failed_model_list_fetches(
             cwd=_REPO_ROOT,
             env={
                 **native_env,
-                "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S": "70",
+                "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S": "5",
+                "OMNIGENT_TEST_NATIVE_PANE_OUTPUT_BUSY_WINDOW_S": "5",
+                "OMNIGENT_TEST_NATIVE_PANE_REAPER_INTERVAL_S": "1",
                 "OMNIGENT_PROCESS_LOG_FILE": str(runner_log),
                 "OMNIGENT_LOG_LEVEL": "INFO",
             },
@@ -223,3 +224,10 @@ def test_reaped_codex_pane_snapshots_hold_off_failed_model_list_fetches(
         f"{len(statuses)} snapshots asked the dead app-server {len(window_asks)} times; "
         f"each failed fetch should hold off the next"
     )
+    # Request URLs stay out of the server log, even at DEBUG.
+    httpx_request_lines = [
+        line
+        for line in server_log.read_text(errors="replace").splitlines()
+        if "HTTP Request:" in line and f"/v1/sessions/{session_id}/model-options" in line
+    ]
+    assert not httpx_request_lines, f"httpx logged a request URL: {httpx_request_lines[0]}"

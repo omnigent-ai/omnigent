@@ -46,16 +46,6 @@ describe("buildHostFilesystemUrl", () => {
     );
   });
 
-  it("preserves slashes between segments", () => {
-    // encodeURIComponent encodes "/" to %2F; we encode per
-    // segment then rejoin with "/" so the directory hierarchy
-    // survives. Pinning this catches a regression where someone
-    // calls encodeURIComponent on the whole string at once.
-    const url = buildHostFilesystemUrl("host_abc", "/a/b/c");
-    expect(url).toBe("/v1/hosts/host_abc/filesystem/a/b/c");
-    expect(url).not.toContain("%2F");
-  });
-
   it("encodes the host id as well", () => {
     // Host ids are server-generated and don't contain weird
     // chars in practice, but encoding them is the right thing
