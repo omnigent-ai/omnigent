@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
 import uuid
 from dataclasses import replace
 from typing import Any, Literal, TypeGuard
@@ -57,6 +58,8 @@ from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.util.uuid import InvalidUuidError
+
+_logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 50
 #: A rule id is derived from its project and source, so one source holds one rule.
@@ -432,6 +435,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             saved = await asyncio.shield(work)
         except asyncio.CancelledError:
             await asyncio.wait([work])
+            if not work.cancelled() and (error := work.exception()) is not None:
+                # No request is left to report the failure.
+                _logger.warning(
+                    "A rule save failed after its request was cancelled", exc_info=error
+                )
             raise
         return (await views(request, caller, [saved]))[0]
 

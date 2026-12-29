@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from dataclasses import replace
 from typing import Any
@@ -157,6 +158,29 @@ async def test_a_save_registers_its_watcher_with_a_legacy_scheduler(
         assert scheduler.next_run_at(task.id) is not None
     finally:
         scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_save_that_fails_after_its_request_is_cancelled_logs_the_failure(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, client, project = await rule_project(make, db_uri)
+    loop = asyncio.get_running_loop()
+    request: list[asyncio.Task[httpx.Response]] = []
+
+    def fails_after_the_client_goes_away(*args: Any) -> Any:
+        loop.call_soon_threadsafe(request[0].cancel)
+        raise RuntimeError("Synthetic save failure")
+
+    monkeypatch.setattr(connection_rule_reads, "_save_rule", fails_after_the_client_goes_away)
+    request.append(asyncio.create_task(save(client, project, _body())))
+    with caplog.at_level(logging.WARNING, connection_rule_reads.__name__):
+        with pytest.raises(asyncio.CancelledError):
+            await request[0]
+    [record] = [
+        record for record in caplog.records if record.name == connection_rule_reads.__name__
+    ]
+    assert str(record.exc_info[1]) == "Synthetic save failure"
 
 
 @pytest.mark.asyncio
