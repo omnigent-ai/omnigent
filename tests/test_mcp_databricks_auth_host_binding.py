@@ -14,7 +14,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from databricks.sdk.oauth import HostMetadata
 
 from omnigent.harnesses.opencode_native import provider as opencode_provider
 from omnigent.host.connect import _RUNNER_ENV_ALLOWLIST
@@ -207,6 +206,7 @@ def pat_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "DATABRICKS_AUTH_TYPE",
     ):
         monkeypatch.delenv(name, raising=False)
+    HostMetadata = pytest.importorskip("databricks.sdk.oauth").HostMetadata
     # Keep Config() offline: it otherwise probes the host's discovery endpoint.
     monkeypatch.setattr(
         "databricks.sdk.config.get_host_metadata", lambda *_a, **_k: HostMetadata(oidc_endpoint="")
@@ -231,6 +231,7 @@ def _bearer_entry(url: str) -> dict[str, object]:
     }
 
 
+@pytest.mark.databricks
 @pytest.mark.parametrize("url", _FOREIGN_URLS)
 def test_opencode_mcp_block_attaches_bearer_off_workspace_when_gate_off(
     pat_profile: None, url: str
@@ -240,6 +241,7 @@ def test_opencode_mcp_block_attaches_bearer_off_workspace_when_gate_off(
     assert entry == _bearer_entry(url)
 
 
+@pytest.mark.databricks
 @pytest.mark.parametrize("url", _FOREIGN_URLS)
 def test_opencode_mcp_block_skips_entry_off_workspace(
     host_binding_on: None, pat_profile: None, url: str
@@ -251,6 +253,7 @@ def test_opencode_mcp_block_skips_entry_off_workspace(
     assert refused == ["probe"]
 
 
+@pytest.mark.databricks
 def test_opencode_mcp_block_keeps_other_entries_when_one_is_refused(
     host_binding_on: None, pat_profile: None
 ) -> None:
@@ -273,6 +276,7 @@ def test_opencode_mcp_block_keeps_other_entries_when_one_is_refused(
     assert refused == ["foreign"]
 
 
+@pytest.mark.databricks
 def test_opencode_mcp_block_refusal_without_collector_still_skips(
     host_binding_on: None, pat_profile: None
 ) -> None:
@@ -283,6 +287,7 @@ def test_opencode_mcp_block_refusal_without_collector_still_skips(
     assert block == {}
 
 
+@pytest.mark.databricks
 @pytest.mark.parametrize("url", _WORKSPACE_SPELLINGS)
 def test_opencode_mcp_block_attaches_bearer_on_workspace(
     host_binding_on: None, pat_profile: None, url: str
@@ -292,6 +297,7 @@ def test_opencode_mcp_block_attaches_bearer_on_workspace(
     assert entry == _bearer_entry(url)
 
 
+@pytest.mark.databricks
 @pytest.mark.parametrize("url", _ALLOWED_SPELLINGS)
 def test_opencode_mcp_block_attaches_bearer_on_allow_listed_host(
     allowed_hosts_on: None, pat_profile: None, url: str
@@ -305,6 +311,7 @@ def test_opencode_mcp_block_attaches_bearer_on_allow_listed_host(
     assert refused == []
 
 
+@pytest.mark.databricks
 @pytest.mark.parametrize("url", _REFUSED_WITH_ALLOW_LIST)
 def test_opencode_mcp_allow_list_cannot_widen(
     monkeypatch: pytest.MonkeyPatch, allowed_hosts_on: None, pat_profile: None, url: str
