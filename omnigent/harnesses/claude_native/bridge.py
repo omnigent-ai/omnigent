@@ -844,10 +844,13 @@ class ClaudeAddDirectoryPrompt(ClaudeTerminalDialog):
         self.remediation = (
             f"Open Claude Code's terminal and choose {choices}, then resend your message."
         )
+        # Some versions offer "No, exit", which quits Claude Code instead of continuing.
+        exit_choice = next((option for option in options if "exit" in option.lower()), None)
+        unless_exit = f', unless "{exit_choice}" quits Claude Code' if exit_choice else ""
         self.waiting_message = (
             f"Claude Code is asking in its terminal whether to add {subject} to this "
             f"session. Omnigent won't answer for you: open the terminal and choose "
-            f"{choices}. Your message will be sent once you answer."
+            f"{choices}. Your message will be sent once you answer{unless_exit}."
         )
 
 

@@ -191,10 +191,14 @@ def test_a_message_behind_such_a_dialog_is_reported_not_escaped(
     """
     sent = _show(monkeypatch, pane)
 
-    with pytest.raises(ClaudeTerminalDialog, match="waiting for an answer in its terminal"):
+    with pytest.raises(
+        ClaudeTerminalDialog, match="waiting for an answer in its terminal"
+    ) as refused:
         inject_user_message(bridge_dir, content="hello from the web")
 
     assert sent == []
+    # Only the add-directory question gets its own guidance.
+    assert isinstance(refused.value, ClaudeAddDirectoryPrompt) is (pane is _ADDED_DIRECTORY_TRUST)
 
 
 def test_a_settings_command_behind_such_a_dialog_is_refused_without_a_key(
@@ -227,24 +231,34 @@ def test_escape_quits_claude(pane: str, expected: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    ("pane", "directory", "options"),
+    ("pane", "directory", "options", "sent_once_answered"),
     [
         pytest.param(
             _ADDED_DIRECTORY_QUESTION,
             "/tmp",
             ("No, start without it", "Yes, add it"),
+            "sent once you answer.",
             id="start-without-it",
         ),
         pytest.param(
             _ADDED_DIRECTORY_QUESTION.replace(" ❯ No,", "   No,").replace("   Yes,", " ❯ Yes,"),
             "/tmp",
             ("No, start without it", "Yes, add it"),
+            "sent once you answer.",
             id="second-selected",
+        ),
+        pytest.param(
+            _ADDED_DIRECTORY_QUESTION.replace(":\n /tmp\n", ":\t /tmp\n"),
+            "/tmp",
+            ("No, start without it", "Yes, add it"),
+            "sent once you answer.",
+            id="directory-on-headline-row",
         ),
         pytest.param(
             _ADDED_DIRECTORY_TRUST,
             "/tmp/omnigent-1000/claude-native/0123456789abcdef0123456789abcdef/agent-skills",
             ("No, exit", "Yes, add it"),
+            'sent once you answer, unless "No, exit" quits Claude Code.',
             id="exit",
         ),
     ],
@@ -255,6 +269,7 @@ def test_a_message_behind_the_add_directory_question_names_it(
     pane: str,
     directory: str,
     options: tuple[str, ...],
+    sent_once_answered: str,
 ) -> None:
     """The refusal names the directory and choices so the person can answer; no key is sent."""
     sent = _show(monkeypatch, pane)
@@ -271,7 +286,8 @@ def test_a_message_behind_the_add_directory_question_names_it(
     assert f'choose "{options[0]}" or "{options[1]}"' in refusal.remediation
     assert directory in refusal.waiting_message
     assert "won't answer for you" in refusal.waiting_message
-    assert "waiting for an answer in its terminal (Adding a new directory:)" in str(refusal)
+    assert refusal.waiting_message.endswith(sent_once_answered)
+    assert "waiting for an answer in its terminal (Adding a new directory:" in str(refusal)
 
 
 def test_an_add_directory_question_handed_back_as_an_overlay_is_named(
@@ -302,17 +318,3 @@ def test_an_add_directory_question_handed_back_as_an_overlay_is_named(
     assert refused.value.directory == "/tmp"
     assert refused.value.options == ("No, start without it", "Yes, add it")
     assert sent == []
-
-
-@pytest.mark.parametrize(
-    ("pane", "expected"),
-    [
-        (_ADDED_DIRECTORY_QUESTION.replace(":\n /tmp\n", ":\t /tmp\n"), "/tmp"),
-        (_FOLDER_TRUST, None),
-    ],
-    ids=["directory-on-headline-row", "folder-trust"],
-)
-def test_added_directory_refusal_reads_only_that_question(pane: str, expected: str | None) -> None:
-    refusal = claude_native_bridge._added_directory_refusal(pane)
-
-    assert (refusal.directory if refusal else None) == expected
