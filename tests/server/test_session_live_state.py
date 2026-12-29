@@ -31,6 +31,7 @@ from omnigent.server import session_live_state
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    SCHEDULED_TASK_OUTCOME_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -71,6 +72,7 @@ class _RecordingStore:
         self.touches: list[list[str]] = []
         self.clears: list[tuple[str, int | None]] = []
         self.labels: dict[str, dict[str, str]] = {}
+        self.label_reads: list[tuple[str, ...]] = []
         self.children: dict[str, list[str]] = {}
         # Stored pending counts by session, kept current by count writes.
         self.child_pending: dict[str, int] = {}
@@ -82,6 +84,11 @@ class _RecordingStore:
 
     def get_conversation(self, conversation_id: str) -> SimpleNamespace:
         return SimpleNamespace(labels=self.labels.get(conversation_id, {}))
+
+    def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]:
+        self.label_reads.append(keys)
+        labels = self.labels.get(conversation_id, {})
+        return {key: labels[key] for key in keys if key in labels}
 
     def list_child_conversation_ids_page(
         self, parent_conversation_id: str, *, limit: int = 128
@@ -879,6 +886,42 @@ def test_scheduled_run_completion_idle_transitions_to_succeeded(legacy_run: bool
     run_id, status, error, error_code = sched.update_calls[0]
     assert (run_id, status) == ("run_1", "succeeded")
     assert error is None and error_code is None
+
+
+@pytest.mark.parametrize(
+    ("report", "expected"),
+    [
+        (
+            "run_1 blocked No read access to the tracker",
+            ("failed", "No read access to the tracker", "agent_reported_blocked"),
+        ),
+        ("run_1 failed The build broke", ("failed", "The build broke", "agent_reported_failed")),
+        # A report from an earlier run of a continued session doesn't fail this one.
+        ("run_0 blocked Old reason", ("succeeded", None, None)),
+        (None, ("succeeded", None, None)),
+        # A reason the report route would refuse is never trusted from the label.
+        ("run_1 failed  ", ("succeeded", None, None)),
+        ("run_1 failed two\nlines", ("succeeded", None, None)),
+        ("run_1 failed " + "x" * 201, ("succeeded", None, None)),
+    ],
+)
+def test_a_run_its_agent_reported_ends_as_failed_with_the_reason(
+    report: str | None, expected: tuple[str, str | None, str | None]
+) -> None:
+    """A normal end saves the run as failed when its agent reported it blocked or failed."""
+    sched = _FakeScheduledTaskStore({"conv_1": "run_1"})
+    conversations = _RecordingStore()
+    conversations.labels["conv_1"] = {SCHEDULED_TASK_OUTCOME_LABEL_KEY: report} if report else {}
+    session_live_state.configure(conversations, sched)  # type: ignore[arg-type]
+    try:
+        session_live_state.persist_scheduled_run_completion(
+            "conv_1", "succeeded", turn_completed=True
+        )
+        _wait_until(lambda: bool(sched.update_calls))
+    finally:
+        session_live_state.configure(None)
+    assert sched.update_calls == [("run_1", *expected)]
+    assert conversations.label_reads == [(SCHEDULED_TASK_OUTCOME_LABEL_KEY,)]
 
 
 @pytest.mark.parametrize(

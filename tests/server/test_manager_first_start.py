@@ -202,6 +202,11 @@ async def _first_start(make: Any) -> tuple[Any, Any, str, dict[str, Any], Any, A
     return app, client, project, binding, watcher, fake
 
 
+def _deadline(task: Any) -> int:
+    """When a marked first start stalls: 20 minutes after its first fire, on the next hour."""
+    return (task.created_at // 3600 + 1) * 3600 + 20 * 60
+
+
 async def _shown(client: Any, project: str, binding_id: str) -> dict[str, Any]:
     """The link as the settings page lists it."""
     links = (await client.get(_links(project))).json()["data"]
@@ -372,7 +377,7 @@ async def test_a_stalled_first_start_needs_repair_and_gets_a_fresh_deadline(
         monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=1))
         await _fire_on_sandbox(app, task, fake=fake, startup=startup)
     if start != "failed":
-        now = task.created_at + 20 * 60 - 1
+        now = _deadline(task) - 1
         monkeypatch.setattr(time, "time", lambda: now)
         await _shown(client, project, binding["id"])
         with recorded_statements(engines=[sa.Engine]) as starting_statements:
@@ -392,20 +397,19 @@ async def test_a_stalled_first_start_needs_repair_and_gets_a_fresh_deadline(
         assert shown["manager_state"] == "needs_repair"
         assert shown["manager_reason"] == "The watcher didn't finish starting."
     else:
-        shown = await _shown(client, project, binding["id"])
-        assert shown["manager_state"] == "needs_repair"
-        assert shown["manager_reason"].startswith("The Slack manager's sandbox didn't start: ")
-        assert "the sandbox image failed to start" in shown["manager_reason"]
-        assert shown["manager_reason"].endswith("Use Repair to try again.")
-        now = task.created_at + 20 * 60 + 1
+        # A failed launch retries, so its link shows starting until the deadline.
+        assert (await _shown(client, project, binding["id"]))["manager_state"] == "starting"
+        now = _deadline(task) + 1
         monkeypatch.setattr(time, "time", lambda: now)
+        shown = await _shown(client, project, binding["id"])
+        assert shown["manager_reason"] == "The watcher didn't finish starting."
     repaired = await _repair(client, project, binding)
     assert repaired.status_code == 200, repaired.text
     assert repaired.json()["manager_state"] == "starting"
     replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
     assert replacement.id != task.id
     assert replacement.created_at == now
-    now += 20 * 60 - 1
+    now = _deadline(replacement) - 1
     assert (await _shown(client, project, binding["id"]))["manager_state"] == "starting"
     now += 2
     assert (await _shown(client, project, binding["id"]))["manager_state"] == "needs_repair"
@@ -426,6 +430,8 @@ async def test_a_stalled_first_start_needs_repair_and_gets_a_fresh_deadline(
         ("startup_launch_withdrawn", False),
         ("startup_launch_runner_0123456789abcdef", True),
         ("unmarked", False),
+        ("archived", False),
+        ("shared", False),
     ],
 )
 async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_never_ran(
@@ -451,7 +457,7 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
     if left == "unmarked":
         from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
 
-        assert (await _shown(client, project, binding["id"]))["manager_state"] == "needs_repair"
+        assert (await _shown(client, project, binding["id"]))["manager_state"] == "starting"
         assert app.state.factory.beta.update_claim_metadata(
             project,
             slack_link.BINDING_KIND,
@@ -459,6 +465,13 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
             {INITIALIZING_FIELD: None},
             claim_kind=slack_link.CLAIM_KIND,
         )
+    elif left == "archived":
+        app.state.factory.conversation_store.update_conversation(failed_session, archived=True)
+    elif left == "shared":
+        from omnigent.server.auth import LEVEL_READ
+        from tests.server.test_factory_beta import BOB
+
+        app.state.permission_store.grant(BOB, failed_session, LEVEL_READ)
     elif left.endswith("open_start"):
         stale = left == "stale_open_start"
         began = int(time.time()) - (STALE_RUN_MAX_AGE_SECONDS + 60 if stale else 0)
@@ -471,20 +484,37 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
         app.state.factory.conversation_store.append(failed_session, [item])
     retry = _Launches(app, fake)
     monkeypatch.setattr(sessions, "_run_managed_launch", retry)
+    permissions = app.state.permission_store
+    grants = permissions.list_direct_for_session(failed_session)
+    reads: list[str] = []
+    list_failed_runs = tasks.list_failed_runs
+    monkeypatch.setattr(
+        tasks,
+        "list_failed_runs",
+        lambda task_id, **kwargs: reads.append(task_id) or list_failed_runs(task_id, **kwargs),
+    )
     await _poll_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
     await _drain_managed_launches()
     assert (tasks.get(task.id).session_id != failed_session) is retried
     assert len(retry.provisioned) == (1 if retried else 0)
+    # One fire reads the attempts once, whichever check caps them.
+    assert len(reads) <= 1
+    if left in ("archived", "shared"):
+        # The owner's change is kept: the failed session is never discarded.
+        assert app.state.factory.conversation_store.get_conversation(failed_session) is not None
+        assert permissions.list_direct_for_session(failed_session) == grants
     if left == "unmarked":
         from omnigent.stores.conversation_store import STARTUP_SETTLED_BY_LABEL
 
-        assert "manager_session_missing" in [run.error_code for run in tasks.list_runs(task.id)[0]]
         with recorded_statements(engines=[sa.Engine]) as failed_statements:
             shown = await _shown(client, project, binding["id"])
         assert shown["manager_state"] == "needs_repair"
         assert "Repair" in shown["manager_reason"]
+        [refused] = [run for run in tasks.list_runs(task.id)[0] if run.status == "skipped"]
+        assert (refused.error, tasks.get(task.id).state) == (shown["manager_reason"], "paused")
         conversations = app.state.factory.conversation_store
         # Even an empty settlement marker distinguishes a move from an initial launch.
+        tasks.update(task.id, state="active")  # The refused poll paused the watcher.
         conversations.set_labels(failed_session, {STARTUP_SETTLED_BY_LABEL: ""})
         assert (await _shown(client, project, binding["id"]))["manager_state"] == "active"
         conversations.delete_label(failed_session, STARTUP_SETTLED_BY_LABEL)
@@ -642,15 +672,19 @@ async def test_a_first_prompt_saved_before_unlink_is_never_delivered(
         await inputs.shutdown()
 
 
-# Guards Pause, Repair and Resume before any session exists; a reviewer would miss it because
-# a paused replacement and a Resume of a sessionless watcher each take their own branch.
+# Guards Pause → Repair → Resume when the first hourly fire is 55 minutes away; a reviewer
+# would miss it because each takes its own sessionless branch and other rows fire at once.
 @pytest.mark.asyncio
 async def test_a_link_paused_repaired_and_resumed_before_its_first_fire_still_starts(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.server.routes import sessions
+    from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 
+    real_time, hour = time.time, (int(time.time()) // 3600 + 1) * 3600
+    shift = [hour - 55 * 60 - real_time()]  # The link is made at :05.
+    monkeypatch.setattr(time, "time", lambda: real_time() + shift[0])
     app, client, project, binding, _watcher, fake = await _first_start(make)
     path = f"{_links(project)}/{binding['id']}"
     assert (await client.post(f"{path}/pause")).status_code == 200
@@ -663,7 +697,20 @@ async def test_a_link_paused_repaired_and_resumed_before_its_first_fire_still_st
     watcher = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
     monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
     startup = FakeStartupInputs()
-    await _fire_on_sandbox(app, watcher, fake=fake, startup=startup)
+    armed: list[tuple[float, Any]] = []
+    scheduler = ScheduledTaskScheduler(
+        app.state.scheduled_task_store,
+        build_on_fire(_deps_for_app(app, fake=fake, startup=startup)),
+        now=lambda: time.time(),
+        schedule_call=lambda delay, fire: armed.append((delay, fire)),
+        cancel_call=lambda _timer: None,
+    )
+    scheduler.add(watcher)
+    assert round(time.time() + armed[0][0]) == hour
+    shift[0] = hour - real_time()
+    await armed[0][1]()
+    await _drain()
+    await _drain_managed_launches()
     session_id = app.state.scheduled_task_store.get(watcher.id).session_id
     assert session_id is not None
     assert [item["session_id"] for item in startup.enqueued] == [session_id]

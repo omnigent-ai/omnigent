@@ -11919,6 +11919,7 @@ async def _stream_live_events(
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
     viewer_owns_session: Callable[[], Awaitable[bool]] | None = None,
+    still_readable: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -11990,6 +11991,10 @@ async def _stream_live_events(
     :param viewer_owns_session: Whether this viewer owns the session, asked at most
         once, when a browser action names its bound desktop. Only the owner sees that
         device; ``None`` shows it to no one.
+    :param still_readable: Whether the viewer may still read the session, asked before an
+        event other than a heartbeat at most once per session-updates rescan interval.
+        ``False`` ends the stream without ``[DONE]``, so the reconnect gets the open
+        check's 404.
     :returns: An async iterator of SSE message strings.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
@@ -12007,6 +12012,14 @@ async def _stream_live_events(
             presence_root_id, session_id, viewer_user_id, viewer_idle
         )
     owns_session: bool | None = None
+    access_checked_at = time.monotonic()
+    recheck_interval_s = 0.0
+    if still_readable is not None:
+        # Imported here, once per stream: the sessions facade imports this module.
+        from omnigent.server.routes import sessions as _facade
+
+        # The session-updates stream's cadence, so both drop a lost viewer together.
+        recheck_interval_s = _facade._SESSION_UPDATES_RESCAN_INTERVAL_S
     try:
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
@@ -12026,6 +12039,13 @@ async def _stream_live_events(
         ) as live_events:
             async for event in live_events:
                 event_type = event.get("type")
+                # A heartbeat carries no session data, so an idle stream reads nothing.
+                if still_readable is not None and event_type != "session.heartbeat":
+                    now = time.monotonic()
+                    if now - access_checked_at >= recheck_interval_s:
+                        access_checked_at = now
+                        if not await still_readable():
+                            return
                 if not isinstance(event_type, str):
                     raise ValueError(
                         f"session stream event missing string ``type`` field: {event!r}",
@@ -12833,6 +12853,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_OUTCOME_LABEL_KEY,
         SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
         SCHEDULED_TASK_POLICIES_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
@@ -12886,6 +12907,8 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+        # Only the run's own agent reports its outcome, through the scheduled-run route.
+        SCHEDULED_TASK_OUTCOME_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         # Deleting a session also deletes the automation this label names.
         SCHEDULED_TASK_SOURCE_LABEL_KEY,

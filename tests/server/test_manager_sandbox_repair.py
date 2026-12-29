@@ -749,10 +749,8 @@ async def test_a_resume_after_a_repairs_final_sync_is_applied_on_release(
     synchronize = slack_manager.synchronize_manager_state
     resumed: list[bool] = []
 
-    def resume_after_held_sync(
-        factory: Any, project_id: str, binding_id: str, **kwargs: Any
-    ) -> Any:
-        result = synchronize(factory, project_id, binding_id, **kwargs)
+    def resume_after_held_sync(factory: Any, target: Any, **kwargs: Any) -> Any:
+        result = synchronize(factory, target, **kwargs)
         held = _binding_payload(app, project, binding["id"]).get("manager_operation")
         if held is not None and not kwargs.get("prepared") and not resumed:
             resumed.append(True)

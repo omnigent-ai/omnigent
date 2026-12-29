@@ -149,6 +149,12 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
     return WatcherTarget(project, connection, kind, provider)
 
 
+def watcher_header(config: Mapping[str, Any]) -> str:
+    """The header line :func:`watcher_target` reads, with markup characters escaped."""
+    text = json.dumps(config, separators=(",", ":"), ensure_ascii=False)
+    return _HEADER_PREFIX + text.replace("<", "\\u003c").replace(">", "\\u003e") + " -->\n"
+
+
 def is_connection_watcher(
     prompt: str, project_id: str, connection_id: str, kind: WatcherKind
 ) -> bool:
@@ -162,6 +168,20 @@ def document_provider(kind: str, payload: Mapping[str, Any]) -> ConnectionProvid
     if len(candidates) == 1:
         return candidates[0]
     return next((p for p in candidates if p.source == payload.get("provider")), None)
+
+
+def target_provider(target: WatcherTarget) -> ConnectionProvider:
+    """The provider *target* names, or its kind's only provider."""
+    provider = PROVIDERS.get(target.provider) if target.provider else None
+    provider = provider or document_provider(target.kind, {})
+    if provider is None:
+        raise ValueError(f"A {target.kind} target names its provider")
+    return provider
+
+
+def connection_label(provider: ConnectionProvider) -> str:
+    """How messages name one of *provider*'s connections, such as "Slack link"."""
+    return f"{provider.name} {provider.noun}"
 
 
 def manager_mutation_guard(request: Any, task: Any, action: str) -> Callable[[Any], None] | None:

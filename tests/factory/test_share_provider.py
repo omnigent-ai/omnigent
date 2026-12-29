@@ -211,6 +211,31 @@ def test_session_levels_follow_the_session_project(
     assert provider.session_levels(EDITOR, sessions) == {in_project: LEVEL_EDIT}
     assert provider.session_levels(VIEWER, sessions) == {in_project: LEVEL_READ}
     assert provider.session_levels("stranger@example.com", sessions) == {}
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.server.session_sharing import (
+        factory_session_policy_scope,
+        project_policy_read_scope,
+        session_policy_projects,
+    )
+
+    # A check that read only one batch session's project joins the batch to its projects.
+    other = make_project()
+    provider.grant(other, VIEWER, LEVEL_EDIT, actor=OWNER)
+    in_other = filed(other)
+    projects = SqlAlchemyProjectStore(db_uri)
+    runtime = FactoryRuntime(
+        db_uri, enabled_for=lambda _: True, access_provider=provider, project_store=projects
+    )
+    try:
+        with factory_session_policy_scope(runtime), project_policy_read_scope():
+            session_policy_projects(projects, [project.id])
+            batch = conversations.get_conversations([in_project, in_other])
+            assert provider.session_levels(VIEWER, list(batch), sessions=batch) == {
+                in_project: LEVEL_READ,
+                in_other: LEVEL_EDIT,
+            }
+    finally:
+        runtime.close()
 
 
 @pytest.mark.parametrize("user", [MEMBER, "mémber@example.test", "Member@example.test", VIEWER])

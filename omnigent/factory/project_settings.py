@@ -528,6 +528,7 @@ class SqlAlchemyFactorySettingsStore:
         on_committed: Callable[[str], None] | None = None,
         uses_sql_sharing: Callable[[], bool] | None = None,
     ) -> None:
+        self._storage_location = storage_location
         self._uses_sql_sharing = uses_sql_sharing or (lambda: False)
         self._session_ids = session_ids
         # Called with the project id after a settings write commits.
@@ -561,8 +562,19 @@ class SqlAlchemyFactorySettingsStore:
             return _member_levels(reader, project_id, members)
 
     def lead_exists(self, project_id: str) -> bool:
-        """Whether the project has its Lead. Opens no Factory settings."""
-        return self._identities.identity_exists(project_id, LEAD_IDENTITY_UUID)
+        """Whether the project has its Lead. Opens no Factory settings.
+
+        Within one access check or trigger event, each project's Lead is read once.
+        """
+        from omnigent.server.session_sharing import session_policy_leads
+
+        return project_id in session_policy_leads(
+            self._storage_location,
+            [project_id],
+            lambda ids: {
+                pid for pid in ids if self._identities.identity_exists(pid, LEAD_IDENTITY_UUID)
+            },
+        )
 
     def snapshot(self, project: Project) -> FactorySettingsSnapshot:
         """Capture a project's settings and memoize its opt-in check for this read."""
@@ -573,13 +585,19 @@ class SqlAlchemyFactorySettingsStore:
     def projects_turned_on(self, projects: Mapping[str, Mapping[str, Any]]) -> set[str]:
         """Return opted-in project ids from stored configs with one Lead query at most.
 
-        Projects without an explicit true ``enabled`` setting need no identity read.
+        Projects without an explicit true ``enabled`` setting need no identity read, nor do
+        ones whose Lead this access check or trigger event already read.
         """
+        from omnigent.server.session_sharing import session_policy_leads
+
         candidates = [
             project_id for project_id, config in projects.items() if factory_enabled(config)
         ]
         if not candidates:
             return set()
+        return session_policy_leads(self._storage_location, candidates, self._projects_with_lead)
+
+    def _projects_with_lead(self, candidates: list[str]) -> set[str]:
         with self._read_session("select_projects_with_lead") as session:
             return set(
                 session.scalars(

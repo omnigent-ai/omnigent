@@ -3380,11 +3380,13 @@ def _claim_timer(
     loop_prompt: str | None = None,
     seconds: int = 30,
     host_id: str | None = _HOST_ID,
+    task: ScheduledTask | None = None,
 ) -> _Claimed:
-    """Save a timer due now for the test session, then claim it as a poll would."""
-    task = _set_timer(
-        store, repeat=repeat, loop_prompt=loop_prompt, seconds=seconds, host_id=host_id
-    )
+    """Claim *task*, or a timer saved due now for the test session, as a poll would."""
+    if task is None:
+        task = _set_timer(
+            store, repeat=repeat, loop_prompt=loop_prompt, seconds=seconds, host_id=host_id
+        )
     now = task.next_run_at
     assert now is not None
     clock = FakeClock(now)
@@ -4240,6 +4242,121 @@ async def test_a_timer_stops_without_waking_a_session_it_may_no_longer_wake(
     # The timer is gone, so no later tick tries the session again.
     assert store.get(claimed.task.id) is None
     assert store.list_due_tasks(claimed.task.next_run_at + 3600) == []
+
+
+async def test_a_saved_timer_follows_live_project_access(
+    runtime_init: None, store: SqlAlchemyScheduledTaskStore, db_uri: str, tmp_path, caplog
+) -> None:
+    """A fire applies the Factory policy read live, as a request does, and only then."""
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests.server.test_factory_access import (
+        AS_BOB,
+        BOB,
+        _app,
+        _client,
+        _seed,
+        _set_opt_in,
+        _shares,
+        _statements,
+    )
+
+    features = "automations,automations_v2,session_timers"
+    app, _ = _app(db_uri, tmp_path, features, scheduled_task_store=store)
+    sessions = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    delivered: list[str] = []
+
+    async def dispatch(conv: Any, _task: ScheduledTask) -> None:
+        delivered.append(conv.id)
+
+    deps = FireDeps(
+        scheduled_task_store=store,
+        agent_store=app.state.agent_store,
+        conversation_store=sessions,
+        permission_store=permissions,
+        host_store=None,
+        host_registry=None,
+        project_store=SqlAlchemyProjectStore(db_uri),
+        app_state=app.state,
+    )
+    executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch)
+
+    def factory(on: bool) -> None:
+        app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": features + (",factory" if on else "")}
+        )
+
+    async def fire(task_id: str, *, before_run: Any = None) -> list[tuple[str | None, str]]:
+        saved = store.get(task_id)
+        assert saved is not None
+        claimed = _claim_timer(store, repeat=True, task=saved)
+        if before_run is not None:
+            before_run()
+        with _statements(db_uri) as statements:
+            await executor.fire(claimed.task, claimed.lease)
+        return statements
+
+    caplog.set_level(logging.INFO)
+    try:
+        async with _client(app) as client:
+            session_id, project_id = await _seed(db_uri, client, opted_in=False, level=None)
+            permissions.grant(BOB, session_id, LEVEL_EDIT)
+            url = f"/v1/sessions/{session_id}/timers"
+            created = await client.post(url, headers=AS_BOB, json={"seconds": 300, "repeat": True})
+            assert created.status_code == 201, created.text
+            timer_id = created.json()["timer_id"]
+
+            saved = store.get(timer_id)
+            assert saved is not None and saved.user_id == BOB
+            baseline = _claim_timer(store, repeat=True, task=saved)
+            with _statements(db_uri) as baseline_statements:
+                await ClaimedRunExecutor(
+                    replace(deps, app_state=None), launch_dispatch=dispatch
+                ).fire(baseline.task, baseline.lease)
+            assert await fire(timer_id) == baseline_statements
+            # Claimed while the project hides Bob's grant, run once Factory is off: as on main.
+            _set_opt_in(db_uri, project_id, enabled=True)
+            factory(True)
+            assert await fire(timer_id, before_run=lambda: factory(False)) == baseline_statements
+            assert delivered == [session_id] * 3
+
+            factory(True)
+            await fire(timer_id)
+            assert delivered == [session_id] * 3
+            assert store.get(timer_id) is None
+            assert _startup_outcomes(caplog)[-1] == ("skipped", "timer_session_unavailable")
+            assert any("can no longer send" in record.getMessage() for record in caplog.records)
+            direct_grant = permissions.get_direct(BOB, session_id)
+            assert direct_grant is not None and direct_grant.level == LEVEL_EDIT
+
+            _shares(db_uri, project_id, LEVEL_EDIT)
+            granted = await client.post(url, headers=AS_BOB, json={"seconds": 300, "repeat": True})
+            assert granted.status_code == 201, granted.text
+            allowed_statements = await fire(granted.json()["timer_id"])
+            assert delivered == [session_id] * 4
+            # One read each of the project, its Lead and Bob's project share.
+            policy_reads = [
+                "omnigent.project_store.select_projects_for_access",
+                "omnigent.factory.identity_store.check_project_identity_exists",
+                "omnigent.factory.share_provider.select_project_session_levels",
+            ]
+            extra = [(name, sql) for name, sql in allowed_statements if name in policy_reads]
+            assert [name for name, _ in extra] == policy_reads
+            assert all(sql.lstrip().upper().startswith("SELECT") for _, sql in extra)
+            # An allowed tick adds only these reads. With Bob's flag on, his grant read
+            # reuses the access check's connection.
+            assert [
+                (name, sql) for name, sql in allowed_statements if name not in policy_reads
+            ] == [
+                (name, sql)
+                for name, sql in baseline_statements
+                if not (
+                    name == "omnigent.permission_store.select_permission"
+                    and sql.startswith("PRAGMA")
+                )
+            ]
+    finally:
+        app.state.factory.close()
 
 
 @pytest.mark.parametrize("names", ["another loop", "no loop", "this loop, but superseded"])

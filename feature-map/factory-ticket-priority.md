@@ -5,6 +5,7 @@ in work order: Urgent, High, Medium, Low, then none.
 
 ## Sub-features
 
+- `priority-dropdown`: editors use the same dropdown format as Stage and Assignee; readers see a badge.
 - `priority-property`: every ticket read includes an integer from 0 (none) to 4 (Low).
 - `priority-writes`: create defaults to 0; edits keep omitted priority and 0 clears it.
 - `priority-order`: a stage's indexed, paged work order keeps newest first within each level.
@@ -15,8 +16,16 @@ in work order: Urgent, High, Medium, Low, then none.
 
 Use `ticket_create` or `ticket_update` with `priority`: 1 Urgent, 2 High, 3 Medium,
 4 Low, or 0 none. Read it with `ticket_get`. Use `ticket_list` with a `stage_id`
-and `order: "priority"` to choose work in priority order. There is no priority UI.
-The same fields work on the project's REST ticket endpoints.
+and `order: "priority"` to choose work in priority order.
+The same fields work on the project's REST ticket endpoints. For the web picker
+and card icons, see [Ticket priority](./factory-ticket-media.md#ticket-priority).
+Open the Priority dropdown beside Stage and Assignee, or press P from the
+selected card, the ticket panel (also narrow and expanded), or the page body.
+Choose a named level, or press 0–4 while open; 0 clears priority. The current
+level is checked. Escape closes without saving and returns focus to Priority.
+Text fields and other open menus keep their keys. Pending writes disable the
+dropdown, and refused writes show an inline error. Readers see the priority
+badge; omitted and unknown values hide the control.
 
 ## Driving it with the repro environment
 

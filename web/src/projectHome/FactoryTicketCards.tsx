@@ -38,6 +38,11 @@ import { askAttentionText, askNeedsViewer } from "./factoryTicketDecision";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { CARD_TOOLTIP_GUARDS, TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
+import {
+  isTicketPriority,
+  TicketPriorityIcon,
+  TICKET_PRIORITY_NAMES,
+} from "./FactoryTicketPriority";
 import { NEEDS_HUMAN_LABEL, labelWithKindName, personName } from "./factoryTicketLabels";
 import { fitTicketLabels, TICKET_LABEL_MAX_WIDTH_RATIO } from "./factoryTicketLabelFit";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
@@ -329,6 +334,7 @@ export const TicketCard = memo(function TicketCard({
         descriptionParts={[
           ticket.number != null && "number",
           Boolean(ticket.owner_id) && "owner",
+          isTicketPriority(ticket.priority) && ticket.priority !== 0 && "priority",
           cancelled && "cancelled",
           chipAsk && "ask",
           ticket.labels.some((label) => label.key === "kind") && "kind",
@@ -349,6 +355,12 @@ export const TicketCard = memo(function TicketCard({
         <span id={metadataId("number")} className="contents">
           <FactoryTicketNumberLabel number={ticket.number} />
         </span>
+        {isTicketPriority(ticket.priority) && ticket.priority !== 0 && (
+          <span id={metadataId("priority")} className="inline-flex">
+            <span className="sr-only">Priority: {TICKET_PRIORITY_NAMES[ticket.priority]}</span>
+            <TicketPriorityIcon priority={ticket.priority} />
+          </span>
+        )}
         <span id={metadataId("activity")} className="ml-auto inline-flex">
           {!needsYou && <TicketCardActivity status={ticket.card_status} />}
         </span>

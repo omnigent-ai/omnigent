@@ -905,6 +905,7 @@ class FactoryRuntime:
         session_id: str | None = None,
         subject_id: str | None = None,
         props: dict[str, Any] | None = None,
+        author: str | None = None,
         event_id: str | None = None,
         created_at: int | None = None,
     ) -> None:
@@ -922,6 +923,7 @@ class FactoryRuntime:
                 session_id=session_id,
                 subject_id=subject_id,
                 props=props,
+                author=author,
                 event_id=event_id,
                 created_at=created_at,
             )
@@ -937,8 +939,12 @@ class FactoryRuntime:
         session_id: str | None = None,
         subject_id: str | None = None,
         props: dict[str, Any] | None = None,
+        author: str | None = None,
     ) -> None:
-        """Queue optional usage and its debug mirror without waiting for beta storage."""
+        """Queue optional usage and its debug mirror without waiting for beta storage.
+
+        *author* is a :func:`~omnigent.factory.access.author_kind`, logged but not stored.
+        """
         try:
             if not self.may_be_enabled() or not self.beta_ready():
                 return
@@ -971,6 +977,7 @@ class FactoryRuntime:
                         session_id=session_id,
                         subject_id=subject_id,
                         props=properties,
+                        author=author,
                         created_at=created_at,
                     )
                 )

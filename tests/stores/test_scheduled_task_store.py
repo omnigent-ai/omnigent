@@ -1761,10 +1761,10 @@ def test_update_run_unknown_run_returns_none(
     assert store.update_run(_uid("nope"), status="succeeded", finished_at=1) is None
 
 
-# ── list_running_runs_for_tasks (lazy-on-read LIST backstop source) ──────────
+# ── list_stale_running_runs_for_tasks (lazy-on-read LIST backstop source) ──────────
 
 
-def test_list_running_runs_for_tasks_filters_status_and_tasks(
+def test_list_stale_running_runs_for_tasks_filters_status_and_tasks(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
     """Returns only ``running`` runs, and only for the requested tasks.
@@ -1807,7 +1807,7 @@ def test_list_running_runs_for_tasks_filters_status_and_tasks(
     # 499 ids that sort first put the two tasks on either side of the 500-id batch boundary.
     task_ids = [_uid("task_a"), _uid("task_b"), *(f"{i:032x}" for i in range(499))]
     with recorded_statements(engines=[store._engine]) as statements:
-        got = store.list_running_runs_for_tasks(task_ids)
+        got = store.list_stale_running_runs_for_tasks(task_ids)
         latest = store.list_latest_run_status_for_tasks(task_ids)
     ids = {r.id for r in got}
     assert ids == {_uid("run_a_running"), _uid("run_b_running")}  # terminal excluded
@@ -1818,14 +1818,54 @@ def test_list_running_runs_for_tasks_filters_status_and_tasks(
     assert len([sql for sql in statements if "scheduled_task_runs" in sql]) == 4
 
 
-def test_list_running_runs_for_tasks_empty_ids_returns_empty(
+def test_list_stale_running_runs_for_tasks_reads_at_most_one_page(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exclude live runs and stop querying once one page of stale runs is full."""
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: 100_000)
+    monkeypatch.setattr(sqlalchemy_store, "_RUNNING_RUN_PAGE_SIZE", 2)
+    monkeypatch.setattr(sqlalchemy_store, "_TASK_ID_BATCH_SIZE", 1)
+    task_a, task_b, task_c = sorted(_uid(f"task_{seed}") for seed in ("a", "b", "c"))
+    for task_id in (task_a, task_b, task_c):
+        store.create(
+            scheduled_task_id=task_id,
+            name="task",
+            prompt="p",
+            rrule="FREQ=MINUTELY",
+            user_id="u",
+            agent_id=_uid("ag"),
+            timezone="UTC",
+        )
+    runs = ((task_a, 100_000), (task_a, 1), (task_b, 2), (task_b, 3), (task_c, 4))
+    for index, (task_id, scheduled_at) in enumerate(runs):
+        store.create_run(
+            run_id=_uid(f"run_{index}"),
+            scheduled_task_id=task_id,
+            status="running",
+            scheduled_at=scheduled_at,
+        )
+
+    with recorded_statements(engines=[store._engine]) as statements:
+        got = store.list_stale_running_runs_for_tasks([task_a, task_b, task_c])
+    assert len(got) == 2
+    assert all(run.status == "running" for run in got)
+    assert _uid("run_0") not in {run.id for run in got}
+    assert [run.scheduled_at for run in got] == sorted(
+        (run.scheduled_at for run in got), reverse=True
+    )
+    assert len([sql for sql in statements if "scheduled_task_runs" in sql]) == 2
+
+
+def test_list_stale_running_runs_for_tasks_empty_ids_returns_empty(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
     """An empty task-id list short-circuits to an empty result (no query)."""
-    assert store.list_running_runs_for_tasks([]) == []
+    assert store.list_stale_running_runs_for_tasks([]) == []
 
 
-def test_list_running_runs_for_tasks_is_workspace_scoped(
+def test_list_stale_running_runs_for_tasks_is_workspace_scoped(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
     """A task's running run is invisible from another workspace."""
@@ -1846,9 +1886,9 @@ def test_list_running_runs_for_tasks_is_workspace_scoped(
             scheduled_at=100,
         )
     # Default workspace cannot see the workspace-11 run.
-    assert store.list_running_runs_for_tasks([_uid("task_w11")]) == []
+    assert store.list_stale_running_runs_for_tasks([_uid("task_w11")]) == []
     with workspace_scope(11):
-        got = store.list_running_runs_for_tasks([_uid("task_w11")])
+        got = store.list_stale_running_runs_for_tasks([_uid("task_w11")])
         assert [r.id for r in got] == [_uid("run_w11")]
 
 

@@ -50,6 +50,8 @@ PROPERTY_VALUES = {
     "action": frozenset({"approve", "withdraw"}),
     "kind": frozenset({"builtin", "custom"}),
 }
+#: Who caused an event, in the debug mirror only.
+AUTHOR_KINDS = frozenset({"person", "lead", "role", "agent"})
 TURN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 USAGE_DAYS_MAX = min(DAY_RANGE_MAX, EVENT_STREAMS["usage"].ttl_days)
 #: Bound both database work and memory, even on projects with many surviving records.
@@ -154,6 +156,7 @@ def record(
     session_id: str | None = None,
     subject_id: str | None = None,
     props: dict[str, Any] | None = None,
+    author: str | None = None,
     event_id: str | None = None,
     created_at: int | None = None,
 ) -> None:
@@ -187,6 +190,7 @@ def record(
                 project_id=project_id,
                 event=name,
                 subject_id=subject_id,
+                **({"author": author} if author in AUTHOR_KINDS else {}),
                 **payload["props"],
             ),
         )

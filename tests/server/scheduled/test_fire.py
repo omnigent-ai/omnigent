@@ -1603,6 +1603,8 @@ async def test_fresh_factory_run_permission_mode(
         enabled_for=lambda owner: kind != "off",
         project_active=Mock(return_value=True),
         project=Mock(return_value=project),
+        beta_ready=lambda: True,
+        beta=SimpleNamespace(get_doc_after_gate=lambda *args: None),
         slack_manager_preflight=lambda *args, **kwargs: None,
         slack_manager_clear_checkpoint=None,
         slack_manager_first_start=None,

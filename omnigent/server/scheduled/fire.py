@@ -126,7 +126,7 @@ from omnigent.server.managed_hosts import (
     read_provider_recovery_hint,
     sandbox_route_host_id,
 )
-from omnigent.server.permissions import check_session_access
+from omnigent.server.permissions import check_session_access, project_session_access_scope
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
 from omnigent.server.project_session_cleanup import (
     guarded_launch_read,
@@ -5290,6 +5290,10 @@ class ClaimedRunExecutor:
             self._deps, task, lease, registration_timeout_s=self._registration_timeout_s
         )
         async with contextlib.AsyncExitStack() as stack:
+            # The session access the owner's projects confer, as in a request.
+            stack.enter_context(
+                project_session_access_scope(getattr(self._deps.app_state, "factory", None))
+            )
             # Lets a failed startup tell whether its prompt was ever sent, so only an
             # unsent one is retried.
             progress_token = _PROMPT_SEND_PROGRESS.set(_PromptSendProgress(recorder.dispatching))
