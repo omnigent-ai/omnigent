@@ -1,7 +1,7 @@
 """Owner-authorized orchestration with same-project Factory peer messaging."""
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 
@@ -36,6 +36,9 @@ from omnigent.tools.builtins.session_message import (
     SESSION_MESSAGE_MAX_CHARS,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
+
+if TYPE_CHECKING:
+    from omnigent.factory.session_messaging import ForwardingDestination
 
 
 def _shared_with_editors(
@@ -103,7 +106,8 @@ def require_owned_session(
     to; children inherit the root's grant. Other users' grants, public grants
     and project access do not count. Ownership stays the default: only a
     destination check passes a lower level. A destination may return its root for
-    project comparison. Only peer messaging supplies a project-share exception.
+    project comparison. Only peer messaging passes *project_message_check*, which
+    records a same-project message's author and grants no access.
     A conversation cache may be shared within one request when every ownership
     check uses the same label projection. With *owner_private*, *grant_page_limit*
     bounds the read of each session's grants, counting a session with more as shared.
@@ -185,8 +189,8 @@ def require_owned_session(
                     not project_input_checked and project_input_check(user_id, current)
                 ):
                     raise OmnigentError(
-                        "Sessions shared with edit access or comment access cannot send messages, "
-                        "launch independent sessions or organize other sessions and projects",
+                        "Sessions shared with edit access or comment access cannot use the "
+                        "owner's private tools or data",
                         code=ErrorCode.FORBIDDEN,
                     )
             # Same-project messages record their author here. Grants still gate access.
@@ -321,8 +325,12 @@ def require_orchestration_source(
     """Check the bound runner, private sender and optional destination.
 
     The destination accepts the caller's own session or one they can edit.
-    A project-shared sender may message within that Factory project, but no
-    direct edit share or side-chat hop gets that exception.
+    An edit or comment share of the sender doesn't refuse it. A message from
+    a sender whose project shares input, to a session in the same Factory
+    project with no side chat in the sender's chain, records the sender's
+    turn author. While that project isn't active, a missing author is
+    refused, and the send route requires the author to be able to edit the
+    destination.
     """
     if not request.app.state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION):
         raise OmnigentError("Session orchestration is disabled", code=ErrorCode.FORBIDDEN)
@@ -457,7 +465,7 @@ def orchestration_message(
 
 def peer_message_context(
     state: Any, source: Conversation, target_id: str, *, input_available: bool = True
-) -> str | None:
+) -> "ForwardingDestination | None":
     """Apply the associated manager's restriction after ordinary source verification."""
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_context
 

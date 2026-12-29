@@ -1156,6 +1156,12 @@ def list_models_for_worker(
     else:
         listing = _listing_for_provider(provider, transport=transport)
     canonical_harness = (harness or "").lower().replace("-", "").replace("_", "")
+    if (
+        provider.kind == CLI_CONFIG_KIND
+        and provider.cli == "codex"
+        and canonical_harness not in {"codexnative", "nativecodex"}
+    ):
+        listing = _probed_through_wrapper(listing)
     if canonical_harness in {"pi", "pinative", "nativepi"}:
         listing = replace(
             listing,
@@ -1617,8 +1623,9 @@ def _codex_login_probe_listing(spec: object) -> ModelListing | None:
     them. Any launch provider but a subscription routes the child off its login.
 
     :param spec: The worker's (sub-)agent spec.
-    :returns: A probe-backed listing, or ``None`` when the launch is rerouted,
-        cannot authenticate, or its catalog is not cached.
+    :returns: A probe-backed listing, unverified when the probe ran through a
+        wrapper, or ``None`` when the launch is rerouted, cannot authenticate,
+        or its catalog is not cached.
     """
     from omnigent.harness_startup_config import _harness_path_env_var, resolve_harness_path
     from omnigent.harnesses.codex_native.app_server import (
@@ -1670,7 +1677,32 @@ def _codex_login_probe_listing(spec: object) -> ModelListing | None:
     # The wrap finds its binary the same way: the spawn env's path, else the env's.
     codex_path = spawn_env.get(_harness_path_env_var("codex")) or resolve_harness_path("codex")
     fingerprint = codex_catalog_fingerprint(launch, codex_path=codex_path)
-    return _probe_catalog_listing("codex-native", fingerprint, "Codex")
+    listing = _probe_catalog_listing("codex-native", fingerprint, "Codex")
+    return _probed_through_wrapper(listing) if listing is not None else None
+
+
+def _probed_through_wrapper(listing: ModelListing) -> ModelListing:
+    """Mark a Codex probe catalog unverified for a worker that skips the wrapper.
+
+    The host probes Codex through the configured ``harness.codex-native``
+    app-server command, which can change what ``model/list`` returns. Only
+    native Codex sessions start through that command, so other workers keep
+    the ids as a hint rather than a verified catalog.
+
+    :param listing: A Codex listing for a worker that is not ``codex-native``.
+    :returns: *listing*, or an unverified copy when it is probe-backed and an
+        app-server command is configured.
+    """
+    from omnigent.harnesses.codex_native.app_server import _configured_app_server_command
+
+    if listing.source != "cli" or not _configured_app_server_command():
+        return listing
+    return replace(
+        listing,
+        verified=False,
+        note=f"{listing.note}; listed through the configured app-server command, "
+        "which this worker does not start",
+    )
 
 
 def _probe_catalog_listing(harness: str, fingerprint: str, label: str) -> ModelListing | None:

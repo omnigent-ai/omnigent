@@ -1,7 +1,8 @@
 """Integration tests for the MCP proxy endpoint ``POST /v1/sessions/{id}/mcp``.
 
 Covers JSON-RPC validation, method routing, and error paths that do
-not require a live runner connection.  The MCP endpoint proxies
+not require a live runner connection, and when a watcher's ``sys_watch_set``
+skips its approval card.  The MCP endpoint proxies
 JSON-RPC requests to the runner's MCP servers; these tests exercise
 the validation layer and error handling on the AP server side.
 
@@ -23,8 +24,15 @@ import pytest
 
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import get_conversation_store
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.routes import sessions as sessions_routes
-from omnigent.server.routes._sessions.common import _pending_policy_ask_writes
+from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    _pending_policy_ask_writes,
+)
+from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_session
 
 pytestmark = pytest.mark.asyncio
@@ -467,3 +475,176 @@ async def test_the_pi_ask_path_runs_sys_call_async_whose_inner_call_asks_once(
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+_WATCH_CARD = "Agent wants to attach a background watcher to this session"
+_TASK_CARD = "Agent wants to create scheduled task 'nightly triage'"
+_WATCH_CALL = {"name": "sys_watch_set", "arguments": {"command": "git status"}}
+_TASK_CALL = {"name": "sys_scheduled_task_create", "arguments": _VALID_TASK}
+
+
+def _configure_claude_session(
+    store: Any,
+    permissions: SqlAlchemyPermissionStore,
+    session_id: str,
+    *,
+    mode: str,
+    labels: dict[str, str],
+) -> None:
+    """Make *session_id* a Claude Code session in *mode* that the local user owns."""
+    store.update_conversation(
+        session_id,
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"][mode],
+    )
+    store.set_labels(session_id, {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: mode, **labels})
+    permissions.grant(RESERVED_USER_LOCAL, session_id, LEVEL_OWNER)
+
+
+def _build_person_chain(
+    db_uri: str,
+    root_id: str,
+    *,
+    root_mode: str,
+    middle_labels: dict[str, str] | None,
+) -> str:
+    """Configure the root, add an optional middle session, and add an automatic worker.
+
+    Returns the worker's id.
+    """
+    store = get_conversation_store()
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    root = store.get_conversation(root_id)
+    assert root is not None
+    permissions.ensure_user(RESERVED_USER_LOCAL)
+    _configure_claude_session(store, permissions, root_id, mode=root_mode, labels={})
+    parent_id = root_id
+    if middle_labels is not None:
+        middle = store.create_conversation(
+            agent_id=root.agent_id, parent_conversation_id=parent_id
+        )
+        _configure_claude_session(store, permissions, middle.id, mode="auto", labels=middle_labels)
+        parent_id = middle.id
+    worker = store.create_conversation(agent_id=root.agent_id, parent_conversation_id=parent_id)
+    _configure_claude_session(store, permissions, worker.id, mode="auto", labels={})
+    return worker.id
+
+
+async def _call_guarded_tool(
+    client: httpx.AsyncClient,
+    session_id: str,
+    runner_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    call: dict[str, Any],
+) -> dict[str, Any]:
+    """Send a ``tools/call`` to *session_id*'s MCP route with the runner mocked."""
+    monkeypatch.setattr(
+        sessions_routes, "_get_runner_client", AsyncMock(return_value=runner_client)
+    )
+    response = await client.post(
+        f"/v1/sessions/{session_id}/mcp", json=_jsonrpc("tools/call", params=call)
+    )
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    ("root_mode", "middle_labels", "skips_watcher_card"),
+    [
+        pytest.param("auto", None, True, id="same-mode-person-chain"),
+        pytest.param(
+            "bypassPermissions", None, False, id="automatic-worker-under-full-access-root"
+        ),
+        pytest.param(
+            "auto",
+            {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "sched_0123456789abcdef"},
+            False,
+            id="automation-in-chain",
+        ),
+    ],
+)
+async def test_a_watcher_from_a_person_started_chain_runs_without_its_card(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    root_mode: str,
+    middle_labels: dict[str, str] | None,
+    skips_watcher_card: bool,
+) -> None:
+    """A worker's ``sys_watch_set`` skips its card only in a person's chain.
+
+    Creating an automation from the same worker still asks.
+    """
+    root_id = (await create_test_session(client, name="watch-root"))["id"]
+    worker_id = await asyncio.to_thread(
+        _build_person_chain,
+        db_uri,
+        root_id,
+        root_mode=root_mode,
+        middle_labels=middle_labels,
+    )
+    executions: list[dict[str, Any]] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        executions.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": {"output": "ran"}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner.test"
+    ) as runner_client:
+        watch = await _call_guarded_tool(
+            client, worker_id, runner_client, monkeypatch, _WATCH_CALL
+        )
+        if skips_watcher_card:
+            assert watch["result"].get("resultType") != "input_required", watch
+            [execution] = executions
+            assert execution["params"]["watchApprovalChecked"] is True
+            executions.clear()
+        else:
+            assert watch["result"].get("resultType") == "input_required", watch
+            [(elicitation_id, card)] = watch["result"]["inputRequests"].items()
+            assert _WATCH_CARD in card["params"]["message"], card
+            _pending_policy_ask_writes.pop(elicitation_id, None)
+            assert executions == []
+
+        task = await _call_guarded_tool(client, worker_id, runner_client, monkeypatch, _TASK_CALL)
+        assert task["result"]["resultType"] == "input_required", task
+        [(task_elicitation_id, task_card)] = task["result"]["inputRequests"].items()
+        assert _TASK_CARD in task_card["params"]["message"], task_card
+        _pending_policy_ask_writes.pop(task_elicitation_id, None)
+        assert executions == []
+
+
+# Statements of one watch hop for a two-session chain, PRAGMA checkouts excluded.
+_WATCH_HOP_QUERIES = 18
+
+
+async def test_a_watch_hop_statement_count_is_fixed(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Load guard: the chain check reads a fixed set of rows for a two-session chain.
+
+    A change that adds reads per session, per grant or per request shows up as a new count.
+    """
+    root_id = (await create_test_session(client, name="reload-watch-root"))["id"]
+    worker_id = await asyncio.to_thread(
+        _build_person_chain, db_uri, root_id, root_mode="auto", middle_labels=None
+    )
+    executions: list[dict[str, Any]] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        executions.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": {"output": "ran"}})
+
+    with recorded_statements(db_uri) as statements:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(runner), base_url="http://runner.test"
+        ) as runner_client:
+            watch = await _call_guarded_tool(
+                client, worker_id, runner_client, monkeypatch, _WATCH_CALL
+            )
+    assert watch["result"].get("resultType") != "input_required", watch
+    # Connection checkouts emit PRAGMAs, which vary with the pool and are not counted.
+    queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
+    assert len(queries) == _WATCH_HOP_QUERIES, queries
