@@ -822,7 +822,9 @@ _ONE_TASK_PLAN = {
 }
 
 
-@pytest.mark.parametrize("origin", ["interactive", "automation_source", "interactive_worker"])
+@pytest.mark.parametrize(
+    "origin", ["interactive", "automation_source", "interactive_worker", "orphaned_worker"]
+)
 async def test_a_workflow_question_marks_its_task_and_returns_the_answer(
     client: httpx.AsyncClient, db_uri: str, origin: str
 ) -> None:
@@ -837,8 +839,12 @@ async def test_a_workflow_question_marks_its_task_and_returns_the_answer(
     labels = {}
     if origin == "automation_source":
         labels[SCHEDULED_TASK_SOURCE_LABEL_KEY] = uuid.uuid4().hex
-    elif origin == "interactive_worker":
+    elif origin in ("interactive_worker", "orphaned_worker"):
         labels[CREATED_BY_SESSION_LABEL_KEY] = _session(db_uri)
+    if origin == "orphaned_worker":
+        # The creator is deleted after it starts the worker.
+        creator_id = labels[CREATED_BY_SESSION_LABEL_KEY]
+        await SqlAlchemyConversationStore(db_uri).delete_conversation(creator_id)
     session_id = _session(db_uri, labels=labels)
     client.headers.update(_runner(session_id))
     published: list[dict[str, object]] = []
