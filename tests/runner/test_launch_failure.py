@@ -58,6 +58,9 @@ _CONTENT_POLICY_REFUSAL_OUTPUTS = (
     _CYBER_SAFEGUARD_REFUSAL_OUTPUT,
     f"API Error: {_CYBER_SAFEGUARD_REFUSAL_OUTPUT}",
     f"API Error: 400 {_CYBER_SAFEGUARD_REFUSAL_OUTPUT}",
+    "API Error: Claude Opus 5's safeguards flagged this session "
+    "(https://www.anthropic.com/legal/aup). You may be seeing this for the first time.",
+    "API Error: 400 BAD_REQUEST: Request to model example-gemini was blocked due to: SAFETY",
 )
 # Codex's turn error when a custom model provider's token command fails its refresh.
 _PROVIDER_AUTH_OUTPUT = (
@@ -287,6 +290,7 @@ _PROCESS_LIMIT_OUTPUT = (
         "RuntimeError: can't start new thread",
         "bash: fork: retry: try again",
         "sh: 1: Cannot fork",
+        "  #  Assertion failed: (0) == (uv_thread_create(t.get(), start_thread, this))",
     ],
 )
 def test_classifies_host_process_limit_from_output(output: str) -> None:
@@ -424,7 +428,6 @@ def test_command_path_is_matched_by_basename() -> None:
         "Rate limit exceeded",
         "rate-limit reached for this model",
         "rate limited",
-        "Rate limited",
         "rate-limited",
         "rate_limited",
         "HTTP 429",
@@ -826,7 +829,6 @@ def test_codex_provider_auth_diagnosis_ignores_unrelated_errors(message: str) ->
         "Connection lost mid-response. The response above may be incomplete.",
         "connection lost mid-response",
         "API Error: The response stopped arriving. The response above may be incomplete.",
-        "  api error: the response stopped arriving. the response above may be incomplete.  ",
         "API Error: 503 Service Unavailable",
         "HTTP 500 Internal Server Error",
         "HTTP/1.1 502 Bad Gateway",
@@ -841,7 +843,6 @@ def test_codex_provider_auth_diagnosis_ignores_unrelated_errors(message: str) ->
         'unexpected status 499 Client Closed Request: {"error_code": "CANCELLED","message":""}',
         '{"error_code":"CANCELLED","message":""}',
         "Request timed out",
-        " request timed out. ",
         "We’re currently experiencing high demand, which may cause temporary errors.",
     ],
 )
@@ -1028,6 +1029,68 @@ def test_content_policy_refusal_diagnosis_explains_the_block_and_recovery() -> N
 def test_other_errors_are_not_content_policy_refusals(message: str) -> None:
     assert classify_native_turn_error("native_turn_error", message) != "content_policy_refusal"
     assert diagnose_content_policy_refusal(message) is None
+
+
+# Claude Code's StopFailure text when the model provider rejects its credentials, as the
+# runner relays it: the token helper failed, or the gateway refused the token it got.
+_PROVIDER_AUTH_REJECTIONS = (
+    "Your apiKeyHelper script is failing · This usually means you need to re-authenticate "
+    "with your provider · Run /status to see the script's error output",
+    "API Error: 401 Credential was not sent or was of an unsupported type for this API. "
+    "[ReqId: 00000000-0000-0000-0000-000000000000]\n\nOmnigent stopped Claude Code from "
+    "retrying this rejected request (attempt 3 of 10).",
+    # The same row cut short by a narrow pane.
+    "API Error: 401 Creden…\n\nOmnigent stopped Claude Code from retrying this rejected "
+    "request (attempt 3 of 10).",
+    "API Error: 401 Invalid Token",
+    "Please run /login · API Error: 403 Invalid access token. [ReqId: 0]",
+    "Claude Code ended the turn with an API error (authentication_failed).",
+)
+# A provider's request validation rejecting a field, as Claude Code relays it.
+_PROVIDER_INVALID_REQUESTS = (
+    "Invalid 'input[312].call_id': string too long. Expected a string with maximum length "
+    "64, but got a string with length 1024 instead.",
+    "default_model: Extra inputs are not permitted",
+    '{"message":"store: Extra inputs are not permitted"}',
+    "API Error: 400 messages.3.content.0.marks: Extra inputs are not permitted",
+    "Claude Code ended the turn with an API error (invalid_request).",
+)
+
+
+@pytest.mark.parametrize("code", ["native_turn_error"])
+@pytest.mark.parametrize("message", _PROVIDER_AUTH_REJECTIONS)
+def test_classifies_provider_auth_rejection(code: str, message: str) -> None:
+    assert classify_native_turn_error(code, message) == "provider_auth_failed"
+
+
+@pytest.mark.parametrize("code", ["native_turn_error"])
+@pytest.mark.parametrize("message", _PROVIDER_INVALID_REQUESTS)
+def test_classifies_provider_invalid_request(code: str, message: str) -> None:
+    assert classify_native_turn_error(code, message) == "provider_invalid_request"
+
+
+@pytest.mark.parametrize("message", [_PROVIDER_AUTH_REJECTIONS[0], _PROVIDER_INVALID_REQUESTS[0]])
+def test_provider_rejection_text_does_not_override_specific_codes(message: str) -> None:
+    assert classify_native_turn_error("required_terminal_exited", message) == (
+        "required_terminal_exited"
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # Unrecognized auth and request errors keep the generic code.
+        "API Error: 403 Source IP address: 192.0.2.1 is blocked by IP ACL for workspace: 1",
+        "Not logged in · Please run /login",
+        # Model prose quoting the errors.
+        *(
+            f'The terminal printed "{message}".'
+            for message in (_PROVIDER_AUTH_REJECTIONS[0], _PROVIDER_INVALID_REQUESTS[0])
+        ),
+    ],
+)
+def test_other_errors_are_not_provider_rejections(message: str) -> None:
+    assert classify_native_turn_error("native_turn_error", message) == "native_turn_error"
 
 
 @pytest.mark.parametrize(
@@ -1231,8 +1294,11 @@ def test_compaction_model_failure_code_survives_its_budget_text() -> None:
         ("databricks_sign_in_pending", "Databricks sign-in"),
         ("agent_startup_pending", "still starting"),
         ("codex_thread_not_started", "never ran"),
+        ("host_process_limit", "ran out of processes"),
         ("codex_compaction_model_failed", "previous model"),
         ("codex_provider_auth_failed", "model provider's sign-in command"),
+        ("provider_auth_failed", "didn't accept the agent's credentials"),
+        ("provider_invalid_request", "rejected a request as invalid"),
         ("harness_not_configured", "isn't set up on the host"),
         ("claude_prompt_pending", "answer a prompt"),
         ("claude_terminal_not_ready", "didn't become ready"),

@@ -10,7 +10,7 @@ import pytest
 import pytest_asyncio
 
 from omnigent.factory.home_router import home_space_router_session
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests._helpers.home_space import (
@@ -93,15 +93,16 @@ async def test_flag_off_resolves_nothing_and_runs_no_statement(
     assert [s for s in statements if not s.startswith("PRAGMA")] == []
 
 
-@pytest.mark.parametrize("case", ["non-owner", "project-editor"])
-async def test_home_router_refuses_non_owner_or_shared_project(
-    linked, db_uri: str, case: str
+@pytest.mark.parametrize("level", [LEVEL_EDIT, LEVEL_MANAGE])
+async def test_home_router_accepts_project_shares_but_refuses_non_owners(
+    linked, db_uri: str, level: int
 ) -> None:
     app, ids = linked
-    if case == "project-editor":
-        share_project(db_uri, ids["project"], BOB, LEVEL_EDIT)
+    share_project(db_uri, ids["project"], BOB, level)
+    assert _resolve(app, ids) == ids["lead"]
+    router = home_space_router_session(app.state.factory, ids["project"], ids["space"], ALICE)
+    assert router is not None and not router.project_input_checked
     with recorded_statements(db_uri) as statements:
-        assert _resolve(app, ids, viewer=BOB if case == "non-owner" else ALICE) is None
-    if case == "non-owner":
-        reads = [s for s in statements if not s.startswith("PRAGMA")]
-        assert len(reads) == 1 and "FROM projects" in reads[0]
+        assert _resolve(app, ids, viewer=BOB) is None
+    reads = [s for s in statements if not s.startswith("PRAGMA")]
+    assert len(reads) == 1 and "FROM projects" in reads[0]

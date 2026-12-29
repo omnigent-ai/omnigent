@@ -11,8 +11,10 @@
 //   - Client → server: binary frames for keystrokes (`term.onData`);
 //     text frames for JSON control messages (currently only resize).
 
+import { toast } from "sonner";
 import { FitAddon } from "@xterm/addon-fit";
 import { type ISearchOptions, SearchAddon } from "@xterm/addon-search";
+import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { type FontWeight, type IBufferCell, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -229,6 +231,10 @@ export type ConnectionState =
  *
  * Pure helper — exported for direct unit testing.
  *
+ * Note {@link WS_CLOSE_WRONG_REPLICA} (4400) is deliberately NOT in this
+ * set: how to recover depends on the deployment, and TerminalView owns that
+ * routing-specific recovery.
+ *
  * :param code: The WebSocket close code from the ``close`` event,
  *     e.g. ``1006``.
  * :returns: ``true`` when the close is transport-shaped and a
@@ -265,6 +271,41 @@ export const CMD_RIGHT_LINE_END = "\x05"; // Ctrl-E: cursor to line end
 /** Readline's word moves, which macOS terminals send for Option+Left and Option+Right. */
 export const OPTION_LEFT_WORD_BACK = "\x1bb"; // ESC b: back a word
 export const OPTION_RIGHT_WORD_FORWARD = "\x1bf"; // ESC f: forward a word
+
+/** A key that a phone's on-screen keyboard lacks, sent from the terminal's touch key bar. */
+export type TerminalTouchKey = "escape" | "tab" | "up" | "down" | "left" | "right";
+
+const CURSOR_KEY_FINAL = { up: "A", down: "B", right: "C", left: "D" } as const;
+
+/**
+ * The bytes a physical keyboard sends for *key*. Cursor keys follow the
+ * program's cursor key mode (DECCKM), as xterm's own key handling does.
+ */
+export function terminalTouchKeyBytes(
+  key: TerminalTouchKey,
+  applicationCursorKeys: boolean,
+): string {
+  if (key === "escape") return "\x1b";
+  if (key === "tab") return "\t";
+  return (applicationCursorKeys ? "\x1bO" : "\x1b[") + CURSOR_KEY_FINAL[key];
+}
+
+const CTRL_SYMBOL_CHORDS: Readonly<Record<string, string>> = {
+  " ": "\x00",
+  "@": "\x00",
+  "[": "\x1b",
+  "\\": "\x1c",
+  "]": "\x1d",
+  "^": "\x1e",
+  _: "\x1f",
+  "?": "\x7f",
+};
+
+/** The control character a keyboard sends for Ctrl plus *char* (``b`` → ``\x02``), or null. */
+export function ctrlChord(char: string): string | null {
+  if (/^[a-z]$/i.test(char)) return String.fromCharCode(char.toUpperCase().charCodeAt(0) & 0x1f);
+  return CTRL_SYMBOL_CHORDS[char] ?? null;
+}
 
 /**
  * Return the terminal bytes to send for a browser key event.
@@ -703,6 +744,10 @@ export class TerminalSession implements DraftTerminal {
   private focusOnConnect: boolean;
   /** ``performance.now()`` of the last keystroke; gates clipboard writes. */
   private lastUserInputAt = 0;
+  /** Set while the touch key bar's Ctrl waits for the next typed character. */
+  private armedCtrl: (() => void) | null = null;
+  /** Set while a paste turns into input, which an armed Ctrl must leave alone. */
+  private pasting = false;
   /** ``performance.now()`` of the last output parsed onto the screen. */
   private lastOutputAt = 0;
   /** Guards {@link dispose} so calling it twice is a safe no-op. */
@@ -792,6 +837,9 @@ export class TerminalSession implements DraftTerminal {
     this.term.loadAddon(this.fit);
     this.search = new SearchAddon({ highlightLimit: TERMINAL_FIND_LIMIT });
     this.term.loadAddon(this.search);
+    // xterm's default Unicode 6 table makes most emoji one column. tmux and the TUIs
+    // count them, with VS16 and ZWJ sequences, as two, and redraw by those widths.
+    this.term.loadAddon(new UnicodeGraphemesAddon());
     // Turn bare URLs in terminal output into clickable links; xterm alone
     // renders them as plain text.
     this.term.registerLinkProvider(new TerminalLinkProvider(this.term, activateLink));
@@ -810,6 +858,19 @@ export class TerminalSession implements DraftTerminal {
     // Default is Blob, which forces an async read per chunk. ArrayBuffer
     // keeps the path synchronous and matches xterm.js's preferred input.
     this.ws.binaryType = "arraybuffer";
+
+    // Never queue or replay input. Refuse it while disconnected (one shared
+    // notice per connection attempt) and warn once when delivery is uncertain.
+    let unconfirmedInput = false;
+    let inputRefused = false;
+    const warnUncertainInput = () => {
+      if (!unconfirmedInput) return;
+      unconfirmedInput = false;
+      toast.warning(
+        "Terminal disconnected after input was sent. Delivery may be incomplete; check the terminal before resending.",
+        { id: "terminal-input-uncertain" },
+      );
+    };
 
     // AbortController-scoped listeners so the cleanup's ws.close()
     // can't fire stale `close`/`error` events into the next mount —
@@ -832,9 +893,25 @@ export class TerminalSession implements DraftTerminal {
       { capture: true, signal },
     );
 
+    // Bracket xterm's own paste listeners, on its element and textarea, so a
+    // one-character paste can't be taken for the letter of an armed Ctrl.
+    const endPaste = () => {
+      this.pasting = false;
+    };
+    this.term.element?.addEventListener(
+      "paste",
+      () => {
+        this.pasting = true;
+      },
+      { capture: true, signal },
+    );
+    this.term.element?.addEventListener("paste", endPaste, { signal });
+    this.term.textarea?.addEventListener("paste", endPaste, { signal });
+
     this.ws.addEventListener(
       "open",
       () => {
+        inputRefused = false;
         // Send the size first so tmux re-renders at the right
         // dimensions before the user sees the default 80×24 followed
         // by a reflow.
@@ -854,6 +931,8 @@ export class TerminalSession implements DraftTerminal {
         if (ev.data instanceof ArrayBuffer) {
           const bytes = new Uint8Array(ev.data);
           this.term.write(this.codexPalette?.write(bytes) ?? bytes);
+          // Output after the input most likely carries its echo.
+          unconfirmedInput = false;
           const now = performance.now();
           if (now - lastActivityTs > 300) {
             lastActivityTs = now;
@@ -877,6 +956,9 @@ export class TerminalSession implements DraftTerminal {
       "close",
       (ev) => {
         this.clearFittedSize();
+        // A deliberate end (the shell exited, the terminal is gone) is no
+        // sign that input went missing.
+        if (isUnexpectedTerminalClose(ev.code)) warnUncertainInput();
         onState({ kind: "closed", reason: ev.reason || `code ${ev.code}`, code: ev.code });
       },
       { signal },
@@ -890,17 +972,36 @@ export class TerminalSession implements DraftTerminal {
       { signal },
     );
 
+    const sendTerminalInput = (data: string) => {
+      if (this.ws.readyState !== WebSocket.OPEN) {
+        if (!inputRefused) {
+          toast.warning("Terminal is not connected. This input was not sent.", {
+            id: "terminal-input-refused",
+          });
+          inputRefused = true;
+        }
+        return;
+      }
+      unconfirmedInput = true;
+      try {
+        this.ws.send(INPUT_ENCODER.encode(data));
+      } catch {
+        // A throw can race delivery; do not queue or resend the input.
+        warnUncertainInput();
+      }
+    };
+
     this.term.onWriteParsed(() => {
       this.lastOutputAt = performance.now();
     });
 
-    this.dataDispose = this.term.onData((d) => {
+    this.dataDispose = this.term.onData((typed) => {
+      const d = this.applyArmedCtrl(typed);
       onInput?.();
       // Stamp before the readyState guard so clipboard trust still reflects
       // local input during a momentary WebSocket hiccup.
       this.lastUserInputAt = performance.now();
-      if (this.ws.readyState !== WebSocket.OPEN) return;
-      this.ws.send(INPUT_ENCODER.encode(d));
+      sendTerminalInput(d);
     });
 
     this.term.attachCustomKeyEventHandler((e) => {
@@ -913,9 +1014,7 @@ export class TerminalSession implements DraftTerminal {
         e.preventDefault();
         onInput?.();
         this.lastUserInputAt = performance.now();
-        if (this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(INPUT_ENCODER.encode(payload));
-        }
+        sendTerminalInput(payload);
       }
       return false;
     });
@@ -1097,6 +1196,29 @@ export class TerminalSession implements DraftTerminal {
     return { rows, typedRows };
   }
 
+  /**
+   * Make the next typed character its Ctrl chord, as a held Ctrl would, then
+   * call *onUsed*. Null disarms. Pastes and longer input pass unchanged.
+   */
+  armCtrl(onUsed: (() => void) | null): void {
+    this.armedCtrl = onUsed;
+  }
+
+  /** Type a key the on-screen keyboard lacks. It disarms Ctrl rather than combining with it. */
+  sendTouchKey(key: TerminalTouchKey): void {
+    if (this.disposed) return;
+    this.armedCtrl = null;
+    this.term.input(terminalTouchKeyBytes(key, this.term.modes.applicationCursorKeysMode), true);
+  }
+
+  private applyArmedCtrl(data: string): string {
+    const onUsed = this.armedCtrl;
+    if (onUsed === null || this.pasting || [...data].length !== 1) return data;
+    this.armedCtrl = null;
+    onUsed();
+    return ctrlChord(data) ?? data;
+  }
+
   /** Send *data* as typed input; false while disconnected. */
   sendInput(data: string): boolean {
     if (this.disposed || this.ws.readyState !== WebSocket.OPEN) return false;
@@ -1150,8 +1272,13 @@ export class TerminalSession implements DraftTerminal {
         onResult("The shell disconnected. Nothing was sent.");
         return;
       }
-      this.term.paste(command);
-      if (submit) this.term.input("\r", true);
+      this.pasting = true;
+      try {
+        this.term.paste(command);
+        if (submit) this.term.input("\r", true);
+      } finally {
+        this.pasting = false;
+      }
       onResult(null);
     };
     listener = this.term.onWriteParsed(tryPaste);

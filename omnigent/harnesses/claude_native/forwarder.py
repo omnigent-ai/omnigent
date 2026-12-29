@@ -6,9 +6,11 @@ import asyncio
 import contextlib
 import copy
 import hashlib
+import io
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -16,11 +18,12 @@ from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequen
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from typing import NotRequired, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, override
 
 import httpx
 
 from omnigent.debug_logging import debug_event
+from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS, external_item_id
 from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.errors import ErrorCode
 from omnigent.harnesses.claude_native.bridge import (
@@ -36,12 +39,16 @@ from omnigent.harnesses.claude_native.bridge import (
     HookReadResult,
     PaneSignals,
     ResumeCostBaseline,
+    TranscriptCostTally,
     TranscriptReadResult,
     _display_text,
+    _JsonlReadResult,
+    _read_complete_jsonl_records,
     _transcript_items_from_entry,
     _transcript_timestamp,
-    compute_transcript_cumulative_cost,
+    contained_transcript_path,
     inject_interrupt,
+    open_transcript,
     read_active_session_id,
     read_bridge_id,
     read_claude_context_state,
@@ -55,9 +62,12 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_from_offset,
     read_transcript_items_since_with_position,
     read_transcript_path,
+    sandboxed_transcript_root,
     stop_hook_feedback_cancels,
+    tally_transcript_cost,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
+    transcript_read_cycle,
     url_component,
     write_active_session_id,
     write_resume_cost_baseline,
@@ -71,6 +81,13 @@ from omnigent.harnesses.claude_native.compaction_snapshot import (
 from omnigent.harnesses.claude_native.diagnostics import ClaudeDebugLogFollower
 from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundaries
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
+from omnigent.harnesses.claude_native.rewind import (
+    AbandonedPrompt,
+    RewindMark,
+    RewindPoint,
+    examined_end,
+    find_branched_prompt,
+)
 from omnigent.harnesses.claude_native.status import sync_raw_status_context
 from omnigent.inner.hook_scripts.subagent_router import AGENT_TOOL_NAMES
 from omnigent.models.model_metadata import concrete_reported_model
@@ -80,6 +97,8 @@ from omnigent.native._native_post_delivery import (
     post_may_have_been_delivered,
 )
 from omnigent.native._native_supersession import (
+    REWIND_LINK_TEXT,
+    REWIND_OUTCOME,
     clear_replacement_create_body,
     unfiled_clear_replacement_body,
 )
@@ -100,9 +119,12 @@ from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
 )
-from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds
+from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds, wait_out_rate_limits
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
+
+if TYPE_CHECKING:
+    from claude_agent_sdk import SessionMessage
 
 _FORWARDER_STATE_FILE = "transcript_forwarder.json"
 _HOOK_STATE_FILE = "hook_forwarder.json"
@@ -167,6 +189,8 @@ _SUBAGENT_INTERRUPT_PREFIX = "[Request interrupted by user"
 # One per Claude Task-tool subagent; appears alongside the matching
 # ``agent-<id>.jsonl`` transcript.
 _SUBAGENT_META_GLOB = "agent-*.meta.json"
+# Ids a sandboxed session may supply for path names: no separators or dot segments.
+_SANDBOXED_PLAIN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 # Claude's built-in sub-agent spawn tool; its tool-use id is the ``toolUseId``
 # stamped into each ``agent-<id>.meta.json``. Reuse the router's canonical set so
 # both the current ``Agent`` name and the still-supported ``Task`` alias match.
@@ -190,6 +214,10 @@ _OBSERVER_HOOK_STDERR_READ_BYTES = 64 * 1024
 # every pane-derived signal; they change on a human action or a retry backoff,
 # so 2s of lag is imperceptible and keeps the subprocess rate low.
 _PANE_POLL_INTERVAL_S = 2.0
+# Pages of 1000 session items read to place a /rewind that landed in rebuilt history.
+_REWIND_ITEM_PAGES = 20
+# Polls spent asking who owns the terminal after a lost transfer response.
+_REWIND_RETRY_POLLS = 60
 # Claude Code names a retried request's status only from attempt 3 (or its last),
 # after its own credential refreshes, so a 401/403 there outlived a refresh.
 _REJECTED_API_RETRY_STATUSES = frozenset({401, 403})
@@ -400,7 +428,7 @@ _TRANSCRIPT_NOT_YET_PRESENT = "not_yet_present"
 _TRANSCRIPT_UNUSABLE = "unusable"
 
 
-def _transcript_shape(transcript_path: Path) -> str:
+def _transcript_shape(transcript_path: Path, transcript_root: Path | None = None) -> str:
     """
     Classify a hook-reported transcript path as readable, not yet written, or unusable.
 
@@ -410,7 +438,17 @@ def _transcript_shape(transcript_path: Path) -> str:
         file is absent under a searchable directory; ``"unusable"`` for anything
         else, including unreadable files, directories, a non-directory parent,
         an unsearchable ancestor, and special files.
+    :param transcript_root: A sandboxed session's transcript root. When set, the
+        path is classified by a confined open instead.
     """
+    if transcript_root is not None:
+        try:
+            with open_transcript(transcript_path, transcript_root):
+                return _TRANSCRIPT_FILE
+        except FileNotFoundError:
+            return _TRANSCRIPT_NOT_YET_PRESENT
+        except OSError:
+            return _TRANSCRIPT_UNUSABLE
     try:
         status = os.stat(transcript_path)
     except FileNotFoundError:
@@ -949,6 +987,10 @@ class TranscriptForwardState:
         has no output yet. Cleared by subsequent output and persisted for retries.
     :param api_error_response_id: Response that produced the retained API error.
         A queued prompt can clear ``current_response_id`` before its hook posts.
+    :param rewound_parent_uuid: Record the conversation was last rewound to, so
+        the one prompt that continues from there is not a second rewind.
+    :param rewound_resume_offset: Where this session's cursor started after that
+        rewind; only the first prompt from there on is exempt.
     """
 
     transcript_path: Path
@@ -964,6 +1006,8 @@ class TranscriptForwardState:
     stop_hook_feedback_at: float | None = None
     api_error_context: FailureContext | None = None
     api_error_response_id: str | None = None
+    rewound_parent_uuid: str | None = None
+    rewound_resume_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1116,6 +1160,18 @@ class _ForwardDedupeState:
     # partial answer.
     btw_pending_key: str | None = None
     posted_btw_keys: dict[str, None] = field(default_factory=dict)
+    # The rewind last acted on, so one whose move failed is not found again by the
+    # prompt that continues it.
+    rewind_mark: RewindMark | None = None
+    # Why forwarding is halted after a rewind that may have moved the terminal, or whose
+    # finishing failed. Nothing is forwarded for the session while this is set, so the
+    # continuation is never posted to the session it branched away from. In memory only: a
+    # runner restart forwards again.
+    rewind_halted: str | None = None
+    # A rewind refused with a rate limit before anything moved, tried again by later polls.
+    rewind_retry: _RewindRetry | None = None
+    # The old session of a finished rewind that still has to be released, retried per poll.
+    old_session_release: _PendingRelease | None = None
     # Hook cursor of the latest parent prompt; it identifies a turn before any output.
     prompt_submit_cursor: int | None = None
     # The visible API retry already reported as failed / interrupted, and its prompt;
@@ -1140,16 +1196,20 @@ class _TranscriptCostCacheEntry:
 
     The cost is recomputed only when the file's byte size changes, so the
     forwarder doesn't re-parse an unchanged transcript on every (0.25s)
-    poll. Append-only JSONL makes byte size a sound cache key.
+    poll. Growth prices only the appended records unless the bytes before
+    the tallied offset changed, as a compaction rewrite does.
 
     :param size: File size in bytes when ``cost_usd`` was computed,
         e.g. ``81920``.
     :param cost_usd: Cumulative USD cost computed from the transcript at
         that size, or ``None`` when nothing could be priced.
+    :param tally: Per-response costs priced so far, continued when the
+        transcript grows.
     """
 
     size: int
     cost_usd: float | None
+    tally: TranscriptCostTally | None = None
 
 
 @dataclass
@@ -1664,7 +1724,11 @@ async def forward_claude_transcript_to_session(
                             _read_subagent_forward_state, bridge_dir
                         )
                     subagent_task = None
-                async with _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S):
+                async with (
+                    contextlib.AsyncExitStack() as read_cycle,
+                    _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S),
+                ):
+                    read_cycle.enter_context(transcript_read_cycle(bridge_dir))
                     current_session_id = read_active_session_id(bridge_dir) or session_id
                     observer_stderr_offset = await asyncio.to_thread(
                         _log_new_observer_hook_stderr,
@@ -1816,7 +1880,15 @@ async def forward_claude_transcript_to_session(
                     )
                     if (
                         transcript_path is not None
-                        and _transcript_shape(transcript_path) == _TRANSCRIPT_UNUSABLE
+                        and _transcript_shape(
+                            transcript_path,
+                            *(
+                                (root,)
+                                if (root := sandboxed_transcript_root(bridge_dir)) is not None
+                                else ()
+                            ),
+                        )
+                        == _TRANSCRIPT_UNUSABLE
                     ):
                         # Reads of an unusable transcript would raise and restart this
                         # loop, so the poll forwards hook records and the model only; the
@@ -1852,6 +1924,107 @@ async def forward_claude_transcript_to_session(
                             session_id=current_session_id,
                             start_at_offset=start_at_offset,
                         )
+                        transcript_root = sandboxed_transcript_root(bridge_dir)
+                        hooks_cutoff_byte_offset, snapshot_end = await asyncio.to_thread(
+                            _poll_snapshot,
+                            bridge_dir / _HOOKS_FILE,
+                            transcript_path,
+                            transcript_root,
+                        )
+                        if state.byte_offset is not None:
+                            # Nothing is forwarded past what the rewind checks looked at; a
+                            # larger backlog drains over the next polls.
+                            clipped_end = await asyncio.to_thread(
+                                examined_end,
+                                transcript_path,
+                                cursor=state.byte_offset,
+                                end=snapshot_end,
+                                transcript_root=transcript_root,
+                            )
+                            if clipped_end < snapshot_end and hook_state is not None:
+                                # A Stop must not outrun the replies left for the next poll.
+                                hooks_cutoff_byte_offset = hook_state.byte_offset
+                            snapshot_end = clipped_end
+                        if dedupe.old_session_release is not None:
+                            await _retry_old_session_release(client, dedupe)
+                        rotation: str | None = None
+                        rewind_plan: _RewindPlan | None = None
+                        if dedupe.rewind_halted is not None:
+                            # Nothing is acted on or forwarded until the halt is cleared.
+                            pass
+                        elif dedupe.rewind_retry is not None:
+                            # A rate limit stopped this rewind before anything moved.
+                            rewind_plan = dedupe.rewind_retry.plan
+                        else:
+                            rewind_plan = await _plan_session_rewind(
+                                state=state,
+                                dedupe=dedupe,
+                                agent_name=agent_name,
+                                snapshot_end=snapshot_end,
+                                transcript_root=transcript_root,
+                            )
+                        if rewind_plan is not None:
+                            if state.byte_offset is not None and (
+                                state.byte_offset < rewind_plan.resume_offset
+                            ):
+                                # What the old branch wrote before the rewind stays with
+                                # the old session.
+                                state = await _forward_available_items(
+                                    client=client,
+                                    session_id=current_session_id,
+                                    bridge_dir=bridge_dir,
+                                    agent_name=agent_name,
+                                    state=state,
+                                    retry_tracker=item_retries,
+                                    compaction_retry_tracker=compaction_retries,
+                                    skip_user_messages=skip_user_messages,
+                                    dedupe=dedupe,
+                                    batch_capability=session_event_batch_capability,
+                                    end_offset=rewind_plan.resume_offset,
+                                )
+                            if (
+                                state.byte_offset is not None
+                                and state.byte_offset < rewind_plan.resume_offset
+                            ):
+                                # Not all of it went up yet; the next poll plans again.
+                                await asyncio.sleep(poll_interval_s)
+                                continue
+                            rotation = await _rotate_session_for_rewind(
+                                client=client,
+                                session_id=current_session_id,
+                                bridge_dir=bridge_dir,
+                                plan=rewind_plan,
+                                dedupe=dedupe,
+                                agent_name=agent_name,
+                            )
+                        if rotation is not None:
+                            await _cancel_subagent_forward_task(subagent_task)
+                            subagent_task = None
+                            session_id = rotation
+                            state = None
+                            # The transcript is unchanged, so sub-agent state stays as is.
+                            item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                            status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                            compaction_retries = _PostRetryTracker()
+                            external_session_id_mirrored = False
+                            external_session_id_failures = 0
+                            external_session_id_retry_at = 0.0
+                            task_subjects = {}
+                            task_statuses = {}
+                            task_order = []
+                            # The fork is a fresh dedupe context: its first usage, model
+                            # and cost observations must post against no baseline.
+                            old_release = dedupe.old_session_release
+                            dedupe = _ForwardDedupeState()
+                            dedupe.old_session_release = old_release
+                            cost_cache = {}
+                            await asyncio.sleep(poll_interval_s)
+                            continue
+                        if dedupe.rewind_halted is not None or dedupe.rewind_retry is not None:
+                            # The move is unfinished or unconfirmed, so anything forwarded now
+                            # could be posted to the session the rewind branched away from.
+                            await asyncio.sleep(poll_interval_s)
+                            continue
                         # Read deltas first for the lowest-latency preview. The
                         # runtime reconciler handles either delta/item order.
                         delta_state = await _forward_available_deltas(
@@ -1870,13 +2043,6 @@ async def forward_claude_transcript_to_session(
                         # the same poll would lose the boundary. Cursor-keyed, so
                         # the main hook phase below does not re-mint.
                         await _prescan_precompact_edges(bridge_dir, hook_state)
-                        # Claude writes a turn's reply before firing Stop, so hooks
-                        # visible before this transcript read never outrun the items
-                        # they end; later hooks wait for the next poll.
-                        hooks_file = bridge_dir / _HOOKS_FILE
-                        hooks_cutoff_byte_offset = (
-                            hooks_file.stat().st_size if hooks_file.is_file() else None
-                        )
                         state = await _forward_available_items(
                             client=client,
                             session_id=current_session_id,
@@ -1888,6 +2054,7 @@ async def forward_claude_transcript_to_session(
                             skip_user_messages=skip_user_messages,
                             dedupe=dedupe,
                             batch_capability=session_event_batch_capability,
+                            end_offset=snapshot_end,
                         )
                         hook_state = await _forward_available_status_events(
                             client=client,
@@ -2292,7 +2459,9 @@ class _SubagentMeta(TypedDict):
     spawnDepth: NotRequired[int]
 
 
-def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
+def _read_subagent_meta(
+    meta_path: Path, transcript_root: Path | None = None
+) -> _SubagentMeta | None:
     """
     Read a Claude sub-agent's ``.meta.json`` file, validating the
     fields the forwarder needs.
@@ -2302,11 +2471,16 @@ def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
     on the next tick.
 
     :param meta_path: Path to ``agent-<id>.meta.json``.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: Validated display and ancestry fields, or ``None`` when the
         file is malformed or has neither a spawn call nor explicit ancestry.
     """
     try:
-        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if transcript_root is None:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        else:
+            with open_transcript(meta_path, transcript_root) as handle:
+                raw = json.loads(handle.read().decode("utf-8", errors="replace"))
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
     if not isinstance(raw, dict):
@@ -2668,7 +2842,15 @@ async def _forward_one_subagent(
         # The failed head item still owns the source cursor. Avoid reparsing a
         # large child transcript on every poll while its capped backoff runs.
         return
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    if transcript_root is not None and not _SANDBOXED_PLAIN_ID_RE.fullmatch(entry.subagent_id):
+        return
     jsonl_path = subagents_dir / f"agent-{entry.subagent_id}.jsonl"
+    if (
+        transcript_root is not None
+        and contained_transcript_path(jsonl_path, transcript_root) is None
+    ):
+        return
     if not jsonl_path.exists():
         return
     result = await asyncio.to_thread(
@@ -2679,6 +2861,7 @@ async def _forward_one_subagent(
         agent_name=agent_name,
         current_response_id=None,
         include_sidechains=True,
+        transcript_root=transcript_root,
     )
     seen_source_ids = list(entry.seen_source_ids)
     seen = set(seen_source_ids)
@@ -3030,30 +3213,47 @@ def _tool_use_ids_in_transcript(
     transcript_path: Path,
     *,
     include_sidechains: bool,
-) -> set[str] | None:
-    """Return assistant tool-use ids from a Claude transcript.
+    transcript_root: Path | None = None,
+) -> tuple[frozenset[str], _JsonlReadResult] | None:
+    """Return assistant spawn tool-use ids from a Claude transcript's complete records.
 
-    A partial trailing record is ignored because Claude may still be writing it;
-    the next watcher poll reads the completed record.
+    Resumes after this path's spawn-id memo entry for the same sidechain mode,
+    which :func:`_spawn_tool_use_ids_cached` keeps only while the file has grown
+    since that scan; a rewrite caught by the resume check is read from the start.
+    A partial trailing record is left unread because Claude may still be writing
+    it; the next watcher poll reads the completed record.
 
     :param transcript_path: Claude JSONL transcript to inspect.
     :param include_sidechains: Whether records mirrored from child agents
         belong to this transcript owner.
-    :returns: Tool-use ids owned by this transcript, or ``None`` when the file
-        could not be read so the caller retries on the next poll.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
+    :returns: Every spawn tool-use id in the transcript and the read's result,
+        or ``None`` when the file could not be read so the caller retries on
+        the next poll.
     """
+    with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
+        previous = _SPAWN_TOOL_USE_ID_CACHE.get(transcript_path)
+    if previous is not None and previous.include_sidechains != include_sidechains:
+        previous = None
     try:
-        # ``errors="replace"`` tolerates a snapshot that ends mid-multibyte char
-        # while Claude is writing; the mangled tail line fails JSON parse below
-        # and is skipped, and the completed record is read on the next poll.
-        lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        read_result = _read_complete_jsonl_records(
+            transcript_path,
+            byte_offset=previous.byte_offset if previous is not None else 0,
+            start_line=0,
+            resume_check=previous.tail if previous is not None else b"",
+            transcript_root=transcript_root,
+        )
     except OSError:
         return None
+    if read_result.os_error is not None:
+        return None
     tool_use_ids: set[str] = set()
-    for line in lines:
+    for jsonl_record in read_result.records:
+        if jsonl_record.text is None:
+            continue
         try:
-            record = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
+            record = json.loads(jsonl_record.text)
+        except json.JSONDecodeError:
             continue
         if not isinstance(record, dict):
             continue
@@ -3076,17 +3276,25 @@ def _tool_use_ids_in_transcript(
             tool_use_id = block.get("id")
             if isinstance(tool_use_id, str) and tool_use_id:
                 tool_use_ids.add(tool_use_id)
-    return tool_use_ids
+    if previous is not None and not read_result.restarted:
+        return previous.tool_use_ids | tool_use_ids, read_result
+    return frozenset(tool_use_ids), read_result
 
 
 @dataclass(frozen=True)
 class _TranscriptSpawnIdCacheEntry:
-    """Spawn tool-use IDs cached for a transcript's size, mtime and sidechain mode."""
+    """Spawn tool-use IDs cached for a transcript's size, mtime and sidechain mode.
+
+    ``byte_offset`` follows the last complete record scanned, where a grown
+    transcript's next scan resumes while ``tail`` still precedes it.
+    """
 
     size: int
     mtime_ns: int
     include_sidechains: bool
     tool_use_ids: frozenset[str]
+    byte_offset: int = 0
+    tail: bytes = b""
 
 
 # Spawn-id memo keyed by transcript path: an unregistered meta re-runs
@@ -3101,15 +3309,25 @@ def _spawn_tool_use_ids_cached(
     transcript_path: Path,
     *,
     include_sidechains: bool,
+    transcript_root: Path | None = None,
 ) -> frozenset[str]:
     """
     :func:`_tool_use_ids_in_transcript`, rescanning only when the file changed.
 
+    A file that grew with the bytes before the previous scan's end unchanged
+    is scanned from there; any other change rescans it from the start.
+
     :param transcript_path: Claude JSONL transcript to inspect.
     :param include_sidechains: Forwarded to :func:`_tool_use_ids_in_transcript`.
+    :param transcript_root: Forwarded to :func:`_tool_use_ids_in_transcript`.
     :returns: Spawn tool-use ids owned by this transcript; empty when it
         cannot be read.
     """
+    if (
+        transcript_root is not None
+        and contained_transcript_path(transcript_path, transcript_root) is None
+    ):
+        return frozenset()
     try:
         stat = transcript_path.stat()
     except OSError:
@@ -3118,36 +3336,132 @@ def _spawn_tool_use_ids_cached(
         return frozenset()
     with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
         cached = _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
-        if (
-            cached is not None
-            and cached.size == stat.st_size
-            and cached.mtime_ns == stat.st_mtime_ns
-            and cached.include_sidechains == include_sidechains
-        ):
-            # Re-insert so the entry is the most recently used.
-            _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
-            return cached.tool_use_ids
+        if cached is not None and cached.include_sidechains == include_sidechains:
+            if cached.size == stat.st_size and cached.mtime_ns == stat.st_mtime_ns:
+                # Re-insert so the entry is the most recently used.
+                _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
+                return cached.tool_use_ids
+            if cached.size < stat.st_size:
+                # Kept so the scan resumes after it.
+                _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
     # Stat before read: a write landing in between is filed under the older
-    # stat, so the next poll sees a changed file and rescans.
-    scanned = _tool_use_ids_in_transcript(transcript_path, include_sidechains=include_sidechains)
+    # stat, so the next poll sees a changed file and scans it.
+    scanned = _tool_use_ids_in_transcript(
+        transcript_path,
+        include_sidechains=include_sidechains,
+        **({"transcript_root": transcript_root} if transcript_root is not None else {}),
+    )
     if scanned is None:
         # A failed read is not an empty transcript; leave it uncached so the
         # next poll retries instead of trusting an empty result.
         return frozenset()
-    tool_use_ids = frozenset(scanned)
+    tool_use_ids, read_result = scanned
     with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
+        _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
         _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = _TranscriptSpawnIdCacheEntry(
             size=stat.st_size,
             mtime_ns=stat.st_mtime_ns,
             include_sidechains=include_sidechains,
             tool_use_ids=tool_use_ids,
+            byte_offset=read_result.byte_offset,
+            tail=read_result.tail,
         )
         while len(_SPAWN_TOOL_USE_ID_CACHE) > _SPAWN_TOOL_USE_ID_CACHE_MAX_ENTRIES:
             _SPAWN_TOOL_USE_ID_CACHE.pop(next(iter(_SPAWN_TOOL_USE_ID_CACHE)))
     return tool_use_ids
 
 
-def _subagent_own_spawn_tool_use_id(agent_jsonl_path: Path) -> str | None:
+@dataclass
+class _UnresolvedSubagentMeta:
+    """Failed resolve attempts for one unregistered sub-agent ``.meta.json``.
+
+    ``set_aside_inputs`` holds the resolve inputs seen when the attempt budget
+    ran out; the meta is retried only once they differ.
+    """
+
+    attempts: int = 0
+    set_aside_inputs: tuple[object, ...] | None = None
+
+
+# Resolve attempts keyed by meta path, kept per process like the spawn-id memo.
+_UNRESOLVED_SUBAGENT_METAS: dict[Path, _UnresolvedSubagentMeta] = {}
+_UNRESOLVED_SUBAGENT_METAS_LOCK = threading.Lock()
+_UNRESOLVED_SUBAGENT_METAS_MAX_ENTRIES = 1024
+_SUBAGENT_RESOLVE_ATTEMPTS = 8
+
+
+def _file_change_key(path: Path) -> tuple[str, int, int] | tuple[str]:
+    """Name, size and mtime of *path*, or just its name when it cannot be stat'd."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return (path.name,)
+    return (path.name, stat.st_size, stat.st_mtime_ns)
+
+
+def _subagent_resolve_inputs(
+    transcript_path: Path,
+    subagents_dir: Path,
+    meta_paths: list[Path],
+) -> dict[Path, tuple[object, ...]]:
+    """Stat the files resolving each meta reads: the meta itself and every transcript."""
+    transcripts = tuple(
+        _file_change_key(path)
+        for path in [transcript_path, *sorted(subagents_dir.glob("agent-*.jsonl"))]
+    )
+    return {meta_path: (_file_change_key(meta_path), transcripts) for meta_path in meta_paths}
+
+
+def _subagent_meta_set_aside(meta_path: Path, inputs: tuple[object, ...]) -> bool:
+    """Whether *meta_path* used up its resolve attempts and nothing it reads has changed."""
+    with _UNRESOLVED_SUBAGENT_METAS_LOCK:
+        entry = _UNRESOLVED_SUBAGENT_METAS.get(meta_path)
+        return entry is not None and entry.set_aside_inputs == inputs
+
+
+def _record_unresolved_subagent_meta(
+    meta_path: Path,
+    inputs: tuple[object, ...],
+    *,
+    parent_session_id: str,
+    reason: str,
+) -> None:
+    """Count a failed resolve attempt, setting the meta aside with one WARNING at the budget."""
+    with _UNRESOLVED_SUBAGENT_METAS_LOCK:
+        entry = _UNRESOLVED_SUBAGENT_METAS.pop(meta_path, None) or _UnresolvedSubagentMeta()
+        entry.attempts += 1
+        if entry.attempts >= _SUBAGENT_RESOLVE_ATTEMPTS:
+            entry.set_aside_inputs = inputs
+        _UNRESOLVED_SUBAGENT_METAS[meta_path] = entry
+        while len(_UNRESOLVED_SUBAGENT_METAS) > _UNRESOLVED_SUBAGENT_METAS_MAX_ENTRIES:
+            _UNRESOLVED_SUBAGENT_METAS.pop(next(iter(_UNRESOLVED_SUBAGENT_METAS)))
+    if entry.attempts == _SUBAGENT_RESOLVE_ATTEMPTS:
+        subagent_id = _subagent_id_from_meta_path(meta_path)
+        _logger.warning(
+            "Setting aside claude-native sub-agent that did not resolve in %s polls; "
+            "it is retried when its meta or a transcript changes; parent_session=%s "
+            "subagent_id=%s reason=%s",
+            entry.attempts,
+            parent_session_id,
+            subagent_id,
+            reason,
+            extra={
+                "session_id": parent_session_id,
+                "event_name": "claude_subagent_set_aside",
+                "attributes": {"subagent_id": subagent_id, "reason": reason},
+            },
+        )
+
+
+def _forget_unresolved_subagent_meta(meta_path: Path) -> None:
+    """Drop the resolve attempts of a meta that resolved."""
+    with _UNRESOLVED_SUBAGENT_METAS_LOCK:
+        _UNRESOLVED_SUBAGENT_METAS.pop(meta_path, None)
+
+
+def _subagent_own_spawn_tool_use_id(
+    agent_jsonl_path: Path, transcript_root: Path | None = None
+) -> str | None:
     """Return the spawn tool-use id that created the sub-agent owning
     *agent_jsonl_path*, read from its sibling ``agent-<id>.meta.json``.
 
@@ -3158,21 +3472,21 @@ def _subagent_own_spawn_tool_use_id(agent_jsonl_path: Path) -> str | None:
     meta_path = agent_jsonl_path.with_name(
         agent_jsonl_path.name.removesuffix(".jsonl") + ".meta.json"
     )
-    meta = _read_subagent_meta(meta_path)
+    meta = _read_subagent_meta(meta_path, transcript_root)
     return meta.get("toolUseId") if meta is not None else None
 
 
 def _subagent_parents_by_tool_use(
     transcript_path: Path,
     subagents_dir: Path,
+    transcript_root: Path | None = None,
 ) -> dict[str, str | None]:
     """Correlate Claude spawn tool ids to their immediate transcript owner.
 
-    Scans the root transcript and every ``agent-*.jsonl``, re-reading a file
-    only when its size or mtime changed since the previous scan. The caller
-    only invokes this while unregistered meta files exist; an orphan meta whose
-    spawn record never lands therefore costs one ``stat`` per transcript per
-    poll rather than a full re-parse of every file.
+    Scans the root transcript and every ``agent-*.jsonl``, reading a file
+    only when its size or mtime changed since the previous scan, and a grown
+    file only from where that scan stopped. The caller only invokes this while
+    an unregistered meta is due for a resolve attempt.
     """
     owners: dict[str, str | None] = {}
     ambiguous: set[str] = set()
@@ -3180,6 +3494,8 @@ def _subagent_parents_by_tool_use(
     transcript_owners.extend(
         (path, _subagent_id_from_meta_path(path))
         for path in sorted(subagents_dir.glob("agent-*.jsonl"))
+        if transcript_root is None
+        or _SANDBOXED_PLAIN_ID_RE.fullmatch(_subagent_id_from_meta_path(path))
     )
     for path, owner_id in transcript_owners:
         # A ``fork`` sub-agent starts from a copy of the parent conversation,
@@ -3191,11 +3507,14 @@ def _subagent_parents_by_tool_use(
         # is never its own parent, so skip only its own spawn id; ids it
         # genuinely issued for its children still count.
         own_spawn_tool_use_id = (
-            _subagent_own_spawn_tool_use_id(path) if owner_id is not None else None
+            _subagent_own_spawn_tool_use_id(path, transcript_root)
+            if owner_id is not None
+            else None
         )
         for tool_use_id in _spawn_tool_use_ids_cached(
             path,
             include_sidechains=owner_id is not None,
+            **({"transcript_root": transcript_root} if transcript_root is not None else {}),
         ):
             if tool_use_id == own_spawn_tool_use_id:
                 continue
@@ -3257,6 +3576,12 @@ async def _forward_available_subagents(
         existing sub-agents' cursors advanced.
     """
     subagents_dir = _subagents_dir_for_transcript(transcript_path)
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    if transcript_root is not None and (
+        subagents_dir.is_symlink()
+        or contained_transcript_path(subagents_dir, transcript_root) is None
+    ):
+        return state
     if not subagents_dir.is_dir():
         return state
     if batch_capability is None:
@@ -3268,6 +3593,12 @@ async def _forward_available_subagents(
     # ``glob`` is sync; offload to a thread so we don't stat the
     # filesystem on the event loop.
     meta_paths = await asyncio.to_thread(lambda: sorted(subagents_dir.glob(_SUBAGENT_META_GLOB)))
+    if transcript_root is not None:
+        meta_paths = [
+            path
+            for path in meta_paths
+            if _SANDBOXED_PLAIN_ID_RE.fullmatch(_subagent_id_from_meta_path(path))
+        ]
     updated = state
     candidate_meta_paths = [
         path
@@ -3275,19 +3606,46 @@ async def _forward_available_subagents(
         if (sid := _subagent_id_from_meta_path(path)) not in updated.subagents
         and start_retry_tracker.retry_delay_s(f"subagent_start:{sid}") is None
     ]
+    # Stat before reading, so a write landing during this pass makes the next one retry.
+    resolve_inputs = (
+        await asyncio.to_thread(
+            _subagent_resolve_inputs, transcript_path, subagents_dir, candidate_meta_paths
+        )
+        if candidate_meta_paths
+        else {}
+    )
+    registered_count = len(updated.subagents)
+    candidate_meta_paths = [
+        path
+        for path in candidate_meta_paths
+        if not _subagent_meta_set_aside(path, (*resolve_inputs[path], registered_count))
+    ]
+
+    def record_unresolved(meta_path: Path, reason: str) -> None:
+        _record_unresolved_subagent_meta(
+            meta_path,
+            (*resolve_inputs[meta_path], registered_count),
+            parent_session_id=parent_session_id,
+            reason=reason,
+        )
+
     parents_by_tool_use = (
         await asyncio.to_thread(
             _subagent_parents_by_tool_use,
             transcript_path,
             subagents_dir,
+            *((transcript_root,) if transcript_root is not None else ()),
         )
         if candidate_meta_paths
         else {}
     )
     pending: list[tuple[Path, _SubagentMeta, str | None]] = []
     for meta_path in candidate_meta_paths:
-        meta = await asyncio.to_thread(_read_subagent_meta, meta_path)
+        meta = await asyncio.to_thread(
+            _read_subagent_meta, meta_path, *((transcript_root,) if transcript_root else ())
+        )
         if meta is None:
+            record_unresolved(meta_path, "unreadable_meta")
             continue
         tool_use_id = meta.get("toolUseId")
         if "parentAgentId" in meta:
@@ -3308,6 +3666,7 @@ async def _forward_available_subagents(
                 _subagent_id_from_meta_path(meta_path),
                 tool_use_id,
             )
+            record_unresolved(meta_path, "spawn_not_found")
             continue
         pending.append((meta_path, meta, parent_subagent_id))
 
@@ -3471,8 +3830,15 @@ async def _forward_available_subagents(
                     parent_session_id,
                     [_subagent_id_from_meta_path(path) for path, _, _ in deferred],
                 )
+            for meta_path, _, parent_subagent_id in deferred:
+                # A parent awaiting its own start retry is still progressing.
+                if not start_retry_tracker.has_retry_state(f"subagent_start:{parent_subagent_id}"):
+                    record_unresolved(meta_path, "parent_not_registered")
             break
         pending = deferred
+    for meta_path in candidate_meta_paths:
+        if _subagent_id_from_meta_path(meta_path) in updated.subagents:
+            _forget_unresolved_subagent_meta(meta_path)
 
     checkpoint = _SubagentStateCheckpoint(bridge_dir, updated)
     semaphore = asyncio.Semaphore(_SUBAGENT_FORWARD_CONCURRENCY)
@@ -3640,27 +4006,33 @@ def _transcript_cost_size_cached(
     *,
     include_sidechains: bool,
     cache: dict[Path, _TranscriptCostCacheEntry],
+    transcript_root: Path | None = None,
 ) -> float | None:
     """
     Cumulative transcript cost, recomputed only when the file grows.
 
-    Wraps :func:`compute_transcript_cumulative_cost` with a per-process
-    size-keyed cache so an unchanged transcript isn't re-parsed every
-    poll. On a forwarder restart the cache starts empty and the first
-    call recomputes from the full file, so the estimate is correct across
-    restarts (unlike an in-memory running sum, which would lose the
-    pre-restart portion).
+    Wraps :func:`tally_transcript_cost` with a per-process size-keyed
+    cache so an unchanged transcript isn't re-parsed every poll, and a
+    grown one prices only its appended records unless it was rewritten.
+    On a forwarder restart the cache starts empty and the first call
+    prices the full file, so the estimate is correct across restarts.
 
     :param transcript_path: Transcript JSONL path.
     :param include_sidechains: Forwarded to
-        :func:`compute_transcript_cumulative_cost` — ``False`` for a
+        :func:`tally_transcript_cost` — ``False`` for a
         parent transcript (sub-agent records are sidechains counted
         elsewhere), ``True`` for a sub-agent's own transcript.
     :param cache: Per-session cache mapping transcript path to its last
         computed :class:`_TranscriptCostCacheEntry`. Mutated in place.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: Cumulative USD cost, or ``None`` when nothing is priceable
         (missing file included).
     """
+    if (
+        transcript_root is not None
+        and contained_transcript_path(transcript_path, transcript_root) is None
+    ):
+        return None
     try:
         size = transcript_path.stat().st_size
     except OSError:
@@ -3668,10 +4040,14 @@ def _transcript_cost_size_cached(
     cached = cache.get(transcript_path)
     if cached is not None and cached.size == size:
         return cached.cost_usd
-    cost = compute_transcript_cumulative_cost(
-        transcript_path, include_sidechains=include_sidechains
+    tally = tally_transcript_cost(
+        transcript_path,
+        include_sidechains=include_sidechains,
+        tally=cached.tally if cached is not None and size > cached.size else None,
+        **({"transcript_root": transcript_root} if transcript_root is not None else {}),
     )
-    cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost)
+    cost = tally.cost_usd
+    cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost, tally=tally)
     return cost
 
 
@@ -3679,6 +4055,7 @@ def _subagent_cost_estimates(
     parent_transcript_path: Path,
     active_subagents: list[SubagentEntry],
     cost_cache: dict[Path, _TranscriptCostCacheEntry],
+    transcript_root: Path | None = None,
 ) -> dict[str, float]:
     """
     Price each tracked sub-agent's own transcript, keyed by child conversation.
@@ -3689,16 +4066,20 @@ def _subagent_cost_estimates(
         ``subagents/`` directory holds ``agent-<id>.jsonl`` files.
     :param active_subagents: Sub-agents with a minted child conversation.
     :param cost_cache: Size-keyed transcript cost cache, mutated in place.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: ``{child_conversation_id: usd}`` for priceable transcripts, e.g.
         ``{"conv_child": 0.55}``.
     """
     subagents_dir = _subagents_dir_for_transcript(parent_transcript_path)
     costs: dict[str, float] = {}
     for entry in active_subagents:
+        if transcript_root is not None and not _SANDBOXED_PLAIN_ID_RE.fullmatch(entry.subagent_id):
+            continue
         cost = _transcript_cost_size_cached(
             subagents_dir / f"agent-{entry.subagent_id}.jsonl",
             include_sidechains=True,
             cache=cost_cache,
+            transcript_root=transcript_root,
         )
         if cost is not None and entry.child_conversation_id:
             costs[entry.child_conversation_id] = cost
@@ -3711,6 +4092,7 @@ def _session_cost_estimate(
     subagent_costs: Mapping[str, float],
     status_cost: float | None,
     cost_cache: dict[Path, _TranscriptCostCacheEntry],
+    transcript_root: Path | None = None,
 ) -> float | None:
     """
     Compute ``max(S, C)`` for the parent session's POLICY/budget cost.
@@ -3734,11 +4116,15 @@ def _session_cost_estimate(
         not captured yet.
     :param cost_cache: Per-session size-keyed transcript cost cache,
         mutated in place.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: ``max(S, C)`` in USD, or ``None`` when neither source
         yields a priceable cost.
     """
     estimate: float | None = _transcript_cost_size_cached(
-        parent_transcript_path, include_sidechains=False, cache=cost_cache
+        parent_transcript_path,
+        include_sidechains=False,
+        cache=cost_cache,
+        transcript_root=transcript_root,
     )
     if subagent_costs:
         # Seed the accumulator from the parent cost, or 0.0 when the parent
@@ -3845,12 +4231,16 @@ async def _forward_session_cost(
 
         def estimate() -> tuple[dict[str, float], float | None]:
             # One pricing pass feeds both the policy estimate and the display estimates.
-            costs = _subagent_cost_estimates(parent_transcript_path, active_subagents, cost_cache)
+            transcript_root = sandboxed_transcript_root(bridge_dir)
+            costs = _subagent_cost_estimates(
+                parent_transcript_path, active_subagents, cost_cache, transcript_root
+            )
             return costs, _session_cost_estimate(
                 parent_transcript_path=parent_transcript_path,
                 subagent_costs=costs,
                 status_cost=status_cost,
                 cost_cache=cost_cache,
+                transcript_root=transcript_root,
             )
 
         subagent_costs, policy_cost = await asyncio.to_thread(estimate)
@@ -4160,12 +4550,15 @@ async def _seed_fork_transcript_forward_state(
         reset_transcript_forward_state(bridge_dir, reset_hooks=False)
         return
     reset_transcript_forward_state(bridge_dir, reset_hooks=False)
-    byte_offset = await asyncio.to_thread(_transcript_end_offset, transcript_path)
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    byte_offset = await asyncio.to_thread(_transcript_end_offset, transcript_path, transcript_root)
     state = TranscriptForwardState(
         transcript_path=transcript_path,
         line_cursor=0,
         byte_offset=byte_offset,
-        cursor_fingerprint=_jsonl_cursor_fingerprint(transcript_path, byte_offset),
+        cursor_fingerprint=_jsonl_cursor_fingerprint(
+            transcript_path, byte_offset, transcript_root=transcript_root
+        ),
     )
     await _write_forward_state_async(bridge_dir, state)
 
@@ -4285,7 +4678,11 @@ async def _maybe_rotate_session_on_fork(
         avoid a re-rotation loop).
     """
     result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, state)
-    fork_record = next((record for record in result.records if _is_fork_hook_record(record)), None)
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    fork_record = next(
+        (record for record in result.records if _is_fork_hook_record(record, transcript_root)),
+        None,
+    )
     if fork_record is None:
         return None
 
@@ -4334,26 +4731,55 @@ async def _create_fork_replacement_session(
     client: httpx.AsyncClient,
     old_session_id: str,
     bridge_dir: Path,
+    up_to_response_id: str | None = None,
+    empty: bool = False,
+    hand_over: bool = True,
 ) -> str:
     """
-    Create the forked Omnigent session for a Claude ``/fork``/``/branch``.
+    Create the forked Omnigent session for a Claude ``/fork``/``/branch``/``/rewind``.
 
     :param client: Omnigent HTTP client.
     :param old_session_id: Session being forked away from, e.g.
         ``"conv_old"``.
     :param bridge_dir: Native Claude bridge directory.
+    :param up_to_response_id: Last response the fork keeps, e.g.
+        ``"resp_claude_ab12"``, for a ``/rewind``; the fork then also keeps the
+        source's title and sharing. ``None`` forks the whole history as before.
+    :param empty: A ``/rewind`` to before the first prompt: the fork keeps no history,
+        but is the same source-preserving continuation, shared as the source is.
+    :param hand_over: Whether to point the bridge at the fork and release the old session
+        once the terminal moved. A rewind passes ``False`` and does both as retryable
+        steps of its own, so nothing after the transfer can lose a fork that owns the terminal.
     :returns: New Omnigent session id, e.g. ``"conv_fork"``.
     :raises httpx.HTTPError: If Omnigent rejects session fetch, fork,
         new-session binding, or terminal transfer. Clearing the old
         runner binding is best-effort after the bridge has rotated.
     :raises RuntimeError: If the Omnigent fork response is malformed.
+    :raises _AmbiguousTerminalTransfer: If the terminal transfer may have happened; the
+        fork is kept, for the poll loop to reconcile.
     """
     old = await _fetch_session_snapshot(client, old_session_id)
     runner_id = old.get("runner_id")
 
-    fork_resp = await client.post(
-        f"/v1/sessions/{url_component(old_session_id)}/fork",
-        json={},
+    rewind = up_to_response_id is not None or empty
+    bridge_id = read_bridge_id(bridge_dir) or old_session_id
+    fork_body: dict[str, object] = {}
+    if rewind:
+        if up_to_response_id is not None:
+            fork_body["up_to_response_id"] = up_to_response_id
+        else:
+            fork_body["empty"] = True
+        # A rewind carries the conversation on, so it is shared as the source is.
+        fork_body["continuation"] = True
+        title = old.get("title")
+        if isinstance(title, str) and title:
+            fork_body["title"] = title[:USER_SESSION_TITLE_MAX_CHARS]
+    # Only a 429 is sent again: it was refused before it was acted on, so a fork is not doubled.
+    fork_resp = await wait_out_rate_limits(
+        lambda: client.post(
+            f"/v1/sessions/{url_component(old_session_id)}/fork",
+            json=fork_body,
+        )
     )
     fork_resp.raise_for_status()
     forked = _parse_json_response(fork_resp, context=f"fork of session {old_session_id!r}")
@@ -4361,28 +4787,128 @@ async def _create_fork_replacement_session(
     if not isinstance(new_session_id, str) or not new_session_id:
         raise RuntimeError("fork replacement session response did not include id")
 
-    if isinstance(runner_id, str) and runner_id:
-        bind_resp = await client.patch(
-            f"/v1/sessions/{url_component(new_session_id)}",
-            json={"runner_id": runner_id},
+    try:
+        # The fork may carry no bridge id of its own. Without the live terminal's,
+        # binding the runner would launch a second Claude beside it and the
+        # transfer below would be refused.
+        label_resp = await wait_out_rate_limits(
+            lambda: client.patch(
+                f"/v1/sessions/{url_component(new_session_id)}",
+                json={"labels": {BRIDGE_ID_LABEL_KEY: bridge_id}},
+            )
         )
-        bind_resp.raise_for_status()
+        label_resp.raise_for_status()
+
+        if isinstance(runner_id, str) and runner_id:
+            bind_resp = await wait_out_rate_limits(
+                lambda: client.patch(
+                    f"/v1/sessions/{url_component(new_session_id)}",
+                    json={"runner_id": runner_id},
+                )
+            )
+            bind_resp.raise_for_status()
+    except BaseException:
+        # Nothing has moved to the fork yet, so removing it loses nothing.
+        await _discard_unplaced_fork(client, new_session_id)
+        raise
 
     terminal_id = terminal_resource_id("claude", "main")
-    transfer_resp = await client.post(
-        (
-            f"/v1/sessions/{url_component(old_session_id)}"
-            f"/resources/terminals/{url_component(terminal_id)}/transfer"
-        ),
-        json={"target_session_id": new_session_id},
-    )
-    transfer_resp.raise_for_status()
+    try:
+        # A 429 was refused before it was acted on, so it is safe to send again.
+        transfer_resp = await wait_out_rate_limits(
+            lambda: client.post(
+                (
+                    f"/v1/sessions/{url_component(old_session_id)}"
+                    f"/resources/terminals/{url_component(terminal_id)}/transfer"
+                ),
+                json={"target_session_id": new_session_id},
+            )
+        )
+        transfer_resp.raise_for_status()
+    except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+        # Only a refusal is definitive. A timeout, dropped response or server error
+        # may follow a transfer that happened, and deleting the fork would then
+        # close the live terminal it now owns.
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
+            await _discard_unplaced_fork(client, new_session_id)
+            if rewind and exc.response.status_code == 404:
+                # The source no longer has the terminal: an earlier transfer, whose result
+                # was lost, probably gave it to another fork. Do not carry on as if it had not.
+                raise _TerminalAlreadyMoved(old_session_id) from exc
+            raise
+        if isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout):
+            # Never delivered, so nothing moved and the fork can go.
+            await _discard_unplaced_fork(client, new_session_id)
+            raise
+        if rewind:
+            raise _AmbiguousTerminalTransfer(new_session_id) from exc
+        raise
 
-    write_active_session_id(bridge_dir, new_session_id)
-    clear_resp = await client.patch(
-        f"/v1/sessions/{url_component(old_session_id)}",
-        json={"runner_id": ""},
-    )
+    if hand_over:
+        write_active_session_id(bridge_dir, new_session_id)
+        await _release_old_session(
+            client, old_session_id=old_session_id, new_session_id=new_session_id, rekey_old=rewind
+        )
+    return new_session_id
+
+
+class _TerminalAlreadyMoved(Exception):
+    """The source session no longer has the terminal a rewind meant to move."""
+
+    def __init__(self, old_session_id: str) -> None:
+        super().__init__(f"{old_session_id} no longer owns the terminal")
+
+
+class _AmbiguousTerminalTransfer(Exception):
+    """A rewind's terminal transfer got no definitive answer; the fork is kept to reconcile."""
+
+    def __init__(self, new_session_id: str) -> None:
+        super().__init__(f"terminal transfer to {new_session_id} has an unknown result")
+        self.new_session_id = new_session_id
+
+
+async def _release_old_session(
+    client: httpx.AsyncClient,
+    *,
+    old_session_id: str,
+    new_session_id: str,
+    rekey_old: bool,
+) -> bool:
+    """
+    Release the old session from the live terminal once a fork owns it.
+
+    :param client: Omnigent HTTP client.
+    :param old_session_id: The session the terminal came from, e.g. ``"conv_old"``.
+    :param new_session_id: The fork that owns it, e.g. ``"conv_fork"``.
+    :param rekey_old: Whether the old session gets its own bridge id, as a rewind's does.
+    :returns: ``False`` only when the attempt may succeed later (a dropped connection or
+        server error); a refusal is logged and not retried.
+    """
+    # Re-key the old session as /clear does, so resuming it never shares the
+    # live terminal's bridge directory.
+    try:
+        clear_resp = await wait_out_rate_limits(
+            lambda: client.patch(
+                f"/v1/sessions/{url_component(old_session_id)}",
+                json={
+                    "runner_id": "",
+                    **(
+                        {"labels": {BRIDGE_ID_LABEL_KEY: f"{old_session_id}-cleared"}}
+                        if rekey_old
+                        else {}
+                    ),
+                },
+            )
+        )
+    except httpx.TransportError:
+        _logger.warning(
+            "Could not release the old claude-native session; old_session=%s new_session=%s",
+            old_session_id,
+            new_session_id,
+            exc_info=True,
+            extra={"session_id": old_session_id},
+        )
+        return False
     if clear_resp.status_code >= 400:
         _logger.warning(
             "Failed to clear old claude-native runner binding after /fork; "
@@ -4393,7 +4919,467 @@ async def _create_fork_replacement_session(
             clear_resp.text,
             extra={"session_id": old_session_id},
         )
-    return new_session_id
+        # A rate limit that outlasted the wait is unfinished too, not a refusal.
+        return clear_resp.status_code < 500 and clear_resp.status_code != 429
+    return True
+
+
+async def _discard_unplaced_fork(client: httpx.AsyncClient, session_id: str) -> None:
+    """
+    Delete a fork whose terminal never moved to it, so it is not left in the sidebar.
+
+    Best effort and not retried: the rotation has already failed and is only
+    being reported.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: The fork to remove, e.g. ``"conv_fork"``.
+    """
+    try:
+        resp = await wait_out_rate_limits(
+            lambda: client.delete(f"/v1/sessions/{url_component(session_id)}")
+        )
+        resp.raise_for_status()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _logger.warning(
+            "Failed to remove the unplaced fork %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+
+
+@dataclass
+class _RewindRetry:
+    """A rewind a rate limit stopped before the fork moved anything, and its tries so far."""
+
+    plan: _RewindPlan
+    tries: int = 0
+
+
+@dataclass
+class _PendingRelease:
+    """The old session of a finished rewind that is still bound to the runner."""
+
+    old_session_id: str
+    new_session_id: str
+    attempts: int = 0
+
+
+@dataclass(frozen=True)
+class _RewindPlan:
+    """
+    A rewind to act on this poll.
+
+    :param transcript_path: The transcript the rewind was found in.
+    :param point: Where the conversation was cut.
+    :param resume_offset: Where the new session's transcript cursor starts: the
+        prompt that continues the rewind when it is already written, otherwise
+        the snapshot end. Records before it still belong to the old session.
+    """
+
+    transcript_path: Path
+    point: RewindPoint
+    resume_offset: int
+
+
+async def _plan_session_rewind(
+    *,
+    state: TranscriptForwardState,
+    dedupe: _ForwardDedupeState,
+    agent_name: str,
+    snapshot_end: int,
+    transcript_root: Path | None = None,
+) -> _RewindPlan | None:
+    """
+    Decide from one transcript snapshot whether Claude's own ``/rewind`` rewound it.
+
+    Claude rewinds in memory, so neither hooks nor the transcript say so until
+    the next prompt: one that continues from an older record is the exact
+    signal. It reads only up to *snapshot_end*, which the caller also forwards up to.
+
+    :param state: Current transcript cursor.
+    :param dedupe: Per-session state holding the last rewind acted on.
+    :param agent_name: Agent/model name the transcript parser stamps on items.
+    :param snapshot_end: Byte offset after the last complete record this poll uses.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
+    :returns: The plan, or ``None`` when nothing rewound.
+    """
+    if state.byte_offset is None:
+        return None
+    path = state.transcript_path
+    mark = dedupe.rewind_mark
+    if mark is None and state.rewound_resume_offset is not None:
+        mark = RewindMark(state.rewound_parent_uuid, state.rewound_resume_offset)
+    branched = await asyncio.to_thread(
+        find_branched_prompt,
+        path,
+        cursor=state.byte_offset,
+        end=snapshot_end,
+        agent_name=agent_name,
+        mark=mark,
+        transcript_root=transcript_root,
+    )
+    if branched is None:
+        return None
+    return _RewindPlan(path, branched.point, branched.offset)
+
+
+async def _rewind_cutoff_response_id(
+    client: httpx.AsyncClient, *, session_id: str, point: RewindPoint
+) -> tuple[bool, str | None]:
+    """
+    Name the last response the rewound session keeps, as the server stored it.
+
+    The transcript can only say which response a record would be posted under;
+    after a cold resume the earlier items were rebuilt under other ids. The
+    server's own items are the ground truth, so the cut is the item just before
+    the first prompt that was rewound away.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: The session being rewound, e.g. ``"conv_old"``.
+    :param point: Where the transcript says the conversation was cut.
+    :returns: ``(found, response_id)``. ``found`` is whether the server placed
+        the cut; ``response_id`` is ``None`` when nothing is kept. When the
+        server cannot place it, the transcript's own answer comes back unplaced.
+    """
+    abandoned = point.abandoned
+    if abandoned is None:
+        return False, point.kept_response_id
+    base = f"/v1/sessions/{url_component(session_id)}/items"
+    try:
+        for source_id in abandoned.source_ids:
+            # Newest first, ``after`` names the items older than the rewound-away prompt.
+            found, response_id = await _response_before_item(
+                client, base, external_item_id(session_id, source_id)
+            )
+            if found:
+                return True, response_id
+        previous: str | None = None
+        after: str | None = None
+        text_matches: list[str | None] = []
+        for _ in range(_REWIND_ITEM_PAGES):
+            params: dict[str, str | int] = {"order": "asc", "limit": 1000}
+            if after is not None:
+                params["after"] = after
+            resp = await client.get(base, params=params)
+            if resp.status_code != 200:
+                break
+            page = resp.json()
+            for item in page.get("data", []):
+                if _rebuilt_record_uuid(session_id, abandoned, item) == abandoned.uuid:
+                    return True, previous
+                if abandoned.text and _is_user_message_with_text(item, abandoned.text):
+                    text_matches.append(previous)
+                response_id = item.get("response_id")
+                if isinstance(response_id, str) and response_id.startswith("resp_"):
+                    previous = response_id
+            if not page.get("has_more") or not page.get("last_id"):
+                # A continuation's copied items have new ids, so a prompt that is the
+                # only one with this text is still placed; an ambiguous one is not.
+                if len(text_matches) == 1:
+                    return True, text_matches[0]
+                break
+            after = page["last_id"]
+    except (httpx.HTTPError, ValueError):
+        _logger.warning(
+            "Could not read session items to place a /rewind; using the transcript's cut",
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+    return False, point.kept_response_id
+
+
+async def _response_before_item(
+    client: httpx.AsyncClient, base: str, item_id: str
+) -> tuple[bool, str | None]:
+    """
+    Find the response of the nearest item before *item_id*, reading as far back as needed.
+
+    Journal and sub-agent markers have no response of their own, so a page of them says
+    nothing; it keeps reading older pages within a budget. Only a history that ends
+    without one is empty, and a budget that runs out is not.
+
+    :param client: Omnigent HTTP client.
+    :param base: The session's items path.
+    :param item_id: The item the prompt was posted as.
+    :returns: ``(found, response_id)``: whether *item_id* exists, and the response before
+        it, ``None`` only when nothing precedes it.
+    :raises _RewindCutUnknown: When the budget ends before a response or the start.
+    """
+    after = item_id
+    for _ in range(_REWIND_ITEM_PAGES):
+        resp = await client.get(base, params={"after": after, "order": "desc", "limit": 100})
+        if resp.status_code != 200:
+            return False, None
+        page = resp.json()
+        if (response_id := _last_response_id(page.get("data"))) is not None:
+            return True, response_id
+        if not page.get("has_more") or not page.get("last_id"):
+            return True, None
+        after = page["last_id"]
+    raise _RewindCutUnknown(item_id)
+
+
+class _RewindCutUnknown(Exception):
+    """Too many items follow the retained reply to say where a rewind cut, so nothing is forked."""
+
+
+def _is_user_message_with_text(item: dict[str, object], text: str) -> bool:
+    """Whether *item* is a user message whose text is exactly *text*."""
+    if item.get("type") != "message" or item.get("role") != "user":
+        return False
+    content = item.get("content")
+    parts = content if isinstance(content, list) else []
+    joined = "\n".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    )
+    return joined == text
+
+
+def _last_response_id(items: object) -> str | None:
+    """Return the response id of the nearest item (newest first) that has a real one."""
+    for item in items if isinstance(items, list) else []:
+        response_id = item.get("response_id") if isinstance(item, dict) else None
+        if isinstance(response_id, str) and response_id.startswith("resp_"):
+            return response_id
+    return None
+
+
+def _rebuilt_record_uuid(
+    session_id: str, abandoned: AbandonedPrompt, item: dict[str, object]
+) -> str:
+    """Return the uuid a cold resume gave the transcript record it rebuilt *item* as."""
+    from omnigent.harnesses.claude_native.main import _synthetic_claude_transcript_uuid
+
+    return _synthetic_claude_transcript_uuid(
+        session_id=session_id,
+        external_session_id=abandoned.claude_session_id or "",
+        item=item,
+        index=0,
+    )
+
+
+async def _server_forks_continuations(client: httpx.AsyncClient) -> bool:
+    """
+    Ask the server, once per rewind, whether it takes a continuation fork.
+
+    :param client: Omnigent HTTP client.
+    :returns: ``True`` only when ``GET /v1/info`` says so; a server that predates it,
+        has the feature off, or cannot be read leaves the rewind unhandled.
+    """
+    try:
+        resp = await wait_out_rate_limits(lambda: client.get("/v1/info"))
+        resp.raise_for_status()
+        enabled = resp.json().get("session_fork_continuation") is True
+    except (httpx.HTTPError, ValueError):
+        _logger.warning("Could not read /v1/info before a /rewind", exc_info=True)
+        return False
+    if not enabled:
+        _logger.info("This server does not take continuation forks; leaving a /rewind as it is")
+    return enabled
+
+
+async def _rotate_session_for_rewind(
+    *,
+    client: httpx.AsyncClient,
+    session_id: str,
+    bridge_dir: Path,
+    plan: _RewindPlan,
+    dedupe: _ForwardDedupeState,
+    agent_name: str,
+) -> str | None:
+    """
+    Move the terminal to a fork cut at *plan*, leaving the old session its history.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: Currently active Omnigent session id, e.g. ``"conv_old"``.
+    :param bridge_dir: Native Claude bridge directory.
+    :param plan: The rewind to carry out.
+    :param dedupe: Per-session state; records that this rewind was acted on.
+    :param agent_name: Agent/model name for the old session's notice.
+    :returns: New active session id when the rotation succeeded, otherwise
+        ``None`` (the rotation failed and was consumed to avoid a loop).
+    """
+    point = plan.point
+    # Consume this rewind EXACTLY ONCE, as _maybe_rotate_session_on_fork does:
+    # a failed rotation must not be found again by the next poll.
+    dedupe.rewind_mark = RewindMark(point.parent_uuid, plan.resume_offset)
+    if not await _server_forks_continuations(client):
+        # Off, or an older server: the rewind is left as it always was, with the chat
+        # on the old session.
+        dedupe.rewind_retry = None
+        return None
+    new_session_id: str | None = None
+    try:
+        _, cutoff = await _rewind_cutoff_response_id(client, session_id=session_id, point=point)
+        # A rewind to before the first prompt is the same continuation with nothing kept,
+        # not a new session, so it is shared as the source is.
+        new_session_id = await _create_fork_replacement_session(
+            client=client,
+            old_session_id=session_id,
+            bridge_dir=bridge_dir,
+            up_to_response_id=cutoff,
+            empty=cutoff is None,
+            hand_over=False,
+        )
+    except asyncio.CancelledError:
+        raise
+    except httpx.HTTPStatusError as exc:
+        retry = dedupe.rewind_retry or _RewindRetry(plan)
+        if exc.response.status_code == 429 and retry.tries < _REWIND_RETRY_POLLS:
+            # Refused before anything moved: keep the plan, and the poll waits and asks again.
+            retry.tries += 1
+            dedupe.rewind_retry = retry
+            _logger.warning(
+                "Claude /rewind was rate limited before it moved; trying again next poll. "
+                "old_session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return None
+        dedupe.rewind_retry = None
+        _logger.exception(
+            "Claude /rewind rotation failed; consuming the rewind to avoid a "
+            "re-rotation loop. old_session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+    except _AmbiguousTerminalTransfer as exc:
+        # The terminal may have moved to the fork. Nothing here can tell which session owns
+        # it, so the fork is kept and the session stops forwarding rather than posting the
+        # continuation to the wrong one. A restart forwards again.
+        dedupe.rewind_halted = (
+            f"the terminal transfer to {exc.new_session_id} has an unknown result"
+        )
+        _logger.error(
+            "Claude /rewind halted forwarding: %s. Fork %s was kept and may own the "
+            "terminal; check it, or rewind again. old_session=%s",
+            dedupe.rewind_halted,
+            exc.new_session_id,
+            session_id,
+            extra={"session_id": session_id},
+        )
+    except _TerminalAlreadyMoved:
+        dedupe.rewind_halted = f"{session_id} no longer owns the terminal"
+        _logger.error(
+            "Claude /rewind halted forwarding: %s, so an earlier transfer probably moved it "
+            "to another fork. Check the newest fork of this session. old_session=%s",
+            dedupe.rewind_halted,
+            session_id,
+            extra={"session_id": session_id},
+        )
+    except Exception:
+        _logger.exception(
+            "Claude /rewind rotation failed; consuming the rewind to avoid a "
+            "re-rotation loop. old_session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+    if new_session_id is None:
+        return None
+    dedupe.rewind_retry = None
+    # The fork owns the terminal, so nothing from here is undone.
+    if await _finalize_rewind(
+        client,
+        bridge_dir=bridge_dir,
+        old_session_id=session_id,
+        new_session_id=new_session_id,
+        plan=plan,
+        dedupe=dedupe,
+        agent_name=agent_name,
+    ):
+        return new_session_id
+    return None
+
+
+async def _finalize_rewind(
+    client: httpx.AsyncClient,
+    *,
+    bridge_dir: Path,
+    old_session_id: str,
+    new_session_id: str,
+    plan: _RewindPlan,
+    dedupe: _ForwardDedupeState,
+    agent_name: str,
+) -> bool:
+    """
+    Finish a rewind whose fork owns the terminal: bridge, cursor, notice, release.
+
+    :param client: Omnigent HTTP client.
+    :param bridge_dir: Native Claude bridge directory.
+    :param old_session_id: The session the rewind started from, e.g. ``"conv_old"``.
+    :param new_session_id: The fork, e.g. ``"conv_fork"``.
+    :param plan: The rewind carried out.
+    :param dedupe: Per-session state; takes the release to retry, or the halt.
+    :param agent_name: Agent/model name for the old session's notice.
+    :returns: ``True`` when the bridge and the cursor name the fork. On ``False`` the
+        session is halted, since the terminal moved but the bridge may not say so.
+    """
+    try:
+        write_active_session_id(bridge_dir, new_session_id)
+        await _write_forward_state_async(
+            bridge_dir,
+            TranscriptForwardState(
+                transcript_path=plan.transcript_path,
+                line_cursor=0,
+                byte_offset=plan.resume_offset,
+                cursor_fingerprint=_jsonl_cursor_fingerprint(
+                    plan.transcript_path, plan.resume_offset
+                ),
+                rewound_parent_uuid=plan.point.parent_uuid,
+                rewound_resume_offset=plan.resume_offset,
+            ),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        dedupe.rewind_halted = (
+            f"the terminal moved to {new_session_id} but the bridge was not updated"
+        )
+        _logger.exception(
+            "Claude /rewind halted forwarding: %s. old_session=%s",
+            dedupe.rewind_halted,
+            old_session_id,
+            extra={"session_id": old_session_id},
+        )
+        return False
+    # Best effort by design: it logs and swallows its own failures.
+    await _post_clear_supersession(
+        client,
+        old_session_id=old_session_id,
+        new_session_id=new_session_id,
+        agent_name=agent_name,
+        outcome=REWIND_OUTCOME,
+        link_text=REWIND_LINK_TEXT,
+        reason="rewind",
+    )
+    if not await _release_old_session(
+        client, old_session_id=old_session_id, new_session_id=new_session_id, rekey_old=True
+    ):
+        dedupe.old_session_release = _PendingRelease(old_session_id, new_session_id)
+    return True
+
+
+async def _retry_old_session_release(
+    client: httpx.AsyncClient, dedupe: _ForwardDedupeState
+) -> None:
+    """Retry releasing the old session of a finished rewind, a bounded number of polls."""
+    release = dedupe.old_session_release
+    if release is None:
+        return
+    release.attempts += 1
+    done = await _release_old_session(
+        client,
+        old_session_id=release.old_session_id,
+        new_session_id=release.new_session_id,
+        rekey_old=True,
+    )
+    if done or release.attempts >= _REWIND_RETRY_POLLS:
+        dedupe.old_session_release = None
 
 
 def _stop_failure_detail(
@@ -4636,7 +5622,7 @@ def _log_transcript_failure(session_id: str, item: ClaudeTranscriptItem) -> None
         _logger.debug("Claude transcript failure telemetry failed: %s", type(exc).__name__)
 
 
-def _is_fork_hook_record(record: ClaudeHookRecord) -> bool:
+def _is_fork_hook_record(record: ClaudeHookRecord, transcript_root: Path | None = None) -> bool:
     """
     Return whether a hook record represents Claude ``/fork``.
 
@@ -4647,6 +5633,7 @@ def _is_fork_hook_record(record: ClaudeHookRecord) -> bool:
     completed the Omnigent fork.
 
     :param record: Claude hook record read from hooks.jsonl.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: ``True`` when the active Omnigent session should be forked.
     """
     if record.fork_detected or record.fork_rotated_to:
@@ -4665,11 +5652,13 @@ def _is_fork_hook_record(record: ClaudeHookRecord) -> bool:
         record.transcript_path,
         claude_session_id=record.claude_session_id,
         source_claude_session_id=record.previous_claude_session_id,
+        transcript_root=transcript_root,
     ) or transcript_has_recent_local_command(
         record.transcript_path,
         claude_session_id=record.claude_session_id,
         recorded_at=record.recorded_at,
         command_names=_FORK_COMMAND_NAMES,
+        transcript_root=transcript_root,
     )
 
 
@@ -4686,7 +5675,9 @@ async def _fetch_session_snapshot(
     :raises httpx.HTTPError: If Omnigent returns a non-2xx status.
     :raises RuntimeError: If the response body is not a JSON object.
     """
-    resp = await client.get(f"/v1/sessions/{url_component(session_id)}")
+    resp = await wait_out_rate_limits(
+        lambda: client.get(f"/v1/sessions/{url_component(session_id)}")
+    )
     resp.raise_for_status()
     return _parse_json_response(resp, context=f"session {session_id!r} snapshot")
 
@@ -5393,6 +6384,7 @@ async def _forward_available_status_events(
                 dedupe.input_boundaries.candidate,
                 str(record.transcript_path),
                 record.completion_anchor,
+                sandboxed_transcript_root(bridge_dir),
             )
             observe(session_id, "claude_boundary", boundary)
         try:
@@ -5536,6 +6528,7 @@ async def _ensure_state_for_transcript(
         validated = _validated_transcript_state(
             state,
             session_id=session_id,
+            transcript_root=sandboxed_transcript_root(bridge_dir),
         )
         if validated != state:
             await _write_forward_state_async(bridge_dir, validated)
@@ -5545,6 +6538,7 @@ async def _ensure_state_for_transcript(
         validated = _validated_transcript_state(
             disk_state,
             session_id=session_id,
+            transcript_root=sandboxed_transcript_root(bridge_dir),
         )
         if validated != disk_state:
             await _write_forward_state_async(bridge_dir, validated)
@@ -5559,7 +6553,10 @@ async def _ensure_state_for_transcript(
             continue
         try:
             fingerprint = _jsonl_cursor_fingerprint(
-                transcript_path, cursor.byte_offset, missing_ok=False
+                transcript_path,
+                cursor.byte_offset,
+                missing_ok=False,
+                transcript_root=sandboxed_transcript_root(bridge_dir),
             )
         except FileNotFoundError:
             # Keep the relocation proof while the advertised path is unavailable.
@@ -5580,17 +6577,23 @@ async def _ensure_state_for_transcript(
         # wrote in that window (the user's prompt included) then sits *behind*
         # the seeded cursor and is skipped for the session's lifetime: visible
         # in the TUI pane, absent from the Omnigent DB, with no error anywhere.
-        end_offset = await asyncio.to_thread(_transcript_end_offset, transcript_path)
+        end_offset = await asyncio.to_thread(
+            _transcript_end_offset, transcript_path, sandboxed_transcript_root(bridge_dir)
+        )
         byte_offset = min(start_at_offset, end_offset)
     elif start_at_end:
         # Reattach: nothing was synthesized, so the whole existing transcript
         # is content Omnigent already holds and a live end-offset is correct.
-        byte_offset = await asyncio.to_thread(_transcript_end_offset, transcript_path)
+        byte_offset = await asyncio.to_thread(
+            _transcript_end_offset, transcript_path, sandboxed_transcript_root(bridge_dir)
+        )
     state = TranscriptForwardState(
         transcript_path=transcript_path,
         line_cursor=0,
         byte_offset=byte_offset,
-        cursor_fingerprint=_jsonl_cursor_fingerprint(transcript_path, byte_offset),
+        cursor_fingerprint=_jsonl_cursor_fingerprint(
+            transcript_path, byte_offset, transcript_root=sandboxed_transcript_root(bridge_dir)
+        ),
     )
     await _write_forward_state_async(bridge_dir, state)
     return state
@@ -5904,6 +6907,7 @@ async def _forward_available_items(
     compaction_retry_tracker: _PostRetryTracker | None = None,
     skip_user_messages: bool = False,
     batch_capability: _SessionEventBatchCapability | None = None,
+    end_offset: int | None = None,
 ) -> TranscriptForwardState:
     """
     Forward currently available transcript items after ``state``.
@@ -5921,6 +6925,8 @@ async def _forward_available_items(
         mutated in place to suppress duplicate ``external_*`` events.
     :param batch_capability: Whether the server accepts event arrays. With it, a backlog left
         by a failed post goes up in arrays rather than one request per item.
+    :param end_offset: Forward only records before this byte offset, the snapshot the
+        poll's rewind check looked at; ``None`` forwards to the end.
     :returns: The updated transcript cursor state. On post failure it
         is the last durable cursor so retries don't re-post successful
         items.
@@ -5940,6 +6946,7 @@ async def _forward_available_items(
     ):
         dedupe.pending_settled_response_id = state.pending_settled_response_id
         dedupe.pending_settled_at = state.pending_settled_at
+    transcript_root = sandboxed_transcript_root(bridge_dir)
     result = await asyncio.to_thread(
         _read_transcript_items_for_state,
         replace(state, settled_at=dedupe.settled_at),
@@ -5947,6 +6954,8 @@ async def _forward_available_items(
         dedupe.settled_response_id,
         dedupe.pending_settled_response_id,
         dedupe.pending_settled_at,
+        end_offset,
+        *((transcript_root,) if transcript_root is not None else ()),
     )
     items = result.items
     if not items:
@@ -6206,6 +7215,7 @@ async def _forward_available_items(
                 session_id=session_id,
                 item=item,
                 input_boundaries=dedupe.input_boundaries,
+                transcript_root=transcript_root,
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
@@ -6322,7 +7332,7 @@ async def _forward_available_items(
         return updated
     # Everything read was posted. Pacing continues while the session wrote more meanwhile.
     if retry_tracker.draining and (
-        _transcript_end_offset(state.transcript_path) <= result.byte_offset
+        _transcript_end_offset(state.transcript_path, transcript_root) <= result.byte_offset
     ):
         retry_tracker.draining = False
     feedback_at = result.stop_hook_feedback_at
@@ -6367,7 +7377,9 @@ async def _forward_available_items(
         transcript_path=state.transcript_path,
         byte_offset=result.byte_offset,
     )
-    fingerprint = _jsonl_cursor_fingerprint(state.transcript_path, result.byte_offset)
+    fingerprint = _jsonl_cursor_fingerprint(
+        state.transcript_path, result.byte_offset, transcript_root=transcript_root
+    )
     # A worktree move can race the read or POSTs. Keep the last valid cursor
     # if the advanced one cannot be fingerprinted; seen IDs deduplicate replay.
     cursor = (
@@ -6613,6 +7625,8 @@ def _read_transcript_items_for_state(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    end_offset: int | None = None,
+    transcript_root: Path | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items using the best cursor available in ``state``.
@@ -6624,6 +7638,9 @@ def _read_transcript_items_for_state(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; peer inputs can already establish a new turn.
     :param pending_settled_at: Timestamp of the pending Stop edge.
+    :param end_offset: Byte offset the read stops at, so the items match the
+        snapshot a caller already inspected. ``None`` reads to the end.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: Transcript items and updated cursors. States without a
         byte offset are migrated by one line-cursor compatibility scan.
     """
@@ -6637,6 +7654,7 @@ def _read_transcript_items_for_state(
             pending_settled_response_id=pending_settled_response_id,
             pending_settled_at=pending_settled_at,
             settled_at=state.settled_at,
+            transcript_root=transcript_root,
         )
     return read_transcript_items_from_offset(
         state.transcript_path,
@@ -6648,6 +7666,8 @@ def _read_transcript_items_for_state(
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
         settled_at=state.settled_at,
+        byte_limit=None if end_offset is None else max(0, end_offset - state.byte_offset),
+        transcript_root=transcript_root,
     )
 
 
@@ -6655,6 +7675,7 @@ def _validated_transcript_state(
     state: TranscriptForwardState,
     *,
     session_id: str,
+    transcript_root: Path | None = None,
 ) -> TranscriptForwardState:
     """
     Reset a transcript cursor if its byte-offset fingerprint is stale.
@@ -6662,6 +7683,7 @@ def _validated_transcript_state(
     :param state: Transcript cursor loaded from memory or disk.
     :param session_id: Omnigent session/conversation id, e.g.
         ``"conv_abc123"``. Used for diagnostics.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: ``state`` unchanged when its byte cursor still matches
         the file; ``state`` with an adopted fingerprint (no reset)
         when the cursor is at byte 0 / line 0 and the file just
@@ -6671,7 +7693,9 @@ def _validated_transcript_state(
     """
     if state.byte_offset is None:
         return state
-    current_fingerprint = _jsonl_cursor_fingerprint(state.transcript_path, state.byte_offset)
+    current_fingerprint = _jsonl_cursor_fingerprint(
+        state.transcript_path, state.byte_offset, transcript_root=transcript_root
+    )
     if current_fingerprint is None:
         if not state.transcript_path.exists():
             return state
@@ -6709,12 +7733,14 @@ def _validated_transcript_state(
             state.byte_offset,
             extra={"session_id": session_id},
         )
-    end_offset = _transcript_end_offset(state.transcript_path)
+    end_offset = _transcript_end_offset(state.transcript_path, transcript_root)
     return TranscriptForwardState(
         transcript_path=state.transcript_path,
         line_cursor=0,
         byte_offset=end_offset,
-        cursor_fingerprint=_jsonl_cursor_fingerprint(state.transcript_path, end_offset),
+        cursor_fingerprint=_jsonl_cursor_fingerprint(
+            state.transcript_path, end_offset, transcript_root=transcript_root
+        ),
         seen_source_ids=state.seen_source_ids,
     )
 
@@ -6725,6 +7751,7 @@ async def _post_external_conversation_item(
     session_id: str,
     item: ClaudeTranscriptItem,
     input_boundaries: ClaudeInputBoundaries | None = None,
+    transcript_root: Path | None = None,
 ) -> None:
     """
     Post one mirrored transcript item to the Sessions API.
@@ -6732,6 +7759,8 @@ async def _post_external_conversation_item(
     :param client: Omnigent HTTP client.
     :param session_id: Omnigent session/conversation id.
     :param item: Transcript-derived conversation item.
+    :param transcript_root: The session's trusted transcript root when sandboxed; the
+        boundary reads confine to it, ``None`` when unsandboxed.
     :returns: None.
     :raises httpx.HTTPError: If the Omnigent request fails or is rejected.
     """
@@ -6749,7 +7778,10 @@ async def _post_external_conversation_item(
         and item.data.get("role") == "user"
     ):
         receipt = await asyncio.to_thread(
-            input_boundaries.receipt, item.transcript_path, item.transcript_offset
+            input_boundaries.receipt,
+            item.transcript_path,
+            item.transcript_offset,
+            transcript_root,
         )
         observe(session_id, "claude_receipt", {**receipt, "source_id": item.source_id})
     # The server caps output after body validation; cap the mirror before upload
@@ -6802,7 +7834,10 @@ async def _post_external_conversation_item(
         and item.transcript_offset is not None
     ):
         await asyncio.to_thread(
-            input_boundaries.acknowledge, item.transcript_path, item.transcript_offset
+            input_boundaries.acknowledge,
+            item.transcript_path,
+            item.transcript_offset,
+            transcript_root,
         )
 
 
@@ -7803,6 +8838,7 @@ def _latest_compact_summary_uuid(
     transcript_path: Path,
     *,
     not_before: float | None = None,
+    transcript_root: Path | None = None,
 ) -> str:
     """Return the summary uuid of the transcript's latest ``compact_boundary``.
 
@@ -7810,11 +8846,17 @@ def _latest_compact_summary_uuid(
     disk yet, or when the boundary predates ``not_before`` (Claude writes it
     after ``PreCompact``, so an older one belongs to an earlier compaction);
     the caller retries instead of snapshotting the pre-compaction history.
+
+    ``transcript_root``, set for a sandboxed session, confines the read to that root.
     """
     records: dict[str, dict[str, object]] = {}
     boundary: dict[str, object] | None = None
     summaries: list[dict[str, object]] = []
-    with transcript_path.open(encoding="utf-8") as transcript:
+    with (
+        transcript_path.open(encoding="utf-8")
+        if transcript_root is None
+        else io.TextIOWrapper(open_transcript(transcript_path, transcript_root), encoding="utf-8")
+    ) as transcript:
         for line in transcript:
             try:
                 record = json.loads(line)
@@ -7852,6 +8894,7 @@ def _restore_preserved_compaction_messages(
     messages: list[tuple[str, dict[str, object]]],
     *,
     expected_summary_uuid: str,
+    transcript_root: Path | None = None,
 ) -> list[tuple[str, dict[str, object]]]:
     """Restore recent turns retained outside the summary's parent chain.
 
@@ -7861,9 +8904,12 @@ def _restore_preserved_compaction_messages(
     snapshot that permanently drops retained context.
 
     Visibility matches claude_agent_sdk._internal.sessions._is_visible_message.
+
+    ``transcript_root``, set for a sandboxed session, confines the read to that root.
     """
     preserved = preserved_compaction_snapshot(
-        read_transcript_records(transcript_path), expected_summary_uuid
+        read_transcript_records(transcript_path, transcript_root=transcript_root),
+        expected_summary_uuid,
     )
     if preserved is None:
         return messages
@@ -7880,6 +8926,50 @@ def _restore_preserved_compaction_messages(
         (uid, message) for uid, message in messages[prefix_end + 1 :] if uid not in included
     )
     return snapshot
+
+
+def _confined_transcript_entries(path: Path, transcript_root: Path) -> list[dict[str, object]]:
+    """Every JSON object line of a transcript, in file order, read under its root."""
+    entries: list[dict[str, object]] = []
+    with open_transcript(path, transcript_root) as transcript:
+        for line in transcript:
+            try:
+                entry = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+    return entries
+
+
+async def _confined_session_messages(
+    session_id: str, path: Path, transcript_root: Path
+) -> list[SessionMessage]:
+    """Claude's session messages, built by the SDK from a confined transcript read."""
+    from claude_agent_sdk import (
+        SessionKey,
+        SessionStore,
+        SessionStoreEntry,
+        get_session_messages_from_store,
+    )
+
+    entries = cast(
+        list[SessionStoreEntry],
+        await asyncio.to_thread(_confined_transcript_entries, path, transcript_root),
+    )
+
+    class ConfinedTranscriptStore(SessionStore):
+        """A read-only store that serves this one transcript's records."""
+
+        @override
+        async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+            return None
+
+        @override
+        async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
+            return entries
+
+    return await get_session_messages_from_store(ConfinedTranscriptStore(), session_id)
 
 
 async def _persist_native_compaction_item(
@@ -7966,7 +9056,16 @@ async def _persist_native_compaction_item(
         claude_sid = read_claude_session_id(bridge_dir)
         if not claude_sid:
             raise ValueError("Claude native session id is unavailable")
-        msgs = await asyncio.to_thread(get_session_messages, claude_sid)
+        transcript_root = sandboxed_transcript_root(bridge_dir)
+        if transcript_root is None:
+            msgs = await asyncio.to_thread(get_session_messages, claude_sid)
+        else:
+            # The SDK's file reader would open the transcript outside the session's
+            # confinement, so its store reader gets the confined records instead.
+            confined_path = read_transcript_path(bridge_dir)
+            if confined_path is None:
+                raise ValueError("Claude transcript path is unavailable")
+            msgs = await _confined_session_messages(claude_sid, confined_path, transcript_root)
         if not isinstance(msgs, list) or not msgs:
             raise ValueError("Claude session reader returned no messages")
         native_messages = []
@@ -7995,6 +9094,7 @@ async def _persist_native_compaction_item(
                 _latest_compact_summary_uuid,
                 transcript_path,
                 not_before=summary_not_before,
+                transcript_root=sandboxed_transcript_root(bridge_dir),
             )
         if transcript_path is not None:
             native_messages = await asyncio.to_thread(
@@ -8002,6 +9102,7 @@ async def _persist_native_compaction_item(
                 transcript_path,
                 native_messages,
                 expected_summary_uuid=expected_summary_uuid,
+                transcript_root=sandboxed_transcript_root(bridge_dir),
             )
         if not any(message_id == expected_summary_uuid for message_id, _ in native_messages):
             raise ValueError("Claude compaction snapshot does not contain the active summary")
@@ -9050,6 +10151,8 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
     settled_at = raw.get("settled_at")
     stop_hook_feedback_at = raw.get("stop_hook_feedback_at")
     cursor_fingerprint = raw.get("cursor_fingerprint")
+    rewound_parent_uuid = raw.get("rewound_parent_uuid")
+    rewound_resume_offset = raw.get("rewound_resume_offset")
     seen_source_ids = raw.get("seen_source_ids", [])
     if not isinstance(transcript_path, str) or not isinstance(line_cursor, int):
         return None
@@ -9093,6 +10196,10 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
         stop_hook_feedback_at=stop_hook_feedback_at,
         api_error_context=normalize_failure_context(raw.get("api_error_context")) or None,
         api_error_response_id=api_error_response_id,
+        rewound_parent_uuid=rewound_parent_uuid if isinstance(rewound_parent_uuid, str) else None,
+        rewound_resume_offset=rewound_resume_offset
+        if isinstance(rewound_resume_offset, int) and not isinstance(rewound_resume_offset, bool)
+        else None,
     )
 
 
@@ -9121,6 +10228,10 @@ def _write_forward_state(bridge_dir: Path, state: TranscriptForwardState) -> Non
         payload["byte_offset"] = state.byte_offset
     if state.cursor_fingerprint is not None:
         payload["cursor_fingerprint"] = state.cursor_fingerprint
+    if state.rewound_parent_uuid is not None:
+        payload["rewound_parent_uuid"] = state.rewound_parent_uuid
+    if state.rewound_resume_offset is not None:
+        payload["rewound_resume_offset"] = state.rewound_resume_offset
     if state.api_error_context is not None:
         payload["api_error_context"] = normalize_failure_context(state.api_error_context)
         if state.api_error_response_id is not None:
@@ -9193,16 +10304,17 @@ async def _write_delta_forward_state_async(
     await asyncio.to_thread(_write_delta_forward_state, bridge_dir, state)
 
 
-def _transcript_end_offset(transcript_path: Path) -> int:
+def _transcript_end_offset(transcript_path: Path, transcript_root: Path | None = None) -> int:
     """
     Return the byte offset after the last complete transcript record.
 
     :param transcript_path: Claude transcript path.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: Offset after the last newline-terminated record, or
         ``0`` when the transcript does not exist or has only a
         partial first record.
     """
-    return _complete_jsonl_end_offset(transcript_path)
+    return _complete_jsonl_end_offset(transcript_path, transcript_root)
 
 
 def _hook_end_offset(bridge_dir: Path) -> int:
@@ -9216,17 +10328,41 @@ def _hook_end_offset(bridge_dir: Path) -> int:
     return _complete_jsonl_end_offset(bridge_dir / _HOOKS_FILE)
 
 
-def _complete_jsonl_end_offset(path: Path) -> int:
+def _poll_snapshot(
+    hooks_file: Path, transcript_path: Path, transcript_root: Path | None = None
+) -> tuple[int | None, int]:
+    """
+    Fix what one poll treats as already written: the hooks file, then the transcript.
+
+    Claude writes a turn's reply before firing Stop, so hooks are sampled first:
+    capture hooks first so Stop cannot outrun its reply.
+
+    :param hooks_file: The bridge's ``hooks.jsonl``.
+    :param transcript_path: Claude transcript path.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
+    :returns: ``(hooks cutoff, transcript snapshot end)`` byte offsets; the
+        cutoff is ``None`` when there is no hooks file yet.
+    """
+    hooks_cutoff = hooks_file.stat().st_size if hooks_file.is_file() else None
+    return hooks_cutoff, _transcript_end_offset(
+        transcript_path, *((transcript_root,) if transcript_root is not None else ())
+    )
+
+
+def _complete_jsonl_end_offset(path: Path, transcript_root: Path | None = None) -> int:
     """
     Return the offset after the last newline-terminated JSONL record.
 
     :param path: JSONL file path.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: File size when it ends in ``"\\n"``, otherwise the byte
         offset immediately after the previous newline. Returns ``0``
-        for missing files or a single partial first record.
+        for missing or refused files or a single partial first record.
     """
     try:
-        with path.open("rb") as handle:
+        with (
+            path.open("rb") if transcript_root is None else open_transcript(path, transcript_root)
+        ) as handle:
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
             if size == 0:
@@ -9245,11 +10381,19 @@ def _complete_jsonl_end_offset(path: Path) -> int:
                 block_end = block_start
     except FileNotFoundError:
         return 0
+    except OSError:
+        if transcript_root is None:
+            raise
+        return 0
     return 0
 
 
 def _jsonl_cursor_fingerprint(
-    path: Path, byte_offset: int, *, missing_ok: bool = True
+    path: Path,
+    byte_offset: int,
+    *,
+    missing_ok: bool = True,
+    transcript_root: Path | None = None,
 ) -> str | None:
     """
     Hash bytes immediately before a JSONL cursor for stale-cursor checks.
@@ -9257,6 +10401,8 @@ def _jsonl_cursor_fingerprint(
     :param path: JSONL file path.
     :param byte_offset: Cursor byte offset, e.g. ``4096``.
     :param missing_ok: Whether a missing path returns ``None`` instead of raising.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``. A
+        refused confined read counts as missing.
     :returns: SHA-256 digest for the bytes before the cursor, or
         ``None`` when the file does not exist or the offset is invalid.
     :raises FileNotFoundError: If the path is missing and ``missing_ok`` is false.
@@ -9264,7 +10410,9 @@ def _jsonl_cursor_fingerprint(
     if byte_offset < 0:
         return None
     try:
-        with path.open("rb") as handle:
+        with (
+            path.open("rb") if transcript_root is None else open_transcript(path, transcript_root)
+        ) as handle:
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
             if byte_offset > size:
@@ -9275,6 +10423,12 @@ def _jsonl_cursor_fingerprint(
     except FileNotFoundError:
         if not missing_ok:
             raise
+        return None
+    except OSError as exc:
+        if transcript_root is None:
+            raise
+        if not missing_ok:
+            raise FileNotFoundError(str(path)) from exc
         return None
     payload = byte_offset.to_bytes(8, "big", signed=False) + sample
     return hashlib.sha256(payload).hexdigest()

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Conversation } from "@/hooks/useConversations";
+import type { Conversation, SessionSortBy } from "@/hooks/useConversations";
 import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
+import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { orderSessionFamilies } from "@/lib/sessionFamilies";
 import type { SidebarCustomOrder } from "@/lib/sidebarViewPreferences";
 import {
@@ -15,6 +16,7 @@ import {
   groupConversations,
   getConversationAgentType,
   customSortOrder,
+  isOwnedByViewer,
   isSharedAutomationRun,
   migratePinnedConversationIds,
   moveCustomOrder,
@@ -116,6 +118,24 @@ describe("computeNextActiveOverride", () => {
 
   it("drops the override while the new active chat hasn't loaded yet", () => {
     expect(computeNextActiveOverride("c", [a, b], { id: "a", updatedAt: 100 })).toBeNull();
+  });
+});
+
+describe("isOwnedByViewer", () => {
+  it("prefers the owner, then reads the viewer's own grant level", () => {
+    const me = "me@example.com";
+    const cases: [string, Parameters<typeof isOwnedByViewer>[0], boolean][] = [
+      ["the viewer's own row", { owner: me }, true],
+      ["another owner's row", { owner: "other@example.com" }, false],
+      ["no owner or level (permissions off)", {}, true],
+      ["no owner, owner level", { owner: null, permission_level: LEVEL_OWNER }, true],
+      // No owner-level grant left: the server sends owner: null with the viewer's own grant.
+      ["no owner, read grant", { owner: null, permission_level: LEVEL_READ }, false],
+      ["no owner, edit grant", { owner: null, permission_level: LEVEL_EDIT }, false],
+    ];
+    for (const [name, row, owned] of cases) {
+      expect(isOwnedByViewer(row, me), name).toBe(owned);
+    }
   });
 });
 
@@ -950,6 +970,37 @@ it("keeps nested drafts at the representative's active or frozen sort position",
       customSortOrder({ base: "updated", since: 100, ids: [] }),
     ).map((row) => row.id),
   ).toEqual(["conv_b", "conv_a", "temp:draft"]);
+});
+
+it("orders nested sessions by the selected ordering beneath their head and drafts", () => {
+  const family = { id: "family", representative_id: "parent", pinned: false };
+  const row = (id: string, createdAt: number, updatedAt: number, extra = {}): Conversation => ({
+    ...conversation(id, id, new Date(0)),
+    created_at: createdAt,
+    updated_at: updatedAt,
+    family,
+    ...extra,
+  });
+  const rows = [
+    row("parent", 10, 20),
+    row("older", 20, 50),
+    row("newer", 30, 40),
+    row("temp:draft", 60, 20, { provisional: true }),
+    row("other", 25, 45, { family: undefined }),
+  ];
+  const order = (sortBy: SessionSortBy, activeOverride: ActiveChatOverride | null = null) =>
+    orderSessionFamilies(sortConversations(rows, activeOverride, null, sortBy)).map((c) => c.id);
+
+  expect(order("updated_at")).toEqual(["parent", "temp:draft", "older", "newer", "other"]);
+  expect(order("created_at")).toEqual(["parent", "temp:draft", "newer", "older", "other"]);
+  // The open nested session holds its slot until you navigate away.
+  expect(order("updated_at", { id: "older", updatedAt: 35 })).toEqual([
+    "other",
+    "parent",
+    "temp:draft",
+    "newer",
+    "older",
+  ]);
 });
 
 describe("Custom order", () => {

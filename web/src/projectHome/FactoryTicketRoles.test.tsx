@@ -71,7 +71,14 @@ afterEach(() => {
 });
 
 async function renderRoleRows(
-  responseReason?: "question" | "approval" | "terminal" | "terminal-question",
+  responseReason?:
+    | "question"
+    | "others-question"
+    | "approval"
+    | "terminal"
+    | "terminal-question"
+    | "approval-question",
+  harness: string | null = null,
 ) {
   const terminalWait = responseReason === "terminal" || responseReason === "terminal-question";
   const title = "Helper session with a very long title describing its implementation work";
@@ -111,10 +118,12 @@ async function renderRoleRows(
           ? {
               ...conversation("helper-session", {
                 title,
+                harness,
                 status: terminalWait ? "running" : "idle",
                 blocked_on: terminalWait ? TERMINAL_PROMPT_BLOCKED_ON : null,
               }),
-              pending_elicitations: responseReason === "approval" ? [{}] : [],
+              pending_elicitations:
+                responseReason === "approval" || responseReason === "approval-question" ? [{}] : [],
             }
           : url.pathname.endsWith("/sessions")
             ? {
@@ -141,14 +150,18 @@ async function renderRoleRows(
             ticketId="ticket"
             labels={[{ key: "assignee", value: reviewerName }]}
             ask={
-              responseReason === "question" || responseReason === "terminal-question"
+              responseReason?.endsWith("question")
                 ? {
                     reason: "question",
                     question: "Which approach?",
+                    responders: [
+                      responseReason === "others-question" ? "ann@example.com" : "you@example.com",
+                    ],
                     raised_by_session_id: "helper-session",
                   }
                 : null
             }
+            viewerId="you@example.com"
           />
           <Location />
         </TooltipProvider>
@@ -157,7 +170,7 @@ async function renderRoleRows(
   );
   const helper = await screen.findByRole("link", { name: new RegExp(title) });
   await waitFor(() =>
-    expect(screen.getAllByTestId("factory-role-status")[0]).toHaveTextContent("Idle"),
+    expect(screen.getAllByTestId("factory-role-status")[0]).toBeEmptyDOMElement(),
   );
   return { ...view, client, title, description, reviewerName, helper };
 }
@@ -282,7 +295,13 @@ async function cardSocketJourney(
           <TooltipProvider>
             <SessionUpdatesProvider>
               {cards && (
-                <FactoryTicketRoles projectId="demo" ticketId="ticket" labels={[]} ask={null} />
+                <FactoryTicketRoles
+                  projectId="demo"
+                  ticketId="ticket"
+                  labels={[]}
+                  ask={null}
+                  viewerId={null}
+                />
               )}
               {readable && <Readable />}
             </SessionUpdatesProvider>
@@ -313,9 +332,9 @@ async function cardSocketJourney(
   await act(async () => {
     await vi.advanceTimersByTimeAsync(310);
   });
-  expect(screen.getByTestId("factory-role-status")).toHaveTextContent(
-    initialReadFails ? "Unavailable" : "Idle",
-  );
+  if (initialReadFails)
+    expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Unavailable");
+  else expect(screen.getByTestId("factory-role-status")).toBeEmptyDOMElement();
   const socket = CardSocket.instances.at(-1)!;
   if (insertAfterUnmount) {
     // A watches the sidebar; B adds the card; C removes its last observer.
@@ -472,7 +491,9 @@ async function cardSocketJourney(
     expect(reads()).toBe(onReads);
     expect(CardSocket.instances).toHaveLength(socketCount);
     expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
-    expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Running");
+    expect(screen.getByLabelText("Session running")).toBeVisible();
+    expect(screen.getByTestId("running-dot")).toHaveClass("animate-spin");
+    expect(screen.queryByText("Running", { exact: true })).toBeNull();
     view.unmount();
     client.clear();
     return;
@@ -515,7 +536,7 @@ async function cardSocketJourney(
     await vi.advanceTimersByTimeAsync(1_010);
   });
   expect(reads()).toBe(beforeDisconnect + 1);
-  expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Idle");
+  expect(screen.getByTestId("factory-role-status")).toBeEmptyDOMElement();
   view.rerender(<App cards={false} />);
   await act(async () => {
     await vi.advanceTimersByTimeAsync(300);
@@ -853,47 +874,76 @@ it("exposes an unbound role's full name and description by tabbing to its row", 
   client.clear();
 });
 
-it("aligns name and status on the first narrow row without an action column", async () => {
-  const { client, unmount } = await renderRoleRows();
-  const list = screen.getByRole("list");
-  expect(list).toHaveClass(
-    "grid",
-    "grid-cols-[minmax(0,1fr)_auto]",
-    "@xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto]",
-  );
-  const rows = within(list).getAllByRole("listitem");
-  expect(rows).toHaveLength(3);
-  const statuses = rows.map((row) => within(row).getByTestId("factory-role-status"));
-  expect(statuses.map((cell) => cell.textContent)).toEqual(["Idle", "Idle", "No session"]);
-  for (const row of rows) {
-    expect(row).toHaveClass("col-span-full", "grid-cols-subgrid", "min-w-0");
-    const card = within(row).getByTestId("factory-role-card");
-    expect(card).toHaveClass("grid-cols-subgrid");
-    const name = card.children[0];
-    expect(name).toHaveClass("col-start-1", "row-start-1", "min-w-0");
-    expect(card.children[1]).toHaveClass("row-start-2", "col-span-full", "truncate");
-    expect(card.children).toHaveLength(3);
-    expect(within(row).queryByTestId("factory-role-action")).not.toBeInTheDocument();
-  }
-  for (const status of statuses) {
-    expect(status.className).toBe(statuses[0].className);
-    expect(status).not.toHaveClass("text-brand-accent");
-    expect(status).toHaveClass(
-      "col-start-2",
-      "row-start-1",
-      "shrink-0",
-      "whitespace-nowrap",
-      "justify-end",
-      "text-right",
-      "@xl/roles:col-start-3",
+it.each([null, "codex-native"])(
+  "aligns name and status on the first narrow row through idle and running states (%s harness)",
+  async (harness) => {
+    const { client, unmount, helper, title } = await renderRoleRows(undefined, harness);
+    expect(helper).toHaveTextContent(title);
+    if (harness) {
+      expect(helper.querySelector('[data-harness-icon="codex"]')).toHaveClass("size-5");
+      expect(helper.querySelector(".lucide-bot")).toBeNull();
+    } else {
+      expect(helper.querySelector("[data-harness-icon]")).toBeNull();
+      expect(helper.querySelector(".lucide-bot")).not.toBeNull();
+    }
+    const list = screen.getByRole("list");
+    expect(list).toHaveClass(
+      "grid",
+      "grid-cols-[minmax(0,1fr)_auto]",
+      "@xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto]",
     );
-  }
-  expect(within(list).queryByText("Open chat")).not.toBeInTheDocument();
-  expect(within(list).queryByText("Respond")).not.toBeInTheDocument();
-  expect(within(rows[2]).queryByRole("link")).not.toBeInTheDocument();
-  unmount();
-  client.clear();
-});
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    const statuses = rows.map((row) => within(row).getByTestId("factory-role-status"));
+    expect(statuses[0]).toBeEmptyDOMElement();
+    expect(statuses[2]).toHaveTextContent(/^No session$/);
+    expect(within(list).queryByText("Idle", { exact: true })).not.toBeInTheDocument();
+    expect(statuses[1]).toBeEmptyDOMElement();
+    expect(helper).toHaveAccessibleName(new RegExp(`^${title}\\s*Implements the fix$`));
+    act(() => {
+      client.setQueryData<ReturnType<typeof conversation>>(
+        ["conversation-backfill", "helper-session"],
+        (previous) => previous && { ...previous, status: "running" },
+      );
+    });
+    await waitFor(() =>
+      expect(within(statuses[1]).getByRole("img", { name: "Session running" })).toBeVisible(),
+    );
+    expect(within(statuses[1]).getByTestId("running-dot")).toHaveClass("animate-spin");
+    expect(within(statuses[1]).queryByText("Running", { exact: true })).not.toBeInTheDocument();
+    expect(helper).toHaveAccessibleName(
+      new RegExp(`^${title}\\s*Implements the fix\\s*Session running$`),
+    );
+    for (const row of rows) {
+      expect(row).toHaveClass("col-span-full", "grid-cols-subgrid", "min-w-0");
+      const card = within(row).getByTestId("factory-role-card");
+      expect(card).toHaveClass("grid-cols-subgrid");
+      const name = card.children[0];
+      expect(name).toHaveClass("col-start-1", "row-start-1", "min-w-0");
+      expect(card.children[1]).toHaveClass("row-start-2", "col-span-full", "truncate");
+      expect(card.children).toHaveLength(3);
+      expect(within(row).queryByTestId("factory-role-action")).not.toBeInTheDocument();
+    }
+    for (const status of statuses) {
+      expect(status.className).toBe(statuses[0].className);
+      expect(status).not.toHaveClass("text-brand-accent");
+      expect(status).toHaveClass(
+        "col-start-2",
+        "row-start-1",
+        "shrink-0",
+        "whitespace-nowrap",
+        "justify-end",
+        "text-right",
+        "@xl/roles:col-start-3",
+      );
+    }
+    expect(within(list).queryByText("Open chat")).not.toBeInTheDocument();
+    expect(within(list).queryByText("Respond")).not.toBeInTheDocument();
+    expect(within(rows[2]).queryByRole("link")).not.toBeInTheDocument();
+    unmount();
+    client.clear();
+  },
+);
 
 it("opens a session by clicking its row", async () => {
   const user = userEvent.setup();
@@ -905,19 +955,22 @@ it("opens a session by clicking its row", async () => {
 });
 
 it.each([
-  ["question", "Needs response"],
-  ["approval", "Needs response"],
-  ["terminal", "May need input"],
-  ["terminal-question", "Needs response"],
+  // The ticket's question is answered on the ticket, so its asker's chat isn't highlighted.
+  ["question", "Asked you a question", false],
+  ["others-question", "Asked a question", false],
+  ["approval", "Needs response", true],
+  ["terminal", "May need input", true],
+  ["terminal-question", "May need input", true],
+  ["approval-question", "Needs response", true],
 ] as const)(
-  "keeps the response highlight and accessible status for a pending %s",
-  async (reason, expectedStatus) => {
+  "shows a session's own pending prompt, or that it asked the ticket's question, for a pending %s",
+  async (reason, expectedStatus, highlighted) => {
     const { client, unmount, helper } = await renderRoleRows(reason);
     const status = within(helper).getByTestId("factory-role-status");
     await waitFor(() => expect(status).toHaveTextContent(new RegExp(`^${expectedStatus}$`)));
-    expect(helper).toHaveClass("bg-brand-accent/10");
-    expect(status).toHaveClass("text-brand-accent");
-    expect(status).not.toHaveClass("text-muted-foreground");
+    expect(helper.classList.contains("bg-brand-accent/10")).toBe(highlighted);
+    expect(status.classList.contains("text-brand-accent")).toBe(highlighted);
+    expect(status.classList.contains("text-muted-foreground")).toBe(!highlighted);
     expect(helper).toHaveAccessibleName(new RegExp(expectedStatus));
     expect(within(helper).queryByText("Respond")).not.toBeInTheDocument();
     expect(within(helper).queryByTestId("factory-role-action")).not.toBeInTheDocument();

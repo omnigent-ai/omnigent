@@ -18,7 +18,7 @@ import { sessionRowsPage } from "@/lib/sidebarData";
 import { BOOT_PROBE_TIMEOUT_MS } from "@/lib/bootCapabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import type { MatchRange } from "@/components/ui/quick-pick";
-import { isPullRequestLookup, matchSessions } from "./sessionMatching";
+import { isBareNumber, isPullRequestLookup, matchSessions } from "./sessionMatching";
 import { conversationDisplayLabel, getConversationAgentType } from "./sidebarNav";
 
 /** Debounce matches the sidebar search (300ms) so keystrokes don't each fetch. */
@@ -32,6 +32,8 @@ const SESSION_SEARCH_RESULT_LIMIT = 50;
 const SEARCH_GROUP_PAGE_SIZE = 8;
 const EMPTY_PROJECTS: readonly ProjectSummary[] = [];
 const EMPTY_PAGES: readonly ConversationsPage[] = [];
+
+export const PULL_REQUEST_NOT_FOUND = "No matching pull request in the loaded sessions.";
 
 export interface PaletteSession {
   id: string;
@@ -129,8 +131,7 @@ export function usePaletteSessionSearch({
    */
   includeArchived?: boolean;
   /**
-   * Match the loaded sessions as the user types, ranking the server's title matches with them
-   * once it answers, and look up a pasted `#123` or pull request link among them instead.
+   * Fuzzy-match loaded sessions as the user types. Both palettes match PR numbers immediately.
    */
   matchLoaded?: boolean;
 }) {
@@ -189,14 +190,20 @@ export function usePaletteSessionSearch({
   const serverInfo = useServerInfo();
   // Older servers ignore `search_scope`, so they get one mixed group instead.
   const groupedSearch = serverInfo !== "loading" && serverInfo.session_search_scope === true;
-  // The server's text search can't resolve a PR reference, so only loaded rows answer it.
-  const pullRequestLookup = matchLoaded && isPullRequestLookup(query);
-  const searching = !sessionsOnly && debouncedQuery !== "" && !pullRequestLookup;
+  // Servers without stored PRs can still find literal references in titles or messages.
+  const hasPullRequests = serverInfo === "loading" || serverInfo.session_pull_requests === true;
+  const lookupOnly = (value: string) => hasPullRequests && isPullRequestLookup(value);
+  const pullRequestLookup = lookupOnly(query);
+  const bareNumber = hasPullRequests && isBareNumber(query);
+  const matchPullRequests = pullRequestLookup || bareNumber;
+  const searching =
+    !sessionsOnly && debouncedQuery !== "" && !pullRequestLookup && !lookupOnly(debouncedQuery);
   // Loaded sessions match at once, without waiting for the debounce or the server.
-  const matchingLoaded = matchLoaded && query.trim() !== "";
+  const matchingLoaded = matchPullRequests || (matchLoaded && query.trim() !== "");
   // Server matches answer the debounced query. Next to loaded matches, which follow every
   // keystroke, they show only once it has caught up, and never for a cleared query.
-  const showingServerMatches = searching && (!matchLoaded || debouncedQuery === query);
+  const showingServerMatches =
+    searching && ((!matchLoaded && !bareNumber) || debouncedQuery === query);
   // Wait briefly for server info so a supporting server never gets the mixed
   // request; if it stalls, fall back to that request rather than never searching.
   const serverInfoLoading = serverInfo === "loading";
@@ -283,11 +290,14 @@ export function usePaletteSessionSearch({
       const loaded = uniqueRows([
         ...recentPages.flatMap((page) => page.data),
         ...(sidebarRows ?? []).filter((row) => !row.archived),
-      ]).filter((row) => searchIncludesArchived || !row.archived);
-      // A server group's page, so a short query doesn't list every loaded session; the
-      // session switcher keeps its own bound, applied below.
+      ]).filter((row) => recentIncludesArchived || !row.archived);
+      // Text searches page on the server. Link-only searches and the switcher have
+      // their own display limit below.
       const allMatches = matchSessions(loaded, query);
-      const loadedMatches = sessionsOnly ? allMatches : allMatches.slice(0, SEARCH_GROUP_PAGE_SIZE);
+      const loadedMatches =
+        sessionsOnly || pullRequestLookup
+          ? allMatches
+          : allMatches.slice(0, SEARCH_GROUP_PAGE_SIZE);
       // The server's first page ranks with them by match quality, so an unloaded title match isn't
       // listed after looser ones; later pages follow in the server's order, below the rows shown.
       const firstTitlePage = showingServerMatches ? (titleSearch.data?.pages[0]?.data ?? []) : [];
@@ -298,15 +308,19 @@ export function usePaletteSessionSearch({
               query,
             )
           : loadedMatches;
-      const rangesById = new Map(matches.map((match) => [match.session.id, match.labelRanges]));
+      const matchesById = new Map(matches.map((match) => [match.session.id, match]));
       const local = paletteRows(
         matches.map((match) => match.session),
         { includeArchived: searchIncludesArchived, projectNamesById, parentTitles },
-      ).map((session) => ({
-        ...session,
-        labelRanges: rangesById.get(session.id),
-        snippet: session.snippet ?? messageSnippets.get(session.id) ?? null,
-      }));
+      ).map((session) => {
+        const match = matchesById.get(session.id);
+        return {
+          ...session,
+          labelRanges: match?.labelRanges,
+          snippet:
+            match?.pullRequestLabel ?? session.snippet ?? messageSnippets.get(session.id) ?? null,
+        };
+      });
       const listed = new Set(local.map((session) => session.id));
       return [...local, ...serverMatches.filter((session) => !listed.has(session.id))];
     }
@@ -335,6 +349,7 @@ export function usePaletteSessionSearch({
     query,
     showingServerMatches,
     matchingLoaded,
+    pullRequestLookup,
     sessionsOnly,
     searchIncludesArchived,
     projectNamesById,
@@ -362,21 +377,22 @@ export function usePaletteSessionSearch({
       parentTitles,
     ],
   );
-  const visibleSessions = sessionsOnly ? sessions.slice(0, SESSION_SEARCH_RESULT_LIMIT) : sessions;
+  const visibleSessions =
+    sessionsOnly || pullRequestLookup ? sessions.slice(0, SESSION_SEARCH_RESULT_LIMIT) : sessions;
   const searchGroups = [titleSearch, contentSearch];
-  const loadError = searching
-    ? searchGroups.some((group) => group.isError)
-    : isError || isFetchNextPageError;
-  const loadMoreError = searching
-    ? searchGroups.some((group) => group.isFetchNextPageError)
-    : isFetchNextPageError;
+  const listError = (!searching || bareNumber) && (isError || isFetchNextPageError);
+  const loadError = listError || (searching && searchGroups.some((group) => group.isError));
+  const loadMoreError =
+    (listError && isFetchNextPageError) ||
+    (searching && searchGroups.some((group) => group.isFetchNextPageError));
   const searchFetching =
     (searching && awaitingServerInfo) || searchGroups.some((group) => group.isFetching);
-  const retrying = searching
-    ? searchGroups.some((group) => group.isError && group.isFetching)
-    : isFetching;
+  const retrying =
+    searching && !listError
+      ? searchGroups.some((group) => group.isError && group.isFetching)
+      : isFetching;
   const retryLoad = (): void => {
-    if (!searching) {
+    if (!searching || listError) {
       void (isFetchNextPageError ? fetchNextPage() : refetch());
       return;
     }
@@ -400,6 +416,9 @@ export function usePaletteSessionSearch({
   };
 
   return {
+    placeholder: sessionsOnly
+      ? "Search by session name or PR number…"
+      : "Search sessions, PR numbers, or commands",
     query,
     setQuery,
     debouncedQuery,
@@ -412,16 +431,21 @@ export function usePaletteSessionSearch({
     titleSearch,
     contentSearch,
     isFetching,
+    loadingSessions: (sessionsOnly || matchPullRequests) && isFetching,
     loadError,
     loadMoreError,
     searchFetching,
     retrying,
     retryLoad,
-    /** Sessions-only paging stopped at its bound with more pages on the server. */
-    olderSessionsAvailable: hasNextPage === true && loadedPages >= pageLimit,
-    searchOlderSessions: (): void => setPageLimit(loadedPages + SESSION_SEARCH_PAGE_BATCH),
+    // Outside the switcher, only an explicit click loads another page of PR links.
+    olderSessionsAvailable:
+      hasNextPage === true && (sessionsOnly ? loadedPages >= pageLimit : matchPullRequests),
+    searchOlderSessions: (): void => {
+      if (sessionsOnly) setPageLimit(loadedPages + SESSION_SEARCH_PAGE_BATCH);
+      else void fetchNextPage();
+    },
     rememberSearchRow,
-    /** The query is a `#123` or pull request link, looked up among the loaded sessions. */
+    /** The query names a linked pull request explicitly. */
     pullRequestLookup,
   };
 }

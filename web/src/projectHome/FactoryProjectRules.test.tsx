@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { Toaster, toast } from "sonner";
 import { afterEach, expect, it, vi } from "vitest";
+import type { ProjectSummary } from "@/hooks/useConversations";
 import { factoryKeys, type FactorySettings } from "@/lib/factoryApi";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { editBoardReaders } from "./FactoryBoardReadersField";
@@ -78,8 +79,10 @@ function renderRules(
   permissionLevel = LEVEL_READ,
   extra: Partial<FactorySettings> = {},
   owner = false,
+  ownedProjects?: ProjectSummary[],
 ) {
-  const client = new QueryClient();
+  const client = new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
+  if (ownedProjects) client.setQueryData(["projects"], ownedProjects);
   client.setQueryData(factoryKeys.identities(projectId), {
     data: identities,
     next_cursor: null,
@@ -100,7 +103,6 @@ function renderRules(
           active={visibility.active}
           viewActive={visibility.viewActive}
           owner={owner}
-          reviewWorkflow
           onMandate={() => undefined}
           onShare={() => undefined}
         />
@@ -120,7 +122,7 @@ function renderRules(
     visibility = { active, viewActive };
     view.rerender(tree());
   };
-  return { client, refreshSettings, setVisibility };
+  return { client, refreshSettings, setVisibility, unmount: view.unmount };
 }
 
 const sessionDefaults = {
@@ -139,11 +141,18 @@ const sessionDefaults = {
 };
 
 /** The Rules page's other reads answer empty; settings writes are recorded or refused. */
-function serveSettings(refuseNextWrite: boolean, patchPaths?: string[]) {
+function serveSettings(
+  refuseNextWrite: boolean,
+  patchPaths?: string[],
+  read?: (url: URL, init?: RequestInit) => unknown,
+) {
   const writes: unknown[] = [];
   let refuse = refuseNextWrite;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    const response = await read?.(new URL(url, "http://localhost"), init);
+    if (response instanceof Response) return response;
+    if (response !== undefined) return Response.json(response);
     if (url.endsWith("/factory/settings") && init?.method === "PATCH") {
       const written = JSON.parse(String(init.body));
       patchPaths?.push(new URL(url, "http://localhost").pathname);
@@ -222,7 +231,7 @@ it.each([false, true])(
     );
     fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
     expect(screen.getAllByText(/not a Factory project, has no Lead/i)).toHaveLength(1);
-    fireEvent.pointerDown(screen.getByRole("combobox", { name: "Add a project" }), {
+    fireEvent.pointerDown(await screen.findByRole("combobox", { name: "Add a project" }), {
       button: 0,
       pointerType: "mouse",
     });
@@ -240,6 +249,155 @@ it.each([false, true])(
         { board_readers: keepPlain ? ["unknown", "old", "new"] : ["unknown", "new"] },
       ]),
     );
+  },
+);
+
+it("deduplicates owned/shared choices, excludes this board and saves a shared id", async () => {
+  const reads: string[] = [];
+  const writes = serveSettings(false, undefined, (url) => {
+    if (url.pathname !== "/v1/factory/shared-projects") return;
+    reads.push(url.search);
+    if (!url.searchParams.has("after")) {
+      return {
+        data: [
+          { id: "team", name: "First Team" },
+          { id: "owned", name: "Gamma Board" },
+          { id: projectId, name: "Alpha Board" },
+        ],
+        next_cursor: "empty",
+      };
+    }
+    if (url.searchParams.get("after") === "empty") return { data: [], next_cursor: "last" };
+    return { data: [{ id: "beta", name: "Beta Team" }], next_cursor: null };
+  });
+  const { client } = renderRules("rules_section=people", LEVEL_MANAGE, { board_readers: [] }, true);
+  client.setQueryData(
+    ["projects"],
+    [
+      { id: projectId, name: "Alpha Board", factory_enabled: true },
+      { id: "owned", name: "Gamma Board", factory_enabled: true },
+      { id: "plain", name: "Notes", factory_enabled: false },
+    ],
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
+  fireEvent.pointerDown(await screen.findByRole("combobox", { name: "Add a project" }), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  const options = await screen.findAllByRole("option");
+  expect(options.map((option) => option.textContent)).toEqual([
+    "Gamma Board",
+    "First Team (Shared)",
+    "Beta Team (Shared)",
+  ]);
+  for (const option of options) expect(option).not.toHaveAttribute("title");
+  fireEvent.click(screen.getByRole("option", { name: "Beta Team (Shared)" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save board readers" }));
+  await waitFor(() => expect(writes).toEqual([{ board_readers: ["beta"] }]));
+  expect(reads).toEqual(["?limit=200", "?after=empty&limit=200", "?after=last&limit=200"]);
+});
+
+it("stops at five shared pages, keeps loaded choices and shows the limit note", async () => {
+  let requests = 0;
+  serveSettings(false, undefined, (url) => {
+    if (url.pathname !== "/v1/factory/shared-projects") return;
+    requests++;
+    return {
+      data: [{ id: `shared-${requests}`, name: `Team ${requests}` }],
+      next_cursor: `page-${requests + 1}`,
+    };
+  });
+  renderRules("rules_section=people", LEVEL_MANAGE, { board_readers: [] }, true);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
+  expect(await screen.findByText("Showing the first 5 shared projects.")).toBeVisible();
+  fireEvent.pointerDown(screen.getByRole("combobox", { name: "Add a project" }), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  expect((await screen.findAllByRole("option")).map((option) => option.textContent)).toEqual([
+    "Team 1 (Shared)",
+    "Team 2 (Shared)",
+    "Team 3 (Shared)",
+    "Team 4 (Shared)",
+    "Team 5 (Shared)",
+  ]);
+  expect(requests).toBe(5);
+  expect(screen.queryByRole("button", { name: "Retry loading projects" })).toBeNull();
+});
+
+it("sends one failed shared request and waits for Retry before loading again", async () => {
+  let requests = 0;
+  let fail = true;
+  serveSettings(false, undefined, (url) => {
+    if (url.pathname !== "/v1/factory/shared-projects") return;
+    requests++;
+    return fail
+      ? Response.json({ error: { message: "Unavailable" } }, { status: 500 })
+      : { data: [], next_cursor: null };
+  });
+  renderRules("rules_section=people", LEVEL_MANAGE, { board_readers: [] }, true, [
+    { id: "owned", name: "Gamma Board", factory_enabled: true },
+  ]);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
+  const retry = await screen.findByRole("button", { name: "Retry loading projects" });
+  expect(requests).toBe(1);
+  expect(screen.getByRole("combobox", { name: "Add a project" })).toBeDisabled();
+  fail = false;
+  fireEvent.click(retry);
+  await waitFor(() =>
+    expect(screen.getByRole("combobox", { name: "Add a project" })).toBeEnabled(),
+  );
+  expect(requests).toBe(2);
+});
+
+it("passes the query signal to the shared request and aborts it on unmount", async () => {
+  let signal: AbortSignal | null | undefined;
+  let requests = 0;
+  serveSettings(false, undefined, (url, init) => {
+    if (url.pathname !== "/v1/factory/shared-projects") return;
+    requests++;
+    signal = init?.signal;
+    return new Promise((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+        once: true,
+      });
+    });
+  });
+  const { unmount } = renderRules(
+    "rules_section=people",
+    LEVEL_MANAGE,
+    { board_readers: ["shared-reader"] },
+    true,
+  );
+  await waitFor(() => expect(signal).toBeInstanceOf(AbortSignal));
+  expect(signal?.aborted).toBe(false);
+  unmount();
+  expect(signal?.aborted).toBe(true);
+  expect(requests).toBe(1);
+});
+
+it.each(["owned", "shared"] as const)(
+  "names a saved %s reader on a fresh mount and fetches only missing names",
+  async (ownership) => {
+    const reader = {
+      id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      name: ownership === "shared" ? "Beta Team" : "Gamma Board",
+      factory_enabled: true,
+    };
+    const sharedReads: string[] = [];
+    serveSettings(false, undefined, (url) => {
+      if (url.pathname !== "/v1/factory/shared-projects") return;
+      sharedReads.push(url.search);
+      return { data: [reader], next_cursor: null };
+    });
+    renderRules("rules_section=people", LEVEL_MANAGE, { board_readers: [reader.id] }, true, [
+      { id: projectId, name: "Alpha Board", factory_enabled: true },
+      ...(ownership === "owned" ? [reader] : []),
+    ]);
+    const list = await screen.findByRole("list", { name: "Board readers" });
+    expect(await within(list).findByText(reader.name)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Save board readers" })).toBeNull();
+    expect(sharedReads).toEqual(ownership === "shared" ? ["?limit=200"] : []);
   },
 );
 
@@ -646,6 +804,25 @@ function serveDefaultsWithoutCatalog(extra: Record<string, unknown>) {
   return writes;
 }
 
+it.each([
+  ["claude-native-ui", "Claude Code", "claude"],
+  ["codex-native-ui", "Codex", "codex"],
+  ["claude-native-ui (fork first) (switch second)", "Claude Code", "claude"],
+  ["custom_agent", "custom_agent", null],
+  ["custom_agent (fork first)", "custom_agent (fork first)", null],
+  [null, "Not configured", null],
+] as const)("shows the saved agent's name and product icon for %s", async (name, label, icon) => {
+  serveDefaultsWithoutCatalog({ agent_name: name, harness: "claude-native" });
+  renderRules("rules_section=advanced", LEVEL_MANAGE);
+  const agent = await screen.findByText(label);
+  const field = agent.closest("dd")!;
+  expect(field).toHaveTextContent(label);
+  expect(
+    field.querySelector("[data-harness-icon]")?.getAttribute("data-harness-icon") ?? null,
+  ).toBe(icon);
+  if (name && name !== label) expect(field).not.toHaveTextContent(name);
+});
+
 it("offers the owner's agent's choices to a Manager whose catalog doesn't list it", async () => {
   serveDefaultsWithoutCatalog({ harness: "claude-native" });
   renderRules("rules_section=mandate", LEVEL_MANAGE);
@@ -785,6 +962,22 @@ it("opens legacy Project tools links as Advanced and preserves query parameters"
   expect(screen.getByRole("heading", { name: "Advanced" })).toBeVisible();
   fireEvent.click(screen.getByRole("link", { name: "Ownership & access" }));
   expect(screen.getByRole("heading", { name: "Ownership & access" })).toBeVisible();
+  const sectionLinks = within(screen.getByRole("navigation", { name: "Config sections" }));
+  expect(sectionLinks.getByRole("link", { name: "Ownership & access" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  for (const link of sectionLinks.getAllByRole("link")) {
+    expect(link).toHaveClass(
+      "h-8",
+      "shrink-0",
+      "items-center",
+      "py-1.5",
+      "text-sm",
+      "leading-5",
+      "whitespace-nowrap",
+    );
+  }
   fireEvent.click(screen.getByRole("link", { name: "Mandate" }));
   const url = new URL(screen.getByTestId("location").textContent!, window.location.origin);
   expect(url.pathname).toBe(projectPath);

@@ -28,8 +28,11 @@ to customize.
   events this client doesn't offer. Its list row, its page and a workflow's
   automations list read "Runs on <events>" with no next run. On a sandbox, Save
   needs Continue one session.
-- `factory-intake`: a Factory project's Connections menu offers Jira, Linear,
-  GitHub and PagerDuty intake presets with the project and initial stage filled in.
+- `factory-intake`: open a Factory project's **Connections**, choose **Open**
+  for Jira, Linear, GitHub or PagerDuty, then **Set up automation** on its provider
+  page. Owners with source capabilities get the project and initial stage filled in;
+  without a stage the button is disabled with a reason. **Account settings** opens
+  the provider's available personal settings. Readers get no setup controls.
   A generated title follows the provider; a custom title carries into new provider
   drafts, and a revisited provider restores its draft's title. Instructions
   ask for a bounded, best-effort search by source key/title and matching output
@@ -440,10 +443,10 @@ Minute-schedule checks use the server’s advertised sub-hour capability and `au
   harness such as Cursor below Run on. Selecting an agent keeps Advanced collapsed;
   expand it to check that only supported settings appear, model changes
   clear unsupported effort choices, and saved selections survive reopening. A new
-  automation starts Claude on Auto and Codex on Approve for me, because nobody
-  approves an unattended run; choosing Default saves no override. Codex also
-  offers Full Access and Bypass approvals & sandbox, and Antigravity offers Skip
-  permissions; save one and reopen to confirm it persists. Repeat
+  automation starts Claude on Auto, and Codex and Genie on Approve for me, because
+  nobody approves an unattended run; choosing Default saves no override. Codex
+  also offers Full Access and Bypass approvals & sandbox, and Antigravity offers
+  Skip permissions; save one and reopen to confirm it persists. Repeat
   with a sandbox and an offline connected host; saved overrides remain readable.
 - With a provider catalog, create an automation from New automation or a template,
   choose the sandbox and a repository, save, and reopen Edit. Change the repository,

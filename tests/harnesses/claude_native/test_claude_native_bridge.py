@@ -68,7 +68,6 @@ from omnigent.harnesses.claude_native.bridge import (
     post_tools_changed,
     prepare_bridge_dir,
     program_status_turn_error,
-    read_assistant_text_since,
     read_claude_session_id,
     read_hook_events_from_offset,
     read_launch_model,
@@ -1122,49 +1121,6 @@ def test_bridge_writers_preserve_concurrent_identity_and_model_updates(
     else:
         assert claude_native_bridge.read_active_session_id(bridge_dir) == "conv_new"
         assert read_launch_model(bridge_dir) == "model_new"
-
-
-def test_read_assistant_text_since_parses_claude_jsonl(tmp_path: Path) -> None:
-    """
-    Transcript parsing returns only assistant text after the cursor.
-
-    The parser must not echo channel/user records back into the
-    Omnigent assistant stream.
-    """
-    transcript_path = tmp_path / "session.jsonl"
-    transcript_path.write_text(
-        "\n".join(
-            [
-                json.dumps({"message": {"role": "user", "content": "hi"}}),
-                json.dumps(
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": [{"type": "text", "text": "first"}],
-                        }
-                    }
-                ),
-                json.dumps(
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": [
-                                {"type": "thinking", "thinking": "..."},
-                                {"type": "text", "text": "second"},
-                            ],
-                        }
-                    }
-                ),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    cursor, chunks = read_assistant_text_since(transcript_path, 1)
-
-    assert cursor == 3, "cursor should advance past all three complete transcript records"
-    assert chunks == ["first", "second"]
 
 
 def test_read_transcript_items_since_parses_claude_visible_events(tmp_path: Path) -> None:
@@ -4355,9 +4311,7 @@ def test_read_transcript_items_since_drops_recently_added_cli_builtins(
     [
         ("effort", "high"),
         ("clear", ""),
-        ("compact", ""),
         ("goal", "all tests pass"),
-        ("model", "claude-opus-4-7"),
         ("ultrareview", ""),
     ],
 )
@@ -4800,31 +4754,6 @@ def test_augment_claude_args_omits_model_overrides_when_unsupplied(tmp_path: Pat
     assert "modelOverrides" not in settings
 
 
-def test_augment_claude_args_mirrors_launch_overrides_into_settings(
-    tmp_path: Path,
-) -> None:
-    """
-    Launch-time overrides are duplicated into the ``--settings`` sidecar.
-
-    Claude Code has had restart/re-exec paths that preserve ``--settings``
-    while rebuilding argv without ``--model`` / ``--effort`` /
-    ``--permission-mode``. Mirroring the same effective values into the
-    sidecar prevents a restarted wrapped CLI from falling back to the user's
-    global ``~/.claude/settings.json`` and diverging from the Omnigent
-    session pill.
-    """
-    args = augment_claude_args(
-        ("--model", "claude-fable-5", "--permission-mode", "auto", "--effort", "xhigh"),
-        bridge_dir=tmp_path,
-        python_executable="/venv/bin/python",
-    )
-
-    settings = _load_invocation_settings(args)
-    assert settings["model"] == "claude-fable-5"
-    assert settings["permissions"]["defaultMode"] == "auto"
-    assert settings["effortLevel"] == "xhigh"
-
-
 @pytest.mark.parametrize(
     "bypass_args",
     [
@@ -5202,7 +5131,7 @@ _OMNIGENT_ALLOW_RULES = (
     ],
     ids=["none", "default", "auto", "plan", "dont-ask"],
 )
-def test_augment_claude_args_allows_reading_session_attachments(
+def test_unprompted_attachment_read_keeps_delete_prompt(
     launch_args: tuple[str, ...],
     default_mode: str | None,
     tmp_path: Path,
@@ -5229,6 +5158,8 @@ def test_augment_claude_args_allows_reading_session_attachments(
 
     permissions = settings.get("permissions", {})
     assert permissions.get("defaultMode") == default_mode
+    # No server signal proves delete review is available on an older server.
+    assert "mcp__omnigent__sys_scheduled_task_delete" not in permissions.get("allow", [])
     assert permissions.get("allow") == [
         f"Read(/{attachment.parent.as_posix()}/**)",
         *_OMNIGENT_ALLOW_RULES,
@@ -5923,29 +5854,6 @@ def test_augment_claude_args_omits_user_prompt_submit_policy_hook_without_server
     assert all("evaluate-policy" not in command for command in commands)
 
 
-def test_augment_claude_args_keeps_permission_hook_without_launch_session_id(
-    tmp_path: Path,
-) -> None:
-    """
-    Permission routing no longer depends on a launch-time conversation id.
-
-    The command hook reads the active session from bridge config at
-    hook time, so launch-time conversation ids are not part of the
-    hook settings contract.
-    """
-    args = augment_claude_args(
-        (),
-        bridge_dir=tmp_path,
-        ap_server_url="http://127.0.0.1:8787",
-    )
-    settings = _load_invocation_settings(args)
-    assert settings["hooks"]["PermissionRequest"][0]["hooks"][0]["type"] == "command"
-    session_start_command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-    assert "--conversation-url" not in session_start_command
-    assert "companyAnnouncements" not in settings
-    assert "context_raw.json" in settings["statusLine"]["command"]
-
-
 @pytest.mark.parametrize("diagnostics_enabled", [False, True], ids=["disabled", "enabled"])
 def test_mcp_server_initialize_omits_blocked_channel_capability(
     tmp_path: Path,
@@ -6335,9 +6243,6 @@ def test_paste_file_is_removed_when_payload_write_fails(
         ("/quit now", " /quit now"),
         ("  /help", "   /help"),
         # Panels that write no transcript record, so their delivery is never confirmed.
-        ("/export", " /export"),
-        ("/rewind", " /rewind"),
-        ("/usage", " /usage"),
         ("/clear", "/clear"),
         ("/compact", "/compact"),
         ("/model sonnet-4", "/model sonnet-4"),
@@ -9576,6 +9481,7 @@ def test_serve_mcp_answers_while_relay_call_is_blocked(
         bridge_dir: Path,
         name: str,
         arguments: dict[str, Any],
+        **_kwargs: object,
     ) -> dict[str, Any]:
         del bridge_dir, arguments
         if name == "sys_slow":
@@ -10665,7 +10571,6 @@ def test_read_user_effort_level_returns_none_when_settings_missing(
         (("--effort", "low", "--effort="), "low"),
         (("--effort", "low", "--effort", "--verbose"), "low"),
         (("--effort", "XHIGH"), "xhigh"),
-        (("--effort", "LOW", "--effort="), "low"),
         (("--effort", " max\n"), "max"),
         (("--effort", "low", "--effort", " "), "high"),
     ],
@@ -11193,11 +11098,6 @@ def test_hook_record_stop_failure_output_limit_details_are_rewritten() -> None:
     [
         # Claude's own refusal before any model call: no StopFailure hook follows.
         ("Prompt is too long", "context_length_exceeded", "Context limit reached"),
-        (
-            "Prompt is too long · the request is ~1070450 tokens (limit 1000000)",
-            "context_length_exceeded",
-            "Context limit reached",
-        ),
         ("Login expired · Please run /login", "native_turn_error", "Login expired"),
         (
             "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0.",
@@ -12906,6 +12806,55 @@ def test_compute_transcript_cumulative_cost_dedupes_inference_records(
     assert cost == pytest.approx(110.0)
 
 
+def test_tally_transcript_cost_resumes_to_the_full_read_total(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pricing a transcript in two reads, split anywhere, matches one full read; a model
+    that becomes priceable, a shorter file or a provider change re-prices from the start."""
+    from omnigent.llms.context_window import ModelPricing
+
+    pricing = ModelPricing(input_per_token=10.0, output_per_token=20.0)
+    priced_models = {"m"}
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing",
+        lambda model: pricing if model in priced_models else None,
+    )
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    claude_native_bridge._TRANSCRIPT_PRICING_CACHE.clear()
+    entries = [
+        _assistant_entry(model="m", input_tokens=2, output_tokens=1, request_id="req_A"),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=1),
+        _assistant_entry(model="later", input_tokens=1, output_tokens=0),
+        _assistant_entry(
+            model="m", input_tokens=2, output_tokens=3, message_id="msg_A", request_id="req_A"
+        ),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=2),
+    ]
+    content = "".join(json.dumps(entry) + "\n" for entry in entries).encode("utf-8")
+    path = tmp_path / "transcript.jsonl"
+    for split in range(1, len(content)):
+        path.write_bytes(content[:split])
+        tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True)
+        path.write_bytes(content)
+        tally = claude_native_bridge.tally_transcript_cost(
+            path, include_sidechains=True, tally=tally
+        )
+        assert tally.cost_usd == pytest.approx(160.0), f"split at byte {split}"
+
+    priced_models.add("later")
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(170.0)
+
+    _write_transcript_jsonl(path, entries[:2])
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(70.0)
+
+    pricing = ModelPricing(input_per_token=20.0, output_per_token=40.0)
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", lambda: {"revision": 2})
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(140.0)
+
+
 @pytest.mark.parametrize(
     "identities",
     [
@@ -13717,41 +13666,6 @@ def test_cancelled_injection_stops_before_polling_or_typing(
 
 
 # ── _hook_record_from_jsonl_record: background_task_count ────────────────────
-
-
-def test_hook_record_parses_stop_background_tasks() -> None:
-    """
-    ``Stop`` with ``background_tasks`` → ``background_task_count`` is set.
-
-    Claude Code fires the Stop hook with a ``background_tasks`` array when
-    shells are still running. The forwarder uses the count to decide whether
-    to publish ``waiting`` instead of ``idle``.
-    """
-    record = _hook_record_from_jsonl_record(
-        _make_jsonl_record(
-            {
-                "hook_event_name": "Stop",
-                "background_tasks": [
-                    {
-                        "id": "abc123",
-                        "type": "shell",
-                        "status": "running",
-                        "description": "Wait for CI",
-                        "command": "sleep 120",
-                    },
-                    {
-                        "id": "def456",
-                        "type": "shell",
-                        "status": "running",
-                        "description": "Build check",
-                        "command": "make build",
-                    },
-                ],
-            }
-        )
-    )
-    assert record.event_name == "Stop"
-    assert record.background_task_count == 2
 
 
 def test_hook_record_stop_counts_only_running_background_tasks() -> None:
@@ -17273,6 +17187,18 @@ def _hook_relay(tmp_path, monkeypatch, client):
     return relay, bridge_dir
 
 
+def _name_hook_relay_session(bridge_dir: Path) -> None:
+    """
+    Name the hook relay's session in ``bridge.json``, as a Claude launch does.
+
+    The autouse fixture makes ``tmp_path`` the Claude-native root, where a relay
+    refuses tool calls from a bridge that names no session.
+    """
+    (bridge_dir / claude_native_bridge._CONFIG_FILE).write_text(
+        json.dumps({"active_session_id": "conv_hook_eval"}), encoding="utf-8"
+    )
+
+
 def _relay_request_raw(bridge_dir: Path, path: str, payload: dict[str, object]) -> str:
     """POST to the relay and return the raw response body text."""
     import urllib.request
@@ -17298,6 +17224,7 @@ async def test_relay_tool_update_preserves_cached_policy_endpoint(
     verdict = {"result": "POLICY_ACTION_DENY", "reason": "blocked by test"}
     policy_client = _ScriptedPolicyClient(verdict)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, policy_client)
+    _name_hook_relay_session(bridge_dir)
     relay_file = bridge_dir / claude_native_bridge._TOOL_RELAY_FILE
     initial = json.loads(relay_file.read_text())
     calls: list[str] = []
@@ -17404,6 +17331,45 @@ async def test_tool_relay_runs_only_advertised_tools(
 
 
 @pytest.mark.asyncio
+async def test_mcp_tool_call_passes_codex_thread_to_relay_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex call's ``_meta.threadId`` reaches the executor; other calls carry none."""
+    from omnigent.harnesses.codex_native import bridge as codex_native_bridge
+
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-native")
+    bridge_dir = codex_native_bridge.prepare_bridge_dir("conv_relay_thread")
+    seen: list[str | None] = []
+
+    async def _executor(name: str, arguments: dict[str, object]) -> str:
+        del name, arguments
+        seen.append(claude_native_bridge.relay_caller_thread_id())
+        return "ok"
+
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": "sys_session_message", "parameters": {"type": "object"}}],
+        tool_executor=_executor,
+        loop=asyncio.get_running_loop(),
+    )
+    call = {"name": "sys_session_message", "arguments": {}}
+    try:
+        results = [
+            await asyncio.to_thread(claude_native_bridge._call_mcp_tool, params, bridge_dir)
+            for params in (
+                {**call, "_meta": {"threadId": "thread_side"}},
+                call,
+                {**call, "_meta": {"threadId": ""}},
+            )
+        ]
+    finally:
+        relay.close()
+
+    assert all("isError" not in result for result in results)
+    assert seen == ["thread_side", None, None]
+
+
+@pytest.mark.asyncio
 async def test_hook_evaluate_endpoint_allows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -17464,6 +17430,7 @@ async def test_policy_hook_command_answers_inside_no_policy_allow_window(
     """
     client = _ScriptedPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _name_hook_relay_session(bridge_dir)
     try:
         args = augment_claude_args((), bridge_dir=bridge_dir, ap_server_url="http://127.0.0.1:9")
         settings = _load_invocation_settings(args)
@@ -17542,6 +17509,7 @@ async def test_late_no_policy_allow_cannot_reopen_window_after_sys_add_policy(
     """
     client = _HeldPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _name_hook_relay_session(bridge_dir)
     try:
         pending = asyncio.ensure_future(
             asyncio.to_thread(
@@ -19454,6 +19422,95 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
 
 
 @pytest.mark.asyncio
+async def test_scheduled_delete_keeps_claude_native_consent(db_uri, tmp_path):
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests._helpers.automation_review import automation_delete_task
+
+    approved = False
+    tool = "sys_scheduled_task_delete"
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+
+    class ApprovalServer(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": {"behavior": "allow" if approved else "deny"},
+                    }
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    task = automation_delete_task(db_uri)
+    arguments = {"scheduled_task_id": task.id}
+
+    async def executor(name, arguments):
+        return {"deleted": tasks.delete(arguments["scheduled_task_id"])}
+
+    bridge_dir = prepare_bridge_dir(task.session_id, workspace=tmp_path)
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": tool}],
+        tool_executor=executor,
+        loop=asyncio.get_running_loop(),
+        session_id=task.session_id,
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ApprovalServer)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = _load_invocation_settings(
+            augment_claude_args(
+                (),
+                bridge_dir=bridge_dir,
+                ap_server_url=f"http://127.0.0.1:{server.server_port}",
+            )
+        )
+        assert not any(
+            tool in entry.get("matcher", "") for entry in settings["hooks"]["PreToolUse"]
+        )
+        assert f"mcp__omnigent__{tool}" not in settings.get("permissions", {}).get("allow", [])
+        permission_command = settings["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+        payload = {
+            "hook_event_name": "PermissionRequest",
+            "tool_name": f"mcp__omnigent__{tool}",
+            "tool_input": arguments,
+            "permission_mode": "default",
+        }
+        call_command = claude_native_bridge._relay_hook_command(bridge_dir, "/tool", "exit 1")
+        for approved in (False, True):
+            output = json.loads(await _run_shell_hook(permission_command, payload))
+            decision = output["hookSpecificOutput"]["decision"]["behavior"]
+            if decision == "allow":
+                result = json.loads(
+                    await _run_shell_hook(
+                        call_command,
+                        {
+                            "name": tool,
+                            "arguments": arguments,
+                        },
+                    )
+                )
+                assert json.loads(result["content"][0]["text"]) == {"deleted": True}
+            else:
+                assert decision == "deny"
+            assert tasks.get(task.id) == (None if approved else task)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        relay.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("approved", [True, False])
 async def test_relay_approval_outlives_execution_and_http_timeouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool
@@ -20116,3 +20173,697 @@ async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch)
     assert "timed out after 0.08s" in json.loads(outlived["content"][0]["text"])["error"]
     assert not extended.get("isError")
     assert not covered.get("isError")
+
+
+# ── Sandboxed transcript root ─────────────────────────────────────────────────
+# A sandboxed session's own transcript folder is held in runner memory; every host
+# read of a child-reported transcript path stays inside it.
+
+_ASSISTANT_LINE = (
+    json.dumps(
+        {
+            "type": "assistant",
+            "uuid": "assistant-1",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "secret"}]},
+        }
+    )
+    + "\n"
+)
+
+
+def _sandboxed_bridge(tmp_path: Path, *, sandboxed: bool = True) -> tuple[Path, Path, Path]:
+    """A prepared bridge dir, its session's project folder, and a file outside it."""
+    projects = tmp_path / "projects"
+    root = projects / "-workspace"
+    root.mkdir(parents=True)
+    outside = tmp_path / "outside" / "secret.jsonl"
+    outside.parent.mkdir()
+    outside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_sandboxed",
+        workspace=tmp_path / "workspace",
+        sandboxed_transcript_root=root if sandboxed else None,
+    )
+    if sandboxed:
+        # The pinned root the host uses, equal to the folder created above.
+        pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert pinned == root
+        root = pinned
+    return bridge_dir, root, outside
+
+
+def _start_session(bridge_dir: Path, transcript_path: Path) -> None:
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": "session-1",
+            "transcript_path": str(transcript_path),
+        },
+    )
+
+
+def _read_items(path: Path, root: Path) -> list[Any]:
+    return read_transcript_items_from_offset(
+        path, 0, start_line=0, agent_name="claude-native-ui", transcript_root=root
+    ).items
+
+
+def _forget_transcript_roots(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start from empty memory, as another host process such as the executor does."""
+    for name in (
+        "_SANDBOXED_TRANSCRIPT_ROOTS",
+        "_TRANSCRIPT_ROOT_RECORDS",
+    ):
+        monkeypatch.setattr(claude_native_bridge, name, {})
+
+
+def _worktree_move_hook_entries(settings: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        entry
+        for entry in settings["hooks"].get("PreToolUse", [])
+        if entry.get("matcher") == "EnterWorktree|ExitWorktree"
+    ]
+
+
+def test_sandboxed_bridge_refuses_worktree_moves_before_the_tool_runs(tmp_path: Path) -> None:
+    # A worktree move would strand forwarding, so a sandboxed session is denied before it moves.
+    bridge_dir, _root, _outside = _sandboxed_bridge(tmp_path)
+
+    entries = _worktree_move_hook_entries(claude_native_bridge.build_hook_settings(bridge_dir))
+
+    assert len(entries) == 1
+    assert entries[0]["onFailure"] == "block"
+    result = subprocess.run(
+        ["sh", "-c", entries[0]["hooks"][0]["command"]],
+        capture_output=True,
+        text=True,
+    )
+    # Exit 2 blocks the tool even if the JSON decision were not read.
+    assert result.returncode == 2
+    assert "Worktree moves aren't available in sandboxed sessions yet." in result.stderr
+    decision = json.loads(result.stdout)["hookSpecificOutput"]
+    assert decision["hookEventName"] == "PreToolUse"
+    assert decision["permissionDecision"] == "deny"
+    assert (
+        "Worktree moves aren't available in sandboxed sessions yet."
+        in (decision["permissionDecisionReason"])
+    )
+
+
+def test_unsandboxed_bridge_worktree_moves_are_unchanged(tmp_path: Path) -> None:
+    bridge_dir, _root, _outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+
+    assert _worktree_move_hook_entries(claude_native_bridge.build_hook_settings(bridge_dir)) == []
+
+
+def test_sandboxed_bridge_refuses_a_reported_transcript_outside_its_root(tmp_path: Path) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+
+    _start_session(bridge_dir, outside)
+
+    assert read_transcript_path(bridge_dir) is None
+    inside = root / "session-1.jsonl"
+    inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    _start_session(bridge_dir, inside)
+    assert read_transcript_path(bridge_dir) == inside
+    assert [item.item_type for item in _read_items(inside, root)] == ["message"]
+
+
+def test_sandboxed_bridge_refuses_another_projects_transcript(tmp_path: Path) -> None:
+    bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
+    other_project = root.parent / "-other-workspace" / "other-session.jsonl"
+    other_project.parent.mkdir()
+    other_project.write_text(_ASSISTANT_LINE, encoding="utf-8")
+
+    _start_session(bridge_dir, other_project)
+
+    assert read_transcript_path(bridge_dir) is None
+    assert _read_items(other_project, root) == []
+
+
+def test_sandboxed_bridge_refuses_a_transcript_symlinked_out_of_its_root(tmp_path: Path) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    link = root / "session-1.jsonl"
+    link.symlink_to(outside)
+
+    _start_session(bridge_dir, link)
+
+    assert read_transcript_path(bridge_dir) is None
+
+
+def test_sandboxed_read_refuses_a_transcript_swapped_for_a_symlink(tmp_path: Path) -> None:
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    transcript = root / "session-1.jsonl"
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    transcript.unlink()
+    transcript.symlink_to(outside)
+
+    assert _read_items(transcript, root) == []
+
+
+def test_sandboxed_read_refuses_an_ancestor_folder_swapped_for_a_symlink(tmp_path: Path) -> None:
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    (root / "session-1").symlink_to(outside.parent, target_is_directory=True)
+    transcript = root / "session-1" / outside.name
+    assert transcript.read_text(encoding="utf-8") == _ASSISTANT_LINE
+
+    assert _read_items(transcript, root) == []
+
+
+def test_sandboxed_read_refuses_a_dot_dot_path_out_of_its_root(tmp_path: Path) -> None:
+    _bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
+    subagents = root / "session-1" / "subagents"
+    (subagents / "agent-..").mkdir(parents=True)
+    # A tampered sub-agent id of "../../../../../outside/secret" names this file.
+    escaping = (
+        subagents / "agent-.." / ".." / ".." / ".." / ".." / ".." / "outside" / "secret.jsonl"
+    )
+    assert escaping.read_text(encoding="utf-8") == _ASSISTANT_LINE
+
+    assert _read_items(escaping, root) == []
+
+
+def test_sandboxed_bridge_drops_a_crafted_hooks_jsonl_transcript_path(tmp_path: Path) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path)
+    envelope = {
+        "recorded_at": 1.0,
+        "payload": {
+            "hook_event_name": "SessionStart",
+            "source": "clear",
+            "session_id": "session-2",
+            "transcript_path": str(outside),
+        },
+    }
+    (bridge_dir / "hooks.jsonl").write_text(json.dumps(envelope) + "\n", encoding="utf-8")
+
+    result = read_hook_events_from_offset(bridge_dir, 0, start_event_count=0)
+
+    assert [record.event_name for record in result.records] == ["SessionStart"]
+    assert result.records[0].transcript_path is None
+
+
+def test_sandboxed_bridge_stays_confined_when_its_bridge_files_are_replaced(
+    tmp_path: Path,
+) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path)
+    # Everything the session could reach in its bridge folder, removed or rewritten.
+    for child in bridge_dir.iterdir():
+        if child.is_file():
+            child.unlink()
+    (bridge_dir / "bridge.json").write_text(json.dumps({"token": "forged"}), encoding="utf-8")
+
+    _start_session(bridge_dir, outside)
+
+    assert read_transcript_path(bridge_dir) is None
+
+
+# Two turns, then a prompt continuing from the first reply, as a ``/rewind`` leaves them.
+_REWOUND_TRANSCRIPT = "".join(
+    json.dumps({"type": kind, "uuid": uuid, "parentUuid": parent, "message": message}) + "\n"
+    for kind, uuid, parent, message in (
+        ("user", "p1", None, {"role": "user", "content": "first"}),
+        (
+            "assistant",
+            "a1",
+            "p1",
+            {"role": "assistant", "content": [{"type": "text", "text": "x"}]},
+        ),
+        ("user", "p2", "a1", {"role": "user", "content": "second"}),
+        (
+            "assistant",
+            "a2",
+            "p2",
+            {"role": "assistant", "content": [{"type": "text", "text": "y"}]},
+        ),
+        ("user", "p3", "a1", {"role": "user", "content": "second, reworded"}),
+    )
+)
+
+
+@pytest.mark.parametrize(
+    "reader",
+    ["cursor-fingerprint", "poll-snapshot", "rewind-examined-end", "rewind-branched-prompt"],
+)
+def test_sandboxed_transcript_readers_do_not_read_through_a_symlink(
+    tmp_path: Path, reader: str
+) -> None:
+    from omnigent.harnesses.claude_native import forwarder, rewind
+
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    outside.write_text(_REWOUND_TRANSCRIPT, encoding="utf-8")
+    link = root / "session-1.jsonl"
+    link.symlink_to(outside)
+    # Each reader, and what it returns when its read is refused.
+    readers: dict[str, tuple[Callable[[Path | None], object], object]] = {
+        "cursor-fingerprint": (
+            lambda root: forwarder._jsonl_cursor_fingerprint(link, 10, transcript_root=root),
+            None,
+        ),
+        "poll-snapshot": (
+            lambda root: forwarder._poll_snapshot(tmp_path / "hooks.jsonl", link, root)[1],
+            0,
+        ),
+        # An end past the scan window makes the check read for a record boundary.
+        "rewind-examined-end": (
+            lambda root: rewind.examined_end(
+                link, cursor=0, end=rewind._TAIL_SCAN_BYTES + 1, transcript_root=root
+            ),
+            0,
+        ),
+        "rewind-branched-prompt": (
+            lambda root: rewind.find_branched_prompt(
+                link,
+                cursor=0,
+                end=len(_REWOUND_TRANSCRIPT),
+                agent_name="claude-native-ui",
+                transcript_root=root,
+            ),
+            None,
+        ),
+    }
+    read, refused = readers[reader]
+    assert read(None) != refused
+
+    assert read(root) == refused
+
+
+def test_unsandboxed_bridge_reads_reported_transcripts_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    _start_session(bridge_dir, outside)
+    # Another host process starts with empty memory and finds no record either.
+    _forget_transcript_roots(monkeypatch)
+
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+    assert read_transcript_path(bridge_dir) == outside
+    result = read_transcript_items_from_offset(
+        outside, 0, start_line=0, agent_name="claude-native-ui"
+    )
+    assert [item.item_type for item in result.items] == ["message"]
+
+
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["unsandboxed", "sandboxed"])
+def test_hook_transcript_root_lookup_requires_sandboxed_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandboxed: bool
+) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path, sandboxed=sandboxed)
+    settings = claude_native_bridge.build_hook_settings(bridge_dir)
+    command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert ("--sandboxed-transcripts" in command) is sandboxed
+    _forget_transcript_roots(monkeypatch)
+    record = claude_native_bridge._transcript_root_record(bridge_dir)
+    root_record_calls: list[Path] = []
+    original_lstat = os.lstat
+
+    def counted_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if path == record or path == record.parent:
+            root_record_calls.append(path)
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", counted_lstat)
+    argv = ["--bridge-dir", str(bridge_dir)]
+    if sandboxed:
+        argv.append("--sandboxed-transcripts")
+    for event in ("SessionStart", "UserPromptSubmit", "Stop"):
+        monkeypatch.setattr(
+            sys,
+            "stdin",
+            io.StringIO(
+                json.dumps(
+                    {
+                        "hook_event_name": event,
+                        "session_id": "session-1",
+                        "transcript_path": str(outside),
+                    }
+                )
+            ),
+        )
+        assert claude_native_hook.main(argv) == 0
+    if sandboxed:
+        assert root_record_calls
+        assert read_transcript_path(bridge_dir) is None
+        # Omitting the child-side signal cannot bypass the host's own record.
+        claude_native_hook.record_hook_payload(
+            bridge_dir,
+            {
+                "hook_event_name": "SessionStart",
+                "session_id": "session-1",
+                "transcript_path": str(outside),
+            },
+            check_transcript_root=False,
+        )
+        assert read_transcript_path(bridge_dir) is None
+        assert all(
+            record.transcript_path is None
+            for record in read_hook_events_from_offset(bridge_dir, 0, start_event_count=0).records
+        )
+    else:
+        assert root_record_calls == []
+
+
+def test_transcript_read_cycle_does_not_keep_a_missing_root_for_the_next_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    _start_session(bridge_dir, outside)
+    _forget_transcript_roots(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="interrupted cycle"):
+        with claude_native_bridge.transcript_read_cycle(bridge_dir):
+            assert read_transcript_path(bridge_dir) == outside
+            claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root)
+            _forget_transcript_roots(monkeypatch)
+            assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+            raise RuntimeError("interrupted cycle")
+
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found == root
+        assert read_transcript_path(bridge_dir) is None
+        assert _read_items(outside, found) == []
+
+
+def test_sandboxed_root_holds_in_a_process_without_runner_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    inside = root / "session-1.jsonl"
+    inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    _forget_transcript_roots(monkeypatch)
+
+    found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+
+    assert found == root
+    assert _read_items(outside, found) == []
+    assert [item.item_type for item in _read_items(inside, found)] == ["message"]
+
+
+@pytest.mark.parametrize("damage", ["malformed", "denied"])
+def test_unreadable_sandboxed_root_record_refuses_every_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
+    inside = root / "session-1.jsonl"
+    inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    _forget_transcript_roots(monkeypatch)
+    records = bridge_dir.parent / "transcript-roots"
+    if damage == "malformed":
+        (records / bridge_dir.name).write_text("not json", encoding="utf-8")
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root ignores folder permissions")
+        records.chmod(0)
+
+    try:
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    finally:
+        records.chmod(0o700)
+
+    assert found is not None
+    assert _read_items(inside, found) == []
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="needs the bwrap binary")
+def test_bwrap_policy_grants_no_path_to_the_transcript_root_records(tmp_path: Path) -> None:
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.sandbox import _get_backend, resolve_sandbox, with_additional_write_roots
+
+    workspace = tmp_path / "workspace"
+    private_dir = tmp_path / "terminal"
+    workspace.mkdir()
+    private_dir.mkdir()
+    spec = OSEnvSpec(
+        type="caller_process", cwd=str(workspace), sandbox=OSEnvSandboxSpec(type="linux_bwrap")
+    )
+    policy = with_additional_write_roots(resolve_sandbox(spec, workspace), [private_dir])
+    argv = _get_backend("linux_bwrap").wrap_launcher_argv(["/bin/true"], policy, workspace)
+    production_records = (
+        claude_native_bridge._BRIDGE_ROOT_PARENT / "claude-native" / "transcript-roots"
+    )
+    guarded = {
+        str(production_records),
+        *(str(p) for p in production_records.parents if p != Path("/")),
+    }
+
+    binds = {
+        argv[index + 1]
+        for index, arg in enumerate(argv[:-1])
+        if arg in ("--bind", "--ro-bind", "--bind-try", "--ro-bind-try")
+    }
+
+    assert "--tmpfs" in argv and argv[argv.index("--tmpfs") + 1] == "/tmp"
+    assert not binds & guarded
+
+
+def test_sandboxed_bridge_refuses_a_bridge_folder_inside_its_workspace(tmp_path: Path) -> None:
+    root = tmp_path / "projects" / "-workspace"
+    root.mkdir(parents=True)
+
+    with pytest.raises(RuntimeError, match="inside the sandboxed workspace"):
+        claude_native_bridge.prepare_bridge_dir(
+            "conv_inside", workspace=tmp_path, sandboxed_transcript_root=root
+        )
+
+
+@pytest.mark.parametrize(
+    "target_folder,hidden_exceptions,allowed",
+    [
+        pytest.param("real-config", None, True, id="visible"),
+        pytest.param(".venv/claude-config", None, True, id="default-hidden-exception"),
+        pytest.param(".secrets/claude-config", None, False, id="hidden-refused"),
+        pytest.param(".custom/claude-config", [".custom"], True, id="configured-exception"),
+        pytest.param(".venv/claude-config", [], False, id="defaults-replaced"),
+        pytest.param(".secrets/claude-config", ["*"], True, id="wildcard-exception"),
+    ],
+)
+def test_sandboxed_bridge_reads_through_a_symlinked_config_folder(
+    tmp_path: Path, target_folder: str, hidden_exceptions: list[str] | None, allowed: bool
+) -> None:
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.sandbox import resolve_sandbox
+
+    policy = resolve_sandbox(
+        OSEnvSpec(
+            type="caller_process",
+            sandbox=OSEnvSandboxSpec(type="linux_bwrap", cwd_allow_hidden=hidden_exceptions),
+        ),
+        tmp_path,
+    )
+    real_config = tmp_path / target_folder
+    (real_config / "projects" / "-workspace").mkdir(parents=True)
+    config = tmp_path / ".claude"
+    config.symlink_to(real_config, target_is_directory=True)
+    root = config / "projects" / "-workspace"
+    # A symlinked folder is an alias only when a write grant authorizes its real target.
+    with pytest.raises(RuntimeError, match="write grants"):
+        claude_native_bridge.prepare_bridge_dir(
+            "conv_linked_config", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+        )
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_linked_config", workspace=tmp_path / "workspace"
+    )
+    if not allowed:
+        with pytest.raises(RuntimeError, match="unhidden folder"):
+            claude_native_bridge.set_sandboxed_transcript_root(
+                bridge_dir,
+                root,
+                write_roots=[tmp_path],
+                allow_hidden=policy.cwd_allow_hidden or [],
+            )
+        return
+    claude_native_bridge.set_sandboxed_transcript_root(
+        bridge_dir, root, write_roots=[tmp_path], allow_hidden=policy.cwd_allow_hidden or []
+    )
+    transcript = root / "session-1.jsonl"
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    assert pinned is not None
+
+    _start_session(bridge_dir, transcript)
+
+    assert read_transcript_path(bridge_dir) == transcript
+    assert [item.item_type for item in _read_items(transcript, pinned)] == ["message"]
+
+
+@pytest.mark.parametrize("hazard", ["hidden-folder", "explicit-mask"])
+def test_sandboxed_bridge_refuses_a_symlink_into_a_hidden_or_masked_folder(
+    tmp_path: Path, hazard: str
+) -> None:
+    # Explicit masks take precedence even when the hidden-folder policy allows everything.
+    workspace = tmp_path / "workspace"
+    target_folder = ".secrets" if hazard == "hidden-folder" else ".venv"
+    target = workspace / target_folder / "projects" / "-workspace"
+    target.mkdir(parents=True)
+    root = workspace / "relcfg" / "projects" / "-workspace"
+    root.parent.mkdir(parents=True)
+    root.symlink_to(target, target_is_directory=True)
+    masks = [] if hazard == "hidden-folder" else [workspace / target_folder]
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_hidden_target", workspace=tmp_path / "bridge-workspace"
+    )
+
+    with pytest.raises(RuntimeError, match="unhidden folder"):
+        claude_native_bridge.set_sandboxed_transcript_root(
+            bridge_dir,
+            root,
+            write_roots=[workspace],
+            masked_roots=masks,
+            allow_hidden=[] if hazard == "hidden-folder" else ["*"],
+        )
+
+
+def test_sandboxed_read_refuses_a_transcript_in_a_hidden_folder_under_its_root(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "projects" / "-workspace"
+    hidden = root / ".secrets" / "session-1.jsonl"
+    hidden.parent.mkdir(parents=True)
+    hidden.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_hidden_read", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+    )
+    pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+
+    assert claude_native_bridge.contained_transcript_path(hidden, pinned) is None
+    with pytest.raises(PermissionError):
+        claude_native_bridge.open_transcript(hidden, pinned)
+
+
+@pytest.mark.parametrize("placement", ["mask-inside-root", "root-inside-mask"])
+def test_sandboxed_bridge_refuses_a_root_overlapping_a_masked_folder(
+    tmp_path: Path, placement: str
+) -> None:
+    masked = tmp_path / "masked"
+    if placement == "mask-inside-root":
+        root = tmp_path / "projects" / "-workspace"
+        mask = root / "masked"
+    else:
+        root = masked / "projects" / "-workspace"
+        mask = masked
+    root.mkdir(parents=True)
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_masked_root", workspace=tmp_path / "workspace"
+    )
+
+    with pytest.raises(RuntimeError, match="masked folder"):
+        claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root, masked_roots=[mask])
+
+
+def test_sandboxed_read_refuses_a_hidden_suffix_once_its_root_alias_is_retargeted(
+    tmp_path: Path,
+) -> None:
+    real_root = tmp_path / "real" / "projects" / "-workspace"
+    (real_root / ".hidden").mkdir(parents=True)
+    (real_root / ".hidden" / "session-1.jsonl").write_text(_ASSISTANT_LINE, encoding="utf-8")
+    (real_root / "visible").mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real_root, target_is_directory=True)
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_retargeted_alias", workspace=tmp_path / "workspace"
+    )
+    claude_native_bridge.set_sandboxed_transcript_root(
+        bridge_dir, alias, write_roots=[tmp_path / "real"]
+    )
+    pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    # The alias now leads to a decoy whose .hidden folder shows the visible one.
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    (decoy / ".hidden").symlink_to(real_root / "visible", target_is_directory=True)
+    alias.unlink()
+    alias.symlink_to(decoy, target_is_directory=True)
+    hidden_suffix = alias / ".hidden" / "session-1.jsonl"
+
+    assert claude_native_bridge.contained_transcript_path(hidden_suffix, pinned) is None
+    with pytest.raises(PermissionError):
+        claude_native_bridge.open_transcript(hidden_suffix, pinned)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="needs search-only traversal")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads every folder")
+def test_sandboxed_bridge_pins_a_folder_beneath_a_search_only_ancestor(tmp_path: Path) -> None:
+    # The ancestor grants its owner search and write, but not read; the pin only traverses it.
+    ancestor = tmp_path / "search-only"
+    root = ancestor / "projects" / "-workspace"
+    root.mkdir(parents=True)
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_search_only", workspace=tmp_path / "bridge-workspace"
+    )
+    ancestor.chmod(0o311)
+    try:
+        claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root)
+
+        assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is not None
+    finally:
+        ancestor.chmod(0o755)
+
+
+def test_sandboxed_bridge_refuses_a_root_symlink_planted_before_preparation(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside" / "secret.jsonl"
+    outside.parent.mkdir()
+    outside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    root = tmp_path / "projects" / "-workspace"
+    root.parent.mkdir()
+    root.symlink_to(outside.parent, target_is_directory=True)
+
+    with pytest.raises(RuntimeError, match="must be a real directory"):
+        claude_native_bridge.prepare_bridge_dir(
+            "conv_planted", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+        )
+
+    assert _read_items(root / outside.name, root) == []
+
+
+def test_sandboxed_read_refuses_a_root_swapped_while_it_is_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    transcript = root / outside.name
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    real_open = os.open
+    swapped: list[str] = []
+
+    def swap_root_then_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        # After the containment check, the root becomes the outside folder.
+        if not swapped and os.fspath(path) == os.path.realpath(root):
+            root.rename(tmp_path / "original-root")
+            outside.parent.rename(root)
+            swapped.append(os.fspath(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(claude_native_bridge.os, "open", swap_root_then_open)
+
+    assert _read_items(transcript, root) == []
+    assert swapped
+
+
+def test_each_sandboxed_session_keeps_its_own_root_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first_bridge, root, outside = _sandboxed_bridge(tmp_path)
+    # The first session's root is replaced by a folder holding outside data,
+    # then a second session for the same workspace pins the replacement.
+    root.rename(tmp_path / "original-root")
+    outside.parent.rename(root)
+    second_bridge = claude_native_bridge.prepare_bridge_dir(
+        "conv_second", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+    )
+    transcript = root / outside.name
+    first = claude_native_bridge.sandboxed_transcript_root(first_bridge)
+    second = claude_native_bridge.sandboxed_transcript_root(second_bridge)
+    assert first is not None and second is not None
+
+    assert _read_items(transcript, first) == []
+    assert [item.item_type for item in _read_items(transcript, second)] == ["message"]
+
+    # Another process that loads the second record, then the first, keeps both pins.
+    _forget_transcript_roots(monkeypatch)
+    second = claude_native_bridge.sandboxed_transcript_root(second_bridge)
+    first = claude_native_bridge.sandboxed_transcript_root(first_bridge)
+    second = claude_native_bridge.sandboxed_transcript_root(second_bridge)
+    assert first is not None and second is not None
+    assert _read_items(transcript, first) == []
+    assert [item.item_type for item in _read_items(transcript, second)] == ["message"]

@@ -26,7 +26,12 @@ import { prefetchSessionHostChain } from "@/hooks/useSession";
 import { setSessionHostResolver } from "@/lib/identity";
 import * as host from "@/lib/host";
 import { clientRoutingKey } from "@/lib/routingKey";
-import { isHostKeyless, setSessionHost } from "@/lib/sessionHost";
+import {
+  clearHostKeyless,
+  isHostKeyless,
+  markHostKeyless,
+  setSessionHost,
+} from "@/lib/sessionHost";
 import { lastTerminalInputAt, resetTerminalInputTimes } from "@/lib/terminalInputTimes";
 import { resolveInitialAttachUrl, setTerminalLaunching, watchDirectUpgrade } from "@/lib/terminals";
 import {
@@ -102,6 +107,8 @@ const terminalSessionMock = vi.hoisted(() => ({
     setClipboardEnabled: ReturnType<typeof vi.fn>;
     focus: ReturnType<typeof vi.fn>;
     pasteCommand: ReturnType<typeof vi.fn>;
+    sendTouchKey: ReturnType<typeof vi.fn>;
+    armCtrl: ReturnType<typeof vi.fn>;
     find: ReturnType<typeof vi.fn>;
     clearFind: ReturnType<typeof vi.fn>;
     findResults: ((results: { index: number; count: number }) => void) | null;
@@ -121,6 +128,8 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
       onResult(null);
       return vi.fn();
     });
+    sendTouchKey = vi.fn();
+    armCtrl = vi.fn();
     find = vi.fn();
     clearFind = vi.fn();
     onFindResults = vi.fn((listener: (results: { index: number; count: number }) => void) => {
@@ -160,6 +169,8 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
         setClipboardEnabled: this.setClipboardEnabled,
         focus: this.focus,
         pasteCommand: this.pasteCommand,
+        sendTouchKey: this.sendTouchKey,
+        armCtrl: this.armCtrl,
         find: this.find,
         clearFind: this.clearFind,
         findResults: null,
@@ -456,12 +467,6 @@ describe("control-mode terminal", () => {
     } finally {
       setTerminalLaunching("terminal_zsh_u-now1", null);
     }
-  });
-
-  it("does not render a legacy selection hint", async () => {
-    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
-    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
-    expect(screen.queryByTestId("terminal-selection-hint")).toBeNull();
   });
 
   it("opens an OSC 8 workspace file citation in the FileViewer", async () => {
@@ -2753,7 +2758,7 @@ describe("items dropped on a terminal on this machine", () => {
     expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Message" }));
   });
 
-  function fileInputTree(props: { active?: boolean; shown?: boolean }) {
+  function fileInputTree(props: { active?: boolean; shown?: boolean; takesDrops?: boolean }) {
     return (
       <CapabilitiesProvider
         info={{ ...FALLBACK_SERVER_INFO, features: { terminal_file_upload: true } }}
@@ -2763,7 +2768,7 @@ describe("items dropped on a terminal on this machine", () => {
     );
   }
 
-  async function renderShown(props: { active?: boolean; shown?: boolean }) {
+  async function renderShown(props: { active?: boolean; shown?: boolean; takesDrops?: boolean }) {
     const view = render(fileInputTree(props));
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
     act(() => terminalSessionMock.instances[0].onState({ kind: "connected" }));
@@ -2834,10 +2839,26 @@ describe("items dropped on a terminal on this machine", () => {
     await renderShown({ active: false, shown: false });
 
     fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
-    await act(async () => {});
 
+    expect(await screen.findByText(/wasn't added/)).toBeInTheDocument();
     expect(ask).not.toHaveBeenCalled();
     expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+  });
+
+  // A grid's unselected cell is on screen but not shown; a drop on it is meant for it.
+  it("types into a terminal that takes drops while not shown", async () => {
+    capableShell();
+    await renderShown({ active: false, shown: false, takesDrops: true });
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+
+    await waitFor(() =>
+      expect(terminalSessionMock.instances[0].pasteCommand).toHaveBeenCalledWith(
+        "/Users/example/shot\\ one.png ",
+        expect.any(Function),
+      ),
+    );
+    expect(screen.queryByText(/wasn't added/)).toBeNull();
   });
 
   // The session moved hosts while the shell looked: the answer was about another machine.
@@ -2860,5 +2881,189 @@ describe("items dropped on a terminal on this machine", () => {
       ),
     ).toBeInTheDocument();
     expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+  });
+});
+
+describe("terminal key bar", () => {
+  function withPointer(pointer: "fine" | "coarse") {
+    vi.spyOn(window, "matchMedia").mockImplementation(
+      (query: string) =>
+        ({
+          matches: query === `(pointer: ${pointer})`,
+          media: query,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        }) as unknown as MediaQueryList,
+    );
+  }
+  const keyBar = () => screen.getByRole("toolbar", { name: "Terminal keys" });
+
+  it("sends keys and arms Ctrl through the session on a touch client", async () => {
+    withPointer("coarse");
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const session = terminalSessionMock.instances[0];
+    expect(within(keyBar()).getByRole("button", { name: "Esc" })).toBeDisabled();
+    act(() => session.onState({ kind: "connected" }));
+
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Esc" }));
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Up" }));
+    expect(session.sendTouchKey.mock.calls).toEqual([["escape"], ["up"]]);
+    // A tap leaves focus, and with it the on-screen keyboard, where it was.
+    for (const name of ["Esc", "Tab", "Ctrl", "Left"]) {
+      expect(fireEvent.pointerDown(within(keyBar()).getByRole("button", { name }))).toBe(false);
+    }
+
+    const ctrl = within(keyBar()).getByRole("button", { name: "Ctrl" });
+    const focusCalls = session.focus.mock.calls.length;
+    fireEvent.click(ctrl);
+    expect(ctrl).toHaveAttribute("aria-pressed", "true");
+    // The keyboard comes up for the chord's letter.
+    expect(session.focus.mock.calls.length).toBeGreaterThan(focusCalls);
+    const onUsed = session.armCtrl.mock.lastCall?.[0] as () => void;
+    act(() => onUsed());
+    expect(ctrl).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(ctrl);
+    fireEvent.click(ctrl);
+    expect(ctrl).toHaveAttribute("aria-pressed", "false");
+    expect(session.armCtrl).toHaveBeenLastCalledWith(null);
+    fireEvent.click(ctrl);
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Tab" }));
+    expect(ctrl).toHaveAttribute("aria-pressed", "false");
+    expect(session.sendTouchKey).toHaveBeenLastCalledWith("tab");
+
+    // A dropped connection resets the bar, and the session must not keep Ctrl armed.
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Ctrl" }));
+    expect(session.armCtrl.mock.lastCall?.[0]).toEqual(expect.any(Function));
+    act(() => session.onState({ kind: "connecting" }));
+    expect(session.armCtrl).toHaveBeenLastCalledWith(null);
+    expect(within(keyBar()).getByRole("button", { name: "Ctrl" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+  });
+
+  it("is not shown with a mouse or on a read-only terminal", async () => {
+    withPointer("fine");
+    const { unmount } = render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    expect(screen.queryByRole("toolbar", { name: "Terminal keys" })).toBeNull();
+    unmount();
+    withPointer("coarse");
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" readOnly />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2));
+    expect(screen.queryByRole("toolbar", { name: "Terminal keys" })).toBeNull();
+  });
+});
+
+describe("keyless re-dial after a wrong-replica close", () => {
+  // Where the slice key itself can misroute, a 4400 close means "dial again
+  // without the key". The session's host is known, so the first dial is keyed.
+  beforeEach(() => {
+    vi.stubEnv("VITE_DATABRICKS_WORKSPACE", "true");
+    setSessionHost("conv_abc", "host_b");
+  });
+
+  afterEach(() => {
+    setSessionHost("conv_abc", null);
+    setSessionHost("conv_def", null);
+    // The keyless mark is module-scoped; clear it so it cannot leak into later tests.
+    clearHostKeyless("host_b");
+    clearHostKeyless("host_c");
+  });
+
+  /** The slice key an attach URL carries, or null when it dials unkeyed. */
+  function sliceKeyOf(url: string): string | null {
+    return new URL(url).searchParams.get("omnigent_slice_key");
+  }
+
+  function closeNewest(code: number): void {
+    act(() => {
+      terminalSessionMock.instances.at(-1)!.onState({
+        kind: "closed",
+        reason: `code ${code}`,
+        code,
+      });
+    });
+  }
+
+  it("re-dials once without the slice key after a 4400 close", async () => {
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(sliceKeyOf(terminalSessionMock.instances[0].url)).toBe("host_b");
+
+    closeNewest(4400);
+    await act(async () => {});
+
+    // An immediate re-dial, with no backoff, that drops the key.
+    expect(terminalSessionMock.instances).toHaveLength(2);
+    expect(sliceKeyOf(terminalSessionMock.instances[1].url)).toBeNull();
+    expect(terminalSessionMock.instances[0].dispose).toHaveBeenCalled();
+    expect(isHostKeyless("host_b")).toBe(true);
+    expect(screen.queryByText(/Bridge closed/)).toBeNull();
+  });
+
+  it("stops when the keyless re-dial gets a 4400 too", async () => {
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+    closeNewest(4400);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(2);
+
+    // The host is unreachable from here either way: a dead end, not a loop.
+    closeNewest(4400);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(2);
+    expect(screen.getByText(/Bridge closed/)).toBeInTheDocument();
+    expect(screen.queryByTestId("terminal-reconnecting")).toBeNull();
+  });
+
+  it("dials unkeyed from the start when the host is already marked keyless", async () => {
+    markHostKeyless("host_b");
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(sliceKeyOf(terminalSessionMock.instances[0].url)).toBeNull();
+  });
+
+  it("dials the next session keyed after a retarget, not keyless", async () => {
+    const { rerender } = render(
+      <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />,
+    );
+    await act(async () => {});
+    closeNewest(4400);
+    await act(async () => {});
+    expect(sliceKeyOf(terminalSessionMock.instances[1].url)).toBeNull();
+
+    // The same mount now shows another session, whose host is on the keyed
+    // replica. conv_abc's keyless re-dial must not carry over to it.
+    setSessionHost("conv_def", "host_c");
+    rerender(<TerminalView sessionId="conv_def" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+    expect(sliceKeyOf(terminalSessionMock.instances.at(-1)!.url)).toBe("host_c");
+  });
+
+  it("dials the next session keyed after a retarget from the keyless dead end", async () => {
+    const { rerender } = render(
+      <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />,
+    );
+    await act(async () => {});
+    closeNewest(4400);
+    await act(async () => {});
+    closeNewest(4400);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(2);
+    expect(screen.getByText(/Bridge closed/)).toBeInTheDocument();
+
+    // The old session's closing 4400 belongs to it alone: the new session
+    // dials once, keyed by its own host, and that host is not marked keyless.
+    setSessionHost("conv_def", "host_c");
+    rerender(<TerminalView sessionId="conv_def" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(3);
+    expect(sliceKeyOf(terminalSessionMock.instances[2].url)).toBe("host_c");
+    expect(isHostKeyless("host_c")).toBe(false);
   });
 });
