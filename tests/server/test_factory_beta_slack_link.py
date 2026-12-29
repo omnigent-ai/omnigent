@@ -33,7 +33,7 @@ from omnigent.factory.beta.connection_rules import (
 from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
 from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE, BetaClaimTakenError
-from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
+from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget, first_line_text
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.slack_trigger import ManagerPlacement
@@ -1655,7 +1655,8 @@ async def test_a_rule_watchers_fire_is_judged_against_its_rule(
 async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -> None:
     """Start and both Repairs read the live check the fire reads before writing anything: a
     Jira rule's are refused and Resume leaves its watcher paused, while a GitHub rule's
-    sandbox Repair replaces its watcher from the rule."""
+    sandbox Repair replaces its watcher from the rule and reads or saves no Slack record."""
+    from omnigent.entities import MessageData, NewConversationItem
     from omnigent.factory.beta.slack_manager import (
         ensure_manager,
         repair_sandbox_manager,
@@ -1692,6 +1693,23 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
     interrupted: list[str] = []
     github = saved_rule("github", "example/widgets")
     first = ensure_manager(factory, record, github, agent, placement=sandbox)
+    # Its run ended with a reply in the rule's format, which has no Slack threads.
+    session = factory.conversation_store.create_conversation()
+    tasks.update(first["manager_task_id"], session_id=session.id)
+    line = first_line_text(
+        PROVIDERS["github"],
+        "example/widgets",
+        "1",
+        "issue_opened",
+        "https://github.com/example/widgets/issues/1",
+    )
+    text = f"Forwarded {line}\n\nCHECKED_THROUGH: 2026-01-01T00:00:00Z\nAccepted: {line}"
+    reply = MessageData(
+        role="assistant", agent="manager", content=[{"type": "output_text", "text": text}]
+    )
+    factory.conversation_store.append(
+        session.id, [NewConversationItem(type="message", response_id="t", data=reply)]
+    )
     repaired = await asyncio.to_thread(
         repair_sandbox_manager,
         factory,
@@ -1704,6 +1722,7 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
     built = watcher_configuration(github, repaired)
     assert built is not None and repaired["manager_task_id"] != first["manager_task_id"]
     assert tasks.get(repaired["manager_task_id"]).prompt == built[1]["prompt"]
+    assert not {"slack_recovery", "slack_checked_through", "manager_residual"} & repaired.keys()
 
     jira = saved_rule("jira", "EXAMPLE")
     key = (project, "connection_rule", jira.connection_id)

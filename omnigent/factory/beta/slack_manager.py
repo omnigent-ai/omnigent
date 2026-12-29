@@ -1116,9 +1116,8 @@ def repair_sandbox_manager(
             built = watcher_configuration(target, payload)
             if built is None:
                 raise OmnigentError(unsupported_watcher(provider), code=ErrorCode.CONFLICT)
-            # The recovery record keeps the channel or source the watcher is built for.
-            scope = watcher_scope(built[1]["prompt"])
-            assert scope is not None
+            # Only Slack's watcher keeps a recovery record, for the channel it is built for.
+            scope = watcher_scope(built[1]["prompt"]) if target.kind == "slack_binding" else None
             cleanup_pending_manager(factory, target, payload, actor=project.user_id)
             operation = payload["manager_operation"]
             task_id: str | None = payload.get("manager_task_id")
@@ -1149,21 +1148,22 @@ def repair_sandbox_manager(
                 recovery = _settle_and_read(
                     factory, tasks, task, payload, interrupt, recovery, scope
                 )
-            elif recovery is None:
+            elif recovery is None and scope is not None:
                 recovery = fallback_record(
                     scope, payload.get(CHECKPOINT_FIELD), payload.get("linked_at")
                 )
-            changes: dict[str, Any] = {RECOVERY_FIELD: {**recovery, "task_id": task_id}}
-            if recovery.get("complete") and recovery.get("checked_through"):
-                changes[CHECKPOINT_FIELD] = recovery["checked_through"]
-            if not factory.beta.update_claim_metadata(
-                *key,
-                changes,
-                claim_kind=claim,
-                expected_metadata={"manager_task_id": task_id, "manager_operation": operation},
-            ):
-                raise OmnigentError(changed, code=ErrorCode.CONFLICT)
-            payload.update(changes)
+            if recovery is not None:
+                changes: dict[str, Any] = {RECOVERY_FIELD: {**recovery, "task_id": task_id}}
+                if recovery.get("complete") and recovery.get("checked_through"):
+                    changes[CHECKPOINT_FIELD] = recovery["checked_through"]
+                if not factory.beta.update_claim_metadata(
+                    *key,
+                    changes,
+                    claim_kind=claim,
+                    expected_metadata={"manager_task_id": task_id, "manager_operation": operation},
+                ):
+                    raise OmnigentError(changed, code=ErrorCode.CONFLICT)
+                payload.update(changes)
             if task_id is not None:
                 retire_watcher(
                     factory,
@@ -1210,6 +1210,8 @@ def repair_sandbox_manager(
             _logger.warning(
                 "Could not apply %s %s's state", provider.name, target.connection_id, exc_info=True
             )
+    if recovery is None:
+        return found
     return {**found, "manager_residual": recovery_residual(recovery)}
 
 
@@ -1234,11 +1236,12 @@ def _settle_and_read(
     payload: dict[str, Any],
     interrupt: Callable[[str], None],
     record: dict[str, Any] | None,
-    scope: str,
-) -> dict[str, Any]:
+    scope: str | None,
+) -> dict[str, Any] | None:
     """Pause the watcher, let its check finish, then read its record before any deletion.
 
-    A refusal deletes nothing; Repair's last state sync then puts the watcher back.
+    Without a *scope* there is no record to read. A refusal deletes nothing; Repair's last
+    state sync then puts the watcher back.
     """
     target = watcher_target(task.prompt)
     assert target is not None
@@ -1253,8 +1256,8 @@ def _settled_record(
     payload: dict[str, Any],
     interrupt: Callable[[str], None],
     record: dict[str, Any] | None,
-    scope: str,
-) -> dict[str, Any]:
+    scope: str | None,
+) -> dict[str, Any] | None:
     from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
 
     conversations = factory.conversation_store
@@ -1296,6 +1299,8 @@ def _settled_record(
                     "The stuck check hasn't stopped yet; try Repair again in a minute",
                     code=ErrorCode.CONFLICT,
                 )
+    if scope is None:
+        return None
     stored = payload.get(CHECKPOINT_FIELD)
     # A saved record is newer than a watcher that never wrote its own, such as a replacement.
     fallback = (
