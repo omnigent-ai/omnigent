@@ -138,11 +138,17 @@ const sessionDefaults = {
 };
 
 /** The Rules page's other reads answer empty; settings writes are recorded or refused. */
-function serveSettings(refuseNextWrite: boolean, patchPaths?: string[]) {
+function serveSettings(
+  refuseNextWrite: boolean,
+  patchPaths?: string[],
+  read?: (url: URL) => unknown,
+) {
   const writes: unknown[] = [];
   let refuse = refuseNextWrite;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    const response = read?.(new URL(url, "http://localhost"));
+    if (response !== undefined) return Response.json(response);
     if (url.endsWith("/factory/settings") && init?.method === "PATCH") {
       const written = JSON.parse(String(init.body));
       patchPaths?.push(new URL(url, "http://localhost").pathname);
@@ -221,7 +227,7 @@ it.each([false, true])(
     );
     fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
     expect(screen.getAllByText(/not a Factory project, has no Lead/i)).toHaveLength(1);
-    fireEvent.pointerDown(screen.getByRole("combobox", { name: "Add a project" }), {
+    fireEvent.pointerDown(await screen.findByRole("combobox", { name: "Add a project" }), {
       button: 0,
       pointerType: "mouse",
     });
@@ -241,6 +247,45 @@ it.each([false, true])(
     );
   },
 );
+
+it("offers owned and every shared reader page, excludes this board and saves a shared id", async () => {
+  // Shared choices once disappeared because the owned-folder cache was the only list.
+  const reads: string[] = [];
+  const writes = serveSettings(false, undefined, (url) => {
+    if (url.pathname !== "/v1/factory/shared-projects") return;
+    reads.push(url.search);
+    if (!url.searchParams.has("after")) {
+      return { data: [{ id: "team", name: "First Team" }], next_cursor: "empty" };
+    }
+    if (url.searchParams.get("after") === "empty") return { data: [], next_cursor: "last" };
+    return { data: [{ id: "beta", name: "Beta Team" }], next_cursor: null };
+  });
+  const { client } = renderRules("rules_section=people", LEVEL_MANAGE, { board_readers: [] }, true);
+  client.setQueryData(
+    ["projects"],
+    [
+      { id: projectId, name: "Alpha Board", factory_enabled: true },
+      { id: "owned", name: "Gamma Board", factory_enabled: true },
+      { id: "plain", name: "Notes", factory_enabled: false },
+    ],
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
+  fireEvent.pointerDown(await screen.findByRole("combobox", { name: "Add a project" }), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  const options = await screen.findAllByRole("option");
+  expect(options.map((option) => option.textContent)).toEqual([
+    "Gamma Board",
+    "First Team (Shared)",
+    "Beta Team (Shared)",
+  ]);
+  for (const option of options) expect(option).not.toHaveAttribute("title");
+  fireEvent.click(screen.getByRole("option", { name: "Beta Team (Shared)" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save board readers" }));
+  await waitFor(() => expect(writes).toEqual([{ board_readers: ["beta"] }]));
+  expect(reads).toEqual(["?limit=200", "?after=empty&limit=200", "?after=last&limit=200"]);
+});
 
 it("drops the board reader draft when switching projects and saves only the new list", async () => {
   const paths: string[] = [];

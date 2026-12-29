@@ -1,9 +1,14 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { useProjects } from "@/hooks/useConversations";
-import { factoryKeys, setBoardReaders, writeErrorMessage } from "@/lib/factoryApi";
+import {
+  factoryKeys,
+  listAllSharedFactoryProjects,
+  setBoardReaders,
+  writeErrorMessage,
+} from "@/lib/factoryApi";
 import { FactoryAccessRow } from "./FactoryAccessRow";
 
 const MAX_BOARD_READERS = 20;
@@ -29,8 +34,20 @@ export function FactoryBoardReadersField({
   readers: string[];
 }) {
   const client = useQueryClient();
-  const { data: projects = [] } = useProjects({ enabled: false });
+  const { data: ownedProjects = [] } = useProjects({ enabled: false });
   const [draft, setDraft] = useState<{ original: string[]; ids: string[] } | null>(null);
+  const shared = useQuery({
+    queryKey: ["factory-board-reader-projects", "shared"],
+    queryFn: listAllSharedFactoryProjects,
+    enabled: draft !== null,
+    staleTime: 30_000,
+  });
+  const projects = [
+    ...ownedProjects.map((project) => ({ ...project, shared: false })),
+    ...(shared.isError ? [] : (shared.data ?? []))
+      .filter((project) => !ownedProjects.some((owned) => owned.id === project.id))
+      .map((project) => ({ ...project, factory_enabled: true, shared: true })),
+  ];
   const save = useMutation({
     mutationFn: (ids: string[]) => setBoardReaders(projectId, ids),
     onSuccess: async (settings) => {
@@ -79,11 +96,13 @@ export function FactoryBoardReadersField({
     ({ id, factory_enabled }) =>
       factory_enabled !== false && id && id !== projectId && !ids.includes(id),
   );
-  const pickerLabel = atLimit
-    ? "Remove a reader to add another"
-    : choices.length
-      ? "Add a project"
-      : "No more projects available";
+  const pickerLabel = shared.isPending
+    ? "Loading projects…"
+    : atLimit
+      ? "Remove a reader to add another"
+      : choices.length
+        ? "Add a project"
+        : "No more projects available";
   function edit(action: "add" | "remove", readerId: string) {
     save.reset();
     setDraft({ original, ids: editBoardReaders(ids, projectId, action, readerId) });
@@ -124,7 +143,9 @@ export function FactoryBoardReadersField({
       </ul>
       <Select
         value=""
-        disabled={save.isPending || atLimit || !choices.length}
+        disabled={
+          save.isPending || shared.isPending || shared.isError || atLimit || !choices.length
+        }
         onValueChange={(id) => edit("add", id)}
       >
         <SelectTrigger aria-label={pickerLabel} className="w-full">
@@ -132,12 +153,22 @@ export function FactoryBoardReadersField({
         </SelectTrigger>
         <SelectContent position="popper">
           {choices.map((project) => (
-            <SelectItem key={project.id} value={project.id!} title={project.name}>
-              <span className="block max-w-[min(24rem,70vw)] truncate">{project.name}</span>
+            <SelectItem key={project.id} value={project.id!}>
+              <span className="block max-w-[min(24rem,70vw)] break-words whitespace-normal">
+                {project.shared ? `${project.name} (Shared)` : project.name}
+              </span>
             </SelectItem>
           ))}
         </SelectContent>
       </Select>
+      {shared.isError && (
+        <p role="alert">
+          Could not load shared projects. {writeErrorMessage(shared.error)}{" "}
+          <Button size="sm" variant="outline" onClick={() => void shared.refetch()}>
+            Retry loading projects
+          </Button>
+        </p>
+      )}
       {changedElsewhere && (
         <p role="status">
           Board readers changed elsewhere. Cancel and reopen to see the latest list.

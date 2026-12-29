@@ -1506,6 +1506,23 @@ export function listSharedFactoryProjects(
   return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
 }
 
+/** All shared choices for a picker, including pages with no visible projects. */
+export async function listAllSharedFactoryProjects() {
+  const projects: Awaited<ReturnType<typeof listSharedFactoryProjects>>["data"] = [];
+  const cursors = new Set<string>();
+  let after: string | null = null;
+  for (;;) {
+    // Each request needs the preceding page's cursor.
+    // eslint-disable-next-line no-await-in-loop
+    const page = await listSharedFactoryProjects(after);
+    projects.push(...page.data);
+    if (page.next_cursor === null) return projects;
+    if (cursors.has(page.next_cursor)) throw new Error("Shared project paging did not advance");
+    cursors.add(page.next_cursor);
+    after = page.next_cursor;
+  }
+}
+
 /** The levels a Factory project is shared at, lowest first, as its share routes name them. */
 export const FACTORY_SHARE_LEVELS = ["viewer", "editor", "manager"] as const;
 export type FactoryShareLevel = (typeof FACTORY_SHARE_LEVELS)[number];
