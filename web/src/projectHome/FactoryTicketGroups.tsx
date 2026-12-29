@@ -2,14 +2,7 @@
 // from the server, so a lane shows even when none of its tickets is on a stage's first
 // page, and every cell pages on its own.
 
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type CSSProperties,
-  type ReactNode,
-} from "react";
+import { useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import {
   keepPreviousData,
   useInfiniteQuery,
