@@ -3004,19 +3004,22 @@ def test_a_moved_submodule_in_a_blobless_clone_is_told_apart_from_a_missing_blob
         registry.get_baseline("a.txt")
 
 
-def test_a_gitlink_check_that_times_out_keeps_the_missing_baseline_error(
+def test_a_baseline_listing_that_times_out_is_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Unknown is not "a submodule": the read still fails closed.
     repo = _modified_submodule_repo(tmp_path, monkeypatch)
+    timed_out: list[list[str]] = []
 
     def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
-        if argv[0] == "status":
+        if argv[0] == "ls-tree":
+            timed_out.append(argv)
             raise subprocess.TimeoutExpired(["git", *argv], timeout)
         return _proxy_git(argv, cwd, timeout)
 
     with pytest.raises(GitStatusUnavailable, match="could not read the HEAD baseline"):
         GitFilesystemRegistry(repo, repo, run_git=helper).get_baseline("sub")
+    assert len(timed_out) == 1
 
 
 def test_a_gitlink_beneath_the_path_is_not_a_gitlink_at_the_path(tmp_path: Path) -> None:
