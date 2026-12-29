@@ -937,12 +937,21 @@ async def test_claude_native_message_forwards_to_runner_without_persisting(
             id="active-turn",
         ),
         pytest.param({"status": "accepted", "detail": "Turn started."}, False, id="accepted"),
+        pytest.param(
+            {
+                "status": "duplicate",
+                "reason": PENDING_PROMPT_HOLD_REASON,
+                "accepted_delivery_attempt_id": "0" * 32,
+            },
+            None,
+            id="duplicate-of-earlier-attempt",
+        ),
     ],
 )
 async def test_claude_native_message_reports_runner_prompt_hold(
     client: httpx.AsyncClient,
     runner_reply: dict[str, str],
-    held_for_prompt: bool,
+    held_for_prompt: bool | None,
 ) -> None:
     """The message response says when the runner held the message behind an open prompt."""
     events_path = "/v1/sessions/64a784c3aa907d1774f44313546947c6/events"
@@ -960,6 +969,11 @@ async def test_claude_native_message_reports_runner_prompt_hold(
 
     assert resp.status_code == 202, resp.text
     body = resp.json()
+    if held_for_prompt is None:
+        # An earlier attempt owns the message, so this one leaves no receipt or hold.
+        assert "pending_id" not in body
+        assert "held_for_prompt" not in body
+        return
     assert body["pending_id"].startswith("pending_")
     if held_for_prompt:
         assert body["held_for_prompt"] is True
