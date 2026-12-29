@@ -657,6 +657,161 @@ describe("Custom session order", () => {
     expect(line).toHaveAttribute("style", `${edge}: 0px;`);
   };
 
+  it.each([
+    ["conv_c", "conv_e", -10, "top", ["conv_d", "conv_c", "conv_e"]],
+    ["conv_e", "conv_c", 10, "bottom", ["conv_c", "conv_e", "conv_d"]],
+  ] as const)("inserts %s on the pointed edge of %s", async (from, to, offsetY, edge, expected) => {
+    renderGrouping();
+    await dropOnto(from, to, {
+      expectTarget: false,
+      offsetY,
+      whileOver: () => expectLine(to, edge),
+    });
+    expect(rowOrder()).toEqual(expected);
+  });
+
+  const nestedFamily = { id: "family", representative_id: "head", pinned: false };
+  const nestedRows = ["head", "one", "two", "three", "end"].map((id, index) =>
+    conv(id, {
+      created_at: 10 - index,
+      updated_at: 10 - index,
+      family: id === "end" ? null : nestedFamily,
+    }),
+  );
+  const renderNested = (rows = nestedRows) => {
+    vi.mocked(useConversations).mockReturnValue(conversationPage(rows));
+    stubNestDropZoneRects();
+    return renderSidebar({
+      info: {
+        ...FALLBACK_SERVER_INFO,
+        features: { sidebar_grouping_ui: true },
+        sibling_sessions: true,
+        session_nest_moves: true,
+      },
+    });
+  };
+
+  it("inserts between siblings without detaching, including after remount", async () => {
+    renderNested();
+    await dropOnto("three", "one", {
+      expectTarget: false,
+      offsetY: 4,
+      whileOver: () => expectLine("one", "bottom"),
+    });
+    expect(mocks.moveNest).not.toHaveBeenCalled();
+    expect(rowOrder()).toEqual(["head", "one", "three", "two", "end"]);
+    cleanup();
+    renderNested();
+    expect(rowOrder()).toEqual(["head", "one", "three", "two", "end"]);
+  });
+
+  it("keeps the sibling slot when the pointer lands in the one-pixel row gap", async () => {
+    renderNested();
+    const rowRect = vi.mocked(Element.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.mocked(Element.prototype.getBoundingClientRect).mockImplementation(function (this: Element) {
+      const rect = rowRect.call(this);
+      if (!this.matches("li[data-sidebar-session-id]")) return rect;
+      return new DOMRect(rect.left, rect.top + 0.5, rect.width, rect.height - 1);
+    });
+    await dropOnto("three", "two", {
+      expectTarget: false,
+      offsetY: -ROW_HEIGHT / 2,
+      whileOver: () => expectLine("two", "top"),
+    });
+    expect(mocks.moveNest).not.toHaveBeenCalled();
+    expect(rowOrder()).toEqual(["head", "one", "three", "two", "end"]);
+  });
+
+  it("does not detach on a self-drop or when a head is dragged over its own child", async () => {
+    renderNested();
+    await dropOnto("two", "two", { expectTarget: false, offsetY: 11 });
+    await dropOnto("head", "two", { expectTarget: false, offsetY: -11 });
+    expect(mocks.moveNest).not.toHaveBeenCalled();
+    expect(saved().ordering).toBe("created");
+  });
+
+  it("places an optimistically detached child immediately and rolls back a rejected move", async () => {
+    const { setOpen } = renderNested();
+    await dropOnto("two", "head", { expectTarget: false, offsetY: -10 });
+    const [, options] = mocks.moveNest.mock.calls[0];
+    vi.mocked(useConversations).mockReturnValue(
+      conversationPage(
+        nestedRows.map((row) => (row.id === "two" ? { ...row, family: null } : row)),
+      ),
+    );
+    setOpen(true);
+    expect(rowOrder()).toEqual(["two", "head", "one", "three", "end"]);
+    expect(saved().ordering).toBe("created");
+    vi.mocked(useConversations).mockReturnValue(conversationPage(nestedRows));
+    act(() => options.onSettled());
+    setOpen(true);
+    expect(rowOrder()).toEqual(["head", "one", "two", "three", "end"]);
+    expect(saved().ordering).toBe("created");
+  });
+
+  it("keeps automatic ordering on adjacent drops that change nothing", async () => {
+    renderNested();
+    await dropOnto("two", "one", { expectTarget: false, offsetY: 10 });
+    expect(saved().ordering).toBe("created");
+    await dropOnto("end", "head", { expectTarget: false, offsetY: 10 });
+    expect(saved().ordering).toBe("created");
+    expect(mocks.moveNest).not.toHaveBeenCalled();
+  });
+
+  it("does not detach at the edge of a stand-in head while the representative is missing", async () => {
+    renderNested(nestedRows.filter((row) => row.id !== "head"));
+    await dropOnto("two", "three", { expectTarget: false, offsetY: -10 });
+    expect(mocks.moveNest).not.toHaveBeenCalled();
+    expect(saved().ordering).toBe("created");
+  });
+
+  it("draws the line past children even when nest changes are disabled", async () => {
+    vi.mocked(useConversations).mockReturnValue(conversationPage(nestedRows));
+    renderGrouping();
+    await dropOnto("end", "head", {
+      expectTarget: false,
+      offsetY: 10,
+      whileOver: () => {
+        expect(screen.getByTestId("session-order-insertion")).toHaveStyle({ bottom: "-90px" });
+      },
+    });
+    expect(mocks.moveNest).not.toHaveBeenCalled();
+  });
+
+  it("promotes before a root only when detachment succeeds", async () => {
+    renderNested();
+    await dropOnto("two", "end", {
+      expectTarget: false,
+      offsetY: -10,
+      whileOver: () => expectLine("end", "top"),
+    });
+    expect(mocks.moveNest).toHaveBeenCalledTimes(1);
+    const [move, options] = mocks.moveNest.mock.calls[0];
+    expect(move).toEqual({ id: "two", destination: null });
+    expect(saved().ordering).toBe("created");
+    act(() => options.onSuccess());
+    cleanup();
+    renderNested(nestedRows.map((row) => (row.id === "two" ? { ...row, family: null } : row)));
+    expect(rowOrder()).toEqual(["head", "one", "three", "two", "end"]);
+  });
+
+  it("joins a family in the indicated middle slot", async () => {
+    renderNested();
+    await dropOnto("end", "two", {
+      expectTarget: false,
+      offsetY: 10,
+      whileOver: () => expectLine("two", "bottom"),
+    });
+    expect(mocks.moveNest).toHaveBeenCalledTimes(1);
+    const [move, options] = mocks.moveNest.mock.calls[0];
+    expect(move).toEqual({ id: "end", destination: nestedRows[2] });
+    expect(saved().ordering).toBe("created");
+    act(() => options.onSuccess());
+    cleanup();
+    renderNested(nestedRows.map((row) => ({ ...row, family: nestedFamily })));
+    expect(rowOrder()).toEqual(["head", "one", "two", "end", "three"]);
+  });
+
   it.each([false, true])(
     "moves whole families by drag and menu (collapsed: %s)",
     async (collapsed) => {

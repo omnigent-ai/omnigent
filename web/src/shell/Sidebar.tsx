@@ -164,6 +164,7 @@ import {
   MouseSensor,
   pointerWithin,
   TouchSensor,
+  useDndContext,
   useDraggable,
   useDroppable,
   useSensor,
@@ -399,6 +400,7 @@ import {
   type SidebarGrouping,
   type SidebarOrdering,
   type SidebarShowField,
+  type SidebarCustomOrder,
   type SidebarViewPreferences,
 } from "@/lib/sidebarViewPreferences";
 import {
@@ -438,7 +440,10 @@ import {
   EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
   groupConversations,
   MAX_STORED_COLLAPSED_SESSION_FAMILIES,
+  customSortOrder,
+  type CustomSortOrder,
   moveCustomOrder,
+  moveMemberOrder,
   placeForksBelowSources,
   orderByPinnedTimestamp,
   appendPinWrites,
@@ -2353,6 +2358,7 @@ function ProjectFolder({
   onProjectAssigned,
   onProjectRenamed,
   onConversationsLoaded,
+  customOrder,
   reorderable,
   ordering,
   scrollRoot,
@@ -2366,6 +2372,7 @@ function ProjectFolder({
   /** Rows listed before, and added by, each Show more; undefined lists them all. */
   pageSize: number | undefined;
   /** Whether its rows take Custom-order drops and Move up/down. */
+  customOrder: CustomSortOrder | null;
   reorderable: boolean;
   ordering: {
     disabled: boolean;
@@ -2430,7 +2437,7 @@ function ProjectFolder({
     visibleCount: number,
   ) => void;
 }) {
-  const { registerFolder, sortBy, customOrder, applyLocalResolutions, viewerId } = useSidebarData();
+  const { registerFolder, sortBy, applyLocalResolutions, viewerId } = useSidebarData();
   const query = useProjectSessions(name, expanded && !placeholder && !shared, sortBy, archived);
   const sharedRows = useSidebarSharedTeamSessions(
     shared ? projectId : null,
@@ -3230,13 +3237,17 @@ function ConversationList({
     view,
     updateView: saveView,
     sortBy,
-    customOrder,
+    customOrder: savedOrder,
     loadedRows,
     sharedActive,
     splitShared,
     viewerId,
     resolvedViewerId,
   } = useSidebarData();
+  // Show a placement with the optimistic membership change, even while the server
+  // refreshes the lists. Only a successful move changes the saved preference.
+  const [pendingOrder, setPendingOrder] = useState<CustomSortOrder | null>(null);
+  const customOrder = pendingOrder ?? savedOrder;
   const updateView = useStableCallback((patch: Partial<SidebarViewPreferences>) => {
     // Regrouping swaps which sections (and selection scopes) exist, so leave
     // selection the way an Owner switch does.
@@ -3592,15 +3603,6 @@ function ConversationList({
   // Rows a Custom order places: the list on screen plus the provider's pins and folders.
   const orderingRows = () =>
     dedupeConversationsById([...allConversations, ...loadedRows]).filter((row) => !row.provisional);
-  // A move from Created/Updated starts Custom from the order on screen.
-  const reorderSessions = useStableCallback((fromId: string, toId: string) => {
-    const rows = orderingRows();
-    const order =
-      (view.ordering === "custom" && view.custom) ||
-      startCustomOrder(sidebarBaseOrdering(view), rows, activeOverride, frozenKeys);
-    const custom = moveCustomOrder(order, rows, fromId, toId, activeOverride, frozenKeys);
-    if (custom) saveView({ ordering: "custom", custom });
-  });
   const reorderable = groupingUi && !selectionMode;
   // Other users' automation runs join the default automation folder. My sessions
   // takes them from the shared rows already loaded, so none show when those aren't.
@@ -4114,17 +4116,80 @@ function ConversationList({
   const moveToProject = useMoveToProject();
   const moveToNest = useMoveToNest();
   const nestMovesSupported = serverInfo !== "loading" && serverInfo.session_nest_moves === true;
-  const moveNest = useStableCallback((id: string, destination: Conversation | null) => {
-    if (moveToNest.isPending) return;
-    if (destination?.family) {
-      setCollapsedFamilies(
-        (previous) => new Set([...previous].filter((key) => key !== destination.family!.id)),
+  const savePlacement = useStableCallback(
+    (previous: SidebarViewPreferences, custom: SidebarCustomOrder) => {
+      // A newer sort choice or custom order wins over a late membership response.
+      if (view.ordering === previous.ordering && view.custom === previous.custom)
+        saveView({ ordering: "custom", custom });
+    },
+  );
+  const moveNest = useStableCallback(
+    (id: string, destination: Conversation | null, placement?: SidebarCustomOrder) => {
+      if (moveToNest.isPending) return;
+      if (destination?.family) {
+        setCollapsedFamilies(
+          (previous) => new Set([...previous].filter((key) => key !== destination.family!.id)),
+        );
+        const project = projects.find((p) => p.id === destination.project_id)?.name;
+        if (project) expandProject(project);
+      }
+      if (!placement) {
+        moveToNest.mutate({ id, destination });
+        return;
+      }
+      setPendingOrder(customSortOrder(placement));
+      moveToNest.mutate(
+        { id, destination },
+        {
+          onSuccess: () => savePlacement(view, placement),
+          onSettled: () => setPendingOrder(null),
+        },
       );
-      const project = projects.find((p) => p.id === destination.project_id)?.name;
-      if (project) expandProject(project);
-    }
-    moveToNest.mutate({ id, destination });
-  });
+    },
+  );
+  // A move from Created/Updated starts Custom from the order on screen.
+  const reorderSessions = useStableCallback(
+    (
+      fromId: string,
+      toId: string,
+      drop?: { edge: "before" | "after"; kind: "member" | "promote" | "root" },
+    ) => {
+      const rows = orderingRows();
+      const order =
+        (view.ordering === "custom" && view.custom) ||
+        startCustomOrder(sidebarBaseOrdering(view), rows, activeOverride, frozenKeys);
+      if (drop?.kind === "member") {
+        const target = rows.find((row) => row.id === toId);
+        const source = rows.find((row) => row.id === fromId);
+        if (!source || !target?.family) return;
+        const custom = moveMemberOrder(
+          order,
+          rows,
+          fromId,
+          toId,
+          drop.edge,
+          activeOverride,
+          frozenKeys,
+        );
+        if (!custom) return;
+        if (source.family?.id === target.family.id) saveView({ ordering: "custom", custom });
+        else moveNest(fromId, target, custom);
+        return;
+      }
+      const custom = moveCustomOrder(
+        order,
+        rows,
+        fromId,
+        toId,
+        activeOverride,
+        frozenKeys,
+        drop?.edge,
+      );
+      if (!custom) return;
+      if (drop?.kind === "promote") moveNest(fromId, null, custom);
+      else saveView({ ordering: "custom", custom });
+    },
+  );
   const canJoinNests = serverInfo !== "loading" && serverInfo.sibling_sessions === true;
   // Every row reads this context, so it must not change when an unrelated row
   // does (a background turn edge): keep the destinations array while its rows are the same.
@@ -4258,8 +4323,13 @@ function ConversationList({
       }
       const over = event.over?.data.current;
       if (over?.type === "session-order") {
-        if (over.group === event.active.data.current?.reorderGroup)
-          reorderSessions(dragged.id, over.id as string);
+        const edge = event.collisions?.[0]?.data?.edge;
+        const source = event.active.data.current;
+        if (over.group === source?.reorderGroup && (edge === "before" || edge === "after"))
+          reorderSessions(dragged.id, over.id as string, {
+            edge,
+            kind: over.nested ? "member" : source?.nested ? "promote" : "root",
+          });
         return;
       }
       if (event.active.data.current?.canManage === false) return;
@@ -4906,8 +4976,7 @@ function ConversationList({
                       target.destination.family?.id === source.familyId)
                   );
                 // Only rows in the dragged session's own list are reorder targets.
-                if (target?.type === "session-order")
-                  return target.id !== args.active.id && target.group === source?.reorderGroup;
+                if (target?.type === "session-order") return target.group === source?.reorderGroup;
                 return source?.canManage !== false || target?.type === "session-grid";
               }),
             });
@@ -4923,22 +4992,50 @@ function ConversationList({
                 Math.abs(args.pointerCoordinates.y - (rect.top + rect.height / 2)) < rect.height / 4
               );
             });
-            if (nest) {
+            let row = collisions.find(
+              (hit) => hit.data?.droppableContainer.data.current?.type === "session-order",
+            );
+            // Fractional row positions can put an integer pointer in the one-pixel gap.
+            // Prefer the next row's top edge over the list-wide detach action.
+            if (!row && source?.reorderGroup !== undefined && args.pointerCoordinates) {
+              const pointer = args.pointerCoordinates;
+              row = pointerWithin({
+                ...args,
+                pointerCoordinates: { ...pointer, y: pointer.y + 1 },
+                droppableContainers: droppableContainers.filter(
+                  ({ data }) =>
+                    data.current?.type === "session-order" &&
+                    data.current.group === source.reorderGroup,
+                ),
+              })[0];
+            }
+            const target = row?.data?.droppableContainer.data.current;
+            if (target?.blocked) return [];
+            // A child is always a sibling slot. Only the middle of a head joins its family.
+            if (nest && !target?.nested) {
               const destination = nest.data?.droppableContainer.data.current?.destination;
               return destination.family?.id === source?.familyId ? [] : [nest];
             }
-            const detachToList = collisions.find(
-              (hit) => hit.data?.droppableContainer.data.current?.type === "detach-nest",
-            );
-            if (detachToList) return [detachToList];
+            if (row && target && args.pointerCoordinates) {
+              if (target.id === args.active.id) return [];
+              if (
+                target.nested &&
+                (target.familyId === source?.familyId ? !source?.nested : !source?.canMoveNest)
+              )
+                return [];
+              const rect = args.droppableRects.get(row.id)!;
+              const dy = args.pointerCoordinates.y - (rect.top + rect.height / 2);
+              // At dead center keep the existing directional drop for un-nested rows.
+              const after = dy > 0 || (dy === 0 && source?.reorderIndex < target.index);
+              return [{ ...row, data: { ...row.data, edge: after ? "after" : "before" } }];
+            }
             const targets = collisions.filter(
               (hit) => hit.data?.droppableContainer.data.current?.type !== "session-nest",
             );
-            // A row reorders; elsewhere, e.g. over another project's row, its folder files it.
-            const row = targets.find(
-              (hit) => hit.data?.droppableContainer.data.current?.type === "session-order",
+            const detachToList = targets.find(
+              (hit) => hit.data?.droppableContainer.data.current?.type === "detach-nest",
             );
-            if (row) return [row];
+            if (detachToList) return [detachToList];
             // Over a pinned row, note which half the pointer is in: a new pin lands on that side.
             const [first, ...rest] = targets;
             const rect = first && args.droppableRects.get(first.id);
@@ -5166,6 +5263,7 @@ function ConversationList({
                               onProjectAssigned={expandProject}
                               onProjectRenamed={handleProjectRenamed}
                               onConversationsLoaded={handleFolderConversationsLoaded}
+                              customOrder={customOrder}
                               reorderable={reorderable}
                             />
                           );
@@ -5201,6 +5299,7 @@ function ConversationList({
                               selectionMode={false}
                               selectedIds={selectedIds}
                               onToggleSelected={onToggleSelected}
+                              customOrder={customOrder}
                               reorderable={false}
                               ordering={{
                                 disabled: true,
@@ -5366,8 +5465,12 @@ function ConversationList({
           >
             {activeDrag || draggedProject ? (
               <div
-                className="pointer-events-none max-w-[16rem] truncate rounded-md border bg-card-solid px-3 py-2 text-ui shadow-tooltip"
-                style={dragOrigin.current ? { maxWidth: "none" } : undefined}
+                className={cn(
+                  "pointer-events-none max-w-[16rem] truncate rounded-md border bg-card-solid px-3 py-2 text-ui shadow-tooltip",
+                  // Leave the hovered row and its insertion line visible under the pointer.
+                  activeDrag && "w-fit -translate-y-[calc(100%+1rem)]",
+                )}
+                style={draggedProject && dragOrigin.current ? { maxWidth: "none" } : undefined}
               >
                 {draggedProject ?? activeDrag?.label}
               </div>
@@ -6322,7 +6425,7 @@ function ConversationSection({
     () => orderSessionFamilies(rows, collapsedFamilies),
     [rows, collapsedFamilies],
   );
-  // Nested sessions move with their head, so only top-level rows occupy order slots.
+  // Move up/down on a head moves the entire family. Children have separate drag slots.
   const reorderRows = reorderGroup
     ? visibleFamilyRows.filter((row) => !isNestedFamilyRow(row))
     : [];
@@ -6333,7 +6436,6 @@ function ConversationSection({
     reorderRows.map((row, index) => [
       row,
       {
-        reorderGroup,
         reorderIndex: index,
         previousId: reorderNeighbour(reorderRows[index - 1]),
         nextId: reorderNeighbour(reorderRows[index + 1]),
@@ -6376,6 +6478,7 @@ function ConversationSection({
       isSelected={selectedIds.has(conv.id)}
       onToggleSelected={onToggleSelected}
       onProjectAssigned={onProjectAssigned}
+      reorderGroup={reorderGroup}
       {...reorderByRow.get(conv)}
     />
   );
@@ -7658,6 +7761,41 @@ let closeOpenSessionFlyout: (() => boolean) | null = null;
 // Whether the flyout now registered in `closeOpenSessionFlyout` shows its details.
 let openSessionFlyoutExpanded = false;
 
+// Only the current drop target subscribes to pointer movement. The line follows
+// the same collision as the drop, even when the pointer crosses a row's midpoint.
+function SessionOrderInsertion() {
+  const { collisions, droppableContainers, droppableRects } = useDndContext();
+  const hit = collisions?.[0];
+  const target = hit?.data?.droppableContainer?.data.current;
+  if (!hit || target?.type !== "session-order") return null;
+  const after = hit.data?.edge === "after";
+  let bottom = 0;
+  // A head's lower edge means after the whole expanded family.
+  if (after && !target.nested && target.familyId) {
+    const head = droppableRects.get(hit.id);
+    if (!head) return null;
+    for (const child of droppableContainers.values()) {
+      const data = child.data.current;
+      if (
+        data?.type !== "session-order" ||
+        data.group !== target.group ||
+        data.familyId !== target.familyId ||
+        !data.nested
+      )
+        continue;
+      const rect = droppableRects.get(child.id);
+      if (rect) bottom = Math.min(bottom, head.bottom - rect.bottom);
+    }
+  }
+  return (
+    <span
+      data-testid="session-order-insertion"
+      className="pointer-events-none absolute inset-x-0 z-10 h-0.5 bg-primary"
+      style={after ? { bottom } : { top: 0 }}
+    />
+  );
+}
+
 function ConversationRowImpl({
   conversation,
   familyIndented = false,
@@ -8098,6 +8236,10 @@ function ConversationRowImpl({
     !isArchived &&
     !conversation.parent_session_id &&
     !hasFixedFactoryProject(conversation);
+  // An unloaded representative can temporarily make a sibling look like a head.
+  // Don't reinterpret that incomplete family as a promotion or an unnest target.
+  const orderBlocked =
+    familyIndented !== isIndentedSibling(conversation) || (familyIndented && !canMoveNest);
   const { setNodeRef: setNestNodeRef, isOver: isNestTarget } = useDroppable({
     id: `nest:${conversation.id}`,
     data: { type: "session-nest", destination: conversation },
@@ -8126,7 +8268,8 @@ function ConversationRowImpl({
       canMoveNest: canMoveNest && nestMoves.canJoin,
       canDetachNest: canMoveNest && !!conversation.family,
       familyId: conversation.family?.id,
-      reorderGroup: canReorder ? reorderGroup : undefined,
+      nested: familyIndented,
+      reorderGroup: canReorder && !orderBlocked ? reorderGroup : undefined,
       reorderIndex,
     },
     disabled:
@@ -8144,15 +8287,18 @@ function ConversationRowImpl({
     active: reorderDrag,
   } = useDroppable({
     id: `session-order:${conversation.id}`,
-    data: { type: "session-order", id: conversation.id, group: reorderGroup },
-    disabled: reorderGroup === undefined || isEditing || isProvisionalRow,
+    data: {
+      type: "session-order",
+      id: conversation.id,
+      group: reorderGroup,
+      blocked: orderBlocked || isEditing || isProvisionalRow,
+      index: reorderIndex,
+      nested: familyIndented,
+      familyId: conversation.family?.id,
+    },
+    // Even locked children contribute to the full height of a family drop target.
+    disabled: reorderGroup === undefined,
   });
-  // Like pins, a row dragged down lands below this one; one dragged up, above it.
-  let reorderInsertion: "before" | "after" | undefined;
-  if (isReorderTarget && reorderIndex !== undefined) {
-    const from = reorderDrag?.data.current?.reorderIndex as number;
-    reorderInsertion = from < reorderIndex ? "after" : "before";
-  }
   // In the Pinned section each row is also a reorder target for other pins.
   const pinOrder = useContext(PinOrderContext);
   const { setNodeRef: setPinOrderNodeRef } = useDroppable({
@@ -8168,7 +8314,7 @@ function ConversationRowImpl({
     const after = from < 0 ? pinOrder.below : from < pinOrder.ids.indexOf(conversation.id);
     pinInsertion = after ? "after" : "before";
   }
-  const insertion = (pinOrder?.draggingId !== conversation.id && pinInsertion) || reorderInsertion;
+  const insertion = pinOrder?.draggingId !== conversation.id && pinInsertion;
   // Merge the drag/drop node refs with the row ref used for scroll-into-view.
   const setRowRef = useCallback(
     (node: HTMLLIElement | null) => {
@@ -8255,7 +8401,8 @@ function ConversationRowImpl({
     setDeleteOpen,
     setLeaveOpen,
     runArchive,
-    reorder: canReorder && !isProvisionalRow ? { previousId, nextId } : undefined,
+    reorder:
+      canReorder && !familyIndented && !isProvisionalRow ? { previousId, nextId } : undefined,
   };
 
   const familyDetail =
@@ -8737,7 +8884,7 @@ function ConversationRowImpl({
   const rowContents = (
     <div
       onPointerEnter={(event) => {
-        if (event.pointerType === "touch" || isMobile) return;
+        if (event.pointerType === "touch" || isMobile || reorderDrag) return;
         pointerOnRow.current = true;
         // Back on its own row from the panel: keep the panel and its running delay.
         if (narrowActions && pointerFlyout && flyoutOpen) return;
@@ -8807,9 +8954,10 @@ function ConversationRowImpl({
           <span aria-hidden="true" className={SIDEBAR_FAMILY_BRANCH} />
         </>
       )}
+      {isReorderTarget && <SessionOrderInsertion />}
       {insertion && (
         <span
-          data-testid={pinInsertion ? "pin-order-insertion" : "session-order-insertion"}
+          data-testid="pin-order-insertion"
           className="pointer-events-none absolute inset-x-0 z-10 h-0.5 bg-primary"
           style={insertion === "before" ? { top: 0 } : { bottom: 0 }}
         />
@@ -8966,7 +9114,7 @@ function ConversationRowImpl({
       data-sibling-session={familyIndented || undefined}
     >
       <HoverCard
-        open={!isMobile && flyoutOpen}
+        open={!isMobile && !reorderDrag && flyoutOpen}
         onOpenChange={(open) => {
           // Only the row's hover timer and link focus open the card. Radix
           // asks to close after its close delay; an open panel menu may veto.

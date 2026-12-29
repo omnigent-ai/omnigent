@@ -14,6 +14,7 @@ export interface SidebarCustomOrder {
   since: number;
   /** Rows the user placed (or saw when Custom started), top to bottom. */
   ids: readonly string[];
+  members?: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface SidebarViewPreferences {
@@ -78,15 +79,26 @@ export function readSidebarViewPreferences(): SidebarViewPreferences {
   };
 }
 
+function parseIds(ids: unknown[]): string[] {
+  return [...new Set(ids.filter((id): id is string => typeof id === "string"))];
+}
+
 function parseCustomOrder(value: unknown): SidebarCustomOrder | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const { base, since, ids } = value as Record<string, unknown>;
+  const { base, since, ids, members } = value as Record<string, unknown>;
   if ((base !== "updated" && base !== "created") || !Number.isFinite(since) || !Array.isArray(ids))
     return undefined;
+  const families =
+    members && typeof members === "object" && !Array.isArray(members)
+      ? Object.entries(members).flatMap(([family, children]) =>
+          Array.isArray(children) ? [[family, parseIds(children)] as const] : [],
+        )
+      : [];
   return {
     base,
     since: since as number,
-    ids: [...new Set(ids.filter((id): id is string => typeof id === "string"))],
+    ids: parseIds(ids),
+    ...(families.length && { members: Object.fromEntries(families) }),
   };
 }
 
