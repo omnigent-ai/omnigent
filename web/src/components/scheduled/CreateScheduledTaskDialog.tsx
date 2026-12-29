@@ -204,7 +204,7 @@ import { localTimezone } from "@/lib/timezones";
 import { describeSchedule } from "@/lib/scheduleText";
 import { Link } from "@/lib/routing";
 import { inferHostSshTarget } from "@/lib/editorLinks";
-import { useSession } from "@/hooks/useSession";
+import { useSession, useSessionReadWhenActive } from "@/hooks/useSession";
 import { claudePermissionModeFromSession } from "@/lib/claudePermissionMode";
 import { codexApprovalModeFromSession, codexApprovalModeLabel } from "@/lib/codexApprovalMode";
 import type { AutomationSourceSession } from "@/lib/automationFromSession";
@@ -1713,8 +1713,10 @@ function ScheduledTaskDialogContent({
     (option) => harnessSettings.harness === "claude-native" || option.value !== "default",
   );
   // A continued session runs in its own live mode, not the automation's saved one.
-  const { session: continuedSession } = useSession(
+  // Re-read on each open: the mode can change while the session sits idle.
+  const { session: continuedSession } = useSessionReadWhenActive(
     reusesExistingSession ? (editingTask?.sessionId ?? null) : null,
+    open,
   );
   let continuedSessionPermission: string | null = null;
   if (harnessSettings.harness === "claude-native") {

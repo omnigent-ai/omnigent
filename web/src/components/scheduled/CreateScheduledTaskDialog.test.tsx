@@ -115,6 +115,11 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
   sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
     .sessionQueryOptions,
   useSession: () => ({ session: sourceSnapshot.current, isLoading: false, error: null }),
+  useSessionReadWhenActive: () => ({
+    session: sourceSnapshot.current,
+    isLoading: false,
+    error: null,
+  }),
 }));
 vi.mock("@/hooks/useScheduledTasks", () => ({
   useCreateScheduledTask: vi.fn(),
