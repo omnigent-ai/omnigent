@@ -83,7 +83,10 @@ Ask one question per turn, in this order, then end your turn and wait:
 1. **Goal:** what the project should achieve, and for whom.
 2. **Scope:** what's in, and what agents should leave alone. The suggested
    answer is the scope you'd pick, so don't also list it above the block.
-3. **Review:** how work is checked before it lands. For example: who reviews,
+3. **Moving work:** whether work is moving here from another queue or factory,
+   where it lives, and whether it will keep running. With a yes, ask next which
+   items come over and which side is the source of truth.
+4. **Review:** how work is checked before it lands. For example: who reviews,
    what tests to run, and what needs a person's sign-off.
 
 With a brief, take its answers and skip the questions it answers, but still
@@ -162,6 +165,19 @@ your turn and wait for their reply. Go ahead only once they
 explicitly agree to the plan; answers to the earlier questions alone aren't
 enough. If their change leaves the plan unclear, confirm it first.
 
+When work is moving from another queue, the plan also says how it comes over:
+
+- **Jira, Linear, GitHub or PagerDuty:** a watcher the owner adds in the
+  board's **Connections** menu, which files new items as tickets.
+- **Another queue or factory:** a one-time import, where you file each open item
+  straight into the stage it belongs in. If the old queue keeps running, add a
+  sync automation in **Continue one session** mode, every 10 to 30 minutes, that
+  files new items and moves or closes their tickets as the source changes.
+- Either way, you hand out the work from then on, so the old dispatcher stops.
+
+Name the limits in a line: you need read access to the old queue, the sync runs
+one way, and the old queue's history stays there.
+
 ## 5. Set up the stages and team
 
 Once the owner explicitly agrees to the plan, set up exactly the stages and
@@ -194,6 +210,10 @@ roles they confirmed, yourself:
   summary. `omnigent_factory__identity_list` shows which role is the reviewer.
 - Keep each role's id from the reply, or read them again with
   `omnigent_factory__identity_list`.
+- **Moving work:** run an agreed import yourself, filing each open item once
+  with its source link, after searching the board for that link. Create an
+  agreed sync automation with `sys_scheduled_task_create`. A Connections watcher
+  is the owner's to add; the summary says where.
 
 If a stage or team tool is missing or refuses, for example because it needs Manager
 access, don't try another way. Note which changes you made and which you
