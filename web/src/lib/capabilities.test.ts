@@ -588,6 +588,39 @@ it.each([
   );
 });
 
+it.each([
+  [{ session_leave_enabled: true }, true],
+  [{ session_leave_enabled: false }, false],
+  // Leave shows only when the server advertises it.
+  [{ sharing_mode: "on" }, false],
+])("parses session_leave_enabled fail closed for %j", async (body, expected) => {
+  expect((await probe(body)).session_leave_enabled).toBe(expected);
+});
+
+describe("resolveServerInfo user_directory_available", () => {
+  // Only an explicit false rules Members out. A server that predates the field
+  // omits it, and Members then follows the usual admin and single-user rules.
+  it.each([
+    [true, true, true],
+    [false, false, false],
+    [undefined, undefined, true],
+    ["false", undefined, true],
+  ] as const)("reads %j as %j, so Members can load: %j", async (advertised, decoded, available) => {
+    const resolved = await probe({
+      sharing_mode: "on",
+      ...(advertised === undefined ? {} : { user_directory_available: advertised }),
+    });
+    const { userDirectoryAvailable } = await import("./capabilities");
+    expect(resolved.user_directory_available).toBe(decoded);
+    expect(userDirectoryAvailable(resolved)).toBe(available);
+  });
+
+  it("leaves Members to the usual rules while the probe loads", async () => {
+    const { userDirectoryAvailable } = await import("./capabilities");
+    expect(userDirectoryAvailable("loading")).toBe(true);
+  });
+});
+
 describe("resolveServerInfo scheduled_task_session_modes", () => {
   it("reads the advertised capability", async () => {
     expect((await probe({ scheduled_task_session_modes: true })).scheduled_task_session_modes).toBe(

@@ -49,16 +49,6 @@ def test_harness_protocol_violation_string_value() -> None:
     assert ErrorCode.HARNESS_PROTOCOL_VIOLATION == "harness_protocol_violation"
 
 
-def test_harness_protocol_violation_maps_to_500() -> None:
-    """Harness protocol violations are server-side bugs in the harness wrap.
-
-    They surface as HTTP 500 (no client action can fix them — the harness
-    implementation needs investigation). If this drifts to 4xx, callers
-    might mistakenly retry or attempt user-side remediation.
-    """
-    assert _CODE_TO_HTTP_STATUS[ErrorCode.HARNESS_PROTOCOL_VIOLATION] == 500
-
-
 def test_omnigent_error_with_harness_violation_code_returns_500() -> None:
     """End-to-end: OmnigentError(code=HARNESS_PROTOCOL_VIOLATION).http_status == 500.
 

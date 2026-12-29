@@ -20,6 +20,8 @@ from omnigent.planes.api import (
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
+    PRIORITY_CREATE_OPERATION,
+    PRIORITY_UPDATE_OPERATION,
     ROLE_DELEGATION_HEADER,
     ROLE_SESSION_PATH,
     SESSION_PROMPT_ANSWER_PATH,
@@ -162,10 +164,12 @@ class HttpTicketWrites(_HttpPlaneClient):
             await super().aclose()
 
     async def create(self, request: TicketCreateRequest) -> TicketReceipt | TicketWriteError:
-        return await self._write("create", request, TicketReceipt)
+        operation = "create" if request.priority == 0 else PRIORITY_CREATE_OPERATION
+        return await self._write(operation, request, TicketReceipt)
 
     async def update(self, request: TicketUpdateRequest) -> TicketUpdateReceipt | TicketWriteError:
-        return await self._write("update", request, TicketUpdateReceipt)
+        operation = "update" if request.priority is None else PRIORITY_UPDATE_OPERATION
+        return await self._write(operation, request, TicketUpdateReceipt)
 
     async def comment(self, request: TicketCommentRequest) -> CommentReceipt | TicketWriteError:
         return await self._write("comment", request, CommentReceipt)

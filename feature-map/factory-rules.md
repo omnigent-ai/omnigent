@@ -40,8 +40,11 @@ kind an approval references become proposal cards only the owner can accept.
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
-  The last ticket/session panel is remembered per viewer and project, restored on initial
-  arrival or an in-app link (not Back or Forward), and forgotten when closed.
+  The last view (Home, Board or Config) and ticket/session panel are remembered per viewer
+  and project. Arriving on the bare project URL, initially or by an in-app link (not Back
+  or Forward), opens straight onto them, the Board never showing first; Home and Config come
+  back with their ticket but no session.
+  A closed panel is forgotten.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,

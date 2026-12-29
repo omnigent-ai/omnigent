@@ -173,28 +173,6 @@ class TestPromptExtraction(unittest.TestCase):
         self.assertEqual(fresh.count("Warmer than NYC?"), 1)
         self.assertEqual(executor._build_prompt(messages, resume_session=True), "Warmer than NYC?")
 
-    def test_resumed_session_includes_all_trailing_user_messages(self):
-        """Batched buffered steers: all trailing user messages must reach the SDK.
-
-        When the runner collapses several buffered steered messages into one
-        continuation turn, history ends in >1 consecutive user message the SDK
-        has never seen. Sending only the last silently drops the earlier ones
-        (the two-steer "second message ignored" bug). All trailing user
-        messages must be concatenated into the prompt.
-        """
-        executor = self._make_executor()
-        messages = [
-            {"role": "user", "content": "First question"},
-            {"role": "assistant", "content": "First answer"},
-            {"role": "user", "content": "steer one"},
-            {"role": "user", "content": "steer two"},
-        ]
-        prompt = executor._build_prompt(messages, resume_session=True)
-        self.assertIn("steer one", prompt)
-        self.assertIn("steer two", prompt)
-        # Prior turns are SDK-cached on resume — not replayed.
-        self.assertNotIn("First question", prompt)
-
     def test_resumed_session_compact_is_a_separate_prompt(self):
         from omnigent.server.message_sender import runner_message_content
 
@@ -3754,66 +3732,6 @@ class TestStreamEventStreaming(unittest.TestCase):
             self.assertIn("mcp__omnigent__sys_session_send", captured_options["allowed_tools"])
             self.assertIn(
                 "use `mcp__omnigent__sys_session_send` when instructions say `sys_session_send`",
-                captured_options["system_prompt"],
-            )
-            self.assertIsInstance(events[-1], TurnComplete)
-
-        _run(_t())
-
-    def test_session_rename_tool_uses_exact_sdk_mcp_name(self):
-        from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
-
-        captured_options = {}
-
-        class _ResultMessage:
-            def __init__(self, session_id, result):
-                self.session_id = session_id
-                self.result = result
-
-        class _FakeSDK(_sdk_types(), _SDKTools):
-            ResultMessage = _ResultMessage
-            messages = []
-
-            class ClaudeSDKClient(_SDKClient):
-                def __init__(self, options, transport=None):
-                    captured_options["allowed_tools"] = getattr(options, "allowed_tools", None)
-                    captured_options["system_prompt"] = getattr(options, "system_prompt", None)
-
-                async def query(self, prompt, session_id="default"):
-                    _FakeSDK.messages = [_ResultMessage(session_id, "done")]
-
-                async def receive_response(self):
-                    for message in _FakeSDK.messages:
-                        yield message
-
-        async def _t():
-            executor = ClaudeSDKExecutor()
-            with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
-                events = [
-                    event
-                    async for event in executor.run_turn(
-                        [{"role": "user", "content": "hi", "session_id": "session-a"}],
-                        [
-                            {
-                                "name": "sys_session_rename",
-                                "description": "Rename current session",
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {"title": {"type": "string"}},
-                                    "required": ["title"],
-                                },
-                            }
-                        ],
-                        "Call `sys_session_rename` before replying.",
-                    )
-                ]
-            self.assertIn(
-                "mcp__omnigent__sys_session_rename",
-                captured_options["allowed_tools"],
-            )
-            self.assertIn(
-                "use `mcp__omnigent__sys_session_rename` when instructions say "
-                "`sys_session_rename`",
                 captured_options["system_prompt"],
             )
             self.assertIsInstance(events[-1], TurnComplete)

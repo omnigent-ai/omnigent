@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import threading
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -16,6 +16,7 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from omnigent.db.db_models import SqlConversation
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
@@ -35,13 +36,14 @@ from omnigent.server.auth import (
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.permissions import check_session_access, project_session_access_scope
 from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+from omnigent.server.routes.sessions import routes_core
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.server.session_sharing import project_policy_read_scope
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store import factory_config_enabled
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
 from tests.server.test_project_access_provider import (
     _PROVIDER_METHODS,
@@ -170,12 +172,14 @@ class _FactoryFor(FeatureFlags):
     """The deployment's Factory gate on, with the flag live only for *users*."""
 
     users: frozenset[str] = frozenset()
+    factory_reads: list[str | None] = field(default_factory=list, compare=False)
 
     def enabled(self, feature: Feature) -> bool:
         return self.enabled_for(feature, current_user_id())
 
     def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
         if feature is Feature.FACTORY:
+            self.factory_reads.append(user_id)
             return user_id in self.users
         return feature in self.enabled_features
 
@@ -188,6 +192,15 @@ def _factory_for(users: set[str], features: str = "") -> FeatureFlags:
 async def _level(client: httpx.AsyncClient, session_id: str) -> int | None:
     response = await client.get(f"/v1/sessions/{session_id}", headers=AS_BOB)
     return response.json()["permission_level"] if response.status_code == 200 else None
+
+
+def _set_times(db_uri: str, times: dict[str, int], *columns: str) -> None:
+    """Set *columns*, both times by default, of each session in *times* to its time."""
+    columns = columns or ("created_at", "updated_at")
+    with get_or_create_engine(db_uri).begin() as conn:
+        for session_id, time in times.items():
+            update = sa.update(SqlConversation).where(SqlConversation.id == session_id)
+            conn.execute(update.values(dict.fromkeys(columns, time)))
 
 
 @pytest.mark.asyncio
@@ -396,7 +409,6 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
         levels = [await _level(client, session_id)]
         assert app.state.permission_store._resolve_cache
 
-        watched = [levels[0]]
         for change in (
             lambda: _shares(db_uri, project_id, None),
             lambda: _shares(db_uri, project_id, LEVEL_EDIT),
@@ -404,21 +416,216 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
         ):
             change()
             levels.append(await _level(client, session_id))
-            watched.append(watched_level())
+            assert watched_level() == levels[-1]
     fallback = LEVEL_READ if direct_read else None
     # A live Factory project ignores the direct grant; it counts again once the project opts out.
     assert levels == [LEVEL_EDIT, None, LEVEL_EDIT, fallback]
-    # The session-updates watch still lists by stored grants.
-    assert watched == [LEVEL_EDIT, fallback, LEVEL_EDIT, fallback]
 
 
 @pytest.mark.asyncio
-async def test_session_lists_ask_the_provider_in_bounded_batches(
-    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
+@pytest.mark.parametrize("order", ["asc", "desc"])
+@pytest.mark.parametrize("sort_by", ["created_at", "updated_at"])
+async def test_session_list_private_cursor_crosses_revoked_page(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    order: str,
+    sort_by: str,
+    caller_on: bool,
 ) -> None:
-    monkeypatch.setattr(runtime_module, "MAX_LEVELS_BATCH", 2)
-    app, provider = _app(db_uri, tmp_path, "factory")
+    """A row the project ACL hides never names itself at a page boundary, whatever Bob's flag."""
+    app, _ = _app(db_uri, tmp_path, "factory" if caller_on else _factory_for({ALICE}))
     permissions = SqlAlchemyPermissionStore(db_uri)
+    async with _client(app) as client:
+        first = _seed_session(db_uri, ALICE)
+        hidden, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_READ)
+        sub = SqlAlchemyConversationStore(db_uri).create_conversation(
+            agent_id=AGENT_ID, parent_conversation_id=hidden
+        )
+        last = _seed_session(db_uri, ALICE)
+        for session_id in (first, hidden, sub.id, last):
+            permissions.grant(BOB, session_id, LEVEL_READ)
+        _shares(db_uri, project_id, None)
+        rows = (first, hidden, sub.id, last) if order == "asc" else (last, sub.id, hidden, first)
+        _set_times(db_uri, dict(zip(rows, range(1, 5), strict=True)))
+        base = {"visibility": "shared", "order": order, "sort_by": sort_by, "kind": "any"}
+        params = {**base, "limit": 1}
+        page = (await client.get("/v1/sessions", params=params, headers=AS_BOB)).json()
+        assert [row["id"] for row in page["data"]] == [first]
+        params["after"] = page["last_id"]
+        denied = (await client.get("/v1/sessions", params=params, headers=AS_BOB)).json()
+        assert denied["data"] == [] and denied["has_more"] is True
+        assert hidden not in str(denied)
+        assert denied["page_boundary"] is None
+        assert len(denied["last_id"]) == 32
+        params.update(after=denied["last_id"], limit=2)
+        with _root_reads(db_uri, conversations={hidden}, projects={project_id}) as reads:
+            next_page = await client.get("/v1/sessions", params=params, headers=AS_BOB)
+        # The ACL hides the root's child too; cursor check and page share its root's reads.
+        assert [row["id"] for row in next_page.json()["data"]] == [last]
+        assert reads == {"conversations": [1, 1] if caller_on else [1, 1, 1], "projects": [1]}
+        flipped = "desc" if order == "asc" else "asc"
+        backward = {**base, "limit": 1, "before": denied["first_id"]}
+        # The resolver refuses either cursor to another user, or for another query.
+        for headers, query in (
+            (AS_ALICE, params),
+            (AS_BOB, {**params, "order": flipped}),
+            (AS_BOB, {**backward, "order": flipped}),
+        ):
+            refused = await client.get("/v1/sessions", params=query, headers=headers)
+            assert refused.status_code == 400
+            assert refused.json()["error"]["code"] == "stale_cursor"
+        # Only a private cursor pages backward; a plain id keeps prefix semantics.
+        assert len(denied["first_id"]) == 32
+        previous = await client.get("/v1/sessions", params=backward, headers=AS_BOB)
+        assert [row["id"] for row in previous.json()["data"]] == [first]
+        permissions.revoke(BOB, hidden)
+        stale = await client.get("/v1/sessions", params=params, headers=AS_BOB)
+        assert stale.status_code == 400 and hidden not in stale.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "owner_enabled,caller_enabled",
+    [(True, True), (True, False), (False, True)],
+    ids=["both-on", "caller-off", "owner-off"],
+)
+async def test_side_chat_cursor_only_hidden_by_live_owner_policy(
+    runtime_init: None, db_uri: str, tmp_path: Path, owner_enabled: bool, caller_enabled: bool
+) -> None:
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and (
+                (user_id == ALICE and owner_enabled) or (user_id == BOB and caller_enabled)
+            )
+
+    app, provider = _app(db_uri, tmp_path, LiveFlags())
+    sessions = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    async with _client(app) as client:
+        root, project = await _seed(db_uri, client, opted_in=True, level=LEVEL_READ)
+        child = sessions.create_conversation(
+            agent_id=AGENT_ID,
+            project_id=project,
+            parent_conversation_id=root,
+            side_chat_parent_id=root,
+            labels={"omnigent.side_chat": "1"},
+        )
+        # An ordinary sibling after the side chat, under the same root, off the page.
+        sibling = sessions.create_conversation(agent_id=AGENT_ID, parent_conversation_id=root)
+        permissions.grant(ALICE, child.id, LEVEL_OWNER)
+        permissions.grant(BOB, child.id, LEVEL_READ)
+        permissions.grant(BOB, root, LEVEL_READ)
+        if owner_enabled:
+            permissions.grant(BOB, sibling.id, LEVEL_READ)
+        _shares(db_uri, project, None)
+        _set_times(db_uri, {root: 1, child.id: 2, sibling.id: 3}, "created_at")
+        query = {"after": root, "order": "asc", "sort_by": "created_at", "kind": "any", "limit": 1}
+        provider.calls.clear()
+        with (
+            _root_reads(
+                db_uri, conversations={root}, projects={project}, session_permissions={root}
+            ) as reads,
+            recorded_statements(db_uri, own_work_only=True) as statements,
+        ):
+            response = await client.get("/v1/sessions", params=query, headers=AS_BOB)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["data"] == []
+        # The owner's live project ACL hides both children whatever Bob's own flag says.
+        if owner_enabled:
+            assert child.id not in response.text and sibling.id not in response.text
+            assert any(map(is_write_statement, statements))
+            # The boundary and the sibling's batch share one read of the root and its project;
+            # with Bob's flag on, his cursor snapshot holds the root's grants, else each is read.
+            asked = [name for name, _ in provider.calls].count("session_levels")
+            counts = [len(found) for found in reads.values()]
+            assert (counts, asked) == ([3, 1, 1 if caller_enabled else 5], 1)
+            # A page of only the denied side chat gives a cursor its next page accepts.
+            later = _seed_session(db_uri, ALICE)
+            permissions.grant(BOB, later, LEVEL_READ)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(routes_core, "_SIDE_CHAT_PAGE_REREADS", 0)
+                page = (await client.get("/v1/sessions", params=query, headers=AS_BOB)).json()
+            query.update(after=page["last_id"], limit=2)
+            page = (await client.get("/v1/sessions", params=query, headers=AS_BOB)).json()
+            assert [row["id"] for row in page["data"]] == [later]
+        else:
+            assert result["last_id"] == child.id
+            assert not any(map(is_write_statement, statements))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["asc", "desc"])
+@pytest.mark.parametrize("sort_by", ["created_at", "updated_at"])
+async def test_session_list_before_preserves_order_with_tied_times(
+    runtime_init: None, db_uri: str, tmp_path: Path, order: str, sort_by: str
+) -> None:
+    app, _ = _app(db_uri, tmp_path, "factory")
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    session_ids = [_seed_session(db_uri, ALICE) for _ in range(6)]
+    for session_id in session_ids:
+        permissions.grant(BOB, session_id, LEVEL_READ)
+    _set_times(db_uri, dict.fromkeys(session_ids, 100))
+    async with _client(app) as client:
+        params = {"visibility": "shared", "order": order, "sort_by": sort_by}
+        full = (await client.get("/v1/sessions", params=params, headers=AS_BOB)).json()["data"]
+        assert len(full) == 6
+        previous = (
+            await client.get(
+                "/v1/sessions",
+                params={**params, "limit": 2, "before": full[4]["id"]},
+                headers=AS_BOB,
+            )
+        ).json()
+        # A plain before cursor returns the start of the prefix, in the list's order.
+        assert [row["id"] for row in previous["data"]] == [row["id"] for row in full[:2]]
+        assert previous["first_id"] == full[0]["id"]
+        assert previous["last_id"] == full[1]["id"]
+        assert previous["has_more"] is True
+
+
+@contextlib.contextmanager
+def _root_reads(db_uri: str, **roots_by_table: set[str]) -> Iterator[dict[str, list[int]]]:
+    """Per statement on each table in the block, how many of that table's roots it names."""
+    counts: dict[str, list[int]] = {table: [] for table in roots_by_table}
+
+    def record(_conn: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
+        values = list(parameters.values()) if isinstance(parameters, dict) else parameters
+        keys = [
+            bytes(value).hex()
+            if isinstance(value, (bytes, bytearray, memoryview))
+            else str(value).replace("-", "")
+            for value in values
+        ]
+        for table, roots in roots_by_table.items():
+            if f"FROM {table} " in sql + " " and (count := sum(key in roots for key in keys)):
+                counts[table].append(count)
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield counts
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
+async def test_session_lists_ask_the_provider_in_bounded_batches(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_on: bool,
+) -> None:
+    from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
+
+    monkeypatch.setattr(runtime_module, "MAX_LEVELS_BATCH", 2)
+    app, provider = _app(db_uri, tmp_path, "factory" if caller_on else _factory_for({ALICE}))
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    sessions = SqlAlchemyConversationStore(db_uri)
     async with _client(app) as client:
         first, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
         session_ids = [first] + [_seed_session(db_uri, ALICE) for _ in range(4)]
@@ -437,6 +644,205 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
     assert asked == [2, 2, 1]
     # The owner's rows already hold more than a project confers, so nothing is asked.
     assert len(alice_rows) == 5 and provider.calls == []
+
+    async with _client(app) as client:
+        # A page of only shared children, whose roots none of the page holds.
+        root_ids = session_ids + [
+            sessions.create_conversation(agent_id=AGENT_ID, project_id=project_id).id
+            for _ in range(501 - len(session_ids))
+        ]
+        child_ids = []
+        for root_id in root_ids:
+            permissions.grant(ALICE, root_id, LEVEL_OWNER)
+            permissions.grant(RESERVED_USER_PUBLIC, root_id, LEVEL_READ)
+            child = sessions.create_conversation(
+                agent_id=AGENT_ID, parent_conversation_id=root_id, kind="sub_agent"
+            )
+            permissions.grant(ALICE, child.id, LEVEL_OWNER)
+            permissions.grant(BOB, child.id, LEVEL_READ)
+            child_ids.append(child.id)
+        roots = set(root_ids)
+        with _root_reads(
+            db_uri, session_permissions=roots, conversations=roots, projects={project_id}
+        ) as reads:
+            page = await client.get("/v1/sessions?kind=sub_agent&limit=1000", headers=AS_BOB)
+        grant_reads, root_rows, project_reads = reads.values()
+        assert page.status_code == 200, page.text
+        children = page.json()["data"]
+        assert {row["id"] for row in children} == set(child_ids)
+        assert {row["owner"] for row in children} == {ALICE}
+        # Alice's flag puts the stale child grants under her project either way.
+        assert {row["permission_level"] for row in children} == {LEVEL_EDIT}
+
+        def batches(count: int) -> list[int]:
+            sizes = [MAX_LEVELS_BATCH] * (count // MAX_LEVELS_BATCH)
+            return sizes + ([count % MAX_LEVELS_BATCH] if count % MAX_LEVELS_BATCH else [])
+
+        # Both decisions share one read of the missing roots and of their project.
+        assert sorted(root_rows) == sorted(batches(len(root_ids)))
+        assert project_reads == [1]
+        # Bob's own flag reads the two boundary roots' bounded owner snapshots, not their grants.
+        boundary_reads = [1, 1] if caller_on else []
+        fetched = batches(len(root_ids) - len(boundary_reads)) * 3
+        assert sorted(grant_reads) == sorted(fetched + boundary_reads)
+
+    watched = child_ids[:250]
+    with (
+        _root_reads(db_uri, conversations=roots, projects={project_id}) as reads,
+        TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws,
+    ):
+        ws.send_json({"type": "watch", "session_ids": watched})
+        frame = ws.receive_json()
+    assert frame["type"] == "snapshot", frame
+    assert {item["id"] for item in frame["items"]} == set(watched)
+    assert sorted(reads["conversations"]) == sorted(batches(len(watched)))
+    assert reads["projects"] == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_page_reads_a_deleted_root_once(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """With Bob's flag off, a root that no longer exists is read once for both decisions."""
+    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE}))
+    sessions = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    async with _client(app) as client:
+        live_root, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        gone_root = sessions.create_conversation(agent_id=AGENT_ID, project_id=project_id).id
+        children = []
+        for root_id in (live_root, gone_root):
+            child = sessions.create_conversation(
+                agent_id=AGENT_ID, parent_conversation_id=root_id, kind="sub_agent"
+            )
+            permissions.grant(ALICE, child.id, LEVEL_OWNER)
+            permissions.grant(BOB, child.id, LEVEL_READ)
+            children.append(child.id)
+        with get_or_create_engine(db_uri).begin() as conn:
+            conn.execute(sa.delete(SqlConversation).where(SqlConversation.id == gone_root))
+        with _root_reads(db_uri, conversations={gone_root}) as reads:
+            page = await client.get("/v1/sessions?kind=sub_agent", headers=AS_BOB)
+    assert page.status_code == 200, page.text
+    # The live project hides its child from Bob; the orphan keeps its own grant, as on main.
+    assert [row["id"] for row in page.json()["data"]] == [children[1]]
+    assert reads == {"conversations": [1]}
+
+
+async def _child_levels(app: FastAPI, client: httpx.AsyncClient, child_id: str) -> list[Any]:
+    """Bob's level on *child_id* in GET, both lists and the watch; ``None`` where it's hidden."""
+    levels = [await _level(client, child_id)]
+    for path in ("/v1/sessions?kind=any", "/v1/sessions?kind=sub_agent"):
+        rows = (await client.get(path, headers=AS_BOB)).json()["data"]
+        levels.append(
+            next((row["permission_level"] for row in rows if row["id"] == child_id), None)
+        )
+    with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
+        ws.send_json({"type": "watch", "session_ids": [child_id]})
+        frame = ws.receive_json()
+    assert frame["type"] == "snapshot", frame
+    return [*levels, next((item["permission_level"] for item in frame["items"]), None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
+async def test_a_child_bob_owns_follows_its_live_root_everywhere(
+    runtime_init: None, db_uri: str, tmp_path: Path, caller_on: bool
+) -> None:
+    """Bob's own child of a shared root is hidden everywhere until Bob joins the project.
+
+    Then it shows his own Owner grant everywhere, as on main, though the root gives Read.
+    """
+    app, _ = _app(db_uri, tmp_path, "factory" if caller_on else _factory_for({ALICE}))
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    async with _client(app) as client:
+        root, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        child = SqlAlchemyConversationStore(db_uri).create_conversation(
+            agent_id=AGENT_ID, parent_conversation_id=root, kind="sub_agent"
+        )
+        permissions.grant(BOB, root, LEVEL_READ)
+        permissions.grant(BOB, child.id, LEVEL_OWNER)
+        # GET, both lists and the watch give one answer, before and after Bob joins.
+        assert await _child_levels(app, client, child.id) == [None] * 4
+        _shares(db_uri, project_id, LEVEL_READ)
+        assert await _child_levels(app, client, child.id) == [LEVEL_OWNER] * 4
+    app.state.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
+async def test_a_child_shows_the_level_its_live_root_gives_everywhere(
+    runtime_init: None, db_uri: str, tmp_path: Path, caller_on: bool
+) -> None:
+    """Bob's Read child of his own live root shows Owner everywhere, the root on the page too.
+
+    With every flag off it shows its own Read grant everywhere, as on main.
+    """
+
+    class OwnCheck(SqlAlchemyPermissionStore):
+        def check_access(self, user_id, conversation_id, required_level, **options):
+            return super().check_access(user_id, conversation_id, required_level, **options)
+
+    app, provider = _app(db_uri, tmp_path, _factory_for({ALICE, BOB} if caller_on else {ALICE}))
+    permissions = OwnCheck(db_uri)
+    sessions = SqlAlchemyConversationStore(db_uri)
+    async with _client(app) as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        root = sessions.create_conversation(agent_id=AGENT_ID, project_id=project_id)
+        child = sessions.create_conversation(
+            agent_id=AGENT_ID, parent_conversation_id=root.id, kind="sub_agent"
+        )
+        # With only the project's Read, a cold GET with the caller's flag on reads the root's
+        # grants and asks its project once each, and a watch of only the child agrees with GET.
+        permissions.grant(ALICE, root.id, LEVEL_OWNER)
+        _shares(db_uri, project_id, LEVEL_READ)
+        provider.calls.clear()
+        with _root_reads(db_uri, session_permissions={root.id}) as reads:
+            got = await client.get(f"/v1/sessions/{child.id}", headers=AS_BOB)
+        assert got.json()["permission_level"] == LEVEL_READ
+        asks = [name for name, _ in provider.calls].count("session_levels")
+        # Then main's side-chat owner check; with the caller's flag off, main's check runs first.
+        assert (*reads.values(), asks) == (([2, 1], 1) if caller_on else ([1, 1, 1], 1))
+        levels = await _child_levels(app, client, child.id)
+        assert levels[0] == levels[3] == LEVEL_READ, levels
+        permissions.grant(BOB, root.id, LEVEL_OWNER)
+        permissions.grant(BOB, child.id, LEVEL_READ)
+        app.state.feature_flags.factory_reads.clear()
+        assert await _level(client, child.id) == LEVEL_OWNER
+        with project_session_access_scope(app.state.factory):
+            got = require_access_and_level_sync(BOB, child.id, LEVEL_READ, permissions, sessions)
+        # The SQL store and one overriding check_access each read the root's live project once.
+        assert (got.level, app.state.feature_flags.factory_reads.count(ALICE)) == (LEVEL_OWNER, 2)
+        assert await _child_levels(app, client, child.id) == [LEVEL_OWNER] * 4
+        app.state.feature_flags = _factory_for(set())
+        assert await _child_levels(app, client, child.id) == [LEVEL_READ] * 4
+        # With every flag off, main's uncached check denies a root grant revoked just now.
+        permissions.revoke(BOB, root.id)
+        assert (await client.get(f"/v1/sessions/{child.id}", headers=AS_BOB)).status_code == 404
+    app.state.factory.close()
+
+
+@pytest.mark.asyncio
+async def test_a_watch_shows_stored_grants_again_once_the_project_opts_out(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import omnigent.server.routes.sessions as sessions_routes
+
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 0.05)
+    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE}))
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+    SqlAlchemyPermissionStore(db_uri).grant(BOB, session_id, LEVEL_READ)
+    with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
+        ws.send_json({"type": "watch", "session_ids": [session_id]})
+        frame = ws.receive_json()
+        assert frame == {"type": "snapshot", "items": []}, frame
+        _set_opt_in(db_uri, project_id, enabled=False)
+        while (frame := ws.receive_json())["type"] != "changed":
+            assert frame["type"] == "heartbeat", frame
+    assert [(item["id"], item["permission_level"]) for item in frame["items"]] == [
+        (session_id, LEVEL_READ)
+    ]
+    app.state.factory.close()
 
 
 @pytest.mark.asyncio

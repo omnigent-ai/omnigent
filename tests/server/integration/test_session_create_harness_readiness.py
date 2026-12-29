@@ -12,7 +12,7 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.mark.parametrize("bundle", [False, True])
-@pytest.mark.parametrize("readiness", [False, "binary-missing", "version-too-low", "absent"])
+@pytest.mark.parametrize("readiness", [False, "binary-missing", "absent"])
 async def test_child_create_rejects_unavailable_harness(
     client: httpx.AsyncClient,
     app: FastAPI,

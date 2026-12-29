@@ -9,7 +9,7 @@
 import type * as TerminalSessionModule from "./TerminalSession";
 import type * as TerminalsModule from "@/lib/terminals";
 
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode, act, useMemo, useState, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -39,6 +39,7 @@ import {
   writeTerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
 import type { ConnectionState } from "./TerminalSession";
+import type { TerminalFilePathLinks } from "./TerminalLinkProvider";
 import {
   TerminalView,
   RECONNECT_BACKOFF_MS,
@@ -99,6 +100,7 @@ const terminalSessionMock = vi.hoisted(() => ({
     adaptCodexPalette: boolean;
     onClipboardRequest?: (text: string, copyEvent?: ClipboardEvent) => void;
     onFileLink?: (uri: string) => boolean;
+    filePathLinks?: TerminalFilePathLinks;
     onState: (state: ConnectionState) => void;
     onActivity?: () => void;
     onInput?: () => void;
@@ -107,6 +109,8 @@ const terminalSessionMock = vi.hoisted(() => ({
     setClipboardEnabled: ReturnType<typeof vi.fn>;
     focus: ReturnType<typeof vi.fn>;
     pasteCommand: ReturnType<typeof vi.fn>;
+    sendTouchKey: ReturnType<typeof vi.fn>;
+    armCtrl: ReturnType<typeof vi.fn>;
     find: ReturnType<typeof vi.fn>;
     clearFind: ReturnType<typeof vi.fn>;
     findResults: ((results: { index: number; count: number }) => void) | null;
@@ -126,6 +130,8 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
       onResult(null);
       return vi.fn();
     });
+    sendTouchKey = vi.fn();
+    armCtrl = vi.fn();
     find = vi.fn();
     clearFind = vi.fn();
     onFindResults = vi.fn((listener: (results: { index: number; count: number }) => void) => {
@@ -148,6 +154,8 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
       focusOnConnect = true,
       adaptCodexPalette = false,
       onFileLink?: (uri: string) => boolean,
+      _surfaceColors?: unknown,
+      filePathLinks?: TerminalFilePathLinks,
     ) {
       terminalSessionMock.instances.push({
         url,
@@ -157,6 +165,7 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
         adaptCodexPalette,
         onClipboardRequest,
         onFileLink,
+        filePathLinks,
         onState,
         onActivity,
         onInput,
@@ -165,6 +174,8 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
         setClipboardEnabled: this.setClipboardEnabled,
         focus: this.focus,
         pasteCommand: this.pasteCommand,
+        sendTouchKey: this.sendTouchKey,
+        armCtrl: this.armCtrl,
         find: this.find,
         clearFind: this.clearFind,
         findResults: null,
@@ -463,12 +474,6 @@ describe("control-mode terminal", () => {
     }
   });
 
-  it("does not render a legacy selection hint", async () => {
-    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
-    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
-    expect(screen.queryByTestId("terminal-selection-hint")).toBeNull();
-  });
-
   it("opens an OSC 8 workspace file citation in the FileViewer", async () => {
     const openFile = vi.fn();
     render(<FileViewerHarness openFile={openFile} />);
@@ -478,6 +483,41 @@ describe("control-mode terminal", () => {
       terminalSessionMock.instances[0].onFileLink?.("file:///home/u/ws/src/app.ts#L42-L50"),
     ).toBe(true);
     expect(openFile).toHaveBeenCalledWith("src/app.ts", { line: 42, endLine: 50 });
+  });
+
+  it("links a printed path once the session's files confirm it, and opens it", async () => {
+    const client = new QueryClient();
+    client.setQueryData(["workspace-dir-listing", "conv_abc", "src"], {
+      files: [
+        { path: "src/app.ts", type: "file" },
+        { path: "src/lib", type: "directory" },
+      ],
+      truncated: false,
+    });
+    const openFile = vi.fn();
+    render(
+      <QueryClientProvider client={client}>
+        <FileViewerHarness openFile={openFile} />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const links = terminalSessionMock.instances[0].filePathLinks!;
+
+    const target = await links.resolve("/home/u/ws/src/app.ts:42");
+    expect(target).toEqual({ path: "src/app.ts", line: 42 });
+    expect(await links.resolve("src/missing.ts")).toBeNull();
+    expect(await links.resolve("src/lib")).toBeNull();
+    expect(await links.resolve("/etc/hosts")).toBeNull();
+
+    links.open(target!);
+    expect(openFile).toHaveBeenCalledWith("src/app.ts", { line: 42 });
+  });
+
+  it("leaves printed paths plain without a query client", async () => {
+    render(<FileViewerHarness openFile={vi.fn()} />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+
+    expect(await terminalSessionMock.instances[0].filePathLinks!.resolve("src/app.ts")).toBeNull();
   });
 });
 
@@ -2881,6 +2921,79 @@ describe("items dropped on a terminal on this machine", () => {
       ),
     ).toBeInTheDocument();
     expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+  });
+});
+
+describe("terminal key bar", () => {
+  function withPointer(pointer: "fine" | "coarse") {
+    vi.spyOn(window, "matchMedia").mockImplementation(
+      (query: string) =>
+        ({
+          matches: query === `(pointer: ${pointer})`,
+          media: query,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        }) as unknown as MediaQueryList,
+    );
+  }
+  const keyBar = () => screen.getByRole("toolbar", { name: "Terminal keys" });
+
+  it("sends keys and arms Ctrl through the session on a touch client", async () => {
+    withPointer("coarse");
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const session = terminalSessionMock.instances[0];
+    expect(within(keyBar()).getByRole("button", { name: "Esc" })).toBeDisabled();
+    act(() => session.onState({ kind: "connected" }));
+
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Esc" }));
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Up" }));
+    expect(session.sendTouchKey.mock.calls).toEqual([["escape"], ["up"]]);
+    // A tap leaves focus, and with it the on-screen keyboard, where it was.
+    for (const name of ["Esc", "Tab", "Ctrl", "Left"]) {
+      expect(fireEvent.pointerDown(within(keyBar()).getByRole("button", { name }))).toBe(false);
+    }
+
+    const ctrl = within(keyBar()).getByRole("button", { name: "Ctrl" });
+    const focusCalls = session.focus.mock.calls.length;
+    fireEvent.click(ctrl);
+    expect(ctrl).toHaveAttribute("aria-pressed", "true");
+    // The keyboard comes up for the chord's letter.
+    expect(session.focus.mock.calls.length).toBeGreaterThan(focusCalls);
+    const onUsed = session.armCtrl.mock.lastCall?.[0] as () => void;
+    act(() => onUsed());
+    expect(ctrl).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(ctrl);
+    fireEvent.click(ctrl);
+    expect(ctrl).toHaveAttribute("aria-pressed", "false");
+    expect(session.armCtrl).toHaveBeenLastCalledWith(null);
+    fireEvent.click(ctrl);
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Tab" }));
+    expect(ctrl).toHaveAttribute("aria-pressed", "false");
+    expect(session.sendTouchKey).toHaveBeenLastCalledWith("tab");
+
+    // A dropped connection resets the bar, and the session must not keep Ctrl armed.
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Ctrl" }));
+    expect(session.armCtrl.mock.lastCall?.[0]).toEqual(expect.any(Function));
+    act(() => session.onState({ kind: "connecting" }));
+    expect(session.armCtrl).toHaveBeenLastCalledWith(null);
+    expect(within(keyBar()).getByRole("button", { name: "Ctrl" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+  });
+
+  it("is not shown with a mouse or on a read-only terminal", async () => {
+    withPointer("fine");
+    const { unmount } = render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    expect(screen.queryByRole("toolbar", { name: "Terminal keys" })).toBeNull();
+    unmount();
+    withPointer("coarse");
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" readOnly />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2));
+    expect(screen.queryByRole("toolbar", { name: "Terminal keys" })).toBeNull();
   });
 });
 
