@@ -18,11 +18,20 @@ import { createProjectFolder } from "@/lib/projectFolder";
 import type { Project } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import { queueProjectSetup } from "@/projectHome/FactorySetupProject";
-import { friendlyDirectoryError, friendlyProjectError } from "@/shell/NewProjectButton";
+import { friendlyDirectoryError, friendlyProjectError } from "@/shell/projectCreationErrors";
+
+/** A homepage option a project starts from. */
+export interface HomeProjectIdea {
+  title: string;
+  /** Custom's name for the project, which leaves the prompt to the person; a card uses its title. */
+  defaultName?: string;
+}
 
 export interface HomeProjectDraft {
   /** The starter card's title, which marks the chosen card. */
   ideaTitle: string;
+  /** Custom: the person writes the prompt. */
+  custom: boolean;
   name: string;
   /** A new folder under the projects folder, or the composer's current folder. */
   folder: "new" | "current";
@@ -52,10 +61,26 @@ function duplicateProjectMessage(): string {
   return friendlyProjectError(new Error("already exists"));
 }
 
-const FACTORY_OFF_MESSAGE = "The project was created, but Factory is off, so no Lead was started.";
+/** `base`, or `base 2`, `base 3`… when a saved project already has that name. */
+function untakenName(base: string, projects: readonly { id: string | null; name: string }[]) {
+  const taken = (name: string) =>
+    projects.some((project) => project.id !== null && project.name === name);
+  if (!taken(base)) return base;
+  for (let suffix = 2; ; suffix++) {
+    if (!taken(`${base} ${suffix}`)) return `${base} ${suffix}`;
+  }
+}
+
+const FACTORY_OFF_MESSAGE =
+  "The project was created, but Factory was off so no lead session was started.";
 
 const ONE_REPOSITORY_MESSAGE =
-  "A project works in one repository. Keep one in the sandbox's repositories to create it.";
+  "A project works in one repository. Keep one in the sandbox’s repositories to create it.";
+
+// The notice's own Try again link follows this.
+const CREATE_FAILED_MESSAGE = "The project couldn’t be created.";
+// Names the folder menu's "Choose another folder…" item; home has no checkbox.
+const OTHER_FOLDER_HINT = "Choose another folder.";
 
 /** The chosen starter card's project: its name and folder, then its creation. */
 export function useHomeProject({
@@ -71,6 +96,8 @@ export function useHomeProject({
   onCreated: (project: Project) => void;
 }) {
   const [draft, setDraft] = useState<HomeProjectDraft | null>(null);
+  // Custom's default name until the person renames the project or creates it.
+  const [defaultName, setDefaultName] = useState<string | null>(null);
   const [phase, setPhase] = useState<HomeProjectPhase | null>(null);
   const [error, setError] = useState<HomeProjectError | null>(null);
   // The label of the approval-skipping mode the project replaced with the harness default.
@@ -98,25 +125,40 @@ export function useHomeProject({
     setSavedProject(null);
   };
 
-  const enter = (idea: { title: string }) => {
+  const enter = (idea: HomeProjectIdea) => {
     if (phase !== null) return;
     // Another card keeps the composer's mode, so a mode it replaced stays explained.
     const keptModeReset = draft !== null ? modeReset : null;
     reset();
     setModeReset(keptModeReset);
-    setDraft({ ideaTitle: idea.title, name: idea.title, folder: "new" });
+    setDefaultName(idea.defaultName ?? null);
+    setDraft({
+      ideaTitle: idea.title,
+      custom: idea.defaultName !== undefined,
+      name: idea.defaultName ?? idea.title,
+      folder: "new",
+    });
   };
 
   const leave = () => {
     reset();
     setDraft(null);
+    setDefaultName(null);
   };
 
   const update = (changes: Partial<Pick<HomeProjectDraft, "name" | "folder">>) => {
     if (phase !== null || savedProject !== null) return;
     setError(null);
+    if (changes.name !== undefined) setDefaultName(null);
     setDraft((current) => (current ? { ...current, ...changes } : current));
   };
+
+  // A default name skips one a saved project has, even one listed after Custom was chosen,
+  // so Send doesn't open on the taken-name error.
+  const shownDraft =
+    draft !== null && defaultName !== null
+      ? { ...draft, name: untakenName(defaultName, projects) }
+      : draft;
 
   const fail = (failure: unknown) => {
     setPhase(null);
@@ -133,7 +175,7 @@ export function useHomeProject({
     ) {
       setError({ message: failure.message, retryable: false });
     } else {
-      const message = friendlyProjectError(failure);
+      const message = friendlyProjectError(failure, CREATE_FAILED_MESSAGE);
       setError({ message, retryable: message !== duplicateProjectMessage() });
     }
   };
@@ -156,7 +198,13 @@ export function useHomeProject({
   const setupWaits = savedProject !== null && !factoryOn;
 
   const submit = async (request: HomeProjectRequest) => {
-    if (draft === null || phase !== null || setupWaits || factoryProject.factoryInFlight()) return;
+    if (shownDraft === null || phase !== null || setupWaits || factoryProject.factoryInFlight())
+      return;
+    // The project keeps the name it's created with, whatever the list shows later.
+    if (defaultName !== null) {
+      setDefaultName(null);
+      setDraft(shownDraft);
+    }
     const run = ++generation.current;
     const isCurrent = () => run === generation.current;
     const onProgress = (step: "creating-project" | "starting-lead") =>
@@ -170,7 +218,7 @@ export function useHomeProject({
         if (created === null) return setPhase(null);
         return handOff(created, request.brief);
       }
-      const name = draft.name.trim();
+      const name = shownDraft.name.trim();
       if (projects.some((project) => project.id !== null && project.name === name)) {
         setPhase(null);
         return setError({ message: duplicateProjectMessage(), retryable: false });
@@ -233,14 +281,14 @@ export function useHomeProject({
     } catch (failure) {
       if (isCurrent()) {
         setPhase(null);
-        setError({ message: friendlyDirectoryError(failure), retryable: true });
+        setError({ message: friendlyDirectoryError(failure, OTHER_FOLDER_HINT), retryable: true });
       }
       return null;
     }
   };
 
   return {
-    draft,
+    draft: shownDraft,
     phase,
     busy: phase !== null,
     error: setupWaits ? { message: FACTORY_OFF_MESSAGE, retryable: false } : error,

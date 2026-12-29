@@ -30,6 +30,7 @@ from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import session_stream
+from omnigent.server.activity_logging import ActivityLog, install_server_activity_observer
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.smart_routing import RoutingResult, RoutingSettings
 from tests._helpers.polling import poll_until_async
@@ -273,6 +274,8 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.home_dir: str | None = None
         self.registry: dict[str, object] | None = None
         self.disk_size_gb: int | None = None
+        self.cpus: int | None = None
+        self.memory_mib: int | None = None
         self.base_url: str | None = None
         self.gateway_profile: str | None = None
         self.snapshot_name: str | None = None
@@ -555,6 +558,8 @@ def install_fake_boxlite_launcher(
         home_dir: str | None = None,
         registry: dict[str, object] | None = None,
         disk_size_gb: int | None = None,
+        cpus: int | None = None,
+        memory_mib: int | None = None,
     ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.endpoint = endpoint
@@ -563,6 +568,8 @@ def install_fake_boxlite_launcher(
         fake.home_dir = home_dir
         fake.registry = registry
         fake.disk_size_gb = disk_size_gb
+        fake.cpus = cpus
+        fake.memory_mib = memory_mib
         return fake
 
     monkeypatch.setattr(boxlite_mod, "BoxliteSandboxLauncher", _ctor)
@@ -1481,3 +1488,27 @@ def record_calling_threads(
 
         monkeypatch.setattr(target, method_name, recording)
     return calling_threads
+
+
+class RecordingObserver:
+    """A server activity observer that records every log it's handed."""
+
+    def __init__(self) -> None:
+        self.logs: list[ActivityLog] = []
+
+    def handle(self, activity: ActivityLog) -> None:
+        self.logs.append(activity)
+
+    def named(self, name: str) -> list[ActivityLog]:
+        """The recorded logs of the operation *name*, in the order they were logged."""
+        return [r for r in self.logs if r.name == name]
+
+
+def observe_activity(observer: RecordingObserver | None = None) -> RecordingObserver:
+    """Install *observer*, or a new one, to record the server's activity logs.
+
+    ``create_app`` installs the observer it was passed, so call this once the app is built.
+    """
+    observer = observer if observer is not None else RecordingObserver()
+    install_server_activity_observer(observer)
+    return observer

@@ -432,12 +432,12 @@ describe("the mandate proposal card", () => {
     expect(server.mandate).toBe("## Goals\nShip weekly.");
   });
 
-  it("dismisses the proposal and leaves the mandate", async () => {
+  it("rejects the proposal and leaves the mandate", async () => {
     const server = serve();
     renderTranscript([proposalReply()]);
     await statusOf("Waiting for review");
-    fireEvent.click(within(card()).getByRole("button", { name: "Dismiss" }));
-    await statusOf("Dismissed");
+    fireEvent.click(within(card()).getByRole("button", { name: "Reject" }));
+    await statusOf("Rejected");
     expect(server.mandate).toBe("## Goals\nShip weekly.");
   });
 
@@ -446,7 +446,7 @@ describe("the mandate proposal card", () => {
     server.outcomes.set(PROPOSAL, { state: "replaced", text: PROPOSED });
     renderTranscript([proposalReply()]);
     await statusOf("Replaced by a newer proposal");
-    expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
+    expect(within(card()).queryByRole("button", { name: /Reject|Edit|Accept/ })).toBeNull();
     // Its text folds away, as for any resolved proposal.
     expect(within(card()).getByRole("button", { name: "Proposed text" })).toBeVisible();
     expect(within(card()).queryByRole("region", { name: "Proposed mandate" })).toBeNull();
@@ -458,21 +458,21 @@ describe("the mandate proposal card", () => {
     server.proposals.forEach((item) => (item.updated_at = 1));
     const { client } = renderTranscript([proposalReply()]);
     await statusOf("Replaced by a newer proposal");
-    expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
+    expect(within(card()).queryByRole("button", { name: /Reject|Edit|Accept/ })).toBeNull();
     // The newer one is accepted elsewhere and leaves the list; the server still says so.
     server.proposals = server.proposals.filter((item) => item.id !== NEWER);
     await act(() =>
       client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
     );
     await statusOf("Replaced by a newer proposal");
-    expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
+    expect(within(card()).queryByRole("button", { name: /Reject|Edit|Accept/ })).toBeNull();
   });
 
   it("reads one the oldest servers list beside a newer one as replaced, though they don't say", async () => {
     serve({ pending: [PROPOSAL, NEWER] });
     renderTranscript([proposalReply()]);
     await statusOf("Replaced by a newer proposal");
-    expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
+    expect(within(card()).queryByRole("button", { name: /Reject|Edit|Accept/ })).toBeNull();
   });
 
   it("offers an older server's earlier proposal again once the newer one's card resolves it", async () => {
@@ -614,7 +614,7 @@ describe("the mandate proposal card", () => {
     await act(() =>
       client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
     );
-    await statusOf("Dismissed");
+    await statusOf("Rejected");
     expect(within(card()).queryByRole("textbox", { name: "Edited mandate" })).toBeNull();
     expect(within(card()).getByRole("status")).toHaveTextContent(
       "This proposal was resolved elsewhere while you were editing.",
@@ -631,7 +631,7 @@ describe("the mandate proposal card", () => {
   it.each([
     ["accepted", "Accepted"],
     ["edited", "Accepted with edits"],
-    ["dismissed", "Dismissed"],
+    ["dismissed", "Rejected"],
   ])(
     "after a reload, reads a %s proposal once for every block that shows it",
     async (outcome, label) => {
@@ -661,7 +661,7 @@ describe("the mandate proposal card", () => {
         client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
       );
       await statusOf("No longer waiting");
-      expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
+      expect(within(card()).queryByRole("button", { name: /Reject|Edit|Accept/ })).toBeNull();
       // It keeps the text it showed, folded like any resolved proposal's.
       fireEvent.click(within(card()).getByRole("button", { name: "Proposed text" }));
       expect(within(card()).getByText("Ship daily.")).toBeVisible();
@@ -673,7 +673,7 @@ describe("the mandate proposal card", () => {
     renderTranscript([proposalReply()]);
     await statusOf("Waiting for review");
     expect(within(card()).getByText("A Manager or the project owner can accept it.")).toBeVisible();
-    expect(within(card()).queryByRole("button", { name: /Accept|Edit|Dismiss/ })).toBeNull();
+    expect(within(card()).queryByRole("button", { name: /Accept|Edit|Reject/ })).toBeNull();
   });
 
   it("offers no diff for a project's first mandate", async () => {

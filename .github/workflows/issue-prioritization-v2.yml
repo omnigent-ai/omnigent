@@ -81,6 +81,8 @@ jobs:
       - name: Install uv
         if: vars.ISSUE_PRIORITIZATION_V2_ENABLED == 'true'
         uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: false
 
       - name: Grade, label, and comment
         if: vars.ISSUE_PRIORITIZATION_V2_ENABLED == 'true'

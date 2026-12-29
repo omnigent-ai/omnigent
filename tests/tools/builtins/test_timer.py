@@ -23,8 +23,10 @@ import pytest
 from omnigent.spec import AgentSpec
 from omnigent.tools.base import ToolContext
 from omnigent.tools.builtins.timer import (
+    DURABLE_TIMER_MIN_SECONDS,
     SysTimerCancelTool,
     SysTimerSetTool,
+    resolve_durable_timer_min_seconds,
     validate_timer_set_args,
 )
 from omnigent.tools.manager import ToolManager
@@ -343,3 +345,23 @@ def test_timers_independent_of_async_enabled() -> None:
     assert "sys_call_async" not in names
     assert "sys_read_inbox" not in names
     assert "sys_cancel_async" not in names
+
+
+def test_durable_timer_min_defaults_when_the_test_override_is_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DURABLE_TIMER_MIN_SECONDS", raising=False)
+    assert resolve_durable_timer_min_seconds() == float(DURABLE_TIMER_MIN_SECONDS)
+
+
+def test_durable_timer_min_reads_the_test_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_TEST_DURABLE_TIMER_MIN_SECONDS", "30")
+    assert resolve_durable_timer_min_seconds() == 30.0
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-5", "", "nan", "inf", "-inf"])
+def test_durable_timer_min_ignores_an_unusable_override(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_TEST_DURABLE_TIMER_MIN_SECONDS", bad)
+    assert resolve_durable_timer_min_seconds() == float(DURABLE_TIMER_MIN_SECONDS)

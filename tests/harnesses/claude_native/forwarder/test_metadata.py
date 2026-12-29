@@ -617,7 +617,7 @@ async def test_relay_permission_mode_mirrors_switch_and_dedupes() -> None:
     mirrored. The launch mode is posted as well: a manual-mode session has no
     mode label and no launch flag, so skipping it would leave the web picker
     with nothing to render. An unchanged footer stays quiet, and a footerless
-    (``None``) read must not post a reversal.
+    (``None``) read reports unknown after three consecutive polls.
     """
     dedupe = forwarder._ForwardDedupeState()
     posts: list[dict[str, Any]] = []
@@ -658,46 +658,14 @@ async def test_relay_permission_mode_mirrors_switch_and_dedupes() -> None:
         await _relay("auto")
         assert len(posts) == 2
 
-        # A footerless pane reads as unknown and must not post a reversal.
+        # A footerless pane reports unknown rather than keeping a stale mode;
+        # the first two unreadable polls post nothing (the debounce).
+        await _relay(None)
         await _relay(None)
         assert len(posts) == 2
-        assert dedupe.posted_permission_mode == "auto"
-
-
-@pytest.mark.asyncio
-async def test_relay_permission_mode_posts_manual_launch_mode() -> None:
-    """
-    A manual-mode launch publishes a mode, keeping the picker reachable.
-
-    Manual is the default, and launching into it writes no
-    ``--permission-mode`` arg and no mode label, leaving the pane footer as the
-    only source. The first relay must post it: with no mode stored the web
-    picker hides itself, and manual becomes a state no one can switch out of.
-    """
-    dedupe = forwarder._ForwardDedupeState()
-    posts: list[dict[str, Any]] = []
-
-    def _handle_request(request: httpx.Request) -> httpx.Response:
-        """Accept the POST and record its payload."""
-        posts.append(json.loads(request.content.decode("utf-8")))
-        return httpx.Response(202, json={})
-
-    transport = httpx.MockTransport(_handle_request)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        await forwarder._relay_permission_mode(
-            client,
-            session_id="conv_abc",
-            mode="default",
-            dedupe=dedupe,
-        )
-
-    assert posts == [
-        {
-            "type": "external_permission_mode_change",
-            "data": {"permission_mode": "default", "initial_observation": True},
-        }
-    ]
-    assert dedupe.posted_permission_mode == "default"
+        await _relay(None)
+        assert posts[-1]["data"] == {"permission_mode": "unknown", "initial_observation": True}
+        assert dedupe.posted_permission_mode == "unknown"
 
 
 @pytest.mark.asyncio

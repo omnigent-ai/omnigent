@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { useState } from "react";
 import { useLocation, useNavigationType } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { onlineManager } from "@tanstack/react-query";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import userEvent from "@testing-library/user-event";
@@ -101,6 +101,70 @@ describe("Factory files", () => {
       ["/?folder=design%2Fresearch"],
     );
     expect(await screen.findByText("This folder is empty.")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Saved project files: uploads and ticket attachments. Files that the Lead and roles write in their working folders are in their sessions.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  const readableLead = {
+    active_session_id: "session-lead",
+    active_session: {
+      id: "session-lead",
+      title: "Lead",
+      state: "idle",
+      pending_elicitations_count: 0,
+      blocked_on: null,
+      updated_at: 0,
+    },
+  };
+  it.each([
+    { roster: "a readable session", session: readableLead, canEdit: true, linked: true },
+    { roster: "a readable session", session: readableLead, canEdit: false, linked: true },
+    {
+      roster: "no session",
+      session: { active_session_id: null, active_session: null },
+      canEdit: true,
+      linked: false,
+    },
+    // Only the server's readable summary links; a bare id may name an unreadable session.
+    {
+      roster: "an id without its readable session",
+      session: { active_session_id: "session-lead" },
+      canEdit: true,
+      linked: false,
+    },
+  ])(
+    "offers the cached Lead session for $roster with edit access $canEdit",
+    async ({ session, canEdit, linked }) => {
+      const state = await serve();
+      const client = new QueryClient();
+      client.setQueryData(
+        factoryKeys.identities("project"),
+        page([{ id: "lead", name: "Lead", is_lead: true, ...session }]),
+      );
+      mount(
+        <ProjectFilesView projectId="project" projectName="Example" canEdit={canEdit} level={2} />,
+        client,
+      );
+      await screen.findByRole("button", { name: /Design notes/ });
+      const link = screen.queryByRole("link", { name: "Open the Lead's session" });
+      if (linked) expect(link).toHaveAttribute("href", "/c/session-lead");
+      else expect(link).not.toBeInTheDocument();
+      expect(state.requests.some(({ url }) => url.pathname.endsWith("/identities"))).toBe(false);
+    },
+  );
+
+  it("keeps the unsupported-server state unchanged", async () => {
+    const state = await serve();
+    state.onRequest = ({ url }) =>
+      url.pathname.endsWith("/files")
+        ? json({ error: { code: "not_found", message: "Not found" } }, 404)
+        : undefined;
+    mount(<ProjectFilesView projectId="project" projectName="Example" canEdit level={2} />);
+    await screen.findByText("Files are not available on this server.");
+    expect(screen.queryByText(/Saved project files:/)).not.toBeInTheDocument();
   });
 
   it.each(["files", "folders"])(
@@ -550,7 +614,7 @@ describe("Factory files", () => {
       if (management) {
         await manage();
         fill("Move to folder", "archive");
-        if (source === "delete") click("Delete file…");
+        if (source === "delete") click("Delete file");
         const oldControl = button(source === "move" ? "Move" : "Delete permanently");
         expect(oldControl).toBeEnabled();
         act(downgrade);
@@ -626,6 +690,7 @@ describe("Factory files", () => {
 
   it.each([
     ["text/plain", 2],
+    ["text/html", 2],
     ["application/pdf", 8],
     ["image/png", 10],
     ["video/mp4", 50],
@@ -656,7 +721,24 @@ describe("Factory files", () => {
     expect(state.requests.filter((r) => r.url.pathname.endsWith("/comments"))).toHaveLength(2);
   });
 
-  it.each(["text/html", "image/svg+xml", "application/octet-stream"])(
+  it("previews uploaded HTML in the shared sandbox", async () => {
+    const state = await serve();
+    state.file.content_type = "text/html";
+    state.content = "<h1>Project preview</h1><script>unsafe()</script>";
+    mount();
+    const frame = await screen.findByTitle("HTML preview");
+    expect(frame.tagName).toBe("IFRAME");
+    expect(frame.getAttribute("srcdoc")).toContain(state.content);
+    expect(frame).toHaveAttribute("sandbox");
+    const sandbox = frame.getAttribute("sandbox")!;
+    expect(sandbox).not.toContain("allow-same-origin");
+    expect(sandbox).not.toContain("allow-top-navigation");
+    expect(
+      screen.queryByText("Preview unavailable for this file type. Download to open it."),
+    ).toBeNull();
+  });
+
+  it.each(["image/svg+xml", "application/octet-stream"])(
     "keeps unsupported uploaded bytes inert: %s",
     async (mime) => {
       const state = await serve();
@@ -983,7 +1065,7 @@ describe("Factory files", () => {
       ["/?artifact=file&comment=comment"],
     );
     await manage();
-    click("Delete file…");
+    click("Delete file");
     let confirm = await screen.findByRole("button", { name: "Delete permanently" });
     fireEvent.click(
       within(confirm.closest<HTMLElement>('[role="dialog"]')!).getByRole("button", {
@@ -991,7 +1073,7 @@ describe("Factory files", () => {
       }),
     );
     expect(writes(state)).toEqual([]);
-    click("Delete file…");
+    click("Delete file");
     confirm = await screen.findByRole("button", { name: "Delete permanently" });
     fireEvent.click(confirm);
     fireEvent.keyDown(document, { key: "Escape" });
@@ -1055,7 +1137,7 @@ describe("Factory files", () => {
           await screen.findByRole("button", { name: "Actions for Design notes" }),
           { button: 0 },
         );
-        fireEvent.click(await screen.findByRole("menuitem", { name: "Rename…" }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
         await screen.findByLabelText("Name");
         fill("Name", "Revised title");
         fill("URL", "https://example.com/revised");
@@ -1092,7 +1174,7 @@ describe("Factory files", () => {
           await screen.findByRole("button", { name: "Actions for Design notes" }),
           { button: 0 },
         );
-        fireEvent.click(await screen.findByRole("menuitem", { name: "Move to…" }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Move to" }));
         fill("Move to folder", "archive");
         click("Move");
       } else {
@@ -2100,7 +2182,7 @@ describe("project comment draft lifetimes", () => {
       }
       const finish = status === 500 ? holdRequest(state, "DELETE") : null;
       await manage();
-      click("Delete file…");
+      click("Delete file");
       fireEvent.click(await screen.findByRole("button", { name: "Delete permanently" }));
       if (finish) {
         cleanup();

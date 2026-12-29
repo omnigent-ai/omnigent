@@ -1,13 +1,17 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
+import { DocumentTitle, joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import {
+  memo,
+  type ComponentProps,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -34,6 +38,7 @@ import {
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
+  CircleAlertIcon,
   HouseIcon,
   PanelsTopLeftIcon,
   ScrollTextIcon,
@@ -41,6 +46,7 @@ import {
 import { toast } from "sonner";
 import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Button } from "@/components/ui/button";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
@@ -53,8 +59,10 @@ import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import {
   Link,
   useLocation,
+  isNewNavigation,
   useNavigate,
   useNavigationType,
+  useIsInitialNavigation,
   useReplaceSearchParams,
   useSearchParams,
 } from "@/lib/routing";
@@ -68,6 +76,7 @@ import {
   sumTicketCounts,
   getReadState,
   getTicketSummary,
+  getTicketCounts,
   listTickets,
   setHomeSpace,
   ticketGroupings,
@@ -75,14 +84,25 @@ import {
   writeErrorMessage,
   type TicketActions,
   type FactoryStage,
+  type FactoryWorkRules,
   type StageCount,
   type Ticket,
   type TicketGroup,
   type TicketReadState,
   type TicketReadPages,
+  type TicketSeenAcknowledgements,
 } from "@/lib/factoryApi";
 import { isSupersededWrite } from "@/lib/supersededWrite";
+import {
+  registerRateLimitRecovery,
+  rateLimitRefusalCount,
+  rateLimitRemainingMs,
+} from "@/lib/throttleWindow";
+import { createStoredPreference } from "@/lib/storedChoicePreference";
+import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { ApiError } from "@/lib/sessionsApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { TicketFilterMenu } from "./FactoryTicketFilterMenu";
@@ -94,6 +114,7 @@ import {
   ticketFiltersFromSearch,
   isExplicitNow,
   ticketFilterSearch,
+  ticketFilterRestrictions,
   withTicketFilters,
   writeSavedTicketFilters,
   type TicketFilters,
@@ -103,32 +124,43 @@ import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
+import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
+import { FactoryHomeSpaceNotice, suggestableHomeSpace } from "./FactoryHomeSpaceNotice";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectMemory } from "./FactoryProjectMemory";
-import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
+import { isSpaceUnavailable, useSpace, useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import {
   FactorySetupProject,
   FactorySetupProjectSender,
+  FactorySetupUnderway,
   LEAD_STARTING_STATUS,
   useLeadTranscriptEmpty,
-  useSetupCommandQueued,
-  useSetupPromptVisible,
+  useSetupCommandPending,
+  useSetupKnownComplete,
+  useSetupPrompt,
 } from "./FactorySetupProject";
-import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
+import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
   FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
   FactoryProjectToolsRail,
   availableProjectTool,
+  isDialogProjectTool,
   type FactoryProjectToolId,
 } from "./FactoryProjectToolsRail";
-import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
+import {
+  REVIEWER_SETUP_ATTENTION,
+  resolveReviewStageName,
+  useReviewerSetupNeeded,
+} from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { useRefreshSettingsOnRefusal, useReportRefusal } from "./useFactoryRefusal";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
 import { useFactoryUpdatesProject } from "./useTicketActivityPush";
@@ -142,36 +174,90 @@ import {
   useProjectComposerStore,
 } from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
-import {
-  BOARD_PADDING_PX,
-  collapsedLanes,
-  useLanePreferences,
-  usePhoneLane,
-} from "./factoryBoardLanes";
+import { collapsedLanes, useLanePreferences, usePhoneLane } from "./factoryBoardLanes";
 import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
 import {
   FACTORY_NEW_TICKET,
   PROJECT_PANEL_CHAT_PARAM,
   PROJECT_PANEL_SESSION_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
+  PROJECT_OPEN_LEAD_PARAM,
   PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
   PROJECT_LEAD_TRIGGER_ATTRIBUTE,
   PROJECT_TOOL_PARAM,
+  liveRoleForSession,
   projectBoardSessionPanelSearch,
   projectToolSearch,
+  restoredView,
   withLegacyFilesTool,
+  withRestoredView,
 } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
-  hasReviewWorkflow,
   readFactorySettings,
   useFactoryProject,
 } from "./useFactoryProject";
 import { useFinishedFold } from "./useFinishedFold";
 import { useFactoryLead } from "./useFactoryLead";
 import { isProjectSessionPanelOpen, useProjectLeadRequest } from "./ProjectLeadButton";
+import { usePreviousPanelSession } from "./usePreviousPanelSession";
 
 const SEARCH_DEBOUNCE_MS = 250;
+
+// A close before identity resolves must survive leaving the project.
+const pendingPanelClears = new Map<string, { ticket?: boolean; session?: boolean }>();
+
+/** The view a project URL's tab names; the Board has no tab. */
+function projectViewTab(tab: string | null): "home" | "rules" | "" {
+  return tab === "home" || tab === "rules" ? tab : "";
+}
+
+/** The view and panels *viewerId* last left *projectId* on, kept in this browser. */
+function factoryBoardMemory(viewerId: string, projectId: string) {
+  const key = (name: string) => `omnigent.factoryBoard.${name}.${viewerId}.${projectId}`;
+  return {
+    sessionPreference: createStoredPreference(key("sessionPanel"), (stored) => stored, ""),
+    ticketPreference: createStoredPreference(key("ticketPanel"), (stored) => stored, ""),
+    viewPreference: createStoredPreference(key("view"), projectViewTab, ""),
+  };
+}
+
+/** Parameters with which a project link names its own panel, so no remembered one returns. */
+const PROJECT_PANEL_PARAMS = [
+  PROJECT_PANEL_SESSION_PARAM,
+  PROJECT_PANEL_TICKET_PARAM,
+  PROJECT_OPEN_LEAD_PARAM,
+  PROJECT_TOOL_PARAM,
+  "view",
+];
+
+/** Adds the ticket and chat saved in *stored* to *search*, returning the ticket, if any. */
+function addRememberedTicket(search: URLSearchParams, stored: string): string | null {
+  const remembered = new URLSearchParams(stored);
+  const ticketId = remembered.get(PROJECT_PANEL_TICKET_PARAM);
+  if (!ticketId || ticketId === FACTORY_NEW_TICKET) return null;
+  search.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
+  const chat = remembered.get(PROJECT_PANEL_CHAT_PARAM);
+  if (chat !== null) search.set(PROJECT_PANEL_CHAT_PARAM, chat);
+  return ticketId;
+}
+
+/** *search* on the Home or Config view the viewer left the project on, with its ticket. */
+function rememberedViewSearch(
+  search: URLSearchParams,
+  viewerId: string,
+  projectId: string,
+): { search: URLSearchParams; ticketId: string | null } | null {
+  const { ticketPreference, viewPreference } = factoryBoardMemory(viewerId, projectId);
+  const view = viewPreference.read();
+  if (!view) return null;
+  const next = new URLSearchParams(search);
+  next.set("tab", view);
+  const ticketId = pendingPanelClears.get(projectId)?.ticket
+    ? null
+    : addRememberedTicket(next, ticketPreference.read());
+  return { search: next, ticketId };
+}
 
 /** One loaded page of a lane: its tickets and which of them the caller hasn't read. */
 export interface LanePage {
@@ -194,6 +280,9 @@ function FactoryBoardPlaceholder({
     </div>
   );
 }
+/** A project page's views, as its tabs and the browser tab title name them. */
+const PROJECT_VIEW_LABELS = { home: "Home", board: "Board", rules: "Config" } as const;
+
 /** The ticket board for a Factory project; any other project keeps its sessions board. */
 export function FactoryProjectGate({
   projectName,
@@ -210,9 +299,49 @@ export function FactoryProjectGate({
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
   useFactoryUpdatesProject(projectId);
-  if (pending) {
+  const [searchParams] = useSearchParams();
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const initialNavigation = useIsInitialNavigation();
+  const replaceSearchParams = useReplaceSearchParams();
+  const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId);
+  // An arrival on the bare project URL takes in the Home or Config view the viewer left, and
+  // its ticket, before the board mounts, so the Board never shows first. Back keeps its URL.
+  const [arrivedProject, setArrivedProject] = useState<string | null>(null);
+  const arriving =
+    projectId !== null &&
+    arrivedProject !== projectId &&
+    (navigationType === "PUSH" || initialNavigation) &&
+    !composer &&
+    !searchParams.has("tab") &&
+    !hasTicketFilterParams(searchParams) &&
+    !PROJECT_PANEL_PARAMS.some((name) => searchParams.has(name));
+  const returnTo =
+    projectId !== null && arriving && viewerId !== null
+      ? rememberedViewSearch(searchParams, viewerId, projectId)
+      : null;
+  // An arrival before the viewer is known, as after a failed /v1/me, restores once they are.
+  const waitingForViewer = arriving && viewerId === null;
+  if (projectId !== null && arrivedProject !== projectId && returnTo === null && !waitingForViewer)
+    setArrivedProject(projectId);
+  // A project without Factory ends the visit, so a link back is a new arrival.
+  if (!pending && projectId === null && arrivedProject !== null) setArrivedProject(null);
+  const returnSearch = returnTo?.search.toString() ?? null;
+  const returnTicket = returnTo?.ticketId ?? null;
+  useLayoutEffect(() => {
+    if (returnSearch === null) return;
+    replaceSearchParams(returnSearch, withRestoredView(location.state, returnTicket));
+  }, [returnSearch, returnTicket, replaceSearchParams, location.state]);
+  // Until the project's settings load, name the view the link asks for.
+  const placeholderView =
+    projectViewTab(returnTo?.search.get("tab") ?? searchParams.get("tab")) || "board";
+  const placeholderTitle = (
+    <DocumentTitle title={joinTitle(projectName, PROJECT_VIEW_LABELS[placeholderView])} />
+  );
+  if (pending || returnTo !== null) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
+        {placeholderTitle}
         <div className="flex flex-1 justify-center py-10">
           <Spinner className="size-5 text-muted-foreground" aria-label="Loading project" />
         </div>
@@ -222,6 +351,7 @@ export function FactoryProjectGate({
   if (error) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
+        {placeholderTitle}
         <div role="alert" className="flex flex-1 flex-col items-center gap-3 p-6">
           <p>
             {error instanceof AmbiguousFactoryProjectError
@@ -249,7 +379,12 @@ export function FactoryProjectGate({
   );
 }
 
-function FactoryProjectHome({
+function FactoryProjectHome(props: ComponentProps<typeof FactoryProjectHomeContent>) {
+  const searchQuery = useDebouncedValue(props.searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  return <FactoryProjectHomeContent {...props} searchQuery={searchQuery} />;
+}
+
+const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   owner,
   projectId,
   projectName,
@@ -287,6 +422,9 @@ function FactoryProjectHome({
   }, [eligibilityViewerId, viewerId, refetchSettings]);
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const initialNavigation = useIsInitialNavigation();
   const replaceSearchParams = useReplaceSearchParams();
   // @deprecated Old Summary links open the Board without their Summary-only parameters.
   // Remove this redirect in 0.29.0.
@@ -297,6 +435,7 @@ function FactoryProjectHome({
     next.delete("section");
     replaceSearchParams(next);
   }, [searchParams, replaceSearchParams]);
+  const tab = searchParams.get("tab");
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
   // The rail’s Lead toggle loads the roster on a fresh board, even with Team closed.
@@ -315,6 +454,9 @@ function FactoryProjectHome({
         isProjectSessionPanelOpen(searchParams, requestedSessionId),
     ) ?? null;
   const sessionPanelId = sessionPanelIdentity?.active_session_id ?? null;
+  // The team chat the panel moved here from, while the roster still has it.
+  const previousPanelSessionId = usePreviousPanelSession(sessionPanelId);
+  const previousPanelIdentity = liveRoleForSession(identities.data?.data, previousPanelSessionId);
   const boardRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const sessionPanelRef = useRef<HTMLElement>(null);
@@ -323,6 +465,8 @@ function FactoryProjectHome({
   const previousSessionPanel = useRef<string | null>(null);
   const previousSessionWasLead = useRef(true);
   const teamOpenedSession = useRef<string | null>(null);
+  // Config's Back to a chat moves focus into the chat panel it reopens.
+  const chatReturnTakesFocus = useRef(false);
   // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
   const chatSessionId =
@@ -336,6 +480,173 @@ function FactoryProjectHome({
   const splitRef = useRef<HTMLDivElement>(null);
   const boardAndTicketRef = useRef<HTMLDivElement>(null);
   const composerOpen = Boolean(composer);
+  const { sessionPreference, ticketPreference, viewPreference } = useMemo(
+    () =>
+      viewerId === null
+        ? { sessionPreference: null, ticketPreference: null, viewPreference: null }
+        : factoryBoardMemory(viewerId, projectId),
+    [viewerId, projectId],
+  );
+  const ticketPanelSearch = new URLSearchParams();
+  if (ticketId !== null && ticketId !== FACTORY_NEW_TICKET) {
+    ticketPanelSearch.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
+    if (chatSessionId !== null) ticketPanelSearch.set(PROJECT_PANEL_CHAT_PARAM, chatSessionId);
+  }
+  const ticketPanelChoice = ticketPanelSearch.toString();
+  const panelRestore = useRef({
+    preference: sessionPreference,
+    handled: false,
+    restoredTicket: null as string | null,
+    unavailableTicket: null as string | null,
+  });
+  const panelLocation = useRef({
+    preference: sessionPreference,
+    location,
+    tab,
+    ticketId,
+    requestedSessionId,
+    // Restore on an initial arrival or an in-app link, including one the gate took to its view.
+    canRestore:
+      navigationType === "PUSH" ||
+      initialNavigation ||
+      (navigationType === "REPLACE" && restoredView(location.state) !== null),
+  });
+  useLayoutEffect(() => {
+    const previous = panelLocation.current;
+    const sameScope = previous.preference === sessionPreference;
+    const newArrival = isNewNavigation(previous.location, location, navigationType);
+    panelLocation.current = {
+      preference: sessionPreference,
+      location,
+      tab,
+      ticketId,
+      requestedSessionId,
+      canRestore: newArrival ? navigationType === "PUSH" : previous.canRestore,
+    };
+    if (!sameScope) return;
+    if (newArrival) panelRestore.current.handled = false;
+    // Switching views hides panels without forgetting them.
+    if (previous.tab !== tab) return;
+    // A removed parameter on the same view closes that panel.
+    if (previous.ticketId !== null && ticketId === null) {
+      if (ticketPreference === null)
+        pendingPanelClears.set(projectId, { ...pendingPanelClears.get(projectId), ticket: true });
+      else ticketPreference.write("");
+      panelRestore.current.restoredTicket = null;
+      panelRestore.current.handled = true;
+    }
+    if (previous.requestedSessionId !== null && requestedSessionId === null) {
+      if (sessionPreference === null)
+        pendingPanelClears.set(projectId, { ...pendingPanelClears.get(projectId), session: true });
+      else sessionPreference.write("");
+      panelRestore.current.handled = true;
+    }
+  }, [
+    sessionPreference,
+    ticketPreference,
+    projectId,
+    location,
+    navigationType,
+    ticketId,
+    requestedSessionId,
+    tab,
+  ]);
+  const homeSpaceId =
+    owner && spacesEnabled && settings.data?.beta_available === true
+      ? (settings.data.home_space_id ?? null)
+      : null;
+  // A Home or Config no longer offered shows the Board, so it counts as the Board.
+  const unavailableView =
+    (tab === "home" && homeSpaceId === null) ||
+    (tab === "rules" && settings.data?.beta_available !== true);
+  const restorePanels = useCallback(() => {
+    if (panelRestore.current.preference !== sessionPreference) {
+      panelRestore.current = {
+        preference: sessionPreference,
+        handled: false,
+        restoredTicket: null,
+        unavailableTicket: null,
+      };
+    }
+    if (sessionPreference === null || ticketPreference === null || viewPreference === null) return;
+    // A close before identity resolved still forgets the viewer's saved panel.
+    const pendingClear = pendingPanelClears.get(projectId);
+    if (pendingClear) {
+      if (pendingClear.ticket) ticketPreference.write("");
+      if (pendingClear.session) sessionPreference.write("");
+      pendingPanelClears.delete(projectId);
+      panelRestore.current.handled = true;
+    }
+    const view = unavailableView ? "" : projectViewTab(searchParams.get("tab"));
+    if (viewPreference.read() !== view) viewPreference.write(view);
+    if (sessionPanelId !== null) {
+      panelRestore.current.handled = true;
+      panelRestore.current.restoredTicket = null;
+      if (ticketPreference.read()) ticketPreference.write("");
+      if (sessionPreference.read() !== sessionPanelId) sessionPreference.write(sessionPanelId);
+      return;
+    }
+    if (ticketId !== null) {
+      panelRestore.current.handled = true;
+      if (ticketId === FACTORY_NEW_TICKET) return;
+      if (panelRestore.current.restoredTicket !== ticketId)
+        panelRestore.current.restoredTicket = null;
+      if (panelRestore.current.unavailableTicket !== ticketId) {
+        panelRestore.current.unavailableTicket = null;
+        if (ticketPreference.read() !== ticketPanelChoice)
+          ticketPreference.write(ticketPanelChoice);
+      }
+      if (sessionPreference.read()) sessionPreference.write("");
+      return;
+    }
+    if (searchParams.has("tab") && !unavailableView) {
+      panelRestore.current.handled = false;
+      return;
+    }
+    if (PROJECT_PANEL_PARAMS.some((name) => searchParams.has(name)) || composerOpen) {
+      panelRestore.current.handled = true;
+      return;
+    }
+    if (panelRestore.current.handled) return;
+    if (!panelLocation.current.canRestore) {
+      panelRestore.current.handled = true;
+      return;
+    }
+    const next = new URLSearchParams(searchParams);
+    const rememberedTicketId = addRememberedTicket(next, ticketPreference.read());
+    if (rememberedTicketId !== null) {
+      panelRestore.current.handled = true;
+      panelRestore.current.restoredTicket = rememberedTicketId;
+      replaceSearchParams(next);
+      return;
+    }
+    const remembered = sessionPreference.read();
+    if (remembered && (!identities.isSuccess || identities.isFetching)) return;
+    panelRestore.current.handled = true;
+    if (!remembered) return;
+    if (liveRoleForSession(identities.data?.data, remembered) === null) {
+      sessionPreference.write("");
+      return;
+    }
+    replaceSearchParams(
+      new URLSearchParams(projectBoardSessionPanelSearch(searchParams, remembered)),
+    );
+  }, [
+    sessionPreference,
+    ticketPreference,
+    viewPreference,
+    unavailableView,
+    projectId,
+    ticketId,
+    ticketPanelChoice,
+    searchParams,
+    sessionPanelId,
+    composerOpen,
+    identities.isSuccess,
+    identities.isFetching,
+    identities.data,
+    replaceSearchParams,
+  ]);
   // Files hides behind an open ticket or the composer. Its tool stays in the URL, so it
   // returns once they close.
   // An old view=files link names the Files tool until the rewrite below replaces it.
@@ -360,6 +671,8 @@ function FactoryProjectHome({
   // The tool the page loads with leaves focus alone; one opened afterwards takes it.
   const [loadedTool, setLoadedTool] = useState(selectedTool);
   if (loadedTool !== null && selectedTool !== loadedTool) setLoadedTool(null);
+  // A dialog tool opens over the board, so only a panel tool changes the layout below.
+  const panelTool = isDialogProjectTool(selectedTool) ? null : selectedTool;
   // Too narrow for the board, ticket and tool side by side, the tool takes the ticket's place,
   // as it covers it on a phone. The ticket stays mounted but out of reach until the tool closes.
   const rowWidth = useElementWidth(splitRef);
@@ -368,7 +681,7 @@ function FactoryProjectHome({
     rowWidth < BOARD_MIN_WIDTH_PX + TICKET_MIN_WIDTH_PX + FACTORY_PROJECT_TOOL_MIN_WIDTH_PX;
   // An expanded ticket already stands in the board's place, so it fits beside the tool.
   const toolWouldCover =
-    ticketId !== null && selectedTool !== null && (phone || (narrowRow && !expanded));
+    ticketId !== null && panelTool !== null && (phone || (narrowRow && !expanded));
   // The tool covers only the ticket already open; one opened over it is the latest choice,
   // so it shows and the tool closes.
   const [ticketBeforeTool, setTicketBeforeTool] = useState(ticketId);
@@ -377,7 +690,7 @@ function FactoryProjectHome({
   const toolCoversTicket = toolWouldCover && !ticketOpenedOverTool;
   // Before the row is measured the tool may yet cover the ticket, so its activity waits.
   const toolMayCoverTicket =
-    toolCoversTicket || (ticketId !== null && selectedTool !== null && !expanded && rowWidth === 0);
+    toolCoversTicket || (ticketId !== null && panelTool !== null && !expanded && rowWidth === 0);
   const ticketPanelRef = useInertRef<HTMLElement>(toolCoversTicket, panelRef);
   const resize = useResizablePanel(
     ticketId !== null && !expanded && !phone,
@@ -406,10 +719,6 @@ function FactoryProjectHome({
     },
   );
   const queryClient = useQueryClient();
-  const homeSpaceId =
-    owner && spacesEnabled && settings.data?.beta_available === true
-      ? (settings.data.home_space_id ?? null)
-      : null;
   const homeOpen =
     sessionPanelId === null &&
     homeSpaceId !== null &&
@@ -421,9 +730,11 @@ function FactoryProjectHome({
     searchParams.get("tab") === "rules" &&
     !composerOpen;
   const selectedView = homeOpen ? "home" : rulesOpen ? "rules" : "board";
+  useDocumentTitle(joinTitle(projectName, PROJECT_VIEW_LABELS[selectedView]));
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
+  const [removeHomeSpaceFor, setRemoveHomeSpaceFor] = useState<string | null>(null);
   if (
     homeSpaceDialogOpen &&
     (!owner || !spacesEnabled || settings.data?.beta_available === false)
@@ -438,8 +749,9 @@ function FactoryProjectHome({
     };
   }, [projectId]);
   const unlinkHomeSpace = useMutation({
-    mutationFn: () => setHomeSpace(projectId, null),
+    mutationFn: (expectedHomeSpaceId: string) => setHomeSpace(projectId, null, expectedHomeSpaceId),
     onSuccess: (updated) => {
+      setRemoveHomeSpaceFor(null);
       queryClient.setQueryData(factoryKeys.settings(projectId), updated);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       if (activeHomeProject.current !== projectId) return;
@@ -451,14 +763,24 @@ function FactoryProjectHome({
     },
     onError: (error) => {
       toast.error(`Couldn’t remove Home space: ${writeErrorMessage(error)}`);
+      if (error instanceof ApiError && error.status === 409) {
+        void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+      }
     },
   });
+  if (
+    removeHomeSpaceFor !== null &&
+    removeHomeSpaceFor !== homeSpaceId &&
+    !unlinkHomeSpace.isPending
+  ) {
+    setRemoveHomeSpaceFor(null);
+  }
   const [rulesDialog, setRulesDialog] = useState<
     "stages" | "settings" | "mandate" | "share" | null
   >(null);
   if (
     rulesDialog !== null &&
-    (settings.data?.beta_available === false ||
+    ((settings.data?.beta_available === false && rulesDialog !== "mandate") ||
       (rulesDialog === "settings" && !owner) ||
       (rulesDialog === "mandate" &&
         settings.data !== undefined &&
@@ -472,8 +794,7 @@ function FactoryProjectHome({
   )
     setRulesDialog(null);
   const mainAreaVisible =
-    !expanded &&
-    !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
+    !expanded && !(phone && (ticketId !== null || panelTool !== null || sessionPanelId !== null));
   const boardHidden = !mainAreaVisible || homeOpen || rulesOpen;
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
@@ -496,7 +817,7 @@ function FactoryProjectHome({
     const sessionPanelTakesFocus =
       sessionPanelId !== null &&
       previousSessionPanel.current === null &&
-      (phone || teamOpenedSession.current === sessionPanelId);
+      (phone || teamOpenedSession.current === sessionPanelId || chatReturnTakesFocus.current);
     if (sessionPanelTakesFocus) sessionPanelRef.current?.focus();
     const previousSessionId = previousSessionPanel.current;
     if (previousSessionId !== null && previousSessionId !== sessionPanelId) {
@@ -526,11 +847,9 @@ function FactoryProjectHome({
           )
           ?.focus();
       } else {
-        const links = boardRef.current?.querySelectorAll<HTMLAnchorElement>("a[href]");
-        const card = Array.from(links ?? []).find(
-          (link) =>
-            new URL(link.href).searchParams.get(PROJECT_PANEL_TICKET_PARAM) ===
-            previousTicket.current,
+        const cards = boardRef.current?.querySelectorAll<HTMLElement>("[data-ticket-id]");
+        const card = Array.from(cards ?? []).find(
+          (element) => element.dataset.ticketId === previousTicket.current,
         );
         card?.focus();
       }
@@ -548,6 +867,10 @@ function FactoryProjectHome({
     boardHidden,
     sessionPanelReturnTarget,
   ]);
+  // Back's focus is for the entry it lands on, with or without a panel; runs after the above.
+  useLayoutEffect(() => {
+    chatReturnTakesFocus.current = false;
+  }, [location.key]);
   function viewHref(view: "home" | "board" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
@@ -580,6 +903,14 @@ function FactoryProjectHome({
     next.delete(PROJECT_TOOL_PARAM);
     replaceSearchParams(next);
   }, [phone, searchParams, replaceSearchParams]);
+  // Memory's dialog returns focus once it has gone, when its tab is no longer the selected one.
+  const memoryReturnTarget = useCallback(
+    () =>
+      phone
+        ? document.querySelector<HTMLElement>(`[${PROJECT_ACTIONS_TRIGGER_ATTRIBUTE}]`)
+        : toolTabs.current?.querySelector<HTMLElement>('[role="tab"][aria-label^="Memory"]'),
+    [phone],
+  );
   const selectTool = useCallback(
     (tool: FactoryProjectToolId | null) => {
       if (tool === null) {
@@ -630,6 +961,24 @@ function FactoryProjectHome({
     next.delete(PROJECT_PANEL_CHAT_PARAM);
     replaceSearchParams(next);
   }, [searchParams, replaceSearchParams, ticketId]);
+  const ticketAvailabilityChanged = useCallback(
+    (available: boolean) => {
+      if (ticketPreference === null || !ticketPanelChoice || ticketId === null) return;
+      panelRestore.current.unavailableTicket = available ? null : ticketId;
+      if (available) {
+        if (ticketPreference.read() !== ticketPanelChoice)
+          ticketPreference.write(ticketPanelChoice);
+      } else {
+        ticketPreference.write("");
+        if (
+          panelRestore.current.restoredTicket === ticketId ||
+          restoredView(location.state) === ticketId
+        )
+          closePanel();
+      }
+    },
+    [ticketPreference, ticketPanelChoice, ticketId, closePanel, location.state],
+  );
   const closeSessionPanel = useCallback(() => {
     if (sessionPanelId === null || sessionPanelIdentity === null) return;
     const returnTo = sessionPanelReturnTarget(sessionPanelId, sessionPanelIdentity.is_lead);
@@ -722,20 +1071,60 @@ function FactoryProjectHome({
   const reviewerSetupNeeded = useReviewerSetupNeeded(
     projectId,
     owner,
-    hasReviewWorkflow(settings.data?.review_stage),
+    settings.data?.review_stage,
+    settings.data?.mandate,
   );
-  // The setup prompt's proposals need the beta, and only the owner and Managers accept them.
-  const setupEligible =
+  const canManageMandate =
+    settings.data !== undefined && teamAccess(owner, settings.data.permission_level).canManage;
+  const mandateProposals = usePendingMandateProposalsState(
+    projectId,
+    canManageMandate,
+    settings.data?.beta_available === true,
+  );
+  // Team setup needs beta; writing a mandate does not.
+  const setupEligible = settings.data?.beta_available === true && canManageMandate;
+  const { visible: setupVisible, underway: setupUnderway } = useSetupPrompt(
+    projectId,
+    settings.data?.mandate,
+    setupEligible,
+  );
+  const setupComplete = useSetupKnownComplete(projectId, settings.data?.mandate, setupEligible);
+  const mandateEmpty =
+    typeof settings.data?.mandate === "string" && settings.data.mandate.trim() === "";
+  const proposalWaiting = mandateProposals.known && mandateProposals.count > 0;
+  // A setup run still underway may yet bring a mandate, so the missing-mandate notice waits.
+  const mandateNotice =
+    canManageMandate &&
+    mandateProposals.known &&
+    (proposalWaiting || (setupVisible === false && !setupUnderway && mandateEmpty));
+  // Offer the Space the Lead recorded for Home once setup and mandate proposals are known, so one
+  // prompt shows at a time. Older servers send no suggestion, so they show none.
+  const homeSpaceSuggestionId =
+    setupVisible === false &&
+    setupComplete &&
+    mandateProposals.known &&
+    !mandateNotice &&
+    owner &&
+    spacesEnabled &&
     settings.data?.beta_available === true &&
-    teamAccess(owner, settings.data.permission_level).canManage;
-  const setupVisible = useSetupPromptVisible(projectId, settings.data?.mandate, setupEligible);
+    "home_space_id" in settings.data &&
+    !settings.data.home_space_id &&
+    settings.data.home_space_suggestion_dismissed !== true
+      ? (settings.data.home_space_suggestion_id ?? null)
+      : null;
+  const suggestedSpace = useSpace(homeSpaceSuggestionId);
+  // A refetch that finds the Space gone keeps its old data, so the error decides.
+  const suggestedHomeSpace =
+    suggestedSpace.isError && isSpaceUnavailable(suggestedSpace.error)
+      ? null
+      : suggestableHomeSpace(suggestedSpace.data);
   // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
   );
-  // Only while the sender below is mounted, so a send or a failure always ends it.
-  const setupQueued =
-    useSetupCommandQueued(projectId, sessionPanelIdentity?.is_lead ? sessionPanelId : null) &&
+  // Only while the sender below is mounted, so the command showing or a failure always ends it.
+  const setupPending =
+    useSetupCommandPending(projectId, sessionPanelIdentity?.is_lead ? sessionPanelId : null) &&
     setupEligible;
 
   if (settings.isPending) {
@@ -760,9 +1149,9 @@ function FactoryProjectHome({
     );
   }
   const { stages } = settings.data.stages;
+  const reviewStageName = resolveReviewStageName(settings.data);
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
-  const reviewWorkflow = hasReviewWorkflow(settings.data.review_stage);
   return (
     <FactoryProjectToolsRail
       boardAndTicketRef={boardAndTicketRef}
@@ -777,7 +1166,7 @@ function FactoryProjectHome({
       attention={{
         team: [
           teamNeedsResponse && "Needs response",
-          reviewerSetupNeeded && reviewerEmptyStateText(true),
+          reviewerSetupNeeded && REVIEWER_SETUP_ATTENTION,
         ]
           .filter(Boolean)
           .join(", "),
@@ -797,10 +1186,11 @@ function FactoryProjectHome({
           <FactoryProjectMemory
             key={projectId}
             projectId={projectId}
+            canEdit={canEditBoard(level)}
             selectedPath={memorySelection?.projectId === projectId ? memorySelection.path : null}
-            onSelectPath={(path) => setMemorySelection({ projectId, path })}
-            focusOnOpen={loadedTool !== "memory"}
+            onSelectPath={(path) => setMemorySelection(path === null ? null : { projectId, path })}
             onClose={closeTool}
+            returnFocusTo={memoryReturnTarget}
           />
         ) : tool === "automations" ? (
           <FactoryProjectAutomations
@@ -812,6 +1202,7 @@ function FactoryProjectHome({
           />
         ) : (
           <FactoryTeamPanel
+            reviewStageName={reviewStageName}
             projectId={projectId}
             reviewerSetupNeeded={reviewerSetupNeeded}
             focusOnOpen={loadedTool !== "team"}
@@ -853,18 +1244,51 @@ function FactoryProjectHome({
             "home_space_id" in settings.data &&
             !settings.data.home_space_id
           }
+          // An owner's board keeps a settings connection, so a change made here is pushed.
+          watchSettings={owner}
         >
           <TicketCardRelationsProvider>
             <FactoryTicketBoard
               projectId={projectId}
               projectName={projectName}
-              // With the Lead's chat open, the prompt moves into it, so one shows at a time.
+              kinds={settings.data.work_rules?.kinds}
+              // With the Lead's chat open, the setup prompt moves into it, so one shows at a time.
               setupPrompt={
-                setupVisible && !sessionPanelIdentity?.is_lead ? (
+                mandateNotice ? (
+                  <div className="mx-4 mb-3">
+                    <Alert
+                      role="note"
+                      aria-label="Project mandate"
+                      className="flex flex-wrap items-center gap-3 border-warning/50 bg-warning/10 *:[svg]:translate-y-0 *:[svg]:text-[#8f5c0a] dark:*:[svg]:text-warning"
+                    >
+                      <CircleAlertIcon aria-hidden className="size-4 shrink-0" />
+                      <AlertDescription className="min-w-0 flex-1 font-medium text-foreground">
+                        {proposalWaiting
+                          ? mandateProposals.count === 1
+                            ? "A mandate proposal is waiting."
+                            : `${mandateProposals.count} mandate proposals are waiting.`
+                          : "No mandate yet. The team has no instructions."}
+                      </AlertDescription>
+                      <Button size="sm" onClick={() => setRulesDialog("mandate")}>
+                        {proposalWaiting ? "Review" : "Write a mandate"}
+                      </Button>
+                    </Alert>
+                  </div>
+                ) : setupUnderway ? (
+                  <FactorySetupUnderway />
+                ) : setupVisible && !sessionPanelIdentity?.is_lead ? (
                   <FactorySetupProject projectId={projectId} placement="board" />
+                ) : homeSpaceSuggestionId && suggestedHomeSpace ? (
+                  <FactoryHomeSpaceNotice
+                    key={`${projectId}:${suggestedHomeSpace.id}`}
+                    projectId={projectId}
+                    space={suggestedHomeSpace}
+                    onChoose={() => setHomeSpaceDialogOpen(true)}
+                  />
                 ) : null
               }
               viewerId={viewerId}
+              restorePanels={restorePanels}
               ownerEligibilityReady={eligibilityViewerId === viewerId}
               ownerCandidatesAvailable={
                 canManageShares(level) && settings.data.ticket_owner_handoffs === true
@@ -897,11 +1321,11 @@ function FactoryProjectHome({
                   >
                     {(
                       [
-                        ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
-                        ["board", "Board", PanelsTopLeftIcon],
-                        ["rules", "Config", ScrollTextIcon],
+                        ...(homeSpaceId !== null ? ([["home", HouseIcon]] as const) : []),
+                        ["board", PanelsTopLeftIcon],
+                        ["rules", ScrollTextIcon],
                       ] as const
-                    ).map(([view, label, Icon]) => (
+                    ).map(([view, Icon]) => (
                       <Link
                         key={view}
                         to={viewHref(view)}
@@ -911,7 +1335,7 @@ function FactoryProjectHome({
                         onClick={() => useProjectComposerStore.getState().setOpen(false)}
                       >
                         <Icon className="size-3.5" aria-hidden="true" />
-                        {label}
+                        {PROJECT_VIEW_LABELS[view]}
                       </Link>
                     ))}
                   </nav>
@@ -928,7 +1352,7 @@ function FactoryProjectHome({
                     active={homeOpen && mainAreaVisible}
                     unlinking={unlinkHomeSpace.isPending}
                     onChangeSpace={() => setHomeSpaceDialogOpen(true)}
-                    onUnlink={() => unlinkHomeSpace.mutate()}
+                    onUnlink={() => setRemoveHomeSpaceFor(homeSpaceId)}
                   />
                 ) : null
               }
@@ -942,11 +1366,13 @@ function FactoryProjectHome({
                     viewActive={rulesOpen}
                     settings={settings.data}
                     owner={owner}
-                    reviewWorkflow={reviewWorkflow}
                     onMandate={() => setRulesDialog("mandate")}
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
                     onSettings={owner ? () => setRulesDialog("settings") : undefined}
+                    onBackToChat={() => {
+                      chatReturnTakesFocus.current = true;
+                    }}
                   />
                 ) : null
               }
@@ -984,7 +1410,19 @@ function FactoryProjectHome({
                 <FactorySetupProject projectId={projectId} placement="chat" />
               ) : undefined
             }
-            emptyStatus={setupQueued ? LEAD_STARTING_STATUS : undefined}
+            emptyStatus={setupPending ? LEAD_STARTING_STATUS : undefined}
+            back={
+              previousPanelIdentity
+                ? {
+                    label: `Back to ${previousPanelIdentity.name}`,
+                    onBack: () => {
+                      // The panel stays, so focus does too once this button goes.
+                      sessionPanelRef.current?.focus();
+                      void navigate(-1);
+                    },
+                  }
+                : undefined
+            }
             onClose={closeSessionPanel}
           />
         </aside>
@@ -1040,6 +1478,7 @@ function FactoryProjectHome({
                 kinds={settings.data.work_rules?.kinds}
                 projectId={projectId}
                 ticketId={ticketId}
+                onAvailabilityChange={ticketAvailabilityChanged}
                 stages={stages}
                 stageSettingsFingerprint={settings.data.stage_settings_fingerprint}
                 canEdit={canEditBoard(level)}
@@ -1065,24 +1504,22 @@ function FactoryProjectHome({
       )}
       {teamDialogMember !== null && settings.data.beta_available !== true && (
         <FactoryTeamDialog
+          reviewStageName={reviewStageName}
           projectId={projectId}
           projectName={projectName}
           access={teamAccess(owner, level)}
           initialSelection={teamDialogMember}
-          reviewWorkflow={reviewWorkflow}
           onClose={() => setTeamDialogMember(null)}
         />
       )}
-      {rulesDialog === "mandate" &&
-        settings.data.beta_available === true &&
-        teamAccess(owner, level).canManage && (
-          <FactoryMandateDialog
-            projectId={projectId}
-            projectName={projectName}
-            owner={owner}
-            onClose={() => setRulesDialog(null)}
-          />
-        )}
+      {rulesDialog === "mandate" && teamAccess(owner, level).canManage && (
+        <FactoryMandateDialog
+          projectId={projectId}
+          projectName={projectName}
+          owner={owner}
+          onClose={() => setRulesDialog(null)}
+        />
+      )}
       {rulesDialog === "stages" && settings.data.beta_available === true && canEditBoard(level) && (
         <FactoryStagesDialog
           projectId={projectId}
@@ -1100,6 +1537,14 @@ function FactoryProjectHome({
             onClose={() => setRulesDialog(null)}
           />
         )}
+      {removeHomeSpaceFor !== null && (
+        <FactoryRemoveHomeSpaceDialog
+          projectName={projectName}
+          pending={unlinkHomeSpace.isPending}
+          onClose={() => setRemoveHomeSpaceFor(null)}
+          onConfirm={() => unlinkHomeSpace.mutate(removeHomeSpaceFor)}
+        />
+      )}
       {homeSpaceDialogOpen && settings.data.beta_available === true && owner && spacesEnabled && (
         <FactoryHomeSpaceDialog
           projectId={projectId}
@@ -1126,7 +1571,7 @@ function FactoryProjectHome({
       )}
     </FactoryProjectToolsRail>
   );
-}
+});
 
 /** The board's room beside the ticket panel, and the ticket panel's narrowest width. */
 const BOARD_MIN_WIDTH_PX = 320;
@@ -1161,6 +1606,7 @@ export function FactoryTicketBoard({
   rulesView,
   projectId,
   projectName,
+  kinds,
   stages,
   initialStageId,
   canEdit,
@@ -1170,6 +1616,7 @@ export function FactoryTicketBoard({
   viewerId = null,
   ownerCandidatesAvailable = false,
   ownerEligibilityReady = true,
+  restorePanels,
   searchQuery,
   selectedTicketId,
   scrollPaused,
@@ -1183,6 +1630,8 @@ export function FactoryTicketBoard({
   initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
+  /** Configured kinds; an older settings response may not supply the registry. */
+  kinds?: FactoryWorkRules["kinds"];
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -1191,18 +1640,20 @@ export function FactoryTicketBoard({
   viewerId?: string | null;
   ownerCandidatesAvailable?: boolean;
   ownerEligibilityReady?: boolean;
+  restorePanels?: () => void;
   betaViews: ReactNode;
   viewNavigation: ReactNode;
   homeOpen?: boolean;
   homeView?: ReactNode;
   rulesOpen: boolean;
   rulesView: ReactNode;
+  /** Already debounced by the caller; raw input stays outside the board. */
   searchQuery: string;
   selectedTicketId: string | null;
   scrollPaused: boolean;
   overlayClearance?: string;
 }) {
-  const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const searchTerm = searchQuery;
   const onSearchChange = useProjectTicketSearchNavigation();
   // The URL carries the filters so Back and Forward restore them. A URL that names none uses
   // this viewer's saved choice on this project, which a return by link brings back.
@@ -1272,13 +1723,23 @@ export function FactoryTicketBoard({
     currentArrival.viewerId === viewerId;
   // Until the saved state catches up with a new key, the saved choice for that key is read directly.
   const savedChoice = saved.key === filterKey ? saved.filters : readSavedTicketFilters(filterKey);
-  const requested: TicketFilters =
-    hasUrlFilters && urlBelongsHere
-      ? ticketFiltersFromSearch(searchParams)
-      : restoresSaved
-        ? savedChoice
-        : { owners: [] };
+  const requested = useMemo<TicketFilters>(
+    () =>
+      hasUrlFilters && urlBelongsHere
+        ? ticketFiltersFromSearch(searchParams)
+        : restoresSaved
+          ? savedChoice
+          : { owners: [] },
+    [hasUrlFilters, urlBelongsHere, searchParams, restoresSaved, savedChoice],
+  );
   const ownerSupported = groupings.includes("owner");
+  const kindSupported = groupings.includes("kind");
+  const unavailableKind = (kind: string | undefined) =>
+    kind !== undefined &&
+    ((groupingsReported && !kindSupported) ||
+      (kind !== "" && kinds !== undefined && !kinds.some((configured) => configured.id === kind)));
+  const kindLost = unavailableKind(requested.kind);
+  const savedKindLost = unavailableKind(savedChoice.kind);
   const ownerAllowed =
     requested.owners.every((id) => id === viewerId || id === "") || ownerCandidatesAvailable;
   const actionsAvailable = actionFiltersSupported && viewerId !== null;
@@ -1302,17 +1763,32 @@ export function FactoryTicketBoard({
     searchParams.toString() !== pendingSelection.search
       ? pendingSelection.filters
       : null;
-  const applied: TicketFilters = !actionsAvailable
-    ? { owners: [] }
-    : pendingFilters !== null
-      ? {
-          needs: pendingFilters.needs,
-          owners: ownerSupported ? pendingFilters.owners : [],
-        }
-      : {
-          needs: requested.needs,
-          owners: fallbackOwners ?? (ownerSupported && ownerAllowed ? requested.owners : []),
-        };
+  const applied = useMemo<TicketFilters>(
+    () =>
+      !actionsAvailable
+        ? { owners: [] }
+        : pendingFilters !== null
+          ? {
+              needs: pendingFilters.needs,
+              kind: kindSupported ? pendingFilters.kind : undefined,
+              owners: ownerSupported ? pendingFilters.owners : [],
+            }
+          : {
+              needs: requested.needs,
+              kind: kindSupported && !kindLost ? requested.kind : undefined,
+              owners: fallbackOwners ?? (ownerSupported && ownerAllowed ? requested.owners : []),
+            },
+    [
+      actionsAvailable,
+      pendingFilters,
+      ownerSupported,
+      ownerAllowed,
+      requested,
+      fallbackOwners,
+      kindSupported,
+      kindLost,
+    ],
+  );
   const appliedRef = useRef(applied);
   appliedRef.current = applied;
   // A late owner-limit reply reads the URL as it is now, not as the render that asked had it.
@@ -1384,12 +1860,18 @@ export function FactoryTicketBoard({
     } else if (ownerLost) {
       // Owners this board can't filter by leave the URL; the remembered choice is only saved by
       // an explicit change.
-      replaceSearchParams(withTicketFilters(searchParams, { needs: requestedNeeds, owners: [] }));
+      replaceSearchParams(withTicketFilters(searchParams, { ...requested, owners: [] }));
+    } else if (kindLost || (searchParams.has("kind") && requested.kind === undefined)) {
+      replaceSearchParams(withTicketFilters(searchParams, { ...requested, kind: undefined }));
+    } else if (savedKindLost) {
+      const kept = { ...savedFilters, kind: undefined };
+      writeSavedTicketFilters(filterKey, kept);
+      setSaved({ key: filterKey, filters: kept });
     } else if (savedOwnersLost) {
       // An owner the viewer can no longer filter by also leaves the remembered choice, so it
       // doesn't return when eligibility does. Needs are kept as they were saved.
       const kept: TicketFilters = {
-        needs: savedFilters.needs,
+        ...savedFilters,
         owners: savedFilters.owners.filter((id) =>
           usableOwner(id, {
             viewerId,
@@ -1417,6 +1899,9 @@ export function FactoryTicketBoard({
       setArrival({ ...arrival, restored: true });
       // A return that names no filters takes the saved choice into the URL, so Back keeps it.
       replaceSearchParams(withTicketFilters(searchParams, appliedRef.current));
+    } else {
+      // Restore panels after filters settle, so their URL replacements keep both choices.
+      restorePanels?.();
     }
   }, [
     searchParams,
@@ -1438,6 +1923,9 @@ export function FactoryTicketBoard({
     navigationType,
     ownerLost,
     savedOwnersLost,
+    kindLost,
+    savedKindLost,
+    requested,
     ownerCandidatesAvailable,
     ownerSupported,
     groupingsReported,
@@ -1445,6 +1933,7 @@ export function FactoryTicketBoard({
     requestedKey,
     savedKey,
     arrival,
+    restorePanels,
   ]);
   const selectionAtRequest = selectionGeneration.current;
   // The choice commits to the entry its replace lands on; any other entry ends it.
@@ -1469,33 +1958,38 @@ export function FactoryTicketBoard({
       else if (location.key !== explicit.from) explicitSelection.current = null;
     }
   }
-  const actions: TicketActions = actionsAvailable
-    ? {
-        needs: applied.needs,
-        owner: applied.owners.length ? applied.owners.slice().sort() : undefined,
-        onUnsupportedOwnerFilter: () => {
-          // A reply for a request made before any newer choice is out of date.
-          if (
-            selectionGeneration.current !== selectionAtRequest ||
-            applied.owners.length < 2 ||
-            appliedRef.current.owners.join() !== applied.owners.join()
-          )
-            return;
-          const kept = applied.owners.slice(0, 1);
-          // Only a trim of an explicit choice is remembered; a link's owners never are.
-          // Checked again now: a navigation since the request may have ended the choice.
-          const explicitNow = isExplicitNow(
-            explicitSelection.current,
-            selectionAtRequest,
-            locationKeyRef.current,
-            searchParamsRef.current,
-          );
-          applyFilters({ needs: appliedRef.current.needs, owners: kept }, explicitNow);
-          setOwnerFallback({ key: filterKey, from: applied.owners.join(), owners: kept });
-          setOwnerLimitedKey(filterKey);
-        },
-      }
-    : {};
+  const actions = useMemo<TicketActions>(
+    () =>
+      actionsAvailable
+        ? {
+            needs: applied.needs,
+            kind: searchTerm === "" ? applied.kind : undefined,
+            owner: applied.owners.length ? applied.owners.slice().sort() : undefined,
+            onUnsupportedOwnerFilter: () => {
+              // A reply for a request made before any newer choice is out of date.
+              if (
+                selectionGeneration.current !== selectionAtRequest ||
+                applied.owners.length < 2 ||
+                appliedRef.current.owners.join() !== applied.owners.join()
+              )
+                return;
+              const kept = applied.owners.slice(0, 1);
+              // Only a trim of an explicit choice is remembered; a link's owners never are.
+              // Checked again now: a navigation since the request may have ended the choice.
+              const explicitNow = isExplicitNow(
+                explicitSelection.current,
+                selectionAtRequest,
+                locationKeyRef.current,
+                searchParamsRef.current,
+              );
+              applyFilters({ needs: appliedRef.current.needs, owners: kept }, explicitNow);
+              setOwnerFallback({ key: filterKey, from: applied.owners.join(), owners: kept });
+              setOwnerLimitedKey(filterKey);
+            },
+          }
+        : {},
+    [actionsAvailable, applied, selectionAtRequest, applyFilters, filterKey, searchTerm],
+  );
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
   const viewId = JSON.stringify(viewKey);
   const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
@@ -1503,9 +1997,25 @@ export function FactoryTicketBoard({
   // itself; settings without the list (an older replica, say) only hide it meanwhile.
   const offered = chosenGroup !== null && groupings.includes(chosenGroup);
   if (chosenGroup !== null && !offered && groupingsReported) setChosenGroup(null);
-  const group = offered ? chosenGroup : null;
+  const conflicts = ticketFilterRestrictions(applied, null, false);
+  const group = offered && !(chosenGroup === "owner" && conflicts.groupOwner) ? chosenGroup : null;
+  const restrictions = ticketFilterRestrictions(applied, group, searchTerm !== "");
+  const onKindRefused = useRefreshSettingsOnRefusal(projectId);
+  const kindCounts = useQuery({
+    queryKey:
+      actions.kind === undefined
+        ? [...viewKey, "kind-filter", "inactive-counts"]
+        : [...viewKey, "group", "kind", "counts", "shared", [actions.kind]],
+    queryFn: ({ signal }) =>
+      getTicketCounts(projectId, "kind", [actions.kind ?? ""], signal, actions),
+    enabled: actions.kind !== undefined,
+    gcTime: 0,
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
+  });
+  useReportRefusal(kindCounts.error, onKindRefused, "kind");
   const summary = useQuery({
     queryKey: [...viewKey, "summary", actionFiltersSupported ? searchTerm : ""],
+    enabled: actions.kind === undefined,
     queryFn: ({ signal }) =>
       getTicketSummary(
         projectId,
@@ -1515,7 +2025,11 @@ export function FactoryTicketBoard({
       ),
     gcTime: 0,
   });
-  const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
+  const stageCounts =
+    actions.kind === undefined
+      ? summary.data?.stages
+      : kindCounts.data?.lanes.find((lane) => lane.value === actions.kind)?.stages;
+  const counts = new Map((stageCounts ?? []).map((stage) => [stage.id, stage]));
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
   const ends = endStages(stages);
   const phone = useIsMobileViewport();
@@ -1548,22 +2062,17 @@ export function FactoryTicketBoard({
   const dragHeld = move.isPending;
   const [preferences, setCollapsed] = useLanePreferences(projectId);
   const laneRow = useRef<HTMLDivElement>(null);
-  // The lanes' row, inside its padding.
-  const boardWidth = useElementWidth(laneRow) - 2 * BOARD_PADDING_PX;
-  const fitted =
+  const collapsed =
     searchTerm === "" && !phone
       ? collapsedLanes(
           shown.map((stage) => stage.id),
           preferences,
-          boardWidth > 0 ? boardWidth : null,
-          folded ? 1 : 0,
-          // End lanes someone opened stay open, so active lanes make room.
-          new Set(fold.expanded && ends.length > 1 ? ends.map((stage) => stage.id) : []),
         )
       : new Set<string>();
-  // A drag keeps the lanes as they were when it started; the end lanes it unfolds show
-  // as strips, which take drops, so no open lane collapses mid-drag.
-  const [dragLayout, setDragLayout] = useState<ReadonlySet<string> | null>(null);
+  // A drag reveals folded end lanes as strips that take drops; open lanes stay open.
+  if (dragged !== null && !fold.expanded && ends.length > 1) {
+    for (const stage of ends) collapsed.add(stage.id);
+  }
   const dragScope = useRef(viewId);
   useLayoutEffect(() => {
     if (searchTerm === "" && dragScope.current === viewId) return;
@@ -1575,9 +2084,7 @@ export function FactoryTicketBoard({
     pendingDrag.current = false;
     activeTicket.current = null;
     setDragged(null);
-    setDragLayout(null);
   }, [searchTerm, viewId]);
-  const collapsed = dragLayout ?? fitted;
   // Collapsing or opening a lane swaps its control, so focus follows to the new one.
   const refocusLane = useRef<string | null>(null);
   useEffect(() => {
@@ -1588,20 +2095,31 @@ export function FactoryTicketBoard({
       ?.querySelector<HTMLElement>(`[data-lane-toggle="${CSS.escape(laneId)}"]`)
       ?.focus();
   });
-  const toggleLane = (laneId: string, collapse: boolean) => {
-    refocusLane.current = laneId;
-    setCollapsed(laneId, collapse);
-  };
+  const toggleLane = useCallback(
+    (laneId: string, collapse: boolean) => {
+      refocusLane.current = laneId;
+      setCollapsed(laneId, collapse);
+    },
+    [setCollapsed],
+  );
+  const suppressCardClick = useCallback(
+    () => Date.now() - dragEndedAt.current < DRAG_CLICK_SUPPRESS_MS,
+    [],
+  );
   const [phoneLane, pickPhoneLane] = usePhoneLane(
     projectId,
     stages.map((stage) => stage.id),
   );
-  const firstLaneAction = canEdit ? (
-    <FactoryNewTicketTrigger
-      appearance="lane"
-      onOpen={() => useProjectComposerStore.getState().setOpen(false)}
-    />
-  ) : undefined;
+  const firstLaneAction = useMemo(
+    () =>
+      canEdit ? (
+        <FactoryNewTicketTrigger
+          appearance="lane"
+          onOpen={() => useProjectComposerStore.getState().setOpen(false)}
+        />
+      ) : undefined,
+    [canEdit],
+  );
   const toolbar = (
     <div
       role="region"
@@ -1618,7 +2136,7 @@ export function FactoryTicketBoard({
       />
       {!tabOpen && (
         <div className="order-last ml-auto flex items-center gap-2">
-          {/* The filters apply to search results too, so they stay while Group hides. */}
+          {/* Owner and Needs apply during search; Kind stays selected for when search clears. */}
           {/* The menu's clear makes two changes in one event, so each reads the latest choice. */}
           {actionFiltersSupported && viewerId !== null && (
             <TicketFilterMenu
@@ -1629,13 +2147,23 @@ export function FactoryTicketBoard({
               onNeedsChange={(needs) => applyFilters({ ...appliedRef.current, needs })}
               ownerIds={applied.owners}
               onOwnerChange={(owners) => applyFilters({ ...appliedRef.current, owners })}
+              kind={applied.kind}
+              kinds={kinds}
+              onKindChange={(kind) => applyFilters({ ...appliedRef.current, kind })}
+              kindAvailable={kindSupported}
+              restrictions={restrictions}
               ownerAvailable={ownerSupported}
               ownerCandidatesAvailable={ownerCandidatesAvailable}
             />
           )}
           {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
           {searchTerm === "" && groupings.length > 0 && (
-            <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+            <TicketGroupMenu
+              groupings={groupings}
+              group={group}
+              onChange={setChosenGroup}
+              restrictions={restrictions}
+            />
           )}
         </div>
       )}
@@ -1652,6 +2180,22 @@ export function FactoryTicketBoard({
         </p>
       )}
     </div>
+  );
+  const groupedUnread = useMemo<string[]>(() => [], []);
+  const renderGroupedCards = useCallback(
+    (tickets: Ticket[], emptyLabel: string, stage: FactoryStage) => (
+      <TicketCards
+        tickets={tickets}
+        desktopPresentation={!phone}
+        // Read markers page by stage only, so filtered cells show none, as search does.
+        unread={groupedUnread}
+        cancelled={stageOutcome(stages, stage) === "cancelled"}
+        kinds={kinds}
+        selectedTicketId={selectedTicketId}
+        emptyLabel={emptyLabel}
+      />
+    ),
+    [phone, groupedUnread, stages, kinds, selectedTicketId],
   );
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1688,18 +2232,9 @@ export function FactoryTicketBoard({
             finished={folded ? { stages: ends, onOpen: fold.open } : undefined}
             foldControlFor={fold.foldControlFor}
             group={group}
+            kinds={kinds}
             stageCounts={counts}
-            renderCards={(tickets, emptyLabel, stage) => (
-              <TicketCards
-                tickets={tickets}
-                desktopPresentation={!phone}
-                // Read markers page by stage only, so filtered cells show none, as search does.
-                unread={[]}
-                cancelled={stageOutcome(stages, stage) === "cancelled"}
-                selectedTicketId={selectedTicketId}
-                emptyLabel={emptyLabel}
-              />
-            )}
+            renderCards={renderGroupedCards}
             overlayClearance={overlayClearance}
           />
         </div>
@@ -1739,23 +2274,19 @@ export function FactoryTicketBoard({
           onDragStart={({ active }) => {
             pendingDrag.current = false;
             move.reset();
-            const unfolding = folded ? ends.map((stage) => stage.id) : [];
             activeTicket.current = (active.data.current?.ticket as Ticket | undefined) ?? null;
-            setDragLayout(new Set([...fitted, ...unfolding]));
             setDragged(activeTicket.current);
           }}
           onDragCancel={() => {
             pendingDrag.current = false;
             activeTicket.current = null;
             setDragged(null);
-            setDragLayout(null);
           }}
           onDragEnd={({ over }) => {
             pendingDrag.current = false;
             const ticket = activeTicket.current;
             activeTicket.current = null;
             setDragged(null);
-            setDragLayout(null);
             dragEndedAt.current = Date.now();
             const stageId = over?.data.current?.stageId as string | undefined;
             if (ticket && stageId && stageId !== ticket.stage_id) move.mutate({ ticket, stageId });
@@ -1795,6 +2326,7 @@ export function FactoryTicketBoard({
                   const stage = stages.find((candidate) => candidate.id === laneId)!;
                   return (
                     <TicketLane
+                      onKindRefused={onKindRefused}
                       actions={actions}
                       viewerId={viewerId}
                       inTab
@@ -1803,6 +2335,7 @@ export function FactoryTicketBoard({
                       stage={stage}
                       countLabel={undefined}
                       cancelled={stageOutcome(stages, stage) === "cancelled"}
+                      kinds={kinds}
                       emptyLabel={emptyLaneLabel(stage, initialStageId)}
                       emptyAction={stage.id === initialStageId ? firstLaneAction : undefined}
                       selectedTicketId={selectedTicketId}
@@ -1817,6 +2350,7 @@ export function FactoryTicketBoard({
                 const cancelled = stageOutcome(stages, stage) === "cancelled";
                 return (
                   <TicketLane
+                    onKindRefused={onKindRefused}
                     actions={actions}
                     viewerId={viewerId}
                     key={stage.id}
@@ -1825,14 +2359,15 @@ export function FactoryTicketBoard({
                     stage={stage}
                     countLabel={count && formatTicketCount(count)}
                     cancelled={cancelled}
+                    kinds={kinds}
                     emptyLabel={emptyLaneLabel(stage, initialStageId)}
                     emptyAction={stage.id === initialStageId ? firstLaneAction : undefined}
                     onFold={fold.foldControlFor(stage)}
                     collapsed={collapsed.has(stage.id)}
-                    onCollapsedChange={(collapse) => toggleLane(stage.id, collapse)}
+                    onCollapsedChange={toggleLane}
                     draggable={dragEnabled}
                     dragHeld={dragHeld}
-                    suppressClick={() => Date.now() - dragEndedAt.current < DRAG_CLICK_SUPPRESS_MS}
+                    suppressClick={suppressCardClick}
                     selectedTicketId={selectedTicketId}
                     overlayClearance={overlayClearance}
                   />
@@ -1851,7 +2386,9 @@ export function FactoryTicketBoard({
                   unread={false}
                   cancelled={false}
                   selected={false}
+                  kinds={kinds}
                   desktopPresentation
+                  dragPreview
                 />
               </div>
             )}
@@ -1895,7 +2432,33 @@ function FinishedStrip({
   );
 }
 
-function TicketLane({
+/**
+ * Markers read before a ticket was marked seen, with the seen positions acknowledged
+ * while the read was in flight, so a late answer can't bring back a cleared dot.
+ */
+function withSeenAcknowledgedSince(
+  markers: TicketReadState[],
+  before: TicketSeenAcknowledgements | undefined,
+  after: TicketSeenAcknowledgements | undefined,
+): TicketReadState[] {
+  if (after === undefined || after === before) return markers;
+  return markers.map((marker) => {
+    const acknowledged = after[marker.ticket_id];
+    if (acknowledged === undefined || acknowledged === before?.[marker.ticket_id]) return marker;
+    const seen = Math.max(marker.seen_position ?? -1, acknowledged);
+    return { ...marker, seen_position: seen, unread: marker.last_position > seen };
+  });
+}
+
+/** A page's markers, and `publish` to call once they are cached with their tickets. */
+interface PageMarkers {
+  data: TicketReadState[];
+  deferred: boolean;
+  publish?: () => void;
+}
+
+const TicketLane = memo(function TicketLane({
+  onKindRefused,
   actions,
   viewerId,
   projectId,
@@ -1910,11 +2473,13 @@ function TicketLane({
   draggable = false,
   dragHeld = false,
   suppressClick,
+  kinds,
   inTab = false,
   scrollPaused = false,
   selectedTicketId,
   overlayClearance,
 }: {
+  onKindRefused: () => void;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -1927,12 +2492,13 @@ function TicketLane({
   onFold?: () => void;
   /** Shown as a narrow strip, with its count and a way to open it. */
   collapsed?: boolean;
-  onCollapsedChange?: (collapsed: boolean) => void;
+  onCollapsedChange?: (laneId: string, collapsed: boolean) => void;
   /** Its cards can be dragged to another lane. */
   draggable?: boolean;
   /** Dragging waits, as for a move still in flight. */
   dragHeld?: boolean;
   suppressClick?: () => boolean;
+  kinds?: FactoryWorkRules["kinds"];
   /** Fills a phone's lane tab, whose trigger already names it. */
   inTab?: boolean;
   scrollPaused?: boolean;
@@ -1940,36 +2506,159 @@ function TicketLane({
   overlayClearance?: string;
 }) {
   const queryClient = useQueryClient();
-  const readKey = [...factoryKeys.boardReadState(projectId, viewerId), stage.id];
+  const readKey = useMemo(
+    () => [...factoryKeys.boardReadState(projectId, viewerId), stage.id],
+    [projectId, viewerId, stage.id],
+  );
   // Keep the small marker snapshots through view switches, with normal inactive retention.
   // Ticket pages still expire immediately so their cursors and cards always restart.
   useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
-  const laneKey = [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id];
+  const seenKey = useMemo(
+    () => factoryKeys.boardSeenAcknowledgements(projectId, viewerId),
+    [projectId, viewerId],
+  );
+  // Kept while the lane shows, so a recovery read can't outlive the acknowledgements it checks.
+  useQuery<TicketSeenAcknowledgements>({
+    queryKey: seenKey,
+    queryFn: skipToken,
+    notifyOnChangeProps: [],
+  });
+  // The lane's view as text: `actions` is a new object each render, but its key is not.
+  const laneKeyText = JSON.stringify([
+    ...factoryKeys.boardView(projectId, viewerId, actions),
+    "lane",
+    stage.id,
+  ]);
+  const laneKey = useMemo<unknown[]>(() => JSON.parse(laneKeyText), [laneKeyText]);
+  // Pages whose markers were not read during a rate-limit window: [lane view, cursor], as text.
+  const unreadPages = useRef(new Set<string>());
+  // Bumped when an ordinary read's markers are cached, so an older recovery read of that page
+  // is dropped instead of overwriting them. A failed read or ticket list keeps the page queued.
+  const markerReadGenerations = useRef(new Map<string, number>());
+  const bumpMarkerReadGeneration = (pending: string) =>
+    markerReadGenerations.current.set(
+      pending,
+      (markerReadGenerations.current.get(pending) ?? 0) + 1,
+    );
+  // A page's markers: cached ones stay during a rate-limit window, and uncached ones are
+  // deferred until the window's end (the recovery below) rather than sent now.
+  const readMarkers = (
+    cursor: string | null,
+    cached: TicketReadState[] | undefined,
+  ): Promise<PageMarkers> => {
+    const pending = JSON.stringify([laneKeyText, cursor]);
+    if (rateLimitRemainingMs() > 0) {
+      // Cached markers can go stale during the window, so the recovery reads them again,
+      // and the page takes whatever is cached once its tickets load.
+      unreadPages.current.add(pending);
+      return Promise.resolve({ data: cached ?? [], deferred: true });
+    }
+    return getReadState(projectId, stage.id, cursor).then(
+      (page) => ({
+        data: page.data,
+        deferred: false,
+        publish: () => {
+          unreadPages.current.delete(pending);
+          bumpMarkerReadGeneration(pending);
+        },
+      }),
+      () => {
+        unreadPages.current.add(pending);
+        return { data: [], deferred: true };
+      },
+    );
+  };
+  useEffect(() => {
+    // Cleared when the lane changes view or unmounts, so a late read patches nothing.
+    let current = true;
+    const unregister = registerRateLimitRecovery(async () => {
+      for (const pending of [...unreadPages.current]) {
+        // An early success can lift the page before its window ends, and another request
+        // can open a new one between reads; the reads wait for the end.
+        if (rateLimitRemainingMs() > 0) return false;
+        const [view, cursor] = JSON.parse(pending) as [string, string | null];
+        // Pages recorded for another project or filter are not this view's to read.
+        if (view !== laneKeyText) {
+          unreadPages.current.delete(pending);
+          continue;
+        }
+        const refusalsBefore = rateLimitRefusalCount();
+        const acknowledgedBefore = queryClient.getQueryData<TicketSeenAcknowledgements>(seenKey);
+        const generationBefore = markerReadGenerations.current.get(pending);
+        // Sequential by design: stop at the first read the server refuses again.
+        // oxlint-disable-next-line no-await-in-loop
+        const page = await getReadState(projectId, stage.id, cursor).catch(() => null);
+        if (!current) return false;
+        if (page === null) {
+          if (rateLimitRefusalCount() > refusalsBefore) return true;
+          continue;
+        }
+        // A newer ordinary read of this page succeeded meanwhile; its markers win.
+        if (markerReadGenerations.current.get(pending) !== generationBefore) continue;
+        unreadPages.current.delete(pending);
+        const markers = withSeenAcknowledgedSince(
+          page.data,
+          acknowledgedBefore,
+          queryClient.getQueryData<TicketSeenAcknowledgements>(seenKey),
+        );
+        queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
+          ...previous,
+          [JSON.stringify(cursor)]: markers,
+        }));
+        queryClient.setQueryData<InfiniteData<LanePage>>(
+          laneKey,
+          (lanes) =>
+            lanes && {
+              ...lanes,
+              pages: lanes.pages.map((lanePage, index) =>
+                lanes.pageParams[index] === cursor
+                  ? {
+                      ...lanePage,
+                      readState: markers,
+                      unread: markers.filter((read) => read.unread).map((read) => read.ticket_id),
+                    }
+                  : lanePage,
+              ),
+            },
+        );
+      }
+      return false;
+    });
+    return () => {
+      current = false;
+      unregister();
+    };
+  }, [queryClient, projectId, stage.id, readKey, seenKey, laneKey, laneKeyText]);
   const lane = useInfiniteQuery({
     queryKey: laneKey,
     gcTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
       // Both read the same page of the stage, so each card gets its read marker.
+      const cursorKey = JSON.stringify(pageParam);
+      const cachedReads = queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey];
       const [tickets, reads] = await Promise.all([
         listTickets(projectId, stage.id, pageParam, actions, signal),
-        actions.needs || actions.owner !== undefined
-          ? Promise.resolve({ data: [], next_cursor: null })
-          : getReadState(projectId, stage.id, pageParam).catch(() => ({
-              data: [],
-              next_cursor: null,
-            })),
+        actions.needs || actions.owner !== undefined || actions.kind !== undefined
+          ? Promise.resolve<PageMarkers>({ data: [], deferred: false })
+          : readMarkers(pageParam, cachedReads),
       ]);
       signal.throwIfAborted();
-      if (reads.data.length > 0) {
+      // A deferred read takes what the window-end recovery stored while the tickets loaded.
+      const markers = reads.deferred
+        ? (queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey] ?? cachedReads ?? [])
+        : reads.data;
+      if (!reads.deferred && reads.data.length > 0 && reads.data !== cachedReads) {
         queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
           ...previous,
-          [JSON.stringify(pageParam)]: reads.data,
+          [cursorKey]: reads.data,
         }));
       }
+      // Only once the markers are cached does a recovery read of this page yield to them.
+      reads.publish?.();
       return {
         tickets: tickets.data,
-        readState: reads.data,
-        unread: reads.data.filter((read) => read.unread).map((read) => read.ticket_id),
+        readState: markers,
+        unread: markers.filter((read) => read.unread).map((read) => read.ticket_id),
         next_cursor: tickets.next_cursor,
       };
     },
@@ -1977,17 +2666,27 @@ function TicketLane({
     getNextPageParam: (page) => page.next_cursor,
     // A strip shows only the stage's count, so its cards load once it opens.
     enabled: !collapsed,
+    // As in grouped cells, a Kind refusal such as a 409 isn't retried.
+    ...(actions.kind === undefined
+      ? {}
+      : {
+          retry: (failures: number, error: Error) => failures < 3 && isRetryableRequestError(error),
+        }),
   });
-  const pages = lane.data?.pages ?? [];
+  useReportRefusal(actions.kind !== undefined ? lane.error : null, onKindRefused, "kind");
+  const pages = lane.data?.pages;
+  const tickets = useMemo(() => pages?.flatMap((page) => page.tickets) ?? [], [pages]);
+  const unread = useMemo(() => pages?.flatMap((page) => page.unread) ?? [], [pages]);
   let content: ReactNode = (
     <TicketCards
       desktopPresentation={!inTab}
-      tickets={pages.flatMap((page) => page.tickets)}
-      unread={pages.flatMap((page) => page.unread)}
+      tickets={tickets}
+      unread={unread}
       cancelled={cancelled}
       draggable={draggable}
       dragHeld={dragHeld}
       suppressClick={suppressClick}
+      kinds={kinds}
       selectedTicketId={selectedTicketId}
       emptyLabel={emptyLabel}
       emptyAction={emptyAction}
@@ -2013,7 +2712,11 @@ function TicketLane({
       countLabel={countLabel}
       onFold={onFold}
       collapsed={collapsed}
-      onCollapsedChange={onCollapsedChange}
+      onCollapsedChange={
+        onCollapsedChange
+          ? (nextCollapsed) => onCollapsedChange(stage.id, nextCollapsed)
+          : undefined
+      }
       droppable={draggable}
       inTab={inTab}
       scrollKey={scrollPaused ? null : JSON.stringify(["factory-lane", projectId, stage.id])}
@@ -2028,7 +2731,7 @@ function TicketLane({
       )}
     </LaneShell>
   );
-}
+});
 
 function LanePageLoader({
   query,

@@ -115,6 +115,7 @@ from omnigent.host.local_server import (
     local_server_status,
     local_server_still_serves,
     local_server_url_if_healthy,
+    local_url_has_foreign_listener,
     server_config_signature,
     stop_local_omnigent_server,
     stop_untracked_local_server,
@@ -137,6 +138,7 @@ from omnigent.util.uuid import normalize_uuid
 
 if TYPE_CHECKING:
     import httpx
+    from packaging.version import Version
 
     from omnigent.db.utils import SchemaOptions, SchemaPolicy
     from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
@@ -758,6 +760,8 @@ _USER_LEVEL_ONLY_CONFIG_KEYS: frozenset[str] = frozenset(
     {"server", "default_agent", "session_title_instructions"}
 )
 _BOOLEAN_CONFIG_KEYS: frozenset[str] = frozenset({_AUTO_OPEN_CONVERSATION_CONFIG_KEY})
+# A non-empty value overrides the ``server`` config key (see :func:`_load_effective_config`).
+_SERVER_ENV_VAR = "OMNIGENT_SERVER"
 _CONFIG_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _CONFIG_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _ConfigValue: TypeAlias = (
@@ -937,9 +941,18 @@ def _load_effective_config() -> dict[str, Any]:  # type: ignore[explicit-any]
     arguments, which remain user-owned. Projects may select the default harness.
     :func:`omnigent.config._merge_effective_config` applies this boundary.
 
+    The ``OMNIGENT_SERVER`` env var overrides the ``server`` key, so a wrapper
+    can point every subcommand at one server by exporting a single env var
+    instead of adding ``--server`` to each command. Callers check an explicit
+    ``--server`` before falling back to this config, so it wins over the env var.
+
     :returns: Merged config dict.
     """
-    return resolve_effective_config(_load_global_config(), _load_local_config()).config
+    cfg = resolve_effective_config(_load_global_config(), _load_local_config()).config
+    server_env = os.environ.get(_SERVER_ENV_VAR)
+    if server_env:
+        cfg["server"] = server_env
+    return cfg
 
 
 def _peek_default_agent_harness(target: str) -> str | None:
@@ -1540,6 +1553,25 @@ def _require_existing_sqlite_db(db_uri: str) -> None:
         )
 
 
+def _needs_dedicated_server_record(host: str) -> bool:
+    """Whether a dedicated server bound to *host* must record its port for the desktop.
+
+    The desktop's loopback browser views can reach any loopback bind, and a
+    single-user server answers requests without a login on any bind, so both
+    need a record for the desktop to refuse the port.
+
+    :param host: Bind host, e.g. ``"::1"`` or ``"0.0.0.0"``.
+    :returns: ``True`` when the server's port must be recorded.
+    """
+    # The CLI loads ``omnigent.server`` only when a command needs it, to keep startup light.
+    from omnigent.server.auth import (
+        bind_host_is_loopback,
+        env_var_is_truthy,
+    )
+
+    return bind_host_is_loopback(host) or env_var_is_truthy("OMNIGENT_LOCAL_SINGLE_USER")
+
+
 def _apply_bind_auth_defaults(host: str) -> None:
     """Set auth env defaults from the server's bind interface.
 
@@ -1922,22 +1954,48 @@ _ACCENT_RGB = (244, 59, 166)
 _ALIAS_COMMANDS: frozenset[str] = frozenset({"update", "antigravity"})
 
 
+@dataclass(frozen=True)
+class _ExtrasGatedHarness:
+    """A harness command whose SDK ships as an optional pip extra.
+
+    :param label: Display name, e.g. ``"Copilot"``.
+    :param sdk: SDK distribution name, e.g. ``"github-copilot-sdk"``.
+    :param extra: The pip extra that installs it, e.g. ``"copilot"``.
+    :param installed: Whether the SDK is importable (``find_spec``, no heavy import).
+    """
+
+    label: str
+    sdk: str
+    extra: str
+    installed: Callable[[], bool]
+
+
+def _extras_gated_harnesses() -> dict[str, _ExtrasGatedHarness]:
+    """Harness commands gated on an optional SDK extra, by command name.
+
+    The single roster behind :func:`_harness_extra_checks` (the ``--help``
+    listing) and the missing-SDK message of :func:`_run_harness_shorthand`.
+    """
+    from omnigent.onboarding.copilot_auth import COPILOT_EXTRA, copilot_sdk_installed
+    from omnigent.onboarding.cursor_auth import CURSOR_EXTRA, cursor_sdk_installed
+
+    return {
+        "copilot": _ExtrasGatedHarness(
+            "Copilot", "github-copilot-sdk", COPILOT_EXTRA, copilot_sdk_installed
+        ),
+        "cursor": _ExtrasGatedHarness("Cursor", "cursor-sdk", CURSOR_EXTRA, cursor_sdk_installed),
+    }
+
+
 def _harness_extra_checks() -> dict[str, Callable[[], bool]]:
     """Map extras-gated harness commands to their SDK-installed predicate.
 
     Harnesses that ride an optional pip extra (lazily imported on first
     turn) are hidden from ``omnigent --help`` until the extra is
     importable, so the listing only advertises harnesses ready to launch.
-    The predicates use ``importlib.util.find_spec`` (no heavy import).
     Commands absent from this map are always listed.
     """
-    from omnigent.onboarding.copilot_auth import copilot_sdk_installed
-    from omnigent.onboarding.cursor_auth import cursor_sdk_installed
-
-    return {
-        "copilot": copilot_sdk_installed,
-        "cursor": cursor_sdk_installed,
-    }
+    return {name: gated.installed for name, gated in _extras_gated_harnesses().items()}
 
 
 def _cli_style(text: str, **style: object) -> str:
@@ -4070,6 +4128,7 @@ def _build_host_daemon_env(
         _RUNNER_ENV_ALLOWLIST_PREFIXES,
         RUNNER_ENV_PASSTHROUGH_ENV_VAR,
     )
+    from omnigent.host.extension import HOST_EXTENSION_ENV_VAR
     from omnigent.host.identity import (
         HOST_ID_ENV_VAR,
         HOST_NAME_ENV_VAR,
@@ -4114,6 +4173,7 @@ def _build_host_daemon_env(
             or key in local_server_env_vars
             or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_EXTENSION_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
@@ -4129,6 +4189,7 @@ def _build_host_daemon_env(
             if key in _RUNNER_ENV_ALLOWLIST
             or key.lower() in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_EXTENSION_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
@@ -5133,7 +5194,10 @@ def server(
             )
         port = _picked
 
-    if pair_lease is not None and listener is None:
+    # "localhost" is left to uvicorn, which binds both its IPv4 and IPv6 addresses.
+    if listener is None and (
+        pair_lease is not None or (_is_canonical_local_server and host == "127.0.0.1")
+    ):
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])
@@ -5425,12 +5489,13 @@ def server(
 
         account_store = SqlAlchemyAccountStore(db_uri, **schema_kwargs)
 
-    from omnigent.process_logging import configure_process_logging
+    from omnigent.process_logging import configure_process_logging, quiet_http_client_loggers
 
     server_log_path = configure_process_logging(
         "server",
         logger_names=("omnigent", "uvicorn", "uvicorn.error", "uvicorn.access"),
     )
+    quiet_http_client_loggers()
 
     app = create_app(
         plane=plane,
@@ -5503,6 +5568,10 @@ def server(
         # this foreground server instead of tearing it down on a spurious
         # sig mismatch.
         register_local_server(port)
+    elif _needs_dedicated_server_record(host):
+        from omnigent.host.local_server import register_dedicated_server
+
+        register_dedicated_server(port)
 
     from omnigent.server.graceful_shutdown import (
         SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
@@ -5558,6 +5627,10 @@ def server(
             from omnigent.host.local_server import clear_local_server_record
 
             clear_local_server_record()
+        elif _needs_dedicated_server_record(host):
+            from omnigent.host.local_server import clear_dedicated_server_record
+
+            clear_dedicated_server_record()
 
 
 def _stop_untracked_server_or_pair() -> int | None:
@@ -5999,6 +6072,45 @@ def extensions_doctor(extension_id: str) -> None:
         raise click.ClickException(f"Browser bundle unresolved: {exc}") from exc
     suffix = " (development override)" if override is not None else ""
     click.echo(f"browser bundle: ok ({bundle.digest}){suffix}")
+
+
+@extensions_cli.command("check")
+@click.argument(
+    "project_dir",
+    default=".",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+)
+def extensions_check(project_dir: Path) -> None:
+    """Check an extension's source tree before installing it.
+
+    Imports each entry point PROJECT_DIR's pyproject.toml declares, validates
+    its manifest against the project metadata, and resolves its browser bundle,
+    as the server does at startup. Runs the project's own code.
+    """
+    from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+    from omnigent.extensions import check_extension_project
+    from omnigent.extensions.assets import ExtensionAssetError
+
+    def failure(message: str) -> click.ClickException:
+        # A failed check is the project's to fix; the stale-host hint can't help.
+        error = click.ClickException(message)
+        setattr(error, SUPPRESS_RECOVERY_HINT_ATTR, True)
+        return error
+
+    try:
+        results = check_extension_project(project_dir.resolve())
+    except ExtensionAssetError as exc:
+        raise failure(str(exc)) from exc
+    for result in results:
+        if result.error is not None:
+            click.echo(f"rejected {result.entry_point}: {result.error}", err=True)
+            continue
+        assert result.manifest is not None
+        bundle = "not declared" if result.bundle is None else f"ok ({result.bundle.digest})"
+        click.echo(f"ok {result.manifest.id} {result.manifest.version}: browser bundle {bundle}")
+    failed = sum(result.error is not None for result in results)
+    if failed:
+        raise failure(f"{failed} of {len(results)} extension entry point(s) failed")
 
 
 @cli.command("diagnose")
@@ -7504,10 +7616,11 @@ def _import_cli_error(message: str, *, host_related: bool = False) -> click.Clic
     return exc
 
 
-def _is_host_related_import_failure(code: str | None, status: int | None) -> bool:
-    """Whether a failed import is about the host tunnel (or a 401 rejection).
+def _is_host_related_import_failure(code: str | None) -> bool:
+    """Whether a failed import is about the host tunnel.
 
-    Only those failures can be helped by the stale-host ``omnigent stop`` hint.
+    Only those failures can be helped by the stale-host ``omnigent stop`` hint. A 401
+    is not one: the server refused the credential the CLI signed its own request with.
     """
     from omnigent.session_import.errors import ImportErrorCode
 
@@ -7517,7 +7630,36 @@ def _is_host_related_import_failure(code: str | None, status: int | None) -> boo
         ImportErrorCode.HOST_DISCONNECTED,
         ImportErrorCode.HOST_UNRESPONSIVE,
     )
-    return code in host_tunnel_codes or status == 401
+    return code in host_tunnel_codes
+
+
+def _rejected_import_credential_hint(base_url: str) -> str:
+    """What to check when the server refuses the CLI's own credential (HTTP 401).
+
+    The override token, when set, takes precedence over a saved ``omnigent login``,
+    so a token minted elsewhere can refuse a login that would otherwise succeed.
+    """
+    from omnigent.chat import _REMOTE_AUTH_TOKEN_ENV
+
+    if os.environ.get(_REMOTE_AUTH_TOKEN_ENV, "").strip():
+        return (
+            f"The server rejected the token in {_REMOTE_AUTH_TOKEN_ENV}, which this CLI "
+            "sends instead of your `omnigent login`. Check which profile or workspace "
+            "minted it, then unset it or set a token for this server."
+        )
+    import urllib.parse
+
+    from omnigent.util.server_url import display_server_url
+
+    # The hint prints a copy-pasteable login command, so drop any URL userinfo.
+    parsed = urllib.parse.urlsplit(base_url)
+    display = display_server_url(parsed._replace(netloc=parsed.netloc.rpartition("@")[2]).geturl())
+    return (
+        "The server rejected the credential this CLI sent. Check which profile or "
+        "workspace minted it: a Databricks CLI profile (DATABRICKS_CONFIG_PROFILE, "
+        "DATABRICKS_HOST) for another workspace is not accepted here. "
+        f"If your login expired or was revoked, run `{cli_invocation()} login {display}`."
+    )
 
 
 # Older servers name the existing session only in the 409 message.
@@ -8062,9 +8204,11 @@ def import_session_command(
         if isinstance(result.raw_exc, ServerRejectionError):
             raise result.raw_exc
         fixes = "".join(f"\n    {command}" for command in result.fix_commands)
+        if result.http_status == 401:
+            fixes += f"\n{_rejected_import_credential_hint(base_url)}"
         raise _import_cli_error(
             f"{result.message or 'Import failed'}{fixes}",
-            host_related=_is_host_related_import_failure(result.code, result.http_status),
+            host_related=_is_host_related_import_failure(result.code),
         )
 
     # Distinct sessions are independent conversations on the server (their own
@@ -8104,6 +8248,7 @@ def import_session_command(
     failed_count = 0
     retryable_count = 0
     host_related = False
+    credential_rejected = False
     # Report in the caller's requested order, not worker completion order.
     for target in import_targets:
         sid = target[1]
@@ -8127,9 +8272,8 @@ def import_session_command(
             failed_count += 1
             if outcome.retryable:
                 retryable_count += 1
-            host_related = host_related or _is_host_related_import_failure(
-                outcome.code, outcome.http_status
-            )
+            host_related = host_related or _is_host_related_import_failure(outcome.code)
+            credential_rejected = credential_rejected or outcome.http_status == 401
             _echo_import_failure(f"Failed {sid}: ", outcome)
 
     click.echo(f"\nImported: {imported_count}")
@@ -8152,8 +8296,12 @@ def import_session_command(
                 "Run the same command again to retry; sessions already imported are skipped.",
                 err=True,
             )
+        credential_hint = (
+            f"\n{_rejected_import_credential_hint(base_url)}" if credential_rejected else ""
+        )
         raise _import_cli_error(
-            f"{failed_count} session(s) failed to import", host_related=host_related
+            f"{failed_count} session(s) failed to import{credential_hint}",
+            host_related=host_related,
         )
 
 
@@ -9580,6 +9728,47 @@ def _reject_project_on_resume(project: str | None, *, resuming: bool) -> None:
 _PROJECT_AWARE_CREATE_MIN_SERVER = "0.22.0"
 
 
+def _parsed_server_version(reported: object) -> Version | None:
+    """
+    Parse a server-reported version string.
+
+    :param reported: The reported value, e.g. ``"0.22.0"``, ``"source"`` or ``None``.
+    :returns: The parsed version, or ``None`` when it isn't a valid version string.
+    """
+    from packaging.version import Version
+
+    if not isinstance(reported, str):
+        return None
+    try:
+        return Version(reported)
+    # ``InvalidVersion`` is a ``ValueError``; an oversized number raises a plain one.
+    except ValueError:
+        return None
+
+
+async def _server_info_version(client: httpx.AsyncClient) -> tuple[object, Version | None]:
+    """
+    Read ``server_version`` from ``GET /v1/info``, best effort.
+
+    :param client: Authenticated client pointed at the Omnigent server.
+    :returns: The reported value and its parsed version; ``(None, None)`` when
+        the request fails or the field is missing, and a ``None`` version when
+        the value isn't a valid version string.
+    """
+    import httpx
+
+    from omnigent.util.http_retry import wait_out_rate_limits
+
+    try:
+        resp = await wait_out_rate_limits(lambda: client.get("/v1/info"))
+        resp.raise_for_status()
+        payload = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return None, None
+    reported = payload.get("server_version") if isinstance(payload, dict) else None
+    return reported, _parsed_server_version(reported)
+
+
 async def _require_project_aware_session_create(client: httpx.AsyncClient) -> None:
     """
     Refuse ``--project`` before any write when the server can't file new sessions.
@@ -9589,16 +9778,17 @@ async def _require_project_aware_session_create(client: httpx.AsyncClient) -> No
         :data:`_PROJECT_AWARE_CREATE_MIN_SERVER` or reports no usable version.
     :raises httpx.HTTPError: When the version can't be fetched.
     """
-    from packaging.version import InvalidVersion, Version
+    from packaging.version import Version
 
-    resp = await client.get("/api/version")
-    resp.raise_for_status()
-    payload = resp.json()
-    reported = payload.get("version") if isinstance(payload, dict) else None
-    try:
-        server_version = Version(reported) if isinstance(reported, str) else None
-    except InvalidVersion:
-        server_version = None
+    # Managed servers answer ``/api/version`` with ``"source"`` but report the
+    # real version in ``/v1/info``; ``/api/version`` covers servers without it.
+    reported, server_version = await _server_info_version(client)
+    if server_version is None:
+        resp = await client.get("/api/version")
+        resp.raise_for_status()
+        payload = resp.json()
+        reported = payload.get("version") if isinstance(payload, dict) else None
+        server_version = _parsed_server_version(reported)
     if server_version is None:
         raise click.ClickException(
             "--project needs an Omnigent server that reports its version; "
@@ -11346,7 +11536,11 @@ def _daemon_base_url(record: _HostDaemonRecord) -> str | None:
         ``None`` when a local daemon's server cannot be discovered.
     """
     if record.mode == "local":
-        if record.resolved_server_url:
+        # The caller sends the stored local token to this URL, so never hand it to a port
+        # another user is listening on.
+        if record.resolved_server_url and not local_url_has_foreign_listener(
+            record.resolved_server_url.rstrip("/")
+        ):
             return record.resolved_server_url.rstrip("/")
         local_url = local_server_url_if_healthy()
         return local_url.rstrip("/") if local_url else None
@@ -12936,15 +13130,7 @@ def host_stop_session(
         to config/local discovery.
     :param force: Continue after individual stop failures.
     """
-    if server is None:
-        server = _host_group_option(ctx, "server")
-    resolved_server = _resolve_host_server(server)
-    if resolved_server is None:
-        resolved_server = local_server_url_if_healthy()
-        if resolved_server is None:
-            raise click.ClickException(
-                "No server was supplied and no local Omnigent server is reachable."
-            )
+    resolved_server = _host_session_server(ctx, server)
     for session_id in session_ids:
         try:
             _stop_session_on_server(
@@ -12957,6 +13143,185 @@ def host_stop_session(
             click.echo(f"Failed to stop session {session_id!r}.", err=True)
             continue
         click.echo(f"Stopped session {session_id}.")
+
+
+def _host_session_server(ctx: click.Context, server: str | None) -> str:
+    """
+    Resolve the server that owns the sessions a ``host`` subcommand acts on.
+
+    Order: the subcommand's ``--server``, the ``host`` group's ``--server``,
+    config, then an already-running local server. Never starts a server.
+
+    :param ctx: Click context carrying group-level options.
+    :param server: The subcommand's ``--server`` value, or ``None``.
+    :returns: Server base URL, e.g. ``"https://omnigent.example.com"``.
+    :raises click.ClickException: If no server is configured or reachable.
+    """
+    if server is None:
+        server = _host_group_option(ctx, "server")
+    resolved = _resolve_host_server(server) or local_server_url_if_healthy()
+    if resolved is None:
+        raise click.ClickException(
+            "No server was supplied and no local Omnigent server is reachable."
+        )
+    return resolved
+
+
+@host.command("attach")
+@click.argument("session_id")
+@click.option(
+    "--workspace",
+    required=True,
+    help="Directory to run the session in. With --host, an absolute path on that host.",
+)
+@click.option(
+    "--host",
+    "host_id",
+    default=None,
+    metavar="HOST_ID",
+    help="Host to run the session on. Defaults to this machine's host.",
+)
+@click.option("--server", default=None, help="Server that owns the session.")
+@click.pass_context
+def host_attach(
+    ctx: click.Context,
+    session_id: str,
+    workspace: str,
+    host_id: str | None,
+    server: str | None,
+) -> None:
+    """
+    Start a runner for a session that has none, on an online host.
+
+    The command line for "Resume on a machine" in the web UI: it binds an
+    imported or otherwise unbound session to the host and asks it to launch
+    a runner, as the picker does. The first message waits for that runner.
+    A session that already has a runner is refused: once its host is
+    online, sending it a message resumes it there.
+
+    \b
+    Examples:
+      omnigent host attach conv_abc123 --workspace ~/proj
+      omnigent host attach conv_abc123 --workspace /srv/proj --host host_def456
+
+    \f
+    :param ctx: Click context carrying group-level options.
+    :param session_id: Session to run, e.g. ``"conv_abc123"``.
+    :param workspace: Directory the runner starts in, e.g. ``"/Users/me/proj"``.
+    :param host_id: Host to run on, e.g. ``"host_def456"``. ``None`` uses this
+        machine's host.
+    :param server: Omnigent server URL that owns the session. ``None`` falls
+        back to the ``host`` group option, config, then a running local server.
+    """
+    import asyncio
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    import httpx
+
+    from omnigent.chat import _remote_headers, _server_auth, _unparseable_proxy_env_error
+    from omnigent.host.daemon_launch import (
+        error_text,
+        launch_or_reuse_daemon_runner,
+        open_daemon_client,
+    )
+    from omnigent.host.identity import load_host_identity_if_present
+    from omnigent.native.native_terminal import url_component
+    from omnigent.util.server_url import display_server_url
+
+    if host_id is None:
+        identity = load_host_identity_if_present(_effective_global_config_path())
+        if identity is None:
+            raise click.ClickException(
+                "This machine is not a host. Pass --host HOST_ID, or run "
+                f"`{cli_invocation()} host` here first."
+            )
+        target_host = identity.host_id
+        workspace = str(Path(workspace).expanduser().resolve())
+    elif PurePosixPath(workspace).is_absolute() or PureWindowsPath(workspace).is_absolute():
+        # The path lives on the other host, so check its form without resolving it here.
+        target_host = host_id
+    else:
+        raise click.UsageError("--workspace must be an absolute path on the --host host.")
+
+    base_url = _host_session_server(ctx, server).rstrip("/")
+
+    launch_started = False
+
+    async def _attach() -> str:
+        # The same client setup as chat: the auth re-sends a request unkeyed after a
+        # wrong_replica miss, and finite timeouts keep a silent server from hanging.
+        async with open_daemon_client(
+            base_url,
+            _remote_headers(server_url=base_url, host_id=None),
+            target_host,
+            auth=_server_auth(server_url=base_url),
+            timeout=httpx.Timeout(30.0, read=120.0),
+        ) as client:
+            # Only runner_id is needed, so skip the items, liveness and usage reads.
+            resp = await client.get(
+                f"/v1/sessions/{url_component(session_id)}",
+                params={
+                    "include_items": "false",
+                    "include_liveness": "false",
+                    "include_live_status": "false",
+                    "include_usage": "false",
+                },
+            )
+            if resp.status_code != 200:
+                raise click.ClickException(
+                    f"Couldn't read session {session_id!r} ({resp.status_code}): "
+                    f"{error_text(resp)}"
+                )
+            try:
+                snapshot = resp.json()
+            except ValueError:
+                snapshot = None
+            if not isinstance(snapshot, dict):
+                raise click.ClickException(
+                    f"{display_server_url(base_url)} sent an unexpected reply for session "
+                    f"{session_id!r}. Check that --server points at an Omnigent server."
+                )
+            existing = snapshot.get("runner_id")
+            if existing:
+                # Its runner may be live on a replica this client can't see, or be
+                # shared with a parent or source session, so never replace it.
+                raise click.ClickException(
+                    f"Session {session_id!r} already has a runner ({existing}). Once its "
+                    "host is online, sending it a message resumes it there."
+                )
+            nonlocal launch_started
+            launch_started = True
+            # fresh=True: the session has no runner, so the helper only launches.
+            return await launch_or_reuse_daemon_runner(
+                client,
+                host_id=target_host,
+                session_id=session_id,
+                workspace=workspace,
+                fresh=True,
+            )
+
+    try:
+        runner_id = asyncio.run(_attach())
+    except httpx.InvalidURL as exc:
+        # Raised while building the client when a proxy env var can't be parsed.
+        raise _unparseable_proxy_env_error(base_url, exc) from exc
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
+        # No connection was made, so nothing reached the server.
+        raise click.ClickException(
+            f"Couldn't reach a server at {display_server_url(base_url)}: {exc}"
+        ) from exc
+    except httpx.TransportError as exc:
+        if not launch_started:
+            raise click.ClickException(
+                f"Lost the connection to {display_server_url(base_url)} ({exc!r}) before "
+                "anything was launched; try again."
+            ) from exc
+        # The launch request may have reached the server.
+        raise click.ClickException(
+            f"Lost the connection to {display_server_url(base_url)} ({exc!r}); the session "
+            "may already be running. Check it before attaching again."
+        ) from exc
+    click.echo(f"Runner {runner_id} is launching for session {session_id}.")
 
 
 @host.command("reset-id")
@@ -16305,6 +16670,37 @@ def _bundled_agent_brain_harness_fallback(name: str) -> str | None:
     return None
 
 
+def _forwarded_run_params(run_args: tuple[str, ...]) -> dict[str, Any] | None:
+    """Parse pass-through ``run`` args with ``run``'s own Click parser.
+
+    Resilient mode (no callbacks, no prompts, errors swallowed) so flag-shape
+    handling — attached short options (``-rID``), option values that merely
+    look like flags (``-p --harness``) — agrees exactly with the downstream
+    dispatch instead of re-implementing Click's rules by hand.
+
+    :param run_args: Unparsed pass-through CLI args for ``run``.
+    :returns: The parsed ``run`` params, or ``None`` for malformed args — the
+        forwarded ``run`` re-parses and reports them, so nothing launches or
+        mutates on this partial parse.
+    """
+    try:
+        with run.make_context("omnigent run", list(run_args), resilient_parsing=True) as ctx:
+            return dict(ctx.params)
+    except click.ClickException:
+        return None
+
+
+def _forwarded_run_requests_help(run_args: tuple[str, ...], params: dict[str, Any]) -> bool:
+    """Whether forwarded ``run`` args carry a real ``--help``.
+
+    A ``--help`` consumed as an option VALUE (e.g. ``-p --help``) is prompt text,
+    not a help request; the parsed *params* resolve which.
+    """
+    return "--help" in run_args and all(
+        value != "--help" for value in params.values() if isinstance(value, str)
+    )
+
+
 def _bundled_brain_fallback_applies(run_args: tuple[str, ...]) -> bool:
     """Whether this bundled launch may reroute its brain harness.
 
@@ -16316,30 +16712,14 @@ def _bundled_brain_fallback_applies(run_args: tuple[str, ...]) -> bool:
     supply the brain's routing server-side (e.g. a managed gateway), so a
     missing local credential there is not evidence the brain can't run.
 
-    The forwarded args are parsed with ``run``'s own Click parser in
-    resilient mode (no callbacks, no prompts, errors swallowed) so
-    flag-shape handling — attached short options (``-rID``), option values
-    that merely look like flags (``-p --harness``) — agrees exactly with the
-    downstream dispatch instead of re-implementing Click's rules by hand.
-
     :param run_args: Unparsed pass-through CLI args for ``run``.
     :returns: ``True`` when the fallback may inject ``--harness``.
     """
-    try:
-        with run.make_context("omnigent run", list(run_args), resilient_parsing=True) as ctx:
-            params = dict(ctx.params)
-    except click.ClickException:
-        # Malformed args — the forwarded run re-parses and reports them.
-        # (Resilient parsing swallows most of these; a partial parse at
-        # worst prints the reroute notice before the real parse rejects
-        # the command — nothing launches or mutates.)
+    params = _forwarded_run_params(run_args)
+    if params is None:
         return False
-    # A real --help never launches, so keep the fallback (and its notice)
-    # out. A "--help" consumed as an option VALUE (e.g. ``-p --help``) is
-    # prompt text, not a help request — the parse above resolves which.
-    if "--help" in run_args and all(
-        value != "--help" for value in params.values() if isinstance(value, str)
-    ):
+    # A real --help never launches, so keep the fallback (and its notice) out.
+    if _forwarded_run_requests_help(run_args, params):
         return False
     if params.get("harness") is not None or params.get("model") is not None:
         return False
@@ -16467,15 +16847,51 @@ def _run_bundled_agent(name: str, run_args: tuple[str, ...]) -> None:
     )
 
 
+def _missing_harness_sdk_error(harness: str, gated: _ExtrasGatedHarness) -> click.ClickException:
+    """Error for an extras-gated launch whose SDK is not installed.
+
+    Names the SDK, the install command for this install shape and the setup
+    route, instead of booting a REPL whose first turn fails on the lazy import.
+
+    :param harness: The shorthand command, e.g. ``"copilot"``.
+    :param gated: Its :func:`_extras_gated_harnesses` entry.
+    :returns: The exception to raise.
+    """
+    from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+    from omnigent.onboarding.extra_install import extra_install_display
+
+    prog = cli_invocation()
+    exc = click.ClickException(
+        f"{gated.label}'s SDK ({gated.sdk}) isn't installed, so `{prog} {harness}` can't "
+        f"run on this machine. Install the optional `{gated.extra}` extra:\n\n"
+        f"    {extra_install_display(gated.extra)}\n\n"
+        f"or run `{prog} setup` and open {gated.label} to install it from there."
+    )
+    # A missing dependency is not something `omnigent stop` can fix.
+    setattr(exc, SUPPRESS_RECOVERY_HINT_ATTR, True)
+    return exc
+
+
 def _run_harness_shorthand(harness: str, run_args: tuple[str, ...]) -> None:
     """Forward a harness shorthand (``omnigent copilot``) to ``run --harness``, the
     way :func:`_run_bundled_agent` forwards ``polly``; an explicit ``--harness`` in
-    *run_args* is a usage error rather than a silent override."""
+    *run_args* is a usage error rather than a silent override.
+
+    An extras-gated harness (:func:`_extras_gated_harnesses`) imports its SDK lazily
+    on the first turn, so a launch without the SDK would boot a REPL whose first
+    message can only fail; it stops here and names the install instead. This holds
+    with ``--server`` too: the forwarded ``--harness`` makes :func:`_dispatch_run`
+    run the harness in this machine's runner, not on the server's hosts."""
     if any(arg == "--harness" or arg.startswith("--harness=") for arg in run_args):
         raise click.UsageError(
             f"`{cli_invocation()} {harness}` always uses the {harness} harness; drop "
             f"--harness, or use `{cli_invocation()} run --harness <name>` to pick another."
         )
+    gated = _extras_gated_harnesses().get(harness)
+    if gated is not None and not gated.installed():
+        params = _forwarded_run_params(run_args)
+        if params is not None and not _forwarded_run_requests_help(run_args, params):
+            raise _missing_harness_sdk_error(harness, gated)
     run.main(
         args=["--harness", harness, *run_args],
         prog_name="omnigent run",

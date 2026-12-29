@@ -153,6 +153,7 @@ export interface ToolResult {
   type: "tool_result";
   callId: string;
   output: string;
+  cancelled?: boolean;
   itemId: string;
   responseId: string;
 }
@@ -843,7 +844,10 @@ export interface SessionInterruptedEvent {
   type: "session_interrupted";
   /** Unix epoch seconds when the interrupt request reached the server. */
   requestedAt: number;
-  /** Response id interrupted by a terminal-backed integration, when known. */
+  /**
+   * Turn the Stop targeted, when the server knew it. A different, known active
+   * response means this is a late ack for an older turn; see `isStaleInterrupt`.
+   */
   responseId?: string;
 }
 

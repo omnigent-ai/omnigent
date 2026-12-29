@@ -84,6 +84,8 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     # The test app has no auth provider, so accounts are disabled.
     assert data["accounts_enabled"] is False
     assert data["login_url"] is None
+    # ...and no /auth routes are mounted, so there is no user directory.
+    assert data["user_directory_available"] is False
     assert data["needs_setup"] is False
     assert isinstance(data["databricks_features"], bool)
     assert isinstance(data["managed_sandboxes_enabled"], bool)
@@ -98,6 +100,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "grid_sessions_display_ui": True,
         "automations_v2": True,
         "automation_run_history_chart": False,
+        "automation_random_minute": True,
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": True,
         "sidebar_owner_filter_all_default": False,
@@ -118,6 +121,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "codex_plan_at_launch": True,
         "workspace_direct_access": False,
         "workspace_api_server_access": False,
+        "main_session": False,
         "floating_composer": False,
         "factory_home_ideas": False,
         "chrome_browser": False,

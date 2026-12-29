@@ -21,6 +21,11 @@ _logger = logging.getLogger(__name__)
 
 _PROJECT_CREATE_FIELDS = ("project_id", "workspace", "git")
 
+# What a session that moved on a ``/rewind`` tells its readers, whether the rewind came
+# from the web composer or the native terminal.
+REWIND_OUTCOME = "This conversation was rewound with `/rewind`."
+REWIND_LINK_TEXT = "the rewound chat"
+
 # A few tries ride out transient server errors while reporting the completed move.
 _REDIRECT_POST_ATTEMPTS = 3
 _REDIRECT_RETRY_SECONDS = 1.0
@@ -120,9 +125,12 @@ async def post_clear_supersession(
     old_session_id: str,
     new_session_id: str,
     agent_name: str,
+    outcome: str | None = None,
+    link_text: str | None = None,
+    reason: str | None = None,
 ) -> None:
     """
-    Notify the superseded session that a ``/clear`` rotated it away.
+    Notify the superseded session that a ``/clear`` or ``/rewind`` rotated it away.
 
     Posts three best-effort events to the OLD conversation, in order:
 
@@ -150,6 +158,12 @@ async def post_clear_supersession(
     :param new_session_id: Rotated-to conversation id, e.g. ``"conv_new"``.
     :param agent_name: Agent name to stamp on the notice message — an
         assistant ``message`` item requires one.
+    :param outcome: Sentence saying what happened, e.g. :data:`REWIND_OUTCOME`;
+        ``None`` reports a ``/clear``.
+    :param link_text: Text of the link to the new session; ``None`` takes the
+        notice's default.
+    :param reason: Why the session moved, e.g. ``"rewind"``; ``None`` reports
+        a ``/clear``. A server that predates it redirects all the same.
     :returns: None.
     """
     if old_session_id == new_session_id:
@@ -176,7 +190,12 @@ async def post_clear_supersession(
             exc_info=True,
             extra={"session_id": old_session_id},
         )
-    notice = supersession_notice_text(new_session_id)
+    notice_options = {
+        key: value
+        for key, value in (("outcome", outcome), ("link_text", link_text))
+        if value is not None
+    }
+    notice = supersession_notice_text(new_session_id, **notice_options)
     try:
         item_resp = await client.post(
             events_path,
@@ -207,7 +226,10 @@ async def post_clear_supersession(
                 events_path,
                 json={
                     "type": "external_session_superseded",
-                    "data": {"target_conversation_id": new_session_id},
+                    "data": {
+                        "target_conversation_id": new_session_id,
+                        **({"reason": reason} if reason is not None else {}),
+                    },
                 },
             )
             event_resp.raise_for_status()

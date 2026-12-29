@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from collections.abc import Callable
 from contextvars import ContextVar
 from typing import TypeVar
 
@@ -57,6 +59,32 @@ _FrameT = TypeVar("_FrameT")
 _OWNER = {"x-test-user": "owner@example.com"}
 _VIEWER = {"x-test-user": "viewer@example.com"}
 _ADMIN = {"x-test-user": "admin@example.com"}
+
+
+def _blocking_gate(
+    workspace: ContextVar[str],
+) -> tuple[Callable[[], bool], threading.Event, threading.Event]:
+    entered, release = threading.Event(), threading.Event()
+
+    def enabled() -> bool:
+        current = workspace.get()
+        if current == "slow":
+            entered.set()
+            if not release.wait(timeout=budget(5)):
+                raise TimeoutError("gate wasn't released while another request completed")
+        return current in {"slow", "fast"}
+
+    return enabled, entered, release
+
+
+def _add_workspace_middleware(app: FastAPI, workspace: ContextVar[str]) -> None:
+    @app.middleware("http")
+    async def workspace_context(request: Request, call_next):
+        token = workspace.set(request.headers["x-workspace"])
+        try:
+            return await call_next(request)
+        finally:
+            workspace.reset(token)
 
 
 class _HostOwnerAuth:
@@ -833,6 +861,39 @@ async def test_a_deployment_setting_of_one_part_leaves_the_other_to_the_host(
     assert (answer["status"], answer["deployment"]) == ("ok", deployment.to_json_object())
 
 
+async def test_slow_profile_setup_gate_keeps_other_requests_responsive(db_uri: str) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    profile_setup_enabled, entered, release = _blocking_gate(workspace)
+    setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+
+    app, _registry, _session_id = _app(
+        db_uri, deployment=setting, deployment_enabled=profile_setup_enabled
+    )
+
+    _add_workspace_middleware(app, workspace)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        slow = asyncio.create_task(
+            client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers={**_OWNER, "x-workspace": "slow"})
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, budget(2))
+            fast = await asyncio.wait_for(
+                client.get(
+                    _DEPLOYMENT_PROFILE_SETUP_PATH, headers={**_OWNER, "x-workspace": "fast"}
+                ),
+                timeout=budget(2),
+            )
+            assert fast.status_code == 200
+            assert fast.json() == {"deployment": setting.to_json_object()}
+            assert not slow.done()
+        finally:
+            release.set()
+            completed = await slow
+        assert completed.status_code == 200
+        assert completed.json() == {"deployment": setting.to_json_object()}
+
+
 async def test_profile_setup_routes_gate_each_request_in_the_workspace(db_uri: str) -> None:
     workspace = ContextVar("workspace", default="outside-request")
     setting = ChromeBrowserProfileSetup(
@@ -857,13 +918,7 @@ async def test_profile_setup_routes_gate_each_request_in_the_workspace(db_uri: s
     setting.needs_setup_patterns.append("added-after-construction")
     assert calls == []
 
-    @app.middleware("http")
-    async def workspace_context(request: Request, call_next):
-        token = workspace.set(request.headers["x-workspace"])
-        try:
-            return await call_next(request)
-        finally:
-            workspace.reset(token)
+    _add_workspace_middleware(app, workspace)
 
     host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

@@ -44,6 +44,8 @@ export function HomeProjectName({
   // Enter or Escape hands focus back to the name; a blur leaves it where the user moved it.
   const refocus = useRef(false);
   const nameButton = useRef<HTMLButtonElement>(null);
+  // The name when editing began: an untouched submit isn't a rename if the name changes.
+  const editStartName = useRef(name);
   useEffect(() => {
     if (editing || !refocus.current) return;
     refocus.current = false;
@@ -55,7 +57,7 @@ export function HomeProjectName({
     refocus.current = fromKey;
     setEditing(false);
     const trimmed = value?.trim();
-    if (trimmed && trimmed !== name) onRename(trimmed);
+    if (trimmed && trimmed !== editStartName.current) onRename(trimmed);
   };
   return (
     <>
@@ -99,6 +101,7 @@ export function HomeProjectName({
           disabled={disabled}
           onClick={() => {
             settled.current = false;
+            editStartName.current = name;
             setEditing(true);
           }}
           data-testid="home-project-name"
@@ -284,7 +287,7 @@ export function HomeProjectNote({
       >
         <CircleAlertIcon className="size-4 shrink-0" aria-hidden="true" />
         <span>
-          {error.message} Your prompt is kept.
+          {error.message}
           {error.retryable && (
             <button
               type="button"

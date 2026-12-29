@@ -6,10 +6,12 @@ import { useMemo, useSyncExternalStore } from "react";
 
 import {
   type DefaultWorkspaceTab,
+  defaultWorkspaceTabs,
   isDefaultWorkspaceTab,
   readInitialWorkspaceTab,
   readPinnedWorkspaceTabs,
   subscribeWorkspaceTabPreferences,
+  writePinnedWorkspaceTabs,
 } from "@/lib/workspaceTabPreferences";
 
 import type { WorkspacePlace } from "./workspacePlace";
@@ -39,7 +41,7 @@ export interface TabSettingsChange {
 }
 
 export function readWorkspaceTabSettings(): WorkspaceTabSettings {
-  return { pinned: readPinnedWorkspaceTabs(), initial: readInitialWorkspaceTab() };
+  return { pinned: readPinnedWorkspaceTabs("tabs"), initial: readInitialWorkspaceTab("tabs") };
 }
 
 // One string per settings value, so the hook's snapshot is stable between changes.
@@ -58,6 +60,16 @@ export function useWorkspaceTabSettings(): WorkspaceTabSettings {
       initial: isDefaultWorkspaceTab(initial) ? initial : null,
     };
   }, [key]);
+}
+
+/** Pin or unpin `page` in Settings, as its Sidebar tabs toggle does, for every session. */
+export function setPinnedForEverySession(page: DefaultWorkspaceTab, pinned: boolean): void {
+  // The pins stored in Settings now, as the tabs strip reads them; only `page` changes.
+  const current = readWorkspaceTabSettings().pinned;
+  writePinnedWorkspaceTabs(
+    defaultWorkspaceTabs.filter((tab) => (tab === page ? pinned : current.includes(tab))),
+    "tabs",
+  );
 }
 
 /** The place a settings page shows as a tab. */

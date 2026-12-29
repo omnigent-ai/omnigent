@@ -16,8 +16,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
-from pydantic.json_schema import SkipJsonSchema
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
@@ -33,6 +32,7 @@ from omnigent.factory.ticket_store import (
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
 )
+from omnigent.factory.work_rules import approval_id_input
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
@@ -96,10 +96,12 @@ class TicketCreate(BaseModel):
     title: str = Field(min_length=1, max_length=tickets.TITLE_MAX_CHARS)
     description: str = Field(default="", max_length=tickets.DESCRIPTION_MAX_CHARS)
     stage_id: Id | None = None
+    priority: int = Field(
+        default=0, ge=0, le=4, description="0 none, 1 Urgent, 2 High, 3 Medium, 4 Low."
+    )
     labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
-    # Accept follow-up arguments before advertising them to mixed-version callers.
-    source_ticket_id: SkipJsonSchema[Id | None] = Field(
+    source_ticket_id: Id | None = Field(
         default=None,
         description=(
             "Optional same-project source ticket for a follow-up (Editor required). "
@@ -107,7 +109,7 @@ class TicketCreate(BaseModel):
             "No source labels or approvals are copied; the actual filer stays in the audit."
         ),
     )
-    follow_up_for: SkipJsonSchema[Literal["source_owner", "caller"] | None] = Field(
+    follow_up_for: Literal["source_owner", "caller"] | None = Field(
         default=None,
         description=(
             "With source_ticket_id: source_owner attributes an autonomous follow-up to the "
@@ -134,6 +136,12 @@ class TicketEdit(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=tickets.TITLE_MAX_CHARS)
     description: str | None = Field(default=None, max_length=tickets.DESCRIPTION_MAX_CHARS)
     stage_id: Id | None = None
+    priority: int | None = Field(
+        default=None,
+        ge=0,
+        le=4,
+        description="0 none, 1 Urgent, 2 High, 3 Medium, 4 Low; 0 clears it.",
+    )
     add_labels: list[Label] = Field(
         default_factory=list,
         max_length=tickets.LABELS_MAX,
@@ -151,6 +159,13 @@ class TicketEdit(BaseModel):
             "@owner@example.com Which wording should we use? Waiting: release notes. "
             "Meanwhile: review the tests."
         ],
+    )
+    ask_options: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional choices for a new question ask: 2–6 unique, one-line, trimmed "
+            "strings of 1–120 code points, without @ or control or invisible characters."
+        ),
     )
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)
@@ -171,9 +186,22 @@ class TicketSignOff(BaseModel):
     """A human signs off on one requirement from the view they read."""
 
     model_config = ConfigDict(extra="forbid")
-    key: str = Field(pattern=r"^(product-ok|risk-ok|[0-9a-f]{32})$")
+    id: str = Field(pattern=r"^(approved|owner-ok|product-ok|risk-ok|[0-9a-f]{32})$")
+    sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     withdraw: StrictBool = False
     snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _identity_alias(cls, value: Any) -> Any:
+        # Deprecated key request alias; remove in 0.30.0.
+        return approval_id_input(value)
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> "TicketSignOff":
+        if (self.sha is not None) != (self.id in ("approved", "owner-ok") and not self.withdraw):
+            raise ValueError("Supply a full commit SHA only for commit approvals")
+        return self
 
 
 class CommentCreate(BaseModel):
@@ -398,6 +426,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         request: Request,
         caller: reader,
         stage_id: StageFilter = None,
+        order: Literal["newest", "priority"] = "newest",
         owner: OwnerFilter = None,
         kind: Annotated[
             str | None, Query(max_length=64, description="The indexed kind ID" + _EMPTY_HINT)
@@ -408,6 +437,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         completed_since: int | None = Query(default=None, ge=0, le=COMPLETED_SINCE_MAX),
     ) -> dict[str, Any]:
         """The project's tickets, newest first, optionally in one stage.
+
+        ``order=priority`` requires a stage and no other filters (400 otherwise).
+        Levels 1 through 4 precede 0, newest first within each level. Cursors cannot
+        cross between orders.
 
         *completed_since* (Unix seconds) keeps tickets that finished at or after it, a
         bounded scan at a time. ``owner`` filters instead: given empty, it selects tickets
@@ -427,6 +460,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             caller,
             tickets.list_tickets,
             stage_id=stage_id,
+            order=order,
             owner=_owners(owner),
             kind=kind,
             after=after,

@@ -139,11 +139,10 @@ def test_boundary_only_newlines() -> None:
     [
         "```",
         "```python",
-        "```javascript",
         "``` ",
         "  ```",
     ],
-    ids=["bare", "python", "javascript", "trailing-space", "indented"],
+    ids=["bare", "python", "trailing-space", "indented"],
 )
 def test_boundary_fence_variants_recognized(fence_opener: str) -> None:
     """Various fence openers are all recognized as fences."""

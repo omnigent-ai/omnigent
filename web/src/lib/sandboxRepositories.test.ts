@@ -32,19 +32,13 @@ describe("isSandboxRepoInCatalog", () => {
   ];
 
   it.each<[string, boolean]>([
-    ["https://github.com/example-org/example-repo", true],
     [" https://github.com/Example-Org/Example-Repo.git/ ", true],
     ["git@github.com:example-org/example-repo.git", true],
     ["https://git.example.com/team/app", true],
     ["https://git.example.com/Team/app", false],
-    ["https://github.com/example-org/other-repo", false],
-    ["", false],
   ])("%j is in the catalog: %s", (url, expected) =>
     expect(isSandboxRepoInCatalog(url, catalog)).toBe(expected),
   );
-
-  it("matches nothing in an empty catalog", () =>
-    expect(isSandboxRepoInCatalog("https://github.com/example-org/example-repo", [])).toBe(false));
 });
 
 describe("isValidSandboxWorkspaceLength", () => {

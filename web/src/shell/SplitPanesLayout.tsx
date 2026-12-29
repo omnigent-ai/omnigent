@@ -15,7 +15,7 @@ import {
 import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { composeRefs } from "@/lib/composeRefs";
 import { APP_PANE_HOST, CHAT_PANE_BODY, TERMINAL_SURFACE } from "@/lib/paneSurfaces";
-import { terminalSurfaceStyle } from "@/lib/terminalPalette";
+import { terminalSurfaceProps } from "@/lib/terminalPalette";
 import {
   resizeTerminalSplit,
   type TerminalLayout,
@@ -231,7 +231,7 @@ export function SplitPanesLayout({
   });
   // The row and card take the terminal's colors, in the terminal's appearance of the theme.
   const terminalSurface = useTerminalSurfaceColors();
-  const surfaceStyle = terminalSurfaceStyle(terminalSurface.colors, terminalSurface.isDark);
+  const surfaceProps = terminalSurfaceProps(terminalSurface.colors, terminalSurface.isDark);
   const rowed = strip !== undefined;
   const splitShown = split !== undefined && geometry.panes.length > 1;
   // Panes move by their rows while a split shows whole: not maximized, nor mid divider drag.
@@ -339,7 +339,7 @@ export function SplitPanesLayout({
             }
           >
             <div
-              style={rowed && !chatPane ? surfaceStyle : undefined}
+              {...(rowed && !chatPane ? surfaceProps : {})}
               className={cn(
                 "relative flex min-h-0 min-w-0 flex-1 flex-col",
                 rowed && "overflow-hidden bg-background",

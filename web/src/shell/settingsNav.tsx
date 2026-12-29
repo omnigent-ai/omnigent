@@ -28,6 +28,7 @@ import {
   UsersIcon,
   VectorSquareIcon,
 } from "lucide-react";
+import { joinTitle } from "@/lib/documentTitle";
 import { Link, useLocation } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -35,6 +36,7 @@ import {
   adminGeneralSettingsAvailable,
   customAgentsSettingsEnabled,
   isSingleUserMode,
+  userDirectoryAvailable,
 } from "@/lib/capabilities";
 import { useIsAdmin } from "@/hooks/useIsAdmin";
 import { isElectronShell, isMacElectronShell } from "@/lib/nativeBridge";
@@ -108,7 +110,8 @@ interface SettingsNavGroup {
  * exists), so an SSO user can see who they're signed in as and sign out; it's
  * absent only in header single-user mode. The Admin group (Members / Policies)
  * appears for admins in ANY multi-user mode since both accounts and OIDC share
- * the `users.is_admin` flag and the server enforces admin on every route; the
+ * the `users.is_admin` flag and the server enforces admin on every route;
+ * a `userDirectory` of false (no user directory to list) also hides Members. The
  * Desktop group (Local CLI) appears only in the Electron shell. Harnesses is
  * left out when the deployment curated out every harness.
  */
@@ -124,6 +127,7 @@ export function settingsNavGroups(
   harnessesOffered = true,
   isMacDesktop = false,
   memoryEnabled = false,
+  userDirectory = true,
 ): SettingsNavGroup[] {
   const harnesses: SettingsNavItem = {
     id: "harnesses",
@@ -188,9 +192,12 @@ export function settingsNavGroups(
   if (isAdmin) {
     // Members (manage other accounts) and Sharing (grant sessions to other
     // users) have no meaning in single-user mode — there are no other users —
-    // so drop both from the nav there. Policies stays: global policies apply
-    // to a solo user's own sessions too.
-    if (!isSingleUser) adminItems.push({ id: "members", label: "Members", icon: UsersIcon });
+    // so drop both from the nav there. Members also lists the server's user
+    // directory, which header mode and a custom auth provider don't mount.
+    // Policies stays: global policies apply to a solo user's own sessions too.
+    if (!isSingleUser && userDirectory) {
+      adminItems.push({ id: "members", label: "Members", icon: UsersIcon });
+    }
     adminItems.push({ id: "policies", label: "Policies", icon: ShieldCheckIcon });
     if (!isSingleUser) adminItems.push({ id: "sharing", label: "Sharing", icon: Share2Icon });
   }
@@ -200,6 +207,30 @@ export function settingsNavGroups(
     items: [{ id: "archived", label: "Archived sessions", icon: ArchiveIcon }],
   });
   return groups;
+}
+
+/** A Settings section's tab title, e.g. "Appearance · Settings" or "Members · Admin settings". */
+export function settingsSectionTitle(section: SettingsSectionId): string {
+  // Every flag is on except isSingleUser (the fourth), which hides Members and Sharing,
+  // so each id finds its label and group.
+  const groups = settingsNavGroups(
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  );
+  for (const group of groups) {
+    const item = group.items.find((entry) => entry.id === section);
+    if (item) return joinTitle(item.label, group.title === "Admin" ? "Admin settings" : "Settings");
+  }
+  return "Settings";
 }
 
 /**
@@ -228,10 +259,12 @@ export function useSettingsRoute(): {
   // pages self-gate + the server 403s, so no accounts-mode carve-out here.
   // Members and Sharing are the exception: single-user mode has no other
   // users, so a direct hit to either falls back to the default section.
+  // Members falls back too where the server reports no user directory to list.
   const singleUser = isSingleUserMode(info);
   const isValidSection =
     (SECTION_IDS as readonly string[]).includes(next) &&
     !(singleUser && (next === "members" || next === "sharing")) &&
+    !(next === "members" && !userDirectoryAvailable(info)) &&
     !(next === "admin" && !adminGeneralSettingsAvailable(info)) &&
     !(next === "custom-agents" && !customAgentsSettingsEnabled(info)) &&
     !(next === "managed-memory" && (info === "loading" || info.memory !== true));
@@ -297,6 +330,7 @@ export function useSettingsNavGroups(harnessesOffered = true): SettingsNavGroup[
     harnessesOffered,
     isMacElectronShell(),
     info !== "loading" && info.memory === true,
+    userDirectoryAvailable(info),
   );
 }
 

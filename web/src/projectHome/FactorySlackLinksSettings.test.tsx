@@ -62,6 +62,7 @@ describe("FactorySlackLinksSettings", () => {
   // Guards the privacy notice above Link and the conflict's project link; the link is
   // missed because the server message alone reads fine.
   it("links the holding project's name in a link conflict", async () => {
+    vi.mocked(factoryApi.listSlackLinks).mockResolvedValueOnce({ data: [], next_cursor: null });
     const message =
       "That Slack channel is linked to Launch plan, owned by Alice. Ask Alice to unlink it first.";
     vi.mocked(factoryApi.linkSlackChannel).mockRejectedValueOnce(
@@ -94,6 +95,7 @@ describe("FactorySlackLinksSettings", () => {
   it("labels a starting watcher and lists what Repair couldn't carry, apart", async () => {
     renderSettings();
     expect(await screen.findByText("Starting")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Connection details", { exact: true }));
     expect(screen.getByText(/Starting the Slack manager/)).toBeInTheDocument();
     expect(screen.getByText(/Not a full recovery/)).toBeInTheDocument();
     expect(screen.getByText(/started from 2026-12-12T10:00:00Z/)).toBeInTheDocument();
@@ -131,6 +133,12 @@ describe("FactorySlackLinksSettings", () => {
     expect(Boolean(screen.queryByRole("button", { name: "Repair #starting" }))).toBe(
       state === "needs_repair",
     );
+    if (state === "needs_repair") {
+      expect(screen.getByRole("button", { name: "Repair #starting" })).toHaveAttribute(
+        "data-variant",
+        "default",
+      );
+    }
     const calls = list.mock.calls.length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30000);
