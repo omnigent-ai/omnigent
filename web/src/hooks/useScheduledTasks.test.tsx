@@ -16,6 +16,7 @@ import {
   SHARED_SCHEDULED_TASKS_KEY,
   scheduledTaskKey,
   scheduledTaskRunsKey,
+  setScheduledTaskLastAccessedAt,
   useCloneScheduledTask,
   useCreateScheduledTask,
   useDeleteScheduledTask,
@@ -451,6 +452,35 @@ function countRunRefetches(spy: { mock: { calls: unknown[][] } }) {
       JSON.stringify(args[0]) === JSON.stringify({ queryKey: scheduledTaskRunsKey("st_1") }),
   ).length;
 }
+
+describe("setScheduledTaskLastAccessedAt", () => {
+  it("records an access in the list and the task's detail without a refetch", () => {
+    const { queryClient } = makeWrapper();
+    queryClient.setQueryData<api.ScheduledTask[]>(SCHEDULED_TASKS_KEY, [
+      TASK,
+      { ...TASK, id: "st_2", lastAccessedAt: 5 },
+    ]);
+    queryClient.setQueryData<api.ScheduledTask>(scheduledTaskKey("st_1"), TASK);
+
+    setScheduledTaskLastAccessedAt(queryClient, "st_1", 1_700_000_900);
+
+    expect(queryClient.getQueryData<api.ScheduledTask[]>(SCHEDULED_TASKS_KEY)).toEqual([
+      { ...TASK, lastAccessedAt: 1_700_000_900 },
+      { ...TASK, id: "st_2", lastAccessedAt: 5 },
+    ]);
+    expect(queryClient.getQueryData<api.ScheduledTask>(scheduledTaskKey("st_1"))).toMatchObject({
+      lastAccessedAt: 1_700_000_900,
+    });
+    expect(api.listScheduledTasks).not.toHaveBeenCalled();
+  });
+
+  it("leaves caches that don't hold the task alone", () => {
+    const { queryClient } = makeWrapper();
+    setScheduledTaskLastAccessedAt(queryClient, "st_1", 1_700_000_900);
+    expect(queryClient.getQueryData(SCHEDULED_TASKS_KEY)).toBeUndefined();
+    expect(queryClient.getQueryData(scheduledTaskKey("st_1"))).toBeUndefined();
+  });
+});
 
 describe("hasUnsettledRun (the refetchInterval stop condition)", () => {
   it("is true while a run row is still scheduled, starting or running", () => {

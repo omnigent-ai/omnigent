@@ -41,6 +41,7 @@ import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateSchedule
 import { AutomationListPaletteCommands } from "@/components/scheduled/automationListPaletteCommands";
 import { AutomationsIntro } from "@/components/scheduled/AutomationsIntro";
 import { ScheduledTaskRow } from "@/components/scheduled/ScheduledTaskRow";
+import { StaleAutomationsBanner } from "@/components/scheduled/StaleAutomationsBanner";
 import { AUTOMATION_TEMPLATES } from "@/components/scheduled/automationTemplates";
 import { SESSION_LINK_ID_PLACEHOLDER } from "@/components/scheduled/triggerTemplates";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -497,6 +498,9 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
           </TabsTrigger>
         </TabsList>
         <TabsContent value="yours" className="mt-4">
+          {!isError && !isLoading && tasks !== undefined && (
+            <StaleAutomationsBanner tasks={tasks} now={now} />
+          )}
           {listControls(hasAnyTasks)}
 
           {isError ? (

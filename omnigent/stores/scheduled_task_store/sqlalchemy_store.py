@@ -36,7 +36,7 @@ from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult, Row
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 from sqlalchemy.sql.elements import ColumnElement
 
 from omnigent.db.account_authority import require_active_account
@@ -1249,7 +1249,7 @@ def _decode_timezone(raw: bytes | str | memoryview | None) -> str | None:
     return timezone
 
 
-def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
+def _to_entity(row: SqlScheduledTask, *, include_last_accessed: bool = False) -> ScheduledTask:
     """
     Convert a :class:`SqlScheduledTask` ORM row to a :class:`ScheduledTask`.
 
@@ -1289,6 +1289,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         host_id=row.host_id,
         state=decode_scheduled_task_state(row.state),
         last_run_at=row.last_run_at,
+        last_accessed_at=row.last_accessed_at if include_last_accessed else None,
         last_run_conversation_id=row.last_run_conversation_id,
         updated_at=row.updated_at,
         next_run_at=row.next_run_at,
@@ -1509,13 +1510,74 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         return run_write_transaction(self._session_immediate, "insert_task", write)
 
-    def get(self, scheduled_task_id: str) -> ScheduledTask | None:
-        """Return a scheduled task by id, or ``None`` if not found."""
+    def get(
+        self, scheduled_task_id: str, *, include_last_accessed: bool = False
+    ) -> ScheduledTask | None:
+        """Return a scheduled task by id, optionally loading its deferred access timestamp."""
         with self._session("select_task_by_id") as session:
-            row = session.get(SqlScheduledTask, (current_workspace_id(), scheduled_task_id))
+            key = (current_workspace_id(), scheduled_task_id)
+            row = (
+                session.get(
+                    SqlScheduledTask, key, options=(undefer(SqlScheduledTask.last_accessed_at),)
+                )
+                if include_last_accessed
+                else session.get(SqlScheduledTask, key)
+            )
             if row is None:
                 return None
-            return _to_entity(row)
+            return _to_entity(row, include_last_accessed=include_last_accessed)
+
+    def record_access(
+        self,
+        scheduled_task_id: str,
+        *,
+        accessed_at: int,
+        min_interval_seconds: int = 3600,
+        owner_user_id: str | None = None,
+        check_owner: bool = False,
+        generation: str | None = None,
+        check_generation: bool = False,
+    ) -> int | None:
+        """Record a monotonic automation access unless throttled or no longer eligible.
+
+        Returns *accessed_at* if the conditional update matched one row, else ``None``.
+        The update deliberately leaves ``updated_at`` untouched.
+        """
+        conditions = [
+            SqlScheduledTask.workspace_id == current_workspace_id(),
+            SqlScheduledTask.id == scheduled_task_id,
+            SqlScheduledTask.state != encode_scheduled_task_state("deleted"),
+            SqlScheduledTask.kind == encode_scheduled_task_kind("automation"),
+            or_(
+                SqlScheduledTask.last_accessed_at.is_(None),
+                SqlScheduledTask.last_accessed_at <= accessed_at - max(0, min_interval_seconds),
+            ),
+        ]
+        if check_owner:
+            conditions.append(
+                SqlScheduledTask.user_id.is_(None)
+                if owner_user_id is None
+                else SqlScheduledTask.user_id == owner_user_id
+            )
+        if check_generation:
+            conditions.append(
+                SqlScheduledTask.account_generation.is_(None)
+                if generation is None
+                else SqlScheduledTask.account_generation == generation
+            )
+
+        def write(session: Session) -> int | None:
+            result = cast(
+                CursorResult[Any],
+                session.execute(
+                    update(SqlScheduledTask)
+                    .where(*conditions)
+                    .values(last_accessed_at=accessed_at)
+                ),
+            )
+            return accessed_at if result.rowcount > 0 else None
+
+        return run_write_transaction(self._session_immediate, "record_task_access", write)
 
     def get_many(self, scheduled_task_ids: builtins.list[str]) -> dict[str, ScheduledTask]:
         """Return the tasks with these ids by primary key, in one read. See base class."""
@@ -1575,6 +1637,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         after: tuple[int, str] | None = None,
         limit: int = 100,
         kinds: Collection[str] | None = None,
+        include_last_accessed: bool = False,
     ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None, int]:
         """Page physical owner candidates, charging deleted rows to the scan budget."""
         if not 1 <= limit <= 500:
@@ -1583,6 +1646,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             SqlScheduledTask.workspace_id == current_workspace_id(),
             SqlScheduledTask.user_id == owner_user_id,
         )
+        if include_last_accessed:
+            stmt = stmt.options(undefer(SqlScheduledTask.last_accessed_at))
         if kinds is not None:
             stmt = stmt.where(
                 SqlScheduledTask.kind.in_(
@@ -1602,7 +1667,15 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             rows = session.execute(stmt).scalars().all()
         cursor = (rows[-1].created_at, rows[-1].id) if len(rows) == limit else None
         deleted = encode_scheduled_task_state("deleted")
-        return [_to_entity(row) for row in rows if row.state != deleted], cursor, len(rows)
+        return (
+            [
+                _to_entity(row, include_last_accessed=include_last_accessed)
+                for row in rows
+                if row.state != deleted
+            ],
+            cursor,
+            len(rows),
+        )
 
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100

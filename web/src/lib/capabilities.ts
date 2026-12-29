@@ -73,6 +73,8 @@ export type FeatureKey =
   | "workspace_content_search"
   | "grid_sessions_display_ui"
   | "automations_v2"
+  // Tips to pause active automations no one has opened in two weeks. Also gates server reads/writes of last access.
+  | "automation_stale_tips"
   // Automations can run on Omnigent session and ticket events (`trigger_config`).
   | "session_triggers"
   | "automation_run_history_chart"

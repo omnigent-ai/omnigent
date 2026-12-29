@@ -14,6 +14,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -196,6 +197,131 @@ def test_a_reminder_round_trips(store: SqlAlchemyScheduledTaskStore) -> None:
     created = store.create(scheduled_task_id=_uid("st_reminder"), **_reminder_fields())
     assert created.kind == "reminder"
     assert store.get(created.id).kind == "reminder"
+
+
+def test_last_accessed_does_not_affect_task_equality(store: SqlAlchemyScheduledTaskStore) -> None:
+    task = store.create(
+        scheduled_task_id=_uid("access_equality"),
+        name="access equality",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+    )
+    assert task == replace(task, last_accessed_at=123)
+
+
+def test_last_accessed_reads_are_strictly_opt_in(store: SqlAlchemyScheduledTaskStore) -> None:
+    task = store.create(
+        scheduled_task_id=_uid("access_read"),
+        name="access read",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+    )
+    assert store.record_access(task.id, accessed_at=1234, min_interval_seconds=0) == 1234
+
+    with _task_selects(store) as default_reads:
+        default_task = store.get(task.id)
+        assert default_task is not None and default_task.last_accessed_at is None
+        listed, _, _ = store.list_owner_page("u", kinds=("automation",))
+    assert listed[0].last_accessed_at is None
+    assert default_reads and all("last_accessed_at" not in sql for sql, _ in default_reads)
+
+    with _task_selects(store) as opted_in_reads:
+        opted_in_task = store.get(task.id, include_last_accessed=True)
+        assert opted_in_task is not None and opted_in_task.last_accessed_at == 1234
+        listed, _, _ = store.list_owner_page(
+            "u", kinds=("automation",), include_last_accessed=True
+        )
+    assert listed[0].last_accessed_at == 1234
+    assert opted_in_reads and all("last_accessed_at" in sql for sql, _ in opted_in_reads)
+
+
+def test_record_access_is_monotonic_throttled_and_leaves_updated_at_unchanged(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = store.create(
+        scheduled_task_id=_uid("access_throttle"),
+        name="before access",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+    )
+    task = store.update(task.id, name="after access")
+    assert task is not None
+    updated_at = task.updated_at
+
+    assert store.record_access(task.id, accessed_at=1000) == 1000
+    assert store.record_access(task.id, accessed_at=4599) is None
+    assert store.record_access(task.id, accessed_at=999, min_interval_seconds=0) is None
+    assert store.record_access(task.id, accessed_at=4600) == 4600
+
+    persisted = store.get(task.id, include_last_accessed=True)
+    assert persisted is not None
+    assert persisted.last_accessed_at == 4600
+    assert persisted.updated_at == updated_at
+
+
+def test_record_access_filters_kind_state_owner_and_workspace(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    deleted = store.create(
+        scheduled_task_id=_uid("access_deleted"),
+        name="deleted",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="owner",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+        state="deleted",
+    )
+    reminder = store.create(scheduled_task_id=_uid("access_reminder"), **_reminder_fields())
+    timer = store.create(
+        scheduled_task_id=_uid("access_timer"),
+        name="timer",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="owner",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+        kind="timer",
+        session_mode="continue",
+        session_id=_uid("timer_session"),
+        first_run_at=1_700_000_000,
+    )
+    with workspace_scope(7):
+        owned = store.create(
+            scheduled_task_id=_uid("access_scoped"),
+            name="scoped",
+            prompt="p",
+            rrule="FREQ=MINUTELY",
+            user_id="owner",
+            agent_id=_uid("ag"),
+            timezone="UTC",
+        )
+        assert (
+            store.record_access(
+                owned.id, accessed_at=1000, owner_user_id="other", check_owner=True
+            )
+            is None
+        )
+        assert (
+            store.record_access(
+                owned.id, accessed_at=1000, owner_user_id="owner", check_owner=True
+            )
+            == 1000
+        )
+    with workspace_scope(8):
+        assert store.record_access(owned.id, accessed_at=1000) is None
+
+    for task in (deleted, reminder, timer):
+        assert store.record_access(task.id, accessed_at=1000, min_interval_seconds=0) is None
 
 
 @pytest.mark.parametrize(

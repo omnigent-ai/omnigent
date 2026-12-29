@@ -195,6 +195,12 @@ export interface ScheduledTask {
    * one. Absent counts as shareable.
    */
   shareable?: boolean;
+  /**
+   * Epoch seconds the owner last opened this automation. `undefined` when the server doesn't
+   * track access (flag off, older server, or a shared viewer); `null` when it tracks access
+   * but nobody has opened the automation yet.
+   */
+  lastAccessedAt?: number | null;
 }
 
 /** One run of a scheduled task, camelCased from `_run_to_response`. */
@@ -421,6 +427,8 @@ interface ScheduledTaskWire {
   owner_display_name?: string | null;
   // Absent on servers that predate it.
   shareable?: boolean;
+  // Absent unless the server tracks access for this automation (see ScheduledTask).
+  last_accessed_at?: number | null;
 }
 
 /** Wire shape of a run row (snake_case), matching `_run_to_response`. */
@@ -542,6 +550,9 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     viewerRole: wire.viewer_role ?? "owner",
     ownerDisplayName: wire.owner_display_name ?? null,
     shareable: wire.shareable ?? true,
+    // Passed through unchanged: omitted stays `undefined`, so a server that doesn't track
+    // access is never mistaken for one whose automation has never been opened.
+    lastAccessedAt: wire.last_accessed_at,
   };
 }
 
@@ -607,6 +618,20 @@ export async function listSharedScheduledTasks(
     tasks: (body.scheduled_tasks ?? []).map(taskFromWire),
     nextCursor: body.next_cursor ?? null,
   };
+}
+
+/**
+ * Record that the caller opened an automation, which the server's stale-automation tips
+ * read. Only the owner's access counts: the server answers 404 otherwise.
+ */
+export async function recordScheduledTaskAccess(
+  id: string,
+): Promise<{ lastAccessedAt: number | null }> {
+  const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}/access`, {
+    method: "POST",
+  });
+  const body = await readJsonOrThrow<{ last_accessed_at: number | null }>(res);
+  return { lastAccessedAt: body.last_accessed_at };
 }
 
 /** Fetch a scheduled task the caller owns or that is shared with them (404 otherwise). */

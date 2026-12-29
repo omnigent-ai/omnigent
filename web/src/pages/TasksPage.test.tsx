@@ -1250,3 +1250,67 @@ describe("the list's actions in ⌘K", () => {
     expect(screen.getByTestId("manual-dialog-open")).toBeInTheDocument();
   });
 });
+
+describe("stale automation tip", () => {
+  const DAY = 24 * 60 * 60;
+  const STALE_TIP_INFO = {
+    ...TRIGGER_INFO,
+    scheduled_task_sharing: true,
+    scheduled_task_shared_with_me: true,
+    features: { automation_stale_tips: true, automations_v2: true, session_orchestration: true },
+  };
+  const staleTask = () =>
+    task({
+      id: "st_stale",
+      name: "Forgotten digest",
+      ownerUserId: "bob@example.com",
+      lastAccessedAt: Math.floor(Date.now() / 1000) - 20 * DAY,
+    });
+
+  beforeEach(() => {
+    vi.mocked(useViewerId).mockReturnValue("bob@example.com");
+  });
+
+  it("appears above the list on Your automations when the flag is on", () => {
+    setTasks([
+      staleTask(),
+      task({ id: "st_fresh", name: "Fresh one", ownerUserId: "bob@example.com" }),
+    ]);
+    renderPage("/tasks", "", STALE_TIP_INFO);
+    // The intro guide shows once on this tab; close it so the banner is what's under test.
+    const dismissGuide = screen.queryByRole("button", { name: "Maybe later" });
+    if (dismissGuide) fireEvent.click(dismissGuide);
+
+    const banner = screen.getByTestId("stale-automations-banner");
+    expect(banner).toHaveTextContent("Forgotten digest");
+    expect(banner).not.toHaveTextContent("Fresh one");
+    expect(
+      banner.compareDocumentPosition(screen.getByTestId("tasks-list")) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("stays off the Shared with me tab", () => {
+    vi.mocked(useViewerId).mockReturnValue("bob@example.com");
+    setTasks([staleTask()]);
+    setSharedPages([{ tasks: [], nextCursor: null }]);
+    renderPage("/tasks?view=shared", "", STALE_TIP_INFO);
+    expect(screen.queryByTestId("stale-automations-banner")).toBeNull();
+  });
+
+  it("stays hidden with the flag off", () => {
+    setTasks([staleTask()]);
+    renderPage("/tasks", "", {
+      ...STALE_TIP_INFO,
+      features: { automations_v2: true, session_orchestration: true },
+    });
+    expect(screen.queryByTestId("stale-automations-banner")).toBeNull();
+  });
+
+  it("stays hidden while the list is failing to load", () => {
+    setTasks([staleTask()], { isError: true });
+    renderPage("/tasks", "", STALE_TIP_INFO);
+    expect(screen.queryByTestId("stale-automations-banner")).toBeNull();
+    expect(screen.getByTestId("tasks-load-error")).toBeInTheDocument();
+  });
+});

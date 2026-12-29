@@ -17,13 +17,24 @@
  */
 
 import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   CalendarOffIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
+  LightbulbIcon,
   Loader2Icon,
   MessageSquareIcon,
+  PauseIcon,
   PencilIcon,
   PlayIcon,
   ShareIcon,
@@ -79,6 +90,7 @@ import {
 import { planRunButtonState, planRunControl } from "@/shell/PlanRunButton";
 import { WorkflowGraphOverlay } from "@/components/workflows/WorkflowStepsGraph";
 import {
+  setScheduledTaskLastAccessedAt,
   useDeleteScheduledTask,
   useRunScheduledTaskNow,
   useScheduledTask,
@@ -121,8 +133,14 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { AUTOMATION_SHARE_PARAM } from "@/lib/automationFromSession";
 import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
 import { automationShareDisabledReason, canShareAutomation } from "@/lib/permissionsApi";
-import { isRunStatsUnsupported, ScheduledTaskApiError } from "@/lib/scheduledTasksApi";
+import {
+  isRunStatsUnsupported,
+  recordScheduledTaskAccess,
+  ScheduledTaskApiError,
+} from "@/lib/scheduledTasksApi";
+import { formatUnaccessedSummary, isStaleAutomation } from "@/lib/staleAutomations";
 import type {
+  ScheduledTask,
   ScheduledTaskRun,
   ScheduledTaskRunPullRequest,
   ScheduledTaskRunSteps,
@@ -204,6 +222,14 @@ function TaskDetailContent({
   const { data: task, isLoading, isError, error, refetch } = taskQuery;
   useDocumentTitle(joinTitle(task?.name, "Automations"));
   const watcher = useFactoryWatcher();
+  const staleTipsEnabled = isFeatureEnabled(info, "automation_stale_tips");
+  const queryClient = useQueryClient();
+  const tipHeadingId = useId();
+  // How this visit found the automation, latched from its first fetched copy. Recording
+  // the visit changes the access time, so the tip must read the value from before it.
+  const [arrival, setArrival] = useState<{ task: ScheduledTask; stale: boolean } | null>(null);
+  const [tipDismissed, setTipDismissed] = useState(false);
+  const accessRecordedRef = useRef(false);
   // Run history only fetches once we have a real id.
   const {
     data: runs,
@@ -339,6 +365,31 @@ function TaskDetailContent({
     }
   }, [runs, runsFetchedAfterMount]);
 
+  // Latch the arrival state once, from a real fetch rather than the list's placeholder copy.
+  // Uses the page clock, the same one the tip's "unaccessed for" summary is written against.
+  useEffect(() => {
+    if (arrival !== null || task === undefined || taskQuery.isPlaceholderData) return;
+    setArrival({ task, stale: isStaleAutomation(task, now) });
+  }, [arrival, task, taskQuery.isPlaceholderData, now]);
+
+  // Record the owner's visit once per mount. Refetches and run polling don't re-record it.
+  // Only a server that tracks access (its copy carries `lastAccessedAt`) takes the record.
+  const recordsAccess =
+    staleTipsEnabled &&
+    arrival !== null &&
+    task !== undefined &&
+    task.lastAccessedAt !== undefined &&
+    !isSharedWithViewer(task);
+  useEffect(() => {
+    if (!recordsAccess || accessRecordedRef.current) return;
+    accessRecordedRef.current = true;
+    // Best effort: a failed record must never break the page.
+    recordScheduledTaskAccess(taskId).then(
+      ({ lastAccessedAt }) => setScheduledTaskLastAccessedAt(queryClient, taskId, lastAccessedAt),
+      () => undefined,
+    );
+  }, [recordsAccess, queryClient, taskId]);
+
   // Resolve the agent + host display labels from their catalogs. Both are
   // best-effort: an unknown id falls back to the raw id (agent) or a friendly
   // default (host) rather than blanking the field.
@@ -468,6 +519,20 @@ function TaskDetailContent({
             paused ? "resume the automation" : "pause the automation",
             err,
           ),
+      },
+    );
+  }
+
+  function handleStaleTipPause() {
+    if (!actionAvailable("pause")) return;
+    updateMutation.mutate(
+      { id: task!.id, input: { state: "paused" } },
+      {
+        onSuccess: () => {
+          setTipDismissed(true);
+          showToast(`Paused "${task!.name}"`);
+        },
+        onError: (err) => showScheduledTaskActionFailed("pause the automation", err),
       },
     );
   }
@@ -728,6 +793,57 @@ function TaskDetailContent({
           {!triggerMode && !task.triggerConfig && nextRun && ` · Next run ${nextRun}`}
         </span>
       </div>
+
+      {/* The pre-visit copy: this visit's own access must not hide the tip it earned. */}
+      {staleTipsEnabled &&
+        arrival?.stale === true &&
+        task.state === "active" &&
+        !readOnly &&
+        watcher.lock === null &&
+        !tipDismissed && (
+          <section
+            aria-labelledby={tipHeadingId}
+            data-testid="task-detail-stale-tip"
+            className="mt-4 rounded-xl border border-warning/30 bg-warning/5 px-4 py-3 text-ui"
+          >
+            <div className="flex items-start gap-3">
+              <LightbulbIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-warning" />
+              <div className="min-w-0 flex-1">
+                <h2 id={tipHeadingId} className="font-medium">
+                  Not accessed in over 2 weeks
+                </h2>
+                <p className="text-xs text-muted-foreground">
+                  {formatUnaccessedSummary(arrival.task, now)}. Pause this automation if you no
+                  longer need it running.
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={!actionAvailable("pause") || updateMutation.isPending}
+                  onClick={handleStaleTipPause}
+                  componentId="task_detail.stale_tip.pause"
+                >
+                  {updateMutation.isPending ? (
+                    <Loader2Icon className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <PauseIcon aria-hidden="true" />
+                  )}
+                  Pause
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setTipDismissed(true)}
+                  componentId="task_detail.stale_tip.dismiss"
+                >
+                  Dismiss
+                </Button>
+              </div>
+            </div>
+          </section>
+        )}
 
       {task.sourceSessionId && (
         <Section title="Starts from">

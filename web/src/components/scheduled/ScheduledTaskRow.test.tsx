@@ -65,7 +65,11 @@ const NOW = new Date("2026-03-10T12:00:00Z");
 function renderRow(
   t: ScheduledTask,
   handlers: Partial<Parameters<typeof ScheduledTaskRow>[0]> = {},
-  { detailPage = false, factory = false }: { detailPage?: boolean; factory?: boolean } = {},
+  {
+    detailPage = false,
+    factory = false,
+    staleTips = false,
+  }: { detailPage?: boolean; factory?: boolean; staleTips?: boolean } = {},
 ) {
   const props = {
     task: t,
@@ -83,7 +87,7 @@ function renderRow(
       <CapabilitiesProvider
         info={{
           ...FALLBACK_SERVER_INFO,
-          features: { automations_v2: detailPage, factory },
+          features: { automations_v2: detailPage, factory, automation_stale_tips: staleTips },
         }}
       >
         <MemoryRouter>
@@ -129,6 +133,36 @@ describe("next-run text (server-sourced, relative delta)", () => {
     );
     expect(screen.getByTestId("task-schedule-line")).toHaveTextContent("Runs on Turn completed");
     expect(screen.queryByTestId("task-next-run")).toBeNull();
+  });
+});
+
+describe("stale automation indicator", () => {
+  const NOW_SECONDS = Math.floor(NOW.getTime() / 1000);
+  const DAY = 24 * 60 * 60;
+  const stale = () => task({ lastAccessedAt: NOW_SECONDS - 20 * DAY });
+
+  it("shows a passive hint on a stale automation when the flag is on", () => {
+    // The detail page flag makes the row body a <button>, the case that must not nest a control.
+    renderRow(stale(), {}, { staleTips: true, detailPage: true });
+    const indicator = screen.getByTestId("task-stale-indicator");
+    expect(indicator).toHaveTextContent("Not accessed in 2+ weeks");
+    expect(indicator).toHaveAttribute(
+      "title",
+      "Tip: pause this automation if you no longer need it",
+    );
+    expect(indicator.closest("button")).not.toBeNull();
+    expect(indicator.querySelector("button, a, input, [role='button']")).toBeNull();
+  });
+
+  it.each([
+    ["the flag is off", stale(), {}],
+    ["the automation was opened recently", task({ lastAccessedAt: NOW_SECONDS - DAY }), {}],
+    ["access tracking is omitted", task({ lastAccessedAt: undefined }), {}],
+    ["the automation is paused", { ...stale(), state: "paused" as const }, {}],
+    ["the automation is shared with the viewer", { ...stale(), viewerRole: "viewer" as const }, {}],
+  ])("hides the hint when %s", (_reason, candidate, handlers) => {
+    renderRow(candidate, handlers, { staleTips: _reason !== "the flag is off" });
+    expect(screen.queryByTestId("task-stale-indicator")).toBeNull();
   });
 });
 

@@ -28,6 +28,7 @@ import {
 import {
   CirclePlayIcon,
   CopyIcon,
+  LightbulbIcon,
   MoreHorizontalIcon,
   PauseIcon,
   PencilIcon,
@@ -61,6 +62,7 @@ import { useOmnigentAnalytics } from "@/lib/analytics";
 import { automationTaskFacts, FactoryWatcherProvider } from "@/hooks/useFactoryWatcher";
 import { isCommandListed } from "@/store/paletteCommands";
 import { lastRunSkippedForOfflineHost, type ScheduledTask } from "@/lib/scheduledTasksApi";
+import { isStaleAutomation } from "@/lib/staleAutomations";
 
 import {
   automationDetailActions,
@@ -139,6 +141,9 @@ function ScheduledTaskRowContent({
     [task.triggerConfig, task.rrule, task.timezone],
   );
   const nextRun = useMemo(() => formatNextRunAt(task.nextRunAt, now), [task.nextRunAt, now]);
+  // A passive hint only: it sits inside the row's open button, so it must stay non-interactive.
+  const staleTipsEnabled = isFeatureEnabled(info, "automation_stale_tips");
+  const stale = staleTipsEnabled && isStaleAutomation(task, now);
 
   // Navigate to the task's detail page from the card BODY. The ⋯ menu (trigger
   // + portalled content) stops propagation so opening / using it never also
@@ -195,6 +200,19 @@ function ScheduledTaskRowContent({
           <>
             {" · "}
             <span data-testid="task-next-run">Next run {nextRun}</span>
+          </>
+        )}
+        {stale && (
+          <>
+            {" · "}
+            <span
+              data-testid="task-stale-indicator"
+              title="Tip: pause this automation if you no longer need it"
+              className="inline-flex items-center gap-1 text-warning"
+            >
+              <LightbulbIcon className="size-3 shrink-0" aria-hidden="true" />
+              Not accessed in 2+ weeks
+            </span>
           </>
         )}
       </span>

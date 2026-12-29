@@ -40,6 +40,7 @@ from starlette.websockets import WebSocketState
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
 )
+from omnigent.db.account_authority import account_generation, current_account_user
 from omnigent.db.db_models import LABEL_KEY_MAX_LEN
 from omnigent.db.utils import (
     generate_agent_id,
@@ -132,6 +133,7 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
     AuthProvider,
     level_rank,
@@ -162,7 +164,7 @@ from omnigent.server.permissions import (
 from omnigent.server.proactive_agent import (
     finish_provisioning as finish_proactive_provisioning,
 )
-from omnigent.server.proactive_agent import reject_proactive_agent_id
+from omnigent.server.proactive_agent import is_proactive_task, reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
@@ -328,7 +330,12 @@ from omnigent.server.routes._sessions.orchestration import (
     agent_home_factory_active,
     ensure_runner_connected,
 )
-from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+from omnigent.server.routes.scheduled_task_permissions import (
+    AUTOMATION_ACCESS_THROTTLE_SECONDS,
+    owns_scheduled_task,
+    request_from_agent,
+    scheduled_task_owner_id,
+)
 from omnigent.server.runner_session_init import complete_session_init
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
 from omnigent.server.scheduled import session_triggers
@@ -391,7 +398,9 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     RETIRED_PROJECT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
@@ -470,6 +479,12 @@ _SESSION_GRANT_BATCH_SIZE = 500
 _CURSOR_FILTER_CHUNK_CHARS = 4 * 1024
 # How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
+
+
+def _stale_tips_enabled(request: Request) -> bool:
+    """Resolve the stale-automation rollout live for this request."""
+    flags = getattr(request.app.state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.AUTOMATION_STALE_TIPS)
 
 
 def _fold_label_key(key: str) -> str:
@@ -3949,10 +3964,93 @@ def register_core_routes(
         :raises OmnigentError: 403 if the caller lacks read access.
         """
         user_id = _require_user(request, auth_provider)
-        await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+        should_record_automation_access = (
+            body.viewed
+            and not body.unread
+            and not request_from_agent(request)
+            and _stale_tips_enabled(request)
         )
+        access: SessionAccess | None = None
+        if should_record_automation_access:
+            access = await _require_access_and_level(
+                user_id,
+                session_id,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+                label_keys=(
+                    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+                    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+                    SCHEDULED_TASK_RUN_LABEL_KEY,
+                ),
+            )
+        else:
+            await _require_access_and_level(
+                user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            )
         revision = _set_read_state(user_id, session_id, body.last_seen, body.unread)
+        if should_record_automation_access:
+            try:
+                labels = (
+                    access.conversation.labels
+                    if access is not None and access.conversation is not None
+                    else await asyncio.to_thread(
+                        conversation_store.get_labels,
+                        session_id,
+                        (
+                            SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+                            SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+                            SCHEDULED_TASK_RUN_LABEL_KEY,
+                        ),
+                    )
+                )
+                task_id = labels.get(SCHEDULED_TASK_LAUNCH_LABEL_KEY) or labels.get(
+                    SCHEDULED_TASK_ORIGIN_LABEL_KEY
+                )
+                scheduled_task_store = getattr(request.app.state, "scheduled_task_store", None)
+                if (
+                    task_id is None
+                    and (run_id := labels.get(SCHEDULED_TASK_RUN_LABEL_KEY))
+                    and scheduled_task_store is not None
+                ):
+                    run = await asyncio.to_thread(scheduled_task_store.get_run, run_id)
+                    if run is not None and run.conversation_id == session_id:
+                        task_id = run.scheduled_task_id
+                if task_id and scheduled_task_store is not None:
+                    task = await asyncio.to_thread(
+                        scheduled_task_store.get,
+                        task_id,
+                        include_last_accessed=True,
+                    )
+                    owner_id = scheduled_task_owner_id(user_id)
+                    if (
+                        task is not None
+                        and task.kind == "automation"
+                        and task.state != "deleted"
+                        and not is_proactive_task(task)
+                        and owns_scheduled_task(task, owner_id)
+                    ):
+                        now = int(time.time())
+                        if not (
+                            task.last_accessed_at is not None
+                            and now - task.last_accessed_at < AUTOMATION_ACCESS_THROTTLE_SECONDS
+                        ):
+                            await asyncio.to_thread(
+                                scheduled_task_store.record_access,
+                                task.id,
+                                accessed_at=now,
+                                min_interval_seconds=AUTOMATION_ACCESS_THROTTLE_SECONDS,
+                                owner_user_id=owner_id,
+                                check_owner=True,
+                                generation=account_generation(owner_id or RESERVED_USER_LOCAL),
+                                check_generation=current_account_user() is not None,
+                            )
+            except Exception:
+                _logger.warning(
+                    "could not record automation access from session read-state for %s",
+                    session_id,
+                    exc_info=True,
+                )
         return Response(
             status_code=204,
             headers={
