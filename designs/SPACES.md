@@ -201,7 +201,9 @@ Where shares can't be listed, "Shared with you" is that list: each entry is chec
 access like a pin, and ones revoked, deleted or now the viewer's own drop out and are
 forgotten. A space the deployment's policy withholds for now (`SpacePermissions.withheld`, or
 `AccessWithheld` for a template) is refused and hidden the same way, but its pin and its entries
-in these lists are kept, so they return when the policy allows it. The web UI then says shared spaces show up after you open their link.
+in these lists are kept, so they return when the policy allows it. Withheld pins don't count
+toward the 50 a viewer can have; at most 100 are stored in all, and past that the oldest
+withheld ones are dropped. The web UI then says shared spaces show up after you open their link.
 
 ## Permissions
 

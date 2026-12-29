@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.spaces.access import TEMPLATE_ONLY
+from omnigent.spaces.documents import ImmutableDocumentStore
 from omnigent.spaces.service import SpaceError, SpaceService
 from omnigent.stores.space_store import (
     AccessWithheld,
@@ -17,7 +18,7 @@ from omnigent.stores.space_store import (
     NotFound,
 )
 from tests._helpers.file_access import posix_path
-from tests.spaces.conftest import ON_PRODUCTION_HANDLES, READ, Fixture, person
+from tests.spaces.conftest import EDIT, ON_PRODUCTION_HANDLES, READ, Fixture, person
 
 COLLECTIONS = {
     "courses": {"type": "object", "properties": {"title": {"type": "string"}}},
@@ -842,6 +843,33 @@ def test_a_publish_that_fails_only_in_clearing_its_pending_draft_still_succeeds(
     assert rolled["published_revision"] == older["id"]
     assert rolled["pending_revision_id"] is None
     assert owner.get(app["id"])["pending_revision_id"] is None
+
+
+def test_only_the_owners_own_read_repairs_the_owner_a_template_names(spaces: Fixture) -> None:
+    app = publish_template(spaces)
+    spaces.access.share(app, 3, EDIT)
+    state = ImmutableDocumentStore(spaces.store.space_files(app["id"]), "code/state")
+
+    def named() -> str:
+        current = state.get("settings", "current")
+        assert current is not None
+        return current.value["owner_id"]
+
+    # As a publisher could write them, or as a move to another owner leaves them.
+    current = state.get("settings", "current")
+    assert current is not None
+    state.replace(
+        "settings",
+        "current",
+        {**current.value, "owner_id": person(3)},
+        current.version,
+        "forged",
+        person(3),
+    )
+    spaces.service(3).get(app["id"])
+    assert named() == person(3)
+    assert spaces.service(1).get(app["id"])["owner_id"] == person(1)
+    assert named() == person(1)
 
 
 def test_a_withheld_template_is_hidden_but_its_link_is_kept(

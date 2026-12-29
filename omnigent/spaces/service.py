@@ -148,6 +148,8 @@ SHARE_MODES = ("space", "template")
 # Spaces one listing reads at once: enough to flatten a page, few enough for a store's limits.
 _LIST_CONCURRENCY = 8
 MAX_PINNED_SPACES = 50
+# Pins kept in all, with those withheld from the viewer for now, which don't count above.
+MAX_STORED_PINS = 2 * MAX_PINNED_SPACES
 # Other people's spaces the viewer opened, newest first: "Shared with you" where the store
 # can't list shares. Reopening one within the interval doesn't rewrite the list.
 MAX_OPENED_SPACES = 50
@@ -1181,11 +1183,20 @@ class SpaceService:
 
     def _reconciled_settings(self, space: Space) -> dict:
         """The settings, first bringing their name in line with the metadata's (the one a
-        rename writes first) when a rename stopped between the two. Best effort."""
-        # One read of the head serves both the settings and the name check.
+        rename writes first) when a rename stopped between the two, and, when the owner reads
+        them, the owner they name with the space's own. Best effort."""
+        # One read of the head serves the settings and both checks.
         stored = self._state(space).get("settings", "current")
         settings = self._settings_from(space, stored)
-        if stored is not None and stored.value.get("name") != space.name:
+        if stored is not None and (
+            stored.value.get("name") != space.name
+            # The space's owner comes from the store, never from its settings, which others who
+            # may publish can write. Only the owner's own read repairs it.
+            or (
+                stored.value.get("owner_id") != space.owner_id
+                and self.viewer.user_id == space.owner_id
+            )
+        ):
             if fences_another_space(space.id):
                 # Read under a fence admitted for another space: the repair is a write to this
                 # one, its own owner's to make. Answer with the name the metadata holds.
@@ -1200,7 +1211,7 @@ class SpaceService:
                         settings = self._save_settings(current, name=current.name)
                         repaired = True
             except (StoreError, OSError):
-                _log.warning("could not repair a space's settings name", exc_info=True)
+                _log.warning("could not repair a space's settings", exc_info=True)
             if repaired and self._on_repair is not None:
                 # Outside the file lock: the cache's own lock is never held across a store call.
                 self._on_repair(space.id)
@@ -2230,10 +2241,16 @@ class SpaceService:
         kept = self._kept_pins(pins)
         others = [pin for pin in pins if pin.get("id") != app_id and pin.get("id") in kept]
         if pinned:
-            space, _ = self._resolve(app_id)
-            others.append({"id": app_id, "name": space.name})
-            if len(others) > MAX_PINNED_SPACES:
+            self._resolve(app_id)
+            hidden = [pin["id"] for pin in others if not kept[pin["id"]][1].read]
+            if len(others) - len(hidden) >= MAX_PINNED_SPACES:
                 raise CapacityExceeded(f"At most {MAX_PINNED_SPACES} spaces can be pinned")
+            # Hidden pins can't be seen to be unpinned, so they never refuse a new one; past the
+            # stored limit the oldest of them make room.
+            dropped = set(hidden[: max(len(others) + 1 - MAX_STORED_PINS, 0)])
+            # IDs alone: a shelf shows each space's current name, and 100 long ones wouldn't fit.
+            others = [{"id": pin["id"]} for pin in others if pin["id"] not in dropped]
+            others.append({"id": app_id})
         if len(others) != len(pins) or pinned:
             self._save_shelf("pins", "all", current, {"items": others})
         return self.shelf()

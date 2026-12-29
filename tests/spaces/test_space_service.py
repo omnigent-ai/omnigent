@@ -16,7 +16,7 @@ from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.spaces import constraints as constraints_module
 from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
-from omnigent.spaces.access import WITHHELD
+from omnigent.spaces.access import WITHHELD, SpacePermissions
 from omnigent.spaces.constraints import ConstraintGuard, ConstraintViolation
 from omnigent.spaces.documents import StoreLimits, WriteOutcome
 from omnigent.spaces.service import (
@@ -4741,6 +4741,45 @@ def test_a_pin_on_a_withheld_space_is_hidden_and_kept(spaces: Fixture) -> None:
     viewer.pin(app["id"], {"pinned": False})
     spaces.access.share(app, 2, READ)
     assert [pin["id"] for pin in viewer.shelf()["pinned"]] == [mine["id"]]
+
+
+def test_withheld_pins_never_use_up_the_viewers_limit(spaces: Fixture) -> None:
+    owner, viewer = spaces.service(), spaces.service(2)
+    most = service_module.MAX_PINNED_SPACES
+
+    def pin(name: str) -> str:
+        app = owner.create(name)
+        spaces.access.share(app, 2, READ)
+        viewer.pin(app["id"], {"pinned": True})
+        return app["id"]
+
+    def grant(ids: list[str], permissions: SpacePermissions) -> None:
+        for app_id in ids:
+            spaces.access.share({"id": app_id}, 2, permissions)
+
+    def pinned() -> list[str]:
+        ids, cursor = [], None
+        while True:
+            page = viewer.shelf(cursor=cursor)
+            ids += [item["id"] for item in page["pinned"]]
+            cursor = page["next_cursor"]
+            if cursor is None:
+                return ids
+
+    first = [pin(f"First {index}") for index in range(most)]
+    grant(first, WITHHELD)
+    second = [pin(f"Second {index}") for index in range(most)]
+    assert pinned() == second
+    with pytest.raises(CapacityExceeded):
+        pin("One too many")
+
+    # At the stored limit, a new pin takes the place of the oldest withheld one; the rest
+    # come back when the policy allows them.
+    grant(second, WITHHELD)
+    late = pin("Late")
+    assert pinned() == [late]
+    grant([*first, *second], READ)
+    assert pinned() == [*first[1:], *second, late]
 
 
 def test_only_publishers_read_unpublished_revisions(spaces: Fixture) -> None:
