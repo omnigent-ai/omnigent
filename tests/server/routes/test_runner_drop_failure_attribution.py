@@ -158,6 +158,14 @@ def test_remembered_drops_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     assert disconnect_evidence.recent_runner_drop("runner-2", since=2.5) is None
     assert disconnect_evidence.recent_runner_drop(None, since=0.0) is None
 
+    # A handoff drop is kept for its own relay but skipped by a later reconnect.
+    disconnect_evidence.remember_runner_drop("runner-2", _evidence(at=3.0), handed_off=True)
+    assert disconnect_evidence.recent_runner_drop("runner-2", since=0.0) is not None
+    assert (
+        disconnect_evidence.recent_runner_drop("runner-2", since=0.0, include_handoffs=False)
+        is None
+    )
+
     for index in range(3):
         disconnect_evidence.record_runner_connection(f"runner-{index}", float(index))
     assert disconnect_evidence.record_runner_connection("runner-0", 9.0) is None

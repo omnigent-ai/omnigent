@@ -7037,8 +7037,13 @@ def create_app(
 
         idle_shutdown = connection.peer_close_reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
         evidence = DisconnectEvidence.from_session(connection)
+        # The runner is alive and re-tunnels elsewhere on our shutdown or a handoff.
+        handed_off = (
+            shutdown_state.server_shutting_down()
+            or shutdown_state.runner_handoff_reason(runner_id) is not None
+        )
         # A relay or reconnect that fails the turn later reads this drop back.
-        remember_runner_drop(runner_id, evidence)
+        remember_runner_drop(runner_id, evidence, handed_off=handed_off)
         _logger.info(
             "Runner disconnected",
             extra=debug_event(
@@ -7060,10 +7065,7 @@ def create_app(
         # Graceful disconnect: clear the persisted liveness stamp so other replicas
         # flip offline at once. Not on our own shutdown or a handoff: the runner is
         # alive and re-tunnels elsewhere, which must not settle its turns to idle.
-        if (
-            shutdown_state.server_shutting_down()
-            or shutdown_state.runner_handoff_reason(runner_id) is not None
-        ):
+        if handed_off:
             session_live_state.touch_runner_liveness([runner_id])
         else:
             session_live_state.clear_runner_liveness(runner_id)
@@ -7196,6 +7198,7 @@ def create_app(
         connect_intake = _next_status_intake()
         # A turn this reconnect finds lost was ended by the previous connection's drop,
         # however long a host hold kept it; fall back to the grace when that is unknown.
+        # A handoff drop is skipped: the turn may have run on another replica since.
         previous_connected_at = record_runner_connection(runner_id, connection.connected_at)
         lost_turn_drop = drop_attributes(
             recent_runner_drop(
@@ -7205,6 +7208,7 @@ def create_app(
                     if previous_connected_at is None
                     else previous_connected_at
                 ),
+                include_handoffs=False,
             ),
             hold_s=None,
             hold_outcome=None,

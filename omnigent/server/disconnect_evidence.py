@@ -89,18 +89,27 @@ def drop_attributes(
     return evidence.log_attributes(hold_s=hold_s, hold_outcome=hold_outcome)
 
 
-_recent_drops: OrderedDict[str, DisconnectEvidence] = OrderedDict()
+# Each runner's latest drop, and whether it handed the runner to another replica.
+_recent_drops: OrderedDict[str, tuple[DisconnectEvidence, bool]] = OrderedDict()
 # Each runner's newest connect time, so a reconnect only names its predecessor's drop.
 _last_connections: OrderedDict[str, float] = OrderedDict()
 _recent_drops_lock = threading.Lock()
 
 
-def remember_runner_drop(runner_id: str, evidence: DisconnectEvidence | None) -> None:
-    """Keep *runner_id*'s latest tunnel drop for failures decided after the tunnel is gone."""
-    if evidence is None:
-        return
+def remember_runner_drop(
+    runner_id: str, evidence: DisconnectEvidence | None, *, handed_off: bool = False
+) -> None:
+    """Keep *runner_id*'s latest tunnel drop for failures decided after the tunnel is gone.
+
+    A *handed_off* runner continues on another replica, so this replica's history of it
+    no longer says what preceded a later return here.
+    """
     with _recent_drops_lock:
-        _recent_drops[runner_id] = evidence
+        if handed_off:
+            _last_connections.pop(runner_id, None)
+        if evidence is None:
+            return
+        _recent_drops[runner_id] = (evidence, handed_off)
         _recent_drops.move_to_end(runner_id)
         while len(_recent_drops) > _RECENT_DROP_LIMIT:
             _recent_drops.popitem(last=False)
@@ -117,13 +126,21 @@ def record_runner_connection(runner_id: str, connected_at: float) -> float | Non
     return previous
 
 
-def recent_runner_drop(runner_id: str | None, *, since: float) -> DisconnectEvidence | None:
-    """Return *runner_id*'s latest drop at or after *since* (Unix epoch seconds), else ``None``."""
+def recent_runner_drop(
+    runner_id: str | None, *, since: float, include_handoffs: bool = True
+) -> DisconnectEvidence | None:
+    """Return *runner_id*'s latest drop at or after *since* (Unix epoch seconds), else ``None``.
+
+    With ``include_handoffs=False``, a drop that handed the runner to another replica is skipped.
+    """
     if runner_id is None:
         return None
     with _recent_drops_lock:
-        evidence = _recent_drops.get(runner_id)
-    if evidence is None or evidence.disconnected_at < since:
+        entry = _recent_drops.get(runner_id)
+    if entry is None:
+        return None
+    evidence, handed_off = entry
+    if evidence.disconnected_at < since or (handed_off and not include_handoffs):
         return None
     return evidence
 

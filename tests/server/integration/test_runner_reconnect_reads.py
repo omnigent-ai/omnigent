@@ -27,7 +27,7 @@ from omnigent.runner import create_runner_app
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, encode_frame
 from omnigent.runtime import get_artifact_store
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import disconnect_evidence, session_live_state
+from omnigent.server import disconnect_evidence, session_live_state, shutdown_state
 from omnigent.server.app import create_app
 from omnigent.server.bundles import bundle_location
 from omnigent.server.disconnect_evidence import DisconnectEvidence
@@ -454,6 +454,33 @@ async def test_a_turn_lost_on_reconnect_names_the_drop_before_it(
         assert failure.attributes["drop_connection_age_s"] == "7.25"
     else:
         assert not [key for key in failure.attributes if key.startswith("drop_")]
+
+
+async def test_a_return_after_a_handoff_does_not_name_the_handoff_close(
+    budget_app: FastAPI, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The runner leaves this replica in a handoff and runs the turn elsewhere, then a
+    # fresh runtime comes back here without it.
+    root = _running_root(budget_app)
+    sessions._session_status_cache[root.id] = "running"
+    try:
+        async with _reconnect(budget_app, caplog, fake_init=True, turn_running=True):
+            shutdown_state.mark_runner_handed_off(_RUNNER, reason="rebalance")
+        handoff = disconnect_evidence.recent_runner_drop(_RUNNER, since=0.0)
+        assert handoff is not None, "the handoff close should still be remembered for the relay"
+        caplog.clear()
+        async with _reconnect(budget_app, caplog, fake_init=True, turn_running=False):
+            pass
+    finally:
+        shutdown_state.clear_runner_handoff(_RUNNER)
+    [failure] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "session_turn_failed"
+        and getattr(record, "session_id", None) == root.id
+    ]
+    assert failure.attributes["origin"] == "runner_disconnected_mid_turn"
+    assert not [key for key in failure.attributes if key.startswith("drop_")]
 
 
 async def test_a_turn_started_after_the_reconnect_is_not_failed(
