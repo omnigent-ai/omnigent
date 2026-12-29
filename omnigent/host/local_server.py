@@ -276,7 +276,9 @@ def server_config_signature(
     if include_features:
         from omnigent.config import load_global_config
 
-        title_instructions = session_title_instructions(load_global_config())
+        title_instructions = session_title_instructions(
+            load_global_config(tolerate_unreadable=True)
+        )
 
     try:
         version = importlib.metadata.version("omnigent")

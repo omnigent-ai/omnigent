@@ -435,7 +435,7 @@ def test_main_logs_click_exceptions(
     # the trigger here.)
     monkeypatch.setattr(sys, "argv", ["omnigent", "run", "--harness", "not-a-real-harness"])
     # Isolate from any real ~/.omnigent/config.yaml on the developer's machine.
-    monkeypatch.setattr(cli_module, "_load_global_config", dict)
+    monkeypatch.setattr(cli_module, "_load_global_config", lambda **_: {})
 
     with pytest.raises(SystemExit) as exc_info:
         cli_module.main()
@@ -556,7 +556,7 @@ def test_main_reports_discovery_failure_without_runner_recovery_hint(
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_WRAPPER_COMMAND", "isaac omni")
     monkeypatch.setattr(chat_module.httpx, "get", _get)
-    monkeypatch.setattr(cli_module, "_load_global_config", dict)
+    monkeypatch.setattr(cli_module, "_load_global_config", lambda **_: {})
     argv = ["omnigent", "run", "--server", server_url, "-p", "hi"]
     if explicit_agent:
         argv.extend(["--agent", "scribe"])
