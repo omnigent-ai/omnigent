@@ -231,6 +231,7 @@ function serve({
     claimedChannel: false,
     repairFails,
     ticket: newTicket(),
+    ticketReadGate: null as Promise<void> | null,
     signOffs: null as TicketSignOffs | null,
     stages: structuredClone(STAGES),
     roles: structuredClone(ROLES),
@@ -488,6 +489,12 @@ function serve({
         const { outputs, ...edit } = body as TicketEdit;
         Object.assign(state.ticket, edit);
         if (outputs) state.outputs.push(...outputs.map(({ url }) => ({ url })));
+      } else if (state.ticketReadGate) {
+        const gate = state.ticketReadGate;
+        state.ticketReadGate = null;
+        const snapshot = structuredClone(state.ticket);
+        await gate;
+        return json(snapshot);
       }
       return json(state.ticket);
     }
@@ -698,13 +705,20 @@ function mount(
   };
 }
 
-function TicketView() {
+function TicketView({
+  canEdit = true,
+  activityPaused = false,
+}: {
+  canEdit?: boolean;
+  activityPaused?: boolean;
+}) {
   return (
     <FactoryTicketPanel
       projectId={PROJECT_ID}
       ticketId={TICKET_ID}
       stages={STAGES}
-      canEdit
+      canEdit={canEdit}
+      activityPaused={activityPaused}
       boardHref="/projects/Payments"
       expanded={false}
       onExpandedChange={() => undefined}
@@ -1756,6 +1770,421 @@ it.each([
     }
   },
 );
+
+describe("Ticket priority", () => {
+  it.each([
+    "selected card",
+    "panel content",
+    "page body",
+    "expanded panel",
+    "narrow layout",
+  ] as const)("opens priority from %s inside the real board", async (origin) => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const user = userEvent.setup();
+    if (origin === "narrow layout") {
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        matches: query.startsWith("(max-width:"),
+        addEventListener() {},
+        removeEventListener() {},
+      }));
+    }
+    mountBoard();
+    const card = await screen.findByRole("link", { name: server.ticket.title });
+    if (origin === "narrow layout") {
+      for (let tabs = 0; tabs < 100 && document.activeElement !== card; tabs++) {
+        // eslint-disable-next-line no-await-in-loop -- Each Tab waits for the preceding focus change.
+        await user.tab();
+      }
+      expect(card).toHaveFocus();
+      await user.keyboard("{Enter}");
+    } else {
+      await user.click(card);
+    }
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    await within(panel).findByRole("combobox", { name: "Priority" });
+    expect(panel.closest("[data-escape-owner]")).not.toBeNull();
+    expect(card).toHaveAttribute("aria-current", "true");
+    if (origin === "narrow layout") {
+      const aside = screen.getByRole("complementary", { name: "Ticket" });
+      expect(aside).toContainElement(panel);
+      expect(aside).toHaveAttribute("tabindex", "-1");
+      expect(aside).toHaveFocus();
+    } else {
+      expect(card).toHaveFocus();
+    }
+
+    if (origin === "panel content") {
+      await user.click(within(panel).getByText("Updated", { exact: true }));
+      expect(panel).toHaveFocus();
+    } else if (origin === "page body") {
+      card.blur();
+      expect(document.body).toHaveFocus();
+    } else if (origin === "expanded panel") {
+      await user.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+      expect(within(panel).getByRole("button", { name: "Restore ticket panel" })).toHaveFocus();
+    }
+
+    if (origin === "selected card") {
+      card.setAttribute("data-ticket-id", "another-ticket");
+      await user.keyboard("p");
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([]);
+      card.setAttribute("data-ticket-id", TICKET_ID);
+    }
+    await user.keyboard("p");
+    const listbox = await screen.findByRole("listbox");
+    expect(document.activeElement?.closest('[role="listbox"]')).toBe(listbox);
+    if (origin === "selected card") {
+      expect(card).not.toHaveAccessibleDescription(/Priority:/);
+      await user.click(screen.getByRole("option", { name: "High" }));
+      await waitFor(() =>
+        expect(within(panel).getByRole("combobox", { name: "Priority" })).toHaveTextContent("High"),
+      );
+      await waitFor(() => expect(card).toHaveAccessibleDescription(/Priority: High/));
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([expect.objectContaining({ body: { priority: 2 } })]);
+    }
+  });
+
+  it.each(["ticket popover", "board menu"] as const)(
+    "leaves P to an open %s even when focus returns to the page body",
+    async (surface) => {
+      const server = serve({ headerControls: true });
+      server.ticket.priority = 0;
+      const user = userEvent.setup();
+      mountBoard();
+      await user.click(await screen.findByRole("link", { name: server.ticket.title }));
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByRole("combobox", { name: "Priority" });
+      await user.click(
+        screen.getByRole("button", {
+          name: surface === "ticket popover" ? "Add or remove labels" : "Group tickets into lanes",
+        }),
+      );
+      const content =
+        surface === "ticket popover"
+          ? await screen.findByRole("textbox", { name: "Key" })
+          : await screen.findByRole("menu");
+      (document.activeElement as HTMLElement).blur();
+      expect(document.body).toHaveFocus();
+      await user.keyboard("p");
+      expect(content).toBeVisible();
+      expect(screen.queryByRole("listbox")).toBeNull();
+    },
+  );
+
+  it.each(["Stage", "Assignee"] as const)(
+    "leaves P to the open %s Select, including from the page body",
+    async (name) => {
+      const server = serve();
+      server.ticket.priority = 0;
+      mount(<TicketView />);
+      const priority = await screen.findByRole("combobox", { name: "Priority" });
+      await userEvent.click(screen.getByRole("combobox", { name }));
+      const listbox = await screen.findByRole("listbox");
+      expect(document.activeElement?.closest('[role="listbox"]')).toBe(listbox);
+      await userEvent.keyboard("p");
+      expect(listbox).toBeVisible();
+      (document.activeElement as HTMLElement).blur();
+      expect(document.body).toHaveFocus();
+      await userEvent.keyboard("p");
+      expect(listbox).toBeVisible();
+      expect(priority).toHaveAttribute("aria-expanded", "false");
+      expect(screen.getAllByRole("listbox")).toEqual([listbox]);
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([]);
+    },
+  );
+
+  it("leaves P to a generic sibling Escape owner beside the ticket", async () => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const user = userEvent.setup();
+    mountBoard();
+    const card = await screen.findByRole("link", { name: server.ticket.title });
+    await user.click(card);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    await within(panel).findByRole("combobox", { name: "Priority" });
+    const ticketAside = panel.closest("[data-escape-owner]")!;
+    // A synthetic sibling pins the defensive Escape-owner boundary.
+    const siblingAside = document.createElement("aside");
+    siblingAside.setAttribute("aria-label", "Sibling surface");
+    siblingAside.setAttribute("data-escape-owner", "");
+    ticketAside.parentElement!.appendChild(siblingAside);
+    expect(ticketAside).not.toContainElement(siblingAside);
+    expect(card).toHaveFocus();
+    await user.keyboard("p");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+    siblingAside.remove();
+  });
+
+  it.each(["input", "textarea"] as const)(
+    "types P in a focused panel %s without opening priority",
+    async (kind) => {
+      const server = serve();
+      server.ticket.priority = 0;
+      const user = userEvent.setup();
+      mountBoard();
+      await user.click(await screen.findByRole("link", { name: server.ticket.title }));
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByRole("combobox", { name: "Priority" });
+      if (kind === "input")
+        await user.click(within(panel).getByRole("button", { name: "Edit title" }));
+      const field = within(panel).getByRole<HTMLInputElement | HTMLTextAreaElement>("textbox", {
+        name: kind === "input" ? "Title" : "Comment",
+      });
+      expect(field.tagName.toLowerCase()).toBe(kind);
+      const before = field.value;
+      await user.click(field);
+      await user.keyboard("{End}p");
+      expect(field).toHaveFocus();
+      expect(field).toHaveValue(`${before}p`);
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([]);
+    },
+  );
+
+  it("returns focus to the trigger after Escape closes the picker without writing", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    mount(<TicketView />);
+    const trigger = await screen.findByRole("combobox", { name: "Priority" });
+    await userEvent.click(trigger);
+    const listbox = await screen.findByRole("listbox");
+    const focusedOption = document.activeElement;
+    expect(focusedOption?.closest('[role="listbox"]')).toBe(listbox);
+    await userEvent.keyboard("5");
+    expect(listbox).toBeVisible();
+    expect(focusedOption).toHaveFocus();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAccessibleName("Priority");
+    expect(trigger).toHaveTextContent("High");
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it.each([
+    [0, "No priority"],
+    [1, "Urgent"],
+    [2, "High"],
+    [3, "Medium"],
+    [4, "Low"],
+  ] as const)("saves numeric priority %s from the focused option once", async (priority, name) => {
+    const server = serve();
+    server.ticket.priority = priority === 0 ? 2 : 0;
+    const view = mount(<TicketView />);
+    const currentName = priority === 0 ? "High" : "No priority";
+    fireEvent.click(await screen.findByRole("combobox", { name: "Priority" }));
+    const listbox = await screen.findByRole("listbox");
+    expect(document.activeElement?.closest('[role="listbox"]')).toBe(listbox);
+    const rows = within(listbox).getAllByRole("option");
+    const names = ["No priority", "Urgent", "High", "Medium", "Low"];
+    expect(rows).toHaveLength(names.length);
+    for (const [index, label] of names.entries()) {
+      expect(rows[index]).toHaveAccessibleName(label);
+      expect(rows[index]).toHaveAttribute("aria-selected", String(label === currentName));
+      expect(rows[index]).toHaveAttribute("aria-keyshortcuts", String(index));
+    }
+    await userEvent.keyboard(String(priority));
+    const trigger = screen.getByRole("combobox", { name: "Priority" });
+    await waitFor(() => expect(trigger).toHaveTextContent(name));
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(server.ticket.priority).toBe(priority);
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual([
+      expect.objectContaining({ body: { priority } }),
+    ]);
+    expect(
+      view.client.getQueryData<Ticket>(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.priority,
+    ).toBe(priority);
+  });
+
+  it("keeps Select typeahead and arrow navigation without writing when the current level is re-picked", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    mount(<TicketView />);
+    const trigger = await screen.findByRole("combobox", { name: "Priority" });
+    await userEvent.click(trigger);
+    const high = await screen.findByRole("option", { name: "High" });
+    expect(high).toHaveFocus();
+    await userEvent.keyboard("l");
+    await waitFor(() => expect(screen.getByRole("option", { name: "Low" })).toHaveFocus());
+    await userEvent.keyboard("{ArrowUp}");
+    await waitFor(() => expect(screen.getByRole("option", { name: "Medium" })).toHaveFocus());
+    await userEvent.keyboard("2");
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveTextContent("High");
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+    await userEvent.click(trigger);
+    await userEvent.click(await screen.findByRole("option", { name: "High" }));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it("disables pending writes and keeps the saved value through refusals and refreshes", async () => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const view = mount(<TicketView />);
+    await screen.findByRole("combobox", { name: "Priority" });
+    fireEvent.keyDown(document.body, { key: "p" });
+    const urgent = await screen.findByRole("option", { name: "Urgent" });
+    server.refuseEdit = true;
+    fireEvent.click(urgent);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Edit refused");
+    expect(screen.getByRole("combobox", { name: "Priority" })).toBeVisible();
+    server.refuseEdit = false;
+    let release!: () => void;
+    server.editGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const trigger = screen.getByRole("combobox", { name: "Priority" });
+    fireEvent.click(trigger);
+    await screen.findByRole("listbox");
+    await userEvent.keyboard("1");
+    await waitFor(() => expect(trigger).toBeDisabled());
+    fireEvent.keyDown(document.body, { key: "p" });
+    await userEvent.keyboard("{Enter}");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.ticket.priority).toBe(0);
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual([
+      expect.objectContaining({ body: { priority: 1 } }),
+      expect.objectContaining({ body: { priority: 1 } }),
+    ]);
+    let releaseRefresh!: () => void;
+    server.ticketReadGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    release();
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    await waitFor(() => expect(trigger).not.toBeDisabled());
+    expect(server.ticket.priority).toBe(1);
+    expect(trigger).toHaveAccessibleName("Priority");
+    expect(trigger).toHaveTextContent("No priority");
+    await userEvent.click(trigger);
+    await screen.findByRole("listbox");
+    await userEvent.keyboard("2");
+    await waitFor(() => expect(server.ticket.priority).toBe(2));
+    releaseRefresh();
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(screen.getByRole("combobox", { name: "Priority" })).toHaveTextContent("High");
+    expect(
+      view.client.getQueryData<Ticket>(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.priority,
+    ).toBe(2);
+  });
+
+  it("hides an unknown priority in the panel and ignores its shortcut", async () => {
+    const priority = 5;
+    const server = serve();
+    server.ticket.priority = priority;
+    mount(<TicketView />);
+    const panel = await screen.findByRole("region", { name: server.ticket.title });
+    expect(within(panel).queryByText("Priority")).toBeNull();
+    expect(within(panel).queryByRole("combobox", { name: "Priority" })).toBeNull();
+    fireEvent.keyDown(document.body, { key: "p" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.ticket.priority).toBe(priority);
+  });
+
+  it("announces priority once for readers", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    server.permissionLevel = LEVEL_READ;
+    const user = userEvent.setup();
+    mountBoard();
+    const card = await screen.findByRole("link", { name: server.ticket.title });
+    await user.click(card);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    const chip = await within(panel).findByText("High");
+    expect(chip).toBeVisible();
+    expect(chip.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    expect(within(chip).queryByRole("img")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Priority" })).toBeNull();
+    expect(card).toHaveAttribute("aria-current", "true");
+    expect(card).toHaveFocus();
+    await user.keyboard("p");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it("hides the priority chip and shortcut for older servers", async () => {
+    const server = serve();
+    delete server.ticket.priority;
+    mount(<TicketView />);
+    const panel = await screen.findByRole("region", { name: server.ticket.title });
+    expect(within(panel).queryByText("Priority")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Priority" })).toBeNull();
+    fireEvent.keyDown(document.body, { key: "p" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("keeps the picker closed when ticket activity resumes", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    let setPaused!: (paused: boolean) => void;
+    function PausableTicket() {
+      const [paused, updatePaused] = useState(false);
+      setPaused = updatePaused;
+      return <TicketView activityPaused={paused} />;
+    }
+    mount(<PausableTicket />);
+    fireEvent.click(await screen.findByRole("combobox", { name: "Priority" }));
+    await screen.findByRole("listbox");
+    act(() => setPaused(true));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.getByRole("combobox", { name: "Priority" })).toBeDisabled();
+    act(() => setPaused(false));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.click(screen.getByRole("combobox", { name: "Priority" }));
+    expect(await screen.findByRole("listbox")).toBeVisible();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it("ignores modifiers, repeats and composition and removes the shortcut on unmount", async () => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const view = mount(<TicketView />);
+    await screen.findByRole("combobox", { name: "Priority" });
+    const panel = screen.getByTestId("factory-ticket-panel");
+    for (const props of [
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+      { shiftKey: true },
+      { repeat: true },
+      { isComposing: true },
+      { keyCode: 229 },
+    ]) {
+      fireEvent.keyDown(panel, { key: "p", ...props });
+      expect(screen.queryByRole("listbox")).toBeNull();
+    }
+    view.unmount();
+    expect(fireEvent.keyDown(document.body, { key: "p" })).toBe(true);
+  });
+});
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
   const server = serve();
