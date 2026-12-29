@@ -1,6 +1,7 @@
 """Private ticket writes keep service attribution and never replay ambiguous outcomes."""
 
 import asyncio
+import contextlib
 import json
 import ssl
 import threading
@@ -32,6 +33,8 @@ from omnigent.factory.tools import FactoryTools
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.api import (
     PLANE_TOKEN_HEADER,
+    PRIORITY_CREATE_OPERATION,
+    PRIORITY_UPDATE_OPERATION,
     TICKET_WRITE_HEADER,
     TICKET_WRITE_PATH,
     TicketCreateRequest,
@@ -145,11 +148,11 @@ def plane(db_uri: str) -> Iterator[Any]:
         ("agent", "valid", 401),
         ("plane", None, 422),
         ("plane", "valid", 200),
-        ("plane", "edit", 200),
+        ("plane", "edit", 403),
         ("plane", "read", 403),
         ("plane", "admin", 200),
         ("plane", "project-edit", 200),
-        ("plane", "public-edit", 200),
+        ("plane", "public-edit", 403),
         ("plane", "no-grant", 403),
         ("plane", "intake-route", 403),
         ("plane", "intake-legacy", 403),
@@ -324,7 +327,15 @@ async def test_service_token_and_stored_actor(
         if token == "plane" and claims == "valid":
             internal = plane.app.user_middleware[0].kwargs["internal_app"]
             assert {route.path for route in internal.routes} == {
-                TICKET_WRITE_PATH + "/" + op for op in ("create", "update", "comment", "intake")
+                TICKET_WRITE_PATH + "/" + op
+                for op in (
+                    "create",
+                    "update",
+                    "comment",
+                    "intake",
+                    PRIORITY_CREATE_OPERATION,
+                    PRIORITY_UPDATE_OPERATION,
+                )
             }
             for route in internal.routes:
                 assert route.methods == {"POST"}
@@ -538,9 +549,10 @@ async def test_single_dispatch_and_safe_fallback(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["absent", "local", "remote", "missing"])
 async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
+    """Guard local, remote and fallback writes preserving content, priority and receipts."""
     factory = plane.board.factory
     assert factory.ticket_writes_enabled is False
-    plane.permissions.grant(MEMBER, plane.source.root_conversation_id, LEVEL_EDIT)
+    factory.grant_project(plane.project, MEMBER, LEVEL_EDIT, actor=OWNER)
     plane.board.conversations.set_labels(plane.source.id, {_TURN_ACTOR_LABEL: OWNER})
     plane.source = plane.board.conversations.get_conversation(plane.source.id)
     target = plane.board.project()
@@ -564,7 +576,8 @@ async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
         with recorded_statements(plane.board.db_uri, own_work_only=True) as statements:
             response = await plane.transport.handle_async_request(request)
         if request.url.path.endswith("/intake") and response.status_code == 200:
-            # Two core reads, two transaction locks, and the publication gate lookup.
+            # Two core reads, two transaction locks, the publication gate lookup, and the
+            # project grant's read for the caller's access.
             intake_project_reads.append(sum("FROM projects" in sql for sql in statements))
         return response
 
@@ -605,7 +618,10 @@ async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
 
             ticket = await tool("ticket_create", title="調査 <b>text</b>")
             for name, arguments in [
-                ("ticket_update", {"ticket_id": ticket["id"], "description": "Δ" * 3000}),
+                (
+                    "ticket_update",
+                    {"ticket_id": ticket["id"], "description": "Δ" * 3000, "priority": 1},
+                ),
                 ("ticket_comment", {"ticket_id": ticket["id"], "text": "Δ <em>findings</em>"}),
                 ("project_ticket_file", {"project_id": target.id, "title": "Follow up"}),
             ]:
@@ -654,6 +670,8 @@ async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
             events = factory.tickets.list_events(plane.project.id, ticket["id"]).items
             stored = factory.tickets.get_ticket(plane.project.id, ticket["id"])
             assert stored.description == "Δ" * 3000 and stored.title == "調査 <b>text</b>"
+            assert stored.priority == 1
+            assert events[1].payload["changes"]["priority"] == {"before": 0, "after": 1}
             assert [event.kind for event in events] == ["created", "updated", "comment"]
             assert all(
                 event.actor == EventActor(user_id=OWNER, session_id=plane.source.id)
@@ -679,7 +697,76 @@ async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
         assert event.actor == EventActor(user_id=MEMBER)
     expected_wakes = 3 if mode == "local" else int(mode == "remote")
     assert plane.board.sent.to() == [target_lead] * expected_wakes
-    assert intake_project_reads == ([5] if mode == "remote" else [])
+    assert intake_project_reads == ([6] if mode == "remote" else [])
+
+
+@pytest.mark.asyncio
+async def test_older_receiver_never_drops_priority(plane: Any) -> None:
+    """Priority writes to a receiver that predates priority apply once, locally, in full."""
+    factory = plane.board.factory
+    opening_id = _opening_item(plane.board.conversations, plane.source.id, MEMBER)
+    session_app = FastAPI()
+    session_app.state.factory_push = None
+    paths = []
+
+    async def older_receiver(request: httpx.Request) -> httpx.Response:
+        # It has no priority routes and its request models ignore the priority field.
+        paths.append(request.url.path.removeprefix(TICKET_WRITE_PATH))
+        if request.url.path.endswith("-with-priority"):
+            return httpx.Response(404, json={"detail": "Not Found"})
+        body = {k: v for k, v in json.loads(request.content).items() if k != "priority"}
+        stripped = httpx.Request("POST", request.url, headers=request.headers, json=body)
+        return await plane.transport.handle_async_request(stripped)
+
+    async with HttpTicketWrites(
+        token=TOKEN, transport=httpx.MockTransport(older_receiver)
+    ) as writer:
+        factory.ticket_writes = writer
+        factory.ticket_writes_enabled = True
+
+        async def tool(name: str, **arguments: Any) -> Any:
+            result = await FactoryTools(factory).call(
+                plane.source,
+                name,
+                arguments,
+                {"run_as": OWNER, OPENER_PROOF_ACTOR_KEY: MEMBER},
+                request=Request(
+                    {
+                        "type": "http",
+                        "app": session_app,
+                        "headers": [(b"x-omnigent-turn-item-id", opening_id.encode())],
+                    }
+                ),
+            )
+            assert not result["isError"], result
+            return json.loads(result["result"]["output"])
+
+        ticket = await tool("ticket_create", title="Urgent", priority=1)
+        steps: list[tuple[dict[str, Any], tuple[str, int]]] = [
+            ({"priority": 3}, ("Urgent", 3)),
+            ({"title": "Medium", "priority": 3}, ("Medium", 3)),
+            ({"title": "Low", "priority": 4}, ("Low", 4)),
+            ({"priority": 0}, ("Low", 0)),
+        ]
+        for changes, expected in steps:
+            await tool("ticket_update", ticket_id=ticket["id"], **changes)
+            stored = factory.tickets.get_ticket(plane.project.id, ticket["id"])
+            assert (stored.title, stored.priority) == expected
+
+    assert paths == [
+        f"/{PRIORITY_CREATE_OPERATION}",
+        *[f"/{PRIORITY_UPDATE_OPERATION}"] * 4,
+    ]
+    [saved] = factory.tickets.list_tickets(plane.project.id).items
+    assert saved.id == ticket["id"]
+    events = factory.tickets.list_events(plane.project.id, ticket["id"]).items
+    assert [event.kind for event in events] == ["created", *["updated"] * 4]
+    assert [event.payload["changes"] for event in events[1:]] == [
+        {"priority": {"before": 1, "after": 3}},
+        {"title": "Medium"},
+        {"title": "Low", "priority": {"before": 3, "after": 4}},
+        {"priority": {"before": 4, "after": 0}},
+    ]
 
 
 @pytest.mark.asyncio
@@ -712,8 +799,10 @@ async def test_first_writes_build_one_client_off_event_loop(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["local", "remote", "fallback"])
-async def test_stale_forwarded_cap_off_preserves_update(plane: Any, mode: str) -> None:
+@pytest.mark.parametrize("mode", ["local", "remote", "fallback", "slow-push"])
+async def test_stale_forwarded_cap_off_preserves_update(
+    plane: Any, mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
     factory = plane.board.factory
     plane.app.state.factory_forwarded_caps_enabled = lambda: False
     ticket_id = plane.board.ticket(plane.project)
@@ -732,14 +821,18 @@ async def test_stale_forwarded_cap_off_preserves_update(plane: Any, mode: str) -
     async with HttpTicketWrites(token=TOKEN, transport=httpx.MockTransport(network)) as writer:
         factory.ticket_writes = writer
         factory.ticket_writes_enabled = mode != "local"
-        with recorded_statements(plane.board.db_uri, own_work_only=True) as statements:
-            result = await FactoryTools(factory).call(
-                source,
-                "ticket_update",
-                {"ticket_id": ticket_id, "title": "Updated"},
-                {"run_as": OWNER},
-                request=Request({"type": "http", "app": plane.app}),
-            )
+        # The plane pushes the write before it responds; a held push lock keeps that push
+        # waiting until its own cap ends it, and the client's deadline must outlast it.
+        held = plane.board.worker._push_lock if mode == "slow-push" else contextlib.nullcontext()
+        async with held:
+            with recorded_statements(plane.board.db_uri, own_work_only=True) as statements:
+                result = await FactoryTools(factory).call(
+                    source,
+                    "ticket_update",
+                    {"ticket_id": ticket_id, "title": "Updated"},
+                    {"run_as": OWNER},
+                    request=Request({"type": "http", "app": plane.app}),
+                )
     assert not result["isError"], result
     assert len(attempts) == int(mode != "local")
     assert sum("FROM projects" in sql for sql in statements) == (3 if mode == "remote" else 2)
@@ -747,6 +840,8 @@ async def test_stale_forwarded_cap_off_preserves_update(plane: Any, mode: str) -
     assert saved.id == ticket_id and saved.title == "Updated"
     events = factory.tickets.list_events(plane.project.id, ticket_id).items
     assert [event.kind for event in events] == ["created", "updated"]
+    # One push ran, for the plane's write, and the push cap ended it.
+    assert caplog.text.count("Ticket activity push timed out") == int(mode == "slow-push")
 
 
 @pytest.mark.asyncio

@@ -78,7 +78,7 @@ async def test_update_refuses_a_server_without_source_checks_before_any_write(in
         result = json.loads(
             await execute_session_update({"session_id": SOURCE, "project": "Q3"}, client, SOURCE)
         )
-    assert "cannot check the calling session's sharing" in result["error"]
+    assert "cannot check the calling session's runner binding and ownership" in result["error"]
     assert [(r.method, r.url.path) for r in requests] == [("GET", "/v1/info")]
 
 
@@ -290,7 +290,7 @@ async def test_organizing_writes_need_the_organize_source_check(execute, args):
 
     async with _client(handler) as client:
         result = json.loads(await execute(args, client, SOURCE))
-    assert "cannot check the calling session's sharing" in result["error"]
+    assert "cannot check the calling session's runner binding and ownership" in result["error"]
     assert [(r.method, r.url.path) for r in requests] == [("GET", "/v1/info")]
 
 

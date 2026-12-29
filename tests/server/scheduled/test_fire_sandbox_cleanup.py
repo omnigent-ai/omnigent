@@ -80,6 +80,12 @@ class _ControlledLauncher(FakeSandboxLauncher):
         super().terminate(sandbox_id)
 
 
+@pytest.fixture(autouse=True)
+def _frozen_budget_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A slow runner can't spend the cleanup budget; the budget tests set their own readings."""
+    monkeypatch.setattr(fire_mod, "_budget_clock", lambda: 0.0)
+
+
 @pytest.fixture
 def store(db_uri: str) -> SqlAlchemyScheduledTaskStore:
     scheduled = SqlAlchemyScheduledTaskStore(db_uri)
