@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import threading
 from collections.abc import Callable, Iterator
@@ -15,6 +16,7 @@ import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.db.db_models import SqlConversation
 from omnigent.db.query_context import current_query_name
@@ -43,6 +45,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store import factory_config_enabled
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
 from tests.server.test_project_access_provider import (
@@ -229,6 +232,27 @@ async def test_gated_off_sharing_asks_no_provider_and_runs_no_factory_query(
         if features != "factory":
             # States a and b: no fence options, so every filing call passes main's arguments.
             assert project_fence_options(getattr(app.state, "factory", None), ALICE) == {}
+        if not features:
+            # With the gate off, opening a denied sub-agent stream runs only a plain access check.
+            child = SqlAlchemyConversationStore(db_uri).create_conversation(
+                kind="sub_agent", parent_conversation_id=session_id, agent_id=AGENT_ID
+            )
+            with recorded_statements(db_uri, own_work_only=True) as opened:
+                denied = await client.get(f"/v1/sessions/{child.id}/stream", headers=AS_BOB)
+            assert denied.status_code == 404, denied.text
+            permissions = SqlAlchemyPermissionStore(db_uri)
+            conversations = SqlAlchemyConversationStore(db_uri)
+            with (
+                recorded_statements(db_uri, own_work_only=True) as checked,
+                pytest.raises(OmnigentError),
+            ):
+                require_access_and_level_sync(
+                    BOB, child.id, LEVEL_READ, permissions, conversations
+                )
+            # A connection's setup varies with the pool, so compare the queries alone.
+            queries = [sql for sql in opened if not sql.startswith("PRAGMA")]
+            check_queries = [sql for sql in checked if not sql.startswith("PRAGMA")]
+            assert check_queries and queries == check_queries
         if features == "per-user-off":
             factory = app.state.factory
             assert factory.may_be_enabled() and not factory.enabled_for(ALICE)
@@ -420,6 +444,184 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
     fallback = LEVEL_READ if direct_read else None
     # A live Factory project ignores the direct grant; it counts again once the project opts out.
     assert levels == [LEVEL_EDIT, None, LEVEL_EDIT, fallback]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("factory_users", "via_share", "opt_out", "ends", "child", "interval", "viewer", "refile"),
+    [
+        ({ALICE}, True, False, True, False, 0.0, BOB, False),
+        ({ALICE}, True, False, True, True, 0.0, BOB, False),
+        ({ALICE}, True, True, False, False, 0.0, BOB, False),
+        ({ALICE}, True, False, False, False, 3600.0, BOB, False),
+        ({ALICE}, True, False, False, False, 0.0, ALICE, False),
+        ({BOB}, False, False, False, False, 0.0, BOB, False),
+        ({ALICE, BOB}, None, False, False, False, 0.0, BOB, False),
+        (None, None, False, False, False, 0.0, BOB, False),
+        ({ALICE}, False, False, True, False, 0.0, BOB, True),
+    ],
+    ids=[
+        "owner-on",
+        "owner-on-child",
+        "opted-out",
+        "within-interval",
+        "owner-streams",
+        "owner-off",
+        "unfiled",
+        "factory-off",
+        "refiled",
+    ],
+)
+async def test_a_lost_viewers_stream_ends_only_in_a_live_factory_project(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    factory_users: set[str] | None,
+    via_share: bool | None,
+    opt_out: bool,
+    ends: bool,
+    child: bool,
+    interval: float,
+    viewer: str,
+    refile: bool,
+) -> None:
+    """While the project owner has Factory, a viewer who lost access stops at the next event.
+
+    Bob reads through a project share (``via_share``), a direct grant, or an unfiled session's
+    grant (``None``), and loses it. An opt-out first, or the owner's flag off, keeps the open
+    stream; past the first two rows only the opt-out reads anything per event, and the
+    owner's own stream never rechecks. A session moved from an opted-out project into a live
+    one Bob has no share in (``refile``) ends his stream, though his direct grant stays.
+    """
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import helpers as stream_helpers
+    from tests.server.helpers import start_session_stream_collector
+
+    monkeypatch.setattr(sessions_module, "_SESSION_UPDATES_RESCAN_INTERVAL_S", interval)
+    monkeypatch.setattr(stream_helpers, "_SESSION_STREAM_HEARTBEAT_INTERVAL_S", 0.01)
+    app, _ = _app(db_uri, tmp_path, "" if factory_users is None else _factory_for(factory_users))
+    try:
+        async with _client(app) as client:
+            session_id = _seed_session(db_uri, ALICE)
+            project_id = ""
+            if via_share is not None:
+                project_id = (
+                    await client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE)
+                ).json()["id"]
+                await _file(client, session_id, project_id)
+                _set_opt_in(db_uri, project_id, enabled=True)
+            if refile:
+                # Bob opens through his direct grant while the session's project is opted out.
+                _set_opt_in(db_uri, project_id, enabled=False)
+                live_project_id = (
+                    await client.post("/v1/projects", json={"name": "Live"}, headers=AS_ALICE)
+                ).json()["id"]
+                _set_opt_in(db_uri, live_project_id, enabled=True)
+            if via_share:
+                _shares(db_uri, project_id, LEVEL_READ)
+            else:
+                app.state.permission_store.grant(BOB, session_id, LEVEL_READ)
+            # Grants and labels the recheck has no reason to read.
+            for other in ("carol@example.com", "dave@example.com"):
+                app.state.permission_store.grant(other, session_id, LEVEL_READ)
+            SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"topic": "a", "team": "b"})
+            stream_id = session_id
+            if child:
+                stream_id = (
+                    SqlAlchemyConversationStore(db_uri)
+                    .create_conversation(
+                        kind="sub_agent", parent_conversation_id=session_id, agent_id=AGENT_ID
+                    )
+                    .id
+                )
+            event = {"type": "session.status", "conversation_id": stream_id, "status": "running"}
+            collector = await start_session_stream_collector(stream_id)
+            # The test client returns the body only at the end, so count heartbeats as sent.
+            sent: list[bytes] = []
+
+            async def recording_app(scope: Scope, receive: Receive, send: Send) -> None:
+                async def record(message: Message) -> None:
+                    if message["type"] == "http.response.body":
+                        sent.append(message.get("body", b""))
+                    await send(message)
+
+                await app(scope, receive, record)
+
+            def heartbeats() -> int:
+                return sum(chunk.count(b'"session.heartbeat"') for chunk in sent)
+
+            stream_client = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=recording_app), base_url="http://test"
+            )
+            task = asyncio.create_task(
+                stream_client.get(
+                    f"/v1/sessions/{stream_id}/stream", headers={"X-Forwarded-Email": viewer}
+                )
+            )
+            try:
+                viewers = (await collector.next_event())["viewers"]
+                assert [v["user_id"] for v in viewers] == [viewer]
+                if ends:
+                    # Heartbeats carry nothing, so a dozen of them reread no access. A late
+                    # recheck for the stream's own first events reads two grants each.
+                    await poll_until_async(lambda: heartbeats() > 0, timeout_s=5)
+                    with recorded_statements(db_uri) as idle:
+                        idle_from = heartbeats()
+                        await poll_until_async(lambda: heartbeats() > idle_from + 10, timeout_s=5)
+                    assert len([sql for sql in idle if "session_permissions" in sql]) <= 4
+                if opt_out:
+                    _set_opt_in(db_uri, project_id, enabled=False)
+                if refile:
+                    await _file(client, session_id, live_project_id)
+                elif via_share:
+                    _shares(db_uri, project_id, None)
+                else:
+                    app.state.permission_store.revoke(BOB, session_id)
+                # One published before the stream subscribes is not seen, so keep publishing.
+                with recorded_statements(db_uri) as statements:
+                    for _ in range(200 if ends else 50):
+                        session_stream.publish(stream_id, event)
+                        if task.done():
+                            break
+                        await asyncio.sleep(0.01)
+                if ends:
+                    response = await asyncio.wait_for(task, 2.0)
+                    assert '"session.status"' not in response.text, response.text
+                    assert "[DONE]" not in response.text
+                    assert response.text.count('"session.heartbeat"') > 10, response.text
+                    # The recheck reads only the viewer's own grants, and no labels.
+                    grant_reads = [sql for sql in statements if "FROM session_permissions" in sql]
+                    assert grant_reads and all(
+                        "session_permissions.user_id = " in sql for sql in grant_reads
+                    ), grant_reads
+                    assert not [sql for sql in statements if "FROM conversation_labels" in sql]
+                    if refile:
+                        reopened = await client.get(f"/v1/sessions/{stream_id}", headers=AS_BOB)
+                        assert reopened.status_code == 404, reopened.text
+                else:
+                    # Outside a live Factory project, an open stream outlives the lost access.
+                    assert not task.done()
+                    # The open's own snapshot may still be running, but no access read per event.
+                    grant_reads = [sql for sql in statements if "session_permissions" in sql]
+                    assert bool(grant_reads) == opt_out, grant_reads
+                    for _ in range(200):
+                        session_stream.close(stream_id)
+                        if task.done():
+                            break
+                        await asyncio.sleep(0.01)
+                    response = await asyncio.wait_for(task, 2.0)
+                    assert '"session.status"' in response.text, response.text
+                assert response.status_code == 200
+            finally:
+                session_stream.close(stream_id)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await stream_client.aclose()
+                await collector.stop()
+    finally:
+        app.state.factory.close()
 
 
 @pytest.mark.asyncio
