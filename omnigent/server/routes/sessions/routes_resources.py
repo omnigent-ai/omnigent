@@ -34,6 +34,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from omnigent.db.utils import generate_file_id
 from omnigent.debug_logging import StageTimings, debug_event
 from omnigent.entities import (
     Conversation,
@@ -3101,40 +3102,32 @@ def register_resources_routes(
                 source_metadata = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
 
             def _write_upload(files: FileStore, blobs: ArtifactStore) -> StoredFile:
-                stored = files.create(
-                    session_id=session_id,
-                    filename=filename,
-                    bytes=len(content),
-                    content_type=content_type,
-                    source_metadata=source_metadata,
-                )
+                # Bytes first: a file is listed once its row exists, so it must be readable then.
+                file_id = generate_file_id()
                 try:
-                    blobs.put(stored.id, content)
+                    blobs.put(file_id, content)
+                    return files.create(
+                        session_id=session_id,
+                        filename=filename,
+                        bytes=len(content),
+                        content_type=content_type,
+                        file_id=file_id,
+                        source_metadata=source_metadata,
+                    )
                 except Exception as exc:
-                    # Release quota before another upload can acquire the session lock.
                     try:
-                        files.delete(stored.id, session_id=session_id)
-                    except Exception:
-                        _logger.warning(
-                            "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
-                            session_id,
-                            stored.id,
-                            exc_info=True,
-                        )
-                    try:
-                        blobs.delete(stored.id)
+                        blobs.delete(file_id)
                     except Exception:
                         _logger.warning(
                             "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
                             session_id,
-                            stored.id,
+                            file_id,
                             exc_info=True,
                         )
                     raise OmnigentError(
                         "Failed to upload file. Please try again.",
                         code=ErrorCode.INTERNAL_ERROR,
                     ) from exc
-                return stored
 
             async def _store_and_announce(
                 files: FileStore, blobs: ArtifactStore
