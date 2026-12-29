@@ -37,6 +37,7 @@ from omnigent.factory.beta.watcher_health import (
     manager_operation_expired,
     observed_watcher_health,
     run_refusal,
+    unsupported_watcher,
     watcher_session_label_keys,
 )
 from omnigent.factory.beta.watcher_ownership import is_current_watcher, watcher_owned
@@ -874,6 +875,10 @@ def ensure_manager(
     changed = f"The {connection_label(provider)} changed; retry"
     operation = nullcontext(held) if held is not None else manager_operation(factory.beta, target)
     with operation as payload:
+        built = watcher_configuration(target, payload)
+        if built is None:
+            raise OmnigentError(unsupported_watcher(provider), code=ErrorCode.CONFLICT)
+        name, configuration = built
         cleanup_pending_manager(factory, target, payload, actor=project.user_id)
         previous_id: str | None = payload.get("manager_task_id")
         previous = tasks.get(previous_id) if previous_id else None
@@ -959,10 +964,6 @@ def ensure_manager(
             raise OmnigentError(changed + " repair", code=ErrorCode.CONFLICT)
         active_payload: dict[str, Any] = dict(payload, **reference, manager_creation_pending=True)
         active_payload[PENDING_MANAGER_RETIREMENT] = pending
-        built = watcher_configuration(target, payload)
-        if built is None:
-            raise OmnigentError(changed, code=ErrorCode.CONFLICT)
-        name, configuration = built
         prepared_session = None
         attached = False
         created = None

@@ -32,9 +32,10 @@ from omnigent.factory.beta.connection_rules import (
 from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
 from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE, BetaClaimTakenError
-from omnigent.factory.managed_tasks import PROVIDERS
+from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
@@ -1647,6 +1648,53 @@ async def test_a_rule_watchers_fire_is_judged_against_its_rule(
     delivered, run = await _fire(app, tasks.update(task.id, prompt=prompt))
     assert delivered == [] and (run.status, run.error) == ("skipped", reason)
     assert tasks.get(task.id).state == "paused"
+
+
+@pytest.mark.asyncio
+async def test_a_jira_rule_is_refused_at_start_repair_and_resume(make: Any) -> None:
+    """Start and Repair read the live check the fire reads, before writing anything, and
+    Resume leaves the watcher of a provider this server can't run paused."""
+    from omnigent.factory.beta.slack_manager import ensure_manager, set_desired_state
+
+    app, _client, project, _binding, task = await _manager(make)
+    factory, tasks = app.state.factory, app.state.scheduled_task_store
+    owner = factory.project(project).user_id
+    rule = ConnectionRule(
+        id=uuid.uuid4().hex,
+        project_id=project,
+        provider="jira",
+        provider_instance="example",
+        source_scope={PROVIDERS["jira"].source_name: "EXAMPLE"},
+        scope_key="example",
+        account_ref=ConnectionAccountRef("example", owner),
+        events=list(PROVIDERS["jira"].poll_instructions),
+        filters={},
+        desired_state="active",
+        revision=1,
+        created_by=owner,
+        created_at=1,
+        request_key=uuid.uuid4().hex,
+    )
+    assert ConnectionRuleStore(factory.beta).put(rule, expected_revision=None)
+    target = WatcherTarget(project, rule.id, "connection_rule", "jira")
+    header = {"source": "jira", "factoryTarget": {"projectId": project, "ruleId": rule.id}}
+    for start in ("first", "repair"):
+        if start == "repair":
+            prompt = f"<!-- omnigent-trigger v1 {json.dumps(header)} -->\nWatch"
+            task = tasks.update(task.id, prompt=prompt, state="paused")
+            changes = {"manager_task_id": task.id, "desired_state": "paused"}
+            assert factory.beta.update_claim_metadata(
+                project, "connection_rule", rule.id, changes, claim_kind=None
+            )
+        before = (factory.beta.get_doc(project, "connection_rule", rule.id), tasks.list())
+        with pytest.raises(OmnigentError) as refused:
+            ensure_manager(
+                factory, factory.project(project), target, "unused", placement=ManagerPlacement()
+            )
+        assert refused.value.message == "This server can't run this Jira watcher."
+        assert (factory.beta.get_doc(project, "connection_rule", rule.id), tasks.list()) == before
+    resumed = set_desired_state(factory, target, "active", actor=owner)
+    assert resumed["desired_state"] == "active" and tasks.get(task.id).state == "paused"
 
 
 @pytest.mark.asyncio
