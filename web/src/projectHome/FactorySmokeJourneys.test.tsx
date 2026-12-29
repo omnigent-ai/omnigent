@@ -58,6 +58,7 @@ import {
 } from "@/lib/projectLaunchPreferences";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
+import { runRateLimitRecoveries } from "@/lib/throttleWindow";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import {
   decodeTriggerPrompt,
@@ -75,7 +76,7 @@ import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryOptInField } from "./FactoryOptInField";
 import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
-import { FactoryProjectGate } from "./FactoryTicketBoard";
+import { FactoryProjectGate, FactoryTicketBoard } from "./FactoryTicketBoard";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import {
   ProjectHomeTitle,
@@ -231,7 +232,11 @@ function serve({
     claimedChannel: false,
     repairFails,
     ticket: newTicket(),
+    ticketRows: null as Ticket[] | null,
     ticketReadGate: null as Promise<void> | null,
+    ticketPageReply: null as
+      ((query: URLSearchParams, signal?: AbortSignal) => Response | Promise<Response>) | null,
+    readPageReply: null as ((query: URLSearchParams) => Promise<Response>) | null,
     signOffs: null as TicketSignOffs | null,
     stages: structuredClone(STAGES),
     roles: structuredClone(ROLES),
@@ -277,6 +282,7 @@ function serve({
       replay: string | null;
     }[],
     ticketQueries: [] as URLSearchParams[],
+    readQueries: [] as URLSearchParams[],
   };
   const settings = () => ({
     enabled: state.enabled,
@@ -444,6 +450,18 @@ function serve({
     // Turning Factory on starts the Lead; the fake answers with a new session.
     if (path === `${PROJECT}/identities/orchestrator/session` && method === "POST")
       return json({ identity_id: "orchestrator", session_id: "conv_lead", created: true });
+    if (path === `${PROJECT}/tickets/lanes`)
+      return json({
+        group: requestUrl.searchParams.get("group"),
+        lanes: [{ value: "" }],
+        has_more: false,
+        next_cursor: null,
+      });
+    if (path === `${PROJECT}/tickets/counts`)
+      return json({
+        group: requestUrl.searchParams.get("group"),
+        lanes: [{ value: "", stages: [{ id: "open", count: 1, more: false }] }],
+      });
     if (path === `${PROJECT}/tickets/summary`)
       return json({
         stages: state.stages.map((stage) => ({
@@ -454,13 +472,33 @@ function serve({
       });
     if (path === `${PROJECT}/tickets`) {
       state.ticketQueries.push(new URLSearchParams(requestUrl.search));
-      return json(
-        page(
+      if (state.ticketPageReply)
+        return state.ticketPageReply(
+          new URLSearchParams(requestUrl.search),
+          init?.signal ?? undefined,
+        );
+      if (requestUrl.searchParams.has("sort")) return json({ detail: "Use order, not sort" }, 422);
+      if (
+        requestUrl.searchParams.get("order") === "priority" &&
+        (!requestUrl.searchParams.has("stage_id") ||
+          ["owner", "kind", "needs", "completed_since"].some((name) =>
+            requestUrl.searchParams.has(name),
+          ))
+      )
+        return json({ detail: "Priority order requires an unfiltered stage" }, 400);
+      if (state.ticketRows !== null) return json(page(state.ticketRows));
+      return json({
+        ...page(
           requestUrl.searchParams.get("stage_id") === state.ticket.stage_id ? [state.ticket] : [],
         ),
-      );
+        ...(requestUrl.searchParams.has("kind")
+          ? { group: "kind", value: requestUrl.searchParams.get("kind") }
+          : {}),
+      });
     }
-    if (path === `${PROJECT}/read-state`)
+    if (path === `${PROJECT}/read-state`) {
+      state.readQueries.push(new URLSearchParams(requestUrl.search));
+      if (state.readPageReply) return state.readPageReply(new URLSearchParams(requestUrl.search));
       return json(
         page([
           {
@@ -471,6 +509,7 @@ function serve({
           },
         ]),
       );
+    }
     if (path === `${PROJECT}/tickets/search`)
       return json(
         page([
@@ -1770,6 +1809,649 @@ it.each([
     }
   },
 );
+
+function PriorityBoard({
+  filters = false,
+  search = "",
+  viewerId = filters ? OWNER : null,
+}: {
+  filters?: boolean;
+  search?: string;
+  viewerId?: string | null;
+}) {
+  return (
+    <FactoryTicketBoard
+      projectId={PROJECT_ID}
+      projectName="Payments"
+      stages={STAGES}
+      initialStageId="open"
+      canEdit
+      groupings={filters ? ["owner", "kind"] : []}
+      actionFiltersSupported={filters}
+      viewerId={viewerId}
+      groupingsReported
+      betaViews={null}
+      viewNavigation={null}
+      rulesOpen={false}
+      rulesView={null}
+      searchQuery={search}
+      selectedTicketId={null}
+      scrollPaused={false}
+    />
+  );
+}
+
+async function chooseTicketSort(name: "Priority" | "Default") {
+  fireEvent.pointerDown(screen.getByRole("button", { name: /^Sort/ }), {
+    button: 0,
+    ctrlKey: false,
+  });
+  const option = await screen.findByRole("menuitemradio", { name });
+  await waitFor(() => expect(option).not.toHaveAttribute("aria-disabled", "true"));
+  fireEvent.click(option);
+}
+
+interface ReplicaRead {
+  query: URLSearchParams;
+  legacy: boolean;
+  signal?: AbortSignal;
+  status: number;
+}
+
+function servePriorityReplicas(server: ReturnType<typeof serve>) {
+  const state = {
+    legacy: false,
+    rows: STAGES.flatMap((stage, stageIndex) =>
+      [0, 4, 3, 2, 1].map((priority, index) => ({
+        ...newTicket(),
+        id: (stageIndex * 10 + index + 1).toString(16).padStart(32, "0"),
+        stage_id: stage.id,
+        title: `${stage.name} ${["none", "low", "medium", "high", "urgent"][index]}`,
+        priority,
+        created_at: 1_700_000_010 - index,
+      })),
+    ),
+    readLegacy: false,
+    reads: [] as ReplicaRead[],
+    pickLegacy: null as ((query: URLSearchParams) => boolean) | null,
+    gate: null as ((read: ReplicaRead) => Promise<void>) | null,
+    failure: null as ((read: ReplicaRead) => Response | undefined) | null,
+  };
+  const reply = async (query: URLSearchParams, signal?: AbortSignal, markers = false) => {
+    const read: ReplicaRead = {
+      query,
+      signal,
+      legacy: markers ? state.readLegacy : (state.pickLegacy?.(query) ?? state.legacy),
+      status: 200,
+    };
+    if (!markers) state.reads.push(read);
+    const priority = !read.legacy && query.get("order") === "priority";
+    const after = query.get("after");
+    const parts = after?.split(":");
+    let response = markers ? undefined : state.failure?.(read);
+    if (
+      !response &&
+      parts &&
+      (priority ? parts.length !== 4 || parts[0] !== "p" : parts.length !== 2)
+    )
+      response = json({ error: { code: "invalid_input", message: "malformed cursor" } }, 400);
+    if (!response) {
+      const rank = (level: number) => level || 5;
+      const level = priority && parts ? Number(parts[1]) : 0;
+      const time = parts ? Number(parts[priority ? 2 : 0]) : 0;
+      const id = parts?.[priority ? 3 : 1];
+      const rows = state.rows
+        .filter((ticket) => ticket.stage_id === query.get("stage_id"))
+        .filter(
+          (ticket) =>
+            !parts ||
+            (priority && rank(ticket.priority) > rank(level)) ||
+            ((!priority || rank(ticket.priority) === rank(level)) &&
+              (ticket.created_at < time || (ticket.created_at === time && ticket.id < id!))),
+        )
+        .toSorted(
+          (a, b) =>
+            (priority ? rank(a.priority) - rank(b.priority) : 0) ||
+            b.created_at - a.created_at ||
+            b.id.localeCompare(a.id),
+        );
+      const data = rows.slice(0, 2);
+      const last = data.at(-1);
+      const cursor =
+        last && rows.length > 2
+          ? `${priority ? `p:${last.priority}:` : ""}${last.created_at}:${last.id}`
+          : null;
+      response = json(
+        page(
+          data.map((ticket) => (read.legacy ? { ...ticket, priority: undefined } : ticket)),
+          cursor,
+        ),
+      );
+    }
+    read.status = response.status;
+    if (!markers) await state.gate?.(read);
+    if (markers && response.ok) {
+      const listing = await response.json();
+      return json({
+        ...listing,
+        data: listing.data.map((ticket: Ticket) => ({
+          ticket_id: ticket.id,
+          last_position: ticket.last_position,
+          seen_position: null,
+          unread: ticket.id !== state.rows[1]?.id,
+        })),
+      });
+    }
+    return response;
+  };
+  server.ticketPageReply = (query, signal) => reply(query, signal);
+  server.readPageReply = (query) => reply(query, undefined, true);
+  return state;
+}
+
+async function waitForBoardReads(client: QueryClient) {
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+}
+
+function expectDefaultReset(server: ReturnType<typeof serve>, tickets: number, reads: number) {
+  const reset = server.ticketQueries.slice(tickets).filter((query) => !query.has("order"));
+  expect(reset.map((query) => [query.get("stage_id"), query.get("after")]).sort()).toEqual(
+    STAGES.map((stage) => [stage.id, null]).sort(),
+  );
+  expect(
+    server.readQueries
+      .slice(reads)
+      .filter((query) => !query.has("order"))
+      .map((query) => [query.get("stage_id"), query.get("after")])
+      .sort(),
+  ).toEqual(STAGES.map((stage) => [stage.id, null]).sort());
+  for (const stage of STAGES)
+    expect(
+      within(screen.getByRole("region", { name: stage.name }))
+        .getAllByTestId("factory-ticket-card")
+        .map((card) => card.getAttribute("aria-label")),
+    ).toEqual([`${stage.name} none`, `${stage.name} low`]);
+}
+
+describe("Board priority sorting", () => {
+  it("pages priority by creation time with unread markers for ranked and No priority cards, and restores Default", async () => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    replica.rows = [
+      ["None newest", 0, 90, 90],
+      ["Low", 4, 80, 80],
+      ["Medium", 3, 70, 70],
+      ["High", 2, 60, 60],
+      ["Urgent newest", 1, 50, 10],
+      ["Urgent older", 1, 40, 100],
+      ["None older", 0, 30, 30],
+    ].map(([title, priority, created, updated], index) => ({
+      ...newTicket(),
+      id: String(index + 1).padStart(32, "0"),
+      title: String(title),
+      priority: Number(priority),
+      created_at: Number(created),
+      updated_at: Number(updated),
+    }));
+    const view = mount(<PriorityBoard />);
+    await screen.findByRole("link", { name: "None newest" });
+    await waitForBoardReads(view.client);
+    expect(server.ticketQueries.every((query) => !query.has("order"))).toBe(true);
+    expect(server.readQueries.every((query) => !query.has("order"))).toBe(true);
+    await chooseTicketSort("Priority");
+    const lane = screen.getByRole("region", { name: "Open" });
+    await within(lane).findByRole("link", { name: "Urgent newest" });
+    for (const title of ["Medium", "None newest", "None older"]) {
+      fireEvent.click(within(lane).getByRole("button", { name: "Show more tickets" }));
+      // oxlint-disable-next-line no-await-in-loop
+      await within(lane).findByRole("link", { name: title });
+    }
+    expect(
+      within(lane)
+        .getAllByTestId("factory-ticket-card")
+        .map((card) => card.getAttribute("aria-label")),
+    ).toEqual([
+      "Urgent newest",
+      "Urgent older",
+      "High",
+      "Medium",
+      "Low",
+      "None newest",
+      "None older",
+    ]);
+    for (const name of ["Urgent newest", "None newest"])
+      expect(
+        within(within(lane).getByRole("link", { name }).parentElement!).getByText("Unread"),
+      ).toBeVisible();
+    expect(
+      within(within(lane).getByRole("link", { name: "Low" }).parentElement!).queryByText("Unread"),
+    ).toBeNull();
+    await waitForBoardReads(view.client);
+    const params = (queries: URLSearchParams[]) =>
+      queries
+        .filter((q) => q.get("stage_id") === "open")
+        .map((q) => [q.get("order"), q.get("after"), q.get("limit")]);
+    expect(params(server.readQueries)).toEqual(params(server.ticketQueries));
+    expect(params(server.ticketQueries).filter(([order]) => order === "priority")).toHaveLength(4);
+    const selected = [server.ticketQueries.length, server.readQueries.length];
+    await chooseTicketSort("Priority");
+    await waitForBoardReads(view.client);
+    expect([server.ticketQueries.length, server.readQueries.length]).toEqual(selected);
+    const reset = server.ticketQueries.length;
+    await chooseTicketSort("Default");
+    await within(lane).findByRole("link", { name: "None newest" });
+    await waitForBoardReads(view.client);
+    expect(server.ticketQueries.slice(reset).map((q) => [q.get("order"), q.get("after")])).toEqual(
+      STAGES.map(() => [null, null]),
+    );
+    expect(
+      within(lane)
+        .getAllByTestId("factory-ticket-card")
+        .map((card) => card.getAttribute("aria-label")),
+    ).toEqual(["None newest", "Low"]);
+  });
+
+  it("does not retry a non-retryable first Priority page", async () => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    const view = mount(<PriorityBoard />, "/projects/Payments", INFO, { retry: 3, retryDelay: 0 });
+    await waitForBoardReads(view.client);
+    replica.failure = (read) =>
+      read.query.get("order") === "priority" && read.query.get("stage_id") === "open"
+        ? json({ error: { code: "invalid_input", message: "malformed cursor" } }, 400)
+        : undefined;
+    await chooseTicketSort("Priority");
+    await waitForBoardReads(view.client);
+    expect(
+      replica.reads
+        .filter(
+          (read) => read.query.get("order") === "priority" && read.query.get("stage_id") === "open",
+        )
+        .map((read) => [read.query.get("after"), read.status]),
+    ).toEqual([[null, 400]]);
+    expect(
+      within(screen.getByRole("region", { name: "Open" })).getByRole("alert"),
+    ).toHaveTextContent("Couldn’t load these tickets.");
+    expect(screen.getByRole("button", { name: "Sort: Priority" })).toBeVisible();
+  });
+
+  it("moves an edited priority after refresh with exactly one PATCH", async () => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    Object.assign(server.ticket, { priority: 4, created_at: 100 });
+    replica.rows = [
+      { ...newTicket(), id: "1".repeat(32), title: "High ticket", priority: 2, created_at: 90 },
+      server.ticket as (typeof replica.rows)[number],
+    ];
+    const view = mount(
+      <>
+        <PriorityBoard />
+        <TicketView />
+      </>,
+    );
+    await screen.findByRole("combobox", { name: "Priority" });
+    await chooseTicketSort("Priority");
+    await waitForBoardReads(view.client);
+    const lane = screen.getByRole("region", { name: "Open" });
+    const titles = () =>
+      within(lane)
+        .getAllByTestId("factory-ticket-card")
+        .map((card) => card.getAttribute("aria-label"));
+    expect(titles()).toEqual(["High ticket", server.ticket.title]);
+    fireEvent.click(screen.getByRole("combobox", { name: "Priority" }));
+    fireEvent.click(await screen.findByRole("option", { name: /Urgent/ }));
+    await waitFor(() => expect(titles()).toEqual([server.ticket.title, "High ticket"]));
+    await waitForBoardReads(view.client);
+    expect(server.calls.filter((call) => call.method === "PATCH")).toEqual([
+      expect.objectContaining({ path: TICKET, body: { priority: 1 } }),
+    ]);
+  });
+
+  it("pauses Priority for search and resumes once with fresh first pages", async () => {
+    const server = serve();
+    servePriorityReplicas(server);
+    function SearchBoard() {
+      const [search, setSearch] = useState("");
+      return (
+        <>
+          <button type="button" onClick={() => setSearch((value) => (value ? "" : "redirect"))}>
+            Toggle search
+          </button>
+          <PriorityBoard search={search} />
+        </>
+      );
+    }
+    const view = mount(<SearchBoard />);
+    await chooseTicketSort("Priority");
+    await waitForBoardReads(view.client);
+    fireEvent.click(screen.getByRole("button", { name: "Toggle search" }));
+    await waitForBoardReads(view.client);
+    fireEvent.keyDown(screen.getByRole("button", { name: "Sort tickets" }), { key: "ArrowDown" });
+    expect(await screen.findByRole("menuitemradio", { name: "Priority" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByText("Clear search to sort by priority")).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    const resume = server.ticketQueries.length;
+    fireEvent.click(screen.getByRole("button", { name: "Toggle search" }));
+    await screen.findByRole("button", { name: "Sort: Priority" });
+    await waitForBoardReads(view.client);
+    expect(
+      server.ticketQueries
+        .slice(resume)
+        .map((q) => [q.get("stage_id"), q.get("order"), q.get("after")])
+        .sort(),
+    ).toEqual(STAGES.map((stage) => [stage.id, "priority", null]).sort());
+  });
+
+  it("matches legacy markers by ticket ID without retries and coalesces ticket cursor failures", async () => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    replica.readLegacy = true;
+    const view = mount(<PriorityBoard />, "/projects/Payments", INFO, { retry: 3, retryDelay: 0 });
+    await chooseTicketSort("Priority");
+    await waitForBoardReads(view.client);
+    const lane = screen.getByRole("region", { name: "Open" });
+    // The old server returned unread for "none", not the first visible "urgent" card.
+    expect(
+      within(within(lane).getByRole("link", { name: "Open urgent" }).parentElement!).queryByText(
+        "Unread",
+      ),
+    ).toBeNull();
+    const before = server.readQueries.length;
+    fireEvent.click(within(lane).getByRole("button", { name: "Show more tickets" }));
+    await within(lane).findByRole("link", { name: "Open medium" });
+    await waitForBoardReads(view.client);
+    expect(server.readQueries.slice(before)).toHaveLength(1);
+    expect(server.readQueries.at(-1)!.get("order")).toBe("priority");
+    expect(server.readQueries.at(-1)!.get("after")).toMatch(/^p:/);
+    const settled = server.readQueries.length;
+    await act(async () => {
+      await runRateLimitRecoveries();
+      await runRateLimitRecoveries();
+    });
+    expect(server.readQueries).toHaveLength(settled);
+    expect(screen.getByRole("button", { name: "Sort: Priority" })).toBeVisible();
+    replica.readLegacy = false;
+    await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
+    await waitForBoardReads(view.client);
+    expect(
+      within(within(lane).getByRole("link", { name: "Open urgent" }).parentElement!).getByText(
+        "Unread",
+      ),
+    ).toBeVisible();
+    replica.legacy = true;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    replica.gate = async (read) => {
+      if (read.query.get("order") === "priority" && read.query.has("after")) await held;
+    };
+    const tickets = server.ticketQueries.length;
+    const reads = server.readQueries.length;
+    for (const stage of STAGES)
+      fireEvent.click(
+        within(screen.getByRole("region", { name: stage.name })).getByRole("button", {
+          name: "Show more tickets",
+        }),
+      );
+    await waitFor(() =>
+      expect(replica.reads.filter((read) => read.status === 400)).toHaveLength(STAGES.length),
+    );
+    release();
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    expectDefaultReset(server, tickets, reads);
+    expect(server.ticketQueries.slice(tickets)).toHaveLength(STAGES.length * 2);
+    expect(replica.reads.filter((read) => read.status === 400)).toHaveLength(STAGES.length);
+    const later = server.ticketQueries.length;
+    const laterReads = server.readQueries.length;
+    await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
+    await waitForBoardReads(view.client);
+    expectDefaultReset(server, later, laterReads);
+    expect(server.ticketQueries.slice(later)).toHaveLength(STAGES.length);
+  });
+
+  it.each([
+    ["Yours", false],
+    ["Needs you", false],
+    ["Needs input", true],
+  ] as const)(
+    "suspends Priority for %s and resumes with fresh cursors when filters clear (empty: %s)",
+    async (filter, empty) => {
+      const server = serve();
+      server.ticket.priority = 2;
+      const view = mount(<PriorityBoard filters />, "/projects/Payments");
+      await screen.findByRole("button", { name: "Sort tickets" });
+      await chooseTicketSort("Priority");
+      await screen.findByRole("button", { name: "Sort: Priority" });
+      if (empty) server.ticketRows = [];
+      fireEvent.keyDown(screen.getByRole("button", { name: "Filter tickets" }), {
+        key: "ArrowDown",
+      });
+      if (filter === "Yours") {
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Owner" }));
+        fireEvent.click(
+          await screen.findByRole("menuitemcheckbox", {
+            name: "Yours",
+          }),
+        );
+      }
+      if (filter.startsWith("Needs")) {
+        fireEvent.click(await screen.findByRole("menuitem", { name: /Ticket action/ }));
+        fireEvent.click(
+          await screen.findByRole("menuitemcheckbox", {
+            name: filter,
+          }),
+        );
+      }
+      fireEvent.keyDown(screen.getAllByRole("menu")[0], { key: "Escape" });
+      await waitFor(() => expect(view.client.isFetching()).toBe(0));
+      if (empty) expect(screen.queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
+      else
+        expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toBeVisible();
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Sort tickets" }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      expect(await screen.findByRole("menuitemradio", { name: "Priority" })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(
+        screen.getByText("Clear the Owner and Needs filters to sort by priority"),
+      ).toBeVisible();
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      const filtered = server.ticketQueries.filter(
+        (query) => query.has("owner") || query.has("needs"),
+      );
+      expect(filtered.length).toBeGreaterThan(0);
+      expect(filtered.every((query) => !query.has("order"))).toBe(true);
+      if (empty) server.ticketRows = null;
+      const resume = server.ticketQueries.length;
+      await userEvent.click(screen.getByRole("button", { name: /Filter tickets/ }));
+      await userEvent.click(await screen.findByRole("menuitem", { name: "Clear filters" }));
+      await screen.findByRole("button", { name: "Sort: Priority" });
+      await waitFor(() => expect(view.client.isFetching()).toBe(0));
+      expect(server.ticketQueries.slice(resume)).toHaveLength(STAGES.length);
+      for (const stage of STAGES) {
+        const last = server.ticketQueries
+          .filter((query) => query.get("stage_id") === stage.id)
+          .at(-1)!;
+        expect([
+          last.get("order"),
+          last.get("after"),
+          last.has("owner"),
+          last.has("needs"),
+        ]).toEqual(["priority", null, false, false]);
+      }
+    },
+  );
+
+  it.each(["Owner", "Kind"] as const)("keeps grouped %s cells on default order", async (group) => {
+    const server = serve();
+    server.ticket.priority = 1;
+    const view = mount(<PriorityBoard filters />, "/projects/Payments");
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await chooseTicketSort("Priority");
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: group }));
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    fireEvent.pointerDown(await screen.findByRole("button", { name: "Sort tickets" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    expect(await screen.findByRole("menuitemradio", { name: "Priority" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByText("Clear grouping to sort by priority")).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    const grouped = server.ticketQueries.filter((query) => query.has(group.toLowerCase()));
+    expect(grouped.length).toBeGreaterThan(0);
+    expect(grouped.every((query) => !query.has("order"))).toBe(true);
+    const resume = server.ticketQueries.length;
+    fireEvent.pointerDown(screen.getByRole("button", { name: new RegExp(`Group: ${group}`) }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "None" }));
+    await screen.findByRole("button", { name: "Sort: Priority" });
+    await waitForBoardReads(view.client);
+    expect(
+      server.ticketQueries
+        .slice(resume)
+        .map((query) => [query.get("stage_id"), query.get("order"), query.get("after")])
+        .sort(),
+    ).toEqual(STAGES.map((stage) => [stage.id, "priority", null]).sort());
+  });
+
+  it("keeps Default after clearing grouping when chosen while Priority is paused", async () => {
+    const server = serve();
+    servePriorityReplicas(server);
+    const view = mount(<PriorityBoard filters />, "/projects/Payments");
+    await screen.findByRole("link", { name: "Open none" });
+    await chooseTicketSort("Priority");
+    await screen.findByRole("link", { name: "Open urgent" });
+    await waitForBoardReads(view.client);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "Owner" }));
+    fireEvent.pointerDown(await screen.findByRole("button", { name: "Sort tickets" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    expect(await screen.findByRole("menuitemradio", { name: "Default" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Default" }));
+    await waitForBoardReads(view.client);
+    const reset = [server.ticketQueries.length, server.readQueries.length];
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Group: Owner" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "None" }));
+    await screen.findByRole("link", { name: "Open none" });
+    await waitForBoardReads(view.client);
+    expect(screen.getByRole("button", { name: "Sort tickets" })).toBeVisible();
+    expect(
+      [...server.ticketQueries.slice(reset[0]), ...server.readQueries.slice(reset[1])].every(
+        (query) => !query.has("order"),
+      ),
+    ).toBe(true);
+    for (const stage of STAGES)
+      expect(
+        within(screen.getByRole("region", { name: stage.name }))
+          .getAllByTestId("factory-ticket-card")
+          .map((card) => card.getAttribute("aria-label")),
+      ).toEqual([`${stage.name} none`, `${stage.name} low`]);
+  });
+
+  it("cancels and removes Priority queries before Default reads and ignores late replies after a new attempt", async () => {
+    const server = serve();
+    const replica = servePriorityReplicas(server);
+    const view = mount(<PriorityBoard />);
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    let holdNext = true;
+    let heldRead: ReplicaRead | undefined;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const cachedPriorityAtReset: number[] = [];
+    let resetting = false;
+    replica.pickLegacy = (query) =>
+      replica.legacy ||
+      (holdNext && query.get("stage_id") === "done" && query.get("order") === "priority");
+    replica.gate = async (read) => {
+      if (
+        read.legacy &&
+        holdNext &&
+        read.query.get("stage_id") === "done" &&
+        read.query.get("order") === "priority"
+      ) {
+        holdNext = false;
+        heldRead = read;
+        await held;
+      } else if (resetting && !read.query.has("order")) {
+        cachedPriorityAtReset.push(
+          view.client
+            .getQueryCache()
+            .findAll()
+            .filter((query) => query.queryKey.at(-2) === "priority").length,
+        );
+      }
+    };
+    await chooseTicketSort("Priority");
+    await screen.findByRole("link", { name: "Open urgent" });
+    await waitFor(() => expect(heldRead).toBeDefined());
+    replica.legacy = true;
+    resetting = true;
+    const tickets = server.ticketQueries.length;
+    const reads = server.readQueries.length;
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Open" })).getByRole("button", {
+        name: "Show more tickets",
+      }),
+    );
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await waitForBoardReads(view.client);
+    expect(heldRead!.signal?.aborted).toBe(true);
+    expect(cachedPriorityAtReset).toEqual(Array(STAGES.length).fill(0));
+    expectDefaultReset(server, tickets, reads);
+    resetting = false;
+    replica.legacy = false;
+    await chooseTicketSort("Priority");
+    await waitForBoardReads(view.client);
+    const beforeLateReply = server.ticketQueries.length;
+    const beforeLateReads = server.readQueries.length;
+    await act(async () => {
+      release();
+      await held;
+    });
+    await waitForBoardReads(view.client);
+    expect(screen.getByRole("button", { name: "Sort: Priority" })).toBeVisible();
+    expect(server.ticketQueries).toHaveLength(beforeLateReply);
+    expect(server.readQueries).toHaveLength(beforeLateReads);
+    for (const stage of STAGES)
+      expect(
+        within(screen.getByRole("region", { name: stage.name }))
+          .getAllByTestId("factory-ticket-card")
+          .map((card) => card.getAttribute("aria-label")),
+      ).toEqual([`${stage.name} urgent`, `${stage.name} high`]);
+  });
+});
 
 describe("Ticket priority", () => {
   it.each([
