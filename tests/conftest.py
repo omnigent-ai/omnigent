@@ -46,6 +46,10 @@ for _test_env_name in tuple(os.environ):
     if _test_env_name.startswith("OMNIGENT_DEBUG_LOG_"):
         os.environ.pop(_test_env_name)
 
+# A developer's exported OMNIGENT_SERVER overrides the configured server for
+# every command, so tests and their subprocesses must not inherit it.
+os.environ.pop("OMNIGENT_SERVER", None)
+
 # Skip the synchronous api.litellm.ai/model_catalog HTTP fallback during
 # tests. Hardened CI runners can't reach the public internet, so every
 # workflow startup that misses litellm's local registry would otherwise
