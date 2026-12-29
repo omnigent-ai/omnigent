@@ -3059,8 +3059,8 @@ def _clone_claude_transcript(
         return None
     if not _CLAUDE_SESSION_ID_RE.fullmatch(source_external_session_id):
         return None
-    # Scoped to the verified source workspace only: an unscoped lookup would
-    # scan every project dir and could copy another user's transcript.
+    # Scoped to the verified source workspace: look up the transcript only in
+    # this session's project dir.
     source = _claude_project_dir_for_cwd(source_workspace) / f"{source_external_session_id}.jsonl"
     if not source.is_file():
         source = None
