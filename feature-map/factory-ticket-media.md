@@ -81,7 +81,8 @@ newest first within each level. Clear Owner and Needs filters and grouping to
 use Priority; the menu explains when it is unavailable. Default restores the existing order.
 Sort appears once a loaded ticket has shown priority support. When filters match
 no tickets, Sort relies on support already seen from an unfiltered load; an
-initially empty board cannot discover support. Search keeps its existing ordering. Changing sorts
+initially empty board cannot discover support. Once seen, support stays available
+for the same server, project and viewer even if a later response omits priority. Search keeps its existing ordering. Changing sorts
 shows the usual lane loading state and starts a fresh first page.
 
 ### Completed-ticket final update
@@ -169,7 +170,8 @@ on a priority-capable server, choose each level and clear it with 0. Verify the
 current level with a screen reader, then switch Sort between Priority and Default
 on the plain board. Verify that Owner and Needs filters and Owner or Kind grouping
 disable Priority with a reason, and that clearing them restores it. Readers cannot edit; old
-servers show neither the ticket priority chip nor Priority sorting.
+servers show no ticket priority chip. An older server's first load offers no
+Priority sorting; observed support stays latched until the server, project or viewer changes.
 
 For `completed-result`, use a disposable ticket in a project with an active stage
 and at least two end stages so one can be reclassified without removing the last:

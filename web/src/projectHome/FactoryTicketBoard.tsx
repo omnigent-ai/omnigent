@@ -1883,14 +1883,12 @@ export function FactoryTicketBoard({
   const loadedPrioritySupport = loadedPages.tickets.length
     ? loadedPages.tickets.some((ticket) => ticket.priority !== undefined)
     : undefined;
-  // Empty filtered lanes cannot tell whether the server supports priority.
+  // Replicas can disagree during rollout, so observed support stays latched for this scope.
   const prioritySupported =
-    loadedPrioritySupport ?? (prioritySupport.scope === sortScope && prioritySupport.value);
-  if (
-    loadedPrioritySupport !== undefined &&
-    (prioritySupport.scope !== sortScope || prioritySupport.value !== loadedPrioritySupport)
-  ) {
-    setPrioritySupport({ scope: sortScope, value: loadedPrioritySupport });
+    (prioritySupport.scope === sortScope && prioritySupport.value) ||
+    loadedPrioritySupport === true;
+  if (prioritySupport.scope !== sortScope || (prioritySupported && !prioritySupport.value)) {
+    setPrioritySupport({ scope: sortScope, value: prioritySupported });
   }
   const [chosenSort, setChosenSort] = useState<{ scope: string; value?: TicketSort }>({
     scope: sortScope,

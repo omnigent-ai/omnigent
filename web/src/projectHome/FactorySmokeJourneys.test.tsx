@@ -1810,7 +1810,13 @@ it.each([
   },
 );
 
-function PriorityBoard({ filters = false }: { filters?: boolean }) {
+function PriorityBoard({
+  filters = false,
+  viewerId = filters ? OWNER : null,
+}: {
+  filters?: boolean;
+  viewerId?: string | null;
+}) {
   return (
     <FactoryTicketBoard
       projectId={PROJECT_ID}
@@ -1820,7 +1826,7 @@ function PriorityBoard({ filters = false }: { filters?: boolean }) {
       canEdit
       groupings={filters ? ["owner", "kind"] : []}
       actionFiltersSupported={filters}
-      viewerId={filters ? OWNER : null}
+      viewerId={viewerId}
       groupingsReported
       betaViews={null}
       viewNavigation={null}
@@ -2126,42 +2132,80 @@ describe("Board priority sorting", () => {
     },
   );
 
-  it("falls back without changing the stored choice and resumes Priority when loaded support returns", async () => {
+  it("latches priority support when a refetch omits the field without extra first-page reads", async () => {
     const server = serve();
-    server.ticket.priority = 0;
+    server.ticketRows = STAGES.flatMap((stage) =>
+      [0, 1, 2, 3, 4].map((priority, index) => ({
+        ...newTicket(),
+        id: `${stage.id}-${index}`,
+        stage_id: stage.id,
+        title: `${stage.name} ticket ${index}`,
+        priority,
+        updated_at: 5 - index,
+      })),
+    );
     const view = mount(<PriorityBoard />);
     await screen.findByRole("button", { name: "Sort tickets" });
     await chooseTicketSort("Priority");
-    await waitFor(() =>
-      expect(
-        server.ticketQueries
-          .filter((query) => query.get("stage_id") === "open")
-          .at(-1)
-          ?.get("order"),
-      ).toBe("priority"),
-    );
-    server.ticket.priority = undefined;
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    for (const stage of STAGES)
+      fireEvent.click(
+        within(screen.getByRole("region", { name: stage.name })).getByRole("button", {
+          name: "Show more tickets",
+        }),
+      );
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    server.ticketRows = server.ticketRows.map((ticket) => ({ ...ticket, priority: undefined }));
+    const before = server.ticketQueries.length;
     await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: /^Sort/ })).toBeNull());
-    await waitFor(() =>
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(screen.getByRole("button", { name: "Sort: Priority" })).toBeVisible();
+    const refetch = server.ticketQueries.slice(before);
+    for (const stage of STAGES) {
       expect(
-        server.ticketQueries
-          .filter((query) => query.get("stage_id") === "open")
-          .at(-1)
-          ?.has("order"),
-      ).toBe(false),
-    );
+        refetch
+          .filter((query) => query.get("stage_id") === stage.id)
+          .map((query) => [query.get("order"), query.get("after")]),
+      ).toEqual([
+        ["priority", null],
+        ["priority", "priority:2:5"],
+      ]);
+    }
+    expect(refetch.filter((query) => !query.has("after"))).toHaveLength(STAGES.length);
+  });
+
+  it("starts priority support unknown for each new viewer scope, including a return", async () => {
+    const server = serve();
     server.ticket.priority = 0;
-    await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
-    await screen.findByRole("button", { name: "Sort: Priority" });
-    await waitFor(() =>
-      expect(
-        server.ticketQueries
-          .filter((query) => query.get("stage_id") === "open")
-          .at(-1)
-          ?.get("order"),
-      ).toBe("priority"),
-    );
+    function ViewerBoard() {
+      const [viewer, setViewer] = useState("first@example.com");
+      return (
+        <>
+          <button
+            onClick={() =>
+              setViewer((current) =>
+                current === "first@example.com" ? "second@example.com" : "first@example.com",
+              )
+            }
+          >
+            Change viewer
+          </button>
+          <PriorityBoard viewerId={viewer} />
+        </>
+      );
+    }
+    const view = mount(<ViewerBoard />);
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await chooseTicketSort("Priority");
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    server.ticket.priority = undefined;
+    async function changeViewer() {
+      fireEvent.click(screen.getByRole("button", { name: "Change viewer" }));
+      await waitFor(() => expect(view.client.isFetching()).toBe(0));
+      expect(screen.queryByRole("button", { name: /^Sort/ })).toBeNull();
+    }
+    await changeViewer();
+    await changeViewer();
   });
 });
 
