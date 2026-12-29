@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -40,7 +42,10 @@ from omnigent.harnesses.opencode_native.bridge import (
     xdg_data_home_for_bridge_dir,
     xdg_state_home_for_bridge_dir,
 )
+from omnigent.harnesses.opencode_native.client import OpenCodeClientError
+from omnigent.onboarding.opencode_auth import OpenCodeApiKey
 from tests._helpers.native_bridge import write_dead_owner_marker
+from tests.opencode_v2_fixtures import write_credential_db
 
 
 @pytest.fixture
@@ -364,49 +369,15 @@ def test_seed_opencode_auth_copies_user_auth(
     assert bridge.seeded_provider_ids(bridge_dir) == frozenset({"anthropic"})
 
 
-def test_seed_opencode_auth_merges_v2_db_credentials(
+def test_seed_opencode_auth_merges_real_v2_db(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """v2-only logins live in SQLite; they are written in legacy shape so the
-    per-session DB's one-time import picks them up."""
+    """A stored key replaces a stale legacy key and preserves other providers."""
     share = _user_share(monkeypatch, tmp_path)
     (share / "opencode" / "auth.json").write_text(
         '{"anthropic": {"type": "api", "key": "stale"}, "groq": {"type": "api", "key": "g"}}'
     )
-    monkeypatch.setattr(
-        "omnigent.onboarding.opencode_auth.stored_v2_credentials",
-        lambda db_path=None: {"anthropic": {"type": "api", "key": "fresh"}},
-    )
-    bridge_dir = bridge.prepare_bridge_dir("conv_merge")
-    dest = bridge.seed_opencode_auth(bridge_dir)
-    assert dest is not None
-    assert json.loads(dest.read_text()) == {
-        "anthropic": {"type": "api", "key": "fresh"},
-        "groq": {"type": "api", "key": "g"},
-    }
-
-
-def test_seed_opencode_auth_merges_real_v2_db(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A real v2 SQLite ``credential`` row (no mocking) merges into the seeded file."""
-    import sqlite3
-
-    share = _user_share(monkeypatch, tmp_path)
-    (share / "opencode" / "auth.json").write_text('{"groq": {"type": "api", "key": "g"}}')
-    db_path = share / "opencode" / "opencode.db"
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        "CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL,"
-        " value TEXT NOT NULL, connector_id TEXT, method_id TEXT, active INTEGER,"
-        " time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
-    )
-    conn.execute(
-        "INSERT INTO credential VALUES ('cred_0', 'anthropic', 'x', ?, NULL, NULL, 1, 0, 1)",
-        (json.dumps({"type": "key", "key": "fresh"}),),
-    )
-    conn.commit()
-    conn.close()
+    write_credential_db(share / "opencode", [("anthropic", {"type": "key", "key": "fresh"}, 1, 1)])
 
     bridge_dir = bridge.prepare_bridge_dir("conv_real_db")
     dest = bridge.seed_opencode_auth(bridge_dir)
@@ -651,6 +622,130 @@ async def test_connect_env_provider_keys_never_posts_aws_chain_vars() -> None:
     )
     assert connected == []
     assert client.calls == []
+
+
+class _IntegrationClient:
+    """Record integration requests and apply errors supplied by each test."""
+
+    def __init__(
+        self,
+        *,
+        present: list[str],
+        env_only: list[str] | None = None,
+        list_error: Exception | None = None,
+    ) -> None:
+        """Set the initial provider connections and optional list error."""
+        self.present = present
+        self.env_only = env_only or []
+        self.connected: list[tuple[str, str, str | None, dict[str, object] | None]] = []
+        self.errors_by_key: dict[str, Exception] = {}
+        self._list_error = list_error
+
+    async def list_integrations(self) -> list[dict[str, object]]:
+        """Return the configured integrations or raise the supplied list error."""
+        if self._list_error is not None:
+            raise self._list_error
+        rows: list[dict[str, object]] = [
+            {
+                "id": name,
+                "connections": [{"type": "credential", "id": f"cred_{name}", "label": "API key"}],
+            }
+            for name in self.present
+        ]
+        rows += [
+            {"id": name, "connections": [{"type": "env", "name": f"{name.upper()}_API_KEY"}]}
+            for name in self.env_only
+        ]
+        rows.append({"id": "mistral", "connections": []})
+        return rows
+
+    async def connect_provider_key(
+        self,
+        provider_id: str,
+        api_key: str,
+        *,
+        label: str | None = None,
+        answer: Mapping[str, object] | None = None,
+    ) -> bool:
+        """Record the attempted connection before reporting any key error."""
+        self.connected.append(
+            (provider_id, api_key, label, None if answer is None else dict(answer))
+        )
+        if api_key in self.errors_by_key:
+            raise self.errors_by_key[api_key]
+        return True
+
+
+async def test_restore_user_api_keys_connects_only_missing_and_survives_failures() -> None:
+    """Only stored credentials block restoration, even with no user keys."""
+    client = _IntegrationClient(present=["anthropic"], env_only=["openai"])
+    client.errors_by_key["g"] = RuntimeError("connection failed")
+    assert await bridge.restore_user_api_keys(client, api_keys={}) == frozenset({"anthropic"})
+    assert client.connected == []
+
+    api_keys = {
+        "anthropic": OpenCodeApiKey("API key", "a"),
+        "groq": OpenCodeApiKey("API key", "g"),
+        "openai": OpenCodeApiKey("API key", "o"),
+        "azure": OpenCodeApiKey("Work", "k", {"resourceName": "res"}),
+    }
+    held = await bridge.restore_user_api_keys(client, api_keys=api_keys)
+    # anthropic already had a credential; groq failed, so the session lacks it.
+    assert held == frozenset({"anthropic", "openai", "azure"})
+    assert client.connected == [
+        ("groq", "g", "API key", None),
+        ("openai", "o", "API key", None),
+        ("azure", "k", "Work", {"resourceName": "res"}),
+    ]
+
+    # Without the list, posting a key could duplicate an existing credential.
+    unavailable = _IntegrationClient(
+        present=[], list_error=OpenCodeClientError("not found", status_code=404)
+    )
+    assert await bridge.restore_user_api_keys(unavailable, api_keys=api_keys) is None
+    assert unavailable.connected == []
+
+
+async def test_restore_user_api_keys_failure_log_omits_the_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Neither the saved key nor its environment fallback can appear in logs."""
+    client = _IntegrationClient(present=[])
+    saved, fallback = "saved-value", "fallback-value"
+    client.errors_by_key[saved] = OpenCodeClientError(f"rejected {saved}", status_code=400)
+    client.errors_by_key[fallback] = OpenCodeClientError(f"rejected {fallback}", status_code=403)
+    with caplog.at_level(logging.DEBUG, logger=bridge.__name__):
+        held = await bridge.restore_user_api_keys(
+            client, api_keys={"openai": OpenCodeApiKey("API key", saved)}
+        )
+        assert held == frozenset()
+        connected = await bridge.connect_env_provider_keys(
+            client, stored=held, environ={"OPENAI_API_KEY": fallback}
+        )
+    assert connected == []
+    assert saved not in caplog.text
+    assert fallback not in caplog.text
+    assert "credential restore failed for openai (status 400)" in caplog.text
+    assert "env key connect failed for openai (status 403)" in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+async def test_restore_user_api_keys_never_posts_oauth_logins(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A copied rotating refresh token would invalidate the user's own login."""
+    share = _user_share(monkeypatch, tmp_path)
+    (share / "opencode" / "auth.json").write_text(
+        json.dumps(
+            {
+                "groq": {"type": "api", "key": "g"},
+                "openai": {"type": "oauth", "refresh": "r", "access": "a", "expires": 1},
+            }
+        )
+    )
+    client = _IntegrationClient(present=[])
+    assert await bridge.restore_user_api_keys(client) == frozenset({"groq"})
+    assert client.connected == [("groq", "g", "API key", None)]
 
 
 def _make_opencode_db(path: Path, *, claimed: bool) -> None:

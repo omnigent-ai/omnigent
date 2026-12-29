@@ -82,24 +82,27 @@ stores into ``create_app``):
            image: docker.io/me/omnigent-host:latest    # shared; default: official
            env: [OPENAI_API_KEY, GIT_TOKEN]            # shared; SERVER env var NAMES
            disk_size_gb: 100                           # shared; default: SDK default
+           cpus: 2                                     # shared; default: 2
+           memory_mib: 4096                            # shared; default: 4096
            # exactly one mode (mutually exclusive):
            cloud: {endpoint: https://boxlite.example.com:8100}  # CLOUD; key: BOXLITE_API_KEY env
            # local: {home_dir: /data/boxlite, registry: {...}}  # LOCAL (default if omitted)
          daytona:                 # optional block (provider: daytona)
-           # snapshot: host-release  # supplies the image, cpu, memory, and disk
+           # snapshot: omnigent-host  # a registered Daytona image name instead of image
            image: docker.io/me/omnigent-host:latest  # default: official image
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES whose
                                              # values are injected as
                                              # sandbox env
-           cpu: 4                 # optional; default: 2
+           cpu: 4                 # optional; CPU cores, default: 2
            memory: 8              # optional; GiB, default: 4
            disk: 20               # optional; GiB, default: Daytona's
-           auto_stop_minutes: 60  # optional; idle minutes before Daytona
-                                  # stops a sandbox (default: never)
+           auto_stop_minutes: 60  # optional; minutes without a keepalive
+                                  # before Daytona stops a sandbox
+                                  # (default: 24 hours)
            auto_delete_interval: 60  # optional; minutes a STOPPED sandbox
                                      # lingers before Daytona deletes it
                                      # (default: never)
-           secrets: {ENV_VAR_NAME: daytona-secret-name}  # optional; pre-created Daytona secret
+           secrets: {MY_API_KEY: MY_API_KEY}  # optional; pre-created project secret
          blaxel:                  # optional block (provider: blaxel)
            image: blaxel/omnigent-host:TAG  # optional fixed tag override
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES
@@ -157,8 +160,9 @@ stores into ``create_app``):
    Provider credentials are NOT in this file
    (12-factor): the Modal launcher reads ``MODAL_TOKEN_ID`` /
    ``MODAL_TOKEN_SECRET`` (or ``~/.modal.toml``) and the Daytona
-   launcher reads ``DAYTONA_API_KEY`` (plus optional
-   ``DAYTONA_TARGET`` / ``DAYTONA_OUTBOUND_PROXY_URL``), and the Islo launcher
+   launcher reads ``DAYTONA_API_KEY`` (plus optional ``DAYTONA_TARGET`` /
+   ``DAYTONA_OUTBOUND_PROXY_URL`` / ``DAYTONA_OUTBOUND_PROXY_CREDENTIALS_SECRET``),
+   and the Islo launcher
    reads ``ISLO_API_KEY`` (plus optional ``ISLO_BASE_URL``) from the
    server process environment. Gensee reads the environment variable named by
    ``sandbox.gensee.api_token_env`` (``GENSEE_CONTROLLER_API_TOKEN`` by
@@ -224,9 +228,10 @@ from fastapi import HTTPException
 
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.utils import builtin_agent_id, now_epoch
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined, to_thread_joined
 from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     SandboxCapabilityError,
@@ -337,8 +342,9 @@ _ONLINE_POLL_MAX_INTERVAL_S = 5.0
 # Modal's 24h sandbox cap plus an hour of slack.
 MODAL_MANAGED_TOKEN_TTL_S = 25 * 3600
 
-# Daytona has no platform lifetime cap. Seven days bounds disconnected
-# credentials while authenticated heartbeats keep active sandboxes usable.
+# Keepalives push a Daytona sandbox's lifetime timer back indefinitely. Seven days
+# bounds disconnected credentials while authenticated heartbeats keep active
+# sandboxes usable.
 DAYTONA_MANAGED_TOKEN_TTL_S = 7 * 24 * 3600
 
 # The blaxel launch-token TTL is NOT a constant: Blaxel reaps a sandbox at its
@@ -495,6 +501,32 @@ def host_slice_key_enabled(labels: Mapping[str, str], host_id: str) -> bool:
     :returns: ``True`` when the create requested *host_id*.
     """
     return labels.get(REQUESTED_HOST_ID_LABEL_KEY) == host_id
+
+
+def sandbox_route_host_id(
+    labels: Mapping[str, str], host_id: str, host: Host | None, *, sharded: bool
+) -> str | None:
+    """
+    The host id a scheduled run for a session on *host_id* is claimed under.
+
+    On a host-sharded deployment, a managed sandbox that doesn't route by its own id
+    connects to the workspace's default route, so its runs are claimed there: ``None``.
+    Otherwise the host id.
+
+    :param labels: The session's labels.
+    :param host_id: The session's host.
+    :param host: That host's row, or ``None`` when it is gone.
+    :param sharded: Whether the deployment shards host traffic by host id.
+    :returns: The route's host id, or ``None`` for the workspace's default route.
+    """
+    if (
+        sharded
+        and host is not None
+        and host.sandbox_provider is not None
+        and not host_slice_key_enabled(labels, host_id)
+    ):
+        return None
+    return host_id
 
 
 def _with_host_slice_key(
@@ -1120,7 +1152,6 @@ class ManagedSandboxDeployment:
         dataclass_field(default_factory=dict)
     )
     shutdown_drain_s: float = 0.0
-    daytona_snapshot_reactivation: Callable[[], bool] | None = None
     factory_allowed_providers: tuple[str, ...] | None = None
     factory_project_enabled: Callable[[str | None], bool] | None = None
 
@@ -2169,17 +2200,13 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                 },
                 "sandbox.daytona",
             )
-            if snapshot is not None:
-                for field in ("image", "cpu", "memory", "disk"):
-                    if section.get(field) is not None:
-                        raise ValueError(
-                            f"sandbox.daytona.snapshot conflicts with sandbox.daytona.{field}"
-                        )
+            if snapshot is not None and section.get("image") is not None:
+                raise ValueError("sandbox.daytona.snapshot conflicts with sandbox.daytona.image")
         auto_stop_minutes = _parse_provider_nonnegative_int(raw, "daytona", "auto_stop_minutes")
         min_auto_stop_minutes = minimum_auto_stop_minutes()
         if auto_stop_minutes and auto_stop_minutes < min_auto_stop_minutes:
             raise ValueError(
-                "server config 'sandbox.daytona.auto_stop_minutes' must be 0 (disabled) or at "
+                "server config 'sandbox.daytona.auto_stop_minutes' must be 0 (the default) or at "
                 f"least {min_auto_stop_minutes} (twice the keepalive interval), "
                 f"got {auto_stop_minutes}"
             )
@@ -2224,7 +2251,9 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
     elif provider == "boxlite":
         section = _boxlite_section(raw)
         _reject_unknown_keys(
-            section, {"image", "env", "local", "cloud", "disk_size_gb"}, "sandbox.boxlite"
+            section,
+            {"image", "env", "local", "cloud", "disk_size_gb", "cpus", "memory_mib"},
+            "sandbox.boxlite",
         )
         endpoint, home_dir, registry = _parse_boxlite_mode(section)
         launcher_factory = _boxlite_launcher_factory(
@@ -2234,6 +2263,8 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
             home_dir,
             registry,
             _parse_provider_positive_int(raw, "boxlite", "disk_size_gb"),
+            _parse_provider_positive_int(raw, "boxlite", "cpus"),
+            _parse_provider_positive_int(raw, "boxlite", "memory_mib"),
         )
         token_ttl_s = BOXLITE_MANAGED_TOKEN_TTL_S
     elif provider == "cwsandbox":
@@ -2630,24 +2661,25 @@ def _daytona_launcher_factory(
         e.g. ``"docker.io/me/omnigent-host:latest"``, or ``None`` to
         use the official prebaked host image (env-overridable; see
         :class:`omnigent.onboarding.sandboxes.daytona.DaytonaSandboxLauncher`).
-    :param snapshot: Registered Daytona snapshot name, or ``None`` for image-based creation.
+    :param snapshot: Name of an image registered in the Daytona project, or
+        ``None`` to register *image*.
     :param env: Names of server-process environment variables (harness
         LLM credentials, gateway URLs, ``GIT_TOKEN``) injected into
         every sandbox, e.g. ``["OPENAI_API_KEY", "GIT_TOKEN"]``, or
         ``None`` to resolve from the launcher's env-var fallback /
         inject nothing.
-    :param cpu: vCPUs per sandbox, or ``None`` for the launcher default.
+    :param cpu: CPU cores per sandbox, or ``None`` for the launcher default.
     :param memory: Memory in GiB per sandbox, or ``None`` for the
         launcher default.
     :param disk: Disk in GiB per sandbox, or ``None`` for Daytona's own
         default.
-    :param auto_stop_minutes: Idle minutes before Daytona stops a
-        sandbox, or ``None`` / ``0`` to keep idle auto-stop disabled.
+    :param auto_stop_minutes: Minutes without a keepalive before Daytona
+        stops a sandbox, or ``None`` / ``0`` for the 24-hour lifetime maximum.
     :param auto_delete_interval: Minutes a STOPPED sandbox lingers
-        before Daytona deletes it server-side, or ``None`` to leave
-        auto-delete disabled.
+        before Daytona deletes it server-side, or ``None`` to never
+        delete it.
     :param secrets: Sandbox environment variable names mapped to pre-created
-        Daytona secret names, or ``None`` to attach no secrets.
+        Daytona project secret names, or ``None`` to attach no secrets.
     :returns: A factory producing parameterized Daytona launchers.
     """
 
@@ -2719,6 +2751,8 @@ def _boxlite_launcher_factory(
     home_dir: str | None,
     registry: dict[str, object] | None,
     disk_size_gb: int | None,
+    cpus: int | None = None,
+    memory_mib: int | None = None,
 ) -> Callable[[], SandboxHostLauncher]:
     """
     Build the launcher factory for the YAML ``provider: boxlite`` path.
@@ -2738,6 +2772,10 @@ def _boxlite_launcher_factory(
         (``host`` + optional ``transport`` / ``skip_verify`` / ``*_env``
         credential names), or ``None`` for anonymous pulls.
     :param disk_size_gb: Box disk size in GB, or ``None`` for the SDK default.
+    :param cpus: Box vCPU count, or ``None`` for the built-in default.
+    :param memory_mib: Box RAM in MiB, or ``None`` for the built-in default.
+        The built-in is not enough for every workload — a guest-side OOM shows
+        up host-side only as a stalled session — so operators need this knob.
     :returns: A factory producing parameterized boxlite launchers.
     """
 
@@ -2752,6 +2790,8 @@ def _boxlite_launcher_factory(
             home_dir=home_dir,
             registry=registry,
             disk_size_gb=disk_size_gb,
+            cpus=cpus,
+            memory_mib=memory_mib,
         )
 
     return _build
@@ -4352,9 +4392,6 @@ def build_owner_launcher(
     :returns: A ready launcher.
     """
     launcher = entry.launcher_factory()
-    bind_reactivation = getattr(launcher, "bind_snapshot_reactivation", None)
-    if bind_reactivation is not None and deployment is not None:
-        bind_reactivation(deployment.daytona_snapshot_reactivation)
     # getattr: embedding deployments may inject duck-typed launchers.
     bind_owner = getattr(launcher, "bind_owner", None)
     if bind_owner is not None:
@@ -5347,6 +5384,30 @@ def host_sandbox_is_running(
 # a resume still holding it; one idle Lock per host woken is negligible.
 # custom-lint: disable-next=workspace-scoped-cache -- host_id lock; collision only serializes
 _resume_locks: dict[str, asyncio.Lock] = {}
+
+
+@dataclass(frozen=True)
+class _HostResumeParameters:
+    config: ManagedSandboxDeployment
+    force: bool
+    skip_if_running: bool
+    session_id: str | None
+    repos: tuple[RepoWorkspace, ...]
+    # Each wake builds a closure publishing to the same session's progress stream.
+    on_stage: SandboxStageObserver | None = dataclass_field(compare=False)
+    agent_name: str | None
+    slice_key_enabled: bool
+
+
+@dataclass
+class _HostResume:
+    task: asyncio.Task[None]
+    launch_state: ManagedLaunch
+    parameters: _HostResumeParameters
+    waiters: int = 0
+
+
+_resume_tasks: WorkspaceScopedCache[str, _HostResume] = WorkspaceScopedCache()
 # How many times a wake claims the resume lease. The shared wait deadline bounds the
 # claims too, but a short online timeout would otherwise allow one claim per timeout.
 _RESUME_CLAIM_ATTEMPTS = 3
@@ -5385,8 +5446,10 @@ async def resume_managed_host(
     behavior, i.e. the user starts a new session). ``force=True`` is reserved
     for the route path that has already proven this server process has no live
     host tunnel even though the cross-replica DB row is still fresh.
-    Single-flight and idempotent: concurrent callers serialize on a per-host
-    lock. With ``managed_resume_single_flight`` on, they then claim the host's
+    Concurrent callers serialize on a per-host lock. With
+    ``managed_resume_single_flight`` on, local callers with matching intent and
+    session setup share one task and its outcome. Other callers wait for that
+    task before attempting their own resume. Each task claims the host's
     resume lease, which other replicas share. A caller that loses the claim
     waits for the host to heartbeat after the wake began and returns once it
     does, even a forced wake. If the host still hasn't heartbeated when that wait
@@ -5414,17 +5477,21 @@ async def resume_managed_host(
         recreates its Pod with ephemeral HOME. Existing clones are kept.
     :param force: Skip the DB-liveness no-op gate when the caller has local
         evidence that the tunnel is gone.
-    :param skip_if_running: For a wake no request started, leave the host alone
-        when its provider reports the sandbox running and its row reads online: the
-        host is then live on another replica. Every other case resumes as before,
-        including a running sandbox whose host is online nowhere. Ignored while
+    :param skip_if_running: With a provider status hook for this sandbox, an automatic
+        wake may restart the host only once the provider confirms the sandbox stopped.
+        Running or unknown status leaves the host and its credential alone, regardless
+        of heartbeat freshness. A running sandbox with a dead host therefore needs
+        explicit repair. Sandboxes without a status hook, explicit repair and
+        host-preserving resumes retain their existing behavior. Ignored while
         ``managed_resume_single_flight`` is off.
-    :param on_stage: Progress observer forwarded to the launcher's
+    :param on_stage: Session-scoped progress observer forwarded to the launcher's
         ``start_host`` (via :func:`_start_sandbox_host`), so a wake reports the
         launch-pipeline ``"starting"`` stage to the caller's progress surface
         exactly like a fresh launch (:func:`_register_and_start_host`) — without it a
         wake shows a single frozen ``"provisioning"`` band for its whole
-        duration. ``None`` disables progress reporting.
+        duration. ``None`` disables progress reporting. With coordination enabled,
+        compatible callers use the winner's observer, which must publish to shared
+        session state.
     :param agent_name: Built-in agent classifier to re-stamp on the woken
         runner, or ``None`` to leave it unstamped. A wake rebuilds the runner
         from scratch, so the classifier is not carried over by the resume: the
@@ -5443,6 +5510,87 @@ async def resume_managed_host(
     """
     if config is None:
         return
+    resume = partial(
+        _resume_managed_host,
+        host_id,
+        host_store,
+        config,
+        session_id=session_id,
+        repos=repos,
+        force=force,
+        skip_if_running=skip_if_running,
+        on_stage=on_stage,
+        agent_name=agent_name,
+        slice_key_enabled=slice_key_enabled,
+    )
+    if not managed_resume_single_flight_enabled():
+        await resume(launch_state=launch_state)
+        return
+
+    resumes = _resume_tasks
+    parameters = _HostResumeParameters(
+        config,
+        force,
+        skip_if_running,
+        session_id,
+        tuple(repos),
+        on_stage,
+        agent_name,
+        slice_key_enabled,
+    )
+
+    def forget(done: asyncio.Task[None]) -> None:
+        active = resumes.get(host_id)
+        if active is not None and active.task is done:
+            resumes.pop(host_id, None)
+        if not done.cancelled():
+            done.exception()
+
+    while managed_resume_single_flight_enabled():
+        flight = resumes.get(host_id)
+        if flight is None or flight.task.done():
+            state = launch_state if launch_state is not None else ManagedLaunch(asyncio.Event())
+            task = asyncio.create_task(resume(launch_state=state), name=f"host-resume-{host_id}")
+            flight = _HostResume(task, state, parameters)
+            resumes[host_id] = flight
+            task.add_done_callback(forget)
+        compatible = flight.parameters == parameters
+        flight.waiters += 1
+        try:
+            if compatible:
+                await asyncio.shield(flight.task)
+                return
+            # An unrelated attempt's failure or deferral must not consume this intent.
+            await asyncio.shield(asyncio.gather(flight.task, return_exceptions=True))
+        finally:
+            flight.waiters -= 1
+            if flight.waiters == 0 and not flight.task.done():
+                # With no remaining callers, retain the existing cancellation/drain semantics.
+                if resumes.get(host_id) is flight:
+                    resumes.pop(host_id, None)
+                flight.task.cancel()
+                with suppress(Exception, asyncio.CancelledError):
+                    await await_cleanup_task(flight.task)
+            if compatible and launch_state is not None:
+                launch_state.left_running_host = flight.launch_state.left_running_host
+    await resume(launch_state=launch_state)
+
+
+async def _resume_managed_host(
+    host_id: str,
+    host_store: HostStore,
+    config: ManagedSandboxDeployment,
+    *,
+    session_id: str | None,
+    repos: Sequence[RepoWorkspace],
+    force: bool,
+    skip_if_running: bool,
+    on_stage: SandboxStageObserver | None,
+    agent_name: str | None,
+    slice_key_enabled: bool,
+    launch_state: ManagedLaunch | None,
+) -> None:
+    """Run one resume attempt, retaining the uncoordinated path when the gate is off."""
     # Cross-replica DB liveness (freshness-gated): never trust the per-replica
     # registry alone. Cheap gate before taking the lock.
     if not force and await asyncio.to_thread(host_store.is_online, host_id):
@@ -5572,20 +5720,23 @@ async def resume_managed_host(
             # Another replica may have woken the host before this claim.
             if not force and await asyncio.to_thread(host_store.is_online, host_id):
                 return
-            # The row is read only once the provider reports the sandbox running.
-            if (
-                skip_if_running
-                and await _provider_reports_running(launcher, host_id, sandbox_id)
-                and await asyncio.to_thread(host_store.is_online, host_id)
-            ):
-                _logger.info(
-                    "Not resuming managed host %s without a request: its sandbox is running "
-                    "and the host is live on another replica",
-                    host_id,
-                )
-                if launch_state is not None:
-                    launch_state.left_running_host = True
-                return
+            if skip_if_running and launcher.reports_status(sandbox_id):
+                running = await _provider_reports_running(launcher, host_id, sandbox_id)
+                if launcher.capabilities.resume_preserves_host:
+                    leave_running = running is True and await asyncio.to_thread(
+                        host_store.is_online, host_id
+                    )
+                else:
+                    leave_running = running is not False
+                if leave_running:
+                    _logger.info(
+                        "Deferring automatic resume of host %s: provider running state is %s",
+                        host_id,
+                        running,
+                    )
+                    if launch_state is not None:
+                        launch_state.left_running_host = True
+                    return
             # A cancelled wake keeps the lease until its resume, host start and registration
             # wait finish, so another replica can't resume the same sandbox meanwhile.
             await await_joined(wake(launcher, host, sandbox_id=sandbox_id))
@@ -5731,14 +5882,14 @@ async def _wake_dormant_host(
 
 async def _provider_reports_running(
     launcher: SandboxHostLauncher, host_id: str, sandbox_id: str
-) -> bool:
-    """Whether the provider reports the sandbox running. Unknown or a failed lookup is not."""
+) -> bool | None:
+    """Preserve unknown status so an unreadable provider cannot authorize a restart."""
     try:
         running = await run_launcher_call(launcher.is_running, sandbox_id)
     except Exception:
         _logger.debug("Sandbox status lookup failed for host %s", host_id, exc_info=True)
-        return False
-    return running is True
+        return None
+    return running if isinstance(running, bool) else None
 
 
 async def _resume_preserving_host(

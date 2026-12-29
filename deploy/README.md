@@ -369,9 +369,10 @@ omnigent sandbox connect --provider modal --sandbox-id <id> --server https://you
 
 > [!NOTE]
 > Modal caps sandbox lifetime at 24 hours. Re-run `create` + `connect` to
-> roll the host onto a fresh sandbox. Daytona and Islo have no Omnigent-imposed
-> lifetime cap; Daytona Tier 1/2 orgs restrict egress to an allowlist; see
-> [`daytona/README.md`](daytona/README.md#prerequisites) for your options. E2B
+> roll the host onto a fresh sandbox. A CLI-launched Daytona sandbox stops,
+> keeping its disk, 24 hours after `create` or the last `connect`, and the next
+> `connect` starts it again; see [`daytona/README.md`](daytona/README.md). Islo
+> has no Omnigent-imposed lifetime cap. E2B
 > shares Modal's 24-hour cap **and** boots from a pre-built E2B *template*
 > rather than a registry image — build it once first; see
 > [`e2b/README.md`](e2b/README.md).
@@ -515,7 +516,7 @@ sandbox:
     env: [OPENAI_API_KEY, GIT_TOKEN]
 ```
 
-Daytona can also reference Daytona Secrets created in your Daytona organization: `sandbox.daytona.secrets` maps a sandbox env var name to a secret name, the sandbox sees only a placeholder, and Daytona substitutes the real value into HTTPS request headers sent to the secret's allowed hosts. See [`daytona/README.md`](daytona/README.md#server-managed-sandboxes).
+Daytona can also reference Daytona Secrets created in your Daytona project: `sandbox.daytona.secrets` maps a sandbox env var name to a secret name, the sandbox sees only a placeholder, and Daytona substitutes the real value into HTTPS requests sent to the secret's allowed domains. See [`daytona/README.md`](daytona/README.md#server-managed-sandboxes).
 
 Using a **Claude subscription** instead of an API key? Run
 `claude setup-token` on your own machine and store the resulting long-lived

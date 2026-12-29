@@ -433,7 +433,7 @@ async def test_a_session_a_capped_lead_creates_starts_with_its_cap(
     from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
     from tests.server.test_factory_tools import _call, _with_tools
 
-    # The Lead stays private: a project-shared session can't launch independent sessions.
+    # The Lead's project has no other members.
     client, lead_id, _role_id, lead_headers = await _factory_message_peers(
         factory_client_for, db_uri, shared=False
     )
@@ -2290,7 +2290,12 @@ async def test_a_launch_skips_grantees_who_can_no_longer_see_its_source(
 
 def _answer_workspace_and_launch(connection, payload):
     """Answer a host's workspace check and runner launch as an online host does."""
-    from omnigent.host.frames import HostLaunchRunnerFrame, HostStatFrame, decode_host_frame
+    from omnigent.host.frames import (
+        HostLaunchRunnerFrame,
+        HostModelOptionsFrame,
+        HostStatFrame,
+        decode_host_frame,
+    )
 
     frame = decode_host_frame(payload)
     if isinstance(frame, HostStatFrame):
@@ -2299,6 +2304,10 @@ def _answer_workspace_and_launch(connection, payload):
         )
     elif isinstance(frame, HostLaunchRunnerFrame):
         connection.pending_launches[frame.request_id].set_result({"status": "launched"})
+    elif isinstance(frame, HostModelOptionsFrame):
+        connection.pending_model_options[frame.request_id].set_result(
+            {"status": "ok", "models": []}
+        )
     else:
         pytest.fail(f"Unexpected host frame: {frame}")
 
