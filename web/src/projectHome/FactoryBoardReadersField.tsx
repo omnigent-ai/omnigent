@@ -5,7 +5,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/u
 import { useProjects } from "@/hooks/useConversations";
 import {
   factoryKeys,
-  listAllSharedFactoryProjects,
+  listBoardReaderSharedProjects,
   setBoardReaders,
   writeErrorMessage,
 } from "@/lib/factoryApi";
@@ -41,13 +41,15 @@ export function FactoryBoardReadersField({
   );
   const shared = useQuery({
     queryKey: ["factory-board-reader-projects", "shared"],
-    queryFn: listAllSharedFactoryProjects,
+    queryFn: ({ signal }) => listBoardReaderSharedProjects(signal),
     enabled: draft !== null || hasUnresolvedReaders,
     staleTime: 30_000,
+    // custom-lint: disable-next=web-transient-retry -- Automatic retries would repeat the entire paged scan.
+    retry: false,
   });
   const projects = [
     ...ownedProjects.map((project) => ({ ...project, shared: false })),
-    ...(shared.isError ? [] : (shared.data ?? []))
+    ...(shared.isError ? [] : (shared.data?.projects ?? []))
       .filter((project) => !ownedProjects.some((owned) => owned.id === project.id))
       .map((project) => ({ ...project, factory_enabled: true, shared: true })),
   ];
@@ -66,6 +68,11 @@ export function FactoryBoardReadersField({
   });
 
   const name = (id: string) => projects.find((project) => project.id === id)?.name ?? id;
+  const sharedLimitNote = !shared.isError && shared.data?.truncated && (
+    <p role="status">
+      Showing the first {shared.data.projects.length.toLocaleString()} shared projects.
+    </p>
+  );
   if (!draft) {
     return (
       <div className="space-y-2">
@@ -80,6 +87,7 @@ export function FactoryBoardReadersField({
         ) : (
           <p>Board readers: None configured</p>
         )}
+        {sharedLimitNote}
         <Button
           size="sm"
           variant="outline"
@@ -164,6 +172,7 @@ export function FactoryBoardReadersField({
           ))}
         </SelectContent>
       </Select>
+      {sharedLimitNote}
       {shared.isError && (
         <p role="alert">
           Could not load shared projects. {writeErrorMessage(shared.error)}{" "}
