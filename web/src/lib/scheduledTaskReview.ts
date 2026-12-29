@@ -1,6 +1,6 @@
 // The review an automation change's approval card carries, read from the text the server's
-// `_scheduled_task_review` writes: a request line, its permission and settings lines, then
-// "Full automation instructions:", the instructions, and "Approve?".
+// `_scheduled_task_review` writes after the policy's name: a request line, its permission and
+// settings lines, then "Full automation instructions:", the instructions, and "Approve?".
 
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 
@@ -41,17 +41,25 @@ export function scheduledTaskReviewOf(
   policyName: string,
   message: string,
 ): ScheduledTaskReview | null {
-  if (!SCHEDULED_TASK_REVIEW_POLICIES.has(policyName) || !message.endsWith(APPROVE_TAIL)) {
+  // The policy engine writes each asking policy's reason after its name.
+  const prefix = `${policyName}: `;
+  if (
+    !SCHEDULED_TASK_REVIEW_POLICIES.has(policyName) ||
+    !message.startsWith(prefix) ||
+    !message.endsWith(APPROVE_TAIL)
+  ) {
     return null;
   }
-  const mark = message.indexOf(INSTRUCTIONS_MARK);
-  if (mark < 0) return null;
-  const summary = message.slice(0, mark);
+  const review = message.slice(prefix.length);
+  const mark = review.indexOf(INSTRUCTIONS_MARK);
+  // A second mark means two policies' reviews joined, or instructions quoting the mark.
+  if (mark < 0 || review.indexOf(INSTRUCTIONS_MARK, mark + 1) >= 0) return null;
+  const summary = review.slice(0, mark);
   const request = REQUEST_RE.exec(summary.split("\n", 1)[0]!);
   if (!request) return null;
   const action = request[1] as "create" | "update";
   const subject = request[2]!;
-  const instructions = message.slice(mark + INSTRUCTIONS_MARK.length, -APPROVE_TAIL.length);
+  const instructions = review.slice(mark + INSTRUCTIONS_MARK.length, -APPROVE_TAIL.length);
   const update = action === "update";
   return {
     action,

@@ -3610,10 +3610,10 @@ describe("ApprovalCard — automation change review", () => {
     vi.unstubAllGlobals();
   });
 
-  // The review text the server writes for a scheduled-task create or update.
+  // The card text the policy engine writes for a scheduled-task create or update.
   function reviewMessage(request: string, permission: string, settings: string) {
     return [
-      `Agent wants to ${request}.`,
+      `__check_scheduled_task_change: Agent wants to ${request}.`,
       `Task permission setting: ${permission}`,
       `Settings: ${settings}`,
       "Full automation instructions:",
@@ -3698,6 +3698,18 @@ describe("ApprovalCard — automation change review", () => {
     const changes = await screen.findByTestId("scheduled-task-changes");
     expect(changes).toHaveTextContent("Unchanged: Permission mode, Schedule, Time zone");
     expect(changes).not.toHaveTextContent("Agent");
+  });
+
+  it("shows two policies' joined reviews as the server wrote them", () => {
+    const review = reviewMessage("update scheduled task st_review", "auto", "agent_id=ag_1");
+    const other = review.replace("__check_scheduled_task_change", "__ask_on_scheduled_task_change");
+    renderReview(`${review}; ${other}`);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("scheduled-task-instructions-start")).toBeNull();
+    expect(
+      screen.getByText(/Approve\?; __ask_on_scheduled_task_change: Agent/),
+    ).toBeInTheDocument();
   });
 
   it.each([
