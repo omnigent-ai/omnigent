@@ -658,6 +658,33 @@ def test_shell_failure_and_rollback_do_not_reactivate_retained_correlation(
     assert replay is not None and replay.pending_id == first
 
 
+def test_retired_shell_correlation_does_not_make_a_later_skip_look_back_to_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed shell kept only for correlation is not an input the next prompt queued behind."""
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    monkeypatch.setattr(pending_inputs.time, "time", lambda: now[0])
+    shell = pending_inputs.record("conv_a", [_text_block("!ls")], stable_id="a" * 32)
+    pending_inputs.mark_delivery_stage("conv_a", shell, "forward_accepted")
+    pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage="native_turn_failed")
+    now[0] += 120.0
+    prompt = pending_inputs.record("conv_a", [_text_block("ordinary prompt")], stable_id="b" * 32)
+    pending_inputs.mark_delivery_stage("conv_a", prompt, "forward_accepted")
+    pending_inputs.record("conv_a", [_text_block("later prompt")], stable_id="c" * 32)
+
+    match = pending_inputs.resolve_matching_text("conv_a", "later prompt")
+    [skipped] = match.skipped
+    attrs = pending_inputs.missing_native_record_attributes(
+        pending_inputs.classify_missing_native_record(skipped)
+    )
+
+    assert skipped.pending_id == prompt
+    assert attrs["queued_behind"] == 0
+    assert attrs["predecessor_gap_ms"] == 120_000
+    assert attrs["trigger"] == "other"
+
+
 @pytest.mark.parametrize("hold", [False, True])
 @pytest.mark.parametrize("intervening_prompt", [False, True])
 @pytest.mark.parametrize("elapsed_s", [0.0, 601.0])

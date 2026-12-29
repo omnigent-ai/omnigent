@@ -491,6 +491,9 @@ def record(
         one is dropped, as on a stored message.
     :param state_at_submit: What the session was doing when the message was
         queued, e.g. ``"turn_running"``; kept only to explain a later miss.
+        The gap and queue depth describe when this process recorded the entry, so
+        an input rebuilt after a restart reports its rebuild time, and the history
+        is process-local.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -523,7 +526,9 @@ def record(
             predecessor_gap_ms=(
                 max(0, recorded_ms - previous_ms) if previous_ms is not None else None
             ),
-            queued_behind=len(_pending.get(conversation_id, {})),
+            queued_behind=sum(
+                1 for _ in _active_entries(_pending.get(conversation_id, {}), _now())
+            ),
             state_at_submit=state_at_submit,
         )
         entries = _pending.setdefault(conversation_id, {})
