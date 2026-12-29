@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ComponentProps,
   type ReactNode,
 } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -14,6 +15,8 @@ import { AvatarStack } from "@/components/PresenceAvatars";
 import { RunningDot } from "@/components/RunningDot";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { Link } from "@/lib/routing";
 import {
   commentOnTicket,
   factoryKeys,
@@ -44,13 +47,46 @@ import { useOwnerSettingsPush } from "./useTicketActivityPush";
 const REFRESH_MS = 30_000;
 const EXPIRE_MS = 60_000;
 const STALL_MS = 30 * 60_000;
+const NO_WORKING_AGENTS = { stale: false, workingId: undefined };
 const CardStatusContext = createContext({
   enabled: false,
   viewerId: null as string | null,
   projectId: "",
   canEdit: false,
 });
-const CardStatusClock = createContext(0);
+function createCardStatusClock(now: number) {
+  const listeners = new Set<() => void>();
+  return {
+    now,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    tick(current: number) {
+      this.now = current;
+      listeners.forEach((listener) => listener());
+    },
+  };
+}
+
+const CardStatusClock = createContext(createCardStatusClock(0));
+
+// Compare rendered values, including mount decisions, while every card still sees each tick.
+function useCardClock<T>(
+  select: (now: number) => T,
+  equal: (previous: T, next: T) => boolean = Object.is,
+): T {
+  const clock = useContext(CardStatusClock);
+  const cached = useRef<{ value: T } | null>(null);
+  const snapshot = () => {
+    const value = select(clock.now);
+    if (cached.current === null || !equal(cached.current.value, value)) cached.current = { value };
+    return cached.current.value;
+  };
+  return useSyncExternalStore(clock.subscribe, snapshot, snapshot);
+}
 export const useCardStatus = () => useContext(CardStatusContext);
 
 /** One clock ages status and refreshes active board queries, excluding status-free search. */
@@ -76,7 +112,7 @@ export function CardStatusProvider({
 }) {
   const client = useQueryClient();
   useOwnerSettingsPush(projectId, watchSettings && visible);
-  const [now, setNow] = useState(Date.now);
+  const [clock] = useState(() => createCardStatusClock(Date.now()));
   // The shell resolves identity; subscribing here adds no identity request when beta is off.
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);
   const refreshedAt = useRef(Date.now());
@@ -85,7 +121,7 @@ export function CardStatusProvider({
     const tick = () => {
       if (!visible || document.visibilityState === "hidden") return;
       const current = Date.now();
-      setNow(current);
+      clock.tick(current);
       if (current - refreshedAt.current >= REFRESH_MS) {
         refreshedAt.current = current;
         void client.refetchQueries(
@@ -112,14 +148,14 @@ export function CardStatusProvider({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [client, projectId, enabled, visible, refreshSettings]);
+  }, [client, projectId, enabled, visible, refreshSettings, clock]);
   const value = useMemo(
     () => ({ enabled, viewerId, projectId, canEdit }),
     [enabled, viewerId, projectId, canEdit],
   );
   return (
     <CardStatusContext.Provider value={value}>
-      <CardStatusClock.Provider value={now}>{children}</CardStatusClock.Provider>
+      <CardStatusClock.Provider value={clock}>{children}</CardStatusClock.Provider>
     </CardStatusContext.Provider>
   );
 }
@@ -170,14 +206,15 @@ export function TicketCardStatusLine({
   waitChip?: "shown" | "coarse";
 }) {
   const { enabled, viewerId } = useCardStatus();
-  const now = useContext(CardStatusClock);
-  if (!enabled || !status?.wait) return null;
-  const personWait = status.wait.kind === "person";
-  // The card's hand mark already says the ticket waits on the viewer.
-  if (personWait && askNeedsViewer(ask, viewerId)) return null;
-  if (personWait && waitChip === "shown") return null;
-  const serverNow = status.observed_at * 1000 + elapsedSinceReceipt(status, now);
-  const text = waitText(status.wait, serverNow, viewerId, ask);
+  const personWait = status?.wait?.kind === "person";
+  const text = useCardClock((now) => {
+    if (!enabled || !status?.wait) return null;
+    // The card's hand mark already says the ticket waits on the viewer.
+    if (personWait && (askNeedsViewer(ask, viewerId) || waitChip === "shown")) return null;
+    const serverNow = status.observed_at * 1000 + elapsedSinceReceipt(status, now);
+    return waitText(status.wait, serverNow, viewerId, ask);
+  });
+  if (text === null) return null;
   return (
     <span
       data-testid="factory-card-status"
@@ -240,8 +277,7 @@ export function TicketCardStall({
   descriptionId?: string;
 }) {
   const { enabled, projectId, canEdit } = useCardStatus();
-  const now = useContext(CardStatusClock);
-  const idleFor = enabled ? stalledFor(status, now) : null;
+  const idleFor = useCardClock((now) => (enabled ? stalledFor(status, now) : null));
   if (idleFor === null) return null;
   return (
     <StalledNote
@@ -427,6 +463,25 @@ export interface CardActivity {
   lines: { id: string; title: string; detail?: string; stalled?: boolean }[];
 }
 
+function sameActivity(previous: CardActivity | null, next: CardActivity | null): boolean {
+  return (
+    previous === next ||
+    (previous !== null &&
+      next !== null &&
+      previous.kind === next.kind &&
+      previous.lines.length === next.lines.length &&
+      previous.lines.every((line, index) => {
+        const other = next.lines[index];
+        return (
+          line.id === other.id &&
+          line.title === other.title &&
+          line.detail === other.detail &&
+          line.stalled === other.stalled
+        );
+      }))
+  );
+}
+
 /** What the card's corner mark says about its linked sessions, from recorded facts only. */
 export function cardActivity(status: TicketCardStatus, now: number): CardActivity | null {
   const agents = status.agents;
@@ -473,6 +528,20 @@ function activityLabel(activity: CardActivity | null): string | undefined {
     .join(". ");
 }
 
+/** A bounded list of readable linked sessions, shared by card metadata and tooltips. */
+function cardAgentsText(status: TicketCardStatus | null | undefined): string | null {
+  const readableNames = status?.agents?.flatMap((agent) => sessionName(agent) ?? []);
+  const names = readableNames?.slice(0, 3);
+  const total = status?.agents_total ?? readableNames?.length ?? 0;
+  const capped = status?.agents_total_capped === true;
+  const remaining = Math.max(0, total - (names?.length ?? 0));
+  const more =
+    remaining > 0 ? ` and ${remaining}${capped ? "+" : ""} more` : capped ? " and more" : "";
+  return total > 0
+    ? `Agents (${total}${capped ? "+" : ""})${names?.length ? `: ${names.join(", ")}${more}` : ""}`
+    : null;
+}
+
 /** The link's hover summary and rendered status descriptions, aged by the board's clock. */
 export function useCardLinkMetadata(
   ownerId: string | null | undefined,
@@ -481,49 +550,57 @@ export function useCardLinkMetadata(
   ask?: TicketAsk | null,
 ): { title: string | undefined; statusParts: string[] } {
   const { enabled, viewerId } = useCardStatus();
-  const now = useContext(CardStatusClock);
-  const activity =
-    enabled && status && activityMark ? activityLabel(cardActivity(status, now)) : null;
-  const readableNames = enabled
-    ? status?.agents?.flatMap((agent) => sessionName(agent) ?? [])
-    : undefined;
-  const names = readableNames?.slice(0, 3);
-  const total = status?.agents_total ?? readableNames?.length ?? 0;
-  const capped = status?.agents_total_capped === true;
-  const remaining = Math.max(0, total - (names?.length ?? 0));
-  const more =
-    remaining > 0 ? ` and ${remaining}${capped ? "+" : ""} more` : capped ? " and more" : "";
-  const agents =
-    enabled && total > 0
-      ? `Agents (${total}${capped ? "+" : ""})${names?.length ? `: ${names.join(", ")}${more}` : ""}`
-      : null;
-  const wait =
-    enabled && status?.wait
-      ? waitText(
-          status.wait,
-          status.observed_at * 1000 + elapsedSinceReceipt(status, now),
-          viewerId,
-          ask,
-        )
-      : null;
-  const lines = [ownerId ? `Owner: ${personName(ownerId)}` : null, activity, wait, agents].filter(
-    Boolean,
+  const select = useMemo(() => {
+    const read = (now: number) => {
+      const activity =
+        enabled && status && activityMark ? activityLabel(cardActivity(status, now)) : null;
+      const agents = enabled ? cardAgentsText(status) : null;
+      const wait =
+        enabled && status?.wait
+          ? waitText(
+              status.wait,
+              status.observed_at * 1000 + elapsedSinceReceipt(status, now),
+              viewerId,
+              ask,
+            )
+          : null;
+      const lines = [
+        ownerId ? `Owner: ${personName(ownerId)}` : null,
+        activity,
+        wait,
+        agents,
+      ].filter(Boolean);
+      const statusParts = [
+        activity && "activity",
+        enabled && status?.wait && !(status.wait.kind === "person" && ask) && "status",
+        enabled && stalledFor(status, now) !== null && "stall",
+        enabled && status?.agents_total != null && status.agents_total > 0 && "agents",
+      ].filter((part): part is string => typeof part === "string");
+      return { title: lines.length ? lines.join("\n") : undefined, statusParts };
+    };
+    // A card without waits, stalls or sessions has no clock-dependent link metadata.
+    if (!enabled || (!status?.wait && !status?.stall && !status?.agents?.length)) {
+      const value = read(0);
+      return () => value;
+    }
+    return read;
+  }, [enabled, viewerId, ownerId, status, activityMark, ask]);
+  return useCardClock(
+    select,
+    (previous, next) =>
+      previous.title === next.title &&
+      previous.statusParts.length === next.statusParts.length &&
+      previous.statusParts.every((part, index) => part === next.statusParts[index]),
   );
-  const statusParts = [
-    activity && "activity",
-    enabled && status?.wait && !(status.wait.kind === "person" && ask) && "status",
-    enabled && stalledFor(status, now) !== null && "stall",
-    enabled && status?.agents_total != null && status.agents_total > 0 && "agents",
-  ].filter((part): part is string => typeof part === "string");
-  return { title: lines.length ? lines.join("\n") : undefined, statusParts };
 }
 
 /** The linked sessions' activity mark; its label is also in the card's description and title. */
 export function TicketCardActivity({ status }: { status: TicketCardStatus | null | undefined }) {
   const { enabled } = useCardStatus();
-  const now = useContext(CardStatusClock);
-  if (!enabled || !status) return null;
-  const activity = cardActivity(status, now);
+  const activity = useCardClock(
+    (now) => (enabled && status && status.agents?.length !== 0 ? cardActivity(status, now) : null),
+    sameActivity,
+  );
   if (!activity) return null;
   const label = activityLabel(activity);
   return (
@@ -546,17 +623,37 @@ export function TicketCardActivity({ status }: { status: TicketCardStatus | null
   );
 }
 
-/** The footer's linked agents, with names in the card link's title and description. */
+/** The footer's linked agents, with a hover summary and the card's description. */
 export function TicketCardAgents({
   status,
   activityMark = true,
+  linkProps,
 }: {
+  /** The card's link: with it the stack opens the ticket and shows the agents on hover. */
+  linkProps?: Omit<ComponentProps<typeof Link>, "ref" | "title">;
   status: TicketCardStatus | null | undefined;
   /** The card shows its activity mark, whose label names each working session. */
   activityMark?: boolean;
 }) {
   const { enabled } = useCardStatus();
-  const now = useContext(CardStatusClock);
+  const { stale, workingId } = useCardClock(
+    (now) => {
+      if (!enabled || !status || status.agents_total === null || status.agents_total < 1)
+        return NO_WORKING_AGENTS;
+      const activity = cardActivity(status, now);
+      return {
+        stale: status.agents?.some((agent) => agent.state === "running")
+          ? isStale(status, now)
+          : false,
+        workingId: status.agents?.find(
+          (agent) =>
+            sessionName(agent) !== null &&
+            activity?.lines.some((line) => line.id === agent.session_id && line.stalled === false),
+        )?.session_id,
+      };
+    },
+    (previous, next) => previous.stale === next.stale && previous.workingId === next.workingId,
+  );
   if (!enabled || !status) return null;
   const total = status.agents_total;
   if (total === null || total < 1) return null;
@@ -574,10 +671,33 @@ export function TicketCardAgents({
         avatar: <TicketAgentAvatar agent={agent} />,
       }))
     : [{ id: "placeholder", name: "Linked session", avatar: <SessionPlaceholderAvatar /> }];
-  const stale = isStale(status, now);
-  const activity = cardActivity(status, now);
-  const working = named.find((agent) =>
-    activity?.lines.some((line) => line.id === agent.session_id && line.stalled === false),
+  const working = named.find((agent) => agent.session_id === workingId);
+  const stack = (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center",
+        linkProps && "pointer-events-auto relative z-10",
+      )}
+    >
+      <AvatarStack
+        overlap
+        aria-hidden
+        data-testid="factory-card-agents"
+        overflowTestId="factory-card-agents-more"
+        countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
+        items={avatars}
+        more={Math.max(0, total - avatars.length)}
+        tooltip={false}
+      />
+      {linkProps && (
+        <Link
+          {...linkProps}
+          aria-hidden
+          tabIndex={-1}
+          className="pointer-events-auto absolute inset-0 z-10"
+        />
+      )}
+    </span>
   );
   return (
     <span className="flex min-w-0 items-center gap-1 tabular-nums">
@@ -589,18 +709,21 @@ export function TicketCardAgents({
           <FactoryCachedHarnessLabel sessionId={working.session_id} working />
         </span>
       )}
-      <span className="inline-flex shrink-0 items-center">
-        <AvatarStack
-          overlap
-          aria-hidden
-          data-testid="factory-card-agents"
-          overflowTestId="factory-card-agents-more"
-          countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
-          items={avatars}
-          more={Math.max(0, total - avatars.length)}
-          tooltip={false}
-        />
-      </span>
+      {linkProps ? (
+        <TooltipProvider delayDuration={0}>
+          <Tooltip>
+            <TooltipTrigger asChild>{stack}</TooltipTrigger>
+            <TooltipContent
+              {...CARD_TOOLTIP_GUARDS}
+              className="max-w-72 whitespace-pre-wrap wrap-anywhere"
+            >
+              {cardAgentsText(status)}
+            </TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
+      ) : (
+        stack
+      )}
       <span className="sr-only">
         {`${count}. `}
         {agents?.map((agent) => {

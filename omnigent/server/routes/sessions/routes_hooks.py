@@ -30,6 +30,7 @@ from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
 from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
+from omnigent.native.elicitation_reattach import RESOLVED_ELSEWHERE_HEADER
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
@@ -69,6 +70,7 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
     AuthProvider,
+    level_satisfies,
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
@@ -895,8 +897,15 @@ def register_hooks_routes(
         if result is None:
             # Disconnect or timeout. Either way Claude is no
             # longer waiting on this response; empty 2xx → Claude
-            # defers to its built-in TUI prompt (fail-ask).
-            return Response(status_code=status.HTTP_200_OK)
+            # defers to its built-in TUI prompt (fail-ask). A prompt a
+            # mirrored result settled in the TUI is flagged by header, so
+            # the hook can tell it apart without a body old hooks would parse.
+            headers = (
+                {RESOLVED_ELSEWHERE_HEADER: "1"}
+                if getattr(request.state, "elicitation_resolved_elsewhere", False)
+                else None
+            )
+            return Response(status_code=status.HTTP_200_OK, headers=headers)
 
         behavior = "allow" if result.action == "accept" else "deny"
         decision: dict[str, Any] = {"behavior": behavior}
@@ -1251,7 +1260,7 @@ def register_hooks_routes(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
         is_read_only = permission_store is not None and (
-            access.level is None or access.level < LEVEL_EDIT
+            access.level is None or not level_satisfies(access.level, LEVEL_EDIT)
         )
         if (
             permission_store is not None

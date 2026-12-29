@@ -745,7 +745,7 @@
         "type": "object"
       },
       "AutomationFailure": {
-        "description": "Latest sessionless failure, without prompts or raw error details.",
+        "description": "Latest failure without a session, or one its agent reported, without raw details.",
         "properties": {
           "error_code": {
             "anyOf": [
@@ -769,6 +769,17 @@
               }
             ],
             "title": "Finished At"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
           },
           "run_id": {
             "title": "Run Id",
@@ -4440,10 +4451,14 @@
             "type": "boolean"
           },
           "level": {
-            "description": "Numeric permission level: `1` = read, `2` = edit, `3` = manage.",
+            "description": "Numeric permission level: `1` = read, `2` = edit, `3` = manage, `5` = comment.",
+            "enum": [
+              1,
+              2,
+              3,
+              5
+            ],
             "format": "int64",
-            "maximum": 3.0,
-            "minimum": 1.0,
             "title": "Level",
             "type": "integer"
           },
@@ -5102,7 +5117,7 @@
       },
       "InboxItemAction": {
         "additionalProperties": false,
-        "description": "An agent-defined action: a button that opens a session prefilled with `prompt`.",
+        "description": "An agent-defined action: a button carrying `prompt`.\n\n`target` says where the prompt goes. `\"new_session\"` (the default when\nomitted) opens a new session prefilled with it; `\"source_session\"` sends\nit as the user's message to the session that posted the item.",
         "properties": {
           "label": {
             "maxLength": 60,
@@ -5115,6 +5130,21 @@
             "minLength": 1,
             "title": "Prompt",
             "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "enum": [
+                  "source_session",
+                  "new_session"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
           }
         },
         "required": [
@@ -6918,7 +6948,7 @@
             "type": "string"
           },
           "level": {
-            "description": "Numeric permission level (1=read, 2=edit, 3=manage).",
+            "description": "Numeric permission level (1=read, 2=edit, 3=manage, 4=owner, 5=comment). A comment grant reads as 1 to clients that don't advertise the comment level.",
             "format": "int64",
             "title": "Level",
             "type": "integer"
@@ -9183,6 +9213,10 @@
             "title": "Comment Anchor Metadata",
             "type": "boolean"
           },
+          "comment_sharing_enabled": {
+            "title": "Comment Sharing Enabled",
+            "type": "boolean"
+          },
           "databricks_features": {
             "title": "Databricks Features",
             "type": "boolean"
@@ -9580,6 +9614,10 @@
             "title": "Session Journal",
             "type": "boolean"
           },
+          "session_leave_enabled": {
+            "title": "Session Leave Enabled",
+            "type": "boolean"
+          },
           "session_list_scoped_archives": {
             "default": true,
             "title": "Session List Scoped Archives",
@@ -9747,6 +9785,10 @@
             "title": "Ticket Activity Push",
             "type": "boolean"
           },
+          "user_directory_available": {
+            "title": "User Directory Available",
+            "type": "boolean"
+          },
           "workflow_sharing": {
             "default": false,
             "title": "Workflow Sharing",
@@ -9765,11 +9807,14 @@
           "needs_setup",
           "databricks_features",
           "managed_sandboxes_enabled",
+          "user_directory_available",
           "sandbox_provider",
           "sandbox_providers",
           "enabled_connections",
           "sharing_mode",
           "public_sharing_enabled",
+          "comment_sharing_enabled",
+          "session_leave_enabled",
           "server_version",
           "smart_routing_enabled",
           "smart_routing_sources",
@@ -11460,6 +11505,11 @@
               }
             ],
             "title": "Representative Title"
+          },
+          "role_created": {
+            "default": false,
+            "title": "Role Created",
+            "type": "boolean"
           }
         },
         "required": [
@@ -12504,7 +12554,7 @@
         "type": "object"
       },
       "SessionList": {
-        "description": "Paginated list of sessions; `data` is a page of `SessionListItem`.",
+        "description": "Session page. Cursors may be opaque; an empty page may still have more results.",
         "properties": {
           "data": {
             "items": {
@@ -12776,7 +12826,7 @@
                 "type": "null"
               }
             ],
-            "description": "The requesting user's numeric permission level on this session: `1` = read, `2` = edit, `3` = manage. `None` when permissions are disabled.",
+            "description": "The requesting user's numeric permission level on this session: `1` = read, `2` = edit, `3` = manage, `4` = owner, `5` = comment. `None` when permissions are disabled.",
             "title": "Permission Level"
           },
           "project_id": {
@@ -13591,6 +13641,12 @@
             "description": "Project display name.",
             "title": "Name",
             "type": "string"
+          },
+          "sessions_follow_project_acl": {
+            "default": false,
+            "description": "Whether the project's Share alone gives its sessions' access now, so they refuse their own shares. Sent only when true.",
+            "title": "Sessions Follow Project Acl",
+            "type": "boolean"
           }
         },
         "required": [
@@ -14730,7 +14786,7 @@
                 "type": "null"
               }
             ],
-            "description": "The requesting user's numeric permission level on this session: `1` = read, `2` = edit, `3` = manage. `None` when permissions are disabled (single-user mode without a permission store).",
+            "description": "The requesting user's numeric permission level on this session: `1` = read, `2` = edit, `3` = manage, `4` = owner, `5` = comment. `None` when permissions are disabled (single-user mode without a permission store).",
             "title": "Permission Level"
           },
           "permission_mode": {
@@ -18187,7 +18243,7 @@
                 "type": "null"
               }
             ],
-            "description": "Opt-in that lets people with *view* (read-only) access browse the session's workspace files. `True` turns sharing on, `False` turns it off (back to edit-only, the default), `None` leaves it unchanged. Manage-gated \u2014 it sits with the grant/revoke and public-access controls that decide who can see the session. Never widens absolute-path browsing, which stays owner-only.",
+            "description": "Opt-in that lets people with *view* (read-only) access browse the session's workspace files. `True` turns sharing on, `False` turns it off (back to the default, where browsing needs comment access), `None` leaves it unchanged. Manage-gated \u2014 it sits with the grant/revoke and public-access controls that decide who can see the session. Never widens absolute-path browsing, which stays owner-only.",
             "title": "Share Workspace Files"
           },
           "silent": {
@@ -24928,7 +24984,7 @@
             }
           },
           {
-            "description": "Cursor \u2014 return sessions after this session ID in sort order, e.g. `\"conv_abc123\"`.",
+            "description": "Forward cursor, from a prior page's `last_id`.",
             "in": "query",
             "name": "after",
             "required": false,
@@ -24945,7 +25001,7 @@
             }
           },
           {
-            "description": "Cursor \u2014 return sessions before this session ID.",
+            "description": "Backward cursor, from a prior page's `first_id`. Cursors may be opaque and expire; restart when one is stale. After Factory is disabled, previously issued private cursors get unmarked stale errors and require a cursor-free restart. Pages may be empty while `has_more` is true. For a private `before` cursor, `has_more` means more pages further back. Raw `before` cursors keep prefix semantics: return the start of the matching prefix, with `has_more` for a longer prefix.",
             "in": "query",
             "name": "before",
             "required": false,
@@ -26626,7 +26682,7 @@
         ]
       },
       "post": {
-        "description": "Create a new review comment.\n\nRequires `LEVEL_EDIT` on the session in multi-user mode.\n\n**Parameters**\n\n- `body` \u2014 Comment payload including path, body text, and the two range fields (start_index, end_index).\n\n**Returns:** The created comment as a serialized dict.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks edit permission.",
+        "description": "Create a new review comment.\n\nRequires `LEVEL_COMMENT` on the session in multi-user mode.\n\n**Parameters**\n\n- `body` \u2014 Comment payload including path, body text, and the two range fields (start_index, end_index).\n\n**Returns:** The created comment as a serialized dict.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks comment permission.",
         "operationId": "add_comment_v1_sessions__session_id__comments_post",
         "parameters": [
           {
@@ -26738,7 +26794,7 @@
     },
     "/v1/sessions/{session_id}/comments/{comment_id}": {
       "delete": {
-        "description": "Delete a comment.\n\nRequires `LEVEL_EDIT` on the session in multi-user mode, and\nadditionally that the caller is the comment's author \u2014 one\ncollaborator may not delete another user's comment.\n\n**Returns:** `{\"deleted\": true}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks edit permission, 403 if the caller is not the comment's author, or 404 if the comment is not found or does not belong to this session.",
+        "description": "Delete a comment.\n\nRequires `LEVEL_COMMENT` on the session in multi-user mode, and\nadditionally that the caller is the comment's author \u2014 one\ncollaborator may not delete another user's comment.\n\n**Returns:** `{\"deleted\": true}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks comment permission, 403 if the caller is not the comment's author, or 404 if the comment is not found or does not belong to this session.",
         "operationId": "delete_comment_v1_sessions__session_id__comments__comment_id__delete",
         "parameters": [
           {
@@ -26792,7 +26848,7 @@
         ]
       },
       "patch": {
-        "description": "Update a comment's status and/or body text.\n\nRequires `LEVEL_EDIT` on the session in multi-user mode.\nEditing the `body` additionally requires the caller to be the\ncomment's author: rewriting another user's comment is forbidden,\nwhile changing only the `status` (e.g. marking it `\"addressed\"`)\nstays open to any editor as a shared review-workflow action.\n\n**Parameters**\n\n- `body` \u2014 Fields to update; `None` fields are left unchanged.\n\n**Returns:** The updated serialized comment.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks edit permission, 403 if a body edit is attempted on another user's comment, or 404 if the comment is not found.",
+        "description": "Update a comment's status and/or body text.\n\nEditing the `body` requires `LEVEL_COMMENT` on the session in\nmulti-user mode and that the caller is the comment's author:\nrewriting another user's comment is forbidden. Changing the\n`status` (e.g. marking it `\"addressed\"`) requires `LEVEL_EDIT`\nand stays open to any editor as a shared review-workflow action.\n\n**Parameters**\n\n- `body` \u2014 Fields to update; `None` fields are left unchanged.\n\n**Returns:** The updated serialized comment.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks the required permission, 403 if a body edit is attempted on another user's comment, or 404 if the comment is not found.",
         "operationId": "update_comment_v1_sessions__session_id__comments__comment_id__patch",
         "parameters": [
           {
@@ -27765,7 +27821,7 @@
     },
     "/v1/sessions/{session_id}/permissions/{target_user_id}": {
       "delete": {
-        "description": "Revoke a permission on a session \u2014 someone else's, or your own.\n\nTwo shapes, one endpoint:\n\n* *Revoke* \u2014 removing **another** user's grant is a management\n  action and needs manage access.\n* *Leave* \u2014 removing **your own** grant (\"unshare myself\", so a\n  shared session stops cluttering your sidebar) needs only read\n  access, since giving up access requires no privilege.\n\nEither way the owner grant is protected: it is what keeps the\nsession reachable, so revoking it would orphan the session. That\nguard covers the self case too \u2014 an owner cannot leave, and\narchives or deletes instead. A manage-level *grantee* is still a\nguest and may leave. Leaving records no lasting refusal, so the\nowner re-granting brings the session back.\n\nIdempotent: 204 whether or not a grant existed.\n\n**Returns:** 204 No Content.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session or no access, 403 when the target holds the owner grant, 400 when leaving a sub-agent session, 401 if unauthenticated.",
+        "description": "Revoke a permission on a session \u2014 someone else's, or your own.\n\nTwo shapes, one endpoint:\n\n* *Revoke* \u2014 removing **another** user's grant is a management\n  action and needs manage access.\n* *Leave* \u2014 removing **your own** grant (\"unshare myself\", so a\n  shared session stops cluttering your sidebar) needs only read\n  access, since giving up access requires no privilege.\n\nEither way the owner grant is protected: it is what keeps the\nsession reachable, so revoking it would orphan the session. That\nguard covers the self case too \u2014 an owner cannot leave, and\narchives or deletes instead. A manage-level *grantee* is still a\nguest and may leave. Leaving records no lasting refusal, so the\nowner re-granting brings the session back.\n\nIdempotent: 204 whether or not a grant existed.\n\n**Returns:** 204 No Content.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session or no access, 403 when the target holds the owner grant or the server has leaving turned off, 400 when leaving a sub-agent session, 401 if unauthenticated.",
         "operationId": "revoke_permission_v1_sessions__session_id__permissions__target_user_id__delete",
         "parameters": [
           {

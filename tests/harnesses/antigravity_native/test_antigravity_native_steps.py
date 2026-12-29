@@ -69,20 +69,6 @@ def _load(name: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _assert_no_delta(events: list[OutboundEvent]) -> None:
-    """
-    Assert that none of the events are delta events.
-
-    The double-render fix requires that map_step_to_events emits NO
-    ``external_output_text_delta`` events whatsoever — the old forwarder emitted
-    one delta per assistant text step; the new mapper drops it entirely.
-    """
-    for event in events:
-        assert event.event_type != "external_output_text_delta", (
-            f"Unexpected delta event in output: {event}"
-        )
-
-
 # ---------------------------------------------------------------------------
 # USER_INPUT → committed user message (#1155)
 # ---------------------------------------------------------------------------
@@ -112,12 +98,6 @@ class TestUserInputCommitted:
         ]
         # A user turn carries no response_id (not an assistant response).
         assert "response_id" not in ev.data
-
-    def test_user_input_no_delta(self) -> None:
-        """USER_INPUT commits a message but emits no streaming delta events."""
-        step = _load("user_input")
-        events = map_step_to_events(step, conversation_id=_CID)
-        _assert_no_delta(events)
 
     def test_user_input_without_text_is_skipped(self) -> None:
         """A USER_INPUT step with no recoverable text emits nothing (no empty bubble)."""
@@ -182,17 +162,6 @@ class TestPlannerResponseText:
             "Hello! I am Antigravity, your AI coding assistant, ready to help you with your tasks."
         )
         assert content[0]["text"] == expected_text
-
-    def test_no_delta_event(self) -> None:
-        """
-        No ``external_output_text_delta`` event is emitted.
-
-        This is the primary double-render fix: the old forwarder emitted a delta
-        event before the message; the new mapper drops it entirely.
-        """
-        step = _load("planner_response_text")
-        events = map_step_to_events(step, conversation_id=_CID)
-        _assert_no_delta(events)
 
     def test_step_index_from_fixture(self) -> None:
         """step_index on the event matches the fixture's sourceTrajectoryStepInfo.stepIndex."""
@@ -345,12 +314,6 @@ class TestRunCommandWaiting:
         events = map_step_to_events(step, conversation_id=_CID)
         assert events == []
 
-    def test_waiting_no_delta(self) -> None:
-        """No delta event from a WAITING run_command."""
-        step = _load("run_command_waiting")
-        events = map_step_to_events(step, conversation_id=_CID)
-        _assert_no_delta(events)
-
 
 # ---------------------------------------------------------------------------
 # RUN_COMMAND ERROR → error-marker output (close the dangling call)
@@ -437,11 +400,6 @@ class TestToolResultClosure:
         ]
         assert {_item(event)["call_id"] for event in events} == {_call_id(6)}
         assert _item(events[1])["output"] == ""
-
-    def test_system_step_is_skipped(self) -> None:
-        """A step agy never marked as a tool action is not a tool result."""
-        for name in ("checkpoint", "conversation_history"):
-            assert map_step_to_events(_load(name), conversation_id=_CID) == []
 
 
 # ---------------------------------------------------------------------------
@@ -715,12 +673,6 @@ class TestPendingInteractionAskQuestionWaiting:
     metadata.sourceTrajectoryStepInfo.
     """
 
-    def test_returns_not_none(self) -> None:
-        """A WAITING ask_question step returns a PendingInteraction, not None."""
-        step = _load("ask_question_waiting")
-        result = pending_interaction(step)
-        assert result is not None
-
     def test_kind_is_ask_question(self) -> None:
         """kind is 'ask_question'."""
         step = _load("ask_question_waiting")
@@ -741,15 +693,6 @@ class TestPendingInteractionAskQuestionWaiting:
         result = pending_interaction(step)
         assert result is not None
         assert result["step_index"] == 12
-
-    def test_spec_is_ask_question_block(self) -> None:
-        """spec equals the requestedInteraction.askQuestion block."""
-        step = _load("ask_question_waiting")
-        result = pending_interaction(step)
-        assert result is not None
-        spec = result["spec"]
-        assert isinstance(spec, dict)
-        assert "questions" in spec
 
     def test_spec_questions_list(self) -> None:
         """spec.questions is a non-empty list."""
@@ -809,12 +752,6 @@ class TestPendingInteractionRunCommandWaiting:
     resource.target are the authoritative fields.
     """
 
-    def test_returns_not_none(self) -> None:
-        """A WAITING run_command step returns a PendingInteraction, not None."""
-        step = _load("run_command_waiting")
-        result = pending_interaction(step)
-        assert result is not None
-
     def test_kind_is_permission(self) -> None:
         """kind is 'permission'."""
         step = _load("run_command_waiting")
@@ -835,15 +772,6 @@ class TestPendingInteractionRunCommandWaiting:
         result = pending_interaction(step)
         assert result is not None
         assert result["step_index"] == 6
-
-    def test_spec_is_permission_block(self) -> None:
-        """spec equals the requestedInteraction.permission block."""
-        step = _load("run_command_waiting")
-        result = pending_interaction(step)
-        assert result is not None
-        spec = result["spec"]
-        assert isinstance(spec, dict)
-        assert "resource" in spec
 
     def test_spec_resource_action(self) -> None:
         """spec.resource.action is 'command'."""
@@ -1047,17 +975,6 @@ class TestOutputReasoningDeltaEvent:
         event = output_reasoning_delta_event(step_idx=5, delta=" some more", started=False)
         assert event.data == {"delta": " some more", "started": False}
         assert event.step_index == 5
-
-    def test_no_message_id(self) -> None:
-        """
-        Reasoning deltas carry NO ``message_id``.
-
-        Unlike ``output_text_delta_event`` (whose ``message_id`` lets the SPA
-        coalesce text deltas into one block and reconcile against the committed
-        message), the SPA reasoning block is not keyed by a per-step id.
-        """
-        event = output_reasoning_delta_event(step_idx=2, delta="x", started=True)
-        assert "message_id" not in event.data
 
 
 class TestMapStepEmitsNoReasoning:

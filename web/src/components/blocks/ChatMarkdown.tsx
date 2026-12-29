@@ -47,6 +47,11 @@ import {
   WORKSPACE_IMAGE_ATTR,
 } from "@/components/ai-elements/streamdown-security";
 import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
+import { FactoryTicketLink, useFactoryTicketLinks } from "./FactoryTicketLink";
+import {
+  remarkFactoryTicketReferences,
+  ticketReferenceFromHref,
+} from "@/lib/factoryTicketReferences";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
@@ -61,6 +66,8 @@ import {
 } from "@/lib/projectUrl";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { inlineCodeUrlHref } from "@/lib/inlineCodeUrl";
+import { createOpaqueHtmlTracker } from "@/lib/markdownOpaqueTags";
 import { IN_APP_SPACE_OPEN, sameServerSpacePath } from "@/spaces/ui/spaceNavigation";
 import { isPlainSpaceClick } from "@/spaces/ui/useOpenSpaceInPlace";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
@@ -105,7 +112,11 @@ import {
   sessionGithubHosts,
   sessionPullRequestTarget,
 } from "@/lib/pullRequestReferences/reference";
-import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import {
+  type CodeHostPullRequest,
+  parseCodeHostPullRequestUrl,
+  pullRequestLinkParts,
+} from "@/lib/codeHosts";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
@@ -300,10 +311,17 @@ function WorkspacePathInlineCode({
   ...codeProps
 }: WithHastNode<React.ComponentPropsWithoutRef<"code">>) {
   const text = typeof codeChildren === "string" ? codeChildren : "";
+  // A web address is linked by `remarkInlineCodeUrls`, never looked up as a
+  // file: a bare `localhost:3000/report` would otherwise pass as a path.
+  const isWebAddress = inlineCodeUrlHref(text) !== null;
   // A backtick span is prose by default (`git status`, `useState`), so a
   // non-openable one just stays styled inline code — only an explicit
   // markdown link (WorkspaceFileLink) earns dead-path feedback.
-  const { open: openWorkspaceFile, copyPath, verified } = useWorkspaceFileOpener(text);
+  const {
+    open: openWorkspaceFile,
+    copyPath,
+    verified,
+  } = useWorkspaceFileOpener(isWebAddress ? "" : text);
   const insideLink = useContext(InsideMarkdownLinkContext);
 
   const shortLabel = openWorkspaceFile ? shortFileCitationLabel(text) : null;
@@ -348,7 +366,7 @@ function WorkspacePathInlineCode({
     </code>
   );
   // The output classifier also covers root-level names a lookup skips, such as `README.md:3`.
-  const pathShaped = !insideLink && (openWorkspaceFile || isOutputFilePath(text));
+  const pathShaped = !insideLink && !isWebAddress && (openWorkspaceFile || isOutputFilePath(text));
   return pathShaped ? <FilePathContextMenu copyPath={copyPath}>{code}</FilePathContextMenu> : code;
 }
 
@@ -596,8 +614,12 @@ export function WorkspaceFileLink({
     // popup fallback so a click still works where new tabs can't open.
     const blankHref =
       !download && props.target === "_blank" && typeof rebased === "string" ? rebased : null;
-    const pullRequest = githubPullRequest(rebased);
-    const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
+    // An address the agent wrote as code opens on click and fetches nothing
+    // first: no video player, PR label, PR status or hover card.
+    const fromInlineCode = (props as Record<string, unknown>)[INLINE_CODE_URL_ATTRIBUTE] === "true";
+    const pullRequest = fromInlineCode ? null : githubPullRequest(rebased);
+    const video =
+      !fromInlineCode && typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
     const linkTitle = title ?? (pullRequest || video ? rebased : undefined);
     const onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined =
       blankHref === null
@@ -628,16 +650,20 @@ export function WorkspaceFileLink({
         <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
           <WithChatPullRequestMenu
             href={rebased}
-            reference={{
-              linkProps: { ...props, onClick },
-              plain: {
-                className: cn(STREAMDOWN_LINK_CLASS, className),
-                title: linkTitle,
-                attributes: STREAMDOWN_LINK_DATA,
-                children: label,
-              },
-              written: children === href ? undefined : children,
-            }}
+            reference={
+              fromInlineCode
+                ? undefined
+                : {
+                    linkProps: { ...props, onClick },
+                    plain: {
+                      className: cn(STREAMDOWN_LINK_CLASS, className),
+                      title: linkTitle,
+                      attributes: STREAMDOWN_LINK_DATA,
+                      children: label,
+                    },
+                    written: children === href ? undefined : children,
+                  }
+            }
           >
             {link}
           </WithChatPullRequestMenu>
@@ -855,7 +881,12 @@ interface ChatPullRequestReferenceLook {
  * plain click opens the PR where the user chose; a side chat's links act for the side chat's own
  * session, which reaches the sidebar on screen through the opener its menu registers.
  */
-function WithChatPullRequestMenu({
+function WithChatPullRequestMenu(props: React.ComponentProps<typeof ChatPullRequestMenu>) {
+  if (!props.resolved && (!props.href || !pullRequestLinkParts(props.href))) return props.children;
+  return <ChatPullRequestMenu {...props} />;
+}
+
+function ChatPullRequestMenu({
   href,
   resolved = null,
   reference,
@@ -1062,6 +1093,8 @@ const PERSON_MENTION_TITLE_PREFIX = "omnigent-person-mention:";
 const NO_PERSON_MENTIONS: readonly PersonMentionForm[] = [];
 const NO_ROLE_MENTIONS: readonly RoleMentionForm[] = [];
 const ROLE_MENTION_ATTRIBUTE = "data-omnigent-role-mention";
+const INLINE_CODE_URL_ATTRIBUTE = "data-omnigent-inline-code-url";
+const INLINE_CODE_URL_TITLE_PREFIX = "omnigent-inline-code-url:";
 type TicketMentionForm = PersonMentionForm & { roleId?: string | null };
 
 /** A tagged file in a sent message; opens it like a workspace file link. */
@@ -1108,6 +1141,8 @@ export function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<
 }
 
 function MarkdownLinkContent(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  const ticketReference = ticketReferenceFromHref(props.href);
+  if (ticketReference) return <FactoryTicketLink reference={ticketReference} />;
   const personName = trustedPersonMentionName(props);
   if (personName !== null) {
     const node = props.node as { properties?: Record<string, unknown> } | undefined;
@@ -1405,20 +1440,29 @@ export function ticketMentionMatcher(forms: readonly TicketMentionForm[]) {
     mention,
     pattern: new RegExp(`^${escapeRegExp(mention.form)}$`, "iu"),
   }));
+  const invalidPrefix = /[\p{L}\p{N}_@]/iu;
   const pattern = new RegExp(
-    `(?<![\\p{L}\\p{N}_@])@(${orderedForms
+    `@(${orderedForms
       .map(({ form }) => escapeRegExp(form))
       .join("|")})(?![\\p{L}\\p{N}_]|[.+@-]+[\\p{L}\\p{N}_])`,
     "giu",
   );
   return (value: string) => {
     const result: { start: number; end: number; mention: TicketMentionForm }[] = [];
-    for (const match of value.matchAll(pattern)) {
+    pattern.lastIndex = 0;
+    for (let match = pattern.exec(value); match; match = pattern.exec(value)) {
       const index = match.index;
+      // Two code units keep a preceding Unicode pair intact.
+      const precedingCharacter = [...value.slice(Math.max(0, index - 2), index)].pop() ?? "";
+      if (invalidPrefix.test(precedingCharacter)) {
+        // A rejected longer form can contain another mention with a valid boundary.
+        pattern.lastIndex = index + 1;
+        continue;
+      }
       const form = match[1];
       const candidates = form ? labels.filter((candidate) => candidate.pattern.test(form)) : [];
       const roles = candidates.filter(({ mention }) => mention.roleId !== undefined);
-      if (index === undefined || roles.length > 1) continue;
+      if (roles.length > 1) continue;
       const mention = (roles[0] ?? candidates[0])?.mention;
       if (!mention) continue;
       if (mention.roleId === null) continue;
@@ -1496,6 +1540,53 @@ function rehypePersonMentions(forms: readonly TicketMentionForm[], marker: strin
   return visit;
 }
 
+/**
+ * Wrap inline code that is exactly one web address in a link titled `marker`, so
+ * {@link rehypeInlineCodeUrlLinks} can tell it from a written link. Fenced code and
+ * code already inside a Markdown or rendered raw HTML link stay literal.
+ */
+function remarkInlineCodeUrls(marker: string, literalHtml: boolean) {
+  const visit = (node: MarkdownTextNode) => {
+    if (!node.children || ["link", "linkReference", "definition"].includes(node.type)) return;
+    // Raw HTML shown as text wraps nothing, so it can't put code inside a link.
+    const insideOpaqueHtml = literalHtml ? undefined : createOpaqueHtmlTracker();
+    node.children = node.children.map((child: MarkdownTextNode) => {
+      if (insideOpaqueHtml?.(child)) return child;
+      if (child.type !== "inlineCode") {
+        visit(child);
+        return child;
+      }
+      const href = inlineCodeUrlHref(child.value ?? "");
+      if (!href) return child;
+      const link: MarkdownTextNode & { position?: unknown } = {
+        type: "link",
+        url: href,
+        title: marker,
+        children: [child],
+      };
+      if ("position" in child) link.position = child.position;
+      return link;
+    });
+  };
+  return visit;
+}
+
+/** Swap the marker title for an attribute once sanitizing has vetted the link. */
+function rehypeInlineCodeUrlLinks(marker: string) {
+  const visit = (node: MarkdownNode) => {
+    if (node.properties?.title === marker) {
+      const { title: _title, ...properties } = node.properties;
+      const onlyChild = node.children?.length === 1 ? node.children[0] : undefined;
+      node.properties =
+        node.tagName === "a" && onlyChild?.tagName === "code"
+          ? { ...properties, [INLINE_CODE_URL_ATTRIBUTE]: "true" }
+          : properties;
+    }
+    node.children?.forEach(visit);
+  };
+  return visit;
+}
+
 /** Tag the leading token in mdast, as sanitize strips classes from raw HTML. */
 function remarkLeadingCommand(token: string) {
   return (tree: MarkdownTextNode) => {
@@ -1551,6 +1642,7 @@ export function FilePathAwareMessageResponse({
   leadingCommand,
   isStreaming = false,
   linkPullRequestRefs = false,
+  linkFactoryTicketRefs = false,
   personMentions = NO_PERSON_MENTIONS,
   roleMentions = NO_ROLE_MENTIONS,
   components: componentOverrides,
@@ -1560,11 +1652,14 @@ export function FilePathAwareMessageResponse({
   breaks?: boolean;
   literalHtml?: boolean;
   linkPullRequestRefs?: boolean | PullRequestRefOptions;
+  linkFactoryTicketRefs?: boolean;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   leadingCommand?: string;
 }) {
   const outputPathMenu = useOutputFilePathMenu();
+  const ticketScope = useFactoryTicketLinks();
+  const ticketProjectId = linkFactoryTicketRefs ? ticketScope?.projectId : undefined;
   const mentionForms = useMemo(
     () => [...roleMentions, ...personMentions.map(({ form, label }) => ({ form, label }))],
     [roleMentions, personMentions],
@@ -1576,53 +1671,62 @@ export function FilePathAwareMessageResponse({
   }, [leadingCommand, componentOverrides]);
   const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
   const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
+  const inlineCodeUrlMarker = useMemo(() => `${INLINE_CODE_URL_TITLE_PREFIX}${randomUUID()}`, []);
 
-  // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
-  // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
+  // Extend (don't replace) Streamdown's defaults so remark-gfm survives.
   const remarkPlugins = useMemo(
-    () =>
-      breaks ||
-      literalHtml ||
-      linkPullRequestRefs ||
-      mentionForms.length > 0 ||
-      leadingCommand !== undefined
+    () => [
+      ...Object.values(defaultRemarkPlugins),
+      [remarkInlineCodeUrls, inlineCodeUrlMarker, literalHtml] as [
+        typeof remarkInlineCodeUrls,
+        string,
+        boolean,
+      ],
+      // Before the leading command split: PR splitting rebuilds text nodes, which
+      // would drop its `kbd` tag, and its new nodes have no source position.
+      ...(linkPullRequestRefs
         ? [
-            ...Object.values(defaultRemarkPlugins),
-            // Before the leading command split: PR splitting rebuilds text nodes, which
-            // would drop its `kbd` tag, and its new nodes have no source position.
-            ...(linkPullRequestRefs
-              ? [
-                  [
-                    remarkPullRequestRefs,
-                    {
-                      ...(typeof linkPullRequestRefs === "object" ? linkPullRequestRefs : {}),
-                      ...(mentionForms.length > 0
-                        ? { protectedRanges: ticketMentionMatcher(mentionForms) }
-                        : {}),
-                    },
-                  ] as [typeof remarkPullRequestRefs, PullRequestRefOptions],
-                ]
-              : []),
-            ...(mentionForms.length > 0
-              ? [
-                  [remarkPersonMentions, mentionForms, personMentionMarker] as [
-                    typeof remarkPersonMentions,
-                    readonly TicketMentionForm[],
-                    string,
-                  ],
-                ]
-              : []),
-            ...(literalHtml ? [remarkHtmlAsText] : []),
-            ...(leadingCommand !== undefined
-              ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
-              : []),
-            ...(breaks ? [remarkBreaks] : []),
+            [
+              remarkPullRequestRefs,
+              {
+                ...(typeof linkPullRequestRefs === "object" ? linkPullRequestRefs : {}),
+                ...(mentionForms.length > 0
+                  ? { protectedRanges: ticketMentionMatcher(mentionForms) }
+                  : {}),
+              },
+            ] as [typeof remarkPullRequestRefs, PullRequestRefOptions],
           ]
-        : undefined,
-    [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
+        : []),
+      ...(mentionForms.length > 0
+        ? [
+            [remarkPersonMentions, mentionForms, personMentionMarker] as [
+              typeof remarkPersonMentions,
+              readonly TicketMentionForm[],
+              string,
+            ],
+          ]
+        : []),
+      ...(ticketProjectId ? [remarkFactoryTicketReferences] : []),
+      ...(literalHtml ? [remarkHtmlAsText] : []),
+      ...(leadingCommand !== undefined
+        ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
+        : []),
+      ...(breaks ? [remarkBreaks] : []),
+    ],
+    [
+      breaks,
+      literalHtml,
+      linkPullRequestRefs,
+      ticketProjectId,
+      mentionForms,
+      personMentionMarker,
+      inlineCodeUrlMarker,
+      leadingCommand,
+    ],
   );
   const finalRehypePlugins = useMemo(
     () => [
+      [rehypeInlineCodeUrlLinks, inlineCodeUrlMarker] as [typeof rehypeInlineCodeUrlLinks, string],
       ...(mentionForms.length > 0
         ? [
             [rehypePersonMentions, mentionForms, personMentionMarker] as [
@@ -1634,7 +1738,7 @@ export function FilePathAwareMessageResponse({
         : []),
       ...(rehypePluginsAfterSanitizing ?? []),
     ],
-    [mentionForms, personMentionMarker, rehypePluginsAfterSanitizing],
+    [mentionForms, personMentionMarker, inlineCodeUrlMarker, rehypePluginsAfterSanitizing],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few
@@ -1671,7 +1775,7 @@ export function FilePathAwareMessageResponse({
         <MessageResponse
           // Streamdown's memo ignores plugin changes, so a command published after
           // the first render needs a fresh tree.
-          key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
+          key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}${ticketProjectId ? `:${ticketProjectId}` : ""}`}
           {...props}
           components={components}
           remarkPlugins={remarkPlugins}

@@ -435,6 +435,25 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
   }
 
   /**
+   * Make the server restate the watched rows now, rather than at its next rescan.
+   * A follower tab has no socket of its own to force, so it relies on its
+   * query refetches and the leader's next rescan.
+   */
+  refreshWatched(): void {
+    switch (this.mode) {
+      case "stopped":
+      case "pending":
+      case "attached":
+        return;
+      case "leader":
+        this.watchUnion(true);
+        return;
+      default:
+        this.transport.setWatched(this.watched, { force: true });
+    }
+  }
+
+  /**
    * Apply a routing key that changed after this tab connected. The key is part of the
    * sharing scope, so a tab in a group (leader or follower) leaves it and joins the
    * one for the new key; a tab on its own socket reconnects that socket.

@@ -352,6 +352,9 @@ const GlassSurface = ({
     yChannel,
   };
 
+  // Only refraction and shaped outlines depend on the measured surface.
+  const needsGeometry = refraction || Boolean(shape);
+
   const generateDisplacementMap = () => {
     const rect = containerRef.current?.getBoundingClientRect();
     const actualWidth = rect?.width || 400;
@@ -389,7 +392,7 @@ const GlassSurface = ({
   };
 
   useEffect(() => {
-    updateDisplacementMap();
+    if (needsGeometry) updateDisplacementMap();
     [
       { ref: redChannelRef, offset: redOffset },
       { ref: greenChannelRef, offset: greenOffset },
@@ -404,6 +407,7 @@ const GlassSurface = ({
 
     gaussianBlurRef.current?.setAttribute("stdDeviation", displace.toString());
   }, [
+    needsGeometry,
     boxSize,
     width,
     height,
@@ -423,7 +427,7 @@ const GlassSurface = ({
   ]);
 
   useEffect(() => {
-    if (!containerRef.current) return;
+    if (!needsGeometry || !containerRef.current) return;
 
     const resizeObserver = new ResizeObserver(() => {
       const element = containerRef.current;
@@ -435,7 +439,7 @@ const GlassSurface = ({
     return () => {
       resizeObserver.disconnect();
     };
-  }, []);
+  }, [needsGeometry]);
 
   useEffect(() => {
     if (!shape) return undefined;
@@ -454,6 +458,7 @@ const GlassSurface = ({
   const shapeImage = shape && loaded.src === shape ? loaded.image : null;
 
   useEffect(() => {
+    if (!needsGeometry) return;
     const element = containerRef.current;
     const w = element?.offsetWidth || 0;
     const h = element?.offsetHeight || 0;
@@ -494,7 +499,7 @@ const GlassSurface = ({
     updateDisplacementMap();
     if (shape && trace) setArt({ src: shape, box: trace.box, line: trace.line, glow: trace.glow });
     else if (shape && loaded.src === shape) setArt({ src: shape, failed: true });
-  }, [shape, loaded, boxSize, borderWidth, blur, opacity, brightness]);
+  }, [needsGeometry, shape, loaded, boxSize, borderWidth, blur, opacity, brightness]);
 
   useEffect(() => {
     setSvgSupported(supportsSVGFilters());

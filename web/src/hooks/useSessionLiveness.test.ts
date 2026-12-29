@@ -108,7 +108,7 @@ describe("useSessionLiveness — derivation truth table", () => {
       kind: "host_offline",
       isOwner: true,
     });
-    // level >= 4 is the owner grant.
+    // level 4 is the owner grant.
     expect(derive(false, false, conv({ host_id: "h1", permission_level: 4 }))).toEqual({
       kind: "host_offline",
       isOwner: true,
@@ -121,6 +121,11 @@ describe("useSessionLiveness — derivation truth table", () => {
       isOwner: false,
     });
     expect(derive(false, false, conv({ host_id: "h1", permission_level: 3 }))).toEqual({
+      kind: "host_offline",
+      isOwner: false,
+    });
+    // Comment is stored as 5, above Owner's 4, but isn't ownership.
+    expect(derive(false, false, conv({ host_id: "h1", permission_level: 5 }))).toEqual({
       kind: "host_offline",
       isOwner: false,
     });

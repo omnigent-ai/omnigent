@@ -74,6 +74,7 @@ import {
 } from "@/components/composer/engine/composerInput";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerFileInput } from "@/components/composer/ComposerFileInput";
 import { BackgroundTaskIndicator } from "@/components/composer/BackgroundTaskIndicator";
 import { SubagentTaskIndicator } from "@/components/composer/SubagentTaskIndicator";
 import { subAgentComposerLabel } from "@/shell/subagentLabel";
@@ -115,6 +116,7 @@ import {
   isEditorLevel,
   isOwnerLevel,
   isPermissionLevelPending,
+  LEVEL_COMMENT,
 } from "@/lib/permissionsApi";
 import { toast } from "sonner";
 import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
@@ -226,7 +228,6 @@ export {
   LatestTurnSpacer,
   ScrollToBottomOnSend,
   SessionSharedContext,
-  WORKING_MESSAGES,
   WorkingIndicator,
   bubbleKey,
   buildPendingBubbles,
@@ -2299,9 +2300,9 @@ interface ComposerProps {
   permissionPending?: boolean;
   /**
    * When non-null, the composer is forced read-only and the string is
-   * shown as the textarea placeholder. Distinct from
-   * ``permissionLevel === 1`` (which means "user has read-only
-   * grant") — this captures the "this session structurally can't be
+   * shown as the textarea placeholder. Distinct from a below-edit
+   * ``permissionLevel`` (a read or comment grant), which only means the
+   * user can't send. This captures the "this session structurally can't be
    * interacted with" case: e.g. a claude-native sub-agent whose
    * transcript is mirrored from disk and has no input surface. ``null``
    * leaves the existing ``permissionLevel`` gate alone.
@@ -2857,10 +2858,8 @@ function ComposerImpl(
   );
   const isStreaming = status === "streaming";
 
-  // Read-only when either the user lacks a write grant OR the session
-  // is structurally non-interactive (``readOnlyReason``). The
-  // structural reason takes priority for the placeholder text since it
-  // explains *why* this specific row can't receive input.
+  // Read and comment grants can't send. A structural read-only reason overrides
+  // the permission placeholder.
   const isReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
   // This session's own blocking card parks the turn, so a message sent now
   // would sit unread: lock Send, but keep the textarea editable so focus and
@@ -4724,6 +4723,7 @@ function ComposerImpl(
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
+      isReadOnly ||
       sendDisabledReason !== null ||
       hasPendingElicitation
     )
@@ -5428,21 +5428,6 @@ function ComposerImpl(
       )}
     >
       {replaceDraftDialog}
-      {/* Hidden file input for the attach button */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        accept={fileAccept}
-        className="hidden"
-        onChange={(e) => {
-          if (e.target.files) {
-            addFiles(Array.from(e.target.files));
-            // Reset so the same file can be re-selected.
-            e.target.value = "";
-          }
-        }}
-      />
       {/* Drop cue, spanning the chat column this composer belongs to. */}
       {isDragActive && dropTarget ? <FileDropOverlay container={dropTarget} /> : null}
       {/* The composer stack above the card: trays dock onto the inset
@@ -5623,7 +5608,9 @@ function ComposerImpl(
             : readOnlyReason !== null
               ? readOnlyReason
               : isReadOnly
-                ? "You have read-only access to this session"
+                ? permissionLevel === LEVEL_COMMENT
+                  ? "You have comment-only access to this session"
+                  : "You have read-only access to this session"
                 : sendBlockedOffline && sendDisabledReason === null
                   ? offlinePlaceholder
                   : hasPendingElicitation
@@ -5817,36 +5804,52 @@ function ComposerImpl(
         actions={{
           leading: (
             <>
-              <ComposerAddMenu
-                disabled={false}
-                attachDisabled={
-                  disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw
-                }
-                onAttach={openFilePicker}
-                paletteSource={composerSessionId ? `composer:${composerSessionId}` : undefined}
-                showGoal={showGoalControl || showClaudeGoalControl || showPollyCodexGoalControl}
-                onGoal={openGoalDialog}
-                goalDisabled={!composerSessionId || (!showGoalControl && isReadOnly)}
-                goalActive={goal !== null}
-                goalDescription={goal ? "View or update your goal" : "Set a goal for this session"}
-                showPlan={showCodexPlanMode}
-                onPlan={togglePlanMode}
-                planDisabled={isReadOnly || planModeBusy}
-                planActive={codexPlanMode}
-                planLabel={codexPlanMode ? "Exit Plan mode" : "Enter Plan mode"}
-                onSideChat={
-                  composerSessionId &&
-                  !isReadOnly &&
-                  supportsSideChat(sessionHarness, canStartSideChat)
-                    ? startSideChat
-                    : undefined
-                }
-                onWorkflow={canStartWorkflow ? openWorkflowDialog : undefined}
-                savedWorkflows={savedWorkflows.workflows}
-                workflowPagination={savedWorkflows.pagination}
-                onRunSavedWorkflow={canStartWorkflow ? runSavedWorkflow : undefined}
-                onOpen={savedWorkflows.refresh}
-              />
+              <div className="relative flex shrink-0 items-center">
+                <ComposerAddMenu
+                  disabled={false}
+                  attachDisabled={
+                    disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw
+                  }
+                  onAttach={openFilePicker}
+                  paletteSource={composerSessionId ? `composer:${composerSessionId}` : undefined}
+                  showGoal={showGoalControl || showClaudeGoalControl || showPollyCodexGoalControl}
+                  onGoal={openGoalDialog}
+                  goalDisabled={!composerSessionId || (!showGoalControl && isReadOnly)}
+                  goalActive={goal !== null}
+                  goalDescription={
+                    goal ? "View or update your goal" : "Set a goal for this session"
+                  }
+                  showPlan={showCodexPlanMode}
+                  onPlan={togglePlanMode}
+                  planDisabled={isReadOnly || planModeBusy}
+                  planActive={codexPlanMode}
+                  planLabel={codexPlanMode ? "Exit Plan mode" : "Enter Plan mode"}
+                  onSideChat={
+                    composerSessionId &&
+                    !isReadOnly &&
+                    supportsSideChat(sessionHarness, canStartSideChat)
+                      ? startSideChat
+                      : undefined
+                  }
+                  onWorkflow={canStartWorkflow ? openWorkflowDialog : undefined}
+                  savedWorkflows={savedWorkflows.workflows}
+                  workflowPagination={savedWorkflows.pagination}
+                  onRunSavedWorkflow={canStartWorkflow ? runSavedWorkflow : undefined}
+                  onOpen={savedWorkflows.refresh}
+                />
+                <ComposerFileInput
+                  ref={fileInputRef}
+                  multiple
+                  accept={fileAccept}
+                  onChange={(e) => {
+                    if (e.target.files) {
+                      addFiles(Array.from(e.target.files));
+                      // Reset so the same file can be re-selected.
+                      e.target.value = "";
+                    }
+                  }}
+                />
+              </div>
               {!subAgentLabel && composerSessionId && (
                 <MobileHeaderControlPortal
                   sessionId={composerSessionId}
