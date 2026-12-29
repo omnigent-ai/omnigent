@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import shutil
+import threading
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -45,6 +46,51 @@ _logger = logging.getLogger(__name__)
 
 OWNER_PID_FILENAME = "owner.pid"
 _LOCK_DIR_NAME = ".locks"
+
+# The session each bridge dir serves, as this process last bound it. The agent
+# can rewrite every file in a bridge dir, so a relay decides from this instead.
+_BOUND_BRIDGE_SESSIONS: dict[str, str] = {}
+_BOUND_BRIDGE_SESSIONS_LOCK = threading.Lock()
+
+
+def bind_bridge_session(bridge_dir: Path, session_id: str) -> None:
+    """
+    Record that *bridge_dir* now serves *session_id* in this process.
+
+    Called by trusted code only: a relay start for the session, or a committed
+    ``/clear`` rotation onto it.
+
+    :param bridge_dir: Native bridge directory, e.g. ``Path("/tmp/agy/ab12")``.
+    :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
+    """
+    with _BOUND_BRIDGE_SESSIONS_LOCK:
+        _BOUND_BRIDGE_SESSIONS[os.path.abspath(os.fspath(bridge_dir))] = session_id
+
+
+def release_bridge_session(bridge_dir: Path, session_id: str) -> None:
+    """
+    Forget *bridge_dir*'s binding when it still names *session_id*.
+
+    A binding a later relay start or rotation replaced is kept.
+
+    :param bridge_dir: Native bridge directory.
+    :param session_id: Session whose relay is closing, e.g. ``"conv_abc123"``.
+    """
+    key = os.path.abspath(os.fspath(bridge_dir))
+    with _BOUND_BRIDGE_SESSIONS_LOCK:
+        if _BOUND_BRIDGE_SESSIONS.get(key) == session_id:
+            del _BOUND_BRIDGE_SESSIONS[key]
+
+
+def bound_bridge_session(bridge_dir: Path) -> str | None:
+    """
+    Return the session this process last bound to *bridge_dir*.
+
+    :param bridge_dir: Native bridge directory.
+    :returns: Session id, or ``None`` when this process never bound one.
+    """
+    with _BOUND_BRIDGE_SESSIONS_LOCK:
+        return _BOUND_BRIDGE_SESSIONS.get(os.path.abspath(os.fspath(bridge_dir)))
 
 
 def native_bridge_data_dir() -> Path:

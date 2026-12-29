@@ -82,6 +82,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
     spawn_env_builders,
 )
+from omnigent.harnesses.antigravity_native import bridge as antigravity_native_bridge
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
@@ -909,6 +910,187 @@ async def _start_codex_relay_for_inbound_transfer(
         extra={"session_id": session_id},
     )
     await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
+
+
+# The reader binds the new session, then transfers the terminal and writes bridge
+# state. Its client gives each request 30 s per phase and gives up the rotation
+# on a timeout, so past this window the transfer can no longer commit.
+_ANTIGRAVITY_TRANSFER_COMMIT_TIMEOUT_S = 300.0
+_ANTIGRAVITY_TRANSFER_COMMIT_POLL_S = 0.25
+_ANTIGRAVITY_TRANSFER_COMMIT_MAX_POLL_S = 5.0
+
+
+async def _antigravity_transfer_committed(
+    session_id: str,
+    bridge_dir: Path,
+    terminal_registry: TerminalRegistry,
+    *,
+    timeout_s: float,
+    poll_s: float,
+) -> bool:
+    """
+    Wait until the agy terminal and the bridge state both name *session_id*.
+
+    The runner's own terminal registry shows the transfer; ``state.json``, which
+    the reader writes after it, shows that the reader rebound.
+
+    :param session_id: Newly-bound session id, e.g. ``"conv_new"``.
+    :param bridge_dir: The shared antigravity bridge directory.
+    :param terminal_registry: The runner's terminal registry.
+    :param timeout_s: Seconds to wait before giving up.
+    :param poll_s: Seconds before the second check; the gap then doubles up
+        to :data:`_ANTIGRAVITY_TRANSFER_COMMIT_MAX_POLL_S`.
+    :returns: ``True`` once both name the session; ``False`` on timeout.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while True:
+        if terminal_registry.get(session_id, "antigravity", "main") is not None:
+            state = antigravity_native_bridge.read_bridge_state(bridge_dir)
+            if state is not None and state.session_id == session_id:
+                return True
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(poll_s, remaining))
+        poll_s = min(poll_s * 2, _ANTIGRAVITY_TRANSFER_COMMIT_MAX_POLL_S)
+
+
+async def _start_antigravity_relay_for_inbound_transfer(
+    session_id: str,
+    *,
+    server_client: httpx.AsyncClient | None,
+    session_labels: Mapping[str, str] | None,
+    ensure_comment_relay: Callable[..., Awaitable[None]],
+    terminal_registry: TerminalRegistry,
+    commit_timeout_s: float = _ANTIGRAVITY_TRANSFER_COMMIT_TIMEOUT_S,
+    commit_poll_s: float = _ANTIGRAVITY_TRANSFER_COMMIT_POLL_S,
+    relay_retry_backoff_s: float = _CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S,
+) -> None:
+    """
+    Start the tool relay of an antigravity-native session whose terminal transfers in.
+
+    Such a session skips auto-create, which is what starts the relay. The shared
+    bridge dir then keeps advertising the previous session's relay, which
+    refuses the new session's calls. The runner binds the new session before
+    the reader transfers the terminal, and a failed transfer leaves the reader
+    on the previous session, so the relay is published only once the transfer
+    has committed; until then the previous advertisement stays.
+
+    :param session_id: Newly-bound session id, e.g. ``"conv_new"``.
+    :param server_client: Omnigent client to resolve the bridge id label;
+        ``None`` without ``session_labels`` leaves the bridge unknown, so no
+        relay starts.
+    :param session_labels: Labels supplied by the initialization envelope.
+        ``None``, or labels without the bridge id, select the labels callback.
+    :param ensure_comment_relay: The runner's relay starter.
+    :param terminal_registry: The runner's terminal registry, which shows the transfer.
+    :param commit_timeout_s: Seconds to wait for the transfer to commit.
+    :param commit_poll_s: Seconds before the second commit check.
+    :param relay_retry_backoff_s: Seconds between relay start attempts.
+    :returns: None.
+    """
+    from omnigent.harnesses.claude_native.bridge import tool_relay_session_id
+
+    label_key = antigravity_native_bridge.ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY
+    labels = session_labels
+    # The inbound check derived the bridge from the server's labels, so an
+    # envelope without the bridge id must not fall back to the session id.
+    if (labels is None or not labels.get(label_key)) and server_client is not None:
+        labels = await _session_labels_for_runner_spawn(
+            server_client=server_client,
+            session_id=session_id,
+        )
+    if labels is None:
+        return
+    bridge_dir = antigravity_native_bridge.bridge_dir_for_bridge_id(
+        labels.get(label_key) or session_id
+    )
+    if not await _antigravity_transfer_committed(
+        session_id,
+        bridge_dir,
+        terminal_registry,
+        timeout_s=commit_timeout_s,
+        poll_s=commit_poll_s,
+    ):
+        _logger.warning(
+            "Antigravity terminal transfer did not commit; keeping the previous relay: session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+        return
+    antigravity_native_bridge.write_mcp_bridge_config(bridge_dir)
+    _logger.info(
+        "Starting the antigravity tool relay for a session whose terminal transfers in: "
+        "session=%s",
+        session_id,
+        extra={"session_id": session_id},
+    )
+    # ensure_comment_relay logs a failed start instead of raising, so retry
+    # until the relay advertises the session, as the Claude transfer does.
+    for attempt in range(1, _CLAUDE_TRANSFER_RELAY_ATTEMPTS + 1):
+        await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
+        if tool_relay_session_id(bridge_dir) == session_id:
+            return
+        if attempt < _CLAUDE_TRANSFER_RELAY_ATTEMPTS:
+            await asyncio.sleep(relay_retry_backoff_s)
+    _logger.warning(
+        "Antigravity tool relay for a transferred session not advertised after %d attempts: "
+        "session=%s",
+        _CLAUDE_TRANSFER_RELAY_ATTEMPTS,
+        session_id,
+        extra={"session_id": session_id},
+    )
+
+
+def _schedule_antigravity_relay_for_inbound_transfer(
+    session_id: str,
+    *,
+    server_client: httpx.AsyncClient | None,
+    session_labels: Mapping[str, str] | None,
+    ensure_comment_relay: Callable[..., Awaitable[None]],
+    terminal_registry: TerminalRegistry | None,
+    background_tasks: set[asyncio.Task[Any]],
+) -> asyncio.Task[None] | None:
+    """
+    Start :func:`_start_antigravity_relay_for_inbound_transfer` in the background.
+
+    In the background, as the codex and Claude relays are, so session init does
+    not wait for the transfer.
+
+    :param session_id: Newly-bound session id, e.g. ``"conv_new"``.
+    :param server_client: Omnigent client to resolve the bridge id label.
+    :param session_labels: Labels supplied by the initialization envelope.
+    :param ensure_comment_relay: The runner's relay starter.
+    :param terminal_registry: The runner's terminal registry.
+    :param background_tasks: The runner's set of tasks to keep alive.
+    :returns: The task, or ``None`` when the runner has no terminal registry to
+        show the transfer.
+    """
+    if terminal_registry is None:
+        return None
+
+    async def _start() -> None:
+        try:
+            await _start_antigravity_relay_for_inbound_transfer(
+                session_id,
+                server_client=server_client,
+                session_labels=session_labels,
+                ensure_comment_relay=ensure_comment_relay,
+                terminal_registry=terminal_registry,
+            )
+        except Exception:
+            _logger.exception(
+                "Failed to start the comment relay for transferred session %s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+
+    with scheduled_run_scope(None, session_id=session_id):
+        task = asyncio.create_task(_start(), name=f"antigravity-comment-relay:{session_id}")
+    task.add_done_callback(background_tasks.discard)
+    background_tasks.add(task)
+    return task
 
 
 async def _get_server_version(server_client: httpx.AsyncClient) -> str | None:
@@ -4383,6 +4565,7 @@ def create_runner_app(
             ) = None
             _codex_transfer_inbound = False
             _claude_transfer_inbound = False
+            _antigravity_transfer_inbound = False
 
             if harness_name == "claude-native":
 
@@ -4555,6 +4738,7 @@ def create_runner_app(
             elif harness_name == "antigravity-native":
 
                 async def _antigravity_pre_launch(has_terminal: bool) -> PreLaunchResult:
+                    nonlocal _antigravity_transfer_inbound
                     needs = (
                         await _session_payload_for_host_spawn_check(server_client, session_id)
                     ) is not None
@@ -4572,6 +4756,7 @@ def create_runner_app(
                             extra={"session_id": session_id},
                         )
                         if inbound:
+                            _antigravity_transfer_inbound = True
                             return PreLaunchResult(skip=True)
                     if not needs:
                         _logger.info(
@@ -4653,6 +4838,15 @@ def create_runner_app(
                     )
                 _relay_task.add_done_callback(_background_tasks.discard)
                 _background_tasks.add(_relay_task)
+            elif _antigravity_transfer_inbound:
+                _schedule_antigravity_relay_for_inbound_transfer(
+                    session_id,
+                    server_client=server_client,
+                    session_labels=init_context.labels,
+                    ensure_comment_relay=_ensure_comment_relay_started,
+                    terminal_registry=resource_registry.terminal_registry,
+                    background_tasks=_background_tasks,
+                )
             elif _codex_transfer_inbound:
 
                 async def _start_codex_relay_early() -> None:
