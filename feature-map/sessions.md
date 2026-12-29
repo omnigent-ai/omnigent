@@ -66,7 +66,9 @@ the header menu), and each place is a separate entry point.
   and right-click menus. A shared session pinned earlier keeps its pin but stays out of
   Pinned and offers no Unpin on its row.
 - `pin-undo`: unpinning shows an Undo toast that re-pins the session into its
-  old Pinned slot. Dragging a pinned row into a folder unpins it without one.
+  old Pinned slot. The toast closes after 5 seconds, even while the pointer rests on
+  it, and its × closes it at once. Dragging a pinned row into a folder unpins it
+  without one.
 - `pin-reorder`: drag a pinned row onto another pinned row to change the Pinned
   order, which persists across reloads; dropping an unpinned row onto a pinned
   row pins it above or below that row, by the half it's released over, and
