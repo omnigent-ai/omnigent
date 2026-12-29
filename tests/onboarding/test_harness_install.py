@@ -2236,10 +2236,15 @@ def _claude_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> hi.Harne
 def test_harness_cli_unusable_reason_names_an_outdated_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An outdated CLI is named with its version and the supported range, from one probe."""
+    """An outdated CLI is named with its version and the supported range, from one probe.
+
+    Once that probe's outcome expires, the CLI isn't blamed until it's probed again.
+    """
     spec = _claude_on_path(tmp_path, monkeypatch)
     probes: list[list[str]] = []
     monkeypatch.setattr(hi, "run_isolated", _version_probe("0.0.1 (Claude Code)\n", probes))
+    now = 100.0
+    monkeypatch.setattr(hi, "time", SimpleNamespace(monotonic=lambda: now))
 
     # The launch preflight refuses the CLI, and the reason comes from its probe.
     assert hi.missing_harness_cli("claude-native", hi.READINESS_CLI_PROBE_TIMEOUT_S) is spec
@@ -2247,6 +2252,13 @@ def test_harness_cli_unusable_reason_names_an_outdated_version(
 
     assert reason == f"claude 0.0.1 is outside the supported range >={spec.min_version}"
     assert len(probes) == 1
+
+    now += hi._VERSION_PROBE_CACHE_TTL_S
+    assert hi.harness_cli_unusable_reason("claude-native") is None
+    assert len(probes) == 1
+    assert hi.missing_harness_cli("claude-native", hi.READINESS_CLI_PROBE_TIMEOUT_S) is spec
+    assert hi.harness_cli_unusable_reason("claude-native") == reason
+    assert len(probes) == 2
 
 
 def test_harness_cli_unusable_reason_names_both_range_bounds(
