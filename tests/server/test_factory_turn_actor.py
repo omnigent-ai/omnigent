@@ -495,6 +495,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             "different-author-access-check-cost",
             "different-author-child-access-check-cost",
         }:
+            client._transport.app.state.factory_push._clock = lambda: 0
             failed, warmup = await _call(client, agent, "ticket_create", title="Warmup")
             assert not failed, warmup
             with recorded_statements(db_uri, own_work_only=True) as baseline:
