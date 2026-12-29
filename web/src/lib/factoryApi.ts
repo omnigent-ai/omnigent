@@ -1368,12 +1368,13 @@ export function listTicketSessions(
   projectId: string,
   ticketId: string,
   after: string | null = null,
+  summaries = false,
 ): Promise<Page<TicketSession>> {
   return request(
     ticketPath(
       projectId,
       ticketId,
-      `/sessions${query({ after, limit: PAGE, names: "true", summaries: "true" })}`,
+      `/sessions${query({ after, limit: PAGE, names: "true", summaries: summaries ? "true" : undefined })}`,
     ),
   );
 }

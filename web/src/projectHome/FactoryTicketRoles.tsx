@@ -372,13 +372,15 @@ export function FactoryTicketRoles({
   const queryClient = useQueryClient();
   const sessions = useInfiniteQuery({
     queryKey: [...factoryKeys.ticket(projectId, ticketId), "sessions"],
-    queryFn: async ({ pageParam }) => {
+    queryFn: async ({ pageParam, queryKey }) => {
+      const summaries = queryClient.getQueryData(queryKey) === undefined;
       const startedAt = Date.now();
       const marker = muteReadMarker();
-      const page = await listTicketSessions(projectId, ticketId, pageParam);
+      const page = await listTicketSessions(projectId, ticketId, pageParam, summaries);
       const receivedAt = Date.now();
       for (const link of page.data) {
-        if (link.session) seedSessionRow(queryClient, link.session, receivedAt, marker, startedAt);
+        if (summaries && link.session)
+          seedSessionRow(queryClient, link.session, receivedAt, marker, startedAt);
       }
       return page;
     },

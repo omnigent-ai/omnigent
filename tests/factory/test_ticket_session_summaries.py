@@ -4,12 +4,15 @@ import asyncio
 import json
 import time
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from starlette.requests import Request
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.factory.access import FactoryAccess, FactoryCaller
 from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
@@ -32,15 +35,20 @@ from omnigent.server.routes._sessions.orchestration import (
     get_session_summaries,
 )
 from omnigent.server.routes.sessions.routes_core import session_list_access
-from omnigent.server.sharing_settings import SharingMode
+from omnigent.server.sharing_settings import (
+    SharingMode,
+    public_sharing_policy_scope,
+)
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import (
+    MAX_STORED_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     STARTUP_LABEL,
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.saved_inputs import seed_saved_inputs
 from tests._helpers.statements import recorded_statements
 from tests.factory.test_ticket_journeys import board as board
 from tests.factory.test_ticket_journeys import mock_llm as mock_llm
@@ -54,8 +62,11 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture(autouse=True)
-def clear_pending_prompts():
-    """Isolate the process-local prompt index used by the real snapshot serializer."""
+def isolate_snapshot_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Isolate snapshot state and exercise public grants on an authenticated server."""
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0")
+    monkeypatch.setenv("OMNIGENT_PUBLIC_SHARING_MAX_LEVEL", "edit")
+    monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "server-state"))
     yield
     pending_elicitations.reset_for_tests()
 
@@ -300,10 +311,17 @@ async def test_summary_roster_caps_concurrent_runner_probes(board: Any, db_uri: 
     assert 1 < peak <= _SESSION_SUMMARY_CONCURRENCY
 
 
-@pytest.mark.parametrize("policy", [False, True], ids=["policy-off", "policy-on"])
-@pytest.mark.parametrize("grant", ["owner", "edit", "read", "public", "project-role", "admin"])
+@pytest.mark.parametrize(
+    ("grant", "policies"),
+    [
+        pytest.param(grant, (policy,), id=f"{grant}-policy-{'on' if policy else 'off'}")
+        for grant in ("owner", "edit", "read", "public", "project-role", "admin")
+        for policy in (False, True)
+    ]
+    + [pytest.param("read-and-public-edit", (True, False), id="read-and-public-edit")],
+)
 async def test_summary_access_fields_match_detail(
-    board: Any, db_uri: str, policy: bool, grant: str
+    board: Any, db_uri: str, policies: tuple[bool, ...], grant: str
 ) -> None:
     """Roster access fields match the detail endpoint across grants and live policy states."""
     ticket = await board.request("POST", title="Access parity")
@@ -319,63 +337,199 @@ async def test_summary_access_fields_match_detail(
     elif grant == "public":
         permissions.ensure_user(RESERVED_USER_PUBLIC)
         permissions.grant(RESERVED_USER_PUBLIC, session_id, LEVEL_READ)
+    elif grant == "read-and-public-edit":
+        permissions.grant(BOB, session_id, LEVEL_READ)
+        permissions.ensure_user(RESERVED_USER_PUBLIC)
+        permissions.grant(RESERVED_USER_PUBLIC, session_id, LEVEL_EDIT)
     elif grant == "admin":
         permissions.set_admin(BOB, True)
         assert permissions.is_admin(BOB)
-    board.app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "factory" if policy else ""}
-    )
-    if policy:
-        page = await board.request(
-            "GET", f"/{ticket['id']}/sessions?names=true&summaries=true", user=AS_BOB
+    for policy in policies:
+        board.app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "factory" if policy else ""}
         )
-    else:
-        # The HTTP roster is gated off with Factory; exercise its real enrichment below that gate.
-        project = SqlAlchemyProjectStore(db_uri).get(board.project, user_id=ALICE)
-        assert project is not None
-        request = Request({"type": "http", "app": board.app, "headers": []})
-        access = FactoryAccess(
-            auth_provider=UnifiedAuthProvider(source="header"),
-            conversation_store=store,
-            permission_store=permissions,
-            session_access=partial(
-                session_list_access, permission_store=permissions, conversation_store=store
-            ),
-            session_summaries=partial(
-                get_session_summaries,
-                conversation_store=store,
-                agent_store=board.factory.agent_store,
-                agent_cache=board.factory.agent_cache,
-                liveness_lookup=None,
-                runner_exit_reports=None,
-            ),
-        )
-        with project_session_access_scope(board.factory):
-            page = await summarize_linked_sessions(
-                request,
-                board.factory,
-                FactoryCaller(BOB, project, LEVEL_READ),
-                access,
-                {"data": [{"session_id": session_id, "involvement": None}], "next_cursor": None},
+        if policy:
+            page = await board.request(
+                "GET", f"/{ticket['id']}/sessions?names=true&summaries=true", user=AS_BOB
             )
+        else:
+            # With Factory off, exercise the real enrichment below the HTTP gate.
+            project = SqlAlchemyProjectStore(db_uri).get(board.project, user_id=ALICE)
+            assert project is not None
+            request = Request({"type": "http", "app": board.app, "headers": []})
+            access = FactoryAccess(
+                auth_provider=UnifiedAuthProvider(source="header"),
+                conversation_store=store,
+                permission_store=permissions,
+                session_access=partial(
+                    session_list_access, permission_store=permissions, conversation_store=store
+                ),
+                session_summaries=partial(
+                    get_session_summaries,
+                    conversation_store=store,
+                    agent_store=board.factory.agent_store,
+                    agent_cache=board.factory.agent_cache,
+                    liveness_lookup=None,
+                    runner_exit_reports=None,
+                ),
+            )
+            with (
+                project_session_access_scope(board.factory),
+                public_sharing_policy_scope(board.app.state.public_sharing_max_level),
+            ):
+                page = await summarize_linked_sessions(
+                    request,
+                    board.factory,
+                    FactoryCaller(BOB, project, LEVEL_READ),
+                    access,
+                    {
+                        "data": [{"session_id": session_id, "involvement": None}],
+                        "next_cursor": None,
+                    },
+                )
+        detail = await board.client.get(
+            f"/v1/sessions/{session_id}?include_items=false&include_usage=false", headers=AS_BOB
+        )
+        row = page["data"][0]
+        if not policy and grant == "project-role":
+            assert detail.status_code == 404
+            assert row["redacted"] is True and row["session"] is None
+            return
+        assert detail.status_code == 200, detail.text
+        wire = detail.json()
+        if grant in ("owner", "admin"):
+            assert wire["permission_level"] == LEVEL_OWNER
+        if grant == "read-and-public-edit":
+            assert wire["permission_level"] == (LEVEL_READ if policy else LEVEL_EDIT)
+        assert row["redacted"] is False
+        assert (
+            row["session"]["side_chat_allowed"] == wire["side_chat_allowed"] == (grant == "owner")
+        )
+        for key in wire:
+            if "permission" in key or "level" in key or key == "labels":
+                assert row["session"][key] == wire[key], key
+        assert row["session"]["labels"][ROLE_CONTINUATION_SOURCE_LABEL_KEY] == session_id
+
+
+async def test_session_list_preserves_user_first_level_for_mixed_grants(
+    board: Any, db_uri: str
+) -> None:
+    """The session list intentionally keeps main's user-first level for mixed grants."""
+    session_id = _seed_session(db_uri, ALICE)
+    board.factory.conversation_store.set_conversation_project(session_id, board.project)
+    permissions = board.app.state.permission_store
+    permissions.grant(BOB, session_id, LEVEL_READ)
+    permissions.ensure_user(RESERVED_USER_PUBLIC)
+    permissions.grant(RESERVED_USER_PUBLIC, session_id, LEVEL_EDIT)
+    board.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    listed = await board.client.get("/v1/sessions", headers=AS_BOB)
+    assert listed.status_code == 200, listed.text
+    row = next(row for row in listed.json()["data"] if row["id"] == session_id)
+    assert row["permission_level"] == LEVEL_READ
     detail = await board.client.get(
         f"/v1/sessions/{session_id}?include_items=false&include_usage=false", headers=AS_BOB
     )
-    row = page["data"][0]
-    if not policy and grant == "project-role":
-        assert detail.status_code == 404
-        assert row["redacted"] is True and row["session"] is None
-        return
     assert detail.status_code == 200, detail.text
-    wire = detail.json()
-    if grant in ("owner", "admin"):
-        assert wire["permission_level"] == LEVEL_OWNER
-    assert row["redacted"] is False
-    assert row["session"]["side_chat_allowed"] == wire["side_chat_allowed"] == (grant == "owner")
-    for key in wire:
-        if "permission" in key or "level" in key or key == "labels":
-            assert row["session"][key] == wire[key], key
-    assert row["session"]["labels"][ROLE_CONTINUATION_SOURCE_LABEL_KEY] == session_id
+    assert detail.json()["permission_level"] == LEVEL_EDIT
+
+
+@pytest.mark.parametrize("failure", ["overflow-bounded", "overflow-delivery", "missing-agent"])
+async def test_summary_session_failure_keeps_healthy_neighbor(
+    board: Any, db_uri: str, failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A broken session keeps its own detail error without taking healthy roster cards with it."""
+    ticket = await board.request("POST", title="Partial roster")
+    store = board.factory.conversation_store
+    healthy = _seed_session(db_uri, ALICE)
+    if failure == "missing-agent":
+        broken = store.create_conversation(project_id=board.project).id
+        board.app.state.permission_store.grant(ALICE, broken, LEVEL_OWNER)
+    else:
+        broken = _seed_session(db_uri, ALICE)
+    for sid in (healthy, broken):
+        store.set_conversation_project(sid, board.project)
+        await board.request("PUT", f"/{ticket['id']}/sessions/{sid}")
+    if failure.startswith("overflow"):
+        enable_snapshot_metadata(board, db_uri, failure == "overflow-delivery")
+        board.app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "factory,bounded_store_reads"}
+        )
+        saved = NewConversationItem(
+            type="message",
+            response_id=PENDING_INPUT_RESPONSE_ID,
+            status="failed",
+            data=MessageData(role="user", content=[{"type": "input_text", "text": "Saved input"}]),
+        )
+        for sid, count in ((healthy, 1), (broken, MAX_STORED_PENDING_INPUTS + 1)):
+            store.set_labels(sid, {STARTUP_LABEL: "ready"})
+            seed_saved_inputs(store, sid, [saved] * count)
+    page = await board.request("GET", f"/{ticket['id']}/sessions?names=true&summaries=true")
+    rows = {row["session_id"]: row for row in page["data"]}
+    assert rows[broken]["session"] is None and rows[broken]["redacted"] is False
+    detail = await board.client.get(
+        f"/v1/sessions/{healthy}?include_items=false&include_usage=false", headers=AS_ALICE
+    )
+    assert detail.status_code == 200, detail.text
+    assert rows[healthy]["session"] == detail.json()
+    diagnostic = (
+        "Could not read saved inputs (OmnigentError)"
+        if failure.startswith("overflow")
+        else "Could not build session summary (OmnigentError)"
+    )
+    entries = [record for record in caplog.records if record.getMessage() == diagnostic]
+    assert [record.getMessage() for record in entries] == [diagnostic]
+    assert entries[0].exc_info is None
+    refused = await board.client.get(
+        f"/v1/sessions/{broken}?include_items=false&include_usage=false", headers=AS_ALICE
+    )
+    assert refused.status_code == (409 if failure.startswith("overflow") else 500)
+
+
+@pytest.mark.parametrize("source", ["metadata", "saved-inputs"])
+@pytest.mark.parametrize("error", [RuntimeError, TimeoutError], ids=["error", "timeout"])
+async def test_summary_batch_failure_leaves_readable_fallbacks(
+    board: Any,
+    db_uri: str,
+    source: str,
+    error: type[Exception],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Shared read failures retain a successful named roster and type-only diagnostics."""
+    ticket = await board.request("POST", title="Available roster")
+    store = board.factory.conversation_store
+    enable_snapshot_metadata(board, db_uri, False)
+    for _ in range(2):
+        sid = _seed_session(db_uri, ALICE)
+        store.set_conversation_project(sid, board.project)
+        store.set_labels(sid, {STARTUP_LABEL: "ready"})
+        await board.request("PUT", f"/{ticket['id']}/sessions/{sid}")
+    engine = get_or_create_engine(db_uri)
+
+    def fail_read(_connection, _cursor, statement, _parameters, _context, _many):
+        target = (
+            "agents.bundle_location" in statement
+            if source == "metadata"
+            else "UNION ALL" in statement and "FROM conversation_items" in statement
+        )
+        if target:
+            raise error("Private storage diagnostic")
+
+    sa.event.listen(engine, "before_cursor_execute", fail_read)
+    try:
+        page = await board.request("GET", f"/{ticket['id']}/sessions?names=true&summaries=true")
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fail_read)
+    assert len(page["data"]) == 2
+    assert all(row["session"] is None and row["redacted"] is False for row in page["data"])
+    diagnostic = f"Could not build session summaries ({error.__name__})"
+    assert [record.getMessage() for record in caplog.records] == [diagnostic]
+    assert caplog.records[0].exc_info is None
+    for row in page["data"]:
+        detail = await board.client.get(
+            f"/v1/sessions/{row['session_id']}?include_items=false&include_usage=false",
+            headers=AS_ALICE,
+        )
+        assert detail.status_code == 200, detail.text
 
 
 async def test_summary_deadline_keeps_completed_rows_and_detail_fallback(

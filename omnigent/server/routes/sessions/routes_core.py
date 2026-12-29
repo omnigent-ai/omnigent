@@ -157,6 +157,7 @@ from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
 from omnigent.server.permissions import (
     check_session_access,
     project_session_levels,
+    resolved_level,
     session_access_roots,
     session_owner_id,
 )
@@ -285,7 +286,6 @@ from omnigent.server.routes._sessions.helpers import (
     _same_provider_family,
     _scope_muted_label_seed,
     _session_change_runner_resolvable,
-    _session_list_permission_level,
     _session_status_cache,
     _session_status_from_cache,
     _set_read_state,
@@ -720,6 +720,23 @@ def _project_acl_levels(
     return set(governed), levels
 
 
+def _session_summary_permission_level(
+    user_id: str,
+    grants: list[SessionPermission],
+    user_is_admin: bool,
+    *,
+    project_level: int | None = None,
+) -> int | None:
+    """Use the detail read's grant projection only for roster summaries."""
+    by_user = {grant.user_id: grant.level for grant in grants}
+    level = resolved_level(
+        ResolvedAccess(user_is_admin, by_user.get(user_id), by_user.get(RESERVED_USER_PUBLIC))
+    )
+    if project_level is not None:
+        level = project_level if level is None else max(level, project_level, key=level_rank)
+    return level
+
+
 def session_list_access(
     user_id: str | None,
     conversations: Sequence[Conversation],
@@ -747,7 +764,7 @@ def session_list_access(
             follow_project_acl=factory_session_policy_enabled_for(user_id),
         )
     return {
-        conv.id: _session_list_permission_level(
+        conv.id: _session_summary_permission_level(
             user_id,
             grants.get(conv.id, []),
             user_is_admin,

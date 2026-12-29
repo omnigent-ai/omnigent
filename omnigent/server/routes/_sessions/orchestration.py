@@ -19782,37 +19782,48 @@ async def get_session_summaries(
             if startup is not None and queued_sessions:
                 batch = replace(batch, saved_inputs=await startup.snapshot_many(queued_sessions))
 
-            # Runner probes and bundle reads can wait on I/O; keep a page from flooding them.
+            # The cap is per request. Cancellation stops builds; executor threads and
+            # shielded probes can finish after the deadline.
             semaphore = asyncio.Semaphore(_SESSION_SUMMARY_CONCURRENCY)
 
             async def snapshot_for(conv: Conversation) -> None:
+                # An omitted queue must fall back to detail rather than appear empty.
+                if (
+                    startup is not None
+                    and STARTUP_LABEL in conv.labels
+                    and conv.id not in batch.saved_inputs
+                ):
+                    return
                 async with semaphore:
-                    agent = agents.get(conv.agent_id) if conv.agent_id else None
-                    snapshot = await _get_session_snapshot(
-                        conversation_store,
-                        conv.id,
-                        levels.get(conv.id),
-                        agent_store=agent_store if agent is not None else None,
-                        agent_cache=agent_cache,
-                        agent=agent,
-                        conversation=conv,
-                        include_items=False,
-                        include_usage=False,
-                        runner_exit_reports=runner_exit_reports,
-                        host_store=host_store,
-                        sandbox_config=sandbox_config,
-                        viewer_id=viewer_id,
-                        request=request,
-                        batch=batch,
-                    )
-                    finalize_session_snapshot(
-                        request, snapshot, conv, side_chat_ok=conv.id in owners
-                    )
-                    snapshots[conv.id] = snapshot
+                    try:
+                        agent = agents.get(conv.agent_id) if conv.agent_id else None
+                        snapshot = await _get_session_snapshot(
+                            conversation_store,
+                            conv.id,
+                            levels.get(conv.id),
+                            agent_store=agent_store if agent is not None else None,
+                            agent_cache=agent_cache,
+                            agent=agent,
+                            conversation=conv,
+                            include_items=False,
+                            include_usage=False,
+                            runner_exit_reports=runner_exit_reports,
+                            host_store=host_store,
+                            sandbox_config=sandbox_config,
+                            viewer_id=viewer_id,
+                            request=request,
+                            batch=batch,
+                        )
+                        finalize_session_snapshot(
+                            request, snapshot, conv, side_chat_ok=conv.id in owners
+                        )
+                        snapshots[conv.id] = snapshot
+                    except Exception as exc:  # noqa: BLE001
+                        _logger.warning("Could not build session summary (%s)", type(exc).__name__)
 
             await asyncio.gather(*(snapshot_for(conv) for conv in conversations))
-    except TimeoutError:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("Could not build session summaries (%s)", type(exc).__name__)
     return snapshots
 
 

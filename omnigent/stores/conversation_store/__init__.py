@@ -1033,7 +1033,7 @@ class ConversationStore(ABC):
     def pending_input_snapshots(
         self, startup_states: Mapping[str, str | None]
     ) -> dict[str, tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]]:
-        """Batch the saved-input rows and transcript neighbors for a page of snapshots."""
+        """Batch saved inputs and neighbors, omitting queues that exceed the read cap."""
         raise NotImplementedError
 
     def retry_pending_inputs(self, conversation_id: str) -> int:

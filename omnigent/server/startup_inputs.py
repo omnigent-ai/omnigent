@@ -1207,7 +1207,7 @@ class ManagedStartupInputs:
     async def snapshot_many(
         self, conversations: list[Conversation]
     ) -> dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
-        """Render a page's saved queues with one batched read of their persisted inputs."""
+        """Render a page's saved queues, omitting those the batch could not read."""
         saved = await asyncio.to_thread(
             self.conversations.pending_input_snapshots,
             {conv.id: conv.labels.get(STARTUP_LABEL) for conv in conversations},
@@ -1215,6 +1215,7 @@ class ManagedStartupInputs:
         return {
             conv.id: self._render_snapshot(conv.id, conv, *saved[conv.id])
             for conv in conversations
+            if conv.id in saved
         }
 
     async def snapshot(self, session_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

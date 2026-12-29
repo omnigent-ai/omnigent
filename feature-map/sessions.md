@@ -1093,10 +1093,11 @@ browser.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
-  sessions from ticket detail. The linked-session roster includes readable session snapshots
-  to populate the cards without individual reads on opening the ticket. Snapshot enrichment
-  has a two-second budget; unfinished cards load through their individual reads. Older
-  servers keep the individual reads; unavailable sessions and status refreshes behave the same.
+  sessions from ticket detail. Without a cached roster, the first load includes readable
+  session snapshots to populate the cards without individual reads. Cached reopens and
+  roster refreshes read names only; cards retain their detail cache and polling. Snapshot
+  enrichment has a two-second budget; unfinished or failed summaries use individual reads.
+  Older servers keep individual reads; unavailable sessions and status refreshes behave the same.
   In narrow layouts, role and linked-session rows show
   the status on the name's line, with the description below. Wide layouts use name,
   description, and right-aligned status columns. **Needs response** means a real

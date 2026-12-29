@@ -1660,7 +1660,7 @@ def _session_list_permission_level(
     *,
     project_level: int | None = None,
 ) -> int | None:
-    """Project the same effective level for a list row and a roster snapshot."""
+    """Combine a list row's existing grant level with its project level."""
     level = _permission_level_from_grants(user_id, grants, is_admin)
     if project_level is not None:
         level = project_level if level is None else max(level, project_level, key=level_rank)

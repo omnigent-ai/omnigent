@@ -19,7 +19,7 @@ import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { getCachedServerInfo, resolveServerInfo } from "@/lib/capabilities";
 import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { conversation } from "@/test/sidebarMockHelpers";
-import type { ProjectIdentity } from "@/lib/factoryApi";
+import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 
 async function pollingPolicy(enabled: boolean) {
@@ -1026,7 +1026,7 @@ async function renderSummaryRoster(
                   session_id: row.id,
                   involvement: "Linked work",
                   redacted: denied && index === 0,
-                  ...(summaries
+                  ...(summaries && url.searchParams.get("summaries") === "true"
                     ? { session: (denied || deferred) && index === 0 ? null : row }
                     : {}),
                 })),
@@ -1038,29 +1038,31 @@ async function renderSummaryRoster(
   });
   await pollingPolicy(reducedPolling);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const view = render(
-    <QueryClientProvider client={client}>
-      <MemoryRouter>
-        <SessionUpdatesProvider>
-          <TooltipProvider>
-            <FactoryTicketRoles
-              projectId="demo"
-              ticketId="ticket"
-              labels={[]}
-              ask={null}
-              viewerId="viewer"
-            />
-          </TooltipProvider>
-        </SessionUpdatesProvider>
-      </MemoryRouter>
-    </QueryClientProvider>,
-  );
+  const mount = () =>
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <SessionUpdatesProvider>
+            <TooltipProvider>
+              <FactoryTicketRoles
+                projectId="demo"
+                ticketId="ticket"
+                labels={[]}
+                ask={null}
+                viewerId="viewer"
+              />
+            </TooltipProvider>
+          </SessionUpdatesProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+  const view = mount();
   await act(async () => {
     await vi.advanceTimersByTimeAsync(300);
   });
   expect(screen.getAllByTestId("factory-role-card")).toHaveLength(10);
   const detailRequests = () => requests.filter((url) => url.pathname.startsWith("/v1/sessions/"));
-  return { ...view, client, requests, detailRequests, rows };
+  return { ...view, mount, client, requests, detailRequests, rows };
 }
 
 it.each([false, true])(
@@ -1140,3 +1142,60 @@ it("loads a readable null summary from the card's current detail read", async ()
   unmount();
   client.clear();
 });
+
+it.each(["refetch", "invalidate"] as const)(
+  "keeps seeded cards when a roster %s reads names only",
+  async (operation) => {
+    /** Only the first roster read builds snapshots, and names-only refreshes preserve card data. */
+    const { client, unmount, requests, detailRequests } = await renderSummaryRoster(true, true);
+    const cardKey = ["conversation-backfill", "summary-0"];
+    const before = client.getQueryState(cardKey)!;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+      const read =
+        operation === "refetch"
+          ? client.refetchQueries({
+              queryKey: [...factoryKeys.ticket("demo", "ticket"), "sessions"],
+            })
+          : client.invalidateQueries({ queryKey: factoryKeys.ticket("demo", "ticket") });
+      await vi.advanceTimersByTimeAsync(300);
+      await read;
+    });
+    const rosters = requests.filter((url) => url.pathname.endsWith("/tickets/ticket/sessions"));
+    expect(rosters.map((url) => url.searchParams.get("summaries"))).toEqual(["true", null]);
+    expect(detailRequests()).toHaveLength(0);
+    expect(client.getQueryData(cardKey)).toBe(before.data);
+    expect(client.getQueryState(cardKey)!.dataUpdatedAt).toBe(before.dataUpdatedAt);
+    unmount();
+    client.clear();
+  },
+);
+
+it.each([1_000, 60_000])(
+  "reopens a cached roster after %i ms without rebuilding summaries or duplicating card reads",
+  async (elapsed) => {
+    /** Cached reopens use names only and each stale card gets at most its ordinary detail read. */
+    const { client, mount, unmount, requests, detailRequests, rows } = await renderSummaryRoster(
+      true,
+      true,
+    );
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(elapsed);
+    });
+    const reopened = mount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    const rosters = requests.filter((url) => url.pathname.endsWith("/tickets/ticket/sessions"));
+    expect(rosters.map((url) => url.searchParams.get("summaries"))).toEqual(["true", null]);
+    expect(
+      detailRequests()
+        .map((url) => url.pathname)
+        .sort(),
+    ).toEqual(elapsed < 30_000 ? [] : rows.map((row) => `/v1/sessions/${row.id}`).sort());
+    expect(screen.getAllByTestId("factory-role-card")).toHaveLength(10);
+    reopened.unmount();
+    client.clear();
+  },
+);

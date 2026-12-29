@@ -5844,7 +5844,7 @@ class SqlAlchemyConversationStore(ConversationStore):
     def pending_input_snapshots(
         self, startup_states: Mapping[str, str | None]
     ) -> dict[str, tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]]:
-        """Read each saved queue through bounded index seeks, sharing page round trips."""
+        """Read saved queues through bounded index seeks, omitting queues over the read cap."""
         result: dict[
             str, tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]
         ] = {sid: ([], {}) for sid in startup_states}
@@ -5852,6 +5852,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         delivery_enabled = delivery is not None and delivery()
         failed_status = encode_item_status("failed")
         failures = []
+        # Each 20 queues shares one SELECT; failures add neighbor reads below.
         for ids in batched(startup_states, 20):
             parts = []
             for sid in ids:
@@ -5887,13 +5888,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             for row in rows:
                 grouped[row.conversation_id].append(row)
             selected = []
-            for queue in grouped.values():
+            for sid, queue in grouped.items():
                 queue.sort(key=lambda row: (row.position, row.id))
                 failed = [row for row in queue if row.status == failed_status]
                 if len(failed if delivery_enabled else queue) > MAX_STORED_PENDING_INPUTS and (
                     delivery_enabled or bounded_store_reads_enabled()
                 ):
-                    raise OmnigentError("Too many startup inputs to read", code=ErrorCode.CONFLICT)
+                    result.pop(sid)
+                    _logger.warning("Could not read saved inputs (%s)", OmnigentError.__name__)
+                    continue
                 waiting = [row for row in queue if row.status != failed_status]
                 selected.extend(
                     sorted(
