@@ -95,6 +95,7 @@ from omnigent.stores.space_store import (
     MAX_FILE_BYTES,
     MAX_OWNED_PAGE_SIZE,
     MAX_SPACE_NAME_CHARS,
+    AccessWithheld,
     PrefixedFiles,
     Space,
     SpaceFiles,
@@ -621,6 +622,12 @@ def _logical_revision(stored: dict) -> dict:
 
 def _encode_template_cursor(position: tuple[int, str]) -> str:
     return f"{-position[0]}.{position[1]}"
+
+
+def _keeps_link(permissions: SpacePermissions) -> bool:
+    """Whether the viewer keeps a pin or an opened entry for a space: they can read it, or
+    policy only withholds it for now."""
+    return permissions.read or permissions.withheld
 
 
 def _template_cursor(value: Any) -> tuple[int, str] | None:
@@ -1589,10 +1596,16 @@ class SpaceService:
             for item in opened
             if item["space_id"] in found and permissions.get(item["space_id"], NO_ACCESS).read
         ]
-        if len(readable) != len(opened):
+        kept = [
+            item
+            for item in opened
+            if item["space_id"] in found
+            and _keeps_link(permissions.get(item["space_id"], NO_ACCESS))
+        ]
+        if len(kept) != len(opened):
             # Revoked, deleted or now the viewer's own: forget them.
             try:
-                self._save_shelf("opened", "all", current, {"items": readable})
+                self._save_shelf("opened", "all", current, {"items": kept})
             except (StoreError, OSError):
                 _log.warning("could not prune the opened spaces", exc_info=True)
             for item in opened:
@@ -1844,7 +1857,8 @@ class SpaceService:
         """``(template ID, settings, published revision)`` of a template the viewer may use.
 
         :raises NotFound: For a malformed or unknown ID, one not shared with the viewer as a
-            template, or one not published.
+            template, or one not published (:class:`AccessWithheld` when policy refuses it only
+            for now).
         """
         if not isinstance(template_id, str):
             raise NotFound("Template not found")
@@ -2043,6 +2057,9 @@ class SpaceService:
                 found = self._template(entry["template_id"])
                 if self._owns_template(found[1]):
                     raise NotFound("The viewer's own template")
+            except AccessWithheld:
+                kept.append(entry)  # Refused by policy for now.
+                continue
             except NotFound:
                 forgotten = True  # Gone, no longer shared with the viewer, or theirs.
                 continue
@@ -2155,19 +2172,25 @@ class SpaceService:
         )
         return current, pins
 
-    def _readable_pins(self, pins: list[dict]) -> dict[str, Space]:
-        """The pinned spaces the viewer can still read, keyed by ID.
-
-        A space deleted, or no longer shared with them, since they pinned it drops out,
-        and so does its name.
-        """
+    def _kept_pins(self, pins: list[dict]) -> dict[str, tuple[Space, SpacePermissions]]:
+        """The pinned spaces the viewer can still read, and those withheld from them for now,
+        keyed by ID. One deleted, or no longer shared with them, since they pinned it drops
+        out."""
         ids = [pin["id"] for pin in pins if isinstance(pin.get("id"), str)]
         found = self.store.get_many(ids)
         permissions = self.access.permissions_many(self.viewer.user_id, list(found.values()))
         return {
-            app_id: space
+            app_id: (space, permissions[app_id])
             for app_id, space in found.items()
-            if permissions.get(app_id, NO_ACCESS).read
+            if _keeps_link(permissions.get(app_id, NO_ACCESS))
+        }
+
+    def _readable_pins(self, pins: list[dict]) -> dict[str, Space]:
+        """The pinned spaces the viewer can read now, keyed by ID; no other's name is shown."""
+        return {
+            app_id: space
+            for app_id, (space, permissions) in self._kept_pins(pins).items()
+            if permissions.read
         }
 
     def _owns_any(self) -> bool:
@@ -2197,14 +2220,15 @@ class SpaceService:
     def pin(self, app_id: str, body: dict) -> dict:
         """Pins or unpins a space the viewer can read, whoever owns it.
 
-        Saving the shelf also drops pins the viewer can no longer read.
+        Saving the shelf also drops pins the viewer can no longer read, but not those
+        withheld from them for now.
         """
         pinned = body.get("pinned")
         if not isinstance(pinned, bool):
             raise InvalidInput("pinned must be true or false")
         current, pins = self._pins()
-        readable = self._readable_pins(pins)
-        others = [pin for pin in pins if pin.get("id") != app_id and pin.get("id") in readable]
+        kept = self._kept_pins(pins)
+        others = [pin for pin in pins if pin.get("id") != app_id and pin.get("id") in kept]
         if pinned:
             space, _ = self._resolve(app_id)
             others.append({"id": app_id, "name": space.name})

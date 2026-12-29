@@ -16,6 +16,7 @@ from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.spaces import constraints as constraints_module
 from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
+from omnigent.spaces.access import WITHHELD
 from omnigent.spaces.constraints import ConstraintGuard, ConstraintViolation
 from omnigent.spaces.documents import StoreLimits, WriteOutcome
 from omnigent.spaces.service import (
@@ -4713,6 +4714,31 @@ def test_a_pinned_space_the_viewer_lost_access_to_leaves_their_shelf(spaces: Fix
     # The next save of their shelf drops the dead pin.
     mine = viewer.create("Mine")
     viewer.pin(mine["id"], {"pinned": True})
+    spaces.access.share(app, 2, READ)
+    assert [pin["id"] for pin in viewer.shelf()["pinned"]] == [mine["id"]]
+
+
+def test_a_pin_on_a_withheld_space_is_hidden_and_kept(spaces: Fixture) -> None:
+    owner = spaces.service()
+    app = owner.create("Board")
+    spaces.access.share(app, 2, READ)
+    viewer = spaces.service(2)
+    viewer.pin(app["id"], {"pinned": True})
+
+    spaces.access.share(app, 2, WITHHELD)
+    owner.rename(app["id"], {"name": "Synthetic secret plan"})
+    assert viewer.shelf()["pinned"] == []
+    # Saving the shelf keeps it, and its new name doesn't reach them.
+    mine = viewer.create("Mine")
+    assert viewer.pin(mine["id"], {"pinned": True})["pinned"] == [
+        {"id": mine["id"], "name": "Mine"}
+    ]
+    spaces.access.share(app, 2, READ)
+    assert [pin["id"] for pin in viewer.shelf()["pinned"]] == [app["id"], mine["id"]]
+
+    # It can still be unpinned while withheld.
+    spaces.access.share(app, 2, WITHHELD)
+    viewer.pin(app["id"], {"pinned": False})
     spaces.access.share(app, 2, READ)
     assert [pin["id"] for pin in viewer.shelf()["pinned"]] == [mine["id"]]
 

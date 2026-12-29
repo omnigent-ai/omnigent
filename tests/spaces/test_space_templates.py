@@ -10,6 +10,7 @@ import pytest
 from omnigent.spaces.access import TEMPLATE_ONLY
 from omnigent.spaces.service import SpaceError, SpaceService
 from omnigent.stores.space_store import (
+    AccessWithheld,
     CapacityExceeded,
     Conflict,
     InvalidInput,
@@ -841,6 +842,37 @@ def test_a_publish_that_fails_only_in_clearing_its_pending_draft_still_succeeds(
     assert rolled["published_revision"] == older["id"]
     assert rolled["pending_revision_id"] is None
     assert owner.get(app["id"])["pending_revision_id"] is None
+
+
+def test_a_withheld_template_is_hidden_but_its_link_is_kept(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.spaces.test_space_opened import UnlistedAccess
+
+    access = UnlistedAccess(spaces.store)
+    access.grants = spaces.access.grants
+    spaces.access = access
+    withheld, revoked = publish_template(spaces), publish_template(spaces)
+    user = spaces.service(2)
+    user.template(withheld["template_id"])
+    user.template(revoked["template_id"])
+    spaces.access.forget(revoked["id"])
+
+    def withhold(self, viewer_id, template_id, *args):  # type: ignore[no-untyped-def]
+        if template_id == withheld["template_id"]:
+            raise AccessWithheld("Template not found")
+        return False
+
+    with monkeypatch.context() as policy:
+        policy.setattr(UnlistedAccess, "can_use_template", withhold)
+        assert user.templates()["items"] == []
+        for refused in (user.template, lambda found: user.use_template(found, {})):
+            with pytest.raises(NotFound):
+                refused(withheld["template_id"])
+
+    links = user._shelf.get("templates", "all").value["items"]
+    assert [link["template_id"] for link in links] == [withheld["template_id"]]
+    assert [item["template_id"] for item in user.templates()["items"]] == [withheld["template_id"]]
 
 
 def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
