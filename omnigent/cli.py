@@ -6899,13 +6899,9 @@ def upgrade(
             _upgrade_failure_message(code, set(info.extras) | set(extra_overrides))
         )
 
-    # Trust the installed version, not the installer's exit code. The running
-    # process still has the OLD version loaded, so re-read it in a fresh
-    # subprocess. A no-op upgrade (version-pinned spec, unresolvable
-    # dependencies, a cooldown / exclude-newer that excludes the new release,
-    # or a stale index cache) exits 0 without moving — claiming "✓ Upgraded"
-    # there is exactly the "I upgraded but it still says an update is
-    # available" bug.
+    # Trust a fresh-process read of the installed version, not the exit code: a
+    # no-op upgrade (pin, unresolvable dependencies, cooldown, stale cache) exits
+    # 0 without moving, and this process still has the old version loaded.
     new_version, _ = _probe_installed_distribution()
     if new_version is None:
         click.echo(

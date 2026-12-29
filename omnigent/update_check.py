@@ -1530,8 +1530,8 @@ def _newer_than_specifier(installed_version: str | None, *, allow_prerelease: bo
 
     :param installed_version: The installed omnigent version, if known.
     :param allow_prerelease: Whether the upgrade may land on a pre-release.
-    :returns: e.g. ``">0.5.1"``, or ``""`` when the version is unknown or a
-        pre-release, whose specifier would also admit newer pre-releases.
+    :returns: e.g. ``">=0.5.1,!=0.5.1"``, or ``""`` when the version is unknown
+        or a pre-release, whose specifier would also admit newer pre-releases.
     """
     from packaging.version import InvalidVersion, Version
 
@@ -1543,7 +1543,8 @@ def _newer_than_specifier(installed_version: str | None, *, allow_prerelease: bo
         return ""
     if version.is_prerelease and not allow_prerelease:
         return ""
-    return f">{version.public}"
+    # ``>V`` would also exclude V's post-releases.
+    return f">={version.public},!={version.public}"
 
 
 def _build_upgrade_suggestion(

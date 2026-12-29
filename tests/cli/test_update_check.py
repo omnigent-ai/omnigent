@@ -498,9 +498,12 @@ def test_check_failure_caches_zero(
 import importlib.metadata  # noqa: E402
 import sys  # noqa: E402
 
+from packaging.specifiers import SpecifierSet  # noqa: E402
+
 from omnigent.update_check import (  # noqa: E402
     _build_upgrade_suggestion,
     _InstalledWheelInfo,
+    _newer_than_specifier,
     _parse_extras_from_spec,
     _pip_invocation,
     _read_build_info,
@@ -1628,17 +1631,17 @@ def test_build_upgrade_suggestion_vcs_preserves_extras() -> None:
 
 
 def test_build_upgrade_suggestion_requires_a_newer_release() -> None:
-    """uv and pip get a ``>installed`` floor so an unresolvable release fails loudly."""
+    """uv and pip get a floor above the install so an unresolvable release fails loudly."""
     assert _build_upgrade_suggestion(_make_info("uv"), newer_than="0.1.0").command == (
-        "uv tool upgrade --reinstall --link-mode copy 'omnigent>0.1.0'"
+        "uv tool upgrade --reinstall --link-mode copy 'omnigent>=0.1.0,!=0.1.0'"
     )
     assert (
         _build_upgrade_suggestion(_make_info("uv", extras=("all",)), newer_than="0.1.0").command
-        == f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all]>0.1.0'"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all]>=0.1.0,!=0.1.0'"
     )
     assert (
         _build_upgrade_suggestion(_make_info("pip", extras=("all",)), newer_than="0.1.0").command
-        == f"{_pip_invocation()} install -U 'omnigent[all]>0.1.0'"
+        == f"{_pip_invocation()} install -U 'omnigent[all]>=0.1.0,!=0.1.0'"
     )
     # A pinned target replaces the floor.
     assert (
@@ -1664,8 +1667,15 @@ def test_build_upgrade_suggestion_requires_a_newer_release() -> None:
         _build_upgrade_suggestion(
             _make_info("uv"), newer_than="0.2.0rc1", allow_prerelease=True
         ).command
-        == "uv tool upgrade --reinstall --link-mode copy 'omnigent>0.2.0rc1' --prerelease allow"
+        == "uv tool upgrade --reinstall --link-mode copy 'omnigent>=0.2.0rc1,!=0.2.0rc1'"
+        " --prerelease allow"
     )
+    # Unlike ``>0.1.0``, the floor admits a post-release hotfix of the install.
+    floor = SpecifierSet(_newer_than_specifier("0.1.0", allow_prerelease=False))
+    assert floor.contains("0.1.0.post1")
+    assert floor.contains("0.1.1")
+    assert not floor.contains("0.1.0")
+    assert not floor.contains("0.1.0+local")
 
 
 def test_build_upgrade_suggestion_pip_still_forms_command() -> None:
@@ -2549,7 +2559,7 @@ def test_cli_upgrade_dry_run_uv_tool_with_extras(
     result = runner.invoke(cli, ["upgrade", "--dry-run"])
     assert result.exit_code == 0
     assert (
-        f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all]>0.1.0'"
+        f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all]>=0.1.0,!=0.1.0'"
         in result.output
     )
     assert "Would run:" in result.output

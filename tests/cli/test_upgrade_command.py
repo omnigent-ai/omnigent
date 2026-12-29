@@ -149,7 +149,7 @@ def test_upgrade_runs_installer_and_drains_first(
     assert result.exit_code == 0, result.output
     # Drain happened before the stop, before the install ran.
     assert events == ["drained", "stop(force=False)"]
-    assert ran == ["uv tool upgrade --reinstall --link-mode copy 'omnigent>0.1.0'"]
+    assert ran == ["uv tool upgrade --reinstall --link-mode copy 'omnigent>=0.1.0,!=0.1.0'"]
     assert "Upgraded to v0.2.0" in result.output
 
 
@@ -337,7 +337,7 @@ def test_upgrade_pre_passes_prerelease_flag_to_installer(
 
     assert result.exit_code == 0, result.output
     assert ran == [
-        "uv tool upgrade --reinstall --link-mode copy 'omnigent>0.1.0' --prerelease allow"
+        "uv tool upgrade --reinstall --link-mode copy 'omnigent>=0.1.0,!=0.1.0' --prerelease allow"
     ]
 
 
