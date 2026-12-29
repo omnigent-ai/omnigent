@@ -541,7 +541,11 @@ class HostStore:
                     return reowned
 
             existing_by_name = session.execute(
-                select(SqlHost).where(
+                select(SqlHost)
+                .with_hint(
+                    SqlHost, "FORCE INDEX (uq_hosts_workspace_user_id_name)", dialect_name="mysql"
+                )
+                .where(
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.user_id == user_id,
                     SqlHost.name == name,
@@ -1022,6 +1026,7 @@ class HostStore:
         with self._session("list_current_managed_sandbox_hosts_page") as session:
             stmt = (
                 select(SqlHost)
+                .with_hint(SqlHost, "FORCE INDEX (ix_hosts_sandbox_scan)", dialect_name="mysql")
                 .where(SqlHost.sandbox_id.is_not(None))
                 .order_by(
                     SqlHost.sandbox_id.asc(),
@@ -1063,6 +1068,11 @@ class HostStore:
         with self._session("list_terminating_managed_sandbox_hosts_page") as session:
             stmt = (
                 select(SqlHost)
+                .with_hint(
+                    SqlHost,
+                    "FORCE INDEX (ix_hosts_terminating_sandbox_scan)",
+                    dialect_name="mysql",
+                )
                 .where(SqlHost.terminating_sandbox_id.is_not(None))
                 .order_by(
                     SqlHost.terminating_sandbox_id.asc(),
