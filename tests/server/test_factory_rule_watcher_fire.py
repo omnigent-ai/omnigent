@@ -87,7 +87,8 @@ async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
     assert run.status != "skipped", run.error
     # The preflight's session check, the first label read, reads only the keys it needs.
     labels = [sql for sql in statements if sql.startswith("SELECT conversation_labels")]
-    assert 'conversation_labels."key" IN (' in labels[0], labels[0]
+    # SQLite and PostgreSQL quote the reserved column name "key", and MySQL uses backticks.
+    assert re.search(r'conversation_labels\.[`"]?key[`"]? IN \(', labels[0]), labels[0]
     # The busy and session checks reuse that read: only delivery reads the session row again.
     rows = [sql for sql in statements if sql.startswith("SELECT conversations.workspace_id, ")]
     activity = "SELECT conversations.id, conversations.updated_at, "

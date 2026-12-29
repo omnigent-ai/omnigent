@@ -256,7 +256,7 @@ def start_rule_watcher(
 
 
 def _resume_paused_watcher(factory: FactoryRuntime, rule: ConnectionRule) -> None:
-    """Resume the rule's own watcher that an older server paused, while the rule asks it to run."""
+    """Resume the rule's watcher an older server paused, if the rule and its session can run."""
     tasks, configuration = factory.slack_manager_tasks(), _configuration(rule)
     task = tasks.get(rule.manager_task_id) if tasks is not None and rule.manager_task_id else None
     watcher = WatcherTarget(rule.project_id, rule.id, "connection_rule")
@@ -269,7 +269,10 @@ def _resume_paused_watcher(factory: FactoryRuntime, rule: ConnectionRule) -> Non
         if not resumable(current):
             raise _changed()
 
-    if task is not None and managed_task_run_allowed(vars(rule), task.id) and resumable(task):
+    if task is None or not managed_task_run_allowed(vars(rule), task.id) or not resumable(task):
+        return
+    # A watcher whose session can't run would only record a skipped run each hour.
+    if _usable_session(factory, task) is not None:
         tasks.update(task.id, state="active", guard=unchanged)
 
 

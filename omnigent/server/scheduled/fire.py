@@ -97,6 +97,7 @@ from omnigent.factory.slack_manager_fire import (
     manager_factory,
     manager_fire_preflight,
     manager_poll_held,
+    preflight_session_scope,
     record_first_start_failure,
     skip_disabled_manager_fire,
 )
@@ -1047,6 +1048,7 @@ async def _run_fire(
             with (
                 account_authority_scope(task.user_id, task.account_generation),
                 host_owner_scope(task.user_id, task.account_generation),
+                preflight_session_scope(),
             ):
                 await _run_fire_for_task(
                     deps,
@@ -5262,13 +5264,14 @@ class ClaimedRunExecutor:
             deps = self._deps
             if original_trigger_key(lease.run.trigger_key or "").startswith("manual:"):
                 deps = replace(deps, host_reconnect_grace_s=0)
-            await _run_fire_for_task(
-                deps,
-                task,
-                self._fire_dispatch,
-                recorder,
-                authorized_session_id=manual_session_id(lease.run.trigger_key),
-            )
+            with preflight_session_scope():
+                await _run_fire_for_task(
+                    deps,
+                    task,
+                    self._fire_dispatch,
+                    recorder,
+                    authorized_session_id=manual_session_id(lease.run.trigger_key),
+                )
 
     async def _fail_revoked_fire(self, task: ScheduledTask, recorder: _FireRecorder) -> None:
         # A deleted owner's identity is revoked too; disable the task as the

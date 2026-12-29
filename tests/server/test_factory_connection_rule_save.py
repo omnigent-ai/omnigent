@@ -128,7 +128,10 @@ async def test_a_save_registers_its_watcher_with_a_legacy_scheduler(
 
 
 @pytest.mark.asyncio
-async def test_a_re_save_resumes_a_watcher_an_older_server_paused(make: Any, db_uri: str) -> None:
+@pytest.mark.parametrize("change", ["none", "edited", "archived"])
+async def test_a_re_save_resumes_a_watcher_an_older_server_paused(
+    make: Any, db_uri: str, change: str
+) -> None:
     app, client, project = await rule_project(make, db_uri)
     assert (await save(client, project, _body())).status_code == 200
     [task] = watchers(app)
@@ -136,9 +139,16 @@ async def test_a_re_save_resumes_a_watcher_an_older_server_paused(make: Any, db_
     tasks.configure_dispatch(True)  # Durable dispatch keeps each active task's next run.
     # An older server pauses the task, as for a Slack manager whose link is gone.
     tasks.update(task.id, state="paused")
+    if change == "edited":
+        tasks.update(task.id, rrule="FREQ=MINUTELY;INTERVAL=5")
+    elif change == "archived":
+        app.state.factory.conversation_store.update_conversation(task.session_id, archived=True)
     assert (await save(client, project, _body())).status_code == 200
+    # Only a watcher that still matches its rule and has a usable session resumes.
     resumed = tasks.get(task.id)
-    assert resumed is not None and resumed.state == "active" and resumed.next_run_at is not None
+    assert resumed is not None
+    assert (resumed.state == "active") is (change == "none")
+    assert (resumed.next_run_at is not None) is (change == "none")
 
 
 @pytest.mark.asyncio
@@ -149,6 +159,11 @@ async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
     factory = app.state.factory
     tasks = app.state.scheduled_task_store
     rules = ConnectionRuleStore(factory.beta)
+    agent = factory.project(project).config["agent_id"]
+    # The Owner's own automation, listed before the watcher; the retry's restore leaves it alone.
+    neighbour = tasks.create(
+        uuid.uuid4().hex, "Personal", "Watch", "FREQ=DAILY", ALICE, agent, "UTC"
+    )
     create = tasks.create
     failures = [RuntimeError("Synthetic task store outage")]
 
@@ -185,6 +200,7 @@ async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
         assert response.status_code == 200, response.text
         assert response.json()["id"] == partial.id
     assert [(task.id, task.rrule) for task in watchers(app)] == [(reserved, stored.rrule)]
+    assert tasks.get(neighbour.id) == neighbour
 
     # A duplicate start that runs while the first is creating the watcher shares it.
     other = 1296270

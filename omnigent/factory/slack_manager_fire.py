@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -54,6 +55,16 @@ PREFLIGHT_SESSION: ContextVar[Conversation | None] = ContextVar("manager_session
 RULE_WATCHER_BUSY = "This watcher's last run is still going; this run was skipped."
 
 
+@contextmanager
+def preflight_session_scope() -> Iterator[None]:
+    """Keep the session a fire's preflight reads to that fire, cleared when it ends."""
+    token = PREFLIGHT_SESSION.set(None)
+    try:
+        yield
+    finally:
+        PREFLIGHT_SESSION.reset(token)
+
+
 async def manager_fire_preflight(
     app_state: Any,
     tasks: ScheduledTaskStore,
@@ -72,7 +83,6 @@ async def manager_fire_preflight(
     MANAGER_CHECKPOINT_CLAIM.set(None)
     MANAGER_RECOVERY.set(None)
     PREFLIGHT_MARKED.set(None)
-    PREFLIGHT_SESSION.set(None)
     target = factory_target(task.prompt)
     if target is None:
         return None, None
