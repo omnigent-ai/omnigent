@@ -40,7 +40,7 @@ from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.inner.native_attachments import framework_notices
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.scheduled import fire
 from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
@@ -860,6 +860,7 @@ async def test_only_the_current_private_watcher_polls(
         ("stalled", "The watcher didn't finish starting."),
         ("other-linker", "The Slack link or project is unavailable."),
         ("not-ready", "The Slack link or project is unavailable."),
+        ("project-owner-off", "The Slack link or project is unavailable."),
     ],
 )
 async def test_firing_refuses_what_the_link_reports(manager: Any, fault: str, error: str) -> None:
@@ -869,8 +870,9 @@ async def test_firing_refuses_what_the_link_reports(manager: Any, fault: str, er
     env = manager
     changes: dict[str, Any] = {"linked_by": BOB}
     values: dict[str, Any] = {}
-    if fault == "not-ready":
-        # Another account's watcher names this project while its storage isn't ready.
+    if fault in ("not-ready", "project-owner-off"):
+        # Another account's watcher names this project while its storage isn't ready, or
+        # while Factory is on for that account but off for the project's owner.
         env.permissions.ensure_user(BOB)
         generation = env.permissions.get_user(BOB).account_generation
         changes, values = {}, {"user_id": BOB, "account_generation": generation}
@@ -894,7 +896,21 @@ async def test_firing_refuses_what_the_link_reports(manager: Any, fault: str, er
         claim_kind=slack_link.CLAIM_KIND,
     )
     env.app.state.factory_beta_ready = fault != "not-ready"
-    await _fire(env, env.task_id)
+    if fault == "project-owner-off":
+        flags = env.app.state.feature_flags
+
+        class TaskOwnerOnly(FeatureFlags):
+            def enabled(self, feature: Feature) -> bool:
+                return feature is not Feature.FACTORY and super().enabled(feature)
+
+            def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+                return user_id == BOB if feature is Feature.FACTORY else self.enabled(feature)
+
+        env.app.state.feature_flags = TaskOwnerOnly(flags.enabled_features, flags.intents)
+    with recorded_statements(engines=[env.beta._engine]) as statements:
+        await _fire(env, env.task_id)
+    if fault == "project-owner-off":
+        assert not _beta_reads(statements)
     assert not env.launched
     [run], _ = env.tasks.list_runs(env.task_id)
     assert (run.status, run.error) == ("skipped", error)

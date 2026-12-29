@@ -82,7 +82,12 @@ async def manager_fire_preflight(
     factory = app_state.factory
     project = await asyncio.to_thread(factory.project, target[0], refresh_gate=False)
     refusal = ("The Slack link or project is unavailable.", "factory_slack_binding_unavailable")
-    if project is None or not factory_enabled(project.config):
+    # Off for the project's owner means no beta read, whoever owns the task.
+    if (
+        project is None
+        or not factory_enabled(project.config)
+        or not factory.enabled_for(project.user_id)
+    ):
         return None, refusal
     project_owned = owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
     preflight = factory.slack_manager_preflight
