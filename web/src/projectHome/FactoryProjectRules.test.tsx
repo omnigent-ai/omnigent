@@ -416,7 +416,7 @@ it.each([false, true])(
     const observer = new MutationObserver(() => messages.push(alert.textContent ?? ""));
     observer.observe(alert, { childList: true, characterData: true, subtree: true });
     const readerLabels: string[] = [];
-    // Flush the successful query before the Retry promise settles so batching cannot hide a stale alert.
+    // The scheduler exposes the query-success render before Retry’s finally; deferred fetches alone batch it away.
     notifyManager.setScheduler((notify) => {
       flushSync(notify);
       readerLabels.push(screen.getByRole("list", { name: "Board readers" }).textContent ?? "");
@@ -439,13 +439,31 @@ it.each([false, true])(
 );
 
 it.each([
-  ["loading", "Loading project name…", "Remove Loading project name… (project)"],
-  ["failed", "project (name not loaded)", "Remove project (name not loaded)"],
-  ["truncated", "project (name not loaded)", "Remove project (name not loaded)"],
-  ["unavailable", "Unavailable project", "Remove Unavailable project (project)"],
+  [
+    "is loading",
+    "loading",
+    "Loading project name…",
+    "Remove Loading project name… (project)",
+    false,
+  ],
+  ["fails", "failed", "project (name not loaded)", "Remove project (name not loaded)", false],
+  [
+    "is truncated",
+    "truncated",
+    "project (name not loaded)",
+    "Remove project (name not loaded)",
+    false,
+  ],
+  [
+    "succeeds without that project",
+    "unavailable",
+    "Unavailable project",
+    "Remove Unavailable project (project)",
+    true,
+  ],
 ] as const)(
-  "keeps unresolved readers identifiable while the scan is %s in read and edit mode",
-  async (state, label, removeLabel) => {
+  "keeps unresolved readers identifiable while the scan %s in read and edit mode",
+  async (_scan, state, label, removeLabel, expectUnavailable) => {
     let requests = 0;
     let finishScan!: () => void;
     const pending = new Promise<void>((resolve) => {
@@ -465,9 +483,11 @@ it.each([
     for (const edit of [false, true]) {
       if (edit) fireEvent.click(screen.getByRole("button", { name: "Edit board readers" }));
       const list = screen.getByRole("list", { name: "Board readers" });
-      expect(within(list).getByText(label)).toBeVisible();
-      if (state !== "unavailable")
-        expect(within(list).queryByText("Unavailable project")).toBeNull();
+      const readerLabel = within(list).getByText(label);
+      expect(readerLabel).toBeVisible();
+      expect(readerLabel).toHaveClass("break-words", "whitespace-normal");
+      expect(readerLabel).not.toHaveClass("truncate");
+      expect(within(list).queryByText("Unavailable project") !== null).toBe(expectUnavailable);
       expect(within(list).getByText(id)).not.toBeVisible();
       fireEvent.click(within(list).getByText("Project ID"));
       expect(within(list).getByText(id)).toBeVisible();
