@@ -6863,8 +6863,9 @@ describe("Factory team session panel", () => {
       it.each([
         { view: "home", unavailable: "no linked Home space", betaAvailable: true },
         { view: "rules", unavailable: "no Config beta", betaAvailable: false },
-      ])("stays on the Board when the remembered $view has $unavailable", async (scenario) => {
+      ])("reopens the session when the remembered $view has $unavailable", async (scenario) => {
         localStorage.setItem(viewStorageKey, scenario.view);
+        localStorage.setItem(storageKey, "lead-1");
         serve({
           owned: true,
           level: LEVEL_EDIT,
@@ -6873,11 +6874,31 @@ describe("Factory team session panel", () => {
         });
         renderHome(true, undefined, withViews);
 
-        await screen.findByRole("link", { name: /Fix the login redirect/ });
-        await act(async () => {});
+        expect(await screen.findByTestId("project-session-panel")).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?session=lead-1"));
         const content = scenario.view === "home" ? "factory-home-space" : "factory-rules-content";
         expect(screen.queryByTestId(content)).toBeNull();
-        expect(location()).toBe(`/projects/Payments?tab=${scenario.view}`);
+        expect(localStorage.getItem(viewStorageKey)).toBeNull();
+      });
+
+      it("restores the remembered Home once a viewer unknown on arrival is known", async () => {
+        identity.owner = null;
+        localStorage.setItem(viewStorageKey, "home");
+        localStorage.setItem(ticketStorageKey, `ticket=${TICKET_ID}`);
+        serveViews();
+        renderHome(true, undefined, withViews);
+        await screen.findByRole("link", { name: /Fix the login redirect/ });
+
+        act(() => {
+          identity.owner = "viewer@example.test";
+          for (const listener of identity.listeners) listener();
+        });
+
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        await waitFor(() =>
+          expect(location()).toBe(`/projects/Payments?tab=home&ticket=${TICKET_ID}`),
+        );
+        expect(localStorage.getItem(viewStorageKey)).toBe("home");
       });
     });
 

@@ -312,7 +312,9 @@ export function FactoryProjectGate({
     projectId !== null && arriving && viewerId !== null
       ? rememberedViewSearch(searchParams, viewerId, projectId)
       : null;
-  if (projectId !== null && arrivedProject !== projectId && returnTo === null)
+  // An arrival before the viewer is known, as after a failed /v1/me, restores once they are.
+  const waitingForViewer = arriving && viewerId === null;
+  if (projectId !== null && arrivedProject !== projectId && returnTo === null && !waitingForViewer)
     setArrivedProject(projectId);
   const returnSearch = returnTo?.search.toString() ?? null;
   const returnTicket = returnTo?.ticketId ?? null;
@@ -534,6 +536,14 @@ function FactoryProjectHome({
     requestedSessionId,
     tab,
   ]);
+  const homeSpaceId =
+    owner && spacesEnabled && settings.data?.beta_available === true
+      ? (settings.data.home_space_id ?? null)
+      : null;
+  // A Home or Config no longer offered shows the Board, so it counts as the Board.
+  const unavailableView =
+    (tab === "home" && homeSpaceId === null) ||
+    (tab === "rules" && settings.data?.beta_available !== true);
   const restorePanels = useCallback(() => {
     if (panelRestore.current.preference !== sessionPreference) {
       panelRestore.current = {
@@ -552,7 +562,7 @@ function FactoryProjectHome({
       pendingPanelClears.delete(projectId);
       panelRestore.current.handled = true;
     }
-    const view = projectViewTab(searchParams.get("tab"));
+    const view = unavailableView ? "" : projectViewTab(searchParams.get("tab"));
     if (viewPreference.read() !== view) viewPreference.write(view);
     if (sessionPanelId !== null) {
       panelRestore.current.handled = true;
@@ -574,7 +584,7 @@ function FactoryProjectHome({
       if (sessionPreference.read()) sessionPreference.write("");
       return;
     }
-    if (searchParams.has("tab")) {
+    if (searchParams.has("tab") && !unavailableView) {
       panelRestore.current.handled = false;
       return;
     }
@@ -610,6 +620,7 @@ function FactoryProjectHome({
     sessionPreference,
     ticketPreference,
     viewPreference,
+    unavailableView,
     projectId,
     ticketId,
     ticketPanelChoice,
@@ -691,10 +702,6 @@ function FactoryProjectHome({
     },
   );
   const queryClient = useQueryClient();
-  const homeSpaceId =
-    owner && spacesEnabled && settings.data?.beta_available === true
-      ? (settings.data.home_space_id ?? null)
-      : null;
   const homeOpen =
     sessionPanelId === null &&
     homeSpaceId !== null &&
