@@ -11533,7 +11533,7 @@ def test_pending_count_failed_column_check_recovers_only_with_factory(
     monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
     monkeypatch.setattr(
         sqlalchemy_store, "time", SimpleNamespace(monotonic=monotonic_clock), raising=False
-    )
+    )  # The module no longer reads time; the fake clock catches reintroduced time-based retries.
     enabled = True
     conversation_store.factory_pending_periods_enabled = lambda: enabled
     session_id = conversation_store.create_conversation().id
@@ -11624,7 +11624,7 @@ def test_pending_count_cold_factory_off_failed_inspection_statement_budget(
     monotonic_clock.now = 0.0
     monkeypatch.setattr(
         sqlalchemy_store, "time", SimpleNamespace(monotonic=monotonic_clock), raising=False
-    )
+    )  # The module no longer reads time; the fake clock catches reintroduced time-based retries.
     engine = get_or_create_engine(db_uri)
     setup = (
         {"PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000", "BEGIN IMMEDIATE"}
@@ -11648,7 +11648,11 @@ def test_pending_count_cold_factory_off_failed_inspection_statement_budget(
             return
         query = (
             current_query_name(),
-            re.sub(r"%\([^)]+\)s|%s", "?", " ".join(statement.split())),
+            re.sub(
+                r"(?:%\([^)]+\)s|%s|\?)(?:::\w+(?:\(\d+\))?)?",
+                "?",
+                " ".join(statement.split()),
+            ),
         )
         queries.append(query)
         if query[0] == inspect_name:
