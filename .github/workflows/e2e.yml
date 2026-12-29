@@ -12,7 +12,7 @@ name: E2E Tests
 #                       runs entirely against the in-process mock LLM (no
 #                       secrets), so fork PRs run it directly here just like
 #                       ci.yml, with no fork-e2e/** mirror (#802 removed the
-#                       credential setup). The eight shard checks are required by
+#                       credential setup). The sixteen shard checks are required by
 #                       merge-ready.yml.
 #
 # Workers per shard: the dispatch input, else the E2E_PARALLELISM repository
@@ -116,14 +116,14 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           IS_DRAFT: ${{ github.event.pull_request.draft }}
           RUN_TESTS: ${{ steps.scope.outputs.e2e }}
-          NUM_SHARDS: "8"
+          NUM_SHARDS: "16"
         run: bash .github/scripts/ci/e2e-shard-matrix.sh
 
   e2e:
     # Sharded matrix: each shard runs ~1/N of the set, under the wallclock
-    # budget where CrowdStrike kills long jobs (#426). max-parallel:8 runs
+    # budget where CrowdStrike kills long jobs (#426). max-parallel:16 runs
     # all shards concurrently so one wedged shard can't block the others.
-    # Three pytest workers per shard allow up to 24 concurrent test workers.
+    # Three pytest workers per shard allow up to 48 concurrent test workers.
     name: E2E Tests (shard ${{ matrix.shard_id }}/${{ matrix.num_shards }})
     # Skip before matrix expansion: GitHub rejects an empty include list.
     needs: setup
@@ -135,7 +135,7 @@ jobs:
     strategy:
       # One red shard shouldn't cancel siblings -- we want every shard's signal.
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 16
       # Shards from `setup` (deterministic node-ID split); [] when skipped.
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
 
