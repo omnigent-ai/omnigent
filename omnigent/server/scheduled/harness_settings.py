@@ -40,6 +40,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -511,13 +512,32 @@ def _chain_mode_concept(session: Conversation, harness: str) -> str | None:
     return None if concept in (None, "deny") else concept
 
 
+def _session_creator(session: Conversation) -> str | None:
+    """The session that started *session*: its parent, or the session its label names.
+
+    A workflow's worker is often a top-level session with only the label. Returns
+    ``None`` for a session no session started, and ``""`` when the two records
+    disagree or the label names no session id, so the chain cannot be traced.
+    """
+    parent = session.parent_conversation_id
+    label = session.labels.get(CREATED_BY_SESSION_LABEL_KEY)
+    if parent is None and label is None:
+        return None
+    if label is None:
+        return parent
+    created_by = parse_uuid(label)
+    if created_by is None or (parent is not None and parse_uuid(parent) != created_by):
+        return ""
+    return parent or created_by
+
+
 def _chain_allows_watcher_skip(
     worker_id: str,
     worker_harness: str | None,
     conversation_store: ConversationStore,
     loaded_rows: Mapping[str, Conversation] | None = None,
 ) -> bool:
-    """Walk up from the worker and report whether its watchers may skip the card.
+    """Walk up the worker's creators and report whether its wakeups may skip the card.
 
     A session in *loaded_rows*, which the policy build read for this request with the watch
     labels, is used as loaded. Any other session is read by primary key here.
@@ -534,11 +554,11 @@ def _chain_allows_watcher_skip(
     if worker is None:
         return False
     chain: list[tuple[Conversation, str | None]] = [(worker, canonicalize_harness(worker_harness))]
-    while (parent_id := chain[-1][0].parent_conversation_id) is not None:
-        # The cap also stops a cycle of parent links.
-        if len(chain) >= MAX_WATCH_APPROVAL_CHAIN_SESSIONS:
+    while (creator := _session_creator(chain[-1][0])) is not None:
+        # The cap also stops a cycle of creator links.
+        if not creator or len(chain) >= MAX_WATCH_APPROVAL_CHAIN_SESSIONS:
             return False
-        parent = chain_row(parent_id)
+        parent = chain_row(creator)
         if parent is None:
             return False
         chain.append((parent, _chain_member_harness(parent)))
@@ -576,7 +596,7 @@ def watcher_approval_skip_allowed(
     conversation_store: ConversationStore,
     loaded_rows: Mapping[str, Conversation] | None = None,
 ) -> bool:
-    """Whether a worker's ``sys_watch_set`` may run without its approval card.
+    """Whether a worker's ``sys_watch_set`` or ``sys_reminder_set`` may run without its card.
 
     Only a chain a person started, whose one owner runs every session in the root's own
     mode concept, ``manual`` or ``read-only``, qualifies. Any gap or read error answers
@@ -586,7 +606,7 @@ def watcher_approval_skip_allowed(
     :param worker_harness: The harness the worker runs, from its spec, or ``None``.
     :param conversation_store: The store the chain is read from.
     :param loaded_rows: Sessions the policy build already read for this request, by id.
-    :returns: Whether the watcher skips the card.
+    :returns: Whether the watch or reminder skips the card.
     """
     try:
         return _chain_allows_watcher_skip(

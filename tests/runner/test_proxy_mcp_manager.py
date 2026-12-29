@@ -17,9 +17,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -1293,3 +1295,173 @@ async def test_a_pi_ask_relay_call_runs_only_where_the_server_asks(
         assert transport.calls[1].body["params"]["inputResponses"] == {
             elicitation_id: {"action": "accept"}
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preapproved", [True, False])
+@pytest.mark.parametrize("tool", ["sys_watch_set", "sys_reminder_set"])
+async def test_a_wakeup_call_reports_the_sessions_live_sdk_mode_and_watches(
+    monkeypatch: pytest.MonkeyPatch, tool: str, preapproved: bool
+) -> None:
+    """The server reads these only from the bound runner, so a wakeup may skip its card."""
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.identity import (
+        ACTIVE_WATCHES_HEADER,
+        CLAUDE_SDK_PREAPPROVED_HEADER,
+        ORCHESTRATION_SOURCE_HEADER,
+    )
+
+    monkeypatch.setitem(
+        runner_app._session_timers, "conv_test", {f"watch_{index}": object() for index in range(3)}
+    )
+    sent: list[httpx.Headers] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers)
+        return _json_resp(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}]}}
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="http://ap")
+    manager = ProxyMcpManager(
+        session_id="conv_test", ap_client=client, claude_sdk_preapproved=lambda: preapproved
+    )
+    assert await manager.call_tool(_empty_spec(), tool, {}) == "ok"
+    (headers,) = sent
+    assert headers.get(CLAUDE_SDK_PREAPPROVED_HEADER) == ("1" if preapproved else None)
+    assert headers.get(ACTIVE_WATCHES_HEADER) == ("3" if tool == "sys_watch_set" else None)
+    assert ORCHESTRATION_SOURCE_HEADER not in headers
+
+
+@pytest.mark.asyncio
+async def test_watch_calls_sent_together_each_count_the_ones_ahead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two calls from 4 running watches can't both report 4 and both skip the card."""
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import watch
+    from omnigent.runner.identity import ACTIVE_WATCHES_HEADER
+
+    monkeypatch.setitem(
+        runner_app._session_timers, "conv_test", {f"watch_{index}": object() for index in range(4)}
+    )
+    sent: list[str | None] = []
+    both_sent = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get(ACTIVE_WATCHES_HEADER))
+        if len(sent) == 2:
+            both_sent.set()
+        await asyncio.wait_for(both_sent.wait(), timeout=5)
+        return _json_resp(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}]}}
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="http://ap")
+    manager = ProxyMcpManager(session_id="conv_test", ap_client=client)
+    results = await asyncio.gather(
+        manager.call_tool(_empty_spec(), "sys_watch_set", {}),
+        manager.call_tool(_empty_spec(), "sys_watch_set", {}),
+    )
+    assert results == ["ok", "ok"]
+    assert sorted(sent) == ["4", "5"]
+    assert "conv_test" not in watch._pending_watch_admissions
+
+
+async def test_a_registered_watch_counts_once_while_its_call_finishes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A watch running its baseline counts as running for the next call, not also ahead."""
+    from omnigent.policies.builtins.safety import check_scheduled_task_change
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import watch
+    from omnigent.runner.identity import ACTIVE_WATCHES_HEADER
+    from omnigent.runner.tool_dispatch import execute_tool
+    from tests._helpers.polling import poll_until_async
+
+    timers: dict[str, object] = {f"watch_{index}": object() for index in range(3)}
+    monkeypatch.setitem(runner_app._session_timers, "conv_test", timers)
+    started, release = tmp_path / "started", tmp_path / "release"
+    baseline = tmp_path / "baseline.py"
+    baseline.write_text(
+        "import pathlib, time\n"
+        f"pathlib.Path({str(started)!r}).touch()\n"
+        f"while not pathlib.Path({str(release)!r}).exists():\n"
+        "    time.sleep(0.02)\n"
+        "print('ready')\n"
+    )
+    slow = {"command": f"{sys.executable} {baseline}", "interval_seconds": 60, "ttl_seconds": 600}
+    quick = {"command": "git status", "interval_seconds": 60, "ttl_seconds": 600}
+    registry = McpExecutionRegistry()
+    unattended = SimpleNamespace(
+        sandbox=None,
+        os_env=SimpleNamespace(sandbox=SimpleNamespace(type="none", write_path_specs=())),
+        terminals=None,
+    )
+    reviews: list[tuple[str, str]] = []
+    wakes = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={})),
+        base_url="http://server",
+    )
+
+    async def server(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        params = body["params"]
+        reported = request.headers[ACTIVE_WATCHES_HEADER]
+        verdict = check_scheduled_task_change(
+            {
+                "type": "tool_call",
+                "target": "sys_watch_set",
+                "data": {"arguments": params["arguments"]},
+                "context": {"conversation_id": "conv_test", "active_watch_count": int(reported)},
+            }
+        )
+        reviews.append((reported, verdict["result"]))
+        output = "reviewed"
+        if params["arguments"] == slow and verdict["result"] == "ALLOW":
+
+            async def run() -> McpExecutionResult:
+                text = await execute_tool(
+                    tool_name="sys_watch_set",
+                    arguments=json.dumps(slow),
+                    conversation_id="conv_test",
+                    server_client=wakes,
+                    agent_spec=unattended,
+                    session_inbox=asyncio.Queue(),
+                    watch_approval_checked=True,
+                )
+                return McpExecutionResult(status_code=200, content={"text": text})
+
+            executed = await registry.execute(
+                session_id="conv_test",
+                operation_id=params[MCP_OPERATION_ID_PARAM],
+                step="execute",
+                params=params,
+                run=run,
+            )
+            output = cast("str", executed.content["text"])
+        return _json_resp(
+            {
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"content": [{"type": "text", "text": output}]},
+            }
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(server), base_url="http://ap")
+    manager = ProxyMcpManager(session_id="conv_test", ap_client=client)
+    first = asyncio.create_task(manager.call_tool(_empty_spec(), "sys_watch_set", slow))
+    try:
+        await poll_until_async(started.exists, timeout_s=5.0)
+        assert await manager.call_tool(_empty_spec(), "sys_watch_set", quick) == "reviewed"
+        release.touch()
+        assert json.loads(await asyncio.wait_for(first, timeout=10))["status"] == "watching"
+    finally:
+        release.touch()
+        for task in timers.values():
+            if isinstance(task, asyncio.Task):
+                task.cancel()
+        await client.aclose()
+        await wakes.aclose()
+    assert reviews == [("3", "ALLOW"), ("4", "ALLOW")]
+    assert "conv_test" not in watch._pending_watch_admissions
