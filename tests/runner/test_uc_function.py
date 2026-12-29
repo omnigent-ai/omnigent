@@ -224,23 +224,6 @@ def test_build_select_non_string_value_json_encoded() -> None:
 
 
 @pytest.mark.asyncio
-async def test_execute_uc_function_missing_warehouse_id() -> None:
-    """Calling without warehouse_id raises ValueError immediately.
-
-    This prevents a confusing SDK error downstream — the user
-    gets a clear message about the missing config.
-    """
-    from omnigent.runner.uc_function import execute_uc_function
-
-    with pytest.raises(ValueError, match="requires a warehouse_id"):
-        await execute_uc_function(
-            catalog_path="cat.schema.func",
-            args={"x": "1"},
-            warehouse_id=None,
-        )
-
-
-@pytest.mark.asyncio
 async def test_execute_uc_function_missing_warehouse_id_env_unset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
