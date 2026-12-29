@@ -835,8 +835,8 @@ class _CodexForwarderState:
     # whose ``turn/started`` was missed publishes it once from its first item.
     running_reported_turn_id: str | None = None
     # Whether a fresh resume listed its newest turn as ended, or no turn. Codex
-    # also reports a turn that is still starting this way, so the next live item
-    # can prove that a turn is running.
+    # also reports a turn that is still starting this way, so the next live user
+    # message can prove that a turn is running.
     turn_start_unconfirmed: bool = False
     turn_diff_by_turn: dict[str, str] = field(default_factory=dict)
     # Whether model output has already settled the synthesized MCP startup
@@ -7574,7 +7574,14 @@ async def _post_missed_turn_start(
         state = read_bridge_state(bridge_dir)
         if state is None or params.get("threadId") != state.thread_id:
             return
-        if state.active_turn_id is None and forwarder_state.turn_start_unconfirmed:
+        item = params.get("item")
+        # A background command can finish after its turn; a user message can't.
+        if (
+            state.active_turn_id is None
+            and forwarder_state.turn_start_unconfirmed
+            and isinstance(item, dict)
+            and item.get("type") == "userMessage"
+        ):
             update_active_turn_id(bridge_dir, turn_id)
         elif state.active_turn_id != turn_id:
             return

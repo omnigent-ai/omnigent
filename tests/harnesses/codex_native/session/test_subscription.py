@@ -1726,6 +1726,11 @@ def test_supervise_forwarder_reports_running_when_resume_predates_a_missed_start
                 "params": {"threadId": "thread_123", "status": {"type": "active"}},
             }
             await self.resume_backfill_decided.wait()
+            command = {"type": "commandExecution", "id": "item_0", "status": "completed"}
+            params = {"threadId": "thread_123", "turnId": "turn_old", "item": command}
+            yield {"method": "item/completed", "params": params}
+            bridge = read_bridge_state(tmp_path)
+            active_during_turn.append(bridge.active_turn_id if bridge else None)
             item = _user_message_item("item_1", "Review the change.")
             params = {"threadId": "thread_123", "turnId": "turn_abc", "item": item}
             yield {"method": "item/started", "params": params}
@@ -1762,7 +1767,7 @@ def test_supervise_forwarder_reports_running_when_resume_predates_a_missed_start
         body["data"]["status"] for body in posted if body["type"] == "external_session_status"
     ]
     assert statuses == ["running", "idle"]
-    assert active_during_turn == ["turn_abc"]
+    assert active_during_turn == [None, "turn_abc"]
 
 
 @pytest.mark.parametrize(
