@@ -96,6 +96,9 @@ class TicketCreate(BaseModel):
     title: str = Field(min_length=1, max_length=tickets.TITLE_MAX_CHARS)
     description: str = Field(default="", max_length=tickets.DESCRIPTION_MAX_CHARS)
     stage_id: Id | None = None
+    priority: int = Field(
+        default=0, ge=0, le=4, description="0 none, 1 Urgent, 2 High, 3 Medium, 4 Low."
+    )
     labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
     source_ticket_id: Id | None = Field(
@@ -133,6 +136,12 @@ class TicketEdit(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=tickets.TITLE_MAX_CHARS)
     description: str | None = Field(default=None, max_length=tickets.DESCRIPTION_MAX_CHARS)
     stage_id: Id | None = None
+    priority: int | None = Field(
+        default=None,
+        ge=0,
+        le=4,
+        description="0 none, 1 Urgent, 2 High, 3 Medium, 4 Low; 0 clears it.",
+    )
     add_labels: list[Label] = Field(
         default_factory=list,
         max_length=tickets.LABELS_MAX,
@@ -417,6 +426,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         request: Request,
         caller: reader,
         stage_id: StageFilter = None,
+        order: Literal["newest", "priority"] = "newest",
         owner: OwnerFilter = None,
         kind: Annotated[
             str | None, Query(max_length=64, description="The indexed kind ID" + _EMPTY_HINT)
@@ -427,6 +437,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         completed_since: int | None = Query(default=None, ge=0, le=COMPLETED_SINCE_MAX),
     ) -> dict[str, Any]:
         """The project's tickets, newest first, optionally in one stage.
+
+        ``order=priority`` requires a stage and no other filters (400 otherwise).
+        Levels 1 through 4 precede 0, newest first within each level. Cursors cannot
+        cross between orders.
 
         *completed_since* (Unix seconds) keeps tickets that finished at or after it, a
         bounded scan at a time. ``owner`` filters instead: given empty, it selects tickets
@@ -446,6 +460,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             caller,
             tickets.list_tickets,
             stage_id=stage_id,
+            order=order,
             owner=_owners(owner),
             kind=kind,
             after=after,

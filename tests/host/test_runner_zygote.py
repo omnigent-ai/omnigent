@@ -719,7 +719,7 @@ def test_stop_forked_runner_does_not_signal_a_missing_identity(
     proc = ZygoteRunnerProc(123, ZygoteManager())
     process_factory.side_effect = AssertionError("must not recapture a recycled PID")
 
-    HostProcess._stop_runner_proc(proc)
+    assert HostProcess._stop_runner_proc(proc) is (not already_gone)
 
     original_process.terminate.assert_not_called()
     original_process.kill.assert_not_called()
@@ -751,7 +751,7 @@ async def test_abandoned_forked_spawn_consumes_its_exit_status(
     spawn = asyncio.get_running_loop().create_future()
     spawn.set_result((proc, tmp_path / "runner.log"))
     try:
-        await host._stop_abandoned_spawn(spawn)
+        await host._stop_abandoned_spawn(spawn, "abandoned-session", "abandoned-runner")
         assert proc.returncode == -signal.SIGTERM
         assert not _proc.process_alive(proc.pid)
         assert manager.poll(proc.pid) is None

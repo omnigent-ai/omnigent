@@ -1,6 +1,7 @@
 "use client";
 
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { TraceDisclosureTrigger } from "@/components/ai-elements/TraceDisclosureTrigger";
+import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import { ChevronRightIcon, SparklesIcon } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
@@ -103,7 +104,7 @@ export const Reasoning = memo(
   },
 );
 
-export type ReasoningTriggerProps = ComponentProps<typeof CollapsibleTrigger> & {
+export type ReasoningTriggerProps = ComponentProps<typeof TraceDisclosureTrigger> & {
   getThinkingMessage?: (isStreaming: boolean, duration?: number) => ReactNode;
 };
 
@@ -135,12 +136,12 @@ export const ReasoningTrigger = memo(
 
     const label = (
       <>
-        <SparklesIcon className="size-3.5 shrink-0" />
-        <span className="min-w-0 flex-1 truncate">{getThinkingMessage(isStreaming, duration)}</span>
+        <SparklesIcon aria-hidden="true" className="size-4 shrink-0" />
+        <span className="min-w-0 truncate">{getThinkingMessage(isStreaming, duration)}</span>
         {expandable && (
           <ChevronRightIcon
             className={cn(
-              "size-3.5 shrink-0 transition-transform",
+              "size-3.5 shrink-0 motion-safe:transition-transform",
               isOpen ? "rotate-90" : "rotate-0",
             )}
           />
@@ -165,15 +166,15 @@ export const ReasoningTrigger = memo(
     }
 
     return (
-      <CollapsibleTrigger
+      <TraceDisclosureTrigger
         className={cn(
-          "flex w-full cursor-pointer items-center gap-1.5 py-0.5 text-left text-muted-foreground text-sm transition-colors hover:text-foreground",
+          "mobile-touch-target flex min-h-6 w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-left text-muted-foreground text-sm outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors",
           className,
         )}
         {...props}
       >
         {children ?? label}
-      </CollapsibleTrigger>
+      </TraceDisclosureTrigger>
     );
   },
 );
