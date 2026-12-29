@@ -24,6 +24,7 @@ from omnigent.runtime.caps import RuntimeCaps
 from omnigent.runtime.policies.builder import PolicyBuild
 from omnigent.server.routes.sessions import routes_hooks
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
+from tests._helpers.async_tasks import format_await_chain
 from tests._helpers.polling import poll_until_async
 from tests.server.helpers import create_test_agent, policy_tool_call_request
 
@@ -251,6 +252,39 @@ async def _setup_sessions(
     return session_ids, gated
 
 
+def _request_outcome(request: asyncio.Task[httpx.Response]) -> str:
+    """Say how a finished evaluate request ended, so a failure isn't read as a late start."""
+    if request.cancelled():
+        return "cancelled"
+    if (error := request.exception()) is not None:
+        return f"raised {error!r}"
+    return f"status {request.result().status_code}"
+
+
+def _build_start_diagnostics(
+    timeout_message: str, gated: _GatedBuilds, requests: list[asyncio.Task[httpx.Response]]
+) -> str:
+    """Say where each evaluate request is when its build has not started."""
+    executor = getattr(asyncio.get_running_loop(), "_default_executor", None)
+    threads = getattr(executor, "_threads", None)
+    work_queue = getattr(executor, "_work_queue", None)
+    lines = [
+        timeout_message,
+        f"builds started={len(gated.releases)}, lock requests={gated.lock_requests}, "
+        f"lock grants={gated.lock_grants}, executor threads="
+        f"{len(threads) if threads is not None else 'unknown'}, queued work="
+        f"{work_queue.qsize() if work_queue is not None else 'unknown'}",
+    ]
+    for index, request in enumerate(requests):
+        # The ASGI app runs in the request task, so its chain names the route's await point.
+        if request.done():
+            lines.append(f"request {index} done: {_request_outcome(request)}")
+            continue
+        lines.append(f"request {index} pending, await chain:")
+        lines.extend(format_await_chain(request.get_coro()))
+    return "\n".join(lines)
+
+
 def _evaluate(auth_client: httpx.AsyncClient, session_id: str) -> asyncio.Task[httpx.Response]:
     return asyncio.create_task(
         auth_client.post(
@@ -296,7 +330,10 @@ async def test_different_session_builds_run_concurrently(
     session_ids, gated = await _setup_sessions(auth_client, monkeypatch, "_allow", 2)
     requests = [_evaluate(auth_client, session_id) for session_id in session_ids]
     # Both builds start while neither has been released.
-    await gated.wait_for_started(2)
+    try:
+        await gated.wait_for_started(2)
+    except AssertionError as exc:
+        raise AssertionError(_build_start_diagnostics(str(exc), gated, requests)) from exc
     gated.release(0)
     gated.release(1)
     await _assert_allowed(*requests)
