@@ -1,5 +1,11 @@
 // Ticket board journeys guard permissions, mandate notices, setup, live updates and panel navigation.
-import { useState, type ReactNode } from "react";
+import {
+  Profiler,
+  useState,
+  type ComponentProps,
+  type ProfilerOnRenderCallback,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 import {
   act,
@@ -25,6 +31,7 @@ import {
   type RoutingApi,
 } from "@/lib/routing";
 import type * as IdentityModule from "@/lib/identity";
+import type * as DndCoreModule from "@dnd-kit/core";
 import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
 import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
@@ -109,6 +116,24 @@ const identity = vi.hoisted(() => ({
   owner: null as string | null,
   listeners: new Set<() => void>(),
 }));
+const boardProfiler = vi.hoisted(() => ({
+  onRender: undefined as ProfilerOnRenderCallback | undefined,
+}));
+// The real lane subtree excludes the toolbar's raw search input subscription.
+vi.mock("@dnd-kit/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof DndCoreModule>();
+  return {
+    ...actual,
+    DndContext: (props: ComponentProps<typeof actual.DndContext>) =>
+      boardProfiler.onRender ? (
+        <Profiler id="board" onRender={boardProfiler.onRender}>
+          <actual.DndContext {...props} />
+        </Profiler>
+      ) : (
+        <actual.DndContext {...props} />
+      ),
+  };
+});
 vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => {
   const actual = await importOriginal<typeof MobileViewportModule>();
   return {
@@ -707,6 +732,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
+  boardProfiler.onRender = undefined;
   viewport.phone = false;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -16015,3 +16041,162 @@ describe("Config contents", () => {
   it("hides a manager's refused Config without rereading on navigation", () =>
     checkRules({ level: LEVEL_MANAGE, owner: false }, "refusal"));
 });
+
+it("keeps eight raw search characters outside board rendering until the existing debounce", async () => {
+  const commits = vi.fn();
+  boardProfiler.onRender = commits;
+  const recorded = serve({ owned: true, level: LEVEL_MANAGE });
+  const client = renderHome(true);
+  await screen.findByRole("link", { name: "Fix the login redirect" });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  vi.useFakeTimers();
+  const before = commits.mock.calls.length;
+  const search = screen.getByTestId("project-board-search");
+  const requestsBefore = recorded.length;
+  for (const character of "workflow") {
+    fireEvent.change(search, { target: { value: (search as HTMLInputElement).value + character } });
+    // eslint-disable-next-line no-await-in-loop -- Each keystroke starts its own debounce window.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(25);
+    });
+  }
+  expect(commits.mock.calls.length).toBe(before);
+  expect(recorded).toHaveLength(requestsBefore);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(224);
+  });
+  expect(recorded).toHaveLength(requestsBefore);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(recorded.filter(({ path }) => path.includes("/tickets/search?"))).toEqual([
+    expect.objectContaining({ path: `/v1/projects/${PROJECT_ID}/tickets/search?q=workflow` }),
+  ]);
+  client.clear();
+});
+
+it.each([false, true])(
+  "guards request timing for search, lanes and hidden refreshes (Kind: %s)",
+  async (kind) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
+    const started = Date.now();
+    identity.owner = "owner@example.com";
+    const log: { at: number; endpoint: string }[] = [];
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      extraSettings: () => ({
+        ticket_filters: true,
+        ticket_filter_groups: kind ? ["owner", "kind"] : ["owner"],
+        ticket_action_filters: { needs: ["input", "you"], unknown_counts: true },
+        ...(kind
+          ? { work_rules: { format: 3, approvals: [], kinds: [{ id: "bug", name: "Defect" }] } }
+          : {}),
+      }),
+      override: (method, path, _body, url) => {
+        if (method === "GET" && (path.includes("/tickets") || path.endsWith("/read-state")))
+          log.push({ at: Date.now() - started, endpoint: path.split(PROJECT_ID)[1] + url.search });
+        if (kind && path.endsWith("/tickets/counts"))
+          return [
+            200,
+            {
+              group: "kind",
+              lanes: [
+                {
+                  value: "bug",
+                  stages: [
+                    { id: "open", count: 1, more: false },
+                    { id: "done", count: 0, more: false },
+                  ],
+                },
+              ],
+            },
+          ];
+        if (kind && path.endsWith("/tickets") && url.searchParams.has("kind"))
+          return [
+            200,
+            {
+              group: "kind",
+              value: "bug",
+              data:
+                url.searchParams.get("stage_id") === "open"
+                  ? [ticket({ labels: [{ key: "kind", value: "bug" }] })]
+                  : [],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    const client = renderHome(true, kind ? "/projects/Payments?kind=bug" : "/projects/Payments");
+    // Let query notifications commit between steps on both supported React versions.
+    for (let elapsed = 0; elapsed < 1000; elapsed += 100) {
+      // eslint-disable-next-line no-await-in-loop -- Each step lets React commit the next query.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+    }
+    expect(screen.getByRole("link", { name: "Fix the login redirect" })).toBeInTheDocument();
+    const refreshAt = log.find(({ endpoint }) => endpoint.startsWith("/tickets?"))!.at + 30_000;
+    log.length = 0;
+    const search = screen.getByTestId("project-board-search") as HTMLInputElement;
+    for (const character of "workflow") {
+      fireEvent.change(search, { target: { value: search.value + character } });
+      // eslint-disable-next-line no-await-in-loop -- Each keystroke starts its own debounce window.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(25);
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(224);
+    });
+    expect(log).toEqual([]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(
+      log
+        .map(({ at, endpoint }) => ({ at, endpoint }))
+        .sort((a, b) => a.endpoint.localeCompare(b.endpoint)),
+    ).toEqual([
+      { at: 1425, endpoint: "/tickets/search?q=workflow" },
+      { at: 1425, endpoint: "/tickets/summary?q=workflow" },
+    ]);
+    fireEvent.change(search, { target: { value: "" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    log.length = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(refreshAt - 1426);
+    });
+    expect(log).toEqual([]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    const tick = [
+      ...(kind ? [] : ["/read-state?stage_id=done&limit=50", "/read-state?stage_id=open&limit=50"]),
+      `/tickets?stage_id=done&limit=50${kind ? "&kind=bug" : ""}`,
+      `/tickets?stage_id=open&limit=50${kind ? "&kind=bug" : ""}`,
+      kind ? "/tickets/counts?group=kind&value=bug" : "/tickets/summary",
+    ].sort();
+    expect(log.map(({ endpoint }) => endpoint).sort()).toEqual(tick);
+    expect(log.every(({ at }) => at === refreshAt)).toBe(true);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    fireEvent(document, new Event("visibilitychange"));
+    log.length = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(31_000);
+    });
+    expect(log).toEqual([]);
+    visibility.mockReturnValue("visible");
+    await act(async () => {
+      fireEvent(document, new Event("visibilitychange"));
+    });
+    expect(log.map(({ endpoint }) => endpoint).sort()).toEqual(tick);
+    expect(log.every(({ at }) => at === refreshAt + 31_000)).toBe(true);
+    client.clear();
+  },
+);
