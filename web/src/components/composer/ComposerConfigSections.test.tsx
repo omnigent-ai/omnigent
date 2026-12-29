@@ -104,18 +104,29 @@ describe("ComposerConfigSections", () => {
 
   it("previews effort while dragging and applies only the released stop", () => {
     const choose = vi.fn();
-    renderSections({
-      efforts: {
-        testId: "efforts",
-        header: "Effort",
-        choices: ["Low", "Medium", "High"].map((label, i) => ({
-          key: label,
-          label,
-          checked: i === 0,
-          onSelect: () => choose(label),
-        })),
-      },
-    });
+    function Picker() {
+      const [effort, setEffort] = useState("Low");
+      return (
+        <ComposerConfigSections
+          efforts={{
+            testId: "efforts",
+            header: "Effort",
+            choices: ["Low", "Medium", "High"].map((label) => ({
+              key: label,
+              label,
+              checked: effort === label,
+              onSelect: () => {
+                choose(label);
+                setEffort(label);
+              },
+            })),
+          }}
+        />
+      );
+    }
+    renderInMenu(<Picker />);
+    const low = screen.getByRole("menuitemcheckbox", { name: "Low" });
+    const high = screen.getByRole("menuitemcheckbox", { name: "High" });
     const thumb = screen.getByRole("slider", { name: "Effort" });
     const rail = thumb.closest<HTMLElement>(".composer-effort-slider")!;
     vi.spyOn(rail, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 32));
@@ -124,13 +135,18 @@ describe("ComposerConfigSections", () => {
     expect(thumb).toHaveAttribute("aria-valuetext", "Medium");
     fireEvent.pointerCancel(rail, { pointerId: 1 });
     expect(thumb).toHaveAttribute("aria-valuetext", "Low");
+    expect(low).toBeChecked();
     expect(choose).not.toHaveBeenCalled();
 
     fireEvent.pointerDown(rail, { button: 0, pointerId: 2, clientX: 100 });
     fireEvent.pointerMove(rail, { buttons: 1, pointerId: 2, clientX: 190 });
     expect(thumb).toHaveAttribute("aria-valuetext", "High");
+    expect(low).toBeChecked();
+    expect(high).not.toBeChecked();
     expect(choose).not.toHaveBeenCalled();
     fireEvent.pointerUp(rail, { button: 0, pointerId: 2, clientX: 190 });
+    expect(high).toBeChecked();
+    expect(low).not.toBeChecked();
     expect(choose.mock.calls).toEqual([["High"]]);
   });
 
