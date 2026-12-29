@@ -2213,6 +2213,24 @@ describe("Board priority sorting", () => {
 });
 
 describe("Ticket priority", () => {
+  it("returns focus to the trigger after Escape closes the picker without writing", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    mount(<TicketView />);
+    const trigger = await screen.findByRole("button", { name: "Priority: High" });
+    await userEvent.click(trigger);
+    expect(await screen.findByRole("combobox", { name: "Change priority to…" })).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("combobox", { name: "Change priority to…" })).toBeNull(),
+    );
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAccessibleName("Priority: High");
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
   it.each([
     [0, "No priority"],
     [1, "Urgent"],
