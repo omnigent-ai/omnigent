@@ -5,6 +5,7 @@ import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { ApiError } from "@/lib/sessionsApi";
 
 import {
+  createSpace,
   createSpaceFromTemplate,
   createSpaceRevision,
   getSpaceRevision,
@@ -323,6 +324,36 @@ describe("per-viewer collections", () => {
     await expect(createSpaceRevision("board", revision)).rejects.toThrow(
       "doesn’t support per-viewer collections",
     );
+  });
+});
+
+describe("createSpace", () => {
+  it("sends optional source and builtin_template fields when provided", async () => {
+    fetchMock.mockResolvedValueOnce(json(WIRE_SPACE, 201));
+
+    await createSpace("Where was I?", undefined, {
+      source: "new_dialog_builtin_template",
+      builtinTemplate: "where-was-i",
+    });
+
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/spaces");
+    expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      name: "Where was I?",
+      source: "new_dialog_builtin_template",
+      builtin_template: "where-was-i",
+    });
+  });
+
+  it("omits source and builtin_template when not given", async () => {
+    fetchMock.mockResolvedValueOnce(json(WIRE_SPACE, 201));
+
+    await createSpace("Board", "Track incidents");
+
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      name: "Board",
+      description: "Track incidents",
+    });
   });
 });
 
