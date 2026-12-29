@@ -12,6 +12,7 @@ import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { useSessionActionRestrictions } from "@/hooks/useSessionActionRestrictions";
 import { SESSION_ACTIONS_LOADING } from "@/lib/sessionCapabilities";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { getOmnigentConnectHostCommand } from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { CliCommandBlock } from "./CliCommandBlock";
 import { ForkSessionForm } from "./ForkSessionDialog";
@@ -56,7 +57,8 @@ export type ReconnectState = "host_offline" | "local_stranded";
  * 1. `host_offline` — `omnigent host` re-registers the host
  *    machine; the server relaunches the session's runner on demand once
  *    it's back. No `--resume` and no agent YAML (the host launches
- *    whatever the session was bound to), regardless of wrapper.
+ *    whatever the session was bound to), regardless of wrapper. A
+ *    host-configured `connectHostCommand` replaces this command whole.
  * 2. `local_stranded` — the session isn't host-bound, so the user
  *    relaunches a runner directly. claude-native sessions
  *    (`wrapper === "claude-code-native-ui"`) use `omnigent claude
@@ -77,18 +79,23 @@ export function buildReconnectCommand({
   wrapper,
   harness,
   state,
+  connectHostCommand,
 }: {
   conversationId: string;
   serverUrl: string;
   wrapper?: string | null;
   harness?: string | null;
   state: ReconnectState;
+  /** The host-configured connect command, shown as is for `host_offline`. */
+  connectHostCommand?: string | null;
 }): string {
   // Backslash-continued so the command stays readable inside a narrow
   // dialog AND remains valid when pasted into a shell.
   const quotedServerUrl = quoteShellArgument(serverUrl);
   if (state === "host_offline") {
-    return ["omnigent host \\", `  --server ${quotedServerUrl}`].join("\n");
+    return (
+      connectHostCommand?.trim() || ["omnigent host \\", `  --server ${quotedServerUrl}`].join("\n")
+    );
   }
   // Every native TUI wrapper resumes through its own verb (`omnigent devin
   // --resume …`), and the verb is the registry key — the generic
@@ -211,7 +218,14 @@ export function ReconnectSessionDialog({
   const showCommand = isOwner || !isHostReconnect;
   const defaultTab = showCommand ? "reconnect" : "clone";
   const resolvedTab = forkRestriction ? "reconnect" : (selectedTab ?? defaultTab);
-  const command = buildReconnectCommand({ conversationId, serverUrl, wrapper, harness, state });
+  const command = buildReconnectCommand({
+    conversationId,
+    serverUrl,
+    wrapper,
+    harness,
+    state,
+    connectHostCommand: getOmnigentConnectHostCommand(),
+  });
   // Titles mirror the unreachable banner's wording ("Host is offline —
   // click to reconnect" / "Agent disconnected — click to reconnect").
   const title = isHostReconnect ? "Host is offline" : LOCAL_RECONNECT_TITLE;

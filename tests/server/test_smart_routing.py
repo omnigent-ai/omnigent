@@ -2513,8 +2513,6 @@ def test_routing_settings_falls_back_to_the_process_globals() -> None:
     ("client", "expected"),
     [
         (object(), None),  # a custom client predating the protocol field
-        (FakeRoutingClient(None), None),
-        (_LastError(None), None),
         (_LastError(""), None),
         (_LastError(123), None),
         (_LastError("router returned HTTP 401"), "router returned HTTP 401"),

@@ -74,6 +74,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_logging import ActivityLog, activity_log
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_COMMENT,
@@ -2953,10 +2954,21 @@ def register_resources_routes(
         :param file: The uploaded file (multipart form data).
         :returns: The session file resource object.
         """
-        return await _store_session_file(request, session_id, file)
+        with activity_log(
+            "file.uploaded", session_id=session_id, http_status=201, request=request
+        ) as activity:
+            activity.result = await _store_session_file(
+                request, session_id, file, activity=activity
+            )
+        return activity.result
 
     async def _store_session_file(
-        request: Request, session_id: str, file: UploadFile, *, initial_input: bool = False
+        request: Request,
+        session_id: str,
+        file: UploadFile,
+        *,
+        initial_input: bool = False,
+        activity: ActivityLog | None = None,
     ) -> dict[str, Any]:
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
         if file_store is None or artifact_store is None:
@@ -3139,6 +3151,8 @@ def register_resources_routes(
                 )
                 return resource
 
+            if activity is not None:
+                activity.attributes.update(size=len(content), content_type=content_type)
             # Joined as one unit so cancellation can't separate a stored file from
             # its resource event or release the quota lock before both are written.
             return await await_joined(_store_and_announce(file_store, artifact_store))
@@ -4579,16 +4593,25 @@ def register_resources_routes(
             f"/v1/sessions/{session_id}/resources/environments"
             f"/{_runner_environment_segment(environment_id)}/shell"
         )
-        return await _proxy_fs_response(
-            session_id,
-            "POST",
-            path,
-            body,
+        with activity_log(
+            "shell.run",
+            session_id=session_id,
+            http_status=200,
             request=request,
-            required_level=LEVEL_OWNER,
+            body=body,
             environment_id=environment_id,
-            publish_invalidation=False,
-        )
+        ) as activity:
+            activity.result = await _proxy_fs_response(
+                session_id,
+                "POST",
+                path,
+                body,
+                request=request,
+                required_level=LEVEL_OWNER,
+                environment_id=environment_id,
+                publish_invalidation=False,
+            )
+        return activity.result
 
     # ── Pull requests (stored on the server) ──────────────────────
     # The server owns which PRs belong to a session. The runner or host fetches

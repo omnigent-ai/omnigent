@@ -19,6 +19,7 @@ import {
   factoryKeys,
   markTicketSeen,
   type TicketReadPages,
+  type TicketSeenAcknowledgements,
   type ProjectIdentity,
   type TicketEvent,
   type TicketLabel,
@@ -127,6 +128,7 @@ function useEntryActor(
 export function FactoryTicketActivity({
   projectId,
   ticketId,
+  openedAt,
   lastPosition,
   firstUnreadPosition,
   viewerId = null,
@@ -135,6 +137,7 @@ export function FactoryTicketActivity({
 }: {
   projectId: string;
   ticketId: string;
+  openedAt?: number;
   lastPosition?: number;
   firstUnreadPosition: number | null;
   viewerId?: string | null;
@@ -145,7 +148,7 @@ export function FactoryTicketActivity({
 }) {
   const [search] = useSearchParams();
   const target = parseEventPosition(search.get("event"));
-  const query = useFactoryTicketActivity(projectId, ticketId, target, lastPosition);
+  const query = useFactoryTicketActivity(projectId, ticketId, target, lastPosition, openedAt);
   const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const identities = useFactoryIdentities(projectId);
   const roles = useMemo(() => rolesBySession(identities.data), [identities.data]);
@@ -738,6 +741,14 @@ function useMarkSeen(
     const laneKey = [...factoryKeys.boardView(projectId, viewerId, {}), "lane"];
     markTicketSeen(projectId, ticketId, lastPosition)
       .then(async ({ seen_position }) => {
+        // Recorded first, so a board marker read already in flight can't lower it.
+        queryClient.setQueryData<TicketSeenAcknowledgements>(
+          factoryKeys.boardSeenAcknowledgements(projectId, viewerId),
+          (acknowledged) => ({
+            ...acknowledged,
+            [ticketId]: Math.max(acknowledged?.[ticketId] ?? -1, seen_position),
+          }),
+        );
         // A stale lane response must not restore a marker the server acknowledged.
         const interrupted = queryClient
           .getQueryCache()

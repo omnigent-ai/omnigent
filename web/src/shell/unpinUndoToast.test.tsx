@@ -1,7 +1,7 @@
 // Tests for the post-unpin Undo toast. Contract: the pill appears only once the
 // unpin write lands, Undo re-pins at the session's previous pin value (its old
 // Pinned slot) unless it was pinned again meanwhile, and a newer unpin replaces
-// the pill instead of stacking.
+// the pill instead of stacking. The pill closes on time even while hovered.
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -160,7 +160,7 @@ describe("unpinWithUndo", () => {
     act(() => unpinWithUndo(queryClient, writePin, "conv_b", row("Second", "2")));
     await screen.findByText("Second");
 
-    expect(screen.getAllByText("Unpinned session")).toHaveLength(1);
+    await waitFor(() => expect(screen.getAllByText("Unpinned session")).toHaveLength(1));
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     });
@@ -168,5 +168,46 @@ describe("unpinWithUndo", () => {
     expect(writePin).not.toHaveBeenCalledWith(
       expect.objectContaining({ id: "conv_a", pinned: true }),
     );
+  });
+
+  // Advance in two steps: Sonner schedules its unmount from an effect.
+  const advance = async (ms: number) => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+  };
+
+  it("closes on time even while the pointer rests on the pill", async () => {
+    act(() => unpinWithUndo(queryClient, writePin, "conv_a", row("First", "1")));
+    // Hovering pauses Sonner's own countdown.
+    fireEvent.mouseMove(await screen.findByText("Unpinned session"));
+
+    await advance(3000);
+    expect(screen.getByText("Unpinned session")).toBeInTheDocument();
+    await advance(2000);
+    expect(screen.queryByText("Unpinned session")).not.toBeInTheDocument();
+  });
+
+  it("gives a newer unpin its full time after the older pill is closed", async () => {
+    act(() => unpinWithUndo(queryClient, writePin, "conv_a", row("First", "1")));
+    await screen.findByText("First");
+    await advance(3000);
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Close toast" }));
+    });
+    // The next unpin lands while the closed pill is still animating out.
+    act(() => unpinWithUndo(queryClient, writePin, "conv_b", row("Second", "2")));
+    await screen.findByText("Second");
+
+    // Past the first pill's deadline, the second is still up.
+    await advance(3000);
+    expect(screen.queryByText("First")).not.toBeInTheDocument();
+    expect(screen.getByText("Second")).toBeInTheDocument();
+    await advance(2000);
+    expect(screen.queryByText("Second")).not.toBeInTheDocument();
+    expect(writePin).toHaveBeenCalledTimes(2);
   });
 });
