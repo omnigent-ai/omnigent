@@ -233,7 +233,7 @@ async def test_a_save_without_its_sources_stable_id_stores_nothing(
 
 
 @pytest.mark.asyncio
-async def test_a_retried_save_finishes_a_start_whose_session_failed(
+async def test_a_retried_save_reports_a_failed_start_for_repair_to_recover(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, client, project = await rule_project(make)
@@ -250,9 +250,12 @@ async def test_a_retried_save_finishes_a_start_whose_session_failed(
     monkeypatch.setattr(factory, "slack_manager_create_session", fails_once)
     failed = await save(client, project, _body())
     assert failed.status_code == 409, failed.text
+    # As for a Slack link, the retry returns the stored rule and says it needs Repair.
     retried = await save(client, project, _body())
-    assert retried.status_code == 200, retried.text
-    assert retried.json()["health"]["state"] == "healthy"
+    assert (retried.status_code, retried.json()["health"]["state"]) == (200, "needs_repair")
+    assert len(watchers(app)) == 1
+    repaired = await client.post(_rules(project, retried.json()["id"]) + "/repair")
+    assert repaired.json()["health"]["state"] == "healthy", repaired.text
     [task] = watchers(app)
     assert (task.state, task.session_id is not None) == ("active", True)
 

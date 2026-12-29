@@ -369,12 +369,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         provider = PROVIDERS[rule.provider]
         if watcher_configuration(rule_target(rule), rule_payload(rule)) is None:
             raise OmnigentError(unsupported_watcher(provider), code=ErrorCode.CONFLICT)
-        # A retry places its start against the watcher an earlier attempt stored.
-        rules = ConnectionRuleStore(factory.beta)
-        stored = await asyncio.to_thread(rules.get, caller.project.id, rule.id)
-        placement = await _placement(
-            request, caller, rule_payload(stored) if stored else None, provider
-        )
+        placement = await _placement(request, caller, None, provider)
         # The agent check Slack's watcher makes, before the rule or its task is stored.
         agent = await manager_agent(request, caller, placement, provider)
 
