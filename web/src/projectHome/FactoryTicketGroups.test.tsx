@@ -16,7 +16,7 @@ import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { serveFactoryHttp } from "@/test/factoryHttp";
 
 const PROJECT = "0123456789abcdef0123456789abcdef";
-const VIEWER = "viewer@example.com";
+const VIEWER = "viewer@example.test";
 const actions = { owner: VIEWER };
 const stages = [{ id: "open", name: "Open" }];
 const settings: FactorySettings = {
