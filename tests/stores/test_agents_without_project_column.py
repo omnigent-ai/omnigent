@@ -7,7 +7,8 @@ store method, the conversation store paths that write agent rows, and the agent 
 bundle routes against a database migrated only to the revision before the column.
 The database would reject a statement that names the column, and a listener also
 checks that no statement on ``agents`` mentions it. The same database also lacks
-``pending_elicitation_since``; ordinary conversation paths must not name it either.
+``pending_elicitation_since``: at most one rejected zero-count UPDATE per store
+may name it, and every other statement must be free of it.
 """
 
 from __future__ import annotations
@@ -93,10 +94,28 @@ def no_column_db_uri(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
 @pytest.fixture
 def statements(no_column_db_uri: str) -> Iterator[list[str]]:
-    """Every statement the test runs on the database without the column."""
-    with recorded_statements(no_column_db_uri) as captured:
-        yield captured
-    assert not any("pending_elicitation_since" in statement for statement in captured)
+    """Allow only a store's first rejected zero-count UPDATE to name the period column."""
+    engine = get_or_create_engine(no_column_db_uri)
+    rejected: list[str] = []
+
+    def record_rejection(context) -> None:
+        statement = context.statement
+        if statement and "pending_elicitation_since" in statement:
+            assert statement.lstrip().upper().startswith("UPDATE ")
+            assert (
+                context.execution_context.compiled_parameters[0]["pending_elicitation_count"] == 0
+            )
+            rejected.append(statement)
+
+    sa.event.listen(engine, "handle_error", record_rejection)
+    try:
+        with recorded_statements(no_column_db_uri) as captured:
+            yield captured
+        named = [sql for sql in captured if "pending_elicitation_since" in sql]
+        assert named == rejected
+        assert len(named) <= 1
+    finally:
+        sa.event.remove(engine, "handle_error", record_rejection)
 
 
 @pytest.fixture
@@ -205,14 +224,14 @@ def test_conversation_store_agent_rows_never_name_project_id(
             created_by="alice@example.com",
         )
         assert fork.agent_id == clone_id
-        conversations.set_pending_elicitation_count(created.conversation.id, 1)
-        assert (
-            conversations.get_conversation(created.conversation.id).pending_elicitation_count == 1
-        )
-        conversations.set_pending_elicitation_count(created.conversation.id, 0)
-        assert (
-            conversations.get_conversation(created.conversation.id).pending_elicitation_count == 0
-        )
+        conversations.factory_pending_periods_enabled = lambda: False
+        for count in (1, 0, 0, 2, 0, 3, 0):
+            conversations.set_pending_elicitation_count(created.conversation.id, count)
+            saved = conversations.get_conversation(created.conversation.id)
+            assert saved is not None and saved.pending_elicitation_count == count
+        named = [sql for sql in statements if "pending_elicitation_since" in sql]
+        assert len(named) == 1
+        assert conversations._pending_elicitation_since_exists is False
         assert agents.get(created.agent.id) == created.agent
         assert conversations.count_sessions_for_agent(created.agent.id, 10) == 1
         listed = conversations.list_conversations(agent_name="uploaded", limit=10)

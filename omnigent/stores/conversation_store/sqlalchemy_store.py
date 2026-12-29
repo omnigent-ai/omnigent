@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
@@ -40,7 +41,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.sqlite.base import SQLiteDialect
 from sqlalchemy.engine import CursorResult, Row
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -301,6 +302,20 @@ _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
 _RUNNER_HOST_PAGE_SIZE = 500
+
+
+def _is_missing_pending_elicitation_since(exc: DBAPIError) -> bool:
+    """Recognize only undefined-column errors naming the pending period column."""
+    original = exc.orig
+    message = str(original).lower()
+    if "pending_elicitation_since" not in message:
+        return False
+    return (
+        (isinstance(original, sqlite3.OperationalError) and "no such column" in message)
+        or getattr(original, "sqlstate", None) == "42703"
+        or getattr(original, "pgcode", None) == "42703"
+        or getattr(original, "args", ())[:1] == (1054,)
+    )
 
 
 def _decode_session_state(
@@ -9273,32 +9288,29 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .where(*conditions)
                 .values(pending_elicitation_count=count)
             )
-            if count <= 0:
-                if self._pending_elicitation_since_exists is None:
-                    # Probe once; a committed Factory-on write can establish capability later.
-                    self._pending_elicitation_since_exists = False
-                    try:
-                        with query_name_scope(
-                            "omnigent.conversation_store.inspect_pending_period_column"
-                        ):
-                            columns = inspect(self._engine).get_columns(
-                                "omnigent_conversation_metadata"
-                            )
-                        self._pending_elicitation_since_exists = any(
-                            column["name"] == "pending_elicitation_since" for column in columns
-                        )
-                    except SQLAlchemyError:
-                        _logger.debug(
-                            "Could not inspect the pending prompt period column", exc_info=True
-                        )
-                # Answering while Factory is off still ends the period on upgraded databases.
-                if self._pending_elicitation_since_exists:
-                    statement = statement.values(pending_elicitation_since=None)
+            if count <= 0 and self._pending_elicitation_since_exists is not False:
+                statement = statement.values(pending_elicitation_since=None)
 
         def write(session: Session) -> None:
             session.execute(statement)
 
-        run_write_transaction(self._session_immediate, "set_pending_elicitation_count", write)
+        try:
+            run_write_transaction(self._session_immediate, "set_pending_elicitation_count", write)
+        except DBAPIError as exc:
+            if (
+                pending_periods_enabled
+                or count > 0
+                or not _is_missing_pending_elicitation_since(exc)
+            ):
+                raise
+            self._pending_elicitation_since_exists = False
+            # Undefined columns abort PostgreSQL transactions, so retry in a fresh one.
+            statement = (
+                update(SqlConversationMetadata)
+                .where(*conditions)
+                .values(pending_elicitation_count=count)
+            )
+            run_write_transaction(self._session_immediate, "set_pending_elicitation_count", write)
         if pending_periods_enabled:
             self._pending_elicitation_since_exists = True
 
