@@ -9,6 +9,8 @@ and Kanban card instead.
 
 - `card-warning`: latest failed runs show a red warning with “Last run failed”.
 - `paused-warning`: pausing a failed automation preserves its warning.
+- `host-offline-label`: a repeating automation whose latest run was skipped because its
+  host was offline shows a neutral “Host offline” label, not the warning.
 - `source-session-missing`: an automation created from a session whose copy is gone fails
   its run with `source_session_missing` and pauses itself.
 - `workflow-missing`: an automation that runs a saved workflow its owner can no longer run
@@ -110,6 +112,11 @@ no connected host so Run now fails naturally without touching a real host.
   startup again by itself. While a retry waits it is the latest run, so the
   warning and Inbox item appear once the retries run out, or when a waiting
   retry is dropped because the automation was paused or its retries turned off.
+- A repeating automation's scheduled run whose host is offline, or that finds none
+  of its owner's hosts online, is skipped, not failed: the card shows a neutral
+  “Host offline” label instead of the warning, and Inbox lists nothing. The next slot
+  after the host reconnects runs as usual. A one-time automation and Run now still
+  fail.
 - An occurrence skipped because the previous run was still going is the latest
   run. If that previous run fails afterwards, the list shows the skip, with no
   warning or Inbox item; the failure is in the run history.

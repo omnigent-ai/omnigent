@@ -3853,6 +3853,7 @@ function NewChatLandingContent({
       if (!floating) return;
     }
 
+    if (info === "loading") return;
     if (managedSandboxesEnabled) {
       setSandboxSelected(true);
       setSandboxProvider(defaultSandboxProvider());

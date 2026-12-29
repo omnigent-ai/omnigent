@@ -90,8 +90,22 @@ async def test_create_can_attach_an_external_link_without_changing_ordinary_tick
     events = (await call("GET", f"/{created['id']}/events"))["data"]
     assert [event["kind"] for event in events] == ["created", "output"]
     assert events[1]["payload"] == {"type": "link", "url": url, "ticket_owner_id": ALICE}
+    assert (await call("GET", f"/{created['id']}/pull-requests"))["data"] == []
     repeated = await call("POST", title="Linked work", external_ref=url)
     assert repeated["id"] != created["id"]
+    # A pull request keeps its link and also lists as one, on a known or an enterprise host.
+    for pull_request, canonical in (
+        ("https://github.com/Example/Repo/pull/7/files", "https://github.com/example/repo/pull/7"),
+        ("https://ghe.example.com/org/repo/pull/123", "https://ghe.example.com/org/repo/pull/123"),
+    ):
+        linked = await call("POST", title="Linked fix", external_ref=pull_request, user=agent)
+        outputs = (await call("GET", f"/{linked['id']}/events"))["data"][1:]
+        assert [(output["payload"]["type"], output["payload"]["url"]) for output in outputs] == [
+            ("link", pull_request),
+            ("pull_request", canonical),
+        ]
+        listed = await call("GET", f"/{linked['id']}/pull-requests")
+        assert listed["data"] == [{"url": canonical}]
 
     ordinary = await call("POST", title="Ordinary work")
     plain = (await call("GET", f"/{ordinary['id']}/events"))["data"]
@@ -3608,3 +3622,71 @@ async def test_old_ask_events_have_no_options(board: Any) -> None:
     detail = await board.request("GET", "/" + ticket.id)
     assert detail["ask"]["options"] == []
     assert (await board.request("GET"))["data"][0]["ask"]["options"] == []
+
+
+async def test_priority_round_trip_and_atomic_validation(board: Any) -> None:
+    """Guard priority defaults, partial edits, audit and validation across HTTP and storage."""
+    call = board.request
+    ordinary = await call("POST", title="Ordinary")
+    assert ordinary["priority"] == 0
+    events = (await call("GET", f"/{ordinary['id']}/events"))["data"]
+    assert "priority" not in events[0]["payload"]
+    for level in range(5):
+        created = await call("POST", title="Prioritized", priority=level)
+        path = f"/{created['id']}"
+        assert created["priority"] == (await call("GET", path))["priority"] == level
+        events = (await call("GET", path + "/events"))["data"]
+        assert events[0]["payload"].get("priority", 0) == level
+        assert ("priority" in events[0]["payload"]) == (level != 0)
+        kept = await call("PATCH", path, title="Renamed")
+        assert kept["priority"] == level
+        changed = await call("PATCH", path, priority=2)
+        assert changed["priority"] == 2
+        same = await call("PATCH", path, priority=2)
+        assert same["last_position"] == changed["last_position"]
+        cleared = await call("PATCH", path, priority=0)
+        assert cleared["priority"] == (await call("GET", path))["priority"] == 0
+        events = (await call("GET", path + "/events"))["data"]
+        priorities = [
+            event["payload"]["changes"]["priority"]
+            for event in events
+            if "priority" in event["payload"].get("changes", {})
+        ]
+        assert priorities == ([{"before": level, "after": 2}] if level != 2 else []) + [
+            {"before": 2, "after": 0}
+        ]
+        for invalid in (-1, 5):
+            await call("POST", title="Invalid", priority=invalid, status=422)
+            await call("PATCH", path, priority=invalid, status=422)
+        assert (await call("GET", path))["last_position"] == cleared["last_position"]
+
+
+async def test_priority_listing_pages_and_filter_refusals(board: Any) -> None:
+    """Guard priority page boundaries, none-last order and incompatible cursor/filter errors."""
+    call = board.request
+    created = [
+        await call("POST", title="Queue", priority=level) for level in (0, 4, 2, 1, 3, 1, 0)
+    ]
+    stage = created[0]["stage_id"]
+    query = f"?stage_id={stage}&order=priority&limit=2"
+    first = await call("GET", query)
+    found = first["data"][:]
+    cursor = first["next_cursor"]
+    while cursor:
+        page = await call("GET", query + "&after=" + cursor)
+        found.extend(page["data"])
+        cursor = page["next_cursor"]
+    expected = sorted(created, key=lambda row: (row["created_at"], row["id"]), reverse=True)
+    expected.sort(key=lambda row: row["priority"] or 5)
+    assert [row["id"] for row in found] == [row["id"] for row in expected]
+    newest = await call("GET", f"?stage_id={stage}&limit=2")
+    await call("GET", query + "&after=" + newest["next_cursor"], status=400)
+    await call("GET", f"?stage_id={stage}&after=" + first["next_cursor"], status=400)
+    for filters in (
+        "",
+        f"&stage_id={stage}&owner=",
+        f"&stage_id={stage}&kind=",
+        f"&stage_id={stage}&needs=input",
+        f"&stage_id={stage}&completed_since=0",
+    ):
+        await call("GET", "?order=priority" + filters, status=400)
