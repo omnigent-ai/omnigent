@@ -56,7 +56,10 @@ import {
   isSharedWithViewer,
   OWNER_ONLY_REASONS,
 } from "@/components/scheduled/ownerOnlyActions";
-import { FactoryWatcherAction } from "@/components/scheduled/FactoryWatcherAction";
+import {
+  FactoryWatcherAction,
+  FactoryWatcherLink,
+} from "@/components/scheduled/FactoryWatcherAction";
 import { PermissionsModal } from "@/components/PermissionsModal";
 import {
   decodeTriggerPrompt,
@@ -564,6 +567,7 @@ function TaskDetailContent({
           >
             {task.name}
           </h1>
+          <FactoryWatcherLink />
           {readOnly && (
             <p className="text-sm text-muted-foreground" data-testid="task-detail-owner">
               Shared by {automationOwnerName(task)}

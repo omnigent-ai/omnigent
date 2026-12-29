@@ -21,11 +21,14 @@ from cachetools import LRUCache
 
 from omnigent.connections import usable_token
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.factory.connectors.types import classify_response
 from omnigent.server import provider_reads
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.server.provider_reads import PAUSE_MAX_S, ProviderReadError, rate_limit_pause_s
-from omnigent.util.http_retry import is_rate_limited, parse_retry_after
+from omnigent.server.provider_reads import (
+    READ_DEADLINE_S,
+    Answer,
+    ProviderReadError,
+    rate_limit_pause_s,
+)
 
 #: How long an account's read is reused: a glance, not a feed.
 CACHE_TTL_S = 60.0
@@ -33,8 +36,6 @@ CACHE_TTL_S = 60.0
 PUBLIC_CACHE_TTL_S = 300.0
 #: Cache scope of reads made without credentials, which every viewer may share.
 PUBLIC_SCOPE = "public"
-#: Longest a whole batch reads; the PRs read in time keep their status.
-STATUS_DEADLINE_S = 15.0
 _CONCURRENT_READS = 4
 API_BASE = "https://api.github.com/"
 #: The media type GitHub's REST API answers in.
@@ -105,10 +106,10 @@ async def viewer_credential(app_state: Any, user_id: str | None) -> tuple[str, s
     return usable if isinstance(usable, tuple) else (PUBLIC_SCOPE, None)
 
 
-def _pause_public(response: httpx.Response) -> None:
+def _pause_public(headers: httpx.Headers) -> None:
     global _public_paused_until
     now = time.time()
-    pause = rate_limit_pause_s(response, epoch_now=now, fallback_s=PUBLIC_CACHE_TTL_S)
+    pause = rate_limit_pause_s(headers, epoch_now=now, fallback_s=PUBLIC_CACHE_TTL_S)
     _public_paused_until = max(_public_paused_until, now + pause)
 
 
@@ -117,9 +118,9 @@ def account_paused(scope: str, now: float) -> bool:
     return now < _account_paused_until.get(scope, float("-inf"))
 
 
-def _pause_account(scope: str, response: httpx.Response, now: float) -> None:
-    retry_after = parse_retry_after(response.headers.get("retry-after")) or 0.0
-    pause = min(max(ACCOUNT_PAUSE_S, retry_after), PAUSE_MAX_S)
+def _pause_account(scope: str, headers: httpx.Headers, now: float) -> None:
+    pause = rate_limit_pause_s(headers, epoch_now=time.time(), fallback_s=ACCOUNT_PAUSE_S)
+    pause = max(pause, ACCOUNT_PAUSE_S)  # The headers may lengthen the pause, never shorten it.
     _account_paused_until[scope] = max(_account_paused_until.get(scope, now), now + pause)
 
 
@@ -146,38 +147,37 @@ def _client_fetch(
 
     Rate limits pause authenticated reads under *scope* across batches.
     With *public_fallback* off, it never reads without credentials. With *paused_scope*,
-    a 403 or 429 on the token pauses that account's reads for :data:`ACCOUNT_PAUSE_S`.
+    a 403 or 429 on the token pauses that account's reads for :data:`ACCOUNT_PAUSE_S`,
+    or longer when the answer's rate-limit headers ask for it.
     """
     accept = {"Accept": ACCEPT}
     reads = asyncio.Semaphore(_CONCURRENT_READS)
 
-    async def get(path: str, headers: dict[str, str], *, public: bool) -> httpx.Response | None:
+    async def get(path: str, headers: dict[str, str], *, public: bool) -> Answer | None:
         async with reads:
             # Checked as each read starts, so reads queued behind a refused one don't go out.
             if public and time.time() < _public_paused_until:
                 raise ProviderReadError(path, reason="rate_limited")
             if not public and paused_scope is not None and account_paused(paused_scope, now()):
                 raise ProviderReadError(path, reason="rate_limited")
-            response = await provider_reads.send(
+            answer = await provider_reads.send(
                 client, path, headers=headers, scope=None if public else scope, now=now
             )
-        if response is None:
+        if answer is None:
             return None
-        if public and is_rate_limited(response.status_code, response.headers):
-            _pause_public(response)
-        if not public and paused_scope is not None and response.status_code in (403, 429):
-            _pause_account(paused_scope, response, now())
-        return response
+        if public and answer.outcome == "rate_limited":
+            _pause_public(answer.headers)
+        if not public and paused_scope is not None and answer.status in (403, 429):
+            _pause_account(paused_scope, answer.headers, now())
+        return answer
 
     async def fetch(path: str) -> Any:
         if token:
             authorized = {**accept, "Authorization": f"Bearer {token}"}
-            response = await get(path, authorized, public=False)
+            answer = await get(path, authorized, public=False)
             # Not seeing it, unlike a rate limit or error, is worth a read without credentials.
-            if response is None or _read_class(response) not in _INACCESSIBLE:
-                return _json(response, path)
-            if not public_fallback:
-                return _json(response, path)
+            if answer is None or answer.outcome not in _INACCESSIBLE or not public_fallback:
+                return _json(answer, path)
         elif not public_fallback:
             raise ProviderReadError(path, reason="inaccessible")
         return _json(await get(path, accept, public=True), path)
@@ -185,24 +185,15 @@ def _client_fetch(
     return fetch
 
 
-def _read_class(response: httpx.Response) -> str:
-    # GitHub's PR reads tell a rate limit apart by its headers alone, never its body.
-    return classify_response(None, response.status_code, headers=response.headers)
-
-
-def _json(response: httpx.Response | None, path: str) -> Any:
-    if response is None or response.status_code != 200:
-        outcome = _read_class(response) if response is not None else None
+def _json(answer: Answer | None, path: str) -> Any:
+    if answer is None or answer.outcome != "ok":
         reason = "provider_error"
-        if outcome == "rate_limited":
+        if answer is not None and answer.outcome == "rate_limited":
             reason = "rate_limited"
-        elif outcome in _INACCESSIBLE:
+        elif answer is not None and answer.outcome in _INACCESSIBLE:
             reason = "inaccessible"
         raise ProviderReadError(path, reason=reason)
-    try:
-        return response.json()
-    except ValueError as exc:
-        raise ProviderReadError(path) from exc
+    return answer.body
 
 
 async def _checks(owner: str, repo: str, sha: str, fetch: Fetch) -> tuple[dict[str, Any], bool]:
@@ -338,7 +329,7 @@ async def pull_request_statuses(
     fetch: Fetch | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     now: Callable[[], float] = time.monotonic,
-    deadline_s: float = STATUS_DEADLINE_S,
+    deadline_s: float = READ_DEADLINE_S,
     checks: bool = True,
     public_fallback: bool = True,
     pause_account: bool = False,

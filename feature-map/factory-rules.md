@@ -12,6 +12,21 @@ kind an approval references become proposal cards only the owner can accept.
 
 ## Sub-features
 
+- `session-prompt-answer`: the project's live router uses `session_prompt_answer`
+  for a role or child prompt, including runners on other machines connected to the
+  same replica. The tool does not check consent; projects state any owner-approval
+  rule in their router's instructions. Answers use one-time payloads, record router
+  attribution in the session, and log only IDs, action and delivery outcome.
+  Cross-replica answering needs host-routed transport, which is not enabled by
+  the default production plane constructor. Unsupported transports fail closed.
+  Claude SDK question, MCP form and permission waiters belong to the harness scaffold;
+  router answers are refused with instructions to hand those prompts to a person.
+  Delivery uses an absolute wall-clock deadline across the source, receiver and
+  runner, with no skew correction. Keep clocks synchronized: skew plus transit
+  and authorization time must fit the remaining 10 s admission budget. An ahead
+  clock can refuse early; a behind clock can admit after the source's deadline.
+  The 15 s client timeout does not compensate for clock skew.
+
 - `navigation`: `tab=rules` selects Config. Its seven sections are Mandate (the
   default), Stages, Ticket kinds, Approvals, Agent teams, Ownership & access, and Advanced. The
   `rules_section` values are `mandate`, `stages`, `kinds`, `approvals`, `team`, `people`, and
@@ -25,8 +40,11 @@ kind an approval references become proposal cards only the owner can accept.
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
-  The last ticket/session panel is remembered per viewer and project, restored on initial
-  arrival or an in-app link (not Back or Forward), and forgotten when closed.
+  The last view (Home, Board or Config) and ticket/session panel are remembered per viewer
+  and project. Arriving on the bare project URL, initially or by an in-app link (not Back
+  or Forward), opens straight onto them, the Board never showing first; Home and Config come
+  back with their ticket but no session.
+  A closed panel is forgotten.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,
@@ -134,6 +152,14 @@ kind an approval references become proposal cards only the owner can accept.
 
 ## How to get to it (user POV)
 
+The project router reads a role or child's `pending_elicitations` with
+`sys_session_get_info`, keeping the prompt's target session, elicitation ID and
+`generation`. It calls Factory `session_prompt_answer` with those IDs and an action.
+Question accepts include `content`. The tool does not check consent; put any
+owner-approval rule in the router's instructions. Check the returned delivery
+outcome and the session's router attribution. Structured outcome logs contain only
+IDs, action and outcome. Refresh pending prompts after a conflict.
+
 Open an enabled Factory project and select Config. Choose a section in Config's
 navigation, or use Copy URL in Ownership & access to share that section. A row of
 the Lead's team card in chat opens that role in Agent teams, read-only below Manager,
@@ -227,6 +253,13 @@ with a Viewer and Manager.
 
 Ask the Lead to change kinds or approvals; a change that needs the owner shows its
 proposal card in the Lead's chat for the owner to accept.
+
+For `session_prompt_answer`, open a prompt in a role or child session, read its
+generation as the project's router, and accept, decline or cancel it. Follow the
+project's router instructions for owner approval; the tool does not enforce consent.
+Check that the role receives the verdict, the reply reports delivery, and the
+session records router attribution. A non-router caller must fail without delivery.
+The route and transport journeys are in `tests/server/test_factory_session_prompts.py`.
 
 Open `?tab=rules` as each caller. Check their readable sections and permitted Edit
 links. Load another roles page, open Edit mandate as Manager, save in its dedicated
