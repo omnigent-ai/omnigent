@@ -1572,6 +1572,26 @@ describe("ProjectHomeTitle", () => {
     expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
   });
 
+  it("opens the project's Share from a session's Project Share link while beta storage is closed", async () => {
+    mocks.factoryFeature = true;
+    mocks.realFactoryProject = true;
+    // The board's own dialogs wait for beta storage; the header's Share doesn't.
+    serveProject({ leadSession: "session-lead", betaAvailable: false });
+    renderTitle({
+      factoryAvailable: true,
+      showActions: true,
+      showBoard: true,
+      initialEntry: "/projects/Payments?projectId=project-1&share=open",
+    });
+
+    expect(await screen.findByRole("dialog", { name: "Share Payments" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        /^\/projects\/Payments\?projectId=project-1$/,
+      ),
+    );
+  });
+
   it.each(["pending", "error"])("keeps owner actions hidden while membership is %s", (state) => {
     mocks.factoryFeature = true;
     mocks.owner = false;

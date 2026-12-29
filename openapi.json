@@ -13641,6 +13641,12 @@
             "description": "Project display name.",
             "title": "Name",
             "type": "string"
+          },
+          "sessions_follow_project_acl": {
+            "default": false,
+            "description": "Whether the project's Share alone gives its sessions' access now, so they refuse their own shares. Sent only when true.",
+            "title": "Sessions Follow Project Acl",
+            "type": "boolean"
           }
         },
         "required": [
