@@ -48,6 +48,11 @@ MCP independent creation.
   the session and its sub-agents. Its `total_cost_usd` is `null` when the session is
   unpriced or the operator hides cost. The aggregate is opt-in because it reads every
   descendant session (`tests/runner/test_runner_dispatch.py`).
+  `lifecycle` sums up the session for a polling orchestrator: `turn_state` (`idle`,
+  `running`, `waiting_on_input`, `waiting_on_background`, `failed` or `unknown`),
+  `runner_state` (`connected`, `disconnected`, `unbound` or `unknown`) and
+  `observed_at`. It is a point-in-time observation, not a lease
+  (`tests/runner/test_runner_dispatch.py`).
 - `cli-create`: `omnigent session create` starts a session from a script with no
   terminal. It creates the session as the signed-in user on this machine's host
   (started if needed) in the current directory, or on another owned host with
@@ -96,7 +101,8 @@ MCP independent creation.
   Code, Codex or Genie, starts in the mode the creator is in, so a workflow run's
   nested agents work as unattended as the run; a mode that skips approval comes
   only from the creator's launch settings and carries over only onto its own
-  host. Genie's Full Access never carries over: a Genie session an agent starts
+  host or, from a host the user connected, onto another host that user connected,
+  never into a managed sandbox the creator doesn't run in. Genie's Full Access never carries over: a Genie session an agent starts
   asks unless its creator's mode does. An automation that sets a mode gives it to its run's workers first (see
   `scheduled`), and a worker whose agent sets a mode keeps it. Coverage:
   `tests/e2e/test_nested_agent_permission_mode_e2e.py`.

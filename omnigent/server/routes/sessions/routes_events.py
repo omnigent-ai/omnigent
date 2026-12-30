@@ -12,7 +12,7 @@ import secrets
 import time
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Never, cast, get_args
 
 import httpx
@@ -137,6 +137,10 @@ from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.project_session_cleanup import guarded_launch_read
+from omnigent.server.routes._auth_helpers import (
+    SessionAccess,
+    require_access_and_level_sync,
+)
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -305,6 +309,7 @@ from omnigent.server.routes._sessions.helpers import (
     require_filesystem_attachment_runtime,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    WAKE_LABEL_KEYS,
     _await_exit_report,
     _best_effort_stop,
     _cancel_runner_relays,
@@ -320,6 +325,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _heal_subagent_runner_binding_via_parent,
     _host_launch_failure_message,
     _mark_dispatch_in_flight,
+    _may_relaunch_runner_of,
     _maybe_relaunch_managed_sandbox,
     _maybe_wake_stale_resumable_managed_sandbox,
     _native_pane_harness,
@@ -419,6 +425,11 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+
+# The root labels a sub-agent's runner recovery reads: the closed marker, side-chat routing,
+# and the requested host and recorded repositories a sandbox wake uses. Its access check
+# reads no labels, and a host launch re-reads the row it launches.
+_ROOT_RELAUNCH_LABEL_KEYS = (CLOSED_LABEL_KEY, *ROUTING_LABEL_KEYS, *WAKE_LABEL_KEYS)
 
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _retry_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -1024,6 +1035,77 @@ async def _resume_codex_side_chat(
     return conv
 
 
+async def _reattach_subagent_runner(
+    conv: Conversation,
+    *,
+    app_state: Any,
+    conversation_store: ConversationStore,
+    runner_router: RunnerRouter | None,
+    user_id: str | None,
+    permission_store: PermissionStore | None,
+    raise_host_refusal: bool = False,
+    request: Any = None,
+) -> httpx.AsyncClient | None:
+    from omnigent.server.child_session_recovery import _restorable
+
+    tunnel_registry = getattr(app_state, "tunnel_registry", None)
+    root_id = conv.root_conversation_id
+    if (
+        conv.host_id is not None
+        or not root_id
+        or root_id == conv.id
+        or _side_chat_source_id(conv) is not None
+    ):
+        return await _heal_subagent_runner_binding_via_parent(
+            conv, runner_router, tunnel_registry, conversation_store
+        )
+    # The heal reads ancestors with the labels a relaunch needs, so the root is read once.
+    ancestry: dict[str, Conversation | None] = {}
+    client = await _heal_subagent_runner_binding_via_parent(
+        conv,
+        runner_router,
+        tunnel_registry,
+        conversation_store,
+        ancestry=ancestry,
+        label_keys=_ROOT_RELAUNCH_LABEL_KEYS,
+    )
+    if client is not None:
+        return client
+    if root_id in ancestry:
+        root = ancestry[root_id]
+    else:
+        root = await asyncio.to_thread(
+            conversation_store.get_conversation, root_id, label_keys=_ROOT_RELAUNCH_LABEL_KEYS
+        )
+    if (
+        root is None
+        or not _restorable(root)
+        or not await _may_relaunch_runner_of(
+            root_id,
+            conversation_store=conversation_store,
+            user_id=user_id,
+            permission_store=permission_store,
+            source=root,
+        )
+    ):
+        return None
+    root_client, root = await ensure_runner_connected(
+        session_id=root_id,
+        conv=root,
+        app_state=app_state,
+        conversation_store=conversation_store,
+        runner_router=runner_router,
+        raise_host_refusal=raise_host_refusal,
+        request=request,
+    )
+    if root_client is None:
+        return None
+    # The wake returns the root's current binding, which the heal reuses.
+    return await _heal_subagent_runner_binding_via_parent(
+        conv, runner_router, tunnel_registry, conversation_store, ancestry={root_id: root}
+    )
+
+
 async def _recover_retry_session(
     *,
     request: Request,
@@ -1055,6 +1137,29 @@ async def _recover_retry_session(
             runner_router=runner_router,
             raise_host_refusal=True,
         )
+        if (
+            runner_client is None
+            and conv.kind == "sub_agent"
+            and _side_chat_source_id(conv) is None
+        ):
+            runner_client = await _reattach_subagent_runner(
+                conv,
+                app_state=request.app.state,
+                conversation_store=conversation_store,
+                runner_router=runner_router,
+                user_id=user_id,
+                permission_store=permission_store,
+                raise_host_refusal=True,
+                request=request,
+            )
+            if runner_client is not None:
+                # The heal changes only the runner binding; the labels read above still hold.
+                refreshed = await asyncio.to_thread(
+                    conversation_store.get_conversation, session_id, label_keys=()
+                )
+                if refreshed is None:
+                    raise _session_not_found()
+                conv = replace(refreshed, labels=conv.labels)
         if runner_client is None:
             runner_client, conv = await _recover_side_chat_runner_via_source(
                 conv,
@@ -1143,11 +1248,13 @@ async def _retry_session_single_flight(
     """Share one in-flight recovery attempt across concurrent callers.
 
     A side chat's recovery depends on the caller's access to its source and
-    ownership of the source's runner, so it is shared only by one caller's
-    concurrent requests.
+    ownership of the source's runner, and a sub-agent's on the caller's access
+    to its root, so each is shared only by one caller's concurrent requests.
     """
-    is_side_chat = conversation is not None and _side_chat_source_id(conversation) is not None
-    flight: _RetryFlight = (session_id, user_id if is_side_chat else None)
+    per_caller = conversation is not None and (
+        conversation.kind == "sub_agent" or _side_chat_source_id(conversation) is not None
+    )
+    flight: _RetryFlight = (session_id, user_id if per_caller else None)
     lock = _retry_recovery_lock(session_id)
     async with lock:
         task = _retry_recovery_tasks.get(flight)
@@ -2076,6 +2183,8 @@ def register_events_routes(
         peer_source: Any = None
         factory_source_session_id: str | None = None
         forwarding_cap: int | None = None
+        # A Slack forward whose message is noted once it's saved, so a replay isn't saved again.
+        noted_forward: Any = None
         # Set only by the server, on a validated forward or the saved input it delivers.
         connection_delivery = (
             request.factory_connection_delivery
@@ -2133,11 +2242,21 @@ def register_events_routes(
             )
 
             destination = await asyncio.to_thread(
-                peer_message_context, request.app.state, source, session_id
+                peer_message_context,
+                request.app.state,
+                source,
+                session_id,
+                message=body.data.get("message"),
             )
+            if destination is not None and destination.duplicate:
+                from omnigent.factory.session_messaging import DUPLICATE_FORWARD_ANSWER
+
+                # The sender counts a success as delivered, so it stops resending the replay.
+                return dict(DUPLICATE_FORWARD_ANSWER)
             context = destination.context if destination is not None else None
             if destination is not None:
                 forwarding_source_id = source.id
+                noted_forward = destination if destination.replay is not None else None
                 if destination.delivery is not None:
                     connection_delivery = destination.delivery.saved()
             from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
@@ -4574,15 +4693,17 @@ def register_events_routes(
         if runner_client is None and conv.kind == "sub_agent":
             # A sub-agent copies its parent's runner_id at creation and is
             # never repointed when the parent's runner is relaunched.  If the
-            # runner is dead but the parent has a live replacement, repair the
-            # stale binding via the ancestor chain and continue through the
-            # normal init+dispatch flow.
-            _tunnel_registry = getattr(request.app.state, "tunnel_registry", None)
-            healed_client = await _heal_subagent_runner_binding_via_parent(
+            # runner is dead, repair the stale binding via the ancestor chain,
+            # relaunching the root's runner when no ancestor runner is live,
+            # and continue through the normal init+dispatch flow.
+            healed_client = await _reattach_subagent_runner(
                 conv,
-                runner_router,
-                _tunnel_registry,
-                conversation_store,
+                app_state=request.app.state,
+                conversation_store=conversation_store,
+                runner_router=runner_router,
+                user_id=user_id,
+                permission_store=permission_store,
+                request=request,
             )
             if healed_client is not None:
                 runner_client = healed_client
@@ -5366,6 +5487,10 @@ def register_events_routes(
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
             )
+            if noted_forward is not None:
+                from omnigent.factory.session_messaging import note_forward
+
+                await asyncio.to_thread(note_forward, request.app.state.factory, noted_forward)
             await startup.deliver_pending(request.app, session_id, conv)
             return {
                 "queued": True,
@@ -5421,6 +5546,10 @@ def register_events_routes(
             sender_context=bool(factory_live),
             connection_delivery=connection_delivery,
         )
+        if noted_forward is not None:
+            from omnigent.factory.session_messaging import note_forward
+
+            await asyncio.to_thread(note_forward, request.app.state.factory, noted_forward)
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
         response: dict[str, Any] = {"queued": True}
@@ -5508,6 +5637,95 @@ def register_events_routes(
 
     # ── GET /sessions/{session_id}/stream ────────────────────────
 
+    def _open_stream_access(
+        user_id: str | None, session_id: str
+    ) -> tuple[SessionAccess, Callable[[], Awaitable[bool]] | None]:
+        """The stream's open check, and the recheck that ends a lost viewer's stream.
+
+        Access follows the session's root. A recheck exists only while Factory may be on, for
+        a filed root the viewer may not own and a viewer who isn't an admin. It reads only
+        while the flag is on for the owner of the project the root was last read in, or the
+        viewer's own if no project was read, and ends the stream only while the root's current
+        project is a live Factory project.
+        """
+        from omnigent.server.permissions import check_session_access
+        from omnigent.server.session_sharing import (
+            factory_session_policy_enabled,
+            factory_session_policy_enabled_for,
+            project_policy_read_scope,
+        )
+
+        # Read once: with Factory off, opening checks access without collecting ancestry.
+        gated = factory_session_policy_enabled()
+        ancestry: dict[str, Conversation | None] | None = {} if gated else None
+        # This one check's project reads name the owner whose flag gates the recheck.
+        with project_policy_read_scope():
+            access = require_access_and_level_sync(
+                user_id,
+                session_id,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+                ancestry=ancestry,
+            )
+            root = access.conversation
+            # An admin's open returns no row, and a top-level owner can't lose access.
+            if (
+                ancestry is None
+                or permission_store is None
+                or root is None
+                or (root.parent_conversation_id is None and access.level == LEVEL_OWNER)
+            ):
+                return access, None
+            while root is not None and root.parent_conversation_id is not None:
+                root = ancestry.get(root.parent_conversation_id)
+            if root is None or root.project_id is None:
+                return access, None
+            project = permission_store.session_policy_project(root.project_id)
+        flag_user_id = user_id if project is None else project.user_id
+        root_id = root.id
+
+        def readable() -> bool:
+            nonlocal flag_user_id
+            # Fresh reads each pass, so another request's opt-out or refiling shows on the next.
+            rows: dict[str, Conversation | None] = {}
+            with project_policy_read_scope(fresh=True):
+                allowed = check_session_access(
+                    user_id,
+                    root_id,
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                    label_keys=(),
+                    ancestry=rows,
+                )
+                current = rows.get(root_id)
+                # An admin passes before any row is read; a deleted root ends the stream.
+                if current is None:
+                    return allowed
+                # The project the root is filed in now decides, and its owner gates the next pass.
+                live = (
+                    {}
+                    if allowed or current.project_id is None
+                    else permission_store.factory_projects([current.project_id])
+                )
+                project = (
+                    None
+                    if current.project_id is None
+                    else permission_store.session_policy_project(current.project_id)
+                )
+            flag_user_id = user_id if project is None else project.user_id
+            # Outside a live Factory project, a lost viewer keeps streaming.
+            return allowed or not live
+
+        async def recheck() -> bool:
+            # Read the flag live each pass, so turning it off stops the reads.
+            return not factory_session_policy_enabled_for(flag_user_id) or await asyncio.to_thread(
+                readable
+            )
+
+        return access, recheck
+
     # Live-tail only. Clients reconnect via GET /v1/sessions/{id}
     # for snapshot, then open a new stream; events that fire
     # between are deduped client-side by item id (see API.md).
@@ -5567,9 +5785,7 @@ def register_events_routes(
         :raises OmnigentError: 404 if no session exists.
         """
         user_id = _get_user_id(request, auth_provider)
-        access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
-        )
+        access, still_readable = await asyncio.to_thread(_open_stream_access, user_id, session_id)
         conv = access.conversation
         if conv is None:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -5695,6 +5911,7 @@ def register_events_routes(
                     auth_provider=auth_provider,
                     permission_store=permission_store,
                 ),
+                still_readable=still_readable,
             ),
             media_type="text/event-stream",
             headers={

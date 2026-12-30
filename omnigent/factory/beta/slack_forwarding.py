@@ -7,26 +7,27 @@ side of the association stops delivery until the owner repairs the link.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.reply_settings import REPLIES_OFF, reply_settings
+from omnigent.factory.beta.reply_settings import (
+    REPLIES_OFF,
+    bot_reply_instructions,
+    reply_settings,
+)
 from omnigent.factory.connection_deliveries import ConnectionDelivery
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, ProjectIdentity
-from omnigent.factory.managed_tasks import SLACK
+from omnigent.factory.managed_tasks import SLACK, watcher_target
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.session_messaging import (
     MANAGER_TARGET_LABEL,
     ForwardingDestination,
     link_context,
 )
-from omnigent.factory.slack_trigger import factory_target
-from omnigent.server.routes.scheduled_task_permissions import (
-    owns_scheduled_task,
-    scheduled_task_owner_id,
-)
+from omnigent.factory.team import factory_team
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
 if TYPE_CHECKING:
@@ -35,6 +36,11 @@ if TYPE_CHECKING:
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
+#: Why a forward is refused for now when the deployment can't say whether its project is a team.
+TEAM_UNREADABLE = "This project's team can't be read now; retry on a later poll"
+FORWARD_KIND = "slack_forward"
+#: A forward's first line, its title: the link's channel, then the message's timestamp.
+_TITLE = re.compile(r"Slack ([CG][A-Z0-9]{2,30}) ([0-9]{10}\.[0-9]{6})")
 
 
 async def drop_queued_forwards(app: Any, project: Project, binding_id: str) -> int:
@@ -83,11 +89,15 @@ def forwarding_destination(
     source: Conversation,
     *,
     input_available: bool = True,
+    message: object = None,
 ) -> ForwardingDestination | None:
     """Trusted context for a verified source, or None for an ordinary sender.
 
     The source is already authenticated by ordinary session orchestration. No
     scheduled-task label means no added read, even with Factory enabled.
+
+    :param message: The forward's text. When its first line is its title, a message
+        already saved through this link is marked as a duplicate.
     """
     from omnigent.factory.beta.slack_link import claimed_binding, record
 
@@ -102,7 +112,7 @@ def forwarding_destination(
     # Read only the core task while the deployment gate is closed. Generic
     # scheduled sessions still use ordinary messaging in that case.
     task = tasks.get(task_id) if tasks is not None else None
-    target = factory_target(task.prompt) if task is not None else None
+    target = watcher_target(task.prompt) if task is not None else None
     if target is None and not marked:
         return None
 
@@ -121,15 +131,15 @@ def forwarding_destination(
         or task.project_id is not None
         or source.project_id is not None
         or task.session_id != source.id
-        or (marked is not None and marked != ":".join(target))
+        or target.kind != "slack_binding"
+        or (marked is not None and marked != f"{target.project_id}:{target.connection_id}")
     ):
         refuse()
     assert task is not None and target is not None
-    project_id, binding_id = target
+    project_id, binding_id = target.project_id, target.connection_id
     project = factory.project(project_id, refresh_gate=False)
     if (
         project is None
-        or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
         or not factory.enabled_for(project.user_id)
         or not factory_enabled(project.config)
     ):
@@ -142,14 +152,18 @@ def forwarding_destination(
     assert binding is not None
     from omnigent.factory.beta.slack_manager import manager_configuration
     from omnigent.factory.beta.watcher_health import watcher_matches
+    from omnigent.factory.beta.watcher_ownership import watcher_owned
     from omnigent.factory.managed_tasks import WatcherTarget
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
     from omnigent.server.session_orchestration import require_owned_session
 
-    canonical = manager_configuration(project.id, binding_id, binding["channel_id"])
+    channel_id = binding["channel_id"]
+    canonical = manager_configuration(project.id, binding_id, channel_id)
     watcher = WatcherTarget(project.id, binding_id, "slack_binding")
-    if not watcher_matches(task, watcher, canonical=canonical):
+    if not watcher_owned(SLACK, binding, task) or not watcher_matches(
+        task, watcher, canonical=canonical
+    ):
         refuse()
     conversations = factory.conversation_store
     if conversations is None:
@@ -171,20 +185,35 @@ def forwarding_destination(
         refuse()
     identity = project_router(factory, project)
     router = factory.live_identity_session(project, identity) if identity is not None else None
-    if router is None or not input_available:
-        record(
-            factory.beta,
-            project.id,
-            "forwarding_refused",
-            code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
-        )
-        raise OmnigentError(
-            "The project router cannot take input now; retry on a later poll",
-            code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
-        )
+    try:
+        if router is None or not input_available:
+            raise OmnigentError(
+                "The project router cannot take input now; retry on a later poll",
+                code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
+            )
+        try:
+            team = factory_team(factory, project)
+        except Exception:
+            # The watcher retries a refusal on later polls, but drops an unconfirmed send.
+            _logger.exception("Couldn't read project %s's team for a Slack forward", project.id)
+            raise OmnigentError(
+                TEAM_UNREADABLE, code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE
+            ) from None
+        reply = reply_settings(SLACK, binding, team=team)
+        # Quick answers skip the slot, so a team project without @omni refuses the forward.
+        instructions: str | None = REPLIES_OFF
+        if reply.allow_lead_reply:
+            instructions = bot_reply_instructions(factory, team, router, channel_id, reply)
+    except OmnigentError as refusal:
+        record(factory.beta, project.id, "forwarding_refused", code=refusal.code)
+        raise
+    title = _TITLE.fullmatch(message.partition("\n")[0]) if isinstance(message, str) else None
+    replay = f"{binding_id}:{title[2]}" if title and title[1] == channel_id else None
+    if replay and factory.beta.get_doc_after_gate(project.id, FORWARD_KIND, replay):
+        return ForwardingDestination(router.id, "", duplicate=True)
     if marked is None:
         # The claimed binding above created this task, so its session may take the label.
-        conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: ":".join(target)})
+        conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: f"{project_id}:{binding_id}"})
         record(
             factory.beta,
             project.id,
@@ -194,17 +223,22 @@ def forwarding_destination(
             manager_task_id=task.id,
         )
     # Only validated ids from the binding belong outside the untrusted fence.
-    context = link_context(project.id, binding_id, binding["channel_id"])
-    reply = reply_settings(SLACK, binding)
-    if not reply.allow_lead_reply:
-        context += "\n" + REPLIES_OFF
-    elif factory.slack_reply_instructions is not None:
-        instructions = factory.slack_reply_instructions(
-            router, binding["channel_id"], reply.post_as_bot
-        )
-        if instructions:
-            context += "\n" + instructions
+    context = link_context(project.id, binding_id, channel_id)
+    if instructions:
+        context += "\n" + instructions
     delivery = ConnectionDelivery(
         SLACK.source, str(binding.get("team_id") or ""), binding_id, project.id, uuid.uuid4().hex
     )
-    return ForwardingDestination(router.id, context, delivery)
+    return ForwardingDestination(router.id, context, delivery, replay)
+
+
+def note_forward(factory: FactoryRuntime, destination: ForwardingDestination) -> None:
+    """Note a saved forward's message, so a replay of it is answered as a duplicate."""
+    if destination.replay is None or destination.delivery is None:
+        return
+    project_id = destination.delivery.project_id
+    try:
+        factory.beta.put_doc(project_id, FORWARD_KIND, destination.replay, {"v": 1})
+    except Exception:
+        # The forward is saved, so a failed note only lets a replay through.
+        _logger.exception("Couldn't note a Slack forward for project %s", project_id)

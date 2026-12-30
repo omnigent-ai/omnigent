@@ -96,14 +96,17 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
     monkeypatch.setattr(
         "omnigent.cli._default_artifact_location", lambda: str(tmp_path / "artifacts")
     )
-    monkeypatch.setattr(local_server, "pick_local_port", lambda port: port)
+    monkeypatch.setattr(local_server, "pick_local_port", lambda port: 0)
     lookup = Mock(return_value=None)
     register = Mock()
     clear = Mock()
     monkeypatch.setattr(local_server, "local_server_url_if_healthy", lookup)
     monkeypatch.setattr(local_server, "register_local_server", register)
     monkeypatch.setattr(local_server, "clear_local_server_record", clear)
-    run = Mock()
+    held_ports = []
+    run = Mock(
+        side_effect=lambda sockets=(): held_ports.extend(s.getsockname()[1] for s in sockets)
+    )
     monkeypatch.setattr(uvicorn.server.Server, "run", run)
     monkeypatch.setattr("omnigent.cli._server_uvicorn_log_config", lambda path: None)
     apps = []
@@ -137,7 +140,8 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
         client.close()
         if plane in (None, "all"):
             lookup.assert_called_once()
-            register.assert_called_once()
+            assert len(held_ports) == 1
+            register.assert_called_once_with(held_ports[0])
             clear.assert_called_once()
         else:
             lookup.assert_not_called()

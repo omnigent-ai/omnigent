@@ -33,14 +33,23 @@ groups.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+import httpx
 import pytest
 from playwright.sync_api import Page, expect
+
+from tests._helpers.polling import poll_until
+from tests.e2e_ui.conftest import configure_mock_llm
 
 # Records constructed notifications and makes visibility/focus controllable
 # from the test via window.__hidden. Runs before any app script on every
 # navigation (add_init_script), so the SPA's feature detection and
 # permission read see the stub, not the real (unobservable) API.
 _HARNESS_INIT_SCRIPT = """
+// A title request repeats the prompt, so it could take the held reply.
+localStorage.setItem("omnigent:background-session-titles", "off");
 window.__notifs = [];
 // The live notification instances (kept out of __notifs, which is read via
 // page.evaluate and so must stay JSON-serializable). The click test invokes
@@ -211,9 +220,44 @@ def _send_prompt(page: Page) -> None:
     page.get_by_role("button", name="Send", exact=True).click()
 
 
+@contextmanager
+def _turn_held_running(page: Page, session_id: str, mock_url: str) -> Iterator[None]:
+    """
+    Send the prompt and keep its turn running until the block ends.
+
+    A turn that ends before the test leaves the session never notifies, so the
+    reply waits on the mock's gate.
+
+    :param page: Playwright page already navigated to ``/c/{id}``.
+    :param session_id: Seeded session id.
+    :param mock_url: Mock LLM server base URL.
+    """
+    configure_mock_llm(
+        mock_url,
+        [{"text": "Hello there.", "block": True}],
+        key="idle-notification",
+        match=_PROMPT,
+    )
+    _reset_session_status_probe(page)
+    _send_prompt(page)
+    try:
+        _wait_for_observed_session_status(page, session_id, "running", timeout=30_000)
+        poll_until(
+            lambda: httpx.get(f"{mock_url}/gate/pending", timeout=5.0).json()["pending"],
+            timeout_s=30.0,
+            interval_s=0.25,
+        )
+        yield
+    finally:
+        # Drop the reply if it was never requested, so it can't hold a later turn.
+        configure_mock_llm(mock_url, [], key="idle-notification")
+        httpx.post(f"{mock_url}/gate/release", timeout=5.0)
+
+
 def test_idle_notification_fires_when_backgrounded(
     page: Page,
     seeded_session: tuple[str, str],
+    mock_llm_server_url: str,
 ) -> None:
     """
     A real ``running`` -> ``idle`` turn observed while the tab is
@@ -241,20 +285,13 @@ def test_idle_notification_fires_when_backgrounded(
     # since the stub already reports "granted".
     page.mouse.click(5, 5)
 
-    _reset_session_status_probe(page)
-    _send_prompt(page)
-
-    # Synchronize on the browser actually seeing the turn start. This is
-    # what seeds the prev-status baseline, so we must reach it before
-    # backgrounding.
-    _wait_for_observed_session_status(page, session_id, "running", timeout=30_000)
-
-    # Background the tab: this gates the notification.
-    page.evaluate(
-        "window.__hidden = true;"
-        "document.dispatchEvent(new Event('visibilitychange'));"
-        "window.dispatchEvent(new Event('blur'));"
-    )
+    with _turn_held_running(page, session_id, mock_llm_server_url):
+        # Background the tab: this gates the notification.
+        page.evaluate(
+            "window.__hidden = true;"
+            "document.dispatchEvent(new Event('visibilitychange'));"
+            "window.dispatchEvent(new Event('blur'));"
+        )
 
     # Wait for the real turn to finish and the backgrounded transition to
     # fire the notification. 90s budget covers cold-start LLM latency under
@@ -325,6 +362,7 @@ def test_idle_notification_suppressed_when_foreground(
 def test_idle_notification_click_navigates_to_chat(
     page: Page,
     seeded_session: tuple[str, str],
+    mock_llm_server_url: str,
 ) -> None:
     """
     Clicking the OS notification routes into the session it was raised for.
@@ -359,15 +397,11 @@ def test_idle_notification_click_navigates_to_chat(
     # "granted", so this is harmless).
     page.mouse.click(5, 5)
 
-    _reset_session_status_probe(page)
-    _send_prompt(page)
-
-    # Reach the running baseline while still viewing the session, then leave
-    # for the new-session screen so the turn-end isn't suppressed as
+    # Leave for the new-session screen so the turn-end isn't suppressed as
     # actively-viewed and a click has somewhere to navigate FROM.
-    _wait_for_observed_session_status(page, session_id, "running", timeout=30_000)
-    page.get_by_test_id("new-chat-button").click()
-    page.wait_for_url(lambda url: f"/c/{session_id}" not in url, timeout=10_000)
+    with _turn_held_running(page, session_id, mock_llm_server_url):
+        page.get_by_test_id("new-chat-button").click()
+        page.wait_for_url(lambda url: f"/c/{session_id}" not in url, timeout=10_000)
 
     # The real turn completes off-screen and raises the notification.
     page.wait_for_function("window.__notifObjects.length > 0", timeout=90_000)
@@ -381,6 +415,7 @@ def test_idle_notification_click_navigates_to_chat(
 def test_idle_notification_deferred_until_settle(
     page: Page,
     seeded_session: tuple[str, str],
+    mock_llm_server_url: str,
 ) -> None:
     """
     A finished turn does NOT notify immediately — it is deferred by a settle
@@ -405,17 +440,13 @@ def test_idle_notification_deferred_until_settle(
     page.goto(f"{base_url}/c/{session_id}")
     page.mouse.click(5, 5)
 
-    _reset_session_status_probe(page)
-    _send_prompt(page)
-
-    _wait_for_observed_session_status(page, session_id, "running", timeout=30_000)
-
-    # Background the tab so the turn-end is eligible to notify.
-    page.evaluate(
-        "window.__hidden = true;"
-        "document.dispatchEvent(new Event('visibilitychange'));"
-        "window.dispatchEvent(new Event('blur'));"
-    )
+    with _turn_held_running(page, session_id, mock_llm_server_url):
+        # Background the tab so the turn-end is eligible to notify.
+        page.evaluate(
+            "window.__hidden = true;"
+            "document.dispatchEvent(new Event('visibilitychange'));"
+            "window.dispatchEvent(new Event('blur'));"
+        )
 
     # The real turn finishes off-screen; the client observes idle.
     _wait_for_observed_session_status(page, session_id, "idle", timeout=90_000)

@@ -94,6 +94,8 @@ def _pick_default_agent(page: Page, agent_id: str) -> None:
     row = page.get_by_test_id(f"new-chat-landing-agent-{agent_id}")
     expect(row).to_be_visible()
     row.click()
+    # The closing menu hands focus back late, which would close a model list opened before then.
+    expect(trigger).to_be_focused()
 
 
 def _session_effort(base_url: str, session_id: str) -> str | None:

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createSpaceGestureGate } from "./spaceGestureGate";
 
@@ -137,6 +137,18 @@ describe.each<FrameFocusReport>(["focusin", "window blur"])("space gesture gate 
     gestureInFrame();
     advance(60_000);
     expect(gate.claim()).toBe(false);
+
+    // Focus the host puts back never counts here, so the gate doesn't keep checking it.
+    const interval = vi.spyOn(globalThis, "setInterval");
+    gate.ignoreFrameFocusFor(500);
+    gestureInFrame();
+    expect(interval).not.toHaveBeenCalled();
+    interval.mockRestore();
+    expect(gate.claim()).toBe(false);
+
+    advance(1_000);
+    gestureInFrame();
+    expect(gate.claim()).toBe(true);
     gate.dispose();
   });
 
@@ -156,6 +168,76 @@ describe.each<FrameFocusReport>(["focusin", "window blur"])("space gesture gate 
 
     expect(gate.claim()).toBe(false);
     gate.dispose();
+  });
+
+  it("ignores focus the host puts in the frame, until the time is up", () => {
+    const { gate, gestureInFrame, frameHost, advance } = setUp();
+
+    gate.ignoreFrameFocusFor(500);
+    gestureInFrame();
+    expect(gate.claim()).toBe(false);
+
+    frameHost.focus();
+    advance(500);
+    gestureInFrame();
+    expect(gate.claim()).toBe(true);
+    gate.dispose();
+  });
+
+  it("counts a new click under returned focus once the old activation has ended", () => {
+    vi.useFakeTimers();
+    try {
+      const { gate, gestureInFrame, state, advance } = setUp();
+      gate.ignoreFrameFocusFor(500);
+      gestureInFrame();
+
+      // Focus never leaves the frame, so the host sees no event for the click, only its activation.
+      state.active = false;
+      vi.advanceTimersByTime(200);
+      advance(6_000);
+      expect(gate.frameFocused()).toBe(true);
+      state.active = true;
+
+      expect(gate.claim()).toBe(true);
+      gate.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses returned focus while the old activation lasts, however long the wait", () => {
+    vi.useFakeTimers();
+    try {
+      const { gate, gestureInFrame, advance } = setUp();
+      gate.ignoreFrameFocusFor(500);
+      gestureInFrame();
+      vi.advanceTimersByTime(4_000);
+      advance(4_000);
+
+      expect(gate.claim()).toBe(false);
+      gate.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses returned focus when the new activation came from Omnigent's own page", () => {
+    vi.useFakeTimers();
+    try {
+      const { gate, gestureInFrame, hostButton, state } = setUp();
+      gate.ignoreFrameFocusFor(500);
+      gestureInFrame();
+      // While the gate still waits, a host control is pressed that keeps focus where it was.
+      hostButton.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      state.active = false;
+      vi.advanceTimersByTime(200);
+      state.active = true;
+
+      expect(gate.claim()).toBe(false);
+      gate.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reports focus in the frame, where a selection can come from", () => {

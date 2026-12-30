@@ -34,14 +34,18 @@ kind an approval references become proposal cards only the owner can accept.
   select Mandate. There is no Project tools tab. View and section links push
   normal browser history and preserve unrelated query parameters. Old
   `tab=summary` links show Board.
-  Ticket search in the board controls row leaves Config for Board, removes `tab`,
-  and keeps the other URL parameters, including an open ticket and chat.
+  Ticket search in the board controls row leaves Config for Board, removes `tab`
+  and Config's side chat (`session`), and keeps the other URL parameters, including
+  an open ticket and its chat. Board then brings back its own side chat.
 - `mounted-state`: Board stays mounted; Config contents mount on the first
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
-  The last ticket/session panel is remembered per viewer and project, restored on initial
-  arrival or an in-app link (not Back or Forward), and forgotten when closed.
+  The last view (Home, Board or Config) and ticket/session panel are remembered per viewer
+  and project. Arriving on the bare project URL, initially or by an in-app link (not Back
+  or Forward), opens straight onto them, the Board never showing first. Each view keeps its
+  own side chat (such as the Lead's), which returns when the viewer switches back to that
+  view or comes back to the project on it. A closed panel is forgotten for its view only.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,
@@ -93,7 +97,11 @@ kind an approval references become proposal cards only the owner can accept.
   On phones, open Team from the project tool picker, then the same Edit team or
   No session entry. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
-  only owners see board readers when returned. These are not product-approver roles.
+  only owners see board readers when returned. Readers with unresolved names show
+  `Loading project name…` during Retry or while fetching without a complete successful
+  result; `<id> (name not loaded)` after a failed or truncated scan, or before any scan;
+  `Unavailable project` after a complete, successful scan, including its background
+  refreshes. Expand **Project ID** on these rows to see the full ID. These are not product-approver roles.
 - `copy-url`: Copy URL in Ownership & access copies a shareable project link with
   `tab=rules&rules_section=people`, not an open ticket or chat. A successful copy
   shows "Link copied"; a failed copy shows "Couldn't copy the link" with the URL

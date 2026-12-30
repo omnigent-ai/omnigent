@@ -11,7 +11,8 @@ through ``OMNIGENT_CLAUDE_PATH``. The stand-in draws Claude's framed ``❯``
 input box, so the readiness gate delivers the composer message. Once the
 message is submitted it lowers its own ``RLIMIT_NPROC`` to zero, prints the
 kernel's real refusals of a ``/bin/sh`` spawn and a thread start the way
-Claude's hook errors read, and aborts while the turn is in flight.
+Claude's hook errors read, and aborts while the turn is in flight. It keeps
+Claude's session status file, so a slow death is not read as a finished turn.
 """
 
 from __future__ import annotations
@@ -39,12 +40,19 @@ _CLAUDE_MOCK_MODEL = "claude-sonnet-4-20250514"
 # and empties on Enter, then spawn exhaustion and an abort mid-turn. Without a
 # terminal (the runner's model probe) it just exits.
 _FAKE_CLAUDE = r"""
-import os, re, resource, subprocess, sys, threading, time, tty
+import json, os, pathlib, re, resource, subprocess, sys, threading, time, tty
 
 if not sys.stdin.isatty():
     sys.exit(1)
 RULE = "\u2500" * 40
 lines = ["Claude Code (stand-in)"]
+config_dir = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or pathlib.Path.home() / ".claude")
+status_file = config_dir / "sessions" / f"{os.getpid()}.json"
+status_file.parent.mkdir(parents=True, exist_ok=True)
+
+
+def report(status):
+    status_file.write_text(json.dumps({"kind": "interactive", "status": status}))
 
 
 def draw(draft="", footer=""):
@@ -53,6 +61,7 @@ def draw(draft="", footer=""):
     sys.stdout.flush()
 
 
+report("idle")
 tty.setraw(0)
 draft = ""
 draw()
@@ -65,6 +74,7 @@ while True:
     draw(draft)
     if submitted and draft:
         break
+report("busy")
 lines.append(f"> {draft}")
 resource.setrlimit(resource.RLIMIT_NPROC, (0, resource.getrlimit(resource.RLIMIT_NPROC)[1]))
 try:

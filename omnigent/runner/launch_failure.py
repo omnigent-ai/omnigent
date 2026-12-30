@@ -29,6 +29,7 @@ from omnigent.llms.errors import (
 )
 
 __all__ = [
+    "GATEWAY_CLI_VERSION_CHECK_FAILED",
     "HOST_PROCESS_LIMIT",
     "TERMINAL_CLOSED_OUTSIDE_OMNIGENT",
     "FailureDiagnosis",
@@ -52,6 +53,8 @@ CODEX_PROVIDER_AUTH_FAILED = "codex_provider_auth_failed"
 RUNNER_PROCESS_CRASH = "runner_process_crash"
 # An agent CLI stopped because the host reached its process and thread limit.
 HOST_PROCESS_LIMIT_CODE = "host_process_limit"
+# The gateway launcher could not read the Databricks CLI version, so it never started the agent.
+GATEWAY_CLI_VERSION_CHECK_FAILED_CODE = "gateway_cli_version_check_failed"
 # The model provider rejected the agent's credentials, or its token helper failed.
 PROVIDER_AUTH_FAILED = "provider_auth_failed"
 # The model provider rejected a malformed request, e.g. an unknown or oversized field.
@@ -218,6 +221,27 @@ HOST_PROCESS_LIMIT = FailureDiagnosis(
     error_code=HOST_PROCESS_LIMIT_CODE,
 )
 
+# --- gateway launcher could not read the Databricks CLI version -------------
+# The gateway launcher runs ``databricks --version`` with a short timeout before
+# it starts Claude Code, and exits when that times out on a busy host or its output
+# can't be parsed. Matched on compacted text because the pane wraps the long line.
+_GATEWAY_CLI_VERSION_MARKER = "couldnotparsedatabrickscliversion"
+
+GATEWAY_CLI_VERSION_CHECK_FAILED = FailureDiagnosis(
+    title="The gateway launcher couldn't read the Databricks CLI version",
+    cause=(
+        "The Databricks gateway launcher stopped before starting Claude Code because "
+        "`databricks --version` didn't answer in time or printed output it couldn't read. "
+        "This usually happens when the host is busy."
+    ),
+    remediation=(
+        "Check that `databricks --version` answers quickly on the host, close sessions or "
+        "stop heavy jobs you no longer need, then send your message again."
+    ),
+    category=ErrorCategory.HOST,
+    error_code=GATEWAY_CLI_VERSION_CHECK_FAILED_CODE,
+)
+
 # Ordered most-specific first: the root case also reads like a permission /
 # auth problem, and a broken install like a missing binary, so they must win
 # over the broader rules below them.
@@ -265,6 +289,12 @@ _TERMINAL_EXIT_MATCHERS: tuple[_TerminalMatcher, ...] = (
                 "output), stop it with `claude stop <session-id>`, then retry."
             ),
         ),
+    ),
+    # The launcher's own error names the cause; its pane can also carry broad markers.
+    _TerminalMatcher(
+        "gateway_cli_version_check_failed",
+        lambda s: _GATEWAY_CLI_VERSION_MARKER in _PANE_WRAP.sub("", s.output),
+        GATEWAY_CLI_VERSION_CHECK_FAILED,
     ),
     _TerminalMatcher(
         "missing_binary",
@@ -939,6 +969,10 @@ _FAILURE_CODE_DESCRIPTIONS: dict[str, str] = {
     "codex_thread_not_started": "Codex stopped before it could start, so this turn never ran.",
     HOST_PROCESS_LIMIT_CODE: (
         "The agent stopped because the host ran out of processes, so this turn never ran."
+    ),
+    GATEWAY_CLI_VERSION_CHECK_FAILED_CODE: (
+        "The gateway launcher couldn't read the Databricks CLI version, so the agent never "
+        "started."
     ),
     PROVIDER_AUTH_FAILED: (
         "The model provider didn't accept the agent's credentials. Sign in again on the "
