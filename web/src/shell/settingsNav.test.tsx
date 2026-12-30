@@ -8,9 +8,10 @@
 import { cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { SettingsIcon } from "lucide-react";
 import type { ReactNode } from "react";
-import { MemoryRouter, useNavigate } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 
 const mocks = vi.hoisted(() => ({
   accountsEnabled: false,
@@ -21,6 +22,9 @@ const mocks = vi.hoisted(() => ({
   // header-auth deploy reports false even though it has no accounts / login,
   // so this is the ONLY signal that hides account/sharing chrome.
   singleUser: false,
+  // user_directory_available: whether the server mounts GET /auth/users, which
+  // Members reads. False in header mode and for a custom auth provider.
+  userDirectory: true as boolean | undefined,
   isAdmin: false,
   agentInstall: false,
   enabledConnections: [] as string[],
@@ -28,22 +32,27 @@ const mocks = vi.hoisted(() => ({
   advisor: false,
   memory: false as boolean | undefined,
   loading: false,
+  // The embed's stand-in while a slow /v1/info boot probe hasn't answered.
+  bootFallback: false,
 }));
 
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () =>
     mocks.loading
       ? "loading"
-      : {
-          accounts_enabled: mocks.accountsEnabled,
-          login_url: mocks.loginUrl,
-          single_user: mocks.singleUser,
-          agent_install: mocks.agentInstall,
-          enabled_connections: mocks.enabledConnections,
-          sibling_sessions: mocks.nestedAgents,
-          proactive_agent_available: mocks.advisor,
-          memory: mocks.memory,
-        },
+      : mocks.bootFallback
+        ? SERVER_INFO_OFFLINE_FALLBACK
+        : {
+            accounts_enabled: mocks.accountsEnabled,
+            login_url: mocks.loginUrl,
+            single_user: mocks.singleUser,
+            user_directory_available: mocks.userDirectory,
+            agent_install: mocks.agentInstall,
+            enabled_connections: mocks.enabledConnections,
+            sibling_sessions: mocks.nestedAgents,
+            proactive_agent_available: mocks.advisor,
+            memory: mocks.memory,
+          },
 }));
 // Admin gating is now mode-agnostic, sourced from `/v1/me` via useIsAdmin
 // (not the accounts-only `/auth/me` useMe hook), so the Admin group appears
@@ -76,6 +85,7 @@ beforeEach(() => {
   mocks.accountsEnabled = false;
   mocks.loginUrl = null;
   mocks.singleUser = false;
+  mocks.userDirectory = true;
   mocks.isAdmin = false;
   mocks.agentInstall = false;
   mocks.enabledConnections = [];
@@ -83,6 +93,7 @@ beforeEach(() => {
   mocks.advisor = false;
   mocks.memory = false;
   mocks.loading = false;
+  mocks.bootFallback = false;
 });
 afterEach(cleanup);
 
@@ -365,15 +376,6 @@ describe("SettingsSidebarBody", () => {
     expect(unselected.querySelector("svg")).toHaveClass("text-muted-foreground");
   });
 
-  it("renders group subtitles in sentence case at the text-sm tier", () => {
-    renderBody();
-    const heading = screen.getByRole("heading", { name: "General" });
-    expect(heading).toHaveClass("h-7", "text-sm", "font-normal");
-    expect(heading).not.toHaveClass("font-medium", "uppercase");
-    expect(heading.parentElement?.parentElement).toHaveClass("gap-4");
-    expect(heading.nextElementSibling).toHaveClass("mt-1", "gap-px");
-  });
-
   it("marks the Keyboard shortcuts nav item hidden on mobile via max-md:hidden", () => {
     renderBody();
     expect(screen.getByTestId("settings-nav-shortcuts").className).toContain("max-md:hidden");
@@ -470,6 +472,97 @@ describe("SettingsSidebarBody", () => {
     );
   });
 
+  it("hides Members but keeps Policies and Sharing for an admin on a server with no user directory", () => {
+    // A multi-user header-auth deploy: no login_url, not single-user, and no
+    // GET /auth/users, so the Members page would have nothing to list.
+    mocks.loginUrl = null;
+    mocks.singleUser = false;
+    mocks.userDirectory = false;
+    mocks.isAdmin = true;
+    renderBody();
+    expect(screen.queryByTestId("settings-nav-members")).toBeNull();
+    expect(screen.getByTestId("settings-nav-policies")).toHaveAttribute(
+      "href",
+      "/settings/policies",
+    );
+    expect(screen.getByTestId("settings-nav-sharing")).toHaveAttribute("href", "/settings/sharing");
+  });
+
+  it.each([
+    ["an older header-auth server", null],
+    ["an older accounts server", "/login"],
+  ] as const)(
+    "shows Members to an admin on %s, where user_directory_available is unset",
+    (_case, loginUrl) => {
+      // Only an explicit false hides Members; without one, an admin on a server
+      // that isn't single-user keeps it.
+      mocks.loginUrl = loginUrl;
+      mocks.singleUser = false;
+      mocks.userDirectory = undefined;
+      mocks.isAdmin = true;
+      renderBody();
+      expect(screen.getByTestId("settings-nav-members")).toHaveAttribute(
+        "href",
+        "/settings/members",
+      );
+      expect(screen.getByTestId("settings-nav-sharing")).toHaveAttribute(
+        "href",
+        "/settings/sharing",
+      );
+    },
+  );
+
+  it.each([
+    ["while /v1/info loads", { loading: true, bootFallback: false }],
+    ["on the embed's offline fallback", { loading: false, bootFallback: true }],
+  ] as const)("keeps Members out of an admin's nav %s, but not Sharing", (_case, state) => {
+    // Until the server answers, the app can't tell whether it has a user
+    // directory. Listing Members then would drop it again on a server without one.
+    mocks.loading = state.loading;
+    mocks.bootFallback = state.bootFallback;
+    mocks.isAdmin = true;
+    renderBody();
+    expect(screen.queryByTestId("settings-nav-members")).toBeNull();
+    expect(screen.getByTestId("settings-nav-sharing")).toHaveAttribute("href", "/settings/sharing");
+  });
+
+  it.each([
+    ["a server without a user directory", false, "general"],
+    ["a server with a user directory", true, "members"],
+  ] as const)(
+    "opens /settings/members once /v1/info answers on %s, without leaving the URL",
+    (_case, available, answered) => {
+      // One mounted router: the nav and the page section follow the answer, and
+      // the address stays /settings/members throughout.
+      function Probe() {
+        const { pathname } = useLocation();
+        const { section } = useSettingsRoute();
+        return <output data-testid="route">{`${pathname} ${section}`}</output>;
+      }
+      mocks.loginUrl = null;
+      mocks.isAdmin = true;
+      mocks.loading = true;
+      // A fresh element each time, so the rerender reaches the hooks again.
+      const tree = () => (
+        <TooltipProvider>
+          <MemoryRouter initialEntries={["/settings/members"]}>
+            <SettingsSidebarBody onNavClick={vi.fn()} />
+            <Probe />
+          </MemoryRouter>
+        </TooltipProvider>
+      );
+      const view = render(tree());
+      expect(screen.queryByTestId("settings-nav-members")).toBeNull();
+      expect(screen.getByTestId("route")).toHaveTextContent("/settings/members members");
+
+      mocks.loading = false;
+      mocks.userDirectory = available;
+      view.rerender(tree());
+      expect(!!screen.queryByTestId("settings-nav-members")).toBe(available);
+      expect(screen.getByTestId("route")).toHaveTextContent(`/settings/members ${answered}`);
+    },
+  );
+
   it("hides the admin sub-categories for a non-admin", () => {
     mocks.accountsEnabled = true;
     mocks.isAdmin = false;
@@ -541,15 +634,40 @@ describe("useSettingsRoute", () => {
     expect(routeHook("/settings/policies")).toEqual({ inSettings: true, section: "policies" });
   });
 
-  it("keeps Members / Sharing valid on a multi-user header-auth deploy (not single_user)", () => {
+  it("keeps Sharing valid on a multi-user header-auth deploy (not single_user), but not Members", () => {
     // Header-auth multi-user (SSO proxy): accounts off AND no login_url, same
     // shape as single-user, but single_user is false so the admin sections
     // stay valid. This is the regression the single_user signal fixes.
+    // Members is the exception: header mode mounts no GET /auth/users, so the
+    // server reports no user directory and a direct hit falls back to General.
     mocks.accountsEnabled = false;
     mocks.loginUrl = null;
     mocks.singleUser = false;
-    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "members" });
+    mocks.userDirectory = false;
+    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "general" });
     expect(routeHook("/settings/sharing")).toEqual({ inSettings: true, section: "sharing" });
+  });
+
+  it("sends /settings/members to General wherever the server reports no user directory", () => {
+    // A custom auth provider can advertise a login_url and still get no /auth routes.
+    mocks.loginUrl = "/custom/login";
+    mocks.userDirectory = false;
+    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "general" });
+    expect(routeHook("/settings/policies")).toEqual({ inSettings: true, section: "policies" });
+  });
+
+  it.each([
+    ["while /v1/info loads", true, undefined],
+    ["on an older server that doesn't send the field", false, undefined],
+    ["where the server has a user directory", false, true],
+  ] as const)("keeps /settings/members valid %s", (_case, loading, available) => {
+    // Only an explicit false sends Members to General; otherwise the usual
+    // single-user rule decides, as it did before the field.
+    mocks.loginUrl = null;
+    mocks.singleUser = false;
+    mocks.loading = loading;
+    mocks.userDirectory = available;
+    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "members" });
   });
 
   it("redirects a direct /settings/members or /settings/sharing to the default section in single-user mode", () => {

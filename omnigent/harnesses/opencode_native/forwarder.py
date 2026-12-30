@@ -271,6 +271,36 @@ class FormQuestion:
     values_by_label: dict[str, str]
 
 
+def _as_displayed(text: str) -> str:
+    """Collapse whitespace the way the web card renders a label."""
+    return " ".join(text.split())
+
+
+def _option_display_labels(options: list[Mapping[str, Any]]) -> list[str]:
+    """
+    Return a unique card label for each option, deriving one for a blank label.
+
+    OpenCode's question tool accepts blank labels and its TUI still offers those
+    options, so the card names them by their description's first line, else
+    their position. Labels are compared as displayed, with whitespace collapsed.
+    """
+    used = {_as_displayed(option["label"]) for option in options if option["label"].strip()}
+    labels: list[str] = []
+    for position, option in enumerate(options, start=1):
+        label = option["label"]
+        if not label.strip():
+            description = _str_field(option, "description") or ""
+            lines = description.strip().splitlines()
+            base = _as_displayed(lines[0][:80]) if lines else f"Option {position}"
+            label, suffix = base, 2
+            while label in used:
+                label = f"{base} ({suffix})"
+                suffix += 1
+            used.add(label)
+        labels.append(label)
+    return labels
+
+
 def form_questions(fields: object) -> list[FormQuestion] | None:
     """
     Map v2 ``Form.Field`` entries onto web ``ask_user_question`` questions.
@@ -304,19 +334,26 @@ def form_questions(fields: object) -> list[FormQuestion] | None:
             raw_options = raw_field.get("options")
             if raw_options is not None and not isinstance(raw_options, list):
                 return None
-            for option in raw_options or []:
-                if not isinstance(option, Mapping):
-                    return None
-                label = _str_field(option, "label")
-                value = option.get("value")
-                if label is None or not isinstance(value, str):
-                    return None
+            raw_options = raw_options or []
+            if not all(
+                isinstance(option, Mapping)
+                and isinstance(option.get("label"), str)
+                and isinstance(option.get("value"), str)
+                for option in raw_options
+            ):
+                return None
+            for option, label in zip(
+                raw_options, _option_display_labels(raw_options), strict=True
+            ):
                 entry: _JsonObject = {"label": label}
                 description = _str_field(option, "description")
-                if description is not None:
+                # A label derived from a one-line description already shows it.
+                if description is not None and (
+                    label == option["label"] or _as_displayed(description) != label
+                ):
                     entry["description"] = description
                 options.append(entry)
-                values[label] = value
+                values[label] = option["value"]
             if kind == "multiselect":
                 if not options:
                     return None

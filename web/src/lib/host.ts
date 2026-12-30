@@ -228,12 +228,13 @@ export interface OmnigentHostConfig {
    */
   cliServerUrlSuffix?: string;
   /**
-   * Optional embed-only command prefix for the "connect a host" snippet (e.g.
-   * `"mycli omni"`). Some deployments hand users a wrapper CLI that already
-   * targets their server and runs first-use login itself, so the generic
-   * `omnigent host --server <url>` snippet would point them at an entry point
-   * they don't have. The UI appends `--server <url>` to this prefix. When
-   * omitted (standalone/OSS, or a workspace with no wrapper), the UI builds
+   * Optional embed-only "connect a host" command (e.g. `"mycli omni"`). Some
+   * deployments hand users a wrapper CLI that already targets their server and
+   * runs first-use login itself, so the generic `omnigent host --server <url>`
+   * snippet would point them at an entry point they don't have. The UI shows
+   * this whole command as is and appends nothing, not even `--server`, so the
+   * command itself must connect the machine to this deployment. When omitted
+   * (standalone/OSS, or a workspace with no wrapper), the UI builds
    * `omnigent host --server <url>` from {@link getCliServerUrl} itself.
    */
   connectHostCommand?: string;
@@ -259,6 +260,17 @@ export interface OmnigentHostConfig {
      */
     databricksGitCredentials?: ReactNode;
   };
+  /**
+   * Optional embed-only keep-alive window (in seconds) for rows the sidebar has
+   * just added: sessions created in this tab, rows that arrive over the live
+   * update stream, and rows restored by undoing an archive. The sidebar keeps
+   * such a row in its list fetches for this long, so a deployment whose session
+   * list lags the write (e.g. behind a search index) doesn't drop the row before
+   * the list catches up. When omitted (or negative/non-finite), the window is 60
+   * seconds, and values above an hour are capped there. It's read as each row is
+   * added: `0` turns the keep-alive off for new rows, not for rows already kept.
+   */
+  sidebarCacheTtlSeconds?: number;
   /**
    * Optional embed-only overrides (in seconds) for the SPA's fixed-cadence
    * polls. An embedding host can inject them so the cadences can be tuned
@@ -426,6 +438,15 @@ export function getOmnigentTransformShareLink(): OmnigentHostConfig["transformSh
  */
 export function getOmnigentThemeSettingsUrl(): OmnigentHostConfig["themeSettingsUrl"] {
   return hostConfig.themeSettingsUrl;
+}
+
+/**
+ * The host-provided keep-alive window (seconds) for just-created sidebar rows,
+ * or `undefined` when none is configured (standalone). The consumer applies
+ * its own default when the value is absent or invalid; `0` turns it off.
+ */
+export function getOmnigentSidebarCacheTtlSeconds(): OmnigentHostConfig["sidebarCacheTtlSeconds"] {
+  return hostConfig.sidebarCacheTtlSeconds;
 }
 
 /**
