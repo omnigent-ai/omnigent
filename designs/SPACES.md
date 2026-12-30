@@ -246,12 +246,14 @@ stops the frame when a second document loads, and says so.
 
 Two things are not enforced. A frame's script can create a nested document, which runs with its
 own window where the frame's removals of browser APIs do not apply. Browsers offer no policy that
-closes that path in every case, and the policy sets no `webrtc` directive, since browsers that
-support one don't enforce it everywhere. So treat space code as able to send out anything it can
-read:
+closes that path in every case. The policy sets `webrtc 'block'`, but as of December 2026
+Chromium, Firefox and WebKit ignore that directive, so it is not a barrier. Treat space code as
+able to send out anything it can read:
 
 - the space's own records and comments, which everyone the space is shared with can read
   anyway;
+- each viewer's private per-viewer records, which no one else can read and which space code
+  reads while that viewer has the space open;
 - the viewer's session list and session details, only after the viewer agreed to let that
   space read them (asked once per page load).
 
@@ -288,6 +290,17 @@ the SDK at any time, so the web app (`spaceGestureGate.ts`) reads only host-side
   goes back in), and the next gesture inside focuses the frame again. A frame that refocuses
   itself needs its own activation, and calls are spaced at least a second apart, which bounds
   what one click can start; a later call after the frame is activated again is allowed.
+
+When the viewer closes the pending-input popover (Escape or Close), the host puts focus back in
+the space's frame and asks the space to focus the control that opened it, so keyboard users keep
+their place. That focus is not a gesture. When focus arrives in the frame within half a second of
+the popover closing, the gate waits until it has seen the page without transient activation, so
+the click that opened or closed the popover can't pay for the next call. After that, a click or
+key press inside the frame counts, even though focus never left it. One made before the old
+activation ends (about five seconds) is refused, and the viewer clicks again. A browser without
+the activation API always needs that second click. This covers only the focus the host put back:
+focus that enters the frame again later is judged by the rules above, including a frame that
+refocuses itself with its own activation.
 
 A gesture lets space code open a page or queue one of its declared actions. A queued action
 is sent to the viewer's own space session as a message saying which space asked and with what
