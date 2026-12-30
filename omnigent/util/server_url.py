@@ -195,6 +195,28 @@ def display_server_url(base_url: str) -> str:
     return ServerUrl.from_api_base(base_url).display
 
 
+def _is_public_workspace_host(
+    hostname: str,
+    *,
+    suffixes: tuple[str, str, str] = (
+        ".cloud.databricks.com",
+        ".gcp.databricks.com",
+        ".azuredatabricks.net",
+    ),
+) -> bool:
+    """Match standard workspace labels within the three public cloud namespaces."""
+    cloud, gcp, azure = (re.escape(suffix) for suffix in suffixes)
+    label = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+    return (
+        re.fullmatch(
+            rf"(?:{label}(?:{cloud}|{gcp})|adb-[0-9]+(?:\.[0-9]+)?{azure})",
+            hostname,
+            re.IGNORECASE,
+        )
+        is not None
+    )
+
+
 def workspace_browser_base(api_base: str, workspace_id: int) -> str | None:
     """Map a bound public workspace API connection to its selected browser base.
 
@@ -217,13 +239,7 @@ def workspace_browser_base(api_base: str, workspace_id: int) -> str | None:
             or parsed.path not in (WORKSPACE_API_PATH, WORKSPACE_API_PATH + "/")
         ):
             return None
-        # Standard workspace labels exclude staging subdomains and suffix lookalikes.
-        label = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
-        if not re.fullmatch(
-            rf"(?:{label}\.(?:cloud|gcp)\.databricks\.com|adb-[0-9]+(?:\.[0-9]+)?\.azuredatabricks\.net)",
-            parsed.netloc,
-            re.IGNORECASE,
-        ):
+        if not _is_public_workspace_host(parsed.netloc):
             return None
         if parsed.query and urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) != [
             ("o", str(workspace_id))

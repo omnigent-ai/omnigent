@@ -766,17 +766,6 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
     failed, full = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
     assert not failed and full["description"] == body, full
     assert "ticket_url" not in receipt and "ticket_url" not in full
-    failed, link = await _call(client, agent, "ticket_get_url", ticket_id=receipt["id"])
-    assert not failed and link == {
-        "ticket_url": None,
-        "workspace_id": 0,
-        "project_id": project_id,
-        "number": receipt["number"],
-    }
-    failed, injected = await _call(
-        client, agent, "ticket_get_url", ticket_id=receipt["id"], workspace_id=123
-    )
-    assert failed, injected
     # Update receipts expose routing from the write without returning the question text.
     if tool == "ticket_update":
         if "add_labels" in arguments:
@@ -800,6 +789,18 @@ async def test_runner_completes_authorized_factory_ticket_link(
         agent = _agent_in(db_uri, project_id)
         failed, ticket = await _call(client, agent, "ticket_create", title="Linked ticket")
         assert not failed, ticket
+        failed, coordinates = await _call(client, agent, "ticket_get_url", ticket_id=ticket["id"])
+        assert not failed and coordinates == {
+            "ticket_url": None,
+            "workspace_id": workspace,
+            "project_id": project_id,
+            "number": ticket["number"],
+        }
+        if workspace:
+            failed, injected = await _call(
+                client, agent, "ticket_get_url", ticket_id=ticket["id"], workspace_id=workspace
+            )
+            assert failed, injected
         session_id, token = _session_of(agent)
         spec = AgentSpec(
             spec_version=1,
@@ -825,12 +826,19 @@ async def test_runner_completes_authorized_factory_ticket_link(
                     else None
                 )
                 assert result == {"ticket_url": expected}
-            # A cached browser base cannot replace authentication on the next invocation.
-            runner.headers[RUNNER_TUNNEL_TOKEN_HEADER] = "invalid"
-            with pytest.raises(RuntimeError):
+            # Revoking Factory authority must take effect even with a warm browser-base cache.
+            disabled = await client.put(
+                f"/v1/projects/{project_id}/factory",
+                json={"enabled": False},
+                headers=HEADERS,
+            )
+            assert disabled.status_code == 200, disabled.text
+            assert disabled.json()["enabled"] is False
+            with pytest.raises(RuntimeError, match="403 Forbidden"):
                 await ProxyMcpManager(session_id, runner).call_tool(
                     spec, f"{FACTORY_MCP_SERVICE}__ticket_get_url", {"ticket_id": ticket["id"]}
                 )
+            assert runner.headers[RUNNER_TUNNEL_TOKEN_HEADER] == token
 
 
 @pytest.mark.parametrize(

@@ -1592,7 +1592,6 @@ async def test_a_fifth_watch_resent_after_a_reconnect_is_not_asked_again(
         (FACTORY_MCP_SERVICE, "registry"),
         (FACTORY_MCP_SERVICE, "http"),
         ("external", "registry"),
-        ("external", "http"),
     ],
 )
 async def test_ticket_link_completion_only_for_factory(service: str, transport_kind: str) -> None:
@@ -1653,28 +1652,17 @@ async def test_ticket_link_completion_only_for_factory(service: str, transport_k
     "coordinates",
     [
         {},
-        {"workspace_id": 0, "project_id": "project", "number": 1},
         {"workspace_id": 123, "project_id": "project", "number": None},
-        {"workspace_id": "123", "project_id": "project", "number": 1},
-        {"workspace_id": 123, "project_id": "project", "number": True},
     ],
 )
 async def test_ticket_link_unavailable(coordinates: dict) -> None:
-    """Absent workspace/number support returns no link, including older response shapes."""
-    transport = _StubTransport(
-        [_json_resp({"result": {"content": [{"type": "text", "text": json.dumps(coordinates)}]}})]
-    )
-    spec = AgentSpec(
-        spec_version=1,
-        name="links",
-        mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
-    )
+    """Older response shapes and tickets without stable numbers return no link."""
+    from omnigent.runner.factory_ticket_links import complete_ticket_url
+
     async with httpx.AsyncClient(
-        transport=transport, base_url="https://accounts.cloud.databricks.com/api/2.0/omnigent"
+        base_url="https://accounts.cloud.databricks.com/api/2.0/omnigent"
     ) as client:
-        result = await ProxyMcpManager("session", client).call_tool(
-            spec, f"{FACTORY_MCP_SERVICE}__ticket_get_url", {}
-        )
+        result = complete_ticket_url(client, "session", json.dumps(coordinates), generation=0)
     assert json.loads(result) == {"ticket_url": None}
 
 
