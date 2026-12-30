@@ -33,6 +33,7 @@ import {
   usePullRequestDraftChange,
 } from "@/newPullRequestPage/hooks/usePullRequests";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
+import { usePullRequestMetadataSession } from "@/lib/pullRequestMetadata/react";
 import { pullRequestToastName } from "@/lib/pullRequestToastName";
 import { holdToast, settleHeldToast, TIMED_TOAST } from "@/lib/heldToast";
 import { createLiveScopes } from "@/lib/liveScope";
@@ -401,8 +402,18 @@ export function useRowLifecycleActions(
       unsubscribeChains();
     };
   }, []);
-  const convert = usePullRequestDraftChange(conversationId, "pull_request_convert_to_draft");
-  const ready = usePullRequestDraftChange(conversationId, "pull_request_ready_for_review");
+  // Where the session's host serves the catalog, a row's draft change is recorded into it.
+  const metadata = usePullRequestMetadataSession(conversationId);
+  const convert = usePullRequestDraftChange(
+    conversationId,
+    "pull_request_convert_to_draft",
+    metadata,
+  );
+  const ready = usePullRequestDraftChange(
+    conversationId,
+    "pull_request_ready_for_review",
+    metadata,
+  );
   const enable = useEnablePullRequestAutoMerge(conversationId);
   const disable = usePullRequestAutoMergeDisableChange(conversationId);
   const origin = usePullRequestActionOrigin();

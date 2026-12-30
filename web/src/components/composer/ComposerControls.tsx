@@ -207,9 +207,12 @@ export const ComposerHostTrigger = forwardRef<
       type="button"
       aria-label={label}
       className={cn(
-        "flex h-8 mobile-touch-target w-11 shrink-0 cursor-pointer items-center justify-center gap-0.5 rounded-lg bg-transparent pl-1 pr-2 text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground data-[state=open]:bg-muted data-[state=open]:text-foreground dark:hover:bg-muted/50 disabled:cursor-default md:h-7",
+        "flex h-8 mobile-touch-target w-11 shrink-0 cursor-pointer items-center justify-center gap-0.5 rounded-lg bg-transparent pl-1 pr-2 text-muted-foreground transition-colors data-[state=open]:bg-muted data-[state=open]:text-foreground disabled:cursor-default disabled:opacity-50 md:h-7",
+        appearance === "composer" &&
+          "enabled:hover:bg-muted/70 enabled:hover:text-foreground dark:enabled:hover:bg-muted/50",
+        // Plain hover here, so the mobile header button's transparent hover still wins.
         appearance === "header" &&
-          "max-md:data-[state=open]:bg-transparent max-md:focus:bg-transparent max-md:focus-visible:ring-0",
+          "hover:bg-muted/70 hover:text-foreground dark:hover:bg-muted/50 max-md:data-[state=open]:bg-transparent max-md:focus:bg-transparent max-md:focus-visible:ring-0",
         className,
       )}
       {...props}
@@ -249,7 +252,8 @@ export function ComposerPermissionPicker({
   value: string;
   harness?: string | null;
   selectedValue?: string | null;
-  options: readonly { value: string; label: string }[];
+  /** A disabled option is greyed out, with its description shown as the reason. */
+  options: readonly { value: string; label: string; disabled?: boolean; description?: string }[];
   disabled?: boolean;
   /** Hover text explaining why the picker is disabled. */
   disabledReason?: string;
@@ -331,9 +335,17 @@ export function ComposerPermissionPicker({
               value={option.value}
               data-testid={`${testIdPrefix}-permission-option-${option.value}`}
               data-permission-concept={permissionModeConcept(harness, option.value)}
+              disabled={option.disabled}
               className="mobile-touch-target whitespace-normal break-words"
             >
-              {option.label}
+              {option.disabled && option.description ? (
+                <span className="flex flex-col">
+                  <span>{option.label}</span>
+                  <span className="text-xs text-muted-foreground">{option.description}</span>
+                </span>
+              ) : (
+                option.label
+              )}
             </DropdownMenuRadioItem>
           ))}
         </DropdownMenuRadioGroup>

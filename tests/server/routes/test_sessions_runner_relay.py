@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import TracebackType
 from typing import Any, cast
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -399,6 +400,47 @@ async def test_runner_relay_framing_search_is_linear(
     assert ready.is_set()
     print(f"chunk_size={chunk_size} input_chars={len(wire)} searched_chars={searched_characters}")
     assert searched_characters <= 2 * len(wire)
+
+
+@pytest.mark.asyncio
+async def test_relay_forwards_deltas_without_status_or_item_work(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A burst of transient deltas needs neither status reads nor item conversion."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions import orchestration
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    # Count the work directly so the budget doesn't depend on machine speed.
+    status_reads = Mock(wraps=orchestration._session_status_cache.get)
+    identity_reads = Mock(wraps=orchestration.input_attributes)
+    conversions = Mock(wraps=orchestration._extract_persistent_item_from_sse)
+    monkeypatch.setattr(orchestration._session_status_cache, "get", status_reads)
+    monkeypatch.setattr(orchestration, "input_attributes", identity_reads)
+    monkeypatch.setattr(orchestration, "_extract_persistent_item_from_sse", conversions)
+    expected = [
+        {"type": "response.reasoning_text.delta", "delta": "start"},
+        {"type": "response.reasoning_summary_text.delta", "delta": "summary"},
+        {"type": "response.function_call_output.delta", "call_id": "tool", "delta": "result"},
+        {"type": "response.output_text.delta", "delta": "answer"},
+        {"type": "response.output_text.delta", "message_id": "msg", "index": 0, "delta": "end"},
+    ]
+    release = asyncio.Event()
+    release.set()
+    # A replayed native chunk must still pass through the stream's deduplication.
+    runner = _ScriptedRunnerClient(release, [*expected, expected[-1]])
+    async with contextlib.aclosing(session_stream.subscribe(session_id, ready_event={})) as live:
+        await anext(live)
+        await orchestration._relay_runner_stream_once(
+            session_id, cast(httpx.AsyncClient, runner), store
+        )
+        session_stream.close(session_id)
+        assert [event async for event in live] == expected
+    assert not store.list_items(session_id).data
+    status_reads.assert_not_called()
+    identity_reads.assert_not_called()
+    conversions.assert_not_called()
 
 
 @pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])

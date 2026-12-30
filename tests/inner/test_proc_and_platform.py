@@ -59,8 +59,8 @@ def test_default_interactive_shell_honors_known_shell_on_path(
     Returns the basename (not the ``$SHELL`` path) so it stays resolvable
     when the terminal launches under a runner on a different host.
     """
-    # Patch shutil.which on the shared module so the function's local
-    # ``import shutil`` sees the fake; make every known shell "installed".
+    # An explicit SHELL takes precedence even if account lookup is unavailable.
+    monkeypatch.setattr("pwd.getpwuid", lambda uid: pytest.fail("unexpected account lookup"))
     monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
     for shell_path, expected in (
         ("/bin/zsh", "zsh"),
@@ -72,24 +72,22 @@ def test_default_interactive_shell_honors_known_shell_on_path(
 
 
 @pytest.mark.posix_only
+@pytest.mark.parametrize("shell", ["", "nologin", "zsh"])
 def test_default_interactive_shell_falls_back_to_bash(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shell: str
 ) -> None:
-    """Unset / unknown / uninstalled ``$SHELL`` all fall back to bash."""
-    # Resolution is fully hermetic: neither PATH nor the standard shell dirs
-    # yield anything, so only $SHELL's own absolute path could rescue a value.
-    monkeypatch.setattr("shutil.which", lambda name: None)
-    monkeypatch.setattr(_platform, "_resolve_interactive_shell", lambda name: None)
-    monkeypatch.setattr(os.path, "isabs", lambda path: False)
-    # Unset $SHELL → bash.
+    """Neither source can select an empty, unsupported or non-executable shell."""
+    candidate = tmp_path / shell
+    if shell:
+        candidate.touch(mode=0o755 if shell == "nologin" else 0o644)
+    login_shell = str(candidate) if shell else ""
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
+    monkeypatch.setattr("pwd.getpwuid", lambda uid: Mock(pw_shell=login_shell))
     monkeypatch.delenv("SHELL", raising=False)
     assert _platform.default_interactive_shell() == "bash"
-    # An unknown shell name is never honored, even if it resolved.
-    monkeypatch.setenv("SHELL", "/opt/weird/nushell")
-    assert _platform.default_interactive_shell() == "bash"
-    # A known shell that resolves nowhere (not on PATH, not in a standard dir,
-    # $SHELL not usable as an absolute path) also falls back.
-    monkeypatch.setenv("SHELL", "/bin/zsh")
+
+    monkeypatch.setenv("SHELL", login_shell)
     assert _platform.default_interactive_shell() == "bash"
 
 
@@ -122,6 +120,7 @@ def test_default_interactive_shell_trusts_shell_absolute_path_off_path(
     monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
     monkeypatch.setenv("SHELL", str(zsh))
     assert _platform.default_interactive_shell() == "zsh"
+    assert _platform._resolve_interactive_shell("zsh") == str(zsh)
 
 
 @pytest.mark.posix_only
@@ -129,12 +128,13 @@ def test_resolve_interactive_shell_uses_matching_absolute_login_shell(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A Nix-style login shell remains executable under a stripped PATH."""
+    """An account's Nix-style login shell remains executable with SHELL unset."""
     fish = tmp_path / "profiles" / "default" / "bin" / "fish"
     fish.parent.mkdir(parents=True)
     fish.write_text("#!/bin/sh\n")
     fish.chmod(0o755)
-    monkeypatch.setenv("SHELL", str(fish))
+    monkeypatch.delenv("SHELL", raising=False)
+    monkeypatch.setattr("pwd.getpwuid", lambda uid: Mock(pw_shell=str(fish)))
     monkeypatch.setattr("shutil.which", lambda _name: None)
     monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
 
@@ -152,38 +152,46 @@ def test_resolve_interactive_shell_rejects_paths_and_unknown_names(
     assert _platform._resolve_interactive_shell(name) is None
 
 
-def _fake_resolver(installed: set[str]):
-    """A ``_resolve_interactive_shell`` stand-in: resolve only *installed*.
-
-    Fully hermetic — the real helper probes both PATH and standard shell dirs,
-    so patching it (not just ``shutil.which``) is what keeps a test from leaking
-    whatever shells the host machine actually has installed.
-    """
-    return lambda name: f"/usr/bin/{name}" if name in installed else None
-
-
-@pytest.mark.posix_only
-def test_installed_interactive_shells_lists_default_first_then_alternatives(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The default ($SHELL) leads; installed alternatives follow, deduped."""
+def _set_installed_shells(monkeypatch: pytest.MonkeyPatch, installed: set[str]) -> None:
+    """Keep the machine's real shell installations out of inventory tests."""
+    monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
     monkeypatch.setattr(
-        _platform, "_resolve_interactive_shell", _fake_resolver({"bash", "zsh", "fish"})
+        "shutil.which", lambda name: f"/usr/bin/{name}" if name in installed else None
     )
-    monkeypatch.setenv("SHELL", "/bin/zsh")
-    # zsh is the default → first; bash/fish follow in offer order; no dupes.
-    assert _platform.installed_interactive_shells() == ["zsh", "bash", "fish"]
 
 
 @pytest.mark.posix_only
-def test_installed_interactive_shells_skips_uninstalled(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("shell", "expected"),
+    [("zsh", ["zsh", "bash", "fish"]), ("bash", ["bash", "zsh"])],
+    ids=["zsh-first", "fish-absent"],
+)
+def test_installed_interactive_shells_lists_default_first_then_alternatives(
+    monkeypatch: pytest.MonkeyPatch, shell: str, expected: list[str]
 ) -> None:
-    """Alternatives that resolve nowhere are omitted."""
-    # Only bash and zsh installed; fish absent.
-    monkeypatch.setattr(_platform, "_resolve_interactive_shell", _fake_resolver({"bash", "zsh"}))
-    monkeypatch.setenv("SHELL", "/bin/bash")
-    assert _platform.installed_interactive_shells() == ["bash", "zsh"]
+    """The default leads, followed only by installed alternatives, without duplicates."""
+    _set_installed_shells(monkeypatch, set(expected))
+    monkeypatch.setenv("SHELL", shell)
+    assert _platform.installed_interactive_shells() == expected
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("shell", [None, "", "  "], ids=["unset", "empty", "whitespace"])
+def test_installed_interactive_shells_use_account_when_shell_is_blank(
+    monkeypatch: pytest.MonkeyPatch, shell: str | None
+) -> None:
+    """A service started without SHELL offers the account's login shell first."""
+    if shell is None:
+        monkeypatch.delenv("SHELL", raising=False)
+    else:
+        monkeypatch.setenv("SHELL", shell)
+    getpwuid = Mock()
+    getpwuid.return_value.pw_shell = "/bin/zsh"
+    monkeypatch.setattr("pwd.getpwuid", getpwuid)
+    _set_installed_shells(monkeypatch, {"bash", "zsh"})
+
+    assert _platform.installed_interactive_shells() == ["zsh", "bash"]
+    getpwuid.assert_called_once_with(os.getuid())
 
 
 @pytest.mark.posix_only
@@ -210,13 +218,13 @@ def test_installed_interactive_shells_offers_shells_off_stripped_path(
 
 
 @pytest.mark.posix_only
+@pytest.mark.parametrize("error", [KeyError, OSError])
 def test_installed_interactive_shells_always_nonempty(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
-    """With nothing resolvable anywhere the bash fallback is still offered alone."""
-    monkeypatch.setattr("shutil.which", lambda name: None)
-    monkeypatch.setattr(_platform, "_resolve_interactive_shell", lambda name: None)
-    monkeypatch.setattr(os.path, "isabs", lambda path: False)
+    """A missing account or failed lookup still leaves a usable fallback."""
+    monkeypatch.setattr("pwd.getpwuid", Mock(side_effect=error))
+    _set_installed_shells(monkeypatch, set())
     monkeypatch.delenv("SHELL", raising=False)
     assert _platform.installed_interactive_shells() == ["bash"]
 
@@ -374,6 +382,58 @@ def test_process_create_time_is_stable_for_a_live_process() -> None:
         assert _proc.process_create_time(proc.pid) == identity
     finally:
         _proc.kill_tree(proc)
+        proc.wait(timeout=5)
+
+
+def _machine_wide_scan(*_args: object, **_kwargs: object) -> list[psutil.Process]:
+    raise AssertionError("listed children by scanning every process on the machine")
+
+
+@pytest.mark.skipif(
+    not os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children"),
+    reason="needs Linux per-thread children lists",
+)
+def test_direct_child_pids_reads_only_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Children spawned from the main and a worker thread are listed without a machine scan."""
+    import threading
+
+    procs = [subprocess.Popen(_spin_cmd())]
+    worker = threading.Thread(target=lambda: procs.append(subprocess.Popen(["true"])))
+    worker.start()
+    worker.join()
+    procs[1].wait(timeout=5)  # an exited, reaped child must drop out
+    zombie = subprocess.Popen(["true"])
+    deadline = time.monotonic() + 5
+    while psutil.Process(zombie.pid).status() != psutil.STATUS_ZOMBIE:
+        assert time.monotonic() < deadline, "child never exited"
+        time.sleep(0.01)
+    monkeypatch.setattr(psutil.Process, "children", _machine_wide_scan)
+    try:
+        child_pids = _proc.direct_child_pids()
+        assert procs[0].pid in child_pids
+        assert zombie.pid in child_pids
+        assert procs[1].pid not in child_pids
+    finally:
+        procs[0].kill()
+        procs[0].wait(timeout=5)
+        zombie.wait(timeout=5)
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("unreadable", ["no_children_lists", "read_error"])
+def test_direct_child_pids_falls_back_to_psutil(
+    monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    if unreadable == "no_children_lists":
+        monkeypatch.setattr(_proc, "_proc_children_root", lambda: None)
+    else:
+        monkeypatch.setattr(_proc, "_proc_children_root", lambda: "/proc")
+        monkeypatch.setattr(_proc, "_proc_child_pids", lambda _procfs, _pid: None)
+    proc = subprocess.Popen(_spin_cmd())
+    try:
+        assert proc.pid in _proc.direct_child_pids()
+    finally:
+        proc.kill()
         proc.wait(timeout=5)
 
 
@@ -872,6 +932,45 @@ def test_helper_env_keeps_systemroot_so_child_can_import_asyncio() -> None:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("env_filter", ["agent", "runner", "helper"])
+def test_programdata_survives_env_filters(env_filter: str) -> None:
+    from omnigent.host.connect import _build_runner_env
+    from omnigent.inner.agent_env import clean_agent_env
+    from omnigent.inner.os_env import build_helper_env
+    from omnigent.inner.sandbox import SandboxPolicy
+
+    source = {
+        "PATH": r"C:\Windows\System32",
+        "SYSTEMROOT": r"C:\Windows",
+        "PROGRAMDATA": r"C:\ProgramData",
+        "SOME_SECRET_TOKEN": "x",
+    }
+    if env_filter == "agent":
+        env = clean_agent_env(source=source)
+    elif env_filter == "runner":
+        env = _build_runner_env(
+            base_env=source,
+            server_url="http://x",
+            runner_id="r1",
+            binding_token="t",
+            workspace=".",
+            parent_pid=os.getpid(),
+        )
+    else:
+        policy = SandboxPolicy(
+            backend_type="none",
+            active=True,
+            read_roots=None,
+            write_roots=[],
+            write_files=[],
+            allow_network=True,
+        )
+        env = build_helper_env(source, policy)
+
+    assert env["PROGRAMDATA"] == source["PROGRAMDATA"]
+    assert "SOME_SECRET_TOKEN" not in env
+
+
 @pytest.mark.windows_only
 def test_parent_death_watchdog_does_not_false_fire_on_windows() -> None:
     # Regression: on Windows os.getppid() does not match the spawner (the venv
@@ -942,17 +1041,136 @@ def test_resolve_cli_binary_falls_back_to_global_dir(monkeypatch, tmp_path):
     """A binary off PATH is still found in a common global install dir.
 
     This is the nvm case: the host daemon's frozen PATH omits the bin dir,
-    but the binary is present on disk.
+    but the binary is present on disk. It is a POSIX scenario: Windows never
+    resolves an extensionless file.
     """
     fallback_dir = tmp_path / "bin"
     fallback_dir.mkdir()
     tool = fallback_dir / "tool"
     tool.write_text("#!/bin/sh\n")
     tool.chmod(0o755)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", False)
     monkeypatch.delenv("OMNIGENT_TESTCLI_PATH", raising=False)
     monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
     monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (fallback_dir,))
     assert _platform.resolve_cli_binary("tool", env_var="OMNIGENT_TESTCLI_PATH") == str(tool)
+
+
+@pytest.mark.parametrize(("name", "ext"), [("claude", ".exe"), ("codex", ".cmd")])
+def test_resolve_cli_binary_fallback_applies_pathext_on_windows(
+    monkeypatch, tmp_path, name: str, ext: str
+):
+    """Windows installs the CLI as ``claude.exe`` / ``codex.cmd``, so the off-PATH
+    fallback must match it the way ``shutil.which`` applies ``PATHEXT`` on PATH.
+    A single lowercase PATHEXT entry keeps the probe meaningful on a
+    case-sensitive POSIX filesystem."""
+    fallback_dir = tmp_path / ".local" / "bin"
+    fallback_dir.mkdir(parents=True)
+    installed = fallback_dir / f"{name}{ext}"
+    installed.write_text("")
+    installed.chmod(0o755)
+    frozen_path = tmp_path / "daemon-path"
+    frozen_path.mkdir()
+    monkeypatch.setenv("PATH", str(frozen_path))
+    monkeypatch.setenv("PATHEXT", ext)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (fallback_dir,))
+    assert _platform.resolve_cli_binary(name) == str(installed)
+
+
+def test_resolve_cli_binary_windows_fallback_prefers_pathext_match_over_bare_name(
+    monkeypatch, tmp_path
+):
+    """npm drops a bare ``codex`` sh shim beside ``codex.cmd``; like ``shutil.which``,
+    the Windows ladder must return the launchable ``.cmd`` rather than the shim."""
+    fallback_dir = tmp_path / "npm-global" / "bin"
+    fallback_dir.mkdir(parents=True)
+    for shim in ("codex", "codex.cmd"):
+        (fallback_dir / shim).write_text("")
+        (fallback_dir / shim).chmod(0o755)
+    monkeypatch.setenv("PATHEXT", ".com;.exe;.bat;.cmd")
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (fallback_dir,))
+    assert _platform.resolve_cli_binary("codex") == str(fallback_dir / "codex.cmd")
+
+
+def test_resolve_cli_binary_windows_bare_name_never_shadows_a_later_dir(monkeypatch, tmp_path):
+    """A bare ``codex`` shim in an earlier fallback dir must not hide ``codex.cmd`` in a
+    later one: ``shutil.which`` with ``X_OK`` never returns an extensionless file."""
+    early_dir = tmp_path / ".local" / "bin"
+    late_dir = tmp_path / ".npm-global" / "bin"
+    for directory, shim in ((early_dir, "codex"), (late_dir, "codex.cmd")):
+        directory.mkdir(parents=True)
+        (directory / shim).write_text("")
+        (directory / shim).chmod(0o755)
+    monkeypatch.setenv("PATHEXT", ".com;.exe;.bat;.cmd")
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (early_dir, late_dir))
+    assert _platform.resolve_cli_binary("codex") == str(late_dir / "codex.cmd")
+
+
+@pytest.mark.parametrize("pathext", [".COM;.EXE;.BAT;.CMD", ".COM;.EXE.;."])
+def test_resolve_cli_binary_windows_fallback_prefers_explicit_extension(
+    monkeypatch, tmp_path, pathext
+):
+    """A configured ``claude.exe`` resolves to itself, not to a ``claude.exe.EXE`` beside it.
+    Trailing dots in ``PATHEXT`` are ignored, and a lone ``.`` admits no extensionless shim."""
+    installed = tmp_path / "claude.exe"
+    for path in (installed, tmp_path / "claude.exe.EXE", tmp_path / "codex"):
+        path.write_text("")
+        path.chmod(0o755)
+    monkeypatch.setenv("PATHEXT", pathext)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (tmp_path,))
+    assert _platform.resolve_cli_binary("claude.exe") == str(installed)
+    assert _platform.resolve_cli_binary("codex") is None
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_cli_fallback_dirs_skip_drive_root_dirs_on_windows(monkeypatch, tmp_path, windows: bool):
+    """On Windows ``/usr/local/bin`` is ``C:\\usr\\local\\bin``, which any local user can
+    create, so only home-based dirs are probed there; POSIX keeps both system dirs."""
+    monkeypatch.setattr(_platform, "IS_WINDOWS", windows)
+    monkeypatch.setattr(_platform.Path, "home", lambda: tmp_path)
+    dirs = _platform._cli_fallback_dirs()
+    system_dirs = {Path("/usr/local/bin"), Path("/opt/homebrew/bin")}
+    if windows:
+        assert all(directory.is_relative_to(tmp_path) for directory in dirs)
+    else:
+        assert system_dirs <= set(dirs)
+
+
+@pytest.mark.parametrize("pathext", [None, ""])
+def test_resolve_cli_binary_windows_fallback_defaults_pathext(monkeypatch, tmp_path, pathext):
+    """An unset or empty ``PATHEXT`` falls back to the standard executable
+    extensions, as ``shutil.which`` does."""
+    installed = tmp_path / "claude.EXE"
+    installed.write_text("")
+    installed.chmod(0o755)
+    if pathext is None:
+        monkeypatch.delenv("PATHEXT", raising=False)
+    else:
+        monkeypatch.setenv("PATHEXT", pathext)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (tmp_path,))
+    assert _platform.resolve_cli_binary("claude") == str(installed)
+
+
+def test_resolve_cli_binary_posix_fallback_keeps_bare_name(monkeypatch, tmp_path):
+    """The ``PATHEXT`` expansion is Windows-only: on POSIX a ``claude.EXE`` with no
+    bare ``claude`` beside it stays unresolved."""
+    shim = tmp_path / "claude.EXE"
+    shim.write_text("")
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.CMD")
+    monkeypatch.setattr(_platform, "IS_WINDOWS", False)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (tmp_path,))
+    assert _platform.resolve_cli_binary("claude") is None
 
 
 def test_resolve_cli_binary_returns_none_when_absent(monkeypatch, tmp_path):

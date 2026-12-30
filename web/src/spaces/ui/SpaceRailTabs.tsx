@@ -243,7 +243,9 @@ function SpaceDraftPane({ sessionId, view }: { sessionId: string; view: SpaceTab
     if (space === null) {
       // The description changed since the failed try: its space is not this one.
       dropUnfinished();
-      const created = await createSpace(spaceNameFrom(description));
+      const created = await createSpace(spaceNameFrom(description), undefined, {
+        source: "session_rail",
+      });
       if (cancelled()) {
         void deleteSpace(created.id).catch(() => undefined);
         return;

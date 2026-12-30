@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -79,6 +80,7 @@ from omnigent.harnesses.codex_native.forwarder import (
     supervise_forwarder,
 )
 from omnigent.harnesses.codex_native.state import read_launch_state, write_launch_state
+from omnigent.host import local_server
 from omnigent.host.daemon_launch import (
     error_text,
     launch_or_reuse_daemon_runner,
@@ -106,9 +108,13 @@ from omnigent.native.native_terminal import (
     bind_session_runner as _bind_session_runner,
 )
 from omnigent.native.native_terminal import (
+    file_in_launch_project,
+    post_initial_prompt,
+    request_with_429_retry,
+)
+from omnigent.native.native_terminal import (
     normalize_extra_args as _normalize_extra_args,
 )
-from omnigent.native.native_terminal import post_initial_prompt, request_with_429_retry
 from omnigent.native.native_terminal import (
     terminal_attach_url as _attach_url,
 )
@@ -448,6 +454,7 @@ def run_codex_native(
     model: str | None = None,
     prompt: str | None = None,
     auto_open_conversation: bool = False,
+    project_id: str | None = None,
 ) -> None:
     """
     Launch Codex TUI in an Omnigent terminal.
@@ -463,6 +470,8 @@ def run_codex_native(
     :param prompt: Optional first prompt to send after launch.
     :param auto_open_conversation: When ``True``, open the
         browser conversation URL after the session is prepared.
+    :param project_id: Project to file a new session in, e.g.
+        ``"proj_abc123"``. Ignored when resuming.
     :returns: None after the terminal attach session ends.
     :raises click.ClickException: If setup fails.
     """
@@ -489,6 +498,7 @@ def run_codex_native(
             model=model,
             prompt=prompt,
             auto_open_conversation=auto_open_conversation,
+            project_id=project_id,
         )
 
 
@@ -713,14 +723,18 @@ def _run_with_local_server(
     """
     from omnigent.chat import (
         _bundle_agent,
-        _find_free_port,
         _start_local_server,
         _stop_local_server,
         _wait_for_server,
     )
 
-    port = _find_free_port()
-    server_handle = _start_local_server(spec_path, port, ephemeral=False)
+    port, listener = local_server.reserve_local_server_port()
+    try:
+        server_handle = _start_local_server(spec_path, port, ephemeral=False, listener=listener)
+    finally:
+        # The child holds its own copy of the listening socket once spawned.
+        if listener is not None:
+            listener.close()
     base_url = f"http://127.0.0.1:{port}"
     try:
         _wait_for_server(port, server_handle)
@@ -797,6 +811,7 @@ def _run_with_remote_server(
     model: str | None,
     prompt: str | None,
     auto_open_conversation: bool = False,
+    project_id: str | None = None,
 ) -> None:
     """
     Launch Codex on an Omnigent server via a daemon-spawned runner.
@@ -811,6 +826,7 @@ def _run_with_remote_server(
     :param prompt: Optional first prompt.
     :param auto_open_conversation: When ``True``, open the
         browser conversation URL after the session is prepared.
+    :param project_id: Project to file a new session in, e.g. ``"proj_abc123"``.
     :returns: None.
     """
     from omnigent.chat import _bundle_agent, _remote_headers, _server_auth
@@ -855,6 +871,7 @@ def _run_with_remote_server(
                     host_id=host_id,
                     workspace=str(Path.cwd().resolve()),
                     startup_progress=progress,
+                    project_id=project_id,
                 )
             if resolved_session_id is None:
                 _record_launch_for_fresh_session(prepared.session_id)
@@ -925,6 +942,7 @@ async def _prepare_codex_terminal_via_daemon(
     host_id: str,
     workspace: str,
     startup_progress: RunnerStartupProgress | None = None,
+    project_id: str | None = None,
 ) -> PreparedCodexTerminal:
     """
     Create or resume a Codex-native session through a daemon runner.
@@ -949,6 +967,8 @@ async def _prepare_codex_terminal_via_daemon(
         ``"/Users/me/repo"``.
     :param startup_progress: Optional user-visible progress renderer,
         e.g. a handle from :func:`runner_startup_progress`.
+    :param project_id: Project to file a fresh session in, e.g.
+        ``"proj_abc123"``. Unused when resuming *session_id*.
     :returns: Prepared terminal details for attaching.
     :raises click.ClickException: If setup fails.
     """
@@ -970,6 +990,7 @@ async def _prepare_codex_terminal_via_daemon(
                     session_bundle,
                     bridge_id=None,
                     terminal_launch_args=persist_args or None,
+                    project_id=project_id,
                 ),
                 wait_for_host_online(client, host_id, timeout_s=_DAEMON_HOST_ONLINE_TIMEOUT_S),
             )
@@ -1682,6 +1703,7 @@ async def _create_codex_session(
     *,
     bridge_id: str | None,
     terminal_launch_args: list[str] | None = None,
+    project_id: str | None = None,
 ) -> str:
     """
     Create a bundled terminal-first Codex session.
@@ -1694,6 +1716,8 @@ async def _create_codex_session(
     :param terminal_launch_args: Pass-through Codex CLI args to persist
         for runner-owned terminal launch, e.g.
         ``["--config", "approval_policy=on-request"]``.
+    :param project_id: Project to file the session in, e.g.
+        ``"proj_abc123"``. ``None`` leaves it unfiled.
     :returns: New Omnigent session id.
     """
     labels = dict(_SESSION_LABELS)
@@ -1704,6 +1728,7 @@ async def _create_codex_session(
     }
     if terminal_launch_args:
         metadata["terminal_launch_args"] = terminal_launch_args
+    file_in_launch_project(metadata, project_id)
     resp = await request_with_429_retry(
         lambda: client.post(
             "/v1/sessions",
@@ -1812,6 +1837,8 @@ def _copy_rollout_with_cwd(
     to the clone's id / workspace; every other line (and every other
     ``cwd`` mention, which lives inside message/tool bodies) is copied
     verbatim, so the clone's history stays truthful about the source run.
+    The one exception is a replayed call id too long for the model API,
+    which is shortened as a rebuilt rollout's would be.
 
     :param source: Existing source rollout JSONL.
     :param target: Temporary output path (atomically renamed by the
@@ -1840,10 +1867,17 @@ def _copy_rollout_with_cwd(
                 ) from exc
             record_type = record.get("type") if isinstance(record, dict) else None
             if record_type not in ("session_meta", "turn_context"):
-                # Historical record — write the original bytes back unchanged
-                # so message/tool bodies (and their incidental cwd mentions)
-                # are preserved exactly, including whitespace and key order.
-                dst.write(line)
+                # Historical record: keep its original bytes, incidental cwd mentions
+                # included, unless it replays a call id the model API would reject.
+                replayable = (
+                    _codex_rollout_record_with_replayable_call_ids(record)
+                    if isinstance(record, dict)
+                    else record
+                )
+                if replayable is record:
+                    dst.write(line)
+                else:
+                    dst.write(json.dumps(replayable, separators=(",", ":")) + "\n")
                 continue
             payload = record.get("payload")
             if isinstance(payload, dict):
@@ -2462,7 +2496,7 @@ def _codex_rollout_records_from_session_items(
         event_msg = _codex_event_msg_record_for_message(payload, timestamp=timestamp)
         if event_msg is not None:
             records.append(event_msg)
-    return records
+    return [_codex_rollout_record_with_replayable_call_ids(record) for record in records]
 
 
 def _codex_items_with_outputs_after_their_calls(
@@ -2895,6 +2929,45 @@ def _codex_file_change_arguments_without_deleted_contents(arguments: str) -> str
             change["diff"] = ""
             blanked = True
     return json.dumps(parsed, ensure_ascii=False) if blanked else arguments
+
+
+# The Responses API rejects a longer call_id. Some gateways pack provider state into
+# the id, e.g. Gemini thought signatures run past 10,000 characters.
+_MAX_REPLAYED_CALL_ID_CHARS = 64
+
+
+def _codex_with_replayable_call_id(entry: object) -> object:
+    """Return *entry* with a too-long ``call_id`` replaced by a stable hash of it."""
+    if not isinstance(entry, dict):
+        return entry
+    call_id = entry.get("call_id")
+    if not isinstance(call_id, str) or len(call_id) <= _MAX_REPLAYED_CALL_ID_CHARS:
+        return entry
+    return {**entry, "call_id": f"call_{hashlib.sha256(call_id.encode()).hexdigest()[:32]}"}
+
+
+def _codex_rollout_record_with_replayable_call_ids(record: _JsonObject) -> _JsonObject:
+    """
+    Shorten the call ids Codex would send to the model from a rollout record.
+
+    A call and its output hash to the same id, so their pairing survives.
+
+    :param record: Rollout record, e.g. a ``response_item`` or ``compacted`` record.
+    :returns: A copy with each too-long id replaced, or *record* itself when none is.
+    """
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return record
+    if record.get("type") == "response_item":
+        replayable = _codex_with_replayable_call_id(payload)
+        return record if replayable is payload else {**record, "payload": replayable}
+    history = payload.get("replacement_history")
+    if record.get("type") != "compacted" or not isinstance(history, list):
+        return record
+    replayable_history = [_codex_with_replayable_call_id(entry) for entry in history]
+    if all(new is old for new, old in zip(replayable_history, history, strict=True)):
+        return record
+    return {**record, "payload": {**payload, "replacement_history": replayable_history}}
 
 
 # Codex truncates each replayed tool output to about this many characters by

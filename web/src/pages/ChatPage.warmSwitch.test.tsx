@@ -1382,6 +1382,48 @@ describe("ChatPage warm switch", () => {
     expect(getSessionDraft("conv_b")?.text).toBe("beta draft");
   });
 
+  it("sends to the Main session mid-turn with Always steer off, and queues for another", async () => {
+    resetStreamSlotManager();
+    vi.spyOn(alwaysSteer, "readAlwaysSteer").mockReturnValue(false);
+    const send = vi.fn().mockResolvedValue(undefined);
+    const enqueue = vi.fn();
+    useChatStore.setState({ send, enqueueMessage: enqueue });
+    const fetchStub = vi.fn((url: string) => {
+      if (String(url).includes("/v1/main-session"))
+        return Promise.resolve(Response.json({ session_id: "conv_a" }));
+      if (String(url).includes("/v1/sessions?"))
+        return Promise.resolve(new Response(JSON.stringify(sessionRowsPage([]))));
+      return new Promise<Response>(() => {});
+    });
+    vi.stubGlobal("fetch", fetchStub);
+    renderWarmComposer({ info: { features: { main_session: true } } });
+    await screen.findByText("alpha transcript");
+    await waitFor(() =>
+      expect(fetchStub.mock.calls.some(([url]) => String(url).includes("/v1/main-session"))).toBe(
+        true,
+      ),
+    );
+    await act(async () => {});
+
+    // Main, mid-turn: the message goes in now.
+    act(() => useChatStore.setState({ sessionStatus: "running" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "to main" } });
+    await act(async () => fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" }));
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.lastCall?.[3]).toMatchObject({ pinnedConversationId: "conv_a" });
+    expect(enqueue).not.toHaveBeenCalled();
+
+    // Another session, mid-turn: it waits in the queue as this device prefers.
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    await screen.findByText("beta transcript");
+    act(() => useChatStore.setState({ sessionStatus: "running" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "to beta" } });
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    expect(enqueue).toHaveBeenCalledOnce();
+    expect(enqueue.mock.lastCall?.[3]).toBe("conv_b");
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("clears command and attachment errors without remounting the transcript", async () => {
     renderWarmComposer();
     let rejectModel!: (error: Error) => void;

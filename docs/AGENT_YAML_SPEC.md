@@ -99,6 +99,20 @@ launch. The older `llm.reasoning_effort` is still accepted as a back-compat alia
 (lifted to `executor.reasoning_effort` at parse time); when both are set,
 `executor.reasoning_effort` takes precedence.
 
+### OpenAI-compatible gateways and cost
+
+`harness: openai-agents` reaches any OpenAI-compatible gateway (LiteLLM,
+OpenRouter, vLLM, …) through `auth: {type: api_key, api_key: …, base_url: …}` or
+a key/gateway provider in `~/.omnigent/config.yaml`. Omnigent prices a turn from
+the cost the gateway reports for each reply — a `usage.cost` annotation on the
+completed response, or an `x-litellm-response-cost` header — before falling back
+to the provider's `pricing:` block or the model catalog, so gateway model aliases
+the catalog does not know still show a Session cost. A LiteLLM gateway reports an
+exact cost for streamed replies only when its
+`litellm_settings.include_cost_in_streaming_usage` is enabled; Omnigent reads
+that annotation on the Responses API path, while chat-completions turns use the
+header when available.
+
 The `cursor` harness (Cursor's `cursor-agent`) is the exception: it talks
 only to Cursor's own backend and has no custom API base-URL, so the Databricks
 gateway / `auth.type: databricks` does not apply. Authenticate it with
@@ -135,6 +149,17 @@ executor:
     type: api_key
     api_key: ${GEMINI_API_KEY}     # or ANTIGRAVITY_API_KEY
 ```
+
+The native `antigravity-native` harness (aliases `agy-native`,
+`native-antigravity`) launches the signed-in `agy` CLI instead and passes a
+session or dispatch `model` straight to `agy --model`, so it accepts any id the
+CLI's `agy models` catalog lists — Gemini as well as the Claude / GPT ids the
+account's separate quota offers. For `sys_session_send` dispatch overrides,
+Omnigent rejects only Databricks-served ids (`system.ai.`, `databricks-` or
+`databricks/` prefixes) for it, and never rewrites an agy id to a Databricks
+spelling, even when a Databricks provider is the default. A Databricks profile
+configured for native agy (`native_gemini: true`) serves only Gemini models,
+under agy's names, not Claude / GPT ids.
 
 ### Codex tool switches
 
@@ -343,6 +368,22 @@ shell, declare a key/gateway provider in `~/.omnigent/config.yaml`, or use
 `executor.auth: {type: databricks, profile: …}` and let Omnigent resolve
 the workspace.
 
+Tool-call policies on Kimi turns need Kimi Code 2.6.0 or newer. With that version,
+a turn that has policies to apply runs through `kimi acp` instead of
+`kimi -p`, so each native tool call (shell, file read and edit, web fetch) goes
+through the TOOL_CALL policy and approval cards before it runs. On those turns:
+
+- Sub-agent tools (`Agent`, `AgentSwarm`) are not available.
+- User-level MCP servers and Kimi hooks are not loaded; the turn starts from a
+  private Kimi home that keeps only the model and provider settings.
+- Skills come from `HARNESS_KIMI_SKILLS_DIRS`, not from the user's Kimi home.
+- `HARNESS_KIMI_CONTINUE_LAST` is ignored.
+
+On Kimi older than 2.6.0, or when the installed version cannot be read, a turn with
+policies to apply runs `kimi -p` without them and logs one warning per session. Setting
+`KIMI_UNSUPPORTED_POLICY_MODE` to `"refuse"` in `omnigent/inner/kimi_executor.py`
+fails those turns instead.
+
 CLI flags such as `--harness` and `--model` can override or supply missing
 executor values for a run. Databricks credentials come from the spec's
 `executor.auth` block or your `omnigent setup` provider config — there is
@@ -360,6 +401,7 @@ OpenCode credential. See the [OpenCode harness guide](opencode-native.md).
 executor:
   harness: opencode-native     # aliases: opencode, native-opencode
   model: anthropic/<model-id>  # optional; OpenCode's provider/model form
+  variant: max                 # optional; same as a model#max suffix, and wins over one
 ```
 
 ### Goose

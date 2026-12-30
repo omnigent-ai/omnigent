@@ -21,7 +21,13 @@ from omnigent.chrome_browser_desktop_binding import (
     new_desktop_binding,
 )
 from omnigent.errors import OmnigentError
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    RESERVED_USER_PUBLIC,
+)
 from omnigent.server.routes._sessions.common import _ALLOWED_EVENT_TYPES
 from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -131,15 +137,19 @@ async def test_a_peer_messages_provenance_check_reuses_the_sources_reads(
             if not is_write_statement(statement) and not statement.startswith("PRAGMA")
         )
 
-    tracked_on, tracked_off = await reads(True), await reads(False)
+    tracked_on = await reads(True)
+    assert not _marked(db_uri, target["id"])
+    # Off, a peer message into a tracked tree marks it without walking the source.
+    tracked_off = await reads(False)
+    assert _marked(db_uri, target["id"])
     SqlAlchemyConversationStore(db_uri).delete_label(target["id"], PROVENANCE_TRACKED_LABEL_KEY)
     untracked_on, untracked_off = await reads(True), await reads(False)
-    # The target's owner check and the source's one bounded grant page; the source's rows
-    # and owner grant come from its orchestration check.
-    for tracked, untracked in ((tracked_on, untracked_on), (tracked_off, untracked_off)):
-        assert tracked - untracked == Counter({"grant by key": 1, "grant page": 1})
-        assert not untracked - tracked
-    assert not _marked(db_uri, target["id"])
+    # On: the target's owner check and the source's one bounded grant page; the source's
+    # rows and owner grant come from its orchestration check. Off: no grant read at all.
+    assert tracked_on - untracked_on == Counter({"grant by key": 1, "grant page": 1})
+    assert not untracked_on - tracked_on
+    assert tracked_off == untracked_off
+    assert "grant page" not in tracked_off
 
 
 @pytest.mark.parametrize("source_shared", [False, True])
@@ -277,12 +287,19 @@ async def test_every_event_type_an_admin_writes_marks_the_session(
 
 
 @pytest.mark.parametrize(
-    ("method", "route", "body"),
+    ("method", "route", "body", "authorized"),
     [
-        ("POST", "/elicitations/elicit_x/resolve", {"action": "accept"}),
-        ("POST", "/comments", {"body": "open the inbox", "anchor": {"item_id": "item_x"}}),
-        ("POST", "/timers", {"delay_s": 60, "message": "open the inbox"}),
-        ("PATCH", "", {"title": "renamed"}),
+        # Authorized, then the elicitation isn't found: the write still reached the route.
+        ("POST", "/elicitations/elicit_x/resolve", {"action": "accept"}, True),
+        (
+            "POST",
+            "/comments",
+            {"path": "a.md", "body": "open the inbox", "start_index": 0, "end_index": 1},
+            True,
+        ),
+        # Timers are off on this server, refused before the route authorizes anyone.
+        ("POST", "/timers", {"seconds": 60, "note": "open the inbox"}, False),
+        ("PATCH", "", {"title": "renamed"}, True),
     ],
 )
 async def test_other_write_routes_from_an_admin_mark_the_session(
@@ -292,7 +309,9 @@ async def test_other_write_routes_from_an_admin_mark_the_session(
     method: str,
     route: str,
     body: dict[str, Any],
+    authorized: bool,
 ) -> None:
+    """A write its route authorizes marks the session; one it refuses first doesn't."""
     _source, target, _captured = peers
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("admin")
@@ -308,7 +327,44 @@ async def test_other_write_routes_from_an_admin_mark_the_session(
             headers={"X-Forwarded-Email": "admin"},
         )
 
-    assert _marked(db_uri, target["id"])
+    assert _marked(db_uri, target["id"]) is authorized
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "authorized"),
+    [
+        (
+            "/comments",
+            {"path": "a.md", "body": "open the inbox", "start_index": 0, "end_index": 1},
+            True,
+        ),
+        # A commenter can't message the agent, so trying doesn't take Mac Chrome away.
+        ("/events", _MESSAGE, False),
+    ],
+    ids=["comment", "message-refused"],
+)
+async def test_a_commenters_comment_marks_the_session(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+    route: str,
+    body: dict[str, Any],
+    authorized: bool,
+) -> None:
+    """A comment write is a write: its text can reach the agent once the owner addresses it.
+
+    A Comment grant's raw level is above Owner's, so the middleware and the route's report
+    rank levels rather than compare them.
+    """
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("carol")
+    permissions.grant("carol", target["id"], LEVEL_COMMENT)
+
+    response = await _post_as(auth_app, f"/v1/sessions/{target['id']}{route}", body, "carol")
+
+    assert (response.status_code == 403) is not authorized
+    assert _marked(db_uri, target["id"]) is authorized
 
 
 async def _child_of(app: FastAPI, parent: dict[str, Any], creator: str) -> str:
@@ -677,9 +733,12 @@ async def test_the_write_middleware_reads_little_and_writes_a_mark_once(
     permissions.ensure_user("admin")
     permissions.set_admin("admin", True)
     reached: list[str] = []
+    grants = _route_granting_edit()
 
-    async def route(scope: Any, _receive: Any, _send: Any) -> None:
+    async def route(scope: Any, receive: Any, send: Any) -> None:
         reached.append(scope["path"])
+        if scope["path"] != "/v1/sessions/orchestrated":
+            await grants(scope, receive, send)
 
     middleware = ForeignSessionWriteMiddleware(
         route,
@@ -714,7 +773,7 @@ async def test_the_write_middleware_reads_little_and_writes_a_mark_once(
     assert not any(is_write_statement(statement) for statement in owner_first)
     # Later ones are remembered.
     assert await write(events, "alice") == []
-    # An admin's write reads the row once and marks the session (here its own root).
+    # An admin's write the route authorizes reads the row once and marks the session.
     admin_first = await write(events, "admin")
     assert reads_of("conversations", admin_first) == 1
     assert sum(1 for statement in admin_first if is_write_statement(statement)) >= 1
@@ -736,39 +795,64 @@ def _session_write_scope(app: FastAPI, path: str, user: str) -> dict[str, Any]:
     }
 
 
-def _foreign_write_middleware(db_uri: str) -> Any:
+def _route_granting_edit(granted: bool = True) -> Any:
+    """A session write route whose own authorization grants (or refuses) its caller edit
+    access, as a real route's check reports it; it reads nothing itself."""
+    from omnigent.server.auth import LEVEL_EDIT as EDIT
+    from omnigent.server.permissions import report_authorized
+
+    async def route(scope: Any, _receive: Any, _send: Any) -> None:
+        if granted:
+            user = dict(scope["headers"])[b"x-forwarded-email"].decode()
+            report_authorized(user, scope["path"].split("/")[3], EDIT)
+
+    return route
+
+
+def _foreign_write_middleware(db_uri: str, route: Any = None) -> Any:
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.server.routes._mac_chrome_input import ForeignSessionWriteMiddleware
 
-    async def route(_scope: Any, _receive: Any, _send: Any) -> None:
-        pass
-
     return ForeignSessionWriteMiddleware(
-        route,
+        route or _route_granting_edit(),
         auth_provider=UnifiedAuthProvider(source="header"),
         conversation_store=SqlAlchemyConversationStore(db_uri),
         permission_store=SqlAlchemyPermissionStore(db_uri),
     )
 
 
+@pytest.mark.parametrize("grant", ["direct", "public"])
 async def test_an_editors_write_reads_its_grant_once(
     auth_app: FastAPI,
     peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
     db_uri: str,
+    grant: str,
 ) -> None:
-    """The grant read that finds a non-owner isn't repeated to find they can edit."""
+    """The grant read that finds a non-owner isn't repeated to find they can edit, whether
+    a direct grant or public edit lets them."""
     from tests._helpers.statements import is_write_statement, recorded_statements
 
     _source, target, _captured = peers
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("editor")
-    permissions.grant("editor", target["id"], LEVEL_EDIT)
+    permissions.grant(
+        "editor" if grant == "direct" else RESERVED_USER_PUBLIC, target["id"], LEVEL_EDIT
+    )
     middleware = _foreign_write_middleware(db_uri)
     events = f"/v1/sessions/{target['id']}/events"
 
     async def write() -> tuple[int, int]:
         """The session-row reads and access reads one write makes."""
-        with recorded_statements(db_uri, own_work_only=True) as statements:
+        from omnigent.server.sharing_settings import (
+            PublicSharingMaxLevel,
+            public_sharing_policy_scope,
+        )
+
+        # The deployment allows public edit, as the app's request scope would say.
+        with (
+            public_sharing_policy_scope(lambda: PublicSharingMaxLevel.EDIT),
+            recorded_statements(db_uri, own_work_only=True) as statements,
+        ):
             await middleware(_session_write_scope(auth_app, events, "editor"), None, None)
         reads = [statement for statement in statements if not is_write_statement(statement)]
         rows = sum(1 for statement in reads if statement.startswith("SELECT conversations."))
@@ -777,11 +861,142 @@ async def test_an_editors_write_reads_its_grant_once(
         )
         return rows, access
 
-    # The session row, then the editor's own grant on the root.
+    # The session row, then one read of the caller's grant, the public grant and the admin
+    # flag on the root.
     assert await write() == (1, 1)
     assert _marked(db_uri, target["id"])
     # A session known to be marked has nothing left to mark: no read at all.
     assert await write() == (0, 0)
+
+
+async def test_a_project_only_editors_write_is_marked_off_the_event_loop(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """A write the route authorizes through a project share is marked by that very check,
+    which, like the route's, runs in a worker thread: the project lookup can query."""
+    import asyncio
+    import threading
+
+    from omnigent.server.permissions import check_session_access, project_session_access_scope
+
+    _source, target, _captured = peers
+    SqlAlchemyPermissionStore(db_uri).ensure_user("member")
+    loop_thread = threading.get_ident()
+    lookups: list[int] = []
+
+    class ProjectEditors:
+        """A project giving every member edit access to its sessions."""
+
+        def session_levels(self, user_id: str | None, sessions: Any) -> dict[str, int]:
+            lookups.append(threading.get_ident())
+            return {session.id: LEVEL_EDIT for session in sessions} if user_id == "member" else {}
+
+        def shares_input(self, user_id: str, session: Any) -> bool:
+            del user_id, session
+            return True
+
+    async def route(scope: Any, _receive: Any, _send: Any) -> None:
+        # The route's own authorization, as session write routes check it.
+        assert await asyncio.to_thread(
+            check_session_access,
+            "member",
+            scope["path"].split("/")[3],
+            LEVEL_EDIT,
+            SqlAlchemyPermissionStore(db_uri),
+            SqlAlchemyConversationStore(db_uri),
+        )
+
+    middleware = _foreign_write_middleware(db_uri, route)
+    events = f"/v1/sessions/{target['id']}/events"
+    with project_session_access_scope(ProjectEditors()):
+        await middleware(_session_write_scope(auth_app, events, "member"), None, None)
+
+    assert _marked(db_uri, target["id"])
+    assert lookups and loop_thread not in lookups
+
+
+async def test_a_runner_attributed_owners_grant_is_read_once(
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """An author the access check showed owns the tree isn't read again; any other author
+    is read fresh, and marks the session."""
+    from collections import Counter
+
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("bob")
+    permissions.grant("bob", target["id"], LEVEL_EDIT)
+    runner = _bind_runner(db_uri, target["id"])
+
+    async def post(created_by: str | None) -> Counter[str]:
+        body = {**_MESSAGE, **({"created_by": created_by} if created_by else {})}
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            posted = await auth_client.post(
+                f"/v1/sessions/{target['id']}/events", json=body, headers={**_ALICE, **runner}
+            )
+        assert posted.status_code < 300, posted.text
+        return Counter(
+            "grant by key"
+            if statement.startswith("SELECT session_permissions.workspace_id AS")
+            else "other"
+            for statement in statements
+            if not is_write_statement(statement) and not statement.startswith("PRAGMA")
+        )
+
+    # Warm the per-process caches with the owner's own posts first.
+    await post(None)
+    plain = await post(None)
+    by_owner = await post("alice")
+    assert by_owner["grant by key"] == plain["grant by key"], (plain, by_owner)
+    assert not _marked(db_uri, target["id"])
+    await post("bob")
+    assert _marked(db_uri, target["id"])
+
+
+async def test_a_runner_attributed_commenter_with_project_edit_marks_the_session(
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """An author whose project lets them edit passes the author check, but their Comment
+    grant on the root ranks below Owner, though its raw level is higher, so their message
+    marks the session."""
+    from omnigent.server.permissions import project_session_access_scope
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("carol")
+    permissions.grant("carol", target["id"], LEVEL_COMMENT)
+    runner = _bind_runner(db_uri, target["id"])
+
+    class ProjectEditors:
+        """A project giving carol edit access to its sessions."""
+
+        def session_levels(self, user_id: str | None, sessions: Any) -> dict[str, int]:
+            return {session.id: LEVEL_EDIT for session in sessions} if user_id == "carol" else {}
+
+        def shares_input(self, user_id: str, session: Any) -> bool:
+            del user_id, session
+            return True
+
+    with project_session_access_scope(ProjectEditors()):
+        posted = await auth_client.post(
+            f"/v1/sessions/{target['id']}/events",
+            json={**_MESSAGE, "created_by": "carol"},
+            headers={**_ALICE, **runner},
+        )
+
+    assert posted.status_code < 300, posted.text
+    # The author check passed: the message is credited to the author.
+    items = SqlAlchemyConversationStore(db_uri).list_items(target["id"]).data
+    assert [item.created_by for item in items if item.id == posted.json()["item_id"]] == ["carol"]
+    assert _marked(db_uri, target["id"])
 
 
 @pytest.mark.parametrize("chrome_browser", [True, False])
@@ -817,6 +1032,58 @@ async def test_a_write_to_an_untracked_session_reads_its_row_once_and_marks_noth
     assert not any(is_write_statement(statement) for statement in first), first
     assert await write() == []
     assert not _marked(db_uri, target["id"])
+
+
+@pytest.mark.parametrize("granted", [True, False])
+async def test_only_a_write_its_route_authorizes_is_marked(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+    granted: bool,
+) -> None:
+    """The mark follows the route's own authorization: a write it refuses, say from a
+    reader, never takes Mac Chrome away."""
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("reader")
+    permissions.grant("reader", target["id"], LEVEL_READ)
+    middleware = _foreign_write_middleware(db_uri, _route_granting_edit(granted))
+
+    await middleware(
+        _session_write_scope(auth_app, f"/v1/sessions/{target['id']}/events", "reader"),
+        None,
+        None,
+    )
+
+    assert _marked(db_uri, target["id"]) is granted
+
+
+async def test_a_commenter_is_not_cached_as_the_owner(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """A Comment grant on the root ranks below Owner, though its raw level is higher, so a
+    commenter's write the route authorizes at comment level marks the session."""
+    from omnigent.server.permissions import report_authorized
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("carol")
+    permissions.grant("carol", target["id"], LEVEL_COMMENT)
+
+    async def comment_route(scope: Any, _receive: Any, _send: Any) -> None:
+        report_authorized("carol", target["id"], LEVEL_COMMENT)
+
+    middleware = _foreign_write_middleware(db_uri, comment_route)
+    await middleware(
+        _session_write_scope(auth_app, f"/v1/sessions/{target['id']}/comments", "carol"),
+        None,
+        None,
+    )
+
+    assert (target["id"], "carol") not in middleware._owners
+    assert _marked(db_uri, target["id"])
 
 
 async def test_the_owner_cache_is_kept_per_workspace(

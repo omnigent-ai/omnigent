@@ -57,13 +57,18 @@ import os
 import re
 import time
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
 
-from omnigent.harnesses.qwen_native.bridge import events_file_path
+from omnigent.harnesses.qwen_native.bridge import (
+    clear_turn_interrupted,
+    events_file_path,
+    take_turn_interrupted,
+)
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
+from omnigent.native._native_post_delivery import post_external_session_status
 
 _logger = logging.getLogger(__name__)
 
@@ -79,6 +84,22 @@ _SUPERVISOR_HEALTHY_UPTIME_S = 60.0
 
 _STATE_FILE = "qwen_forwarder.json"
 
+# Background shells (Qwen Code v0.16+ start markers, v0.18+ finish notifications).
+#: Shells tracked by id; starts past this are counted without an id.
+_MAX_RUNNING_SHELLS = 32
+#: Bound on shells counted without an id, so a runaway session can't grow the state.
+_MAX_UNTRACKED_SHELLS = 1000
+#: Recent tool_use id → name pairs kept to tell a shell start from other tools.
+_MAX_TOOL_USE_NAMES = 64
+_SHELL_TOOL_NAME = "run_shell_command"
+#: e.g. ``Background shell bg_1a2b3c4d started (pid 123).``
+_BACKGROUND_START_RE = re.compile(r"^(?:Background shell|Promoted to background:)\s+(bg_[\w-]+)")
+_TASK_NOTIFICATION_RE = re.compile(r"<task-notification>(.*?)</task-notification>", re.DOTALL)
+_TASK_ID_RE = re.compile(r"<task-id>\s*(bg_[\w-]+)\s*</task-id>")
+_TASK_KIND_RE = re.compile(r"<kind>\s*(\w+)\s*</kind>")
+_TASK_STATUS_RE = re.compile(r"<status>\s*(\w+)\s*</status>")
+_FINISHED_SHELL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
 # Dedup window: the number of most-recently-posted event uuids persisted so a
 # truncation/relaunch re-read (offset rewinds to 0) doesn't re-post them. The
 # window must keep the *most recent* uuids, so ``seen`` is an insertion-ordered
@@ -86,6 +107,11 @@ _STATE_FILE = "qwen_forwarder.json"
 # hash-ordered, which would make the ``[-_DEDUP_WINDOW:]`` cap keep an arbitrary
 # subset and re-post recent history on a long-session relaunch.
 _DEDUP_WINDOW = 512
+
+#: Qwen writes an unrecovered provider error as assistant text with this prefix
+#: then ends the turn with a normal ``message_stop`` (the TUI ``--json-file``
+#: path has no error ``result``). Matches Qwen Code's ``API_ERROR_PREFIX``.
+_QWEN_API_ERROR_PREFIX = "[API Error: "
 
 
 def _new_seen(uuids: Iterable[str] | None = None) -> dict[str, None]:
@@ -100,6 +126,72 @@ _ATTACHMENT_MARKER_RE = re.compile(ATTACHMENT_MARKER_STRIP_PATTERN)
 
 
 @dataclass
+class _BackgroundShells:
+    """Qwen background shells started and not yet reported finished.
+
+    :param running_ids: ``bg_…`` ids still running, in start order (capped).
+    :param tool_use_names: Recent ``tool_use`` id → tool name, to tell shell starts apart.
+    :param untracked: Shells started past the id cap and not yet seen finishing. A
+        finish for an id not in ``running_ids`` retires one of them, so the count never
+        reads zero while one of those shells might still run.
+    """
+
+    running_ids: list[str] = field(default_factory=list)
+    tool_use_names: dict[str, str] = field(default_factory=dict)
+    untracked: int = 0
+
+    def count(self) -> int:
+        """Return how many background shells may still be running."""
+        return len(self.running_ids) + self.untracked
+
+    def copy(self) -> _BackgroundShells:
+        """Return an independent copy, so an undelivered read never mutates committed state."""
+        return _BackgroundShells(list(self.running_ids), dict(self.tool_use_names), self.untracked)
+
+    def clear(self) -> None:
+        """Forget every shell, e.g. when the event file was truncated."""
+        self.running_ids.clear()
+        self.tool_use_names.clear()
+        self.untracked = 0
+
+    def to_json(self) -> dict[str, object]:
+        """Return the JSON form persisted in the state file."""
+        return {
+            "running_ids": self.running_ids,
+            "tool_use_names": self.tool_use_names,
+            "untracked": self.untracked,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> _BackgroundShells:
+        """Load a persisted tally, dropping malformed entries rather than failing."""
+        if not isinstance(value, dict):
+            return cls()
+        ids = value.get("running_ids")
+        names = value.get("tool_use_names")
+        running = (
+            [shell_id for shell_id in ids if isinstance(shell_id, str)]
+            if isinstance(ids, list)
+            else []
+        )
+        tools = (
+            {key: name for key, name in names.items() if isinstance(name, str)}
+            if isinstance(names, dict)
+            else {}
+        )
+        untracked = value.get("untracked")
+        overflow = max(len(running) - _MAX_RUNNING_SHELLS, 0)
+        return cls(
+            running_ids=running[:_MAX_RUNNING_SHELLS],
+            tool_use_names=dict(list(tools.items())[-_MAX_TOOL_USE_NAMES:]),
+            untracked=min(
+                (untracked if isinstance(untracked, int) and untracked > 0 else 0) + overflow,
+                _MAX_UNTRACKED_SHELLS,
+            ),
+        )
+
+
+@dataclass
 class _ForwardState:
     """Durable forwarder cursor, persisted to ``bridge_dir/qwen_forwarder.json``.
 
@@ -109,6 +201,10 @@ class _ForwardState:
         which we detect as ``size < offset`` and reset to 0.
     :param seen_uuids: Recently posted event uuids, for idempotent dedup across a
         truncation/restart. Bounded to the most recent entries.
+    :param turn_end_interrupted: Per turn-end uuid not yet delivered, whether a Stop
+        interrupted it. Decided once, so a retry can't take a later turn's Stop.
+    :param background_shells: Running background-shell tally, committed with the cursor.
+    :param background_reported_count: Background count last sent on an idle edge.
     """
 
     offset: int = 0
@@ -117,6 +213,9 @@ class _ForwardState:
     # ``None`` means no assistant message is awaiting its ``message_stop``;
     # ``""`` represents qwen's JSON null/missing terminal stop reason.
     last_assistant_stop_reason: str | None = None
+    turn_end_interrupted: dict[str, bool] = field(default_factory=dict)
+    background_shells: _BackgroundShells = field(default_factory=_BackgroundShells)
+    background_reported_count: int = 0
 
 
 def _read_state(bridge_dir: Path) -> _ForwardState:
@@ -126,8 +225,12 @@ def _read_state(bridge_dir: Path) -> _ForwardState:
         data = json.loads(raw)
     except (OSError, ValueError):
         return _ForwardState(offset=0, seen_uuids=[])
+    if not isinstance(data, dict):
+        return _ForwardState(offset=0, seen_uuids=[])
     offset = data.get("offset")
     seen = data.get("seen_uuids")
+    interrupted = data.get("turn_end_interrupted")
+    reported = data.get("background_reported_count")
     return _ForwardState(
         offset=offset if isinstance(offset, int) and offset >= 0 else 0,
         seen_uuids=[u for u in seen if isinstance(u, str)] if isinstance(seen, list) else [],
@@ -141,6 +244,17 @@ def _read_state(bridge_dir: Path) -> _ForwardState:
             if isinstance(data.get("last_assistant_stop_reason"), str)
             else None
         ),
+        turn_end_interrupted=(
+            {
+                uuid: flag
+                for uuid, flag in interrupted.items()
+                if isinstance(uuid, str) and isinstance(flag, bool)
+            }
+            if isinstance(interrupted, dict)
+            else {}
+        ),
+        background_shells=_BackgroundShells.from_json(data.get("background_shells")),
+        background_reported_count=(reported if isinstance(reported, int) and reported >= 0 else 0),
     )
 
 
@@ -160,6 +274,9 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
                     "seen_uuids": seen,
                     "last_assistant_text": state.last_assistant_text,
                     "last_assistant_stop_reason": state.last_assistant_stop_reason,
+                    "turn_end_interrupted": state.turn_end_interrupted,
+                    "background_shells": state.background_shells.to_json(),
+                    "background_reported_count": state.background_reported_count,
                 }
             ),
             encoding="utf-8",
@@ -172,9 +289,21 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
 
 
 def clear_qwen_bridge_state(bridge_dir: Path) -> None:
-    """Remove the persisted forward cursor so a re-created terminal starts clean."""
-    with contextlib.suppress(OSError):
-        (bridge_dir / _STATE_FILE).unlink()
+    """Remove the persisted forward cursor so a re-created terminal starts clean.
+
+    A background count the server still shows survives the reset as an owed zero, so
+    the new terminal's first idle edge clears it rather than omitting the field.
+    """
+    owed = _read_state(bridge_dir).background_reported_count
+    if owed > 0:
+        # Replaced atomically, so no crash window can lose the owed zero.
+        _write_state(
+            bridge_dir, _ForwardState(offset=0, seen_uuids=[], background_reported_count=owed)
+        )
+    else:
+        with contextlib.suppress(OSError):
+            (bridge_dir / _STATE_FILE).unlink()
+    clear_turn_interrupted(bridge_dir)
 
 
 @dataclass
@@ -189,12 +318,18 @@ class _MirrorItem:
 
 @dataclass
 class _TerminalStatus:
-    """One authoritative qwen turn-completion record."""
+    """One authoritative qwen turn-completion record.
+
+    :param offset: Byte offset in the events file where this record starts.
+    :param running_background_count: Background shells running when this record was read.
+    """
 
     uuid: str
     status: str
     output: str | None
     response_id: str
+    offset: int = 0
+    running_background_count: int = 0
 
 
 def _text_from_content(content: object) -> str:
@@ -296,10 +431,12 @@ def _event_to_terminal(
             or last_assistant_stop_reason == "tool_use"
         ):
             return None
-        # message_stop carries no error channel: a v0.21 turn that dies is
-        # surfaced by the runner's terminal-exit watcher, not this edge.
-        failed = False
         output = last_assistant_text or None
+        # message_stop carries no error channel. A turn that ends on Qwen's
+        # ``[API Error: ...]`` text has failed even though the stream looks
+        # clean; other dying turns are surfaced by the runner's terminal-exit
+        # watcher, not this edge.
+        failed = output is not None and output.startswith(_QWEN_API_ERROR_PREFIX)
     else:
         return None
     uuid = event.get("uuid")
@@ -313,6 +450,82 @@ def _event_to_terminal(
     )
 
 
+def _remember_tool_use(shells: _BackgroundShells, block: dict[str, object]) -> None:
+    """Record a ``tool_use`` id → name pair, evicting the oldest past the cap."""
+    tool_id = block.get("id")
+    name = block.get("name")
+    if not (isinstance(tool_id, str) and isinstance(name, str)):
+        return
+    shells.tool_use_names[tool_id] = name
+    while len(shells.tool_use_names) > _MAX_TOOL_USE_NAMES:
+        del shells.tool_use_names[next(iter(shells.tool_use_names))]
+
+
+def _count_background_start(shells: _BackgroundShells, block: dict[str, object]) -> None:
+    """Track a ``run_shell_command`` tool_result that Qwen says started a background shell."""
+    tool_use_id = block.get("tool_use_id")
+    content = block.get("content")
+    if not (isinstance(tool_use_id, str) and isinstance(content, str)) or "bg_" not in content:
+        return
+    if shells.tool_use_names.get(tool_use_id) != _SHELL_TOOL_NAME:
+        return
+    match = _BACKGROUND_START_RE.match(content)
+    if match is None:
+        return
+    shell_id = match.group(1)
+    if shell_id in shells.running_ids:
+        return
+    if len(shells.running_ids) < _MAX_RUNNING_SHELLS:
+        shells.running_ids.append(shell_id)
+    else:
+        shells.untracked = min(shells.untracked + 1, _MAX_UNTRACKED_SHELLS)
+
+
+def _finish_background_shells(shells: _BackgroundShells, text: str) -> None:
+    """Stop tracking each shell that a ``<task-notification>`` in *text* reports finished.
+
+    Qwen joins queued notifications with blank lines, so every block is read. A typed
+    user message that starts with the tag is indistinguishable from an injected one.
+    """
+    if "bg_" not in text or not text.lstrip().startswith("<task-notification>"):
+        return
+    for body in _TASK_NOTIFICATION_RE.findall(text):
+        task_id = _TASK_ID_RE.search(body)
+        kind = _TASK_KIND_RE.search(body)
+        status = _TASK_STATUS_RE.search(body)
+        if task_id is None or kind is None or status is None:
+            continue
+        if kind.group(1) != "shell" or status.group(1) not in _FINISHED_SHELL_STATUSES:
+            continue
+        if task_id.group(1) in shells.running_ids:
+            shells.running_ids.remove(task_id.group(1))
+        elif shells.untracked > 0:
+            shells.untracked -= 1
+
+
+def _track_background_shells(event: dict[str, object], shells: _BackgroundShells) -> None:
+    """Update the background-shell tally from one decoded event. Fails open on odd shapes."""
+    event_type = event.get("type")
+    if event_type not in ("user", "assistant"):
+        return
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if event_type == "assistant" and block_type == "tool_use":
+            _remember_tool_use(shells, block)
+        elif event_type == "user" and block_type == "tool_result":
+            _count_background_start(shells, block)
+        elif event_type == "user" and block_type == "text":
+            text = block.get("text")
+            if isinstance(text, str):
+                _finish_background_shells(shells, text)
+
+
 def _read_new_forward_events(
     events_file: Path,
     offset: int,
@@ -320,8 +533,15 @@ def _read_new_forward_events(
     agent_name: str,
     last_assistant_text: str,
     last_assistant_stop_reason: str | None = None,
+    *,
+    background_shells: _BackgroundShells | None = None,
 ) -> tuple[list[_MirrorItem | _TerminalStatus], int, str, str | None]:
-    """Read mirror items and terminal records in wire order past *offset*."""
+    """Read mirror items and terminal records in wire order past *offset*.
+
+    *background_shells* is updated in place, so pass a copy to leave committed state
+    untouched until the actions are delivered.
+    """
+    shells = background_shells if background_shells is not None else _BackgroundShells()
     try:
         size = events_file.stat().st_size
     except OSError:
@@ -330,6 +550,7 @@ def _read_new_forward_events(
         offset = 0
         last_assistant_text = ""
         last_assistant_stop_reason = None
+        shells.clear()
     if size == offset:
         return [], offset, last_assistant_text, last_assistant_stop_reason
     try:
@@ -345,8 +566,11 @@ def _read_new_forward_events(
     new_offset = offset + len(consumed)
     actions: list[_MirrorItem | _TerminalStatus] = []
     encountered = set(seen)
-    for raw in consumed.split(b"\n"):
-        raw = raw.strip()
+    line_start = offset
+    for line in consumed.split(b"\n"):
+        record_offset = line_start
+        line_start += len(line) + 1
+        raw = line.strip()
         if not raw:
             continue
         try:
@@ -360,16 +584,28 @@ def _read_new_forward_events(
         assistant_stop_reason = _assistant_stop_reason(event)
         if assistant_stop_reason is not None:
             last_assistant_stop_reason = assistant_stop_reason
+        _track_background_shells(event, shells)
         item = _event_to_item(event, agent_name)
-        if item is not None and item.uuid not in encountered:
-            actions.append(item)
-            encountered.add(item.uuid)
+        if item is not None:
+            # A record already delivered (a retry re-reading the batch) still sets the
+            # turn's answer; only its POST is skipped.
+            if item.uuid not in encountered:
+                actions.append(item)
+                encountered.add(item.uuid)
             last_assistant_text = _assistant_text_after_action(last_assistant_text, item)
             continue
+        if item is None and assistant_stop_reason is not None:
+            # A thinking-only or tool-only message has no prose, so this turn's output is
+            # empty; it must not restate an earlier line.
+            last_assistant_text = ""
         terminal = _event_to_terminal(event, last_assistant_text, last_assistant_stop_reason)
-        if terminal is not None and terminal.uuid not in encountered:
-            actions.append(terminal)
-            encountered.add(terminal.uuid)
+        if terminal is not None:
+            if terminal.uuid not in encountered:
+                terminal.offset = record_offset
+                terminal.running_background_count = shells.count()
+                actions.append(terminal)
+                encountered.add(terminal.uuid)
+            # A turn end closes its turn whether or not this read delivers it.
             last_assistant_text = ""
             last_assistant_stop_reason = None
     return actions, new_offset, last_assistant_text, last_assistant_stop_reason
@@ -410,20 +646,52 @@ async def _post_conversation_item(
 
 
 async def _post_external_session_status(
-    client: httpx.AsyncClient, *, session_id: str, terminal: _TerminalStatus
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    terminal: _TerminalStatus,
+    interrupted: bool = False,
+    background_task_count: int | None = None,
 ) -> None:
-    """POST one authoritative qwen terminal edge."""
-    data: dict[str, object] = {
-        "status": terminal.status,
-        "response_id": terminal.response_id,
-    }
-    if terminal.output is not None:
-        data["output"] = terminal.output
-    resp = await client.post(
-        f"/v1/sessions/{session_id}/events",
-        json={"type": "external_session_status", "data": data},
+    """POST one authoritative qwen terminal edge through the shared native helper.
+
+    A turn-end record is a confirmed completion: its idle edge sends its own output
+    (``""`` for a thinking-only turn) so the server doesn't backfill an earlier line.
+    An interrupted turn stays unconfirmed, and failed edges never carry ``turn_completed``.
+    """
+    confirmed = terminal.status == "idle" and not interrupted
+    await post_external_session_status(
+        client,
+        session_id=session_id,
+        status=terminal.status,
+        output=(terminal.output or "") if confirmed else terminal.output,
+        response_id=terminal.response_id,
+        background_task_count=background_task_count,
+        turn_completed=True if confirmed else None,
     )
-    resp.raise_for_status()
+
+
+def _background_count_to_report(running: int, last_reported: int) -> int | None:
+    """Return the background count an idle edge should carry, or ``None`` to omit it.
+
+    Sent while shells run, and once as ``0`` when the last sent count was above zero.
+    A session that never ran a shell never adds the field.
+    """
+    if running > 0 or last_reported > 0:
+        return running
+    return None
+
+
+def _turn_end_was_interrupted(
+    bridge_dir: Path, state: _ForwardState, terminal: _TerminalStatus
+) -> bool:
+    """Decide once whether a Stop interrupted this turn end; retries reuse that decision."""
+    if terminal.uuid not in state.turn_end_interrupted:
+        state.turn_end_interrupted[terminal.uuid] = take_turn_interrupted(
+            bridge_dir, record_offset=terminal.offset
+        )
+        _write_state(bridge_dir, state)
+    return state.turn_end_interrupted[terminal.uuid]
 
 
 async def _deliver_forward_actions(
@@ -440,7 +708,24 @@ async def _deliver_forward_actions(
         if isinstance(action, _MirrorItem):
             await _post_conversation_item(client, session_id=session_id, item=action)
         else:
-            await _post_external_session_status(client, session_id=session_id, terminal=action)
+            interrupted = _turn_end_was_interrupted(bridge_dir, state, action)
+            background_count = (
+                _background_count_to_report(
+                    action.running_background_count, state.background_reported_count
+                )
+                if action.status == "idle"
+                else None
+            )
+            await _post_external_session_status(
+                client,
+                session_id=session_id,
+                terminal=action,
+                interrupted=interrupted,
+                background_task_count=background_count,
+            )
+            if background_count is not None:
+                state.background_reported_count = background_count
+            state.turn_end_interrupted.pop(action.uuid, None)
         seen[action.uuid] = None
         state.seen_uuids = list(seen)
         state.last_assistant_text = _assistant_text_after_action(state.last_assistant_text, action)
@@ -486,32 +771,14 @@ async def forward_qwen_events_to_session(
     async with open_server_client(base_url, headers=headers, auth=auth, timeout=timeout) as client:
         while True:
             try:
-                (
-                    actions,
-                    new_offset,
-                    next_assistant_text,
-                    next_assistant_stop_reason,
-                ) = await asyncio.to_thread(
-                    _read_new_forward_events,
-                    target,
-                    state.offset,
-                    _new_seen(state.seen_uuids),
-                    agent_name,
-                    state.last_assistant_text,
-                    state.last_assistant_stop_reason,
-                )
-                await _deliver_forward_actions(
+                await _forward_new_events(
                     client,
                     session_id=session_id,
                     bridge_dir=bridge_dir,
+                    events_file=target,
+                    agent_name=agent_name,
                     state=state,
-                    actions=actions,
                 )
-                if new_offset != state.offset or actions:
-                    state.offset = new_offset
-                    state.last_assistant_text = next_assistant_text
-                    state.last_assistant_stop_reason = next_assistant_stop_reason
-                    _write_state(bridge_dir, state)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -521,6 +788,51 @@ async def forward_qwen_events_to_session(
                     bridge_dir,
                 )
             await asyncio.sleep(poll_interval_s)
+
+
+async def _forward_new_events(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    bridge_dir: Path,
+    events_file: Path,
+    agent_name: str,
+    state: _ForwardState,
+) -> None:
+    """Read events past the cursor, deliver them, then commit the cursor.
+
+    The background-shell tally is read into a copy and committed with the cursor, so a
+    failed delivery re-reads the same batch from the same committed state.
+    """
+    pending_shells = state.background_shells.copy()
+    (
+        actions,
+        new_offset,
+        next_assistant_text,
+        next_assistant_stop_reason,
+    ) = await asyncio.to_thread(
+        _read_new_forward_events,
+        events_file,
+        state.offset,
+        _new_seen(state.seen_uuids),
+        agent_name,
+        state.last_assistant_text,
+        state.last_assistant_stop_reason,
+        background_shells=pending_shells,
+    )
+    await _deliver_forward_actions(
+        client,
+        session_id=session_id,
+        bridge_dir=bridge_dir,
+        state=state,
+        actions=actions,
+    )
+    if new_offset != state.offset or actions:
+        state.offset = new_offset
+        state.last_assistant_text = next_assistant_text
+        state.last_assistant_stop_reason = next_assistant_stop_reason
+        state.background_shells = pending_shells
+        _write_state(bridge_dir, state)
 
 
 def _supervisor_monotonic() -> float:

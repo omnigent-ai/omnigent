@@ -60,8 +60,15 @@ afterEach(() => {
 
 describe("workspace tab storage", () => {
   it("restores what it saved", () => {
-    expect(saveWorkspaceTabsSession("s1", state)).toBe("saved");
-    expect(readWorkspaceTabsSession("s1")).toEqual({ status: "saved", state });
+    const saved: WorkspaceTabsSessionState = {
+      ...state,
+      tabs: [
+        ...state.tabs,
+        { id: "b", place: { kind: "chrome" }, binding: { kind: "chrome" }, openedBy: "user" },
+      ],
+    };
+    expect(saveWorkspaceTabsSession("s1", saved)).toBe("saved");
+    expect(readWorkspaceTabsSession("s1")).toEqual({ status: "saved", state: saved });
     expect(readWorkspaceTabsSession("s2")).toEqual({ status: "missing" });
   });
 
@@ -275,7 +282,7 @@ describe("workspace tab storage", () => {
     expect(read.state.timeline[read.state.cursor]?.tabId).toBe("f");
   });
 
-  it("drops a space tab that isn't bound to its own space", () => {
+  it("drops a space or Chrome browser tab that isn't bound to its own, and unpins Chrome", () => {
     const saved = (tab: Record<string, unknown>) =>
       window.localStorage.setItem(
         WORKSPACE_TABS_STORAGE_KEY,
@@ -308,6 +315,14 @@ describe("workspace tab storage", () => {
     expect(tabIds()).toEqual(["f"]);
     saved({ id: "x", place: { kind: "files" }, binding: { kind: "space" }, openedBy: "user" });
     expect(tabIds()).toEqual(["f"]);
+    saved({ id: "x", place: { kind: "chrome" }, openedBy: "user" });
+    expect(tabIds()).toEqual(["f"]);
+    saved({ id: "x", place: { kind: "files" }, binding: { kind: "chrome" }, openedBy: "user" });
+    expect(tabIds()).toEqual(["f"]);
+    const chrome = { id: "x", place: { kind: "chrome" }, binding: { kind: "chrome" } };
+    saved({ ...chrome, pinned: true, openedBy: "user" });
+    const read = readWorkspaceTabsSession("s1");
+    expect(read.status === "saved" && read.state.tabs[1]).toEqual({ ...chrome, openedBy: "user" });
   });
 
   it("keeps the most recently saved sessions", () => {

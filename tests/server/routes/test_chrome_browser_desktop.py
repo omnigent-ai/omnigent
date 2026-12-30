@@ -46,8 +46,12 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_browser_action_bridge import _drain_until_action_request
+from tests.server.integration.test_browser_action_bridge import (
+    _keep_action_claimable as _keep_action_claimable,
+)
 
-pytestmark = pytest.mark.asyncio
+# No test here is about the claim deadline, so a slow runner must not reach it.
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("_keep_action_claimable")]
 
 _OWNER = {"X-Forwarded-Email": "owner@example.com"}
 _EDITOR = {"X-Forwarded-Email": "editor@example.com"}
@@ -59,6 +63,8 @@ _OTHER_RUNNER_TOKEN = "other-session-runner-token"
 _RUNNER = {**_OWNER, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}
 # Mac Chrome needs only chrome_browser, not the host Chrome agent tools.
 _ALL_ON = (Feature.CHROME_BROWSER,)
+# Half the extended head start: a claim that waits it out is late, one after a runner pause is not.
+_WELL_BEFORE_HEAD_START_ENDS_S = 30.0
 _MAC_CHROME = {"executor": "mac_chrome", "device_id": "device-1"}
 
 
@@ -255,6 +261,142 @@ async def test_the_binding_route_reads_its_session_once(
 
     assert response.status_code == 200, response.text
     assert reads == 1
+
+
+@pytest.mark.parametrize("viewer", ["owner", "reader", "public-link"])
+async def test_no_rest_view_shows_the_chrome_browsers_labels(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    session_id: str,
+    viewer: str,
+) -> None:
+    """The owner's desktop and the provenance marks are server-owned: not in a session's
+    view, a session list or a child's summary, for anyone; the owner reads the binding
+    through its own route."""
+    from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
+
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(_EDITOR["X-Forwarded-Email"])
+    permissions.grant(_EDITOR["X-Forwarded-Email"], session_id, LEVEL_READ)
+    permissions.grant(RESERVED_USER_PUBLIC, session_id, LEVEL_READ)
+    await _bind(auth_client, session_id, "device-secret")
+    agent = await create_test_agent(auth_client, "kid", user=_OWNER["X-Forwarded-Email"])
+    child = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "parent_session_id": session_id, "title": "w:kid"},
+        headers=_OWNER,
+    )
+    assert child.status_code == 201, child.text
+    store = SqlAlchemyConversationStore(db_uri)
+    for session in (session_id, child.json()["id"]):
+        store.set_labels(
+            session,
+            {
+                CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: "device-secret#1",
+                FOREIGN_INPUT_LABEL_KEY: "1",
+            },
+        )
+    headers = {"owner": _OWNER, "reader": _EDITOR, "public-link": _STRANGER}[viewer]
+
+    views = [
+        await auth_client.get(f"/v1/sessions/{session_id}", headers=headers),
+        await auth_client.get("/v1/sessions?limit=50", headers=headers),
+        await auth_client.get(f"/v1/sessions/{session_id}/child_sessions", headers=headers),
+    ]
+
+    for view in views:
+        assert view.status_code == 200, view.text
+        assert "omnigent.chrome_browser." not in view.text
+        assert "device-secret" not in view.text
+    assert "w:kid" in views[2].text
+
+
+@pytest.mark.parametrize(
+    ("change", "route", "accepted"),
+    [
+        # The route's authorization decides, as on main; only the mark now follows it.
+        ("upgraded", "comments", True),
+        ("upgraded", "events", False),
+        ("revoked", "comments", False),
+        ("revoked", "events", True),
+    ],
+)
+async def test_a_write_accepted_from_someone_else_is_marked_whatever_the_replica_cache(
+    auth_client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    route: str,
+    accepted: bool,
+) -> None:
+    """Another replica changes an editor's grant; this replica's short-lived access cache
+    still holds the old one. Whichever the route goes by, a write it accepts is marked and
+    one it refuses isn't."""
+    from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
+    from tests.server.integration.test_sessions_harness_override import _stub_late_runner_bind
+
+    # Another replica: its own store and cache, so its writes don't evict this one's.
+    other_replica = SqlAlchemyPermissionStore(db_uri)
+    editor = _EDITOR["X-Forwarded-Email"]
+    other_replica.ensure_user(editor)
+    other_replica.grant(editor, session_id, LEVEL_READ if change == "upgraded" else LEVEL_EDIT)
+    # Viewing the session caches the editor's standing on this replica.
+    viewed = await auth_client.get(f"/v1/sessions/{session_id}", headers=_EDITOR)
+    assert viewed.status_code == 200, viewed.text
+    if change == "upgraded":
+        other_replica.grant(editor, session_id, LEVEL_EDIT)
+    else:
+        other_replica.revoke(editor, session_id)
+    _stub_late_runner_bind(monkeypatch)
+    if route == "comments":
+        written = await auth_client.post(
+            f"/v1/sessions/{session_id}/comments",
+            json={"path": "a.md", "body": "do X", "start_index": 0, "end_index": 1},
+            headers=_EDITOR,
+        )
+    else:
+        written = await auth_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "do X"}]},
+            },
+            headers=_EDITOR,
+        )
+
+    assert (written.status_code < 300) is accepted, written.text
+    labels = SqlAlchemyConversationStore(db_uri).get_labels(session_id, (FOREIGN_INPUT_LABEL_KEY,))
+    assert (FOREIGN_INPUT_LABEL_KEY in labels) is accepted
+
+
+async def test_a_binding_racing_a_session_delete_answers_404_and_leaves_no_label(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes import chrome_browser_desktop
+
+    is_session_owner = chrome_browser_desktop.is_session_owner
+
+    def then_deleted(*args: Any, **kwargs: Any) -> bool:
+        owner = is_session_owner(*args, **kwargs)
+        # The session is deleted between the owner check and the binding write. This runs
+        # in the route's worker thread, which has no event loop of its own.
+        asyncio.run(SqlAlchemyConversationStore(db_uri).delete_conversation(session_id))
+        return owner
+
+    monkeypatch.setattr(chrome_browser_desktop, "is_session_owner", then_deleted)
+    response = await auth_client.put(
+        _binding_path(session_id), json={"device_id": "device-1"}, headers=_OWNER
+    )
+
+    assert response.status_code == 404, response.text
+    labels = SqlAlchemyConversationStore(db_uri).get_labels(
+        session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)
+    )
+    assert labels == {}
 
 
 async def test_an_ownership_change_after_authorization_still_refuses_the_binding(
@@ -577,6 +719,7 @@ async def test_with_chrome_browser_off_a_stamp_is_ignored_with_no_extra_sql(
 # ── owner-private sessions only ──────────────────────────────────
 
 
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 @pytest.mark.parametrize(
     ("grants", "eligible"),
     [
@@ -616,18 +759,17 @@ async def test_only_a_session_no_one_else_can_add_input_to_offers_mac_chrome(
             started = time.monotonic()
             embedded = await _claim(auth_client, session_id, event["action_id"])
             assert embedded["claimed"] is True
-            assert time.monotonic() - started < 1.0
+            assert time.monotonic() - started < _WELL_BEFORE_HEAD_START_ENDS_S
     finally:
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_sharing_a_session_revokes_its_pending_mac_chrome_action(
     auth_client: httpx.AsyncClient,
     bound_action: tuple[str, dict[str, Any]],
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
     session, event = bound_action
     _share(db_uri, session)
 
@@ -637,7 +779,7 @@ async def test_sharing_a_session_revokes_its_pending_mac_chrome_action(
     started = time.monotonic()
     embedded = await _claim(auth_client, session, event["action_id"], headers=_EDITOR)
     assert embedded["claimed"] is True
-    assert time.monotonic() - started < 1.0
+    assert time.monotonic() - started < _WELL_BEFORE_HEAD_START_ENDS_S
 
 
 async def test_a_side_chat_of_a_shared_session_keeps_the_embedded_browser(
@@ -889,6 +1031,13 @@ def _observe_head_start(action_id: str) -> _ObservedHeadStart:
     return observed
 
 
+@pytest.fixture
+def _extend_bound_device_head_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The action records its deadline when bound_action publishes it.
+    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 60.0)
+
+
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_the_bound_device_wins_over_an_earlier_embedded_claim(
     auth_client: httpx.AsyncClient, bound_action: tuple[str, dict[str, Any]]
 ) -> None:
@@ -903,6 +1052,7 @@ async def test_the_bound_device_wins_over_an_earlier_embedded_claim(
     assert await asyncio.wait_for(embedded, 1.0) == {"claimed": False}
 
 
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_a_non_owner_naming_the_bound_device_keeps_the_head_start(
     auth_client: httpx.AsyncClient, bound_action: tuple[str, dict[str, Any]]
 ) -> None:
@@ -917,25 +1067,36 @@ async def test_a_non_owner_naming_the_bound_device_keeps_the_head_start(
     assert await asyncio.wait_for(embedded, 1.0) == {"claimed": False}
 
 
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_an_embedded_claim_takes_the_action_after_the_head_start(
     auth_client: httpx.AsyncClient,
     session_id: str,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 0.2)
     caplog.set_level(logging.INFO, logger=routes_browser.__name__)
     await _bind(auth_client, session_id, "device-1")
     request_task, event = await _park(auth_client, session_id)
     try:
         assert event is not None
         mac_action = sessions_routes._browser_action_mac_chrome[event["action_id"]]
-        claim = await _claim(auth_client, session_id, event["action_id"])
-        assert claim["claimed"] is True
-        assert asyncio.get_running_loop().time() >= mac_action.head_start_ends_at
-        assert "didn't claim within its head start" in caplog.text
-        late = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
-        assert late == {"claimed": False}
+        head_start = _observe_head_start(event["action_id"])
+        embedded = asyncio.create_task(_claim(auth_client, session_id, event["action_id"]))
+        await asyncio.wait_for(head_start.waiting.wait(), 5)
+        assert not embedded.done()
+        loop = asyncio.get_running_loop()
+        assert loop.time() < mac_action.head_start_ends_at
+        real_loop_time = loop.time
+        clock_offset = mac_action.head_start_ends_at - real_loop_time()
+        # Advance the loop clock once the claim waits, so the real timeout expires.
+        with monkeypatch.context() as clock:
+            clock.setattr(loop, "time", lambda: real_loop_time() + clock_offset)
+            claim = await embedded
+            assert claim["claimed"] is True
+            assert loop.time() >= mac_action.head_start_ends_at
+            assert "didn't claim within its head start" in caplog.text
+            late = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
+            assert late == {"claimed": False}
     finally:
         await _abandon(request_task)
 
@@ -984,12 +1145,11 @@ async def test_only_the_bound_device_can_decline_and_end_the_head_start(
     assert event["action_id"] not in sessions_routes._browser_action_claims
 
 
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_a_declined_action_goes_to_the_embedded_browser_at_once(
     auth_client: httpx.AsyncClient,
     session_id: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
     await _bind(auth_client, session_id, "device-1")
     request_task, event = await _park(auth_client, session_id)
     try:
@@ -1001,34 +1161,35 @@ async def test_a_declined_action_goes_to_the_embedded_browser_at_once(
         assert declined == {"claimed": False, "declined": True}
         embedded = await _claim(auth_client, session_id, event["action_id"])
         assert embedded["claimed"] is True
-        assert time.monotonic() - started < 2.0
+        assert time.monotonic() - started < _WELL_BEFORE_HEAD_START_ENDS_S
     finally:
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_a_refused_bound_device_ends_the_head_start(
     auth_client: httpx.AsyncClient,
     session_id: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 1.5)
     await _bind(auth_client, session_id, "device-1")
     request_task, event = await _park(auth_client, session_id)
     try:
         assert event is not None
+        mac_action = sessions_routes._browser_action_mac_chrome[event["action_id"]]
         head_start = _observe_head_start(event["action_id"])
-        started = time.monotonic()
         embedded = asyncio.create_task(_claim(auth_client, session_id, event["action_id"]))
         await asyncio.wait_for(head_start.waiting.wait(), 5)
+        assert not embedded.done()
         await _bind(auth_client, session_id, None)
         refused = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
         assert refused == {"claimed": False, "refused": "binding_changed"}
         assert (await asyncio.wait_for(embedded, 1.0))["claimed"] is True
-        assert time.monotonic() - started < 1.0
+        assert asyncio.get_running_loop().time() < mac_action.head_start_ends_at
     finally:
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 @pytest.mark.parametrize(
     ("bind", "headers"),
     [
@@ -1040,12 +1201,10 @@ async def test_a_refused_bound_device_ends_the_head_start(
 async def test_other_actions_keep_todays_embedded_claim(
     auth_client: httpx.AsyncClient,
     session_id: str,
-    monkeypatch: pytest.MonkeyPatch,
     bind: bool,
     headers: dict[str, str],
     body: dict[str, Any] | None,
 ) -> None:
-    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
     if bind:
         await _bind(auth_client, session_id, "device-1")
     request_task, event = await _park(auth_client, session_id, headers=headers)
@@ -1054,7 +1213,7 @@ async def test_other_actions_keep_todays_embedded_claim(
         started = time.monotonic()
         claim = await _claim(auth_client, session_id, event["action_id"], body=body)
         assert claim["claimed"] is True
-        assert time.monotonic() - started < 1.0
+        assert time.monotonic() - started < _WELL_BEFORE_HEAD_START_ENDS_S
         loser = await _claim(auth_client, session_id, event["action_id"])
         assert loser == {"claimed": False}
     finally:

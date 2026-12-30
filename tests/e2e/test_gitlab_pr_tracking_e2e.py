@@ -65,7 +65,11 @@ async def test_native_hook_tracks_gitlab_mr_without_observer_io(
     monkeypatch.setenv("PATH", f"{binary}{os.pathsep}{os.environ['PATH']}")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    bridge_dir = bridge.prepare_bridge_dir("gitlab-tracking", workspace=workspace)
+    # A Claude launch names the relay's session in bridge.json; the relay refuses
+    # to record for a session the bridge does not name.
+    bridge_dir = bridge.prepare_bridge_dir(
+        "gitlab-owned", bridge_id="gitlab-tracking", workspace=workspace
+    )
     relay = bridge.start_tool_relay(
         bridge_dir=bridge_dir,
         tools=[],

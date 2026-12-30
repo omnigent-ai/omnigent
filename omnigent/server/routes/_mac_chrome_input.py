@@ -3,16 +3,16 @@
 The desktop's Mac Chrome is signed in as the session's owner, so it serves only sessions
 nobody else can post into. Two rules decide that, and both must hold:
 
-- **Access:** no one but the owner can add input now. That means no editor, manager or
-  public-edit grant, no project share, and no shared side-chat source, using the existing
-  owner-private boundary with a bounded grant read.
+- **Access:** no one but the owner can add input now. That means no commenter, editor,
+  manager or public-edit grant, no project share, and no shared side-chat source, using the
+  existing owner-private boundary with a bounded grant read.
 - **Provenance:** no input from anyone else ever reached the session's tree. Input that
   isn't the owner's own marks the session and its tree's root for good
   (:data:`FOREIGN_INPUT_LABEL_KEY`), since a child's results reach its parents, so Mac
   Chrome is off for the whole tree from then on, while the embedded browser keeps working.
-  That covers any write to the session by someone with edit access who isn't its owner,
-  admins included, of any event type or route (:class:`ForeignSessionWriteMiddleware`); a
-  runner-attributed author who isn't the owner, or a peer message from a session that
+  That covers any write to the session by someone with comment or edit access who isn't its
+  owner, admins included, of any event type or route (:class:`ForeignSessionWriteMiddleware`);
+  a runner-attributed author who isn't the owner, or a peer message from a session that
   isn't itself eligible; writable terminal input from anyone but the owner; a session
   launched by one that isn't; and a child created by one, or by someone else.
 
@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 from collections.abc import Mapping
 from typing import Any, Final, Protocol
 
@@ -43,9 +44,9 @@ from omnigent.chrome_browser_desktop_binding import (
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import OmnigentError
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider, level_satisfies
 from omnigent.server.feature_flags import Feature, FeatureFlags, deployment_gate_enabled
-from omnigent.server.permissions import check_session_access
+from omnigent.server.permissions import authorized_write_hook
 from omnigent.server.routes._auth_helpers import is_session_owner
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores import ConversationStore
@@ -162,10 +163,10 @@ def session_takes_only_owner_input(
     and no session its input comes through (it, its parents, a side chat's source) is
     marked for input from anyone else.
 
-    The access rule is the existing owner-private boundary: no one else holds edit access
-    (a grant, public edit or a project share) to its root, nor to the source of a side chat
-    it belongs to. Grants are read one bounded page at a time, failing closed. The marks
-    are read in the same walk, so they cost no extra query.
+    The access rule is the existing owner-private boundary: no one else holds comment or
+    edit access (a grant, public edit or a project share) to its root, nor to the source of
+    a side chat it belongs to. Grants are read one bounded page at a time, failing closed.
+    The marks are read in the same walk, so they cost no extra query.
 
     :param multi_user: Whether the server has signed-in users (an auth provider).
     :param conversation_cache: Rows this request already read, with the ownership labels
@@ -300,13 +301,28 @@ async def mark_foreign_input(
         when they were read with the mark.
     :param root_labels: The root's labels as the caller read them with the mark, if it did.
     """
+    await asyncio.to_thread(
+        mark_foreign_input_sync,
+        conversation_store,
+        session,
+        reason=reason,
+        root_labels=root_labels,
+    )
+
+
+def mark_foreign_input_sync(
+    conversation_store: ConversationStore,
+    session: Conversation,
+    *,
+    reason: str,
+    root_labels: Mapping[str, str] | None = None,
+) -> None:
+    """Blocking :func:`mark_foreign_input`, for a caller already off the event loop."""
     targets: list[str] = []
     root = session.root_conversation_id
     if root != session.id:
         if root_labels is None:
-            root_labels = await asyncio.to_thread(
-                conversation_store.get_labels, root, (FOREIGN_INPUT_LABEL_KEY,)
-            )
+            root_labels = conversation_store.get_labels(root, (FOREIGN_INPUT_LABEL_KEY,))
         if not foreign_input_marked(root_labels):
             targets.append(root)
     # The root first: a marked session then always has a marked root, so a later write
@@ -314,9 +330,7 @@ async def mark_foreign_input(
     if not foreign_input_marked(session.labels):
         targets.append(session.id)
     for target in targets:
-        await asyncio.to_thread(
-            conversation_store.set_labels, target, {FOREIGN_INPUT_LABEL_KEY: "1"}
-        )
+        conversation_store.set_labels(target, {FOREIGN_INPUT_LABEL_KEY: "1"})
     if targets:
         _logger.info(
             "Session %s took input from %s; Mac Chrome is off for its tree", session.id, reason
@@ -353,11 +367,14 @@ class ForeignSessionWriteMiddleware:
     Mark a session when someone other than its owner writes to it.
 
     The one choke point for every session write route (events of any type and role,
-    approvals, comments, uploads, settings, and so on): a caller with edit access who
-    isn't the root owner, admins included, marks the session before the route runs, so
-    its runner can't act on that input first. Callers without edit access, who the route
-    will refuse, mark nothing. The owner's own writes, the runner's event posts among
-    them, cost a cached comparison and no query. It runs whatever ``chrome_browser`` reads
+    approvals, comments, uploads, settings, and so on). For a caller who isn't the root
+    owner it arms :func:`~omnigent.server.permissions.authorized_write_hook` around the
+    route: when the route's own authorization lets them act on the session at comment
+    level or above, admins included, the session is marked right then, before the route stores
+    the input, so its runner can't act on it first. The decision is the route's, from the
+    same read, so a write it accepts is always marked and one it refuses never is: a reader
+    can't take Mac Chrome away by trying. The owner's own writes, the runner's event posts
+    among them, cost a cached comparison and no query. It runs whatever ``chrome_browser`` reads
     for the caller, since the target tree's stamp decides; a session in an untracked tree
     costs one read of its row (and its root's stamp) per replica, then none.
     """
@@ -389,6 +406,7 @@ class ForeignSessionWriteMiddleware:
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        pending: _PendingForeignWrite | None = None
         if (
             scope["type"] == "http"
             and scope["method"] in _SESSION_WRITE_METHODS
@@ -400,34 +418,44 @@ class ForeignSessionWriteMiddleware:
             # Collection routes such as ``/v1/sessions/orchestrated`` name no session.
             session_id = parse_uuid(match["session_id"])
             if session_id is not None:
-                await self._mark_if_foreign(Request(scope), session_id)
-        await self._app(scope, receive, send)
+                pending = await self._non_owner_write(Request(scope), session_id)
+        if pending is None:
+            await self._app(scope, receive, send)
+            return
+        with authorized_write_hook(pending.authorized):
+            await self._app(scope, receive, send)
+        if pending.marked:
+            self._marked[pending.session.id] = True
 
-    async def _mark_if_foreign(self, request: Request, session_id: str) -> None:
+    async def _non_owner_write(
+        self, request: Request, session_id: str
+    ) -> _PendingForeignWrite | None:
+        """The write to mark if its route authorizes it, or ``None`` when no route
+        decision could call for a mark."""
         assert self._auth_provider is not None and self._permissions is not None
         try:
             user_id = self._auth_provider.get_user_id(request)
         except Exception:  # noqa: BLE001 -- the route answers a failed sign-in itself
-            return
+            return None
         if user_id is None or user_id == RESERVED_USER_LOCAL:
-            return
+            return None
         if (
             (session_id, user_id) in self._owners
             or session_id in self._marked
             or session_id in self._untracked
         ):
-            return
+            return None
         session = await asyncio.to_thread(
             self._conversations.get_conversation,
             session_id,
             label_keys=PROVENANCE_LABEL_KEYS,
         )
         if session is None:
-            return
+            return None
         # Marking writes the root before the session, so nothing is left to mark.
         if foreign_input_marked(session.labels):
             self._marked[session_id] = True
-            return
+            return None
         root_id = session.root_conversation_id
         root_labels = (
             session.labels
@@ -438,30 +466,51 @@ class ForeignSessionWriteMiddleware:
         )
         if not root_labels or PROVENANCE_TRACKED_LABEL_KEY not in root_labels:
             self._untracked[session_id] = True
-            return
-        # The caller's own grant on the root, by primary key: an owner's writes, the
-        # runner's event posts among them, are theirs.
-        grant = await asyncio.to_thread(
-            self._permissions.get, user_id, session.root_conversation_id
-        )
-        if grant is not None and grant.level >= LEVEL_OWNER:
+            return None
+        # The caller's own grant on the root, by primary key and uncached: an owner's
+        # writes, the runner's event posts among them, are theirs, and ownership doesn't
+        # change, so it's remembered.
+        grant = await asyncio.to_thread(self._permissions.get, user_id, root_id)
+        if grant is not None and level_satisfies(grant.level, LEVEL_OWNER):
             self._owners[(session_id, user_id)] = True
+            return None
+        return _PendingForeignWrite(self._conversations, session, user_id, root_labels=root_labels)
+
+
+class _PendingForeignWrite:
+    """A write by someone other than the owner, marked if its route authorizes it."""
+
+    def __init__(
+        self,
+        conversation_store: ConversationStore,
+        session: Conversation,
+        user_id: str,
+        *,
+        root_labels: Mapping[str, str],
+    ) -> None:
+        self._conversations = conversation_store
+        self.session = session
+        self._user_id = user_id
+        self._root_labels = root_labels
+        self._lock = threading.Lock()
+        self.marked = False
+
+    def authorized(self, user_id: str | None, conversation_id: str, level: int) -> None:
+        """Mark the session when the route lets this caller act on it at comment level or above.
+
+        Called from the route's authorization, usually in its worker thread, before the
+        route stores anything.
+        """
+        del level
+        if user_id != self._user_id or parse_uuid(conversation_id) != self.session.id:
             return
-        # An edit grant settles it; anything else (admin, public edit, a project share)
-        # takes the full check.
-        if (grant is not None and grant.level >= LEVEL_EDIT) or await asyncio.to_thread(
-            check_session_access,
-            user_id,
-            session_id,
-            LEVEL_EDIT,
-            self._permissions,
-            self._conversations,
-            session,
-        ):
-            await mark_foreign_input(
+        with self._lock:
+            if self.marked:
+                return
+            mark_foreign_input_sync(
                 self._conversations,
-                session,
+                self.session,
                 reason=f"a write by {user_id}",
-                root_labels=root_labels,
+                root_labels=self._root_labels,
             )
-            self._marked[session_id] = True
+            self.marked = True

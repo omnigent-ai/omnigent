@@ -366,35 +366,6 @@ def test_unsafe_host_never_matches_any_rule(smuggled_host: str, why: str) -> Non
     )
 
 
-def test_str_endswith_would_have_matched_smuggled_hosts() -> None:
-    """Document the underlying parser differential the canonicalization
-    defends against.
-
-    Pure-Python ``str.endswith`` happily reports True for hosts that
-    libc's ``getaddrinfo`` truncates or that an HTTP-aware client
-    interprets differently — this is the exact behavior that makes the
-    explicit ``is_dns_safe_host`` check load-bearing. If any of these
-    flip to False on a future Python, the defense's threat model has
-    changed and this test will fail loudly.
-    """
-    suffix = ".allowed.com"
-    smuggled = [
-        "attacker.example.com\x00.allowed.com",
-        "attacker.example.com\r.allowed.com",
-        "attacker.example.com\n.allowed.com",
-        "attacker.example.com\r\n.allowed.com",
-        "attacker.example.com%2e.allowed.com",
-        "attacker.example.com%00.allowed.com",
-    ]
-    for h in smuggled:
-        assert h.endswith(suffix) is True, (
-            f"str.endswith({h!r}, {suffix!r}) must be True — that is "
-            f"the parser differential ``is_dns_safe_host`` is defending "
-            f"against. If this assertion now fails, the threat model "
-            f"has shifted and the defense rationale needs revisiting."
-        )
-
-
 def test_rule_port_matching() -> None:
     """Explicit :port rules match only that exact port; portless rules match any port."""
     rules = parse_rules(

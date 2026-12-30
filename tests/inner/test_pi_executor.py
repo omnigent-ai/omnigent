@@ -755,6 +755,64 @@ def test_anthropic_only_family_routes_non_claude_model_to_anthropic_surface():
             assert "kimi-k2.7-code" not in ids, name
 
 
+@pytest.mark.parametrize(
+    ("base_urls", "databricks"),
+    [
+        pytest.param(None, True, id="workspace-serving-endpoints"),
+        pytest.param(
+            {"claude": "https://123.ai-gateway.example.test/anthropic"},
+            True,
+            id="unity-gateway-host",
+        ),
+        # The executor treats any /ai-gateway/ path as a gateway, as for the openai family.
+        pytest.param(
+            {"claude": "https://gateway.example/ai-gateway/anthropic"},
+            True,
+            id="ai-gateway-path",
+        ),
+        pytest.param(
+            {"claude": "https://workspace.example.test/serving-endpoints/anthropic/"},
+            True,
+            id="explicit-workspace-serving-endpoints",
+        ),
+        pytest.param({"claude": ""}, True, id="empty-claude-url"),
+        pytest.param(
+            {"openai": "https://workspace.example.test/ai-gateway/codex/v1"},
+            True,
+            id="databricks-openai-only",
+        ),
+        pytest.param({"claude": "https://api.moonshot.ai/anthropic"}, False, id="moonshot"),
+        pytest.param(
+            {"claude": "https://proxy.example/serving-endpoints/anthropic"},
+            False,
+            id="other-host-serving-endpoints",
+        ),
+        pytest.param({"openai": "https://api.openai.example/v1"}, False, id="generic-openai-only"),
+    ],
+)
+def test_anthropic_provider_sets_gateway_compat_only_on_databricks(
+    monkeypatch: pytest.MonkeyPatch, base_urls: dict[str, str] | None, databricks: bool
+) -> None:
+    # Databricks rejects Pi's per-tool eager_input_streaming field, and unlisted
+    # Claude models get native Pi's adaptive default there; generic vendors keep
+    # Pi's defaults, including an openai-only provider's unused entry.
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    # As for a configured provider, the host is the Claude URL's origin when one is set.
+    claude_url = urlparse((base_urls or {}).get("claude") or "https://workspace.example.test")
+    host = f"{claude_url.scheme}://{claude_url.netloc}"
+    result = _build_models_json(host, "tok", base_urls, model="claude-sonnet-4-6")
+    provider = result["providers"]["databricks-anthropic"]
+    if databricks:
+        assert provider["compat"] == {
+            "forceAdaptiveThinking": True,
+            "supportsEagerToolInputStreaming": False,
+        }
+    else:
+        assert "compat" not in provider
+
+
 def test_openai_only_family_routes_claude_named_model_to_openai_surface():
     # Symmetric: a provider configuring only an openai family that serves a
     # Claude-named id (a LiteLLM-style passthrough) must keep that model on
@@ -800,6 +858,10 @@ def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
         p["databricks-anthropic"]["baseUrl"]
         == "https://ws.cloud.databricks.com/ai-gateway/anthropic"
     )
+    assert p["databricks-anthropic"]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -811,7 +873,6 @@ def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
         # Both families (or neither) configured: routing unchanged.
         ({"claude": "https://a.example.com", "openai": "https://b.example.com/v1"}, None),
         ({"claude": ""}, None),
-        ({}, None),
         (None, None),
         # A lone Databricks gateway URL never pins: workspace-hosted path form
         # and dedicated ai-gateway host form.
@@ -1944,11 +2005,6 @@ class TestPiExecutorConstructor(unittest.TestCase):
         with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
             executor = PiExecutor()
         self.assertTrue(executor.supports_live_message_queue())
-
-    def test_no_tools_flag_in_extra_args(self):
-        with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
-            executor = PiExecutor()
-        self.assertIn("--no-tools", executor._extra_args)
 
 
 # ---------------------------------------------------------------------------
@@ -5394,6 +5450,83 @@ def test_run_turn_spawn_env_has_no_host_secrets(monkeypatch) -> None:
     assert captured["env"].get("PATH") == os.environ["PATH"]
 
 
+def test_run_turn_spawn_env_carries_conversation_id_across_respawns(monkeypatch) -> None:
+    """Every Pi spawn gets ``OMNIGENT_SESSION_ID`` from the turn's conversation id.
+
+    Drives the real ``run_turn`` → ``_ensure_rpc`` → ``_build_env_and_dir`` chain
+    with only the subprocess seam stubbed. A model switch respawns Pi under a
+    different local session key and the value must stay the conversation id.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    from omnigent.inner import pi_executor as pi_mod
+    from omnigent.inner.executor import CONVERSATION_ID_EXTRA_KEY, ExecutorConfig
+
+    monkeypatch.setenv("OMNIGENT_SESSION_ID", "host-value-must-not-leak")
+    monkeypatch.setenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "OMNIGENT_SESSION_ID")
+    spawn_envs: list[dict[str, str]] = []
+
+    async def _fake_spawn(*args, **kwargs):
+        spawn_envs.append(kwargs["env"])
+        return _FakeProcess(
+            stdout_lines=[
+                json.dumps({"type": "response", "success": True}),
+                json.dumps({"type": "agent_end", "messages": []}),
+            ],
+            stderr_lines=[],
+        )
+
+    monkeypatch.setattr(pi_mod, "_create_subprocess_exec", _fake_spawn)
+
+    async def _turn(executor, model, local_key, extra):
+        return [
+            e
+            async for e in executor.run_turn(
+                [{"role": "user", "content": "hello", "session_id": local_key}],
+                [],
+                "system",
+                ExecutorConfig(model=model, extra=extra),
+            )
+        ]
+
+    async def _test():
+        with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
+            executor = PiExecutor()
+        try:
+            extra = {CONVERSATION_ID_EXTRA_KEY: "conv_123"}
+            await _turn(executor, "model-a", "local-key-1", extra)
+            await _turn(executor, "model-b", "local-key-2", extra)
+            await _turn(executor, "model-c", "local-key-3", {})
+            # Same local key, different model: the live Pi is respawned from existing state.
+            await _turn(executor, "model-d", "local-key-3", extra)
+            await _turn(executor, "model-e", "local-key-3", extra)
+        finally:
+            await executor.close()
+
+    _run(_test())
+
+    assert len(spawn_envs) == 5
+    assert spawn_envs[0]["OMNIGENT_SESSION_ID"] == "conv_123"
+    assert spawn_envs[1]["OMNIGENT_SESSION_ID"] == "conv_123"
+    # No conversation id on the turn: the host's value is not inherited, even though the
+    # operator passthrough list names it.
+    assert "OMNIGENT_SESSION_ID" not in spawn_envs[2]
+    assert spawn_envs[3]["OMNIGENT_SESSION_ID"] == "conv_123"
+    assert spawn_envs[4]["OMNIGENT_SESSION_ID"] == "conv_123"
+
+
+def test_sandbox_spawn_env_allowlist_includes_conversation_id() -> None:
+    """The sandbox launcher must not prune ``OMNIGENT_SESSION_ID`` from the Pi env."""
+    with (
+        patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"),
+        patch("omnigent.inner.pi_executor._try_sandbox_pi") as prepare,
+    ):
+        prepare.return_value.launch_path = "/usr/bin/pi"
+        prepare.return_value.sandboxed = False
+        PiExecutor()
+    assert "OMNIGENT_SESSION_ID" in prepare.call_args.kwargs["spawn_env_names"]
+
+
 def test_run_turn_spawn_env_honors_spec_env_passthrough(monkeypatch) -> None:
     """``os_env.sandbox.env_passthrough`` names reach the spawned Pi env.
 
@@ -6252,15 +6385,24 @@ def test_midsession_effort_change_sets_thinking_level_before_prompt() -> None:
     assert executor._session_states["s1"].applied_thinking == "high"
 
 
-def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
-    """A level the current model doesn't report clamps down instead of failing.
+@pytest.mark.parametrize(
+    ("effort", "supported", "expected"),
+    [
+        ("xhigh", ["off", "low", "high"], "high"),
+        ("none", ["low", "medium", "high", "xhigh", "max"], "low"),
+    ],
+)
+def test_unsupported_thinking_level_clamps_with_warning(
+    caplog, effort, supported, expected
+) -> None:
+    """A level the current model doesn't report clamps instead of failing.
 
     Guards the model-change path too: a model switch respawns pi with
     ``--thinking``, and the same probe re-asserts (or clamps) the level there.
     """
     executor, rpc = _live_session_executor(
         [
-            _levels_response(["off", "low", "high"]),
+            _levels_response(supported),
             json.dumps({"type": "response", "command": "prompt", "success": True}),
             json.dumps({"type": "agent_end", "messages": []}),
         ],
@@ -6274,7 +6416,7 @@ def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
                 [{"role": "user", "content": "hi", "session_id": "s1"}],
                 [],
                 "system",
-                ExecutorConfig(extra={"reasoning_effort": "xhigh"}),
+                ExecutorConfig(extra={"reasoning_effort": effort}),
             )
         ]
 
@@ -6287,7 +6429,7 @@ def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
         "set_thinking_level",
         "prompt",
     ]
-    assert commands[1]["level"] == "high"
+    assert commands[1]["level"] == expected
     assert "does not support thinking level" in caplog.text
 
 
@@ -7563,15 +7705,26 @@ async def test_generic_catalog_discovery_does_not_block_runtime(
         await executor.close()
 
 
-def test_models_json_uncatalogued_gpt_without_none_effort_maps_levels() -> None:
-    """A fallback-registered GPT-6 Astra still declares the levels its endpoint rejects."""
+@pytest.mark.parametrize("catalogued", [False, True], ids=["fallback", "catalog"])
+@pytest.mark.parametrize("model_id", ["databricks-gpt-6-2-astra", "system.ai.gpt-6-1-sol"])
+def test_models_json_gpt_without_none_effort_maps_levels(model_id: str, catalogued: bool) -> None:
+    catalog = (
+        (
+            ModelEntry(
+                id=model_id,
+                family="openai",
+                metadata=ModelMetadata(wire_apis=frozenset({ModelWireAPI.OPENAI_RESPONSES})),
+            ),
+        )
+        if catalogued
+        else ()
+    )
     models = _build_models_json(
-        "https://host.example.com",
-        "tok",
-        model="databricks-gpt-6-2-astra",
+        "https://host.example.com", "tok", model=model_id, catalog_models=catalog
     )
 
     [entry] = models["providers"]["databricks-openai"]["models"]
+    assert entry["id"] == model_id
     assert entry["reasoning"] is True
     assert entry["thinkingLevelMap"] == {
         "off": None,

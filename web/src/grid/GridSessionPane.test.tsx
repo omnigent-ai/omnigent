@@ -423,7 +423,8 @@ it("shows each cell's session controls and targets that session's permission mod
   view.rerender(twoCellGrid());
   expect(second.getByRole("button", { name: "Permission mode: Manual" })).toBeDisabled();
   view.unmount();
-  expect(document.title).toBe("Single session");
+  // The next page sets its own title; until then the tab shows the app name.
+  expect(document.title).toBe("Omnigent");
 });
 
 it("gives each cell its own host-switch access and launch progress", () => {

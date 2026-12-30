@@ -4,7 +4,7 @@
 import { useSyncExternalStore } from "react";
 
 import { useTouchClient } from "@/hooks/useTouchClient";
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 
 /**
@@ -15,6 +15,14 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 export function useTabsSidebar(): boolean {
   const serverInfo = useServerInfo();
   const touchClient = useTouchClient();
+  return tabsSidebarShown(serverInfo, touchClient);
+}
+
+/** {@link useTabsSidebar} outside React, for `serverInfo` on a touch client or not. */
+export function tabsSidebarShown(
+  serverInfo: ServerInfo | "loading",
+  touchClient: boolean,
+): boolean {
   return isFeatureEnabled(serverInfo, "workspace_sidebar_v2") && !touchClient;
 }
 

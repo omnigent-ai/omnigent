@@ -35,6 +35,7 @@ from __future__ import annotations
 import re
 import sys
 
+import httpx
 from playwright.sync_api import Page, expect
 
 from tests.e2e_ui.conftest import open_right_rail
@@ -43,7 +44,7 @@ from tests.e2e_ui.sessions._sidebar_helpers import patch_session
 _COMPOSER = "Send a message…"
 # The palette's search box — its user-visible handle, stable across the
 # dialog's internals.
-_PALETTE_INPUT = "Search sessions or run a command"
+_PALETTE_INPUT = "Search sessions, PR numbers, or commands"
 
 
 def test_command_palette_opens_and_switches_session(
@@ -54,6 +55,24 @@ def test_command_palette_opens_and_switches_session(
     base_url, session_a, session_b = seeded_session_pair
     patch_session(base_url, session_a, title="e2e-palette-a")
     patch_session(base_url, session_b, title="e2e-palette-b")
+    # The older link is absent from the title, chat history and primary PR badge.
+    prs = [
+        {
+            "url": f"https://git.example.test/acme/app/pull/{number}",
+            "host": "git.example.test",
+            "repository": "acme/app",
+            "number": number,
+            "relationship": "created",
+            "first_seen_at": seen,
+            "last_seen_at": seen,
+        }
+        for number, seen in [(42, 1.0), (420, 2.0)]
+    ]
+    httpx.post(
+        f"{base_url}/v1/sessions/{session_b}/events",
+        json={"type": "external_pull_requests", "data": {"prs": prs}},
+        timeout=10.0,
+    ).raise_for_status()
 
     page.goto(f"{base_url}/c/{session_a}")
 
@@ -81,7 +100,10 @@ def test_command_palette_opens_and_switches_session(
     expect(dialog).to_be_visible(timeout=10_000)
     expect(page.get_by_test_id("command-palette-input")).to_be_focused()
 
-    # Pick the other session from inside the palette and assert we navigate to it.
+    expect(dialog.get_by_text("e2e-palette-b")).to_be_visible()
+    page.get_by_test_id("command-palette-input").fill("#42")
+    expect(dialog.get_by_text("PR #42")).to_be_visible()
+    expect(dialog.get_by_text("e2e-palette-a")).to_have_count(0)
     dialog.get_by_text("e2e-palette-b").click()
 
     expect(page).to_have_url(f"{base_url}/c/{session_b}", timeout=10_000)

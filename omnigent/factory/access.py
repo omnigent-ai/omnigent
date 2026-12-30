@@ -17,6 +17,7 @@ from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor
+from omnigent.planes.roles import is_lead_identity
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -36,6 +37,15 @@ LEVEL_NAMES = {
     LEVEL_EDIT: "Editor",
     LEVEL_MANAGE: "Manager",
 }
+
+
+def author_kind(source_session_id: str | None, source_identity_id: str | None) -> str:
+    """Who acts, for usage logs: a person, the Lead, another role, or an agent without a role."""
+    if source_session_id is None:
+        return "person"
+    if not source_identity_id:
+        return "agent"
+    return "lead" if is_lead_identity(source_identity_id) else "role"
 
 
 @dataclass(frozen=True)
@@ -58,6 +68,8 @@ class FactoryCaller:
     :param level_cap: The level cap of the session the call comes from, which *level*
         already honors, or ``None``. A capped session works for someone else, so it
         never counts as the owner.
+    :param source_identity_id: The role the source session is labeled with, for usage
+        logs only; never an authorization signal.
     """
 
     user_id: str | None
@@ -66,6 +78,7 @@ class FactoryCaller:
     source_session_id: str | None = None
     level_cap: int | None = None
     authority: FactoryAuthority | None = None
+    source_identity_id: str | None = None
 
     @property
     def principal_id(self) -> str | None:
@@ -77,6 +90,11 @@ class FactoryCaller:
         """Whether the caller owns the project, by ``projects.user_id``, never a level,
         from a session without a level cap."""
         return self.level_cap is None and self.project.user_id == self.principal_id
+
+    @property
+    def author_kind(self) -> str:
+        """Who acts, as usage logs name it; see :func:`author_kind`."""
+        return author_kind(self.source_session_id, self.source_identity_id)
 
     @property
     def actor(self) -> EventActor:
@@ -123,7 +141,7 @@ def agent_caller(
             home = factory.project(source.project_id, refresh_gate=False)
         identity = factory.identities.get_identity(home.id, identity_id) if home else None
         live = (
-            factory.live_identity_session(home, identity, read_only=True, conversation=source)
+            factory.read_live_identity_session(home, identity, conversation=source)
             if home is not None and identity
             else None
         )
@@ -142,7 +160,13 @@ def agent_caller(
     if level_cap is not None:
         level = min(level, level_cap)
     return FactoryCaller(
-        user_id, project, level, source_session_id, level_cap, FactoryAuthority(principal)
+        user_id,
+        project,
+        level,
+        source_session_id,
+        level_cap,
+        FactoryAuthority(principal),
+        source_identity_id=identity_id,
     )
 
 
@@ -345,7 +369,12 @@ async def require_project(
 
 
 def gated_project(
-    factory: FactoryRuntime, project_id: str, *, active: bool = True, cleanup: bool = False
+    factory: FactoryRuntime,
+    project_id: str,
+    *,
+    active: bool = True,
+    cleanup: bool = False,
+    project: Project | None = None,
 ) -> tuple[Project, bool]:
     """The project and whether it is active, once its user-independent gates pass.
 
@@ -355,7 +384,10 @@ def gated_project(
     """
     if not cleanup and not factory.may_be_enabled():
         raise not_found()
-    project = factory.project(project_id, refresh_gate=False)
+    if project is None:
+        project = factory.project(project_id, refresh_gate=False)
+    elif project.id != project_id:
+        raise not_found()
     is_active = not cleanup and factory.refresh_project_gate(project_id, project)
     if (
         project is None
@@ -383,9 +415,12 @@ def project_access(
     owner_only: bool = False,
     active: bool = True,
     cleanup: bool = False,
+    project: Project | None = None,
 ) -> FactoryCaller:
     """Resolve project access for HTTP and browser updates, without caching grants."""
-    project, is_active = gated_project(factory, project_id, active=active, cleanup=cleanup)
+    project, is_active = gated_project(
+        factory, project_id, active=active, cleanup=cleanup, project=project
+    )
     if owner_only:
         level = LEVEL_MANAGE if project.user_id == user_id else None
     else:

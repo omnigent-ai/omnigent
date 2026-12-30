@@ -130,6 +130,7 @@ from .sandbox import (
     SandboxBackend,
     SandboxPolicy,
     _check_relative_grant_containment,
+    _contained_relative_grant,
     register_backend,
 )
 
@@ -139,17 +140,15 @@ _LOGGER = logging.getLogger(__name__)
 # Hardening constants
 # ---------------------------------------------------------------------------
 
-# M6 (security): resolve ``sandbox-exec`` to its absolute path once at
-# import time so the spawn call never goes through ``$PATH`` lookup at
-# ``subprocess.Popen`` time. Otherwise an attacker who can mutate
-# ``$PATH`` between the resolver's ``shutil.which`` check and the
-# Popen call could substitute a malicious ``sandbox-exec`` earlier in
-# the search path. ``/usr/bin/sandbox-exec`` is the canonical macOS
-# location; we still consult ``shutil.which`` first to support unusual
-# layouts (mocked tests, alternate macOS images). The literal fallback
-# means the attribute always exists even on non-macOS hosts where the
-# import would otherwise carry a ``None``.
-_SANDBOX_EXEC_PATH: str = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
+# ``sandbox-exec`` is spawned by absolute path, so ``subprocess.Popen``
+# never resolves it through ``$PATH``. The path is fixed rather than
+# looked up with ``shutil.which``: that lookup reads the importing
+# process's PATH, which on the host can be a terminal's PATH listing a
+# directory the agent can write to (a project ``.venv/bin`` or
+# ``node_modules/.bin``) ahead of ``/usr/bin``. The wrapper runs outside
+# the sandbox, so it must always be the system binary. macOS ships
+# ``sandbox-exec`` only at ``/usr/bin``, under SIP.
+_SANDBOX_EXEC_PATH: str = "/usr/bin/sandbox-exec"
 
 # H1/H2/H3 (security): paths that ``_ensure_executable_visible`` MUST
 # refuse to widen to via ``_topmost_non_root_ancestor``. These are
@@ -943,6 +942,17 @@ def _build_profile(
         for fpath in policy.write_files:
             lines.append(f"(allow file-read* (literal {_quote(str(fpath))}))")
             lines.append(f"(allow file-write* (literal {_quote(str(fpath))}))")
+
+    # ----------------------------------------------------------------
+    # Read-only entries inside a write grant (bwrap's ``--ro-bind``).
+    # Emitted after every write allow above, since the last matching
+    # rule wins. ``subpath`` also covers entries not yet created.
+    # ----------------------------------------------------------------
+    if policy.read_only_paths:
+        lines.append("")
+        lines.append(";; Spec-supplied read-only paths (denied over the write grants)")
+        for path in policy.read_only_paths:
+            lines.append(f"(deny file-write* (subpath {_quote(str(path))}))")
 
     # ----------------------------------------------------------------
     # Ancestor traversal allows.
@@ -2045,8 +2055,28 @@ def _resolve_grant(cwd: Path, root: str) -> Path:
     access, so a symlink there must not block the launch.
     """
     resolved = _resolve_root(cwd, root)
+    # Allow a relative grant at the path the containment check admitted.
+    # Returning a separate, earlier resolution would let a symlink swapped
+    # in between the two put a different target into the profile.
+    if _single_grant_resolution_enabled() and not _is_unchecked_grant(root):
+        return Path(_contained_relative_grant(cwd, root, os.path.expanduser(root)))
     _check_relative_grant_containment(cwd, root)
     return resolved
+
+
+def _single_grant_resolution_enabled() -> bool:
+    """Return whether relative grants use the containment-checked path.
+
+    The same switch as linux_bwrap: ``OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED=0``
+    restores the earlier two-resolution behaviour on both backends.
+    """
+    return os.environ.get("OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED", "").strip() != "0"
+
+
+def _is_unchecked_grant(root: str) -> bool:
+    """Return whether *root* is an absolute, ``~`` or ``..`` grant, which the
+    containment check deliberately leaves to the spec author."""
+    return Path(os.path.expanduser(root)).is_absolute() or ".." in Path(root).parts
 
 
 def _is_same_path(a: Path, b: Path) -> bool:
