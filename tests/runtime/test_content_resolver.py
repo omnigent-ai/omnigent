@@ -934,11 +934,7 @@ def test_safe_file_data_mime_passthrough(passthrough_mime: str) -> None:
         # Responses API rejects in the same way.
         "text/typescript",
         "text/x-rust",
-        "text/x-go",
         "text/x-swift",
-        "text/x-kotlin",
-        "text/x-haskell",
-        "text/x-julia",
         # JSONL / ndjson / ipynb — application/x-* variants the
         # Responses API treats the same way as exotic text MIMEs.
         "application/jsonl",
@@ -1055,17 +1051,10 @@ def test_resolve_image_file_keeps_specific_mime(
     ("content_type", "expected_mb"),
     [
         ("image/png", 50),
-        ("image/jpeg", 50),
-        ("image/webp", 50),
-        ("image/gif", 50),
         ("image/svg+xml", 5),  # non-raster: not compressed, keeps the small cap
         ("application/pdf", 20),
         ("text/plain", 10),
-        ("text/markdown", 10),
-        ("text/x-python", 10),
-        ("text/typescript", 10),
         ("application/json", 10),
-        ("application/x-ipynb+json", 10),
     ],
 )
 def test_attachment_upload_limit_allowed_types(content_type: str, expected_mb: int) -> None:

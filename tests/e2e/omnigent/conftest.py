@@ -150,8 +150,10 @@ def mock_credentials_env(
     env["OMNIGENT_SKIP_ONBOARD"] = "1"
     env["OMNIGENT_NO_UPDATE_CHECK"] = "1"
     config_home = tmp_path_factory.mktemp("omnigent-mock-e2e-config")
+    # Without the opt-out, interactive ``omnigent run`` opens each test
+    # conversation in the developer's browser.
     (config_home / "config.yaml").write_text(
-        "auth:\n  type: api_key\n",
+        "auth:\n  type: api_key\nauto_open_conversation: false\n",
         encoding="utf-8",
     )
     env["OMNIGENT_CONFIG_HOME"] = str(config_home)
