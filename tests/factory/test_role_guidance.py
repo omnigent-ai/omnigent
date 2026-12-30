@@ -670,7 +670,7 @@ def test_lead_names_each_blocker_assigns_new_tickets_and_proposes_stages() -> No
     """Guard the timed wait example, prompt assignment and Lead-only stage proposals."""
     lead = _flat(LEAD_SKILL)
     check = lead.split("### Keep work moving", 1)[1].split("###", 1)[0]
-    assert "When that time comes and the blocker remains, set a new time" in check
+    assert "set a new time at least 30 minutes ahead, and further each time" in check
     # The example the Lead copies must be a wait the stall scanner can time.
     example = check.split("such as `", 1)[1].split("`", 1)[0]
     assert parse_wait([{"key": "waiting", "value": example}]) is not None
@@ -678,5 +678,6 @@ def test_lead_names_each_blocker_assigns_new_tickets_and_proposes_stages() -> No
     for text in (lead, router):
         assert "If the only fitting role is busy, assign it anyway" in text
     stages = lead.split("### Changing stages", 1)[1].split("###", 1)[0]
+    assert "propose a layout to the owner yourself" in stages
     assert "Apply it only after the owner's own yes" in stages
     assert "propose a layout" not in router

@@ -468,8 +468,8 @@ each check:
   person, keep a `needs-human` ask with the exact question. For anything else, keep a
   `waiting` label whose value starts with an ISO time with a zone, when to check again,
   then the blocker, such as `2026-12-30T09:00Z CI on #123`. When that time comes and the
-  blocker remains, set a new time. Otherwise change it only when the blocker changes,
-  and remove it when the wait ends.
+  blocker remains, set a new time at least 30 minutes ahead, and further each time.
+  Otherwise change it only when the blocker changes, and remove it when the wait ends.
 - Compare each ticket's stage with the work actually going on, and move it with a short
   reason when it clearly doesn't fit.
 - Answer workers' questions, give an idle worker its next step, and start ready work.
