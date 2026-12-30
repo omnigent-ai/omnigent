@@ -1051,6 +1051,33 @@ def update_active_message_id(
         )
 
 
+def update_opencode_session_id(bridge_dir: Path, opencode_session_id: str) -> None:
+    """
+    Point web prompts and controls at the OpenCode session the TUI switched to.
+
+    The model last applied belonged to the previous session, so it is cleared
+    and the next web prompt applies its model to the new session.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :param opencode_session_id: Root session id, e.g. ``"ses_abc123"``.
+    :returns: None.
+    """
+    if not bridge_dir.is_dir():
+        return
+    import dataclasses
+
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return
+        _write_bridge_state_unlocked(
+            bridge_dir,
+            dataclasses.replace(
+                state, opencode_session_id=opencode_session_id, last_applied_model=None
+            ),
+        )
+
+
 def update_last_event_id(bridge_dir: Path, last_event_id: str) -> None:
     """
     Record the last SSE event id seen by the forwarder.

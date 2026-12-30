@@ -14,7 +14,11 @@ import httpx
 import pytest
 
 import omnigent.harnesses.opencode_native.forwarder as fwd_mod
-from omnigent.harnesses.opencode_native.client import OpenCodeClientError, OpenCodeEvent
+from omnigent.harnesses.opencode_native.client import (
+    OpenCodeClientError,
+    OpenCodeEvent,
+    OpenCodeSession,
+)
 from omnigent.harnesses.opencode_native.permissions import evaluate_elicitation_id
 from tests.opencode_v2_fixtures import events_of_type, load_events, load_messages
 
@@ -55,6 +59,10 @@ class _FakeOpenCodeClient:
         # session id -> requests still awaiting an answer (REST listings).
         self.pending_permissions: dict[str, list[dict[str, Any]]] = {}
         self.pending_forms: dict[str, list[dict[str, Any]]] = {}
+        self.sessions: dict[str, OpenCodeSession] = {}
+
+    async def get_session(self, session_id: str) -> OpenCodeSession | None:
+        return self.sessions.get(session_id)
 
     async def list_pending_permissions(self, session_id: str) -> list[dict[str, Any]]:
         return self.pending_permissions.get(session_id, [])
@@ -1322,9 +1330,12 @@ async def test_compaction_failed_posts_failed() -> None:
 # --- user prompts -----------------------------------------------------------
 
 
-def _enqueued(inbox_id: str, text: str, **payload: Any) -> OpenCodeEvent:
+def _enqueued(
+    inbox_id: str, text: str, *, session_id: str = _SESSION, **payload: Any
+) -> OpenCodeEvent:
     return _event(
         "session.inbox.enqueued",
+        sessionID=session_id,
         inboxID=inbox_id,
         item={"type": "user", "payload": {"text": text, **payload}, "delivery": "steer"},
     )
@@ -1367,6 +1378,104 @@ async def test_cancelled_inbox_prompt_is_never_posted() -> None:
     await fwd.handle_event(_event("session.inbox.cancelled", inboxID="msg_u"))
     await fwd.handle_event(_event("session.inbox.delivered", inboxID="msg_u"))
     assert _items(server.posts) == []
+
+
+# --- TUI session switch -----------------------------------------------------
+
+
+async def _tui_turn(
+    fwd: fwd_mod.OpenCodeNativeForwarder,
+    session_id: str,
+    prompt_id: str,
+    reply_id: str,
+    **step: Any,
+) -> None:
+    """Drive one TUI prompt and reply in *session_id*."""
+    await fwd.handle_event(_enqueued(prompt_id, f"prompt {prompt_id}", session_id=session_id))
+    await fwd.handle_event(_event("session.execution.started", sessionID=session_id))
+    await fwd.handle_event(
+        _event("session.inbox.delivered", sessionID=session_id, inboxID=prompt_id)
+    )
+    await fwd.handle_event(_step_started(reply_id, sessionID=session_id))
+    await fwd.handle_event(
+        _event(
+            "session.text.ended",
+            sessionID=session_id,
+            assistantMessageID=reply_id,
+            ordinal=0,
+            text=f"reply {reply_id}",
+        )
+    )
+    await fwd.handle_event(_step_ended(reply_id, sessionID=session_id, **step))
+    await fwd.handle_event(_event("session.execution.succeeded", sessionID=session_id))
+
+
+async def test_tui_prompt_into_another_root_mirrors_that_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After ``/new`` or picking a session, the TUI's prompt moves the mirror to that root."""
+    retargets: list[str] = []
+    monkeypatch.setattr(
+        fwd_mod,
+        "update_opencode_session_id",
+        lambda _bridge_dir, root_id: retargets.append(root_id),
+    )
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
+    opencode.messages = [{"id": "msg_earlier", "type": "user"}, {"id": "msg_u2", "type": "user"}]
+    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+    await fwd.handle_event(_event("session.execution.started"))
+    await fwd.handle_event(_step_started("msg_a1"))
+
+    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2")
+    await fwd.handle_event(_event("session.execution.started"))
+    await fwd.handle_event(_step_started("msg_stale"))
+
+    assert retargets == ["ses_2"]
+    assert [(edge["status"], edge["response_id"]) for edge in _status_edges(server.posts)] == [
+        ("running", "msg_a1"),
+        ("idle", "msg_a1"),
+        ("running", "msg_a2"),
+        ("idle", "msg_a2"),
+    ]
+    assert [item["item_data"]["content"] for item in _items(server.posts)] == [
+        [{"type": "input_text", "text": "prompt msg_u2"}],
+        [{"type": "output_text", "text": "reply msg_a2"}],
+    ]
+    # A reconnect replays the new root from its last message before the prompt.
+    assert opencode.after_ids == [None]
+    assert fwd._last_seen_message_id == "msg_earlier"
+
+
+async def test_prompt_into_a_child_session_keeps_the_root(tmp_path: Path) -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions["ses_child"] = OpenCodeSession(id="ses_child", parent_id="ses_elsewhere")
+    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+    await _tui_turn(fwd, "ses_child", "msg_u", "msg_a")
+    assert fwd._opencode_session_id == _SESSION
+    assert server.posts == []
+
+
+async def test_usage_accumulates_across_tui_session_switches() -> None:
+    """Each root's usage counts once, including a root the TUI returns to."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions = {
+        "ses_2": OpenCodeSession(id="ses_2"),
+        _SESSION: OpenCodeSession(id=_SESSION),
+    }
+    fwd = _forwarder(server, opencode)
+
+    def _tokens(count: int) -> dict[str, Any]:
+        return {"input": count, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+
+    await _tui_turn(fwd, _SESSION, "msg_u1", "msg_a1", cost=0.01, tokens=_tokens(100))
+    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2", cost=0.02, tokens=_tokens(20))
+    await _tui_turn(fwd, _SESSION, "msg_u3", "msg_a3", cost=0.04, tokens=_tokens(3))
+
+    usage = _datas(server.posts, "external_session_usage")[-1]
+    assert usage["cumulative_cost_usd"] == 0.07
+    assert usage["cumulative_input_tokens"] == 123
+    assert usage["cumulative_output_tokens"] == 3
 
 
 # --- permissions ------------------------------------------------------------

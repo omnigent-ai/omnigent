@@ -23,12 +23,15 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from io import StringIO
 from pathlib import Path
-from typing import Any, TypeAlias, TypedDict
+from typing import Any, NamedTuple, TypeAlias, TypedDict
 from urllib.parse import quote
 
 import httpx
 
-from omnigent.harnesses.opencode_native.bridge import update_active_message_id
+from omnigent.harnesses.opencode_native.bridge import (
+    update_active_message_id,
+    update_opencode_session_id,
+)
 from omnigent.harnesses.opencode_native.client import (
     OpenCodeClient,
     OpenCodeEvent,
@@ -234,6 +237,13 @@ class _UsageTotals(TypedDict):
     tokens: _JsonObject
 
 
+class _UsageSums(NamedTuple):
+    cost_usd: float
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+
+
 def _int_or_zero(value: object) -> int:
     """Coerce an OpenCode token count (int or float) to a non-negative int."""
     if isinstance(value, bool):
@@ -241,6 +251,32 @@ def _int_or_zero(value: object) -> int:
     if isinstance(value, (int, float)) and value >= 0:
         return int(value)
     return 0
+
+
+def _usage_sums(
+    usage_by_message: Mapping[str, _AssistantUsage], session_totals: _UsageTotals | None
+) -> _UsageSums:
+    """Cumulative usage of one root: its session totals, else its summed steps."""
+    if session_totals is not None:
+        totals = session_totals["tokens"]
+        cache = totals.get("cache")
+        return _UsageSums(
+            cost_usd=session_totals["cost"],
+            input_tokens=_int_or_zero(totals.get("input")),
+            output_tokens=_int_or_zero(totals.get("output")),
+            cache_read_tokens=_int_or_zero(cache.get("read")) if isinstance(cache, Mapping) else 0,
+        )
+    cost = 0.0
+    input_tokens = output_tokens = cache_read_tokens = 0
+    for entry in usage_by_message.values():
+        cost += entry["cost"]
+        tokens = entry["tokens"]
+        input_tokens += _int_or_zero(tokens.get("input"))
+        output_tokens += _int_or_zero(tokens.get("output"))
+        cache = tokens.get("cache")
+        if isinstance(cache, Mapping):
+            cache_read_tokens += _int_or_zero(cache.get("read"))
+    return _UsageSums(cost, input_tokens, output_tokens, cache_read_tokens)
 
 
 def _user_file_block(file: Mapping[str, Any]) -> _JsonObject:
@@ -585,6 +621,10 @@ class OpenCodeNativeForwarder:
         self._usage_by_message: dict[str, _AssistantUsage] = {}
         # Authoritative session totals from ``session.usage.updated``.
         self._session_totals: _UsageTotals | None = None
+        # Usage of each root the TUI switched away from, restored if it switches back.
+        self._prior_root_usage: dict[
+            str, tuple[dict[str, _AssistantUsage], _UsageTotals | None]
+        ] = {}
         self._last_usage_signature: tuple[tuple[str, object], ...] | None = None
         # Last model mirrored to Omnigent (``provider/id``), to dedupe switches.
         self._last_model: str | None = None
@@ -641,7 +681,7 @@ class OpenCodeNativeForwarder:
             if turn.terminal_extra:
                 merged.update(turn.terminal_extra)
             elif observed_status is None:
-                merged["error"] = "OpenCode server exited or lost listener ownership"
+                merged["output"] = "OpenCode server exited or lost listener ownership"
             try:
                 await self._post_status(turn, final_status, extra=merged)
             except Exception:
@@ -773,6 +813,8 @@ class OpenCodeNativeForwarder:
 
         :param event: A decoded ``/api/event`` frame.
         """
+        if event.type == "session.inbox.enqueued":
+            await self._follow_prompted_root(event)
         if not self._event_targets_session(event):
             return
         handler = _HANDLERS.get(event.type)
@@ -1326,31 +1368,15 @@ class OpenCodeNativeForwarder:
         if not self._usage_by_message and self._session_totals is None:
             return
         latest = next(reversed(self._usage_by_message.values()), None)
-        if self._session_totals is not None:
-            totals = self._session_totals["tokens"]
-            cum_cost = self._session_totals["cost"]
-            cum_in = _int_or_zero(totals.get("input"))
-            cum_out = _int_or_zero(totals.get("output"))
-            totals_cache = totals.get("cache")
-            cum_cache = (
-                _int_or_zero(totals_cache.get("read")) if isinstance(totals_cache, Mapping) else 0
-            )
-        else:
-            cum_cost = 0.0
-            cum_in = cum_out = cum_cache = 0
-            for entry in self._usage_by_message.values():
-                cum_cost += entry["cost"]
-                tokens = entry["tokens"]
-                cum_in += _int_or_zero(tokens.get("input"))
-                cum_out += _int_or_zero(tokens.get("output"))
-                cache = tokens.get("cache")
-                if isinstance(cache, Mapping):
-                    cum_cache += _int_or_zero(cache.get("read"))
+        sums = [
+            _usage_sums(self._usage_by_message, self._session_totals),
+            *(_usage_sums(*usage) for usage in self._prior_root_usage.values()),
+        ]
         data: _JsonObject = {
-            "cumulative_cost_usd": round(cum_cost, 6),
-            "cumulative_input_tokens": cum_in,
-            "cumulative_output_tokens": cum_out,
-            "cumulative_cache_read_input_tokens": cum_cache,
+            "cumulative_cost_usd": round(sum(entry.cost_usd for entry in sums), 6),
+            "cumulative_input_tokens": sum(entry.input_tokens for entry in sums),
+            "cumulative_output_tokens": sum(entry.output_tokens for entry in sums),
+            "cumulative_cache_read_input_tokens": sum(entry.cache_read_tokens for entry in sums),
         }
         if latest is not None:
             latest_tokens = latest["tokens"]
@@ -1913,6 +1939,75 @@ class OpenCodeNativeForwarder:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         await self._post_event(_EXTERNAL_ELICITATION_RESOLVED, {"elicitation_id": form_id})
+
+    async def _follow_prompted_root(self, event: OpenCodeEvent) -> None:
+        """Follow the TUI to another root session (``/new`` or a picked session) it prompts."""
+        session_id = _event_session_id(event)
+        item = event.data.get("item")
+        if (
+            session_id is None
+            or session_id in self._turns
+            or not isinstance(item, Mapping)
+            or item.get("type") != "user"
+        ):
+            return
+        try:
+            session = await self._opencode.get_session(session_id)
+        except OpenCodeListenerOwnershipError:
+            raise
+        except Exception:
+            _logger.warning(
+                "OpenCode forwarder could not look up prompted session=%s",
+                session_id,
+                exc_info=True,
+            )
+            return
+        if session is not None and session.parent_id is None:
+            await self._switch_root(session_id, prompt_id=_str_field(event.data, "inboxID"))
+
+    async def _switch_root(self, root_id: str, *, prompt_id: str | None) -> None:
+        """Mirror *root_id* into this conversation instead of the root the TUI left."""
+        previous = self._turns[self._opencode_session_id]
+        await self._finish_turn(previous)
+        self._prior_root_usage[previous.session_id] = (
+            self._usage_by_message,
+            self._session_totals,
+        )
+        self._usage_by_message, self._session_totals = self._prior_root_usage.pop(
+            root_id, ({}, None)
+        )
+        del self._turns[previous.session_id]
+        self._opencode_session_id = root_id
+        self._turns[root_id] = _SessionTurn(session_id=root_id, conversation_id=self._session_id)
+        self._last_seen_message_id = await self._settled_cursor_before(root_id, prompt_id)
+        if self._bridge_dir is not None:
+            await asyncio.to_thread(update_opencode_session_id, self._bridge_dir, root_id)
+        _logger.info(
+            "OpenCode TUI switched session=%s to opencode session=%s", self._session_id, root_id
+        )
+
+    async def _settled_cursor_before(self, session_id: str, prompt_id: str | None) -> str | None:
+        """Return the newest settled message before *prompt_id*; reconnects replay after it."""
+        try:
+            messages = await self._opencode.list_messages(session_id)
+        except OpenCodeListenerOwnershipError:
+            raise
+        except Exception:
+            _logger.debug(
+                "OpenCode forwarder could not read session=%s", session_id, exc_info=True
+            )
+            return None
+        cursor: str | None = None
+        for message in messages:
+            message_id = _str_field(message, "id")
+            if (
+                message_id is None
+                or message_id == prompt_id
+                or not _history_message_settled(message)
+            ):
+                break
+            cursor = message_id
+        return cursor
 
     async def _on_session_created(self, event: OpenCodeEvent) -> None:
         """Handle ``session.created {parentID}`` — register a subagent child session."""

@@ -518,13 +518,16 @@ def test_forwarder_reply_ownership_loss_cancels_open_stream_and_finalizes_active
         assert not forwarder._turns["ses_test"].turn_active
 
     asyncio.run(_exercise())
-    statuses = [
-        payload["data"].get("status")
+    status_data = [
+        payload["data"]
         for _, payload in posted
         if payload.get("type") == "external_session_status"
         and isinstance(payload.get("data"), dict)
     ]
+    statuses = [data.get("status") for data in status_data]
     assert statuses == ["failed"], f"expected terminal failed status, got {statuses!r}"
+    # The server shows only ``output`` as the failed turn's error.
+    assert status_data[0].get("output") == "OpenCode server exited or lost listener ownership"
 
 
 def test_update_after_clear_bridge_state_does_not_recreate_state(tmp_path: Path) -> None:

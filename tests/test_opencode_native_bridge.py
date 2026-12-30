@@ -33,6 +33,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     update_last_applied_model,
     update_last_event_id,
     update_model_override,
+    update_opencode_session_id,
     user_opencode_config_paths,
     write_bridge_state,
     write_cost_popup_config,
@@ -123,6 +124,17 @@ def test_update_active_message_id(bridge_dir: Path) -> None:
     assert loaded is not None
     assert loaded.active_message_id is None
     assert loaded.status == "idle"
+
+
+def test_update_opencode_session_id_clears_the_previous_sessions_model(bridge_dir: Path) -> None:
+    write_bridge_state(
+        bridge_dir, _state(bridge_dir, last_applied_model="anthropic/claude-opus-4")
+    )
+    update_opencode_session_id(bridge_dir, "ses_next")
+    loaded = read_bridge_state(bridge_dir)
+    assert loaded is not None
+    assert loaded.opencode_session_id == "ses_next"
+    assert loaded.last_applied_model is None
 
 
 def test_update_model_override(bridge_dir: Path) -> None:
