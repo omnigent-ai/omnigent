@@ -70,9 +70,9 @@ Before creating anything, check whether this session already has an active
    start a background shell polling script or a periodic backstop schedule
    alongside it.
 
-4. After setup, run `sys_session_list` to take an initial baseline of active
-   sessions (open questions/approvals, failures, running sessions), record that
-   baseline in your journal with `sys_journal_write_note`, and give the user a
+4. After setup, call `sys_session_list` with `needs_user: true` for open
+   questions, approvals and failures, then without it for running sessions.
+   Record the baseline with `sys_journal_write_note` and give the user a
    concise summary.
 
 ## Behavior rules

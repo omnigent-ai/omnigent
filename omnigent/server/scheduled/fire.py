@@ -254,7 +254,7 @@ from omnigent.stores.conversation_store import (
     runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.session_lifecycle import blocked_on_asks_person, is_session_closed
 
 if TYPE_CHECKING:
     from omnigent.factory.team import FactoryTeam
@@ -833,11 +833,6 @@ def session_is_busy(session_id: str, session: Any) -> bool:
     return running or waiting
 
 
-# How an OpenCode provider retry starts its ``blocked_on`` label (``_post_retry_status`` in
-# the OpenCode forwarder): the turn is still working, and no person is asked anything.
-_PROVIDER_RETRY_BLOCKED_ON_PREFIX = "Retrying"
-
-
 def _session_awaits_answer(session: Any) -> bool:
     """Whether a native session waits on an approval or a question from a live runner.
 
@@ -851,8 +846,7 @@ def _session_awaits_answer(session: Any) -> bool:
         return False
     if session.pending_elicitation_count:
         return True
-    blocked_on = getattr(session, "blocked_on", None)
-    return bool(blocked_on) and not blocked_on.startswith(_PROVIDER_RETRY_BLOCKED_ON_PREFIX)
+    return blocked_on_asks_person(getattr(session, "blocked_on", None))
 
 
 def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bool]]:
