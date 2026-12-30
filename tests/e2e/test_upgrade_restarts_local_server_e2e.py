@@ -17,7 +17,6 @@ import json
 import os
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -27,9 +26,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
+import psutil
 import pytest
-
-from tests.e2e.helpers import POLL_INTERVAL_S
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="POSIX-only: sh stand-in installer and signal-based cleanup"
@@ -228,34 +226,29 @@ def _recorded_pids(home: Path) -> list[int]:
     return pids
 
 
-def _wait_for_exit(pid: int, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+def _terminate(process: psutil.Process) -> None:
+    """SIGTERM, then SIGKILL; psutil refuses to signal a pid reused since capture."""
+    for send in (process.terminate, process.kill):
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        time.sleep(POLL_INTERVAL_S)
-    return False
-
-
-def _terminate(pid: int) -> None:
-    with contextlib.suppress(OSError):
-        os.kill(pid, signal.SIGTERM)
-    if _wait_for_exit(pid, 10.0):
-        return
-    with contextlib.suppress(OSError):
-        os.kill(pid, signal.SIGKILL)
-    _wait_for_exit(pid, 5.0)
+            send()
+            process.wait(10.0)
+            return
+        except psutil.TimeoutExpired:
+            continue
+        except psutil.Error:
+            return
 
 
 def _stop_everything(home: Path, env: dict[str, str]) -> None:
-    """`omnigent stop --force`, then reap whatever it left behind by recorded PID."""
-    pids = _recorded_pids(home)
+    """`omnigent stop --force`, then reap whatever it left behind among recorded processes."""
+    processes = []
+    for pid in _recorded_pids(home):
+        with contextlib.suppress(psutil.Error):
+            processes.append(psutil.Process(pid))
     with contextlib.suppress(subprocess.SubprocessError):
         _omnigent(["stop", "--force"], env)
-    for pid in pids:
-        _terminate(pid)
+    for process in processes:
+        _terminate(process)
 
 
 @pytest.mark.timeout(300)

@@ -5656,7 +5656,7 @@ class _StoppedLocalProcesses:
     was spawned with (``""`` when unset); the stop clears their sidecars, so a
     relaunch needs them carried. ``two_process`` marks a stopped server that
     ran as a supervised session/project pair. ``server_still_running`` flags a
-    recorded server that outlived the stop.
+    recorded server, or a pair process, that outlived the stop.
     """
 
     server: bool
@@ -5685,7 +5685,7 @@ def _stop_local_server_and_daemon(*, force: bool) -> _StoppedLocalProcesses:
         not exit is reported.
     """
     from omnigent.host.local_server import _local_data_dir
-    from omnigent.planes.supervisor import local_pair_is_running
+    from omnigent.planes.supervisor import local_pair_has_live_process, local_pair_is_running
 
     local_record = _find_daemon_record(_LOCAL_DAEMON_MARKER)
     daemon = False
@@ -5718,6 +5718,9 @@ def _stop_local_server_and_daemon(*, force: bool) -> _StoppedLocalProcesses:
     # running" while one was still listening on the default port).
     orphan_pid = _stop_untracked_server_or_pair()
     server = server or orphan_pid is not None
+    # Pair processes that survived the stop keep its record.
+    if not server and local_pair_has_live_process(_local_data_dir()):
+        still_running = True
     return _StoppedLocalProcesses(
         server=server,
         daemon=daemon,
@@ -6442,7 +6445,15 @@ def _drain_and_stop_local_server(*, force: bool) -> _StoppedLocalProcesses:
     """
     if not force:
         _wait_for_local_sessions_to_drain()
-    stopped = _stop_local_server_and_daemon(force=force)
+    try:
+        stopped = _stop_local_server_and_daemon(force=force)
+    except KeyboardInterrupt:
+        click.echo(
+            "Stop interrupted; the background server and host daemon may be down. "
+            f'Run `{cli_invocation()} start --server ""` to bring them back.',
+            err=True,
+        )
+        raise
     if stopped.server:
         click.echo("Stopped the background server before upgrading.")
     return stopped
@@ -6536,15 +6547,7 @@ def _local_server_stopped_for_upgrade(*, force: bool, restart: bool) -> Iterator
     :param restart: Relaunch what was stopped once the installer has run.
         ``False`` leaves it stopped and prints the manual command.
     """
-    try:
-        stopped = _drain_and_stop_local_server(force=force)
-    except KeyboardInterrupt:
-        click.echo(
-            "Stop interrupted; the background server and host daemon may be down. "
-            f'Run `{cli_invocation()} start --server ""` to bring them back.',
-            err=True,
-        )
-        raise
+    stopped = _drain_and_stop_local_server(force=force)
     interrupted = False
     try:
         yield

@@ -1347,22 +1347,39 @@ def test_legacy_pair_refusal_preserves_live_records_without_signalling(
     assert (tmp_path / "local_server.pid").exists()
 
 
-@pytest.mark.parametrize("record_kind", ["live", "unsigned", "reused-pid", "absent"])
-def test_local_pair_is_running_requires_a_signed_live_supervisor(
-    tmp_path: Path, record_kind: str
+@pytest.mark.parametrize(
+    ("record_kind", "supervisor_running", "process_running"),
+    [
+        ("live", True, True),
+        ("unsigned", False, False),
+        ("reused-pid", False, False),
+        ("surviving-child", False, True),
+        ("absent", False, False),
+    ],
+)
+def test_local_pair_liveness_requires_a_signed_record_with_live_identities(
+    tmp_path: Path, record_kind: str, supervisor_running: bool, process_running: bool
 ) -> None:
-    from omnigent.planes.supervisor import _identity, local_pair_is_running
+    from omnigent.planes.supervisor import (
+        _identity,
+        local_pair_has_live_process,
+        local_pair_is_running,
+    )
 
     parent = _identity(os.getpid())
-    if record_kind == "reused-pid":
+    children = []
+    if record_kind in ("reused-pid", "surviving-child"):
         parent["started"] -= 1
-    record = {"parent": parent, "children": [], "local_signature": "sig"}
+    if record_kind == "surviving-child":
+        children.append(_identity(os.getpid()))
+    record = {"parent": parent, "children": children, "local_signature": "sig"}
     if record_kind == "unsigned":
         del record["local_signature"]
     if record_kind != "absent":
         (tmp_path / "plane-pair.json").write_text(json.dumps(record))
 
-    assert local_pair_is_running(tmp_path) is (record_kind == "live")
+    assert local_pair_is_running(tmp_path) is supervisor_running
+    assert local_pair_has_live_process(tmp_path) is process_running
 
 
 @pytest.mark.posix_only

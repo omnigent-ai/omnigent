@@ -583,15 +583,50 @@ def test_stop_reports_a_server_that_will_not_exit(
     assert "did not exit and is still running" in capsys.readouterr().err
 
 
-def test_interrupted_stop_prints_the_manual_command(
+def test_stop_flags_pair_processes_that_survived(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Ctrl-C while the stop itself runs leaves a recovery command for whatever went down."""
+    """Pair processes that outlive the stop keep the server flagged, not reported absent."""
+    from omnigent.planes.supervisor import PairSurvivors
 
-    def _interrupted(*, force: bool) -> _StoppedLocalProcesses:
+    def _survivors(_root: Path) -> int | None:
+        raise PairSurvivors([4243])
+
+    monkeypatch.setattr("omnigent.cli._find_daemon_record", lambda _target: None)
+    monkeypatch.setattr("omnigent.cli.stop_local_omnigent_server", lambda: False)
+    monkeypatch.setattr(
+        "omnigent.cli.local_server_status",
+        lambda: LocalServerInfo(running=False, pid=None, port=None, url=None),
+    )
+    monkeypatch.setattr("omnigent.planes.supervisor.stop_untracked_pair", _survivors)
+    monkeypatch.setattr(
+        "omnigent.planes.supervisor.local_pair_has_live_process", lambda _root: True
+    )
+
+    stopped = _stop_local_server_and_daemon(force=False)
+
+    assert stopped == _StoppedLocalProcesses(server=False, daemon=False, server_still_running=True)
+    assert "survived SIGKILL (PIDs 4243)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("phase", ["drain", "stop"])
+def test_interrupted_stop_prints_the_manual_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], phase: str
+) -> None:
+    """Ctrl-C while the stop runs leaves a recovery command; aborting the drain wait does not."""
+
+    def _interrupted(**_kwargs: object) -> _StoppedLocalProcesses:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr("omnigent.cli._drain_and_stop_local_server", _interrupted)
+    if phase == "drain":
+        monkeypatch.setattr("omnigent.cli._wait_for_local_sessions_to_drain", _interrupted)
+        monkeypatch.setattr(
+            "omnigent.cli._stop_local_server_and_daemon",
+            lambda *, force: pytest.fail("stopped after the drain wait was aborted"),
+        )
+    else:
+        monkeypatch.setattr("omnigent.cli._wait_for_local_sessions_to_drain", lambda: None)
+        monkeypatch.setattr("omnigent.cli._stop_local_server_and_daemon", _interrupted)
     monkeypatch.setattr(
         "omnigent.cli._restart_local_processes_after_upgrade",
         lambda _stopped: pytest.fail("restarted after an interrupted stop"),
@@ -603,10 +638,11 @@ def test_interrupted_stop_prints_the_manual_command(
     ):
         pass
 
-    assert (
+    hint = (
         "Stop interrupted; the background server and host daemon may be down. "
         f'Run `{cli_invocation()} start --server ""` to bring them back.'
-    ) in capsys.readouterr().err
+    )
+    assert (hint in capsys.readouterr().err) is (phase == "stop")
 
 
 def test_stop_reports_a_daemon_that_will_not_exit(
