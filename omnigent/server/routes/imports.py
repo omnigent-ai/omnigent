@@ -170,7 +170,10 @@ class ImportItemInput(BaseModel):
     def to_item(self) -> NewConversationItem:
         """Validate the type-specific payload and return a new item entity."""
         try:
-            data = parse_item_data(self.type, _without_client_startup_provenance(self.data))
+            data = parse_item_data(
+                self.type,
+                _without_client_startup_provenance(self.data, keys=frozenset({"sender_class"})),
+            )
             return NewConversationItem(type=self.type, response_id=self.response_id, data=data)
         except (TypeError, ValueError) as exc:
             raise OmnigentError(

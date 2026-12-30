@@ -9972,26 +9972,27 @@ async def _stop_session_host_runner(
     return True
 
 
-def _without_client_startup_provenance(data: dict[str, Any]) -> dict[str, Any]:
+def _without_client_startup_provenance(
+    data: dict[str, Any],
+    *,
+    keys: frozenset[str] = frozenset(
+        {
+            "user_authored",
+            "sender_class",
+            "factory_level_cap",
+            "factory_source_session_id",
+            "factory_delivery",
+            "factory_connection_delivery",
+        }
+    ),
+) -> dict[str, Any]:
     """Drop server-owned startup provenance from client-supplied item data."""
     options = data.get("startup_options")
     if not isinstance(options, dict):
         return data
     return {
         **data,
-        "startup_options": {
-            key: value
-            for key, value in options.items()
-            if key
-            not in {
-                "user_authored",
-                "sender_class",
-                "factory_level_cap",
-                "factory_source_session_id",
-                "factory_delivery",
-                "factory_connection_delivery",
-            }
-        },
+        "startup_options": {key: value for key, value in options.items() if key not in keys},
     }
 
 
