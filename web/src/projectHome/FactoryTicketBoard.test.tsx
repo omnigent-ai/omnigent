@@ -12136,6 +12136,73 @@ describe("Factory board retained state", () => {
   });
 
   it.each([false, true])(
+    "retries one lane page per click after repeated continuation failures (phone=%s)",
+    async (phone) => {
+      viewport.phone = phone;
+      identity.owner = "owner@example.com";
+      mockProjectFolderMenu();
+      const approachEnd = observeLanePages();
+      const replies: (() => void)[] = [];
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        override: (_method, path, _body, url) => {
+          if (!path.endsWith("/tickets") || url.searchParams.get("stage_id") !== "open")
+            return undefined;
+          if (!url.searchParams.has("after"))
+            return [200, { data: [ticket({ title: "First card" })], next_cursor: "retry-next" }];
+          return new Promise((resolve) => {
+            const attempt = replies.length;
+            replies.push(() =>
+              resolve(
+                attempt < 2
+                  ? [500, {}]
+                  : [
+                      200,
+                      {
+                        data: [ticket({ id: NEW_TICKET_ID, title: "Retried card" })],
+                        next_cursor: null,
+                      },
+                    ],
+              ),
+            );
+          });
+        },
+      });
+      renderHome(true);
+      const lane = await screen.findByTestId("factory-lane-open");
+      const first = await within(lane).findByRole("link", { name: /First card/ });
+      const scrollBox = first.closest(".overflow-y-auto") as HTMLElement;
+      const pageRequests = () =>
+        recorded.filter(({ path }) => path.includes("/tickets?") && path.includes("after="));
+      expect(pageRequests()).toHaveLength(0);
+      await approachEnd(scrollBox, false);
+      await waitFor(() => expect(pageRequests()).toHaveLength(1));
+      await act(async () => replies[0]());
+      expect(await within(lane).findByRole("alert")).toHaveTextContent(
+        "Couldn’t load more tickets.",
+      );
+      expect(pageRequests()).toHaveLength(1);
+
+      fireEvent.click(within(lane).getByRole("button", { name: "Try again" }));
+      await waitFor(() => expect(pageRequests()).toHaveLength(2));
+      await act(async () => replies[1]());
+      expect(await within(lane).findByRole("alert")).toHaveTextContent(
+        "Couldn’t load more tickets.",
+      );
+      expect(pageRequests()).toHaveLength(2);
+
+      fireEvent.click(within(lane).getByRole("button", { name: "Try again" }));
+      await waitFor(() => expect(pageRequests()).toHaveLength(3));
+      await act(async () => replies[2]());
+      expect(await within(lane).findByRole("link", { name: /Retried card/ })).toBeVisible();
+      await waitFor(() => expect(within(lane).queryByRole("alert")).toBeNull());
+      expect(within(lane).queryByRole("status")).toBeNull();
+      expect(pageRequests()).toHaveLength(3);
+    },
+  );
+
+  it.each([false, true])(
     "automatically pages lane tickets and markers without draining pages, and retries errors (phone=%s)",
     async (phone) => {
       viewport.phone = phone;
