@@ -151,6 +151,8 @@ if args == ["repo", "view", "--json", "nameWithOwner,url"] and not on_branch():
 # The merge methods the classic page's Merge offers, read once a PR's overview shows.
 merge_fields = "viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"
 if args[:2] == ["repo", "view"] and args[-2:] == ["--json", merge_fields]:
+    import time
+    time.sleep(6)
     answer({"viewerDefaultMergeMethod": "MERGE", "mergeCommitAllowed": True,
             "squashMergeAllowed": True, "rebaseMergeAllowed": True})
 # A slow GitHub keeps the PR's files and patch back, though its overview answers at once.
