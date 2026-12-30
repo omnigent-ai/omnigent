@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
-import threading
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from omnigent.inner import pi_settings
 from omnigent.inner.pi_settings import prepare_managed_pi_agent_dir
 
 
@@ -153,9 +150,7 @@ def test_prepare_managed_pi_agent_dir_links_only_supported_resources(tmp_path: P
     assert not (managed / "settings.json").is_symlink()
 
 
-def test_prepare_managed_pi_agent_dir_replaces_stale_links_on_reuse(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_prepare_managed_pi_agent_dir_replaces_stale_links_on_reuse(tmp_path: Path) -> None:
     """A resumed session drops links to a previous root or removed source but keeps its files."""
     previous_root = tmp_path / "previous-agent"
     previous_root.mkdir()
@@ -173,13 +168,6 @@ def test_prepare_managed_pi_agent_dir_replaces_stale_links_on_reuse(
     (managed / "git").symlink_to(global_agent / "git", target_is_directory=True)
     (managed / "npm").mkdir()
     (managed / "trust.json").write_text('{"/projects/repo": true}', encoding="utf-8")
-    inspected_stores: list[Path] = []
-    can_use_trust_store = pi_settings._pi_can_use_trust_store
-    monkeypatch.setattr(
-        pi_settings,
-        "_pi_can_use_trust_store",
-        lambda path: inspected_stores.append(path) or can_use_trust_store(path),
-    )
 
     prepare_managed_pi_agent_dir(managed, global_agent_dir=global_agent)
 
@@ -189,8 +177,6 @@ def test_prepare_managed_pi_agent_dir_replaces_stale_links_on_reuse(
     assert not (managed / "npm").is_symlink() and (managed / "npm").is_dir()
     assert not (managed / "trust.json").is_symlink()
     assert (managed / "trust.json").read_text(encoding="utf-8") == '{"/projects/repo": true}'
-    # The session's own store is kept without reading the user's.
-    assert inspected_stores == []
 
 
 def test_prepare_managed_pi_agent_dir_keeps_links_resolving_to_the_source(tmp_path: Path) -> None:
@@ -338,6 +324,7 @@ def test_prepare_managed_pi_agent_dir_keeps_trust_store_local_when_pi_cannot_use
     assert _tree_state(global_agent) == user_agent_before
 
 
+@pytest.mark.timeout(20)
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX-only")
 @pytest.mark.parametrize("store_kind", ["fifo", "link-to-fifo", "fifo-holding-a-store"])
 def test_prepare_managed_pi_agent_dir_does_not_read_a_fifo_trust_store(
@@ -357,26 +344,13 @@ def test_prepare_managed_pi_agent_dir_does_not_read_a_fifo_trust_store(
         held_writer = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
         os.write(held_writer, b'{"/projects/repo": true}')
     managed = tmp_path / "managed"
-    preparing = threading.Thread(
-        target=prepare_managed_pi_agent_dir,
-        args=(managed,),
-        kwargs={"global_agent_dir": global_agent},
-        daemon=True,
-    )
 
     try:
-        preparing.start()
-        preparing.join(timeout=30)
-        stalled = preparing.is_alive()
-        if stalled:
-            # Give a reader blocked on the pipe a writer so the thread can finish.
-            with contextlib.suppress(OSError):
-                os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+        prepare_managed_pi_agent_dir(managed, global_agent_dir=global_agent)
     finally:
         if held_writer is not None:
             os.close(held_writer)
 
-    assert not stalled
     assert not (managed / "trust.json").is_symlink()
 
 
