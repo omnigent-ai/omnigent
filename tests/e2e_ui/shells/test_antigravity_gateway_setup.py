@@ -461,7 +461,12 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
             composer.fill("Read gateway-tool-check.txt, then reply GATEWAY_SETUP_OK.")
             page.get_by_role("button", name="Send", exact=True).click()
             replies = page.locator('[data-testid="message-bubble"][data-role="assistant"]')
-            expect(replies.filter(has_text="GATEWAY_SETUP_OK")).to_have_count(1, timeout=90_000)
+            setup_reply = replies.filter(has_text="GATEWAY_SETUP_OK")
+            error_pill = page.get_by_test_id("error-pill")
+            expect(setup_reply.or_(error_pill).first).to_be_visible(timeout=90_000)
+            # A refused message names its reason only in the session's items.
+            assert error_pill.count() == 0, client.get(f"/v1/sessions/{session_id}/items").text
+            expect(setup_reply).to_have_count(1, timeout=90_000)
             expect(replies.filter(has_text="AGY-STARTUP GATEWAY_SETUP_OK")).to_have_count(1)
             expect(page.get_by_test_id("working-indicator")).to_have_count(0, timeout=30_000)
             assert tool_completed.is_set(), "gateway did not receive the real file tool result"

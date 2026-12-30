@@ -375,6 +375,7 @@ from omnigent.server.session_sharing import (
     factory_session_policy_enabled,
     factory_session_policy_enabled_for,
     project_policy_read_scope,
+    project_uses_factory,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -3891,6 +3892,7 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
                             factory_enabled=factory_config_enabled(proj.config),
+                            sessions_follow_project_acl=project_uses_factory(proj),
                         )
                     )
             from omnigent.stores.project_store import apply_project_order

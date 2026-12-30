@@ -1,6 +1,13 @@
 import { useMemo } from "react";
 import { nativeEffortOptions } from "@/components/HarnessConfigControls";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
+import {
+  newSandboxModelOptions,
+  useNewSandboxModelCatalog,
+} from "@/hooks/useNewSandboxModelCatalog";
+import { useViewerId } from "@/hooks/useViewerId";
+import { nativeModelLabel } from "@/lib/composerModelLabel";
+import type { NativeModelOption } from "@/lib/types";
 import { useHostModelOptions } from "@/hooks/useHosts";
 import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
 import { findNativeModelOption } from "@/lib/codexNativeModels";
@@ -14,6 +21,16 @@ export interface EffortOption {
   label: string;
 }
 
+type ModelAgent = Pick<AvailableAgent, "name" | "harness">;
+
+function modelPickerHarness(agent: ModelAgent | null) {
+  const harness = nativeCodingAgentForAvailableAgent(agent)?.harness;
+  // Codex has a host-resolved picker; other project defaults use the declared capability.
+  return nativeAgentHasCapability(agent, "modelPicker") || harness === "codex-native"
+    ? harness
+    : undefined;
+}
+
 /**
  * The default-model and effort choices for an agent, as the composer offers them.
  *
@@ -21,37 +38,40 @@ export interface EffortOption {
  * Model ids passed to the ladder helpers are `null` for "no default".
  */
 export function useAgentModelChoices(
-  agent: Pick<AvailableAgent, "name" | "harness"> | null,
+  agent: ModelAgent | null,
   catalogHostId: string | null,
-  { poll = true }: { poll?: boolean } = {},
+  { poll = true, sandboxModels }: { poll?: boolean; sandboxModels?: NativeModelOption[] } = {},
 ) {
-  const harness = nativeCodingAgentForAvailableAgent(agent)?.harness;
-  // A model default applies to harnesses whose create call carries a model override:
-  // the declared modelPicker capability, plus Codex, whose picker is host-resolved.
-  const harnessTakesModel =
-    nativeAgentHasCapability(agent, "modelPicker") || harness === "codex-native";
+  const harness = modelPickerHarness(agent);
+  const harnessTakesModel = harness !== undefined;
   const { data: hostModelOptions } = useHostModelOptions(
     catalogHostId,
     harness ?? "",
     harnessTakesModel && catalogHostId !== null,
     { poll },
   );
+  const catalog = sandboxModels ?? hostModelOptions ?? [];
   const modelOptions = useMemo(() => {
+    if (sandboxModels)
+      return sandboxModels.map((row) => ({ id: row.id, label: nativeModelLabel(row) }));
     const live = (hostModelOptions ?? []).map((o) => ({ id: o.id, label: o.displayName ?? o.id }));
     if (live.length > 0) return live;
     return harness === "claude-native"
       ? CLAUDE_NATIVE_MODELS.map((m) => ({ id: m.id, label: m.label }))
       : [];
-  }, [hostModelOptions, harness]);
+  }, [hostModelOptions, harness, sandboxModels]);
+  const resolveModelId = (model: string) =>
+    harness === "codex-native"
+      ? findNativeModelOption(catalog, model)?.id
+      : modelOptions.find((row) => row.id === model)?.id;
   // The effort ladder follows the composer's; Codex varies per model.
   const effortLadder = (model: string | null): EffortOption[] | null =>
-    harnessTakesModel ? nativeEffortOptions(harness, hostModelOptions ?? [], model) : null;
+    harnessTakesModel ? nativeEffortOptions(harness, catalog, model) : null;
   // Codex ladders are known only once the catalog resolves the model.
   const effortLadderKnown = (model: string | null) => {
     if (harness !== "codex-native") return true;
-    const options = hostModelOptions ?? [];
-    const target = model === null ? options.find((m) => m.isDefault)?.id : model;
-    return findNativeModelOption(options, target) !== null;
+    const target = model === null ? catalog.find((m) => m.isDefault)?.id : model;
+    return findNativeModelOption(catalog, target) !== null;
   };
   /** The effort to show for a model: a known ladder that lacks the saved level shows none. */
   const shownEffort = (effort: string | null, model: string | null) => {
@@ -81,9 +101,61 @@ export function useAgentModelChoices(
   return {
     harnessTakesModel,
     modelOptions,
+    resolveModelId,
+    usingBuiltInModels:
+      sandboxModels === undefined && !hostModelOptions?.length && modelOptions.length > 0,
     effortLadder,
     knownEffortLevels,
     shownEffort,
     effortClearsOnModel,
+  };
+}
+
+/** A sandbox choice (including an unnamed provider) never reads a personal host's models. */
+export function useProjectAgentModelChoices(
+  agent: AvailableAgent | null,
+  hostId: string | null,
+  sandboxProvider: string | null | undefined,
+  poll = true,
+) {
+  const viewer = useViewerId();
+  const sandboxSelected = sandboxProvider !== undefined;
+  const harness = modelPickerHarness(agent) ?? null;
+  const preview = useNewSandboxModelCatalog(
+    sandboxProvider ?? null,
+    harness,
+    agent?.id ?? null,
+    viewer,
+    sandboxSelected && harness !== null,
+  );
+  const unavailable =
+    preview.unsupported || Boolean(preview.boundCatalogError || preview.defaultCatalogError);
+  const sandboxModels = sandboxSelected
+    ? newSandboxModelOptions(
+        harness,
+        preview.pending || unavailable ? undefined : preview.catalog,
+        preview.pending || unavailable,
+      )
+    : undefined;
+  const choices = useAgentModelChoices(agent, sandboxSelected ? null : hostId, {
+    poll,
+    sandboxModels,
+  });
+  return {
+    ...choices,
+    usingBuiltInModels: sandboxSelected
+      ? preview.catalog === undefined && choices.modelOptions.length > 0
+      : choices.usingBuiltInModels,
+    fromLastSession: preview.sessionCatalog !== undefined,
+    scopeKey: JSON.stringify([
+      viewer,
+      sandboxSelected ? sandboxProvider : hostId,
+      sandboxSelected,
+      agent?.id,
+      harness,
+    ]),
+    pending: preview.pending,
+    unsupported: preview.unsupported,
+    unavailable,
   };
 }
