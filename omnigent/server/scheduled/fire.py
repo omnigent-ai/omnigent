@@ -804,7 +804,7 @@ async def _continued_session_activity(deps: FireDeps, task: ScheduledTask) -> An
     return activity.get(session_id)
 
 
-def _session_is_busy(session_id: str, session: Any) -> bool:
+def session_is_busy(session_id: str, session: Any) -> bool:
     """Whether a session shows a turn in progress, or waits on an approval or a question."""
     from omnigent.server.routes._sessions.helpers import _session_status_from_cache
 
@@ -845,7 +845,7 @@ def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bo
 
     async def session_busy(task: ScheduledTask) -> bool:
         session = await _continued_session_activity(deps, task)
-        return session is not None and _session_is_busy(task.session_id or "", session)
+        return session is not None and session_is_busy(task.session_id or "", session)
 
     return session_busy
 
@@ -888,7 +888,7 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int, int], Awai
         latest = runs[0] if runs else None
         # The previous poll may still be on its way in, e.g. while a sandbox starts.
         delivering = latest is not None and latest.status in ("scheduled", "starting")
-        if _session_is_busy(task.session_id or "", session) or delivering:
+        if session_is_busy(task.session_id or "", session) or delivering:
             until = now + recheck_s
         else:
             until = session.updated_at + BUSY_QUIET_SECONDS

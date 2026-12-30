@@ -70,10 +70,12 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.conversation_store import record_background_tasks
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import (
+    FakeRunnerWebSocket,
     FakeSandboxLauncher,
     HostStartInvocation,
     build_agent_bundle,
@@ -4561,11 +4563,15 @@ async def test_resumable_managed_wake_ignores_stale_db_liveness(
     assert calls == ["wake islo"]
 
 
-@pytest.mark.parametrize("tunnel_found", [True, False], ids=["tunnel-found", "no-tunnel"])
+@pytest.mark.parametrize(
+    ("tunnel_found", "single_flight"),
+    [(True, True), (False, True), (True, False)],
+    ids=["tunnel-found", "no-tunnel", "tunnel-found-legacy"],
+)
 async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_paused(
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
     tunnel_found: bool,
+    single_flight: bool,
 ) -> None:
     """A paused Islo host wakes stale tunnels and signals re-address when online cross-replica.
 
@@ -4600,9 +4606,23 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
     assert conv is not None
     assert host_store.is_online("055e31f38d07908f171ebad4ff5cbe9c") is True
 
-    fake = FakeSandboxLauncher(can_resume=True)
+    def connect(start: HostStartInvocation) -> None:
+        host_store.upsert_on_connect(
+            host_id=start.host_id,
+            name=start.host_name,
+            user_id=RESERVED_USER_LOCAL,
+            managed_token=start.token,
+        )
+
+    # The first status poll triggers teardown; later running polls expose skip_if_running.
+    status_results = iter([False])
+
+    class WakeProvider(FakeSandboxLauncher):
+        def is_running(self, sandbox_id: str) -> bool:
+            return next(status_results, True)
+
+    fake = WakeProvider(can_resume=True, on_host_start=connect)
     fake.provider = "islo"  # type: ignore[misc]
-    fake.is_running = lambda _sandbox_id: False  # type: ignore[method-assign]
     config = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
             server_url="https://managed-test.example.com",
@@ -4612,56 +4632,44 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
         )
     )
     tracker = ManagedLaunchTracker()
-    calls: list[str] = []
-    host_deregistered: list[str] = []
-    runner_deregistered: list[tuple[str, bool]] = []
-    fresh_host_conn = SimpleNamespace(last_frame_at=time.time())
-    fresh_runner_session = object()
-    host_registry_state: dict[str, object | None] = {
-        "conn": fresh_host_conn if tunnel_found else None
-    }
-
-    def _finish_wake(**kwargs: object) -> None:
-        calls.append(f"wake skip_if_running={kwargs['skip_if_running']}")
-        tracker.begin(conv.id)
-        tracker.finish(conv.id)
-
-    def _deregister_host(host_id: str) -> bool:
-        host_deregistered.append(host_id)
-        removed = host_registry_state["conn"] is not None
-        host_registry_state["conn"] = None
-        return removed
-
-    monkeypatch.setattr(sessions_module, "_kick_managed_wake", _finish_wake)
+    host_registry = HostRegistry()
+    retired: list[str] = []
+    tunnel_registry = TunnelRegistry(on_retire=retired.append)
+    if tunnel_found:
+        host_registry.register(
+            conv.host_id,
+            FakeRunnerWebSocket(),
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="wake-host"),
+            owner=RESERVED_USER_LOCAL,
+        )
+    tunnel_registry.register(
+        "runner_stale_tunnel",
+        FakeRunnerWebSocket(),
+        HelloFrame(runner_version="0.1.0", frame_protocol_version=1),
+    )
     app_state = SimpleNamespace(
         host_store=host_store,
         sandbox_config=config,
         managed_launches=tracker,
-        host_registry=SimpleNamespace(
-            get=lambda _host_id: host_registry_state["conn"],
-            deregister=_deregister_host,
-        ),
-        tunnel_registry=SimpleNamespace(
-            get=lambda _runner_id: fresh_runner_session,
-            seconds_since_last_frame=lambda _session: 0.0,
-            deregister=lambda runner_id, *, retire: runner_deregistered.append(
-                (runner_id, retire)
-            ),
-        ),
+        host_registry=host_registry,
+        tunnel_registry=tunnel_registry,
     )
 
-    with pytest.raises(OmnigentError) as exc:
-        await sessions_module._maybe_wake_stale_resumable_managed_sandbox(
-            session_id=conv.id,
-            conv=conv,
-            app_state=app_state,
-            conversation_store=conv_store,
-        )
-    assert exc.value.code == ErrorCode.WRONG_REPLICA
-    assert calls == [f"wake skip_if_running={not tunnel_found}"]
-    assert host_deregistered == ["055e31f38d07908f171ebad4ff5cbe9c"]
-    # A stale tunnel is torn down, not handed off: its turns stay reconcilable here.
-    assert runner_deregistered == [("runner_stale_tunnel", False)]
+    enabled = {Feature.MANAGED_RESUME_SINGLE_FLIGHT} if single_flight else set()
+    with serving_features(enabled):
+        with pytest.raises(OmnigentError) as exc:
+            await sessions_module._maybe_wake_stale_resumable_managed_sandbox(
+                session_id=conv.id,
+                conv=conv,
+                app_state=app_state,
+                conversation_store=conv_store,
+            )
+        assert exc.value.code == ErrorCode.WRONG_REPLICA
+        assert fake.resumed == (["sb-stale-tunnel-islo"] if tunnel_found else [])
+        assert len(fake.host_starts) == (1 if tunnel_found else 0)
+    assert host_registry.get(conv.host_id) is None
+    assert tunnel_registry.get("runner_stale_tunnel") is None
+    assert retired == []
 
 
 @pytest.mark.parametrize(
