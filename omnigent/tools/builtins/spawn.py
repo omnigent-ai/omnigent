@@ -1029,6 +1029,7 @@ class SysSessionCreateTool(Tool):
             "An independent worker's optional "
             f"first message must contain 1–{SESSION_MESSAGE_MAX_CHARS} characters. "
             "Independent sessions do not forward replies: "
+            "follow the returned follow_up so you come back to them, "
             "read their status/history, and use sys_session_message for subsequent work. "
             "Returns {conversation_id, agent_id, title, status}, plus project_id "
             "and project_name for an independent session; the "

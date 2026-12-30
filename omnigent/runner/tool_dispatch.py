@@ -4234,6 +4234,18 @@ async def _create_waiting_out_rate_limits(
         backoff = min(backoff * 2, 5.0)
 
 
+# Returned with every independent session. Without it an agent starts its workers, ends
+# its turn, and never learns that they finished or stopped on a question.
+_INDEPENDENT_SESSION_FOLLOW_UP = (
+    "This session won't report back, and nothing brings you back when it finishes. Before "
+    "you end your turn, set one reminder with sys_reminder_set that covers every session you "
+    "started. When it fires, find them with sys_session_list (created_by_this_session: true), "
+    "read each with sys_session_get_info, report what finished, failed or waits for an answer, "
+    "and set another while any still run. If you can't set one, tell the user that nobody is "
+    "following these sessions."
+)
+
+
 async def _execute_session_create(
     args: _JsonObject,
     *,
@@ -4603,6 +4615,7 @@ async def _execute_session_create(
             "conversation_id": data["id"],
             "kind": "default",
             "family": data.get("family"),
+            "follow_up": _INDEPENDENT_SESSION_FOLLOW_UP,
             "status": data.get("status") or "created",
             "agent_id": data.get("agent_id") or agent_id,
             "title": data.get("title") or args.get("title"),
