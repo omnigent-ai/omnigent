@@ -43,6 +43,7 @@ _HEALTH_TIMEOUT_S = 60.0
 _TURN_OUTCOME_TIMEOUT_S = 150.0
 # A turn whose TUI the runner can't check must fail well before any startup budget.
 _REFUSED_PROBE_OUTCOME_TIMEOUT_S = 60.0
+_RUNNER_PROCESS_LOG = "runner-process.log"
 _ERROR_PILL = '[data-testid="error-pill"]'
 _BAD_FLAG = "--omni-telemetry-invalid-flag"
 
@@ -133,6 +134,8 @@ def _codex_startup_rig(
         "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN": binding_token,
         "OMNIGENT_RUNNER_PARENT_PID": str(os.getpid()),
         "RUNNER_SERVER_URL": base_url,
+        # The runner's logger writes here, not to its captured output.
+        "OMNIGENT_PROCESS_LOG_FILE": str(work / _RUNNER_PROCESS_LOG),
     }
 
     server_log = work / "server.log"
@@ -325,7 +328,7 @@ def probe_refused_codex_session(
             resource.prlimit(runner_pid, resource.RLIMIT_NPROC, (0, limits[1]))
 
         try:
-            yield base_url, session_id, refuse_runner_processes, work / "runner.log"
+            yield base_url, session_id, refuse_runner_processes, work / _RUNNER_PROCESS_LOG
         finally:
             with contextlib.suppress(ProcessLookupError):
                 resource.prlimit(runner_pid, resource.RLIMIT_NPROC, limits)
@@ -435,6 +438,15 @@ def test_codex_tui_at_host_process_limit_reports_host_cause(
     expect(page.locator(_ERROR_PILL).first).to_contain_text("ran out of processes")
 
 
+def _raised_in(log: Path) -> list[str]:
+    """The code locations and error types of the tracebacks in *log*, without messages."""
+    return re.findall(
+        r'^ *File ".*?", line \d+, in \S+|^[\w.]*(?:Error|Exception)\b',
+        log.read_text(errors="replace"),
+        re.MULTILINE,
+    )
+
+
 @pytest.mark.timeout(300)
 def test_codex_startup_the_runner_cannot_check_fails_with_host_cause(
     page: Page,
@@ -466,11 +478,7 @@ def test_codex_startup_the_runner_cannot_check_fails_with_host_cause(
         )
     except AssertionError as error:
         # Only the runner log names an unexpected cause. CI logs are public, so show no messages.
-        raised = re.findall(
-            r'^ *File ".*?", line \d+, in \S+|^[\w.]*(?:Error|Exception)\b',
-            runner_log.read_text(errors="replace"),
-            re.MULTILINE,
-        )
+        raised = _raised_in(runner_log)
         error.add_note("\n".join(["Raised in the runner:", *raised[-40:]]))
         raise
 
