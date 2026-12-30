@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -201,11 +202,26 @@ def _health_ok(url: str) -> bool:
         return False
 
 
+def _pair_record(home: Path) -> dict[str, object]:
+    with contextlib.suppress(OSError, ValueError):
+        return json.loads((home / ".omnigent" / "plane-pair.json").read_text())
+    return {}
+
+
+def _pair_supervisor_pid(home: Path) -> object:
+    parent = _pair_record(home).get("parent")
+    return parent.get("pid") if isinstance(parent, dict) else None
+
+
 def _recorded_pids(home: Path) -> list[int]:
-    """PIDs the CLI recorded under HOME: the server pidfile and the daemon registry."""
+    """PIDs the CLI recorded under HOME: the server pidfile, the pair and the daemon registry."""
     pids: list[int] = []
     with contextlib.suppress(OSError, ValueError, IndexError):
         pids.append(int((home / ".omnigent" / "local_server.pid").read_text().splitlines()[0]))
+    pair = _pair_record(home)
+    for entry in [pair.get("parent"), *(pair.get("children") or [])]:
+        if isinstance(entry, dict) and isinstance(entry.get("pid"), int):
+            pids.append(entry["pid"])
     for record in (home / ".omnigent" / "daemons").glob("*.json"):
         with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
             pids.append(int(json.loads(record.read_text())["pid"]))
@@ -243,18 +259,27 @@ def _stop_everything(home: Path, env: dict[str, str]) -> None:
 
 
 @pytest.mark.timeout(300)
-def test_upgrade_restarts_running_local_server_and_host(tmp_path: Path) -> None:
+@pytest.mark.parametrize("two_process", [False, True], ids=["single-process", "two-process"])
+def test_upgrade_restarts_running_local_server_and_host(tmp_path: Path, two_process: bool) -> None:
     """A background server + daemon running before `upgrade` are running again after it."""
-    home = tmp_path / "home"
-    home.mkdir()
     overrides = _fabricate_uv_tool_install(tmp_path)
-    with _simple_index(tmp_path) as index_url:
+    # A short HOME keeps the pair's sockets under the Unix socket path limit.
+    with (
+        tempfile.TemporaryDirectory(prefix="og-upgrade-") as short_home,
+        _simple_index(tmp_path) as index_url,
+    ):
+        home = Path(short_home)
         env = _isolated_env(home, {**overrides, "OMNIGENT_INDEX_URL": index_url})
         try:
+            if two_process:
+                pair = _omnigent(["server", "--background", "--two-process"], env)
+                assert pair.returncode == 0, f"{pair.stdout}\n{pair.stderr}"
             start = _omnigent(["start", "--no-open"], env)
             assert start.returncode == 0, f"{start.stdout}\n{start.stderr}"
             before = _server_status(env)
             assert before["running"] and before["daemon_attached"], before
+            if two_process:
+                assert _pair_supervisor_pid(home) == before["pid"], _pair_record(home)
             url = str(before["url"])
             assert _health_ok(url)
             before_version = _server_version(url)
@@ -290,5 +315,7 @@ def test_upgrade_restarts_running_local_server_and_host(tmp_path: Path) -> None:
                 before_version,
                 after_version,
             )
+            if two_process:
+                assert _pair_supervisor_pid(home) == after["pid"], _pair_record(home)
         finally:
             _stop_everything(home, env)
