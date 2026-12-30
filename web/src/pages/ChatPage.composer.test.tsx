@@ -64,6 +64,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import {
   bindConversationForTest,
   handleSessionEvent,
+  resetPendingInterruptsForTests,
   useChatStore,
   type ChatState,
 } from "@/store/chatStore";
@@ -813,13 +814,48 @@ describe("Composer Ctrl+C cancels the prompt just sent", () => {
     clearSessionDrafts();
   });
 
-  /** Ctrl+C once the prompt is back, returning the stop's not-stopped callback. */
-  async function cancelAndRestore(props: ReturnType<typeof composerProps>) {
+  /** Composer props whose Stop is the store's own, its interrupt POST answered by *answer*. */
+  function stopThroughStore(answer: () => Promise<Response>) {
+    useChatStore.setState({
+      status: "streaming",
+      sessionStatus: "running",
+      activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+      stopRequested: false,
+    });
+    const passThrough = globalThis.fetch;
+    const fetched = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((input, init) =>
+        String(input) === `/v1/sessions/${CONV}/events` && init?.method === "POST"
+          ? answer()
+          : passThrough(input, init),
+      );
+    onTestFinished(() => {
+      fetched.mockRestore();
+      resetPendingInterruptsForTests();
+      useChatStore.setState({ status: "idle", sessionStatus: "idle", activeResponse: null });
+    });
+    return composerProps({
+      status: "streaming",
+      isWorking: true,
+      onStop: (options) => useChatStore.getState().stop(options),
+    });
+  }
+
+  /** An interrupt answer held back until `refuse()`, then a server error. */
+  function heldRefusal() {
+    let refuse = () => {};
+    const answered = new Promise<void>((resolve) => {
+      refuse = resolve;
+    });
+    return { answer: () => answered.then(() => new Response("{}", { status: 500 })), refuse };
+  }
+
+  /** Ctrl+C in the composer, once its prompt is back. */
+  async function cancelAndRestore() {
     fireEvent.keyDown(textarea(), CTRL_C);
     await act(async () => {});
     expect(textarea()).toHaveValue("refactor the parser");
-    const notStopped = vi.mocked(props.onStop).mock.calls[0]![0]!.onNotStopped!;
-    return () => act(() => notStopped());
   }
 
   it("stops the turn and puts an unanswered prompt back in the composer", () => {
@@ -832,20 +868,40 @@ describe("Composer Ctrl+C cancels the prompt just sent", () => {
     expect(props.onSend).not.toHaveBeenCalled();
   });
 
+  it("keeps the restored prompt once the agent takes the stop", async () => {
+    render(<Composer {...stopThroughStore(async () => Response.json({ queued: false }))} />);
+    await cancelAndRestore();
+    await waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
+    expect(textarea()).toHaveValue("refactor the parser");
+  });
+
   it("takes the prompt back out if the stop doesn't reach the agent", async () => {
+    const { answer, refuse } = heldRefusal();
+    render(<Composer {...stopThroughStore(answer)} />);
+    await cancelAndRestore();
+    refuse();
+    await waitFor(() => expect(textarea()).toHaveValue(""));
+    expect(useChatStore.getState().sessionStatus).toBe("running");
+  });
+
+  it("takes the prompt back even when the stop is refused before it shows", async () => {
     const props = composerProps({ status: "streaming", isWorking: true });
+    vi.mocked(props.onStop).mockImplementation((options) => options?.onNotStopped?.());
     render(<Composer {...props} />);
-    const stopRefused = await cancelAndRestore(props);
-    stopRefused();
+    fireEvent.keyDown(textarea(), CTRL_C);
+    await act(async () => {});
+    expect(props.onStop).toHaveBeenCalledTimes(1);
     expect(textarea()).toHaveValue("");
   });
 
   it("keeps a restored prompt the user edited when the stop doesn't reach the agent", async () => {
-    const props = composerProps({ status: "streaming", isWorking: true });
-    render(<Composer {...props} />);
-    const stopRefused = await cancelAndRestore(props);
+    const { answer, refuse } = heldRefusal();
+    render(<Composer {...stopThroughStore(answer)} />);
+    await cancelAndRestore();
     fireEvent.change(textarea(), { target: { value: "refactor the lexer" } });
-    stopRefused();
+    refuse();
+    await waitFor(() => expect(useChatStore.getState().stopRequested).toBe(false));
+    await act(async () => {});
     expect(textarea()).toHaveValue("refactor the lexer");
   });
 

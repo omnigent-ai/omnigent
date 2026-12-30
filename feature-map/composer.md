@@ -1610,6 +1610,17 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   `tests/server/integration/test_host_session_binding.py::test_managed_launch_action_required_reaches_snapshot_and_stream`
   covers the server. Nothing in this repo emits the stage, so a live check needs
   a deployment that does.
+- **`cancel-sent-prompt`:** no browser-level coverage. Component tests in
+  `web/src/pages/ChatPage.composer.test.tsx` cover the restore, the take-back
+  after a refused stop through the real store, queue recall, key repeats and the
+  no-op cases; `web/src/components/chat/cancelSentPrompt.test.ts` covers which
+  prompts come back. Manually, give the mock model a delayed reply, send a
+  prompt, and press Ctrl+C in the empty message box before the reply: the turn
+  stops and the prompt is back. While a turn runs, send a follow-up so it
+  queues, then press Ctrl+C: it comes back and Interrupt stays. Select text and
+  press Ctrl+C: it copies. In the Windows and Linux desktop app, Edit > Copy is
+  also bound to Ctrl+C; the page still gets the key (checked on Linux with an
+  OS-level key press), and with nothing selected Copy does nothing.
 - **`new-session-hotkey`:**
   `tests/e2e_ui/sessions/test_new_session_hotkey.py::test_new_session_hotkey_from_focused_composer`
 - **`import-bundle`:** no browser-level coverage; the web unit tests for the

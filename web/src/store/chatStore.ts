@@ -270,7 +270,10 @@ import {
 import { toast } from "sonner";
 
 export interface StopOptions {
-  /** Runs if the agent may still be working: the stop was refused or couldn't be confirmed. */
+  /**
+   * Runs if the agent may still be working: the stop was refused or couldn't be confirmed.
+   * A turn that ends, or gives way to a later one, counts as stopped however it ended.
+   */
   onNotStopped?: () => void;
 }
 
@@ -1808,7 +1811,8 @@ function endsTurn(status: SessionStatus): boolean {
 
 /** Tell a waiting stop's callers that the agent may still be working on its turn. */
 function notifyNotStopped(pending: { onNotStopped: (() => void)[] } | undefined): void {
-  for (const notify of pending?.onNotStopped ?? []) notify();
+  // Queued, so a failing caller can't cut short the store update that reports it.
+  for (const notify of pending?.onNotStopped ?? []) queueMicrotask(notify);
 }
 
 /** Drop a session's waiting Interrupt, including a rate-limit resend not yet sent. */
@@ -7634,9 +7638,13 @@ function reconnectStatusPatch(
     !superseded &&
     pendingStopTurnUnknown(session.id, session.activeResponseId);
   if (endsTurn(session.status) || stopTurnUnknown || superseded) {
+    const pendingStop = pendingInterrupts.get(session.id);
     patch.stopRequested = false;
     cancelPendingInterrupt(session.id);
-    if (stopTurnUnknown) toast.info(UNCONFIRMED_STOP_NOTICE);
+    if (stopTurnUnknown) {
+      toast.info(UNCONFIRMED_STOP_NOTICE);
+      notifyNotStopped(pendingStop);
+    }
   }
   // `waiting` is a TURN-END snapshot (the turn finished; only background work
   // outlives it), so it settles the local send lifecycle like `idle` — it must

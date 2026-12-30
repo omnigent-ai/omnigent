@@ -5149,17 +5149,26 @@ function ComposerImpl(
       return true;
     }
     const sessionId = useChatStore.getState().conversationId;
-    let restored: string | null = null;
+    let restored: string | undefined;
+    let notStopped = false;
     // If the agent works on after all, an unedited prompt left here would be sent twice.
-    const takeBack = () => {
+    const takeBackIfUnedited = () => {
       const textarea = tailTextareaRef.current;
-      if (useChatStore.getState().conversationId !== sessionId || textarea === null) return;
-      if (restored !== null && textarea.value === restored) restoreRecalledText("");
+      if (!notStopped || restored === undefined || textarea === null) return;
+      if (useChatStore.getState().conversationId !== sessionId) return;
+      if (textarea.value === restored) restoreRecalledText("");
     };
-    onStop({ onNotStopped: takeBack });
+    onStop({
+      onNotStopped: () => {
+        notStopped = true;
+        takeBackIfUnedited();
+      },
+    });
     loadSentMessageText(prompt);
+    // The restored text as shown; a refusal that came back first is acted on here.
     queueMicrotask(() => {
-      restored = tailTextareaRef.current?.value ?? null;
+      restored = tailTextareaRef.current?.value;
+      takeBackIfUnedited();
     });
     return true;
   };
