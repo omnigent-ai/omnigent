@@ -1984,6 +1984,26 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     app, client, project, binding, original = await _manager(make)
     path = f"{_links(project)}/{binding['id']}"
     assert binding["desired_state"] == "active"
+
+    def unreadable(_project: Any) -> None:
+        raise RuntimeError("team directory unavailable")
+
+    async def refused(action: str, task_id: str) -> None:
+        # A team that can't be read refuses before the link or its scheduled watcher changes.
+        def saved() -> tuple[Any, Any]:
+            doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+            return doc.payload, app.state.scheduled_task_store.get(task_id)
+
+        before = saved()
+        app.state.factory.factory_team = unreadable
+        try:
+            with pytest.raises(RuntimeError, match="team directory unavailable"):
+                await client.post(f"{path}/{action}")
+        finally:
+            app.state.factory.factory_team = None
+        assert saved() == before
+
+    await refused("pause", original.id)
     paused = await client.post(path + "/pause")
     assert paused.status_code == 200, paused.text
     assert paused.json()["desired_state"] == "paused"
@@ -2014,6 +2034,7 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     assert task.prompt == manager_configuration(project, binding["id"], CHANNEL)["prompt"]
     assert task.rrule == manager_configuration(project, binding["id"], CHANNEL)["rrule"]
     assert app.state.scheduled_task_store.get(original.id) is None
+    await refused("resume", task.id)
     resumed = await client.post(path + "/resume")
     assert resumed.status_code == 200 and resumed.json()["desired_state"] == "active"
     assert app.state.scheduled_task_store.get(task.id).state == "active"
