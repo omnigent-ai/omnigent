@@ -5423,8 +5423,10 @@ function ComposerImpl(
           : undefined
       }
       className={cn(
-        "chat-composer-form relative px-6 pb-[max(20px,env(safe-area-inset-bottom))]",
-        isMobile && "z-20 px-4 pb-[max(16px,env(safe-area-inset-bottom))]",
+        "chat-composer-form relative",
+        isMobile
+          ? "z-20 mx-4 pb-[max(16px,env(safe-area-inset-bottom))]"
+          : "px-6 pb-[max(20px,env(safe-area-inset-bottom))]",
       )}
     >
       {replaceDraftDialog}

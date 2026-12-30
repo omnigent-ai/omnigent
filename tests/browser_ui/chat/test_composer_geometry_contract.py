@@ -1631,10 +1631,10 @@ def test_scrollbar_thumb_drags_by_touch(
 ) -> None:
     chat = chat_session_contract
     seed_long_transcript(chat, 30, paragraphs=6)
-    # Desktop layout: the mobile composer overlays the thumb parked at the bottom.
     open_live(page, chat, {"width": 1200, "height": 1280})
     tag_scroller(page)
-    expect(page.get_by_test_id("transcript-scrollbar-thumb")).to_be_visible()
+    thumb = page.get_by_test_id("transcript-scrollbar-thumb")
+    expect(thumb).to_be_visible()
     # The first drag over rows replaces their estimated heights with measured ones, which
     # shrinks the scroll range under it. Warm them up so both drags travel the same range.
     park_at_bottom(page)
@@ -1656,3 +1656,11 @@ def test_scrollbar_thumb_drags_by_touch(
     drag_thumb_with_touch(page, -200)
     touch_delta = bottom["scrollTop"] - scroll_state(page)["scrollTop"]
     assert touch_delta > mouse_delta * 0.5, page.evaluate("() => window.__thumbEvents")
+
+    page.set_viewport_size(PHONE)
+    assert settled_geometry(page)["mobileOverlay"]
+    park_at_bottom(page)
+    assert_no_overlap(box(thumb), box(page.locator("[data-composer-card]")))
+    drag_thumb_with_touch(page, -200)
+    state = scroll_state(page)
+    assert state["max"] - state["scrollTop"] > 200, state
