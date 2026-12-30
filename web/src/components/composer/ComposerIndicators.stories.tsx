@@ -176,3 +176,14 @@ export const ContextRingNarrow: Story = {
   decorators: [compactIndicatorEnvironment],
   render: () => <CompactIndicatorRow narrow />,
 };
+
+export const ContextRingFillLevels: Story = {
+  decorators: [compactIndicatorEnvironment],
+  render: () => (
+    <div className="flex items-center gap-4 rounded-lg border bg-card px-2 py-1.5">
+      <ComposerContextRing contextWindow={200_000} tokensUsed={0} />
+      <ComposerContextRing contextWindow={200_000} tokensUsed={83_400} />
+      <ComposerContextRing contextWindow={200_000} tokensUsed={191_000} />
+    </div>
+  ),
+};

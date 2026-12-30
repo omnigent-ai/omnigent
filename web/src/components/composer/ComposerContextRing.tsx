@@ -97,7 +97,7 @@ export function ComposerContextRing({
       type="button"
       data-testid="composer-context-ring"
       className={cn(
-        "flex shrink-0 items-center rounded-full bg-transparent p-0 text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+        "flex shrink-0 items-center gap-1 rounded-full bg-transparent p-0 text-xs leading-4 font-normal text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background",
         className,
       )}
       aria-label={`${usedPct}% of context used`}
@@ -136,6 +136,7 @@ export function ComposerContextRing({
           />
         )}
       </svg>
+      <span className="tabular-nums">{usedPct}%</span>
     </button>
   );
   const tokensLine = (
