@@ -438,6 +438,8 @@ def create_projects_router(
             return owned
         if not factory.enabled_for(user_id):
             return None
+        if not factory.supports_manager_project_deletion():
+            return None
         project = factory.project(project_id, refresh_gate=False)
         if (
             project is None
@@ -462,7 +464,8 @@ def create_projects_router(
         unfile (clearing their ``project_id``). Factory tickets must first be
         explicitly removed through POST ``/projects/{project_id}/tickets:delete-all``
         until its ``remaining`` count is zero; this DELETE never removes tickets.
-        A Manager of a Factory project that is on deletes it as its owner would.
+        A Manager of a Factory project that is on deletes it as its owner would,
+        unless the access provider has custom transactional grant cleanup.
 
         :param request: The incoming request, used to identify the user.
         :param project_id: The project to delete.

@@ -998,7 +998,12 @@ class SqlAlchemyProjectStore(ProjectStore):
                     return None
                 if actor_user_id is not None and self.sql_grants_ready():
                     # Remove the Manager's retained grant only when no cleanup can request a retry.
-                    delete_project_shares_batch(session, project_id)
+                    if delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH:
+                        # Roll back so the Manager can still authorize a retry.
+                        raise OmnigentError(
+                            "Project share cleanup is incomplete; try deleting it again",
+                            code=ErrorCode.CONFLICT,
+                        )
                 session.execute(
                     delete(SqlPreference).where(
                         SqlPreference.workspace_id == current_workspace_id(),
