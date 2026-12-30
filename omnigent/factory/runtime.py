@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, NamedTuple, Protocol, TypeGuard, TypeVar
 
 from omnigent.db.account_authority import (
     account_authority_scope,
@@ -473,6 +473,13 @@ def role_session_event(
     )
 
 
+class RoleMemoryGuidance(NamedTuple):
+    """A role's launch-only checkpoint and shared memory index."""
+
+    checkpoint: str | None = None
+    index: str | None = None
+
+
 class FactoryRuntime:
     """Factory's gates and stores for one server.
 
@@ -603,9 +610,9 @@ class FactoryRuntime:
         self._lock = threading.Lock()
         self._stores: dict[str, Any] = {}
         self._tool_providers: list[FactoryToolProvider] = []
-        self._working_state_provider: Callable[[Project, ProjectIdentity], str | None] | None = (
-            None
-        )
+        self._working_state_provider: (
+            Callable[[Project, ProjectIdentity], RoleMemoryGuidance] | None
+        ) = None
         self._cost_callbacks: list[_SessionCallback[SessionCostDelta]] = []
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
@@ -800,7 +807,7 @@ class FactoryRuntime:
         return self._sessions
 
     def register_working_state_guidance(
-        self, provider: Callable[[Project, ProjectIdentity], str | None]
+        self, provider: Callable[[Project, ProjectIdentity], RoleMemoryGuidance]
     ) -> Callable[[], None]:
         """Register beta's role-memory reader without importing it at the call site."""
         with self._lock:
@@ -815,6 +822,13 @@ class FactoryRuntime:
 
     def working_state_guidance(self, project: Project, identity: ProjectIdentity) -> str | None:
         """Read a verified role's state after its caller checked the project gate."""
+        parts = self.role_memory_guidance(project, identity)
+        return "\n\n".join(block for block in parts if block) or None
+
+    def role_memory_guidance(
+        self, project: Project, identity: ProjectIdentity
+    ) -> RoleMemoryGuidance:
+        """Read the checkpoint and index together after the caller checked the project gate."""
         with self._lock:
             provider = self._working_state_provider
         if (
@@ -823,7 +837,7 @@ class FactoryRuntime:
             or not self.enabled_for(project.user_id)
             or not self.beta_ready()
         ):
-            return None
+            return RoleMemoryGuidance()
         try:
             return provider(project, identity)
         except Exception as error:  # noqa: BLE001 - Optional state must not suppress startup text.
@@ -833,7 +847,7 @@ class FactoryRuntime:
                 project.id,
                 type(error).__name__,
             )
-            return None
+            return RoleMemoryGuidance()
 
     @contextmanager
     def bounded_session_reads(
@@ -2640,6 +2654,26 @@ class FactoryRuntime:
         """Notify external providers even when SQL cleanup is unavailable."""
         if tables_ready or not self.uses_sql_sharing():
             self._access_provider.on_project_deleted(project)
+
+    def supports_manager_project_deletion(self) -> bool:
+        """Whether provider cleanup leaves a deleting Manager's grant intact for retries."""
+        from omnigent.factory.sharing_policy import SharingPolicyProvider
+        from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+
+        provider = self._access_provider
+        while isinstance(provider, SharingPolicyProvider):
+            if (
+                type(provider).cleanup_project_grants
+                is not SharingPolicyProvider.cleanup_project_grants
+            ):
+                return False
+            provider = provider.inner
+        cleanup = getattr(provider, "cleanup_project_grants", None)
+        return (
+            cleanup is None
+            or getattr(cleanup, "__func__", None)
+            is DefaultProjectAccessProvider.cleanup_project_grants
+        )
 
     def uses_sql_sharing(self) -> bool:
         """Whether membership changes participate in the project's SQL transaction."""

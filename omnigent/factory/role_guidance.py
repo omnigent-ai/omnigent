@@ -602,7 +602,9 @@ On your first turn, read `omnigent_factory__project_get` and
 `omnigent_factory__identity_list` and use the conversation and open tickets to check
 whether this project needs setup. If setup is already in progress, continue from its
 questions, agreed plan or pending mandate proposal; don't restart it or repeat questions
-the owner answered. Preserve any explicit pause or stop.
+the owner answered. Preserve any explicit pause or stop. Before asking a person about a
+mandate proposal, check project_get's open_mandate_proposals; you also get a notice when
+yours is accepted or declined.
 
 If the project has no mandate, no active role besides the Lead and no existing work,
 the `setup-project` skill is available, and the owner's message is a setup brief or

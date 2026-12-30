@@ -292,6 +292,13 @@ class FactoryInstructionsProvider:
     def current_instructions(self, conversation: Conversation) -> str | None:
         return self.current_launch(conversation)[0]
 
+    def current_instruction_texts(
+        self, conversation: Conversation
+    ) -> tuple[str | None, str | None]:
+        """Return launch and update text from the same project snapshot."""
+        text, update_text, _window = self._current_launch(conversation)
+        return text, update_text
+
     def on_read_failure(
         self, conversation: Conversation
     ) -> Callable[[], list[ConversationItem]] | None:
@@ -356,13 +363,21 @@ class FactoryInstructionsProvider:
 
     def current_launch(self, conversation: Conversation) -> tuple[str | None, int | None]:
         """The instructions and the launch window, from one read in the workspace's scope."""
+        text, _update_text, window = self._current_launch(conversation)
+        return text, window
+
+    def _current_launch(
+        self, conversation: Conversation
+    ) -> tuple[str | None, str | None, int | None]:
         _notice_owner.set(None)
         project_id = conversation.project_id
         if not project_id or not self.applies(conversation):
-            return None, None
+            return None, None, None
         # Session-init reads run with no principal, so the sealed settings need the scope.
         with background_scope(current_workspace_id()):
-            text, window, disabled = self._instructions_in_scope(conversation, project_id)
+            text, update_text, window, disabled = self._instructions_in_scope(
+                conversation, project_id
+            )
         with self._notice_lock:
             self._notice_history.pop((current_workspace_id(), conversation.id), None)
         window = None if disabled else window
@@ -371,7 +386,7 @@ class FactoryInstructionsProvider:
         if launch is not None:
             launch.state = LaunchWindowState.DISABLED if disabled else LaunchWindowState.RESOLVED
             launch.auto_compact_window = window
-        return text, window
+        return text, update_text, window
 
     def launch_window(self, conversation: Conversation) -> int | None:
         """The window a launch of *conversation* uses, read with its instructions."""
@@ -379,13 +394,14 @@ class FactoryInstructionsProvider:
 
     def _instructions_in_scope(
         self, conversation: Conversation, project_id: str
-    ) -> tuple[str | None, int | None, bool]:
+    ) -> tuple[str | None, str | None, int | None, bool]:
         project = self._runtime.project(project_id)
         if project is not None and self._runtime.enabled_for(project.user_id):
             _notice_owner.set((project.user_id,))
         if project is None or not self._runtime.project_active(project):
-            return None, None, True
+            return None, None, None, True
         blocks = []
+        state_index = None
         settings = factory_settings(project.config)
         mandate = settings.get("mandate")
         if isinstance(mandate, str) and mandate.strip():
@@ -461,8 +477,12 @@ class FactoryInstructionsProvider:
         )
         if identity is not None:
             blocks.append(identity_block(identity.name, identity.instructions))
-            if state := self._runtime.working_state_guidance(project, identity):
-                blocks.append(state)
+            memory = self._runtime.role_memory_guidance(project, identity)
+            if memory.checkpoint:
+                state_index = len(blocks)
+                blocks.append(memory.checkpoint)
+            if memory.index:
+                blocks.append(memory.index)
         if WORK_RULES_SETTING in settings:
             rules = project_work_rules(settings)
             guidance = "\n\n".join(
@@ -507,4 +527,10 @@ class FactoryInstructionsProvider:
                 connections_on=connections_on,
             )
         )
-        return "\n\n".join((UNTRUSTED_INPUT_NOTICE, *blocks)), window, False
+        update_blocks = [block for index, block in enumerate(blocks) if index != state_index]
+        return (
+            "\n\n".join((UNTRUSTED_INPUT_NOTICE, *blocks)),
+            "\n\n".join((UNTRUSTED_INPUT_NOTICE, *update_blocks)),
+            window,
+            False,
+        )

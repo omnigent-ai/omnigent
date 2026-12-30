@@ -23418,7 +23418,7 @@
     },
     "/v1/projects/{project_id}": {
       "delete": {
-        "description": "Delete one of the caller's projects.\n\nMember sessions are not deleted; they are left for the caller to\nunfile (clearing their `project_id`). Factory tickets must first be\nexplicitly removed through POST `/projects/{project_id}/tickets:delete-all`\nuntil its `remaining` count is zero; this DELETE never removes tickets.\n\n**Returns:** `{\"id\": ..., \"object\": \"project.deleted\", \"deleted\": True}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned by the caller; 409 if tickets remain or another bounded share-cleanup batch requires retrying DELETE.",
+        "description": "Delete one of the caller's projects, or a Factory project they manage.\n\nMember sessions are not deleted; they are left for the caller to\nunfile (clearing their `project_id`). Factory tickets must first be\nexplicitly removed through POST `/projects/{project_id}/tickets:delete-all`\nuntil its `remaining` count is zero; this DELETE never removes tickets.\nA Manager of a Factory project that is on deletes it as its owner would,\nunless the access provider has custom transactional grant cleanup.\n\n**Returns:** `{\"id\": ..., \"object\": \"project.deleted\", \"deleted\": True}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned or managed by the caller; 403 for a member without Manage or an agent acting for a Manager; 409 if tickets remain or another bounded share-cleanup batch requires retrying DELETE.",
         "operationId": "delete_project_v1_projects__project_id__delete",
         "parameters": [
           {

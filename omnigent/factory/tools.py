@@ -491,6 +491,14 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         ),
     }
 
+    if call.factory.may_be_enabled():
+        from omnigent.factory.beta.mandates import open_proposals_for_agent
+
+        result["open_mandate_proposals"] = await to_thread_joined(
+            open_proposals_for_agent, call.factory, project.id, call.conversation.id
+        )
+    else:
+        result["open_mandate_proposals"] = []
     rules = project_work_rules(settings)
     result["work_rules"] = rules.api_document()
     if rules.error:
@@ -920,7 +928,10 @@ TOOLS: tuple[_Tool, ...] = (
         "project_get",
         "Read this project's mandate, its ordered stages with the end stages (done or "
         "cancelled) last, its max_concurrent_helpers limit, and the identity this session "
-        "works as with its project-specific instructions. Re-read it when they may have "
+        "works as with its project-specific instructions. open_mandate_proposals lists "
+        "waiting proposal ids and proposed_at times, newest first; yours says whether "
+        "this session proposed each one. null means the proposals couldn't be read. "
+        "Re-read it when they may have "
         "changed: the newest text wins over what you were started with." + _SCOPE,
         _NoArguments,
         _project,

@@ -75,7 +75,9 @@ implements them separately, so a fix for one harness does not reach the others.
   named `claude`, directly or through parsed `env` wrappers. Sandboxed automatic
   launches also require a command that resolves to `claude`; opaque wrappers are
   refused because they can hide Claude's working directory or config home. Use a
-  supported command or the default launch. CLI composition
+  supported command or the default launch. Sandboxed sessions also can't move into
+  or out of a worktree (`EnterWorktree`/`ExitWorktree` are refused), because that
+  would move the transcript out of its pinned folder. CLI composition
   requires an upgraded runner. Invalid merged settings refuse startup with a
   configuration error. Unreadable or malformed inputs keep their original argument
   and emit a warning without settings contents.

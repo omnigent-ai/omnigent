@@ -20264,12 +20264,18 @@ def _worktree_move_hook_entries(settings: dict[str, Any]) -> list[dict[str, Any]
     ]
 
 
-def test_sandboxed_bridge_refuses_worktree_moves_before_the_tool_runs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sandboxed", [True, False], ids=["sandboxed", "unsandboxed"])
+def test_sandboxed_bridge_refuses_worktree_moves_before_the_tool_runs(
+    tmp_path: Path, sandboxed: bool
+) -> None:
     # A worktree move would strand forwarding, so a sandboxed session is denied before it moves.
-    bridge_dir, _root, _outside = _sandboxed_bridge(tmp_path)
+    bridge_dir, _root, _outside = _sandboxed_bridge(tmp_path, sandboxed=sandboxed)
 
     entries = _worktree_move_hook_entries(claude_native_bridge.build_hook_settings(bridge_dir))
 
+    if not sandboxed:
+        assert entries == []
+        return
     assert len(entries) == 1
     assert entries[0]["onFailure"] == "block"
     result = subprocess.run(
@@ -20289,77 +20295,45 @@ def test_sandboxed_bridge_refuses_worktree_moves_before_the_tool_runs(tmp_path: 
     )
 
 
-def test_unsandboxed_bridge_worktree_moves_are_unchanged(tmp_path: Path) -> None:
-    bridge_dir, _root, _outside = _sandboxed_bridge(tmp_path, sandboxed=False)
-
-    assert _worktree_move_hook_entries(claude_native_bridge.build_hook_settings(bridge_dir)) == []
-
-
-def test_sandboxed_bridge_refuses_a_reported_transcript_outside_its_root(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "path_kind",
+    ["outside", "another-project", "final-symlink", "ancestor-symlink", "dot-dot", "cold-record"],
+)
+def test_sandboxed_bridge_refuses_a_transcript_outside_its_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_kind: str
+) -> None:
     bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
-
-    _start_session(bridge_dir, outside)
-
+    path = outside
+    if path_kind == "another-project":
+        path = root.parent / "-other-workspace" / "other-session.jsonl"
+        path.parent.mkdir()
+        path.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    elif path_kind == "final-symlink":
+        path = root / "session-1.jsonl"
+        path.symlink_to(outside)
+    elif path_kind == "ancestor-symlink":
+        (root / "session-1").symlink_to(outside.parent, target_is_directory=True)
+        path = root / "session-1" / outside.name
+    elif path_kind == "dot-dot":
+        subagents = root / "session-1" / "subagents"
+        (subagents / "agent-..").mkdir(parents=True)
+        # A tampered sub-agent id of "../../../../../outside/secret" names this file.
+        path = subagents / "agent-.." / ".." / ".." / ".." / ".." / ".." / "outside" / outside.name
+    elif path_kind == "cold-record":
+        # Another process starts with empty memory and loads the pinned root from its record.
+        _forget_transcript_roots(monkeypatch)
+        pinned, root = root, claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert root == pinned
+    # The path reaches the outside transcript, but neither a hook's report nor a read takes it.
+    assert path.read_text(encoding="utf-8") == _ASSISTANT_LINE
+    _start_session(bridge_dir, path)
     assert read_transcript_path(bridge_dir) is None
-    inside = root / "session-1.jsonl"
+    assert _read_items(path, root) == []
+    inside = root / "session-2.jsonl"
     inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
     _start_session(bridge_dir, inside)
     assert read_transcript_path(bridge_dir) == inside
     assert [item.item_type for item in _read_items(inside, root)] == ["message"]
-
-
-def test_sandboxed_bridge_refuses_another_projects_transcript(tmp_path: Path) -> None:
-    bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
-    other_project = root.parent / "-other-workspace" / "other-session.jsonl"
-    other_project.parent.mkdir()
-    other_project.write_text(_ASSISTANT_LINE, encoding="utf-8")
-
-    _start_session(bridge_dir, other_project)
-
-    assert read_transcript_path(bridge_dir) is None
-    assert _read_items(other_project, root) == []
-
-
-def test_sandboxed_bridge_refuses_a_transcript_symlinked_out_of_its_root(tmp_path: Path) -> None:
-    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
-    link = root / "session-1.jsonl"
-    link.symlink_to(outside)
-
-    _start_session(bridge_dir, link)
-
-    assert read_transcript_path(bridge_dir) is None
-
-
-def test_sandboxed_read_refuses_a_transcript_swapped_for_a_symlink(tmp_path: Path) -> None:
-    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
-    transcript = root / "session-1.jsonl"
-    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
-    transcript.unlink()
-    transcript.symlink_to(outside)
-
-    assert _read_items(transcript, root) == []
-
-
-def test_sandboxed_read_refuses_an_ancestor_folder_swapped_for_a_symlink(tmp_path: Path) -> None:
-    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
-    (root / "session-1").symlink_to(outside.parent, target_is_directory=True)
-    transcript = root / "session-1" / outside.name
-    assert transcript.read_text(encoding="utf-8") == _ASSISTANT_LINE
-
-    assert _read_items(transcript, root) == []
-
-
-def test_sandboxed_read_refuses_a_dot_dot_path_out_of_its_root(tmp_path: Path) -> None:
-    _bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
-    subagents = root / "session-1" / "subagents"
-    (subagents / "agent-..").mkdir(parents=True)
-    # A tampered sub-agent id of "../../../../../outside/secret" names this file.
-    escaping = (
-        subagents / "agent-.." / ".." / ".." / ".." / ".." / ".." / "outside" / "secret.jsonl"
-    )
-    assert escaping.read_text(encoding="utf-8") == _ASSISTANT_LINE
-
-    assert _read_items(escaping, root) == []
 
 
 def test_sandboxed_bridge_drops_a_crafted_hooks_jsonl_transcript_path(tmp_path: Path) -> None:
@@ -20424,7 +20398,7 @@ _REWOUND_TRANSCRIPT = "".join(
     ["cursor-fingerprint", "poll-snapshot", "rewind-examined-end", "rewind-branched-prompt"],
 )
 def test_sandboxed_transcript_readers_do_not_read_through_a_symlink(
-    tmp_path: Path, reader: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str
 ) -> None:
     from omnigent.harnesses.claude_native import forwarder, rewind
 
@@ -20462,6 +20436,18 @@ def test_sandboxed_transcript_readers_do_not_read_through_a_symlink(
     }
     read, refused = readers[reader]
     assert read(None) != refused
+    if reader == "rewind-branched-prompt":
+        real_stat = os.stat
+
+        def stat_then_swap(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            # A size taken by path sees the link's target, then a rewound transcript in its place.
+            status = real_stat(path, *args, **kwargs)
+            if os.fspath(path) == os.fspath(link) and os.path.islink(link):
+                link.unlink()
+                link.write_text(_REWOUND_TRANSCRIPT, encoding="utf-8")
+            return status
+
+        monkeypatch.setattr(os, "stat", stat_then_swap)
 
     assert read(root) == refused
 
@@ -20591,6 +20577,29 @@ def test_sandboxed_read_logs_once_when_its_root_becomes_unusable(
                 root.chmod(0o700)
     warnings = [record for record in caplog.records if "transcript root" in record.getMessage()]
     assert len(warnings) == 1
+
+
+@pytest.mark.timeout(30, method="signal")
+@pytest.mark.parametrize("swap", ["fifo", "outside-symlink"])
+def test_sandboxed_submit_check_reads_nothing_swapped_in_after_capture(
+    tmp_path: Path, swap: str
+) -> None:
+    from omnigent.harnesses.claude_native import submit_verification
+
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    transcript = root / "session-1.jsonl"
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    boundary = submit_verification.capture_submit_boundary(transcript, "session-1", root)
+    assert boundary is not None
+    # Outside, the captured prefix and then a fresh record the check would take.
+    outside.write_text(_ASSISTANT_LINE * 2, encoding="utf-8")
+    transcript.unlink()
+    if swap == "fifo":
+        os.mkfifo(transcript)
+    else:
+        transcript.symlink_to(outside)
+
+    assert submit_verification.read_fresh_submit_records(boundary) == []
 
 
 def test_unsandboxed_bridge_reads_reported_transcripts_as_before(
@@ -21050,21 +21059,6 @@ def test_transcript_read_cycle_does_not_keep_a_missing_root_for_the_next_cycle(
         assert found == root
         assert read_transcript_path(bridge_dir) is None
         assert _read_items(outside, found) == []
-
-
-def test_sandboxed_root_holds_in_a_process_without_runner_memory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
-    inside = root / "session-1.jsonl"
-    inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
-    _forget_transcript_roots(monkeypatch)
-
-    found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
-
-    assert found == root
-    assert _read_items(outside, found) == []
-    assert [item.item_type for item in _read_items(inside, found)] == ["message"]
 
 
 @pytest.mark.parametrize("damage", ["malformed", "denied"])

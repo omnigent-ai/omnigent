@@ -240,6 +240,7 @@ export function TicketMarkdown({
   sessionId,
   projectId,
   className,
+  allowLongTokens,
   personMentions,
   roleMentions,
   linkComponent,
@@ -250,6 +251,7 @@ export function TicketMarkdown({
   sessionId?: string | null;
   projectId?: string;
   className?: string;
+  allowLongTokens?: boolean;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   linkComponent?: NonNullable<ComponentProps<typeof ProseMarkdown>["components"]>["a"];
@@ -283,6 +285,7 @@ export function TicketMarkdown({
                     : false
                 }
                 allowWorkspaceImages={Boolean(projectId)}
+                allowLongTokens={allowLongTokens}
                 personMentions={personMentions}
                 roleMentions={roleMentions}
               >
