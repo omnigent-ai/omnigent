@@ -1270,8 +1270,11 @@ async def _run_fire_for_task(
     try:
         start_fire_stage("session_create")
         effective, agent = await _own_task_agent(deps, effective)
-        mcp_selection = await _run_mcp_selection(
-            deps, task, effective.host_id or recorder.managed_host_id
+        # Only a task that names MCP services labels its session from the selection.
+        mcp_selection = (
+            await _run_mcp_selection(deps, task, effective.host_id or recorder.managed_host_id)
+            if task.mcp_services
+            else None
         )
         conv = await _create_session(
             deps,
@@ -1729,7 +1732,12 @@ async def _continue_session(
 
     await recorder.check()
     start_fire_stage("budget_validation", session_id=session_id)
-    spent_usd = await asyncio.to_thread(_session_cost_usd, deps, session_id)
+    # Only a capped task sets a cap from the session's spend; clearing one needs none.
+    spent_usd = (
+        await asyncio.to_thread(_session_cost_usd, deps, session_id)
+        if task.max_cost_usd is not None
+        else 0.0
+    )
     try:
         await _attach_cost_budget(deps, task, session_id, spent_usd=spent_usd, replace=True)
     except _BudgetNotSet:
@@ -5749,6 +5757,15 @@ async def _free_earlier_run_sandboxes_now(
     earlier = [run for run in listed if run.id != current_run_id][:SANDBOX_CLEANUP_SCAN_RUNS]
     deadline = _budget_clock() + SANDBOX_CLEANUP_BUDGET_S
     offline_before = int(time.time()) - SANDBOX_CLEANUP_OFFLINE_S
+    # One read for the recorded hosts. Each is re-read under its lock before teardown.
+    recorded_hosts = await asyncio.to_thread(
+        host_store.get_hosts,
+        {
+            run.host_id
+            for run in earlier
+            if run.host_id is not None and run.status in _FINISHED_RUN_STATUSES
+        },
+    )
     torn_down = 0
     for run in earlier:
         if torn_down >= SANDBOX_CLEANUP_MAX_TEARDOWNS:
@@ -5775,9 +5792,17 @@ async def _free_earlier_run_sandboxes_now(
                 run.scheduled_task_id, run.workspace_id
             ):
                 continue
-            host = await asyncio.to_thread(host_store.get_host, host_id)
+            # A legacy run's host is named by its session, so its row is read on its own.
+            host = (
+                recorded_hosts.get(host_id)
+                if run.host_id is not None
+                else await asyncio.to_thread(host_store.get_host, host_id)
+            )
             # Users' own hosts have no sandbox provider and are never torn down here.
             if host is None or host.sandbox_provider is None or not _task_owns_host(task, host):
+                continue
+            # Heard from too recently to retire, so don't lock its row to find that out.
+            if host.updated_at > offline_before:
                 continue
             if await _retire_idle_run_sandbox(
                 deps, host, run.conversation_id, offline_before, deadline

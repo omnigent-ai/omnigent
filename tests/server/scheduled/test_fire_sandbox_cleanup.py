@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import update
 
-from omnigent.db.db_models import SqlHost
+from omnigent.db.db_models import SqlHost, SqlScheduledTaskRun
 from omnigent.db.enum_codecs import encode_host_status
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import ScheduledTaskRun
@@ -472,6 +472,62 @@ async def test_the_scan_window_holds_one_hundred_earlier_runs_and_never_the_curr
     # The target is the 100th earlier run, so it is still inside the window.
     assert env.launcher.terminated == [target.sandbox_id]
     assert _kept(env, current_host)
+
+
+async def test_the_earlier_runs_hosts_are_read_in_one_batch(env, store, monkeypatch) -> None:
+    task = _task(store)
+    for index in range(20):  # live hosts
+        host = _managed_host(env)
+        run = _run(store, task, _session(env, host.host_id), scheduled_at=1000 + index)
+        with get_or_create_engine(env.db_uri).begin() as connection:
+            connection.execute(
+                update(SqlScheduledTaskRun)
+                .where(SqlScheduledTaskRun.id == run.id)
+                .values(host_id=host.host_id)
+            )
+    current = _current_run(env, task)
+    single_reads: list[str] = []
+    batch_reads: list[set[str]] = []
+    retire = AsyncMock(return_value=False)
+    monkeypatch.setattr(fire_mod, "_retire_idle_run_sandbox", retire)
+    real_get_host, real_get_hosts = env.hosts.get_host, env.hosts.get_hosts
+    monkeypatch.setattr(
+        env.hosts,
+        "get_host",
+        lambda host_id, **kwargs: single_reads.append(host_id) or real_get_host(host_id, **kwargs),
+    )
+    monkeypatch.setattr(
+        env.hosts,
+        "get_hosts",
+        lambda host_ids: batch_reads.append(set(host_ids)) or real_get_hosts(host_ids),
+    )
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, current.id)
+
+    assert single_reads == []
+    assert len(batch_reads) == 1 and len(batch_reads[0]) == 20
+    # A live host is left alone without locking its row.
+    retire.assert_not_awaited()
+
+
+async def test_a_failed_batch_read_skips_teardown_without_failing_the_fire(
+    env, store, monkeypatch
+) -> None:
+    task = _task(store)
+    host = _offline_host(env)
+    _run(store, task, _session(env, host.host_id), scheduled_at=1000)
+    current = _current_run(env, task)
+
+    def unavailable(host_ids: set[str]) -> dict:
+        raise RuntimeError("host table unavailable")
+
+    monkeypatch.setattr(env.hosts, "get_hosts", unavailable)
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, current.id)
+
+    # The sandbox stays for a later fire to free; the fire itself is not failed.
+    assert env.launcher.terminated == []
+    _assert_kept(env, host)
 
 
 @pytest.mark.parametrize(

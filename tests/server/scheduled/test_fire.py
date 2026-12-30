@@ -3638,11 +3638,14 @@ class _ExistingConversationStore(FakeConversationStore):
     def __init__(self, *conversations: _FakeConversation) -> None:
         super().__init__()
         self.existing = {conv.id: conv for conv in conversations}
+        # Spend-tree reads, so a test can show whether a fire read a session's spend.
+        self.tree_reads = 0
 
     def get_conversation(self, conversation_id: str, **_: Any) -> _FakeConversation | None:
         return self.existing.get(conversation_id)
 
     def list_conversations(self, *, root_conversation_id: str, **_: Any) -> SimpleNamespace:
+        self.tree_reads += 1
         tree = [
             c for c in self.existing.values() if c.root_conversation_id == root_conversation_id
         ]
@@ -4868,6 +4871,7 @@ async def test_continue_budget_is_per_fire_on_top_of_session_spend() -> None:
     [cap] = policy_store.created
     assert cap["policy_id"] == fire_mod._cost_budget_policy_id("task_1", "conv_prev")
     assert cap["factory_params"] == {"max_cost_usd": 5.25}
+    assert conv_store.tree_reads > 0
 
 
 def _seeded_budget(policy_store: Any, policy_id: str) -> None:
@@ -5011,6 +5015,35 @@ async def test_continue_with_budget_cleared_drops_the_earlier_cap() -> None:
 
     assert policy_store.deleted == [fire_mod._cost_budget_policy_id("task_1", "conv_prev")]
     assert len(policy_store.created) == 1
+    # Nothing is capped, so the session's spend is not read.
+    assert conv_store.tree_reads == 0
+
+
+@pytest.mark.asyncio
+async def test_a_task_without_mcp_services_does_not_read_its_sandbox_host() -> None:
+    """Only a task's MCP services use the sandbox's selection, so only they read the host."""
+    host_store = FakeHostStore()
+    conv_store = FakeConversationStore()
+    store = FakeScheduledTaskStore(rows={"task_1": _task(execution_target="managed_sandbox")})
+
+    async def _launch(conv: Any, task: Any) -> None:
+        return None
+
+    on_fire = build_on_fire(
+        _deps(
+            store,
+            conversation_store=conv_store,
+            permission_store=FakePermissionStore(),
+            host_store=host_store,
+            sandbox_config=_FakeSandboxConfig(),
+        ),
+        launch_dispatch=_launch,
+    )
+    await on_fire(0, "task_1")
+    await _drain()
+
+    assert len(conv_store.created) == 1
+    assert host_store.reads == 0
 
 
 @pytest.mark.asyncio
