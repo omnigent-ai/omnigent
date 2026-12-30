@@ -103,6 +103,7 @@ if TYPE_CHECKING:
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+    from omnigent.factory.team import FactoryTeam
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.auth import AuthProvider
     from omnigent.stores import AgentStore
@@ -574,6 +575,10 @@ class FactoryRuntime:
         self.slack_reply_instructions: Callable[[Conversation, str, bool], str | None] | None = (
             None
         )
+        # The deployment's verified team for a project, read only through factory_team().
+        # Called on every Factory settings read, so it must be cheap. ``None`` makes every
+        # project personal; a call that raises propagates and never reads as personal.
+        self.factory_team: Callable[[Project], FactoryTeam | None] | None = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.scheduled_task_store = scheduled_task_store
