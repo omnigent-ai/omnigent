@@ -100,6 +100,7 @@ async def test_without_a_provider_the_init_message_is_unchanged(register: _Regis
     # and the revision this caller did not pass.
     assert set(envelope) == set(RunnerSessionInitEnvelope.model_fields) - {
         "session_instructions",
+        "session_update_instructions",
         "sdk_session_instructions",
         "session_skills",
         "execution_source",
@@ -189,18 +190,28 @@ async def test_a_failed_skills_read_keeps_the_text_and_only_the_runner_s_skills(
 def test_old_and_new_runners_parse_either_envelope() -> None:
     payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
     envelope: Any = payload[SESSION_INIT_PAYLOAD_KEY]
-    with_text = {**payload, SESSION_INIT_PAYLOAD_KEY: {**envelope, "session_instructions": "T."}}
+    with_text = {
+        **payload,
+        SESSION_INIT_PAYLOAD_KEY: {
+            **envelope,
+            "session_instructions": "T.",
+            "session_update_instructions": "U.",
+        },
+    }
     old_runner_envelope = create_model(
         "OldEnvelope",
         __config__=RunnerSessionInitEnvelope.model_config,
         **{
             name: (field.annotation, field)
             for name, field in RunnerSessionInitEnvelope.model_fields.items()
-            if name != "session_instructions"
+            if name not in {"session_instructions", "session_update_instructions"}
         },
     )
 
-    assert old_runner_envelope.model_validate(with_text[SESSION_INIT_PAYLOAD_KEY]).session_id
+    old = old_runner_envelope.model_validate(with_text[SESSION_INIT_PAYLOAD_KEY])
+    assert old.session_id
+    assert "session_update_instructions" not in old.model_dump()
+    assert parse_runner_session_init_envelope(with_text).session_update_instructions == "U."  # type: ignore[union-attr]
     assert parse_runner_session_init_envelope(with_text).session_instructions == "T."  # type: ignore[union-attr]
     assert parse_runner_session_init_envelope(payload).session_instructions is None  # type: ignore[union-attr]
 
