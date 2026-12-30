@@ -109,6 +109,7 @@ export const GOLDEN_ROWS: readonly GoldenRow[] = [
   /* 68 */ row("Previous session", "⌃ ⌥ ⇧ ↑", "Ctrl Alt ⇧ ↑"),
   /* 69 */ row("Run task in background", "⌃ B", "Ctrl B"),
   /* 70 */ row("Interrupt the agent and send now", "⌘ ⌥ ↵", "Ctrl Alt ↵"),
+  /* 71 */ row("Cancel the prompt just sent", "⌃ C", "Ctrl C"),
 ];
 
 /**
@@ -138,35 +139,35 @@ export const GOLDEN_GROUPS: Record<string, GoldenGroup | null> = {
   },
   "In chats: -": {
     title: "In chats",
-    rows: [6, 7, 70, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [6, 7, 70, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 71, 69],
   },
   "In chats: submitWithModEnter": {
     title: "In chats",
-    rows: [38, 39, 70, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 39, 70, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 71, 69],
   },
   "In chats: preventsKeyboardSubmit": {
     title: "In chats",
-    rows: [38, 39, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 39, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 71, 69],
   },
   "In chats: submitWithModEnter+preventsKeyboardSubmit": {
     title: "In chats",
-    rows: [38, 39, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 39, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 71, 69],
   },
   "In chats: alwaysSteer": {
     title: "In chats",
-    rows: [6, 63, 70, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [6, 63, 70, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 71, 69],
   },
   "In chats: submitWithModEnter+alwaysSteer": {
     title: "In chats",
-    rows: [38, 64, 70, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 64, 70, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 71, 69],
   },
   "In chats: preventsKeyboardSubmit+alwaysSteer": {
     title: "In chats",
-    rows: [38, 64, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 64, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 71, 69],
   },
   "In chats: submitWithModEnter+preventsKeyboardSubmit+alwaysSteer": {
     title: "In chats",
-    rows: [38, 64, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 64, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 71, 69],
   },
   "Navigation: -": { title: "Navigation", rows: [22] },
   "Navigation: native": { title: "Navigation", rows: [32] },

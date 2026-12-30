@@ -166,7 +166,7 @@ function sliceByCodePoint(str: string, limit: number): string {
 export const SessionSharedContext = createContext(false);
 
 /** A user message's raw text, minus runtime context and any sender prefix. */
-function userMessageBody(content: MessageContentBlock[]): string {
+export function userMessageBody(content: MessageContentBlock[]): string {
   const text = stripAutomationContext(joinTextBlocks(content));
   return codexAsyncQuestionReplyText(splitSessionMessageOrigin(text)?.body ?? text);
 }

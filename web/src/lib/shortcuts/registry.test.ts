@@ -68,6 +68,7 @@ describe("shortcut registry", () => {
       "composer.focus",
       "dictation.toggle",
       "response.stop",
+      "response.cancelPrompt",
       "response.runInBackground",
       "sessions.recent",
       "history.back",

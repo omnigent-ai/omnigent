@@ -429,6 +429,11 @@ import { nextTranscriptBottomPin, type TranscriptBottomPin } from "./transcriptB
 import { Transcript } from "@/components/chat/Transcript";
 import { canStopResponse, useStopResponsePaletteCommand } from "@/components/chat/stopResponse";
 import {
+  hasSelectedText,
+  isCancelSentPromptKey,
+  unansweredPromptText,
+} from "@/components/chat/cancelSentPrompt";
+import {
   canRunInBackground,
   isRunInBackgroundKey,
   requestRunInBackground,
@@ -4575,20 +4580,22 @@ function ComposerImpl(
     else restoreFiles(loadedFiles);
     textareaRef.current?.focus();
   };
+  // A sent message's text, with its file and session mention markers, back as an editable draft.
+  const loadSentMessageText = (text: string) => {
+    setCommandError(null);
+    dismissMention();
+    const sessionTokens = recallSessionMentions(text).sessions.map((it) => it.token!);
+    const recalled = recallFileMentions(text, sessionTokens);
+    loadIntoComposer(recalled.text, [], { validateFiles: true });
+    // After the load, which clears file mentions while restoring session mentions.
+    setMentionedItems(recalled.files);
+  };
   const { editMessage: editSentMessage, confirmDialog: replaceDraftDialog } = useEditSentMessage({
     target: conversationId,
     // An edited message may land wherever the user could type it.
     canAccept: () => !inputDisabled,
     hasDraft: () => hasDraft,
-    loadText: (text) => {
-      setCommandError(null);
-      dismissMention();
-      const sessionTokens = recallSessionMentions(text).sessions.map((it) => it.token!);
-      const recalled = recallFileMentions(text, sessionTokens);
-      loadIntoComposer(recalled.text, [], { validateFiles: true });
-      // After the load, which clears file mentions while restoring session mentions.
-      setMentionedItems(recalled.files);
-    },
+    loadText: loadSentMessageText,
     focusComposer: () => textareaRef.current?.focus(),
   });
 
@@ -5109,6 +5116,32 @@ function ComposerImpl(
       ? stripQueuedMessages.at(-1)?.queueId
       : undefined;
 
+  // Ctrl+C cancels the prompt just sent. A queued one comes back out of the queue and the
+  // turn runs on; otherwise the turn stops, and an unanswered prompt refills an empty composer.
+  const cancelSentPrompt = (e: ComposerKeyboardEvent): boolean => {
+    if (inputDisabled) return false;
+    const queued = stripQueuedMessages.at(-1);
+    if (queued !== undefined) {
+      // A draft would be overwritten, and a stop would send the queued prompt next.
+      if (arrowUpRecallQueueId !== queued.queueId) return false;
+      resetCursor();
+      restoreFiles(queued.files ?? []);
+      dequeueMessage(queued.queueId);
+      applyRecall(e.currentTarget, queued);
+      return true;
+    }
+    if (!canStopResponse({ working: isWorking, readOnly: isReadOnly })) return false;
+    const { blocks, pendingUserMessages } = useChatStore.getState();
+    const prompt =
+      composerEmptyForRecall && draft.quotes.length === 0 && !hasPendingInitialMessage
+        ? unansweredPromptText(blocks, pendingUserMessages)
+        : null;
+    // An unsent first message is put back by the stop itself.
+    onStop();
+    if (prompt !== null) loadSentMessageText(prompt);
+    return true;
+  };
+
   const handleKeyDown = (
     e: ComposerKeyboardEvent,
     {
@@ -5118,6 +5151,10 @@ function ComposerImpl(
       shouldInterruptAndSendFromKeyboard,
     }: ComposerKeyIntent,
   ) => {
+    if (isCancelSentPromptKey(e) && !hasSelectedText(e.currentTarget) && cancelSentPrompt(e)) {
+      e.preventDefault();
+      return;
+    }
     // Ctrl+B backgrounds Claude Code's running task, as it does in the terminal view.
     if (runInBackgroundAvailable && composerSessionId !== null && isRunInBackgroundKey(e)) {
       e.preventDefault();

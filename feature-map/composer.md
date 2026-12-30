@@ -483,6 +483,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   desktop app, Ctrl+B toggles the sidebar again once focus leaves the message
   box, for example on Interrupt (`web/src/pages/ChatPage.composer.test.tsx`,
   `web/src/hooks/useSidebarToggleHotkeys.test.tsx`).
+- `cancel-sent-prompt`: Ctrl+C in the message box (Control on macOS too)
+  cancels the prompt just sent. While a turn runs it stops the turn as Esc does,
+  and if the composer is empty and the agent has produced no output since the
+  viewer's own latest prompt, that prompt's text comes back into the composer
+  for editing. A prompt still waiting in the queue is taken back out instead and
+  the turn keeps running. With text selected, or a draft beside a queued prompt,
+  Ctrl+C does nothing new, so copy still works. Attachments are not restored
+  (`web/src/pages/ChatPage.composer.test.tsx`,
+  `web/src/components/chat/cancelSentPrompt.test.ts`).
 - `new-session-hotkey`: ⌘+Shift+O on macOS or Ctrl+Shift+O on Windows/Linux
   opens and focuses the new-session composer in browsers. Native shells use
   ⌘/Ctrl+N. Embedded apps require focus inside the app. Where that chord is

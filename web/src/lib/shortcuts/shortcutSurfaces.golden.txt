@@ -31,6 +31,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=⌃ C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
@@ -144,6 +145,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
@@ -209,6 +211,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=⌃ C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
@@ -322,6 +325,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
@@ -387,6 +391,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=⌃ C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
@@ -500,6 +505,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
@@ -565,6 +571,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=⌃ C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
@@ -678,6 +685,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
@@ -743,6 +751,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=⌃ C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
@@ -856,6 +865,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
@@ -921,6 +931,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=⌃ C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
@@ -1034,6 +1045,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
@@ -1099,6 +1111,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=⌃ C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
@@ -1212,6 +1225,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
@@ -1277,6 +1291,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=⌃ C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
@@ -1390,6 +1405,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
@@ -1455,6 +1471,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=Ctrl C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
@@ -1568,6 +1585,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
@@ -1633,6 +1651,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=Ctrl C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
@@ -1746,6 +1765,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
@@ -1811,6 +1831,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=Ctrl C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
@@ -1924,6 +1945,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
@@ -1989,6 +2011,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=Ctrl C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
@@ -2102,6 +2125,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
@@ -2167,6 +2191,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=Ctrl C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
@@ -2280,6 +2305,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-
@@ -2345,6 +2371,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=Ctrl C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
@@ -2458,6 +2485,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-
@@ -2523,6 +2551,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=Ctrl C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
@@ -2636,6 +2665,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-
@@ -2701,6 +2731,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.cancelPrompt | Cancel the prompt just sent | group=chats | chords=ctrl+key:c | keys=Ctrl C | aria=Control+C | editor=Ctrl-c | matches=true
 response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
@@ -2814,6 +2845,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.cancelPrompt | search=response.cancelPrompt
 response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-

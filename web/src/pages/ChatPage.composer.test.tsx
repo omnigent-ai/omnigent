@@ -783,6 +783,115 @@ describe("Composer over a full screen space, with its Open session menu closed",
   });
 });
 
+describe("Composer Ctrl+C cancels the prompt just sent", () => {
+  const CONV = "conv_cancel_prompt";
+  const CTRL_C = { key: "c", code: "KeyC", ctrlKey: true };
+  const sent: UserMessageBlock = {
+    type: "user_message",
+    ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "", itemId: "item_sent" },
+    content: [{ type: "input_text", text: "refactor the parser" }],
+  };
+
+  beforeEach(() => {
+    clearSessionDrafts();
+    useChatStore.setState({
+      conversationId: CONV,
+      blocks: [sent],
+      pendingUserMessages: [],
+      queuedMessages: [],
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    useChatStore.setState({ blocks: [], queuedMessages: [] });
+    clearSessionDrafts();
+  });
+
+  it("stops the turn and puts an unanswered prompt back in the composer", () => {
+    const props = composerProps({ status: "streaming", isWorking: true });
+    render(<Composer {...props} />);
+    const notPrevented = fireEvent.keyDown(textarea(), CTRL_C);
+    expect(notPrevented).toBe(false);
+    expect(props.onStop).toHaveBeenCalledTimes(1);
+    expect(textarea()).toHaveValue("refactor the parser");
+    expect(props.onSend).not.toHaveBeenCalled();
+  });
+
+  it("stops without touching a draft the user is typing", () => {
+    const props = composerProps({ status: "streaming", isWorking: true });
+    render(<Composer {...props} />);
+    fireEvent.change(textarea(), { target: { value: "half a follow-up" } });
+    textarea().setSelectionRange(16, 16);
+    fireEvent.keyDown(textarea(), CTRL_C);
+    expect(props.onStop).toHaveBeenCalledTimes(1);
+    expect(textarea()).toHaveValue("half a follow-up");
+  });
+
+  it("stops but does not restore a prompt the agent already answered", () => {
+    useChatStore.setState({
+      blocks: [
+        sent,
+        { type: "text_chunk", ctx: { ...sent.ctx, itemId: null }, text: "Working on it" },
+      ],
+    });
+    const props = composerProps({ status: "streaming", isWorking: true });
+    render(<Composer {...props} />);
+    fireEvent.keyDown(textarea(), CTRL_C);
+    expect(props.onStop).toHaveBeenCalledTimes(1);
+    expect(textarea()).toHaveValue("");
+  });
+
+  it("leaves Ctrl+C to copy selected text", () => {
+    const props = composerProps({ status: "streaming", isWorking: true });
+    render(<Composer {...props} />);
+    fireEvent.change(textarea(), { target: { value: "copy me" } });
+    textarea().setSelectionRange(0, 4);
+    const notPrevented = fireEvent.keyDown(textarea(), CTRL_C);
+    expect(notPrevented).toBe(true);
+    expect(props.onStop).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("copy me");
+  });
+
+  it.each([
+    { label: "idle", overrides: {} },
+    { label: "read-only", overrides: { isWorking: true, readOnlyReason: "Session is read-only" } },
+  ])("does nothing in a $label session", ({ overrides }) => {
+    const props = composerProps({ status: "streaming", ...overrides });
+    render(<Composer {...props} />);
+    const notPrevented = fireEvent.keyDown(textarea(), CTRL_C);
+    expect(notPrevented).toBe(true);
+    expect(props.onStop).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("");
+  });
+
+  it("takes a queued prompt back out of the queue and lets the turn run on", () => {
+    useChatStore.setState({
+      queuedMessages: [{ queueId: "q_cancel", text: "also add tests", conversationId: CONV }],
+    });
+    const props = composerProps({ status: "streaming", isWorking: true });
+    renderWithTooltips(<Composer {...props} />);
+    fireEvent.keyDown(textarea(), CTRL_C);
+    expect(textarea()).toHaveValue("also add tests");
+    expect(useChatStore.getState().queuedMessages).toHaveLength(0);
+    expect(props.onStop).not.toHaveBeenCalled();
+  });
+
+  it("leaves the queue and the turn alone while a draft is in the composer", () => {
+    useChatStore.setState({
+      queuedMessages: [{ queueId: "q_cancel", text: "also add tests", conversationId: CONV }],
+    });
+    const props = composerProps({ status: "streaming", isWorking: true });
+    renderWithTooltips(<Composer {...props} />);
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    textarea().setSelectionRange(5, 5);
+    fireEvent.keyDown(textarea(), CTRL_C);
+    expect(textarea()).toHaveValue("draft");
+    expect(useChatStore.getState().queuedMessages).toHaveLength(1);
+    expect(props.onStop).not.toHaveBeenCalled();
+  });
+});
+
 describe("Composer Ctrl+B run in background", () => {
   const advertised = { ...FALLBACK_SERVER_INFO, session_event_types: ["run_in_background"] };
   let renders = 0;
