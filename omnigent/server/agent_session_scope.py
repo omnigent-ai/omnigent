@@ -42,6 +42,7 @@ from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.project_store import factory_config_enabled
@@ -54,11 +55,12 @@ SESSION_SCOPE_LABEL_KEYS = (
     CREATED_BY_SESSION_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _TURN_LEVEL_CAP_LABEL,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
 )
 AUTOMATION_SOURCE_LABEL_KEYS = (
     FORWARDED_INPUT_CAP_LABEL,
     *SESSION_SCOPE_LABEL_KEYS,
-    PROJECT_IDENTITY_LABEL_KEY,
     *SCHEDULED_PERMISSION_LABEL_KEYS,
     WRAPPER_LABEL_KEY,
 )
@@ -66,6 +68,7 @@ SessionOperation = Literal["read", "peer_message", "change", "fork", "own"]
 # Where a request keeps its verified origin, and the projects resolved for it.
 _ORIGIN_SCOPE_KEY = "omnigent.agent_scope_origin"
 _SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
+_SOURCE_ROWS_SCOPE_KEY = "omnigent.agent_scope_source_rows"
 _EVENT_ANCESTRY_KEY = "omnigent.agent_event_ancestry"
 _FORK_ANCESTRY_KEY = "omnigent.agent_fork_ancestry"
 
@@ -188,16 +191,24 @@ class AgentSessionScope:
         HTTP handlers reuse origins, including unfiled ones. Stream events request fresh
         origins, as WebSockets do, since filing can change while a connection is open.
         Set include_unfiled to retain verified origins that have no project.
+        A supplied cache receives the resolved origin rows, including on a cached call.
         """
         if not agent_scope_enabled(connection):
             return None
         keep = connection.scope.get("type") == "http" and not fresh
         if keep and _SOURCE_SCOPE_KEY in connection.scope:
             result = connection.scope[_SOURCE_SCOPE_KEY]
+            if cache is not None:
+                for session_id, session in connection.scope[_SOURCE_ROWS_SCOPE_KEY].items():
+                    cache.setdefault(session_id, session)
         else:
-            result = self._source(connection, {} if cache is None else cache, fresh=fresh)
+            cache = {} if cache is None else cache
+            result = self._source(connection, cache, fresh=fresh)
             if keep:
                 connection.scope[_SOURCE_SCOPE_KEY] = result
+                connection.scope[_SOURCE_ROWS_SCOPE_KEY] = {
+                    session_id: cache[session_id] for session_id, _ in result.sessions
+                }
         if (
             not include_unfiled
             and result.sessions
@@ -212,6 +223,7 @@ class AgentSessionScope:
         sessions = self._calling_sessions(connection, cache, fresh=fresh)
         filed: list[tuple[str, str | None]] = []
         for session in sessions:
+            cache.setdefault(session.id, session)
             lineage = self._lineage(session, cache)
             if lineage is None:
                 return AgentSource((), unresolved=True)
