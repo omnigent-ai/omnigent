@@ -745,7 +745,7 @@
         "type": "object"
       },
       "AutomationFailure": {
-        "description": "Latest sessionless failure, without prompts or raw error details.",
+        "description": "Latest failure without a session, or one its agent reported, without raw details.",
         "properties": {
           "error_code": {
             "anyOf": [
@@ -769,6 +769,17 @@
               }
             ],
             "title": "Finished At"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
           },
           "run_id": {
             "title": "Run Id",
@@ -9683,6 +9694,10 @@
             "title": "Sharing Mode",
             "type": "string"
           },
+          "sharing_settings_editable": {
+            "title": "Sharing Settings Editable",
+            "type": "boolean"
+          },
           "sibling_other_project_standalone": {
             "default": false,
             "title": "Sibling Other Project Standalone",
@@ -9774,6 +9789,10 @@
             "title": "Ticket Activity Push",
             "type": "boolean"
           },
+          "user_directory_available": {
+            "title": "User Directory Available",
+            "type": "boolean"
+          },
           "workflow_sharing": {
             "default": false,
             "title": "Workflow Sharing",
@@ -9792,6 +9811,8 @@
           "needs_setup",
           "databricks_features",
           "managed_sandboxes_enabled",
+          "user_directory_available",
+          "sharing_settings_editable",
           "sandbox_provider",
           "sandbox_providers",
           "enabled_connections",
@@ -13625,6 +13646,12 @@
             "description": "Project display name.",
             "title": "Name",
             "type": "string"
+          },
+          "sessions_follow_project_acl": {
+            "default": false,
+            "description": "Whether the project's Share alone gives its sessions' access now, so they refuse their own shares. Sent only when true.",
+            "title": "Sessions Follow Project Acl",
+            "type": "boolean"
           }
         },
         "required": [
@@ -32406,10 +32433,21 @@
                   "as_template": {
                     "type": "boolean"
                   },
+                  "builtin_template": {
+                    "type": "string"
+                  },
                   "description": {
                     "type": "string"
                   },
                   "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "new_dialog_builtin_template",
+                      "new_dialog_custom",
+                      "session_rail"
+                    ],
                     "type": "string"
                   }
                 },

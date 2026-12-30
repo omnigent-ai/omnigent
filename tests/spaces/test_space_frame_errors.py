@@ -55,7 +55,6 @@ def test_a_category_without_details_is_accepted_alone() -> None:
         {"category": "rpc_failed", "detail": "SOMETHING_NEW"},
         {"category": "policy_blocked", "detail": "https://example.com/x.js"},
         {"category": "connect_timeout", "detail": None},
-        {"category": "connect_timeout", "detail": ""},
         {"category": "consent_declined", "detail": "sessions_read", "stack": "at x"},
     ],
 )

@@ -164,15 +164,19 @@ export function replaceAppEntryScript(
   html: string,
   appUrl: string,
   command: "build" | "serve",
-  replacement: string,
+  replacement: (entryUrl: string) => string,
 ): string {
-  const count = html.split(appUrl).length - 1;
+  const occurrences = html.split(appUrl);
+  const count = occurrences.length - 1;
   if (count !== 1) throw new Error(`Expected one app entry URL, found ${count}`);
+  // Vite appends an HMR timestamp to the entry URL after a source edit.
+  const timestamp = command === "serve" ? occurrences[1].match(/^\?t=\d+/)?.[0] : "";
+  const entryUrl = appUrl + (timestamp ?? "");
   const crossorigin = command === "build" ? " crossorigin" : "";
-  const entry = `<script type="module"${crossorigin} src="${appUrl}"></script>`;
+  const entry = `<script type="module"${crossorigin} src="${entryUrl}"></script>`;
   const parts = html.split(entry);
   if (parts.length !== 2) throw new Error("Expected a canonical app entry script");
-  return parts[0] + replacement + parts[1];
+  return parts[0] + replacement(entryUrl) + parts[1];
 }
 
 function holdAppInHtml(command: "build" | "serve"): Plugin {
@@ -201,10 +205,16 @@ function holdAppInHtml(command: "build" | "serve"): Plugin {
           react19Url = `./${react19.fileName}`;
           loader = `<script type="module" crossorigin src="./${loaderFileName}"></script>`;
         }
-        const replacement = `<link id="omnigent-app-entry" rel="modulepreload" crossorigin href="${appUrl}">
+        return replaceAppEntryScript(
+          html,
+          appUrl,
+          command,
+          (
+            entryUrl,
+          ) => `<link id="omnigent-app-entry" rel="modulepreload" crossorigin href="${entryUrl}">
 <meta name="omnigent-react19-entry" content="${react19Url}">
-${loader}`;
-        return replaceAppEntryScript(html, appUrl, command, replacement);
+${loader}`,
+        );
       },
     },
   };

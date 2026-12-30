@@ -29,6 +29,7 @@ from __future__ import annotations
 import io
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -44,11 +45,13 @@ import pytest
 import yaml
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
+from omnigent.server_listener import spawn_server_process
 from tests._helpers.compat import (
     apply_runner_env,
     apply_server_env,
     compat_runner_cwd,
     compat_server_cwd,
+    compat_server_python,
     meets_min_runner_version,
     meets_min_server_version,
     pinned_runner_version,
@@ -655,12 +658,11 @@ def live_server(
         when using a real LLM.
     :returns: The server's base URL, e.g. ``"http://localhost:18501"``.
     """
-    # Dynamic free port so back-to-back test sessions don't race
-    # on a hard-coded port (which produced
-    # "address already in use" → server death → ConnectError in
-    # every subsequent test when a prior run hadn't fully torn
-    # down).
-    port = find_free_port()
+    # Every test on this worker shares this server, so hold its port until the
+    # server inherits it. A pinned older server can't, and binds it itself.
+    listener = socket.create_server(("127.0.0.1", 0))
+    request.addfinalizer(listener.close)
+    port = listener.getsockname()[1]
     db_path = tmp_path_factory.mktemp("e2e") / "e2e.db"
     artifact_dir = tmp_path_factory.mktemp("e2e_artifacts")
     server_log = tmp_path_factory.mktemp("e2e_logs") / "server.log"
@@ -787,8 +789,11 @@ def live_server(
 
     # ── Spawn server subprocess ──────────────────────────
     log_handle = open(server_log, "w")  # noqa: SIM115 — handle lives for Popen's lifetime; closed in the cleanup block below
-    proc = subprocess.Popen(
+    if compat_server_python() is not None:
+        listener.close()
+    proc = spawn_server_process(
         server_args,
+        listener=listener if compat_server_python() is None else None,
         env={
             **env,
             "OMNIGENT_RUNNER_TUNNEL_TOKEN": binding_token,
@@ -799,6 +804,7 @@ def live_server(
         stdout=log_handle,
         stderr=subprocess.STDOUT,
     )
+    listener.close()
     base_url = f"http://localhost:{port}"
 
     # ── Spawn runner as sibling subprocess ───────────────

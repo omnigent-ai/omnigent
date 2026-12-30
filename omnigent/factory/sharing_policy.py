@@ -223,7 +223,12 @@ class SharingPolicyProvider:
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF:
             return {}
-        levels = self.inner.session_levels(user_id, session_ids)
+        # Injected providers may answer by ids alone; one that takes rows reuses the caller's.
+        levels = (
+            self.inner.session_levels(user_id, session_ids, sessions=sessions)
+            if getattr(self.inner, "accepts_session_rows", False)
+            else self.inner.session_levels(user_id, session_ids)
+        )
         if mode not in _READ_ONLY_MODES:
             return levels
         levels = {
