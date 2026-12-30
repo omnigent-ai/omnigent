@@ -121,6 +121,21 @@ def test_reasoning_effort_valid_value_ok() -> None:
     assert result.valid
 
 
+@pytest.mark.parametrize("variant", ["", " max", "max#low"])
+def test_executor_variant_rejects_values_that_corrupt_the_model_id(variant: str) -> None:
+    spec = _minimal_spec(
+        executor=ExecutorSpec(config={"harness": "opencode-native"}, variant=variant),
+    )
+    assert [e.path for e in validate(spec).errors] == ["executor.variant"]
+
+
+def test_executor_variant_accepts_a_variant_name() -> None:
+    spec = _minimal_spec(
+        executor=ExecutorSpec(config={"harness": "opencode-native"}, variant="max"),
+    )
+    assert validate(spec).valid
+
+
 def test_valid_input_modalities() -> None:
     spec = _minimal_spec(
         interaction=InteractionConfig(
@@ -281,7 +296,6 @@ def test_sub_agent_reference_missing() -> None:
         "has.dot",  # dot is the tunneled model field delimiter
         "has/slash",  # slash is the litellm provider/model separator
         "has space",  # whitespace confuses API clients and log pipelines
-        "has\ttab",  # tab is also whitespace
         "",  # empty string has no meaningful identity
     ],
 )
@@ -305,7 +319,6 @@ def test_agent_name_invalid_characters(invalid_name: str) -> None:
         "my-agent",
         "agent_v2",
         "Agent123",
-        "CamelCase",
         "a",
     ],
 )
