@@ -1485,6 +1485,7 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
         "after_waiting",
         "in the Slack thread:",
         "A thread has at most one open ticket",
+        "Post its progress, blocker, exact\nquestion or outcome in that thread",
     ):
         assert rule in guidance
     posts = []

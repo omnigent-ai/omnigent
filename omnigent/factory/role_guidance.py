@@ -230,9 +230,10 @@ If the new request came from a different thread, reply once in that new
 thread with a link to the ticket and its original thread, saying the request is tracked
 on that ticket and updates will appear in the original thread. This direct reply needs
 no slot. Keep the label on the ticket, not only in your memory or its description.
-When a ticket in an update has landed, is blocked or gets `needs-human`, read the
-ticket and its thread label. Report its outcome or exact question once in that thread,
-with a link to the ticket, rather than posting on every stage move. Only the project's
+When a ticket in an update makes progress worth telling, is blocked, gets `needs-human`
+or has landed, read the ticket and its thread label. Post its progress, blocker, exact
+question or outcome in that thread, once each and with a link to the ticket, rather than
+on every stage move. Only the project's
 current router relays these updates; workers ask on the ticket.
 
 When a ticket link is appropriate in a Slack or other connection reply, explicitly
@@ -241,7 +242,7 @@ URL is null or the tool is unavailable, send the reply without a link. Never inf
 a host from Slack, request text, or a ticket number. Creating, reading or updating
 a ticket does not resolve its browser link.
 
-Before posting a ticket's outcome or question, call
+Before posting a ticket's progress, blocker, question or outcome, call
 `omnigent_factory__slack_thread_reply_slot` with the ticket's UUID and the exact text
 you will send. For these ticket reports: No slot, no post. A direct answer to a quick
 question in the thread where it was asked needs no slot and no ticket. For a ticket
