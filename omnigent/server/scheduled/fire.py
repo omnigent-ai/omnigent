@@ -1743,11 +1743,18 @@ async def _continue_session(
         )
         return
 
+    run = current_scheduled_run()
+    # Event batches carry distinct inputs that must still queue behind an earlier prompt.
+    event_batch = run is not None and is_event_trigger_key(run.trigger_key)
     # A collaborator can copy the tag, so also require the scheduler's author.
-    if task.kind == "automation" and pending_inputs.has_pending_from(
-        session_id,
-        origin=f"{AUTOMATION_MESSAGE_ORIGIN_PREFIX}{task.id}",
-        created_by=task.user_id or RESERVED_USER_LOCAL,
+    if (
+        task.kind == "automation"
+        and not event_batch
+        and pending_inputs.has_pending_from(
+            session_id,
+            origin=f"{AUTOMATION_MESSAGE_ORIGIN_PREFIX}{task.id}",
+            created_by=task.user_id or RESERVED_USER_LOCAL,
+        )
     ):
         await recorder.finish(
             "skipped",

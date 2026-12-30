@@ -5254,20 +5254,31 @@ async def test_an_event_run_out_of_its_tasks_project_is_skipped(
 
 
 @pytest.mark.parametrize(
-    ("moved", "sent"),
+    ("moved", "sent", "pending_prompt"),
     [
         # An older event moved out: the claimed run still leads the delivery.
-        ("s1", ["s2", "s3"]),
+        ("s1", ["s2", "s3"], False),
         # The claimed run's own event moved out: another of them takes its place.
-        ("s3", ["s1", "s2"]),
+        ("s3", ["s1", "s2"], False),
+        (None, ["s1", "s2", "s3"], True),
     ],
 )
 async def test_events_claimed_together_go_out_in_one_prompt(
-    store, monkeypatch: pytest.MonkeyPatch, moved: str, sent: list[str]
+    store,
+    monkeypatch: pytest.MonkeyPatch,
+    moved: str | None,
+    sent: list[str],
+    pending_prompt: bool,
 ) -> None:
+    from omnigent.runtime import pending_inputs
     from omnigent.server.scheduled import session_triggers
     from omnigent.server.scheduled.schedule import event_trigger_key
 
+    deps = _deps(store)
+    if pending_prompt:
+        deps.conversation_store.existing[_CONV_ID] = _FakeConversation(
+            id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo"
+        )
     created = store.create(
         uuid.uuid4().hex,
         "watcher",
@@ -5279,6 +5290,8 @@ async def test_events_claimed_together_go_out_in_one_prompt(
         workspace="/repo",
         host_id=_HOST_ID,
         trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+        session_mode="continue" if pending_prompt else "new",
+        session_id=_CONV_ID if pending_prompt else None,
     )
     keys = [event_trigger_key("omnigent", f"s{i}:turn.completed:r{i}") for i in (1, 2, 3)]
     # Matched within one second: their order is kept all the same.
@@ -5304,10 +5317,25 @@ async def test_events_claimed_together_go_out_in_one_prompt(
 
     async def dispatch(conv: Any, fired: ScheduledTask) -> None:
         prompts.append(fired.prompt)
+        if pending_prompt:
+            event = fire_mod._task_event(fired)
+            pending_inputs.record(
+                conv.id,
+                event.data["content"],
+                origin=event.data["origin"],
+                created_by=fired.user_id or RESERVED_USER_LOCAL,
+            )
 
-    deps = _deps(store)
     session_triggers.configure(store, deps.conversation_store, None, is_enabled=lambda: True)
     try:
+        if pending_prompt:
+            earlier = fire_mod._task_event(task)
+            earlier_id = pending_inputs.record(
+                _CONV_ID,
+                earlier.data["content"],
+                origin=earlier.data["origin"],
+                created_by=task.user_id or RESERVED_USER_LOCAL,
+            )
         executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch)
         await executor.fire(
             task,
@@ -5319,23 +5347,37 @@ async def test_events_claimed_together_go_out_in_one_prompt(
                 followers=followers,
             ),
         )
+        if pending_prompt:
+            assert {r.status for r in _runs(store, task)} == {"succeeded"}
+            [older, newer] = pending_inputs.snapshot_for(_CONV_ID)
+            assert older["pending_id"] == earlier_id
+            assert prompts[0] in newer["content"][0]["text"]
     finally:
         session_triggers.configure(None)
+        if pending_prompt:
+            for pending_id in pending_inputs.pending_ids(_CONV_ID):
+                pending_inputs.resolve(_CONV_ID, pending_id)
 
-    # One prompt, with the two events still in scope, oldest first.
+    # One prompt, with the events still in scope, oldest first.
     [prompt] = prompts
     lines = prompt.split("<omnigent-trigger-events>\n")[1].split("\n")
-    assert lines[0].startswith("This run was started by the following 2 Omnigent events")
-    assert [json.loads(line)["session_id"] for line in lines[1:3]] == sent
+    assert lines[0].startswith(
+        f"This run was started by the following {len(sent)} Omnigent events"
+    )
+    assert [json.loads(line)["session_id"] for line in lines[1 : len(sent) + 1]] == sent
     finished = {r.trigger_key: r for r in store.list_runs(task.id)[0]}
     by_session = dict(zip(("s1", "s2", "s3"), keys, strict=True))
-    assert (finished[by_session[moved]].status, finished[by_session[moved]].error_code) == (
-        "skipped",
-        "event_out_of_scope",
-    )
-    # The other two share the delivery and its session.
+    if moved is not None:
+        assert (finished[by_session[moved]].status, finished[by_session[moved]].error_code) == (
+            "skipped",
+            "event_out_of_scope",
+        )
+    # Delivered events, including followers, share the prompt and its session.
     delivered = [finished[by_session[session]] for session in sent]
     assert {r.status for r in delivered} <= {"running", "succeeded"}
+    if pending_prompt:
+        assert {r.status for r in delivered} == {"succeeded"}
+        assert all(r.error_code is None for r in delivered)
     assert len({r.conversation_id for r in delivered}) == 1
     assert delivered[0].conversation_id is not None
     assert all(r.lease_expires_at is None for r in delivered)
