@@ -12,12 +12,17 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
+from omnigent.errors import OmnigentError
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.routes.main_session import create_main_session_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import ConversationPlacement
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -230,6 +235,39 @@ async def test_only_the_callers_own_open_top_level_session_can_be_chosen(
             response = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": session_id})
             assert response.status_code == 400, (session_id, response.text)
         assert (await _state(client, ALICE))["session_id"] is None
+
+
+async def test_a_session_whose_store_uses_other_ids_can_be_chosen(db_uri: str) -> None:
+    class NumberedStore(SqlAlchemyConversationStore):
+        """A custom store that numbers its sessions instead of giving them UUIDs."""
+
+        def get_conversation_placement(self, conversation_id: str) -> ConversationPlacement | None:
+            if conversation_id not in ("41", "42"):
+                return None
+            return ConversationPlacement(
+                id=conversation_id,
+                root_conversation_id=conversation_id,
+                parent_conversation_id=None,
+                archived=False,
+            )
+
+    app = FastAPI()
+    app.include_router(
+        create_main_session_router(
+            UserSettingsStore(db_uri), NumberedStore(db_uri), offered=lambda: True
+        ),
+        prefix="/v1",
+    )
+    app.add_exception_handler(
+        OmnigentError, lambda _request, error: JSONResponse({}, status_code=error.http_status)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for session_id, status in (("43", 400), ("41", 200), ("41", 200), ("42", 409)):
+            response = await client.put(ROUTE, json={"session_id": session_id})
+            assert response.status_code == status, (session_id, response.text)
+        assert (await client.get(ROUTE)).json() == {"session_id": "41"}
 
 
 def test_a_sessions_placement_is_read_from_its_row(db_uri: str) -> None:

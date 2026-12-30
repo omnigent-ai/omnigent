@@ -260,6 +260,7 @@ async def restore_pending_inputs(
                 created_by=item.created_by,
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
+                state_at_submit="startup",
             )
             # A receipt can settle this input after the list read and clear its
             # cache entry before record recreates it. Recheck after recording.
@@ -290,6 +291,8 @@ class StartupInputContext:
     input_created_at: int | None = None
     factory_level_cap: int | None = None
     factory_source_session_id: str | None = None
+    #: The connection delivery a saved forward's notice names.
+    factory_connection_delivery: dict[str, str] | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
     # Automation can record a sender without being a person's input.
@@ -823,6 +826,7 @@ class ManagedStartupInputs:
         factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
         factory_delivery: bool = False,
+        factory_connection_delivery: dict[str, str] | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -882,6 +886,7 @@ class ManagedStartupInputs:
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
                     factory_delivery=factory_delivery,
+                    factory_connection_delivery=factory_connection_delivery,
                 )
             }
         )
@@ -1792,6 +1797,9 @@ class ManagedStartupInputs:
                 input_created_at=item.created_at,
                 waiting_inputs=waiting_inputs,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                factory_connection_delivery=(
+                    options.factory_connection_delivery if options else None
+                ),
                 user_authored=bool(
                     options
                     and options.user_authored
@@ -2183,7 +2191,7 @@ class ManagedStartupInputs:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
         while (
-            held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
+            held_ago := pending_inputs.seconds_since_receipt_renewed(session_id, pending_id)
         ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
             await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)

@@ -53,6 +53,7 @@ import {
   ticketReferenceFromHref,
 } from "@/lib/factoryTicketReferences";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { useDisplayedTranscriptId } from "@/components/chat/displayedTranscript";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
@@ -112,7 +113,11 @@ import {
   sessionGithubHosts,
   sessionPullRequestTarget,
 } from "@/lib/pullRequestReferences/reference";
-import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import {
+  type CodeHostPullRequest,
+  parseCodeHostPullRequestUrl,
+  pullRequestLinkParts,
+} from "@/lib/codeHosts";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
@@ -553,6 +558,10 @@ export function WorkspaceFileLink({
   } = useWorkspaceFileOpener(path, true);
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
+  // A transcript can show its conversation before the viewer names it, so its links pin there.
+  const displayedTranscriptId = useDisplayedTranscriptId();
+  const pinConversationId =
+    displayedTranscriptId === undefined ? conversationId : (displayedTranscriptId ?? undefined);
   const rebasePath = useRebasePath();
   const inRouter = useInRouterContext();
   const { root, home } = useChatLinkWorkspacePaths();
@@ -592,7 +601,7 @@ export function WorkspaceFileLink({
         : null;
     if (spacePath) {
       return (
-        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+        <ChatLinkPin href={rebased} conversationId={pinConversationId} label={children}>
           <ServerSpaceLink
             href={rebased}
             path={spacePath}
@@ -643,7 +652,7 @@ export function WorkspaceFileLink({
     );
     if (!video) {
       return (
-        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+        <ChatLinkPin href={rebased} conversationId={pinConversationId} label={children}>
           <WithChatPullRequestMenu
             href={rebased}
             reference={
@@ -668,7 +677,7 @@ export function WorkspaceFileLink({
     }
     return (
       <>
-        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+        <ChatLinkPin href={rebased} conversationId={pinConversationId} label={children}>
           {link}
         </ChatLinkPin>
         <MessageVideo
@@ -877,7 +886,12 @@ interface ChatPullRequestReferenceLook {
  * plain click opens the PR where the user chose; a side chat's links act for the side chat's own
  * session, which reaches the sidebar on screen through the opener its menu registers.
  */
-function WithChatPullRequestMenu({
+function WithChatPullRequestMenu(props: React.ComponentProps<typeof ChatPullRequestMenu>) {
+  if (!props.resolved && (!props.href || !pullRequestLinkParts(props.href))) return props.children;
+  return <ChatPullRequestMenu {...props} />;
+}
+
+function ChatPullRequestMenu({
   href,
   resolved = null,
   reference,
