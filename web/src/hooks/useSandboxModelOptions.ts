@@ -137,6 +137,7 @@ export function useSandboxLaunchModelOptions(
   );
   if (!enabled || !offered || data?.status === "unconfigured" || data?.status === "unsupported")
     return undefined;
+  if (data?.configured) return data.models;
   return saved ?? (data?.status === "ready" ? data.models : undefined);
 }
 

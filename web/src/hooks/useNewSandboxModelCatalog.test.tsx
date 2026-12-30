@@ -101,6 +101,12 @@ describe("useNewSandboxModelCatalog", () => {
       expected: savedRows,
     },
     {
+      name: "ignores it for a caller-specific gateway policy",
+      capabilities: { default_models: true },
+      body: preview({ configured: true }),
+      expected: gatewayRows,
+    },
+    {
       name: "ignores it for a bound profile",
       capabilities: { inference_models: true },
       body: preview({ configured: true }),
