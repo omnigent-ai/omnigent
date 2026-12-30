@@ -24,6 +24,7 @@ from omnigent.inference_config import (
 from omnigent.models import model_catalog
 from omnigent.models.model_catalog import ModelEntry, ResolvedModelProvider
 from omnigent.models.model_metadata import ModelCapability, ModelWireAPI
+from omnigent.models.model_override import validate_model_override
 from omnigent.onboarding.provider_config import ProviderEntry, load_providers, resolve_secret
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.databricks_identity import resolve_databricks_token
@@ -182,12 +183,78 @@ class SandboxInferenceService:
             return None
         return await resolve_databricks_token(owner, store=store, client=client)
 
+    async def model_policy(
+        self, _provider: str | None, _harness: str, _user_id: str | None, /
+    ) -> tuple[HarnessInferenceBinding, list[dict[str, Any]], str] | None:
+        """Return caller policy, visible models and the sandbox's Databricks profile."""
+        return None
+
+    async def _gateway_snapshot(
+        self, provider: str | None, harness: str, user_id: str | None
+    ) -> dict[str, Any] | None:
+        try:
+            async with asyncio.timeout(10):
+                resolved = await self.model_policy(provider, harness, user_id)
+            if resolved is None:
+                return None
+            policy, rows, profile = resolved
+            available = {validate_model_override(row["id"]): row for row in rows}
+        except OmnigentError:
+            raise
+        except Exception as exc:
+            raise _invalid(
+                "Could not verify the gateway model policy. Retry the request."
+            ) from exc
+        allowed = policy.model_allowlist if policy.model_allowlist is not None else available
+        ids = [model for model in dict.fromkeys(allowed) if model in available]
+        if not ids:
+            raise _invalid("No approved models are available for this harness.")
+        default = policy.default_model or ids[0]
+        if default not in ids:
+            raise _invalid("The gateway default model is not available in the approved list.")
+        owner = user_id or RESERVED_USER_LOCAL
+        target_id = f"sandbox:{provider or 'default'}"
+        runtime: dict[str, object] = {
+            "model_policy": True,
+            "providers": {
+                "databricks": {"kind": "databricks", "profile": profile, "default": True}
+            },
+            "inference": {
+                "harnesses": {
+                    harness: {
+                        "provider": "databricks",
+                        "default_model": default,
+                        "model_allowlist": ids,
+                    }
+                }
+            },
+        }
+        revision = inference_revision(runtime, {"target_id": target_id, "owner": owner})
+        return {
+            "version": 1,
+            "target_id": target_id,
+            "configuration_revision": revision,
+            "harness": harness,
+            "owner_id": owner,
+            "runtime_config": runtime,
+            "model_policy": True,
+            "catalog": {
+                "configured": True,
+                "configuration_revision": revision,
+                "provider_label": policy.provider,
+                "default_model": default,
+                "status": "ready",
+                "models": [{**available[model], "isDefault": model == default} for model in ids],
+            },
+        }
+
     async def prepare(
         self,
         provider: str | None,
         harness: str,
         user_id: str | None,
         agent_auth: object = None,
+        agent_profile: str | None = None,
     ) -> dict[str, Any] | None:
         """Capture nonsecret launch inputs and verify the selected provider's catalog."""
         deployment = getattr(self._state, "sandbox_config", None)
@@ -201,9 +268,14 @@ class SandboxInferenceService:
                 f"on this server — available: {offered}"
             )
         raw: dict[str, Any] = copy.deepcopy(target.host_config or {})
-        if not parse_inference_config(raw):
-            return None
         harness = normalize_inference_harness(harness)
+        if not parse_inference_config(raw):
+            if raw.get("providers"):
+                return None
+            gateway = await self._gateway_snapshot(target.provider, harness, user_id)
+            if gateway is not None and (agent_auth is not None or agent_profile):
+                raise _invalid("The agent's credentials conflict with the gateway model policy.")
+            return gateway
         discovery = copy.deepcopy(getattr(target, "model_discovery", None) or {})
         try:
             validate_inference_credentials(raw, discovery)
@@ -456,6 +528,8 @@ class SandboxInferenceService:
 
     async def catalog(self, snapshot: dict[str, Any]) -> dict[str, Any]:
         """Recheck saved owner/endpoint/model policy without reading the latest target."""
+        if snapshot.get("model_policy"):
+            return copy.deepcopy(snapshot["catalog"])
         result: dict[str, Any] = {
             "models": [],
             "configured": True,

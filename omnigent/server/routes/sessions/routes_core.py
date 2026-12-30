@@ -7542,6 +7542,15 @@ def register_core_routes(
                 source_harness,
                 target_spec.executor.auth,
             )
+            if source.inference_snapshot.get("model_policy") and (
+                target_spec.executor.auth is not None
+                or target_spec.executor.profile
+                or target_spec.executor.config.get("profile")
+            ):
+                raise OmnigentError(
+                    "The target agent's credentials conflict with the saved gateway policy.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             if bound_provider is not None and target_spec.executor.profile:
                 raise OmnigentError(
                     "The target agent's Databricks profile conflicts with the saved provider. "

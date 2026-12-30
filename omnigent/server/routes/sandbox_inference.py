@@ -108,10 +108,20 @@ async def prepare_create_inference(
             )
         if parent is not None and parent.inference_snapshot is not None:
             snapshot = copy.deepcopy(parent.inference_snapshot)
+            if snapshot.get("model_policy") and snapshot["harness"] != harness:
+                raise OmnigentError(
+                    "Choose the parent's harness to use its approved models.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             snapshot["harness"] = harness
+    profile = spec.executor.profile or spec.executor.config.get("profile")
     if snapshot is None and body.host_type == "managed":
         snapshot = await inference_service(request).prepare(
-            body.sandbox_provider, harness, user_id, agent_auth=spec.executor.auth
+            body.sandbox_provider,
+            harness,
+            user_id,
+            agent_auth=spec.executor.auth,
+            agent_profile=profile,
         )
         revision = body.inference_configuration_revision
         if revision is not None and (
@@ -132,6 +142,16 @@ async def prepare_create_inference(
     if not configured_snapshot(snapshot):
         return snapshot, model_override
     assert snapshot is not None
+    if snapshot.get("model_policy") and (
+        spec.executor.auth is not None
+        or profile
+        or getattr(body, "harness_override", None) == "auto"
+        or getattr(body, "subagent_routing_override", None) == "on"
+    ):
+        raise OmnigentError(
+            "Use the sandbox gateway without automatic routing for approved models.",
+            code=ErrorCode.INVALID_INPUT,
+        )
     resolve_bound_provider(snapshot["runtime_config"], harness, spec.executor.auth)
     if spec.executor.profile:
         raise OmnigentError(
@@ -208,7 +228,13 @@ def create_sandbox_inference_router(
             auth = spec.executor.auth
         try:
             snapshot = await inference_service(request).prepare(
-                provider, harness, user_id, agent_auth=auth
+                provider,
+                harness,
+                user_id,
+                agent_auth=auth,
+                agent_profile=(spec.executor.profile or spec.executor.config.get("profile"))
+                if spec is not None
+                else None,
             )
             if snapshot is not None:
                 return snapshot["catalog"]
