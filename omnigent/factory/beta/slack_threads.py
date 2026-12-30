@@ -12,12 +12,18 @@ from urllib.parse import parse_qs
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.reply_settings import REPLIES_OFF, ReplySettings, reply_settings
+from omnigent.factory.beta.reply_settings import (
+    REPLIES_OFF,
+    ReplySettings,
+    bot_reply_instructions,
+    reply_settings,
+)
 from omnigent.factory.beta.slack_forwarding import project_router
 from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
 from omnigent.factory.beta.slack_reply import record_reply_outcome, reserve_reply
 from omnigent.factory.beta.store import CLAIM_HOLDER_KEY, WORKSPACE_SCOPE, BetaStoreError
 from omnigent.factory.managed_tasks import SLACK
+from omnigent.factory.team import factory_team
 from omnigent.factory.ticket_store import parse_id
 
 if TYPE_CHECKING:
@@ -96,7 +102,7 @@ def resolve_thread(factory: FactoryRuntime, project: Project, value: str) -> Sla
         binding_id,
         binding.payload["channel_id"],
         thread_ts,
-        reply_settings(SLACK, binding.payload),
+        reply_settings(SLACK, binding.payload, team=factory_team(factory, project)),
     )
 
 
@@ -157,13 +163,9 @@ def slot_tool(call: BetaToolCall) -> str:
     destination = resolve_thread(call.runtime, call.project, value)
     if not destination.reply.allow_lead_reply:
         raise BetaStoreError(REPLIES_OFF)
-    # Before reserving, so a failing hook can't strand the reservation for this text.
-    instructions = (
-        call.runtime.slack_reply_instructions(
-            call.conversation, destination.channel_id, destination.reply.post_as_bot
-        )
-        if call.runtime.slack_reply_instructions is not None
-        else None
+    # Before reserving, so a failing hook or a refusal can't strand the reservation.
+    instructions = bot_reply_instructions(
+        call.runtime, call.project, call.conversation, destination.channel_id, destination.reply
     )
     digest = hashlib.sha256(body.text.encode()).hexdigest()
     reservation = hashlib.sha256(

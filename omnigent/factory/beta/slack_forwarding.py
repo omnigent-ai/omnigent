@@ -11,7 +11,11 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.reply_settings import REPLIES_OFF, reply_settings
+from omnigent.factory.beta.reply_settings import (
+    REPLIES_OFF,
+    bot_reply_instructions,
+    reply_settings,
+)
 from omnigent.factory.connection_deliveries import ConnectionDelivery
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, ProjectIdentity
@@ -22,6 +26,7 @@ from omnigent.factory.session_messaging import (
     ForwardingDestination,
     link_context,
 )
+from omnigent.factory.team import factory_team
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
 if TYPE_CHECKING:
@@ -193,15 +198,14 @@ def forwarding_destination(
         )
     # Only validated ids from the binding belong outside the untrusted fence.
     context = link_context(project.id, binding_id, binding["channel_id"])
-    reply = reply_settings(SLACK, binding)
+    reply = reply_settings(SLACK, binding, team=factory_team(factory, project))
     if not reply.allow_lead_reply:
         context += "\n" + REPLIES_OFF
-    elif factory.slack_reply_instructions is not None:
-        instructions = factory.slack_reply_instructions(
-            router, binding["channel_id"], reply.post_as_bot
-        )
-        if instructions:
-            context += "\n" + instructions
+    # Quick answers skip the slot, so a team project without @omni refuses the forward.
+    elif instructions := bot_reply_instructions(
+        factory, project, router, binding["channel_id"], reply
+    ):
+        context += "\n" + instructions
     delivery = ConnectionDelivery(
         SLACK.source, str(binding.get("team_id") or ""), binding_id, project.id, uuid.uuid4().hex
     )

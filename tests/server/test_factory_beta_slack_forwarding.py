@@ -535,17 +535,27 @@ async def _thread_ticket(env: Any) -> str:
     return ticket.json()["id"]
 
 
+@pytest.mark.parametrize("team", [False, True], ids=["personal", "team"])
 @pytest.mark.parametrize("hook", ["unset", "text", "none", "empty"])
 @pytest.mark.parametrize("reply_as_bot", [None, False, True])
 async def test_slack_reply_instructions_in_forward_and_slot(
-    manager: Any, hook: str, reply_as_bot: bool | None
+    manager: Any, hook: str, reply_as_bot: bool | None, team: bool
 ) -> None:
+    """The forward and the slot read the bot's instructions the same way. A team project's
+    Lead replies only as @omni, whatever its link stores; without the bot, both refuse, and
+    the owner's account is never the fallback."""
     from omnigent.entities import Conversation
+    from omnigent.factory.beta.reply_settings import TEAM_REPLIES_NEED_BOT
     from omnigent.factory.beta.slack_threads import slot_tool
     from omnigent.factory.beta.tools import BetaToolCall
+    from omnigent.factory.team import FactoryTeam
     from omnigent.server.session_orchestration import orchestration_message
 
     env = manager
+    if team:
+        env.factory.factory_team = lambda project: (
+            FactoryTeam("team-1", "principal-1", "host-1") if project.id == env.project else None
+        )
     if reply_as_bot is not None:
         assert env.beta.update_claim_metadata(
             env.project,
@@ -568,6 +578,22 @@ async def test_slack_reply_instructions_in_forward_and_slot(
             return instructions
 
         env.factory.slack_reply_instructions = reply_instructions
+    if team and not instructions:
+        source = env.conversations.get_conversation(env.source)
+        with pytest.raises(OmnigentError, match="only as @omni") as refused:
+            session_messaging.forwarding_context(env.factory, env.tasks, source, env.router)
+        assert refused.value.message == TEAM_REPLIES_NEED_BOT
+        call = BetaToolCall(
+            env.factory,
+            lead,
+            env.factory.project(env.project),
+            {"ticket_id": await _thread_ticket(env), "text": "The result is ready."},
+            {"run_as": ALICE},
+        )
+        with pytest.raises(OmnigentError, match="only as @omni"):
+            slot_tool(call)
+        assert env.beta.list_docs(env.project, "slack_msg", limit=5).items == []
+        return
     destination = session_messaging.forwarding_context(
         env.factory, env.tasks, env.conversations.get_conversation(env.source), env.router
     )
@@ -596,7 +622,8 @@ async def test_slack_reply_instructions_in_forward_and_slot(
             }
         ],
     }
-    expected_calls = [] if hook == "unset" else [(lead.id, "C0FORWARD", reply_as_bot is not False)]
+    as_bot = team or reply_as_bot is not False
+    expected_calls = [] if hook == "unset" else [(lead.id, "C0FORWARD", as_bot)]
     assert received == expected_calls
 
     ticket_id = await _thread_ticket(env)
@@ -636,6 +663,35 @@ async def test_slack_reply_instructions_in_forward_and_slot(
             slot_tool(retry)
         env.factory.slack_reply_instructions = reply_instructions
         assert json.loads(slot_tool(retry))["reply_instructions"] == "Reply as the bot."
+
+
+async def test_a_failing_team_hook_never_reads_as_a_personal_project(manager: Any) -> None:
+    """None from the team hook means personal, so its error must reach the sender decision:
+    the forward and the slot raise it rather than post as the owner."""
+    from omnigent.factory.beta.slack_threads import slot_tool
+    from omnigent.factory.beta.tools import BetaToolCall
+
+    env = manager
+    ticket_id = await _thread_ticket(env)
+    env.factory.slack_reply_instructions = lambda *_: "Reply with your own Slack tools."
+
+    def unreadable(_project: Any) -> None:
+        raise RuntimeError("team directory unavailable")
+
+    env.factory.factory_team = unreadable
+    source = env.conversations.get_conversation(env.source)
+    with pytest.raises(RuntimeError, match="team directory unavailable"):
+        session_messaging.forwarding_context(env.factory, env.tasks, source, env.router)
+    call = BetaToolCall(
+        env.factory,
+        env.conversations.get_conversation(env.router),
+        env.factory.project(env.project),
+        {"ticket_id": ticket_id, "text": "The result is ready."},
+        {"run_as": ALICE},
+    )
+    with pytest.raises(RuntimeError, match="team directory unavailable"):
+        slot_tool(call)
+    assert env.beta.list_docs(env.project, "slack_msg", limit=5).items == []
 
 
 async def test_allow_off_stops_the_leads_slack_reply(manager: Any) -> None:

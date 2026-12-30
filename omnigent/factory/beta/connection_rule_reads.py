@@ -10,7 +10,7 @@ from typing import Any, TypeGuard
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.connection_rules import (
     NUMERIC_SOURCE_IDS,
@@ -109,7 +109,12 @@ def source_label(rule: ConnectionRule) -> str:
 
 
 def rule_view(
-    rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool, factory: FactoryRuntime
+    rule: ConnectionRule,
+    health: WatcherHealth,
+    *,
+    can_manage: bool,
+    factory: FactoryRuntime,
+    project: Project,
 ) -> dict[str, Any]:
     """Allowlist stored rule fields: the project owner's full view or every other reader's."""
     provider = PROVIDERS[rule.provider]
@@ -127,7 +132,7 @@ def rule_view(
         "post_ticket_link": False,
         "health": {"state": health.state},
         "can_manage": can_manage,
-        **reply_view(provider, rule.extra, factory),
+        **reply_view(provider, rule.extra, factory, project),
     }
     if can_manage:
         result.update(
@@ -216,7 +221,9 @@ def _views(
             configuration=built and built[1],
             can_manage=can_manage,
         )
-        result.append(rule_view(rule, health, can_manage=can_manage, factory=factory))
+        result.append(
+            rule_view(rule, health, can_manage=can_manage, factory=factory, project=caller.project)
+        )
     return result
 
 
