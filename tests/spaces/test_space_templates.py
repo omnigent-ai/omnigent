@@ -1004,13 +1004,16 @@ def test_a_template_list_whose_owner_repair_fails_is_retried_not_short(
 
 
 @pytest.mark.parametrize("failure", ["write fails", "lock busy"])
-def test_a_failed_repair_of_a_space_that_is_not_a_template_leaves_the_template_list(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, failure: str
+@pytest.mark.parametrize("other", ["ordinary space", "unpublished template"])
+def test_a_failed_repair_of_a_space_not_on_the_list_leaves_the_template_list(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, failure: str, other: str
 ) -> None:
     import threading
 
     app = publish_template(spaces)
-    ordinary = spaces.service(1).create("Synthetic notes")
+    ordinary = spaces.service(1).create(
+        "Synthetic notes", as_template=other == "unpublished template"
+    )
     named = _name_another_owner(spaces, ordinary)
     held, release = threading.Event(), threading.Event()
 
@@ -1036,7 +1039,8 @@ def test_a_failed_repair_of_a_space_that_is_not_a_template_leaves_the_template_l
             holder.start()
             assert held.wait(timeout=10)
         try:
-            # The other space's repair can wait: the template list doesn't fail for it.
+            # The other space's repair can wait: it isn't on the list, so the list doesn't
+            # fail for it.
             items = spaces.service(1).templates()["items"]
         finally:
             release.set()

@@ -1207,8 +1207,8 @@ class SpaceService:
         """The settings, first bringing their name in line with the metadata's (the one a
         rename writes first) when a rename stopped between the two, and, when the owner reads
         them, the owner they name with the space's own. Best effort, unless *template_required*
-        and the settings make the space a template: then an owner repair that is due but can't
-        be made now (its lock is busy, or the write failed) raises :class:`Busy`, retryable,
+        and the space is a published template: then an owner repair that is due but can't be
+        made now (its lock is busy, or the write failed) raises :class:`Busy`, retryable,
         rather than answer with settings naming someone else; under a fence admitted for
         another space it is skipped, as otherwise."""
         # One read of the head serves the settings and both checks.
@@ -1244,7 +1244,16 @@ class SpaceService:
                 # Outside the file lock: the cache's own lock is never held across a store call.
                 self._on_repair(space.id)
             if required and owner_due and not repaired and (failure is not None or not held):
-                raise Busy("A template's owner couldn't be corrected just now; retry") from failure
+                # Read only now, on a failed repair. Unpublished or unreadable, the template is
+                # left out of the list either way, so the list doesn't wait for it.
+                try:
+                    listed = self._publication(space) is not None
+                except CorruptData:
+                    listed = False
+                if listed:
+                    raise Busy(
+                        "A template's owner couldn't be corrected just now; retry"
+                    ) from failure
         return settings
 
     def _save_settings(self, space: Space, **changes: Any) -> dict:
