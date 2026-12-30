@@ -514,7 +514,9 @@ async def _prepare_pi_terminal_via_daemon(
                 raise click.ClickException(
                     f"Conversation {session_id!r} is not a {identity.wrapper_label} session."
                 )
-            existing_terminal = await _find_running_pi_terminal(client, session_id, identity=identity)
+            existing_terminal = await _find_running_pi_terminal(
+                client, session_id, identity=identity
+            )
             if existing_terminal is not None:
                 if persist_args:
                     click.echo(

@@ -26,6 +26,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -38,6 +39,7 @@ from omnigent.databricks_ai_gateway import (
     DATABRICKS_TRUSTED_HOST_SUFFIXES,
     PI_AGENT,
     is_databricks_ai_gateway_url,
+    is_databricks_anthropic_url,
     with_gateway_attribution,
 )
 from omnigent.harnesses.pi_native.auth_command import (
@@ -161,11 +163,20 @@ def _split_pi_native_model_selection(selection: str | None) -> tuple[str, str] |
 
 class _PiProviderCompat(TypedDict, total=False):
     supportsDeveloperRole: bool
+    supportsEagerToolInputStreaming: bool
     supportsStore: bool
     supportsStrictMode: bool
     supportsReasoningEffort: bool
     supportsUsageInStreaming: bool
     forceAdaptiveThinking: bool
+
+
+# The Databricks Anthropic gateway rejects Pi's per-tool ``eager_input_streaming``
+# field. With this flag off, Pi omits the field and sends the fine-grained tool
+# streaming beta header instead.
+_DATABRICKS_ANTHROPIC_GATEWAY_COMPAT: _PiProviderCompat = {
+    "supportsEagerToolInputStreaming": False
+}
 
 
 class _PiProviderPayload(TypedDict):
@@ -237,6 +248,7 @@ class PiProviderConfig:
         request time, used for short-lived gateway tokens).
     :param auth_header: When ``True``, Pi sends ``Authorization: Bearer
         <apiKey>`` (gateways) instead of a provider-native key header.
+    :param compat: Optional Pi ``compat`` map rendered into ``models.json``.
     :param credential_warning: A user-facing notice set when the provider was
         rendered but its credentials could not be resolved (e.g. an expired
         Databricks OAuth token). Pi still launches — its ``!command`` apiKey may
@@ -266,6 +278,8 @@ class PiProviderConfig:
     model: str
     api_key: str
     auth_header: bool
+    # Excluded from __hash__ like the other mutable fields below.
+    compat: _PiProviderCompat | None = field(default=None, hash=False)
     credential_warning: str | None = None
     model_notice: str | None = None
     # Full model list for providers that expose multiple models (e.g. the
@@ -393,10 +407,15 @@ class PiProviderConfig:
         }
         if self.auth_header:
             provider["authHeader"] = True
+        compat: _PiProviderCompat = {}
         if self.api == "anthropic-messages":
             # Preserve the native default for unlisted models; model-level flags win.
-            provider["compat"] = {"forceAdaptiveThinking": True}
+            compat["forceAdaptiveThinking"] = True
             provider["models"] = [pi_model_with_thinking_defaults(entry) for entry in models]
+        if self.compat is not None:
+            compat.update(self.compat)
+        if compat:
+            provider["compat"] = compat
         providers = {self.provider_id: provider}
         providers.update(additional)
         for provider_id, payload in providers.items():
@@ -637,10 +656,14 @@ def pi_native_model_options(
     # resolver with a zero-argument callable, so a bare picker call must stay
     # bare. The transport is NOT threaded through resolution — the listing is
     # fetched below, off the launch path.
-    if config_loader is None:
-        provider = resolve_pi_native_provider()
-    else:
-        provider = resolve_pi_native_provider(config_loader=config_loader)
+    probe_caps = _probe_output_caps.set(False)
+    try:
+        if config_loader is None:
+            provider = resolve_pi_native_provider()
+        else:
+            provider = resolve_pi_native_provider(config_loader=config_loader)
+    finally:
+        _probe_output_caps.reset(probe_caps)
     if provider is None:
         return pi_own_login_model_options()
     provider = replace(
@@ -808,6 +831,7 @@ def _databricks_pi_provider(entry: ProviderEntry, *, model: str | None) -> PiPro
         # refresh), matching codex-native's refresh semantics.
         api_key=api_key,
         auth_header=True,
+        compat=_DATABRICKS_ANTHROPIC_GATEWAY_COMPAT,
         extra_models=claude_models,
         additional_providers=additional,
         credential_warning=credential_warning,
@@ -959,6 +983,8 @@ def _run_auth_command(auth_command: str, *, timeout: float = 15.0) -> str | None
 # they cannot exceed any observed serving cap. Skipping them keeps launch fast.
 _CAP_PROBE_FLOOR = 16384
 _CAP_PROBE_WORKERS = 8
+# Off while building the picker, which clients poll and which shows no limits.
+_probe_output_caps: ContextVar[bool] = ContextVar("pi_probe_output_caps", default=True)
 
 
 def _clamp_entries_to_output_caps(
@@ -980,7 +1006,7 @@ def _clamp_entries_to_output_caps(
     # unchanged endpoints once that field is plumbed through the listing.
     base_url = f"{workspace_url.rstrip('/')}/ai-gateway/mlflow/v1"
     targets = [e for e in entries if (e.get("maxTokens") or 0) > _CAP_PROBE_FLOOR]
-    if not targets:
+    if not targets or not _probe_output_caps.get():
         return
 
     def clamp(entry: _PiModelEntry) -> None:
@@ -1318,6 +1344,7 @@ def _databricks_gateway_pi_provider(
         model=_select_databricks_claude_model(model, claude_models),
         api_key=api_key,
         auth_header=True,
+        compat=_DATABRICKS_ANTHROPIC_GATEWAY_COMPAT,
         extra_models=claude_models,
         additional_providers=additional,
         databricks_surfaces=surfaces,
@@ -1718,6 +1745,12 @@ def _inline_family_pi_provider(
             model=resolved_model,
             api_key=api_key,
             auth_header=auth_header,
+            # A Databricks Anthropic family rejects the eager tool-input field too.
+            compat=(
+                _DATABRICKS_ANTHROPIC_GATEWAY_COMPAT
+                if api == "anthropic-messages" and is_databricks_anthropic_url(family.base_url)
+                else None
+            ),
             # Advisory when the model landed on the other family's wire; a raw
             # passthrough endpoint rejects it, and silence reads as a hang.
             credential_warning=_cross_family_routing_warning(entry, family_name, resolved_model),

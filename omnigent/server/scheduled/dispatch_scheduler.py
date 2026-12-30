@@ -17,6 +17,7 @@ from cachetools import LRUCache
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import current_session_id_scope, debug_event, log_attributes_scope
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.server.proactive_agent import is_proactive_task
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
@@ -174,10 +175,13 @@ class StartupLease:
         target: str | None = None,
         followers: Sequence[ScheduledTaskRun] = (),
         on_delivered: Callable[[float], None] | None = None,
+        failure_backoff: Callable[[], bool] | None = None,
     ) -> None:
         self.run = run
         # Told when the executor reports the prompt delivered, before that is recorded.
         self._on_delivered = on_delivered
+        # Whether a task that keeps failing to start is slowed or paused, asked at each outcome.
+        self._failure_backoff = failure_backoff
         # Event runs claimed with *run*: they share its lease and get its outcome.
         self.followers = list(followers)
         self._store = store
@@ -193,6 +197,16 @@ class StartupLease:
         Only an event group passes it, so a store written before it serves other runs.
         """
         return {"followers": [run.id for run in self.followers]} if self.followers else {}
+
+    def _failure_backoff_argument(self, status: str) -> dict[str, Any]:
+        """The ``failure_backoff`` argument for a store write, left out while it is off.
+
+        Called in the write's thread, since a deployment's flag may be remote. A store
+        written before it never gets it while it is off.
+        """
+        if status == "starting" or self._failure_backoff is None or not self._failure_backoff():
+            return {}
+        return {"failure_backoff": True}
 
     async def check(self) -> None:
         """Confirm and renew the lease before advancing startup; raise if it was lost."""
@@ -299,9 +313,10 @@ class StartupLease:
         """Record prompt delivery or a known startup failure, with a live lease.
 
         ``succeeded`` is for a prompt delivered into a continued session, whose
-        run does not wait for the turn it joins. A ``failed`` startup is
-        *retryable* only when its prompt never reached the agent; the task's
-        retry settings then decide whether it runs again.
+        run does not wait for the turn it joins. A ``failed`` startup, or one
+        ``skipped`` because its host is offline, is *retryable* only when its
+        prompt never reached the agent; the task's retry settings then decide
+        whether it runs again.
         """
         if status not in {"running", "succeeded", "failed", "skipped"}:
             raise ValueError(
@@ -327,18 +342,24 @@ class StartupLease:
             ),
         )
 
-    async def hand_back_timer_firing(self, host_id: str) -> None:
+    async def hand_back_timer_firing(
+        self, host_id: str | None, *, due_at: int | None = None
+    ) -> None:
         """Return this timer firing unsent, for the replica that owns *host_id* to claim.
 
         The run records ``skipped``: ``timer_host_moved``, or ``timer_cancelled`` when the
         timer was cancelled first, which leaves nothing to claim.
 
-        :param host_id: The host the timer's session moved to, e.g. ``"host_2"``.
+        :param host_id: The host the timer's session moved to, e.g. ``"host_2"``, or
+            ``None`` for the workspace's default route.
+        :param due_at: The earliest time the timer is due again, as a Unix time, or ``None``.
         :raises StartupLeaseLost: If the run's lease no longer matches.
         """
         finished_at = self._now()
         await self._write(
-            lambda: self._store.hand_back_timer_firing(self.run, now=self._now, host_id=host_id),
+            lambda: self._store.hand_back_timer_firing(
+                self.run, now=self._now, host_id=host_id, due_at=due_at
+            ),
             committed=lambda _previous: self._log_startup_ended(
                 "skipped",
                 error_code=self.run.error_code,
@@ -346,6 +367,46 @@ class StartupLease:
                 finished_at=finished_at,
             ),
         )
+
+    async def defer_timer_firing(
+        self, retry_at: int, *, deadline: int, error: str, error_code: str
+    ) -> bool:
+        """Return this timer firing unsent, due again at *retry_at* on the same host.
+
+        The run records ``skipped`` with *error_code*, or ``timer_cancelled`` when the timer
+        was cancelled first, which leaves nothing to claim.
+
+        :param retry_at: When the timer is due again, as a Unix time.
+        :param deadline: The latest it may be due again, as a Unix time.
+        :param error: Why the firing went unsent.
+        :param error_code: Its code, e.g. ``"owner_identity_unavailable"``.
+        :returns: ``False`` if the write would make the timer due after *deadline*; nothing
+            is written, and the run is still starting for the caller to finish.
+        :raises StartupLeaseLost: If the run's lease no longer matches.
+        """
+        finished_at = self._now()
+
+        def log_deferred(_previous: ScheduledTaskRun) -> None:
+            if self.run.status != "starting":
+                self._log_startup_ended(
+                    "skipped",
+                    error_code=self.run.error_code,
+                    failure_stage=None,
+                    finished_at=finished_at,
+                )
+
+        await self._write(
+            lambda: self._store.defer_timer_firing(
+                self.run,
+                now=self._now,
+                retry_at=retry_at,
+                deadline=deadline,
+                error=error,
+                error_code=error_code,
+            ),
+            committed=log_deferred,
+        )
+        return self.run.status != "starting"
 
     def _log_startup_ended(
         self, status: str, *, error_code: str | None, failure_stage: str | None, finished_at: float
@@ -372,6 +433,7 @@ class StartupLease:
                 prompt_delay_seconds=_seconds(finished_at - self.run.scheduled_at)
                 if status in ("running", "succeeded")
                 else None,
+                task_paused=True if self.run.paused_task else None,
             ),
         )
 
@@ -404,6 +466,7 @@ class StartupLease:
                 error_code=error_code,
                 retryable=retryable,
                 **self._followers(),
+                **self._failure_backoff_argument(status),
             ),
             committed=committed,
         )
@@ -432,6 +495,9 @@ class StartupLease:
                     "has changed or expired. Stop further startup actions and let recovery "
                     "check the run."
                 )
+            if previous.follows_hand_back and run.id == previous.id:
+                # The claim's mark isn't stored, so the reread run lacks it.
+                run = replace(run, follows_hand_back=True)
             self.run = run
             if run.status != "starting":
                 self.followers = []
@@ -626,6 +692,7 @@ class PersistentTaskScheduler:
         batch_size: int = DEFAULT_SCHEDULER_CONFIG.batch_size,
         max_startups: int = DEFAULT_SCHEDULER_CONFIG.max_startups,
         recovery_seconds: float = DEFAULT_SCHEDULER_CONFIG.recovery_seconds,
+        failure_backoff: Callable[[], bool] | None = None,
     ) -> None:
         config = ScheduledTaskSchedulerConfig(
             poll_seconds=poll_seconds,
@@ -653,6 +720,7 @@ class PersistentTaskScheduler:
         self._busy_until = busy_until
         self._session_busy = session_busy
         self._session_awaits_answer = session_awaits_answer
+        self._failure_backoff = failure_backoff
         # Whether *on_fire* delivers the events claimed with a run (its lease's followers);
         # otherwise each event run is claimed alone.
         self._groups_events = groups_events
@@ -792,6 +860,22 @@ class PersistentTaskScheduler:
             )
             return self._poll_seconds
         return delay
+
+    def _failure_backoff_enabled(self) -> bool:
+        """Whether a task that keeps failing to start is slowed; a failing check says no."""
+        if self._failure_backoff is None:
+            return False
+        try:
+            return bool(self._failure_backoff())
+        except Exception:
+            _logger.warning(
+                "Could not check whether failing automations are slowed; leaving this one as is",
+                exc_info=True,
+                extra=debug_event(
+                    "scheduled_task_operation_failed", operation="failure_backoff_check"
+                ),
+            )
+            return False
 
     def _dispatching(self) -> bool:
         """Whether polls may read and start work; a failing check turns dispatch off."""
@@ -1768,6 +1852,8 @@ class PersistentTaskScheduler:
             target=task.execution_target,
             followers=followers,
             on_delivered=on_delivered if reservation is not None else None,
+            # A proactive task is hidden from its owner, who could not resume it.
+            failure_backoff=None if is_proactive_task(task) else self._failure_backoff_enabled,
         )
         # Logged only if startup ends without a final status from the executor.
         outcome = "unfinished"

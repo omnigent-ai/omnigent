@@ -30,6 +30,7 @@ from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
 from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
+from omnigent.native.elicitation_reattach import RESOLVED_ELSEWHERE_HEADER
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
@@ -69,6 +70,7 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
     AuthProvider,
+    level_satisfies,
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
@@ -128,6 +130,7 @@ from omnigent.server.schemas import (
     ElicitationRequestParams,
 )
 from omnigent.spec.types import (
+    DEFAULT_ASK_TIMEOUT,
     Phase,
     PolicyAction,
 )
@@ -878,6 +881,9 @@ def register_hooks_routes(
             # (or None when absent).
             tool_name=tool_name,
             tool_input=tool_input if isinstance(tool_input, dict) else None,
+            question_source="claude-native"
+            if is_claude and tool_name == "AskUserQuestion"
+            else None,
         )
         if config_edit and result is not None and elicitation_id is not None:
             _forget_config_edit_card_deadline(session_id, elicitation_id)
@@ -891,8 +897,15 @@ def register_hooks_routes(
         if result is None:
             # Disconnect or timeout. Either way Claude is no
             # longer waiting on this response; empty 2xx → Claude
-            # defers to its built-in TUI prompt (fail-ask).
-            return Response(status_code=status.HTTP_200_OK)
+            # defers to its built-in TUI prompt (fail-ask). A prompt a
+            # mirrored result settled in the TUI is flagged by header, so
+            # the hook can tell it apart without a body old hooks would parse.
+            headers = (
+                {RESOLVED_ELSEWHERE_HEADER: "1"}
+                if getattr(request.state, "elicitation_resolved_elsewhere", False)
+                else None
+            )
+            return Response(status_code=status.HTTP_200_OK, headers=headers)
 
         behavior = "allow" if result.action == "accept" else "deny"
         decision: dict[str, Any] = {"behavior": behavior}
@@ -1247,7 +1260,7 @@ def register_hooks_routes(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
         is_read_only = permission_store is not None and (
-            access.level is None or access.level < LEVEL_EDIT
+            access.level is None or not level_satisfies(access.level, LEVEL_EDIT)
         )
         if (
             permission_store is not None
@@ -1447,8 +1460,21 @@ def register_hooks_routes(
         # and a miss reads the policy store, so run the check off the event loop.
         policy_store = get_policy_store()
 
+        def _automation_factory() -> Any:
+            from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+            factory = getattr(request.app.state, "factory", None)
+            return (
+                factory
+                if getattr(request.state, "verified_policy_source_id", None) == session_id
+                and conv.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+                and factory is not None
+                and factory.enabled_for(user_id)
+                else None
+            )
+
         def _classify() -> PolicyBuild:
-            return policy_build_needed(
+            build = policy_build_needed(
                 spec=loaded.spec,
                 conversation_id=session_id,
                 default_policies=_caps.default_policies,
@@ -1461,6 +1487,15 @@ def register_hooks_routes(
                 conversation=conv,
                 native_tool_hook=True,
             )
+            if (
+                build is PolicyBuild.NONE
+                and phase == Phase.TOOL_CALL
+                and isinstance(data, dict)
+                and data.get("name") == "sys_scheduled_task_delete"
+                and _automation_factory() is not None
+            ):
+                return PolicyBuild.GUARDS
+            return build
 
         build_needed = await asyncio.to_thread(_classify)
         if build_needed is PolicyBuild.NONE:
@@ -1498,19 +1533,30 @@ def register_hooks_routes(
                 persisted state for ``session_id``.
             """
             nonlocal build_needed, _host_conn
-            if preloaded_conv is None and build_needed is PolicyBuild.GUARDS:
-                # A rebuild under the ASK gate must apply a policy added while it waited.
-                build_needed = _classify()
-                if build_needed is not PolicyBuild.GUARDS and _caps.policy_llm_connection_factory:
-                    _host_conn = _caps.policy_llm_connection_factory()
             if build_needed is PolicyBuild.GUARDS:
-                # Only the Pi ``ask`` guard applies: one fresh row read, no spawn tree.
+                # Recheck live activation and policies before any guard-only read.
+                build_needed = _classify()
+                if build_needed is PolicyBuild.FULL and _caps.policy_llm_connection_factory:
+                    _host_conn = _caps.policy_llm_connection_factory()
+            if build_needed is PolicyBuild.NONE:
+                return PolicyEngine(
+                    policies=[],
+                    label_defs={},
+                    ask_timeout=DEFAULT_ASK_TIMEOUT,
+                    conversation_id=session_id,
+                    initial_labels=conv.labels,
+                    conversation_store=conversation_store,
+                )
+            if build_needed is PolicyBuild.GUARDS:
+                # Mandatory guards need one fresh row, without loading its spawn tree.
                 return build_guard_policy_engine(
                     spec=loaded.spec,
                     conversation_id=session_id,
                     conversation_store=conversation_store,
                     expected_agent_id=agent.id,
                     native_tool_hook=True,
+                    automation_factory=_automation_factory(),
+                    automation_owner=user_id,
                 )
             return build_policy_engine(
                 spec=loaded.spec,
@@ -1525,6 +1571,12 @@ def register_hooks_routes(
                 server_llm=_caps.llm,
                 host_connection=_host_conn,
                 native_tool_hook=True,
+                automation_factory=(
+                    getattr(request.app.state, "factory", None)
+                    if getattr(request.state, "verified_policy_source_id", None) == session_id
+                    else None
+                ),
+                automation_owner=user_id,
             )
 
         # The build makes several synchronous store reads.
@@ -1832,12 +1884,24 @@ def register_hooks_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         codex_request = parse_codex_elicitation_request(payload)
+        elicitation_params = codex_request.params
+        if (
+            codex_request.method == "item/tool/requestUserInput"
+            and isinstance(codex_request.request_id, str)
+            and codex_request.request_id.startswith("plan_implementation:")
+        ):
+            elicitation_params = elicitation_params.model_copy(
+                update={"_meta": {"codex_approval_kind": "plan_implementation"}}
+            )
         from omnigent.server.routes import sessions as _sf
 
         result = await _publish_and_wait_for_harness_elicitation(
             request,
             session_id=session_id,
-            params=codex_request.params,
+            params=elicitation_params,
+            question_source="codex-native"
+            if codex_request.method == "item/tool/requestUserInput"
+            else None,
             timeout_s=_sf._CODEX_NATIVE_ELICITATION_HOOK_TIMEOUT_S,
             conversation_store=conversation_store,
             elicitation_id=codex_elicitation_id(
@@ -1965,14 +2029,6 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline":
-            # Explicit user decline: interrupt the native harness before
-            # returning the decline so the abort signal arrives first.
-            await _forward_session_change_to_runner(
-                session_id,
-                get_server_runner_router(),
-                {"type": "interrupt"},
-            )
         return Response(
             content=result.model_dump_json(),
             media_type="application/json",

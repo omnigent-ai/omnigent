@@ -76,6 +76,7 @@ export type FeatureKey =
   // Automations can run on Omnigent session and ticket events (`trigger_config`).
   | "session_triggers"
   | "automation_run_history_chart"
+  | "automation_random_minute"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
   | "sidebar_owner_filter_all_default"
@@ -129,6 +130,10 @@ export interface ServerInfo {
   factory_available?: boolean;
   ticket_activity_push?: boolean;
   factory_project_updates?: boolean;
+  /** The per-project updates socket pushes `settings_changed` to an opted-in owner. */
+  factory_project_settings_changes?: boolean;
+  /** The server serves project ticket cleanup; absent when the probe didn't say. */
+  factory_ticket_cleanup?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -147,6 +152,13 @@ export interface ServerInfo {
    */
   single_user: boolean;
   login_url: string | null;
+  /**
+   * Whether the server mounts its built-in user directory (``GET /auth/users``),
+   * which Members reads. False in header mode and for an embedder's own auth
+   * provider, which get no ``/auth`` routes. Unset when the server predates the
+   * field; only an explicit false hides Members (see {@link userDirectoryAvailable}).
+   */
+  user_directory_available?: boolean;
   /**
    * True when accounts mode is on but no admin has been claimed yet —
    * the SPA shows the first-run "Create admin" form instead of login.
@@ -232,6 +244,19 @@ export interface ServerInfo {
   public_sharing_enabled: boolean;
   /** Public permission ceiling; older servers support Read only. */
   public_sharing_max_level?: "read" | "edit";
+  /**
+   * Whether comment-level grants (``LEVEL_COMMENT``) may be created. Drives
+   * the Share modal's "Commenter" option; the server rejects the grant when
+   * off. Fails closed to ``false`` — a missing field means an older server.
+   */
+  comment_sharing_enabled: boolean;
+  /**
+   * Whether a grantee may leave a session shared with them (revoke their own
+   * grant). Off where grants come from outside the server: the row menu greys
+   * an owner-only Delete instead, and the server refuses the revoke. Fails
+   * closed — Leave shows only when the server advertises it.
+   */
+  session_leave_enabled?: boolean;
   /**
    * Installed omnigent server version (same value as ``/api/version``),
    * e.g. ``"0.3.0.dev0"``. Shown in the session info popover's version
@@ -386,6 +411,11 @@ export interface ServerInfo {
    */
   move_to_managed_sandbox?: boolean;
   /**
+   * True when ``POST /v1/sessions/{id}/managed-host`` accepts a sandbox profile
+   * for a session with no host; older servers reject the field. Fails to ``false``.
+   */
+  managed_host_sandbox_profile?: boolean;
+  /**
    * True when the server stores user agents (``omnigent agent add``,
    * ``GET /v1/agents?scope=user``). Gates the picker's "my agents" source
    * and the Import bundle button. Absent on older servers (off).
@@ -495,6 +525,12 @@ export interface ServerInfo {
    * repeated with the returned cursor until it is null; absent on older servers (off).
    */
   inbox_mark_all_read?: boolean;
+  /**
+   * The same batch call takes ``dismiss: true`` and closes open (unread or
+   * read) items with the ``not_now`` resolution, atomically open-only; absent
+   * on older servers (off).
+   */
+  inbox_dismiss_all?: boolean;
   /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
@@ -668,6 +704,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   sharing_mode: "on",
   public_sharing_enabled: true,
   public_sharing_max_level: "read",
+  comment_sharing_enabled: false,
   server_version: null,
   smart_routing_enabled: false,
   smart_routing_sources: { external: false, oss: false },
@@ -697,6 +734,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   request_managed_sandbox_host_id: false,
   session_fork_workspaces: false,
   move_to_managed_sandbox: false,
+  managed_host_sandbox_profile: false,
   comment_anchor_metadata: false,
   branding: null,
   picker: UNRESTRICTED_PICKER,
@@ -918,6 +956,10 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         accounts_enabled: data.accounts_enabled === true,
         single_user: data.single_user === true,
         login_url: typeof data.login_url === "string" ? data.login_url : null,
+        user_directory_available:
+          typeof data.user_directory_available === "boolean"
+            ? data.user_directory_available
+            : undefined,
         needs_setup: data.needs_setup === true,
         databricks_features: data.databricks_features === true,
         managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
@@ -925,6 +967,11 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
         ticket_activity_push: data.ticket_activity_push === true,
         factory_project_updates: data.factory_project_updates === true,
+        factory_project_settings_changes: data.factory_project_settings_changes === true,
+        factory_ticket_cleanup:
+          typeof data.factory_ticket_cleanup === "boolean"
+            ? data.factory_ticket_cleanup
+            : undefined,
         sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
         sandbox_providers: Array.isArray(data.sandbox_providers)
           ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
@@ -944,6 +991,8 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         // Fail open: only an explicit false disables the public toggle.
         public_sharing_enabled: data.public_sharing_enabled !== false,
         public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
+        comment_sharing_enabled: data.comment_sharing_enabled === true,
+        session_leave_enabled: data.session_leave_enabled === true,
         server_version: typeof data.server_version === "string" ? data.server_version : null,
         smart_routing_enabled: smartRoutingEnabled,
         smart_routing_sources: parseSmartRoutingSources(
@@ -991,6 +1040,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
         session_fork_workspaces: data.session_fork_workspaces === true,
         move_to_managed_sandbox: data.move_to_managed_sandbox === true,
+        managed_host_sandbox_profile: data.managed_host_sandbox_profile === true,
         agent_install: data.agent_install === true,
         agent_detail: data.agent_detail === true,
         agent_config_edit: data.agent_config_edit === true,
@@ -1024,6 +1074,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         scheduled_task_sharing: data.scheduled_task_sharing === true,
         inbox_items_available: data.inbox_items_available === true,
         inbox_mark_all_read: data.inbox_mark_all_read === true,
+        inbox_dismiss_all: data.inbox_dismiss_all === true,
         scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
         scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
         chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
@@ -1093,6 +1144,17 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
  */
 export function getCachedServerInfo(): ServerInfo | null {
   return cachedServerInfo;
+}
+
+/**
+ * Whether Members can load here. Only a server that reports false, because it
+ * mounts no user directory, rules it out. On a server that predates the field,
+ * Members follows the usual admin and single-user rules. While the probe loads
+ * this is true, so a direct /settings/members link keeps Members, but the
+ * Settings nav waits for the answer before it lists Members.
+ */
+export function userDirectoryAvailable(info: ServerInfo | "loading"): boolean {
+  return info === "loading" || info.user_directory_available !== false;
 }
 
 /**

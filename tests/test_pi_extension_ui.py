@@ -181,7 +181,11 @@ def test_ask_schema() -> None:
 @pytest.mark.parametrize(
     "action, content, expected",
     [
-        ("accept", {"q0": "Red", "q1": ["Cheese", "Olive"]}, {"data": {"q0": "Red", "q1": ["Cheese", "Olive"]}}),
+        (
+            "accept",
+            {"q0": "Red", "q1": ["Cheese", "Olive"]},
+            {"data": {"q0": "Red", "q1": ["Cheese", "Olive"]}},
+        ),
         ("accept", {"q0": ""}, {"data": {}}),
         ("decline", None, {"cancelled": True}),
         (None, None, {"cancelled": True}),

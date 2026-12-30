@@ -6,9 +6,7 @@ from typing import Any
 
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
-DIALOG_METHODS: frozenset[str] = frozenset(
-    {"confirm", "select", "input", "editor", "ask"}
-)
+DIALOG_METHODS: frozenset[str] = frozenset({"confirm", "select", "input", "editor", "ask"})
 FIRE_AND_FORGET_METHODS: frozenset[str] = frozenset(
     {"notify", "setStatus", "setWidget", "setTitle", "set_editor_text"}
 )
@@ -99,7 +97,7 @@ def to_ui_response(
         return {
             "type": "extension_ui_response",
             "id": req_id,
-            "data": _ask_answer_data(req, result),
+            "data": _ask_answer_data(result),
         }
     value = _accepted_text(req, result)
     labels = _select_labels(req) if method == "select" else []
@@ -200,7 +198,7 @@ def _ask_questions_payload(req: dict[str, Any]) -> dict[str, Any]:
     return {"questions": questions}
 
 
-def _ask_answer_data(req: dict[str, Any], result: ElicitationResult) -> dict[str, Any]:
+def _ask_answer_data(result: ElicitationResult) -> dict[str, Any]:
     """Map an accepted ask verdict back to flat ``{question_id: value}`` data.
 
     The chat submits one content entry per question keyed by the question id

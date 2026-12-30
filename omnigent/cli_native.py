@@ -204,6 +204,16 @@ def register_native_commands(cli: click.Group) -> None:
         ),
     )
     @project_option
+    @click.option(
+        "--approve-project-mcp",
+        "approve_project_mcp",
+        multiple=True,
+        metavar="NAME",
+        help=(
+            "Approve a project MCP server that Omnigent declined in this checkout, then exit "
+            "without launching. Repeat for several. Recorded in Omnigent's approvals file."
+        ),
+    )
     @click.argument("claude_args", nargs=-1, type=click.UNPROCESSED)
     @observe_native_startup("claude-native")
     def claude(
@@ -217,6 +227,7 @@ def register_native_commands(cli: click.Group) -> None:
         prompt: str | None,
         smart_routing: bool,
         project: str | None,
+        approve_project_mcp: tuple[str, ...],
         claude_args: tuple[str, ...],
     ) -> None:
         # Param docs live in comments — Click uses the docstring for --help.
@@ -243,6 +254,20 @@ def register_native_commands(cli: click.Group) -> None:
           omnigent claude --project "factory workers"
         """
         _reject_native_on_windows("claude")
+        if approve_project_mcp:
+            # Records the owner's approval locally; no daemon or launch is involved. Click gives
+            # the
+            # names after the first to claude_args, so a second name without its own flag would be
+            # dropped.
+            if claude_args:
+                raise click.UsageError(
+                    "--approve-project-mcp only records approvals; repeat the flag for each "
+                    "server name and pass no other arguments."
+                )
+            from omnigent.harnesses.claude_native.main import approve_project_mcp_from_cli  # noqa: FlagLocalImports
+
+            approve_project_mcp_from_cli(approve_project_mcp)
+            return
         if smart_routing:
             # Validate before any side effects (daemon spawn, server discovery)
             # so an unroutable invocation fails instantly.

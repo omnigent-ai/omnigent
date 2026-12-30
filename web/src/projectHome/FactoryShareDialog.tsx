@@ -11,13 +11,14 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { InfoIcon, Trash2Icon } from "lucide-react";
-import { UserSuggestionCombobox } from "@/components/PermissionsModal";
+import { ShareLinkCopyButton, UserSuggestionCombobox } from "@/components/PermissionsModal";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -43,8 +44,10 @@ import {
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import type { UserSuggestion } from "@/lib/host";
 import { ApiError } from "@/lib/sessionsApi";
+import { getShareableAppLink } from "@/lib/shareLink";
 import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
 import { FactoryAccessRow } from "./FactoryAccessRow";
+import { PROJECT_ID_PARAM, projectHomePath } from "./projectHomeNavigation";
 
 export const FACTORY_SHARE_LEVEL_LABELS: Record<FactoryShareLevel, string> = {
   viewer: "Viewer",
@@ -227,7 +230,7 @@ export function FactoryShareDialog({
   }
 
   const header = (
-    <DialogHeader>
+    <DialogHeader className="shrink-0">
       <DialogTitle>Share {projectName}</DialogTitle>
       <DialogDescription>
         Viewers can read the board. Editors can also file, edit, comment on and move tickets.
@@ -256,7 +259,7 @@ export function FactoryShareDialog({
   return (
     <Dialog open onOpenChange={(next) => !next && !busy && onClose()}>
       <DialogContent
-        className="flex max-h-[85dvh] flex-col sm:max-w-lg"
+        className="flex max-h-[min(85dvh,40rem)] flex-col sm:max-w-lg"
         data-testid="factory-share-dialog"
         onEscapeKeyDown={(event) => {
           // Radix listens before React's popup handler can dismiss only suggestions.
@@ -270,8 +273,8 @@ export function FactoryShareDialog({
         showCloseButton={!busy}
       >
         {header}
-        <form onSubmit={submit} className="flex items-end gap-2">
-          <div className="min-w-0 flex-1">
+        <form onSubmit={submit} className="flex shrink-0 flex-wrap items-end gap-2">
+          <div className="min-w-0 flex-1 basis-full sm:basis-0">
             <label htmlFor={userFieldId} className="text-sm font-medium text-muted-foreground">
               User ID
             </label>
@@ -330,12 +333,8 @@ export function FactoryShareDialog({
           </p>
         )}
         {/* Only the list scrolls, so the user field's suggestions aren't clipped. */}
-        <div className="-mx-1 flex min-h-0 flex-col gap-4 overflow-y-auto px-1">
+        <div className="-mx-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-1">
           <ul aria-label="People with access" className="flex flex-col gap-2">
-            <li className="flex items-center justify-between gap-2 text-sm">
-              <span className="truncate">{owner ? "You" : "The project owner"}</span>
-              <span className="text-muted-foreground">Owner</span>
-            </li>
             {listed.map((share) => (
               <li key={share.user_id}>
                 <FactoryAccessRow
@@ -436,6 +435,21 @@ export function FactoryShareDialog({
             </Button>
           )}
         </div>
+        {/* The board link opens only for people on this list, as in the session dialog. */}
+        <DialogFooter className="shrink-0 sm:justify-start">
+          <ShareLinkCopyButton
+            link={(rebasePath) =>
+              getShareableAppLink(
+                projectHomePath(projectName),
+                rebasePath,
+                new URLSearchParams({ [PROJECT_ID_PARAM]: projectId }),
+              )
+            }
+            label="Copy link"
+            componentId="factory_share.copy_link"
+            onError={setError}
+          />
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

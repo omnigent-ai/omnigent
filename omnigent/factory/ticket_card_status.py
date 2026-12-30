@@ -398,14 +398,17 @@ def enrich_ticket_page(
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card stall clocks (%s)", type(exc).__name__)
         stalls = {}
+    settings = factory_settings(caller.project.config)
     for row in rows:
         ask = open_ask(
             row["labels"],
             asks.get(row["id"]),
             requested_by=row["requested_by"],
+            stage_id=row["stage_id"],
             owner=caller.project.user_id,
+            settings=settings,
         )
-        row["ask"] = ask.view() if ask is not None else None
+        row["ask"] = ask.view(owner=caller.project.user_id) if ask is not None else None
         agents = (
             [
                 _agent(
