@@ -344,6 +344,7 @@ import { cn } from "@/lib/utils";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { isCurrentServerLocal } from "@/lib/serverOrigin";
 import {
+  isNamedAgentOnNativeHarness,
   isNativeCodingAgent,
   nativeAgentHasCapability,
   nativeAgentHasModelSettings,
@@ -1567,6 +1568,15 @@ export function AgentHarnessPicker({
   const triggerSecondaryText = triggerSdk
     ? compactModelTriggerLabel(triggerSdk.value)
     : visibleEffortText;
+  // An agent on a harness would otherwise read as the bare harness (its glyph
+  // plus the model), so name the agent ahead of the model.
+  const selectedIsAgent =
+    !autoHarnessActive &&
+    (agentEntries.some((agent) => agent.id === effectiveAgentId) ||
+      isNamedAgentOnNativeHarness(selectedEntry) ||
+      (pendingAgent != null && effectiveAgentId === pendingAgentId));
+  const triggerAgentText =
+    selectedIsAgent && hasAgents && triggerText !== agentLabel ? agentLabel : undefined;
   const previewOnly = loading && !interactiveWhileLoading;
   const cachedPreview = previewOnly ? readNewChatPickerCache(cacheKey) : null;
   const visibleCachedPreview =
@@ -1581,6 +1591,7 @@ export function AgentHarnessPicker({
         ? {
             agent: { name: selectedEntry.name, harness: selectedEntry.harness },
             label: triggerAccessibleName,
+            agentName: triggerAgentText,
             model: triggerText,
             effort: triggerSecondaryText,
             smartRouting: autoHarnessActive,
@@ -1592,6 +1603,7 @@ export function AgentHarnessPicker({
       selectedUnavailable,
       modelCatalogAvailability,
       triggerAccessibleName,
+      triggerAgentText,
       triggerText,
       triggerSecondaryText,
       autoHarnessActive,
@@ -1957,6 +1969,12 @@ export function AgentHarnessPicker({
           disabled || disabledLabel !== undefined || previewOnly || (!hasAgents && !curated),
         "aria-busy": loading || undefined,
         label: disabledLabel ?? visibleCachedPreview?.label ?? triggerAccessibleName,
+        agent:
+          disabledLabel === undefined
+            ? visibleCachedPreview
+              ? visibleCachedPreview.agentName
+              : triggerAgentText
+            : undefined,
         model: disabledLabel ?? visibleCachedPreview?.model ?? triggerText,
         effort:
           disabledLabel === undefined
@@ -6858,9 +6876,25 @@ function NewChatLandingContent({
   // Rows for the trigger's hover tooltip: the pick itself plus its model /
   // effort / connection summary — the same union the session composer's pill
   // tooltip shows. Rows only render for native-harness picks (a Model/Effort
-  // detail exists), where the agent label names the harness.
+  // detail exists); a named agent adds the harness it runs on.
+  const selectedAgentHarnessName =
+    !smartRoutingHarnessSelected &&
+    selectedAgent != null &&
+    (agentEntries.some((agent) => agent.id === selectedAgent.id) ||
+      isNamedAgentOnNativeHarness(selectedAgent))
+      ? nativeCodingAgentForAvailableAgent(selectedAgent)?.displayName
+      : undefined;
   const harnessTriggerTooltipRows = [
-    { label: selectedAgentHasAdvancedSettings ? "Agent" : "Harness", value: agentLabel },
+    {
+      label:
+        selectedAgentHasAdvancedSettings || selectedAgentHarnessName !== undefined
+          ? "Agent"
+          : "Harness",
+      value: agentLabel,
+    },
+    ...(selectedAgentHarnessName === undefined
+      ? []
+      : [{ label: "Harness", value: selectedAgentHarnessName }]),
     ...harnessTriggerDetails,
     ...configSummary.filter((detail) => detail.label === "Connection"),
   ];
