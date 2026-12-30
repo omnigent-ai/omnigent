@@ -964,30 +964,45 @@ def test_listing_templates_repairs_one_whose_settings_name_someone_else(spaces: 
 def test_a_template_list_whose_owner_repair_fails_is_retried_not_short(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    import contextlib
+    import threading
 
     from omnigent.stores.space_store import Busy
-    from tests.spaces.conftest import HookedFiles
 
     app = publish_template(spaces)
     named = _name_another_owner(spaces, app)
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        # Another request holds the space while the list runs.
+        with spaces.store.space_files(app["id"]).exclusive("lifecycle"):
+            held.set()
+            release.wait(timeout=10)
+
+    def refuse_settings_commit(real):  # type: ignore[no-untyped-def]
+        # The filesystem refuses the repair's commit of the settings.
+        def commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if "/settings/current/" in posix_path(target):
+                raise OSError(5, "Input/output error")
+            return real(source, target, *args, **kwargs)
+
+        return commit
+
+    holder = threading.Thread(target=hold)
     with monkeypatch.context() as broken:
         if failure == "write fails":
-
-            def failing(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-                raise OSError(5, "Input/output error")
-
-            broken.setattr(SpaceService, "_save_settings", failing)
+            broken.setattr(os, "replace", refuse_settings_commit(os.replace))
+            broken.setattr(os, "link", refuse_settings_commit(os.link))
         else:
-
-            @contextlib.contextmanager
-            def busy(self, name):  # type: ignore[no-untyped-def]
-                yield False
-
-            broken.setattr(HookedFiles, "exclusive", busy)
-        # A failed page to retry, not one that leaves the owner's template out.
-        with pytest.raises(Busy):
-            spaces.service(1).templates()
+            holder.start()
+            assert held.wait(timeout=10)
+        try:
+            # A failed page to retry, not one that leaves the owner's template out.
+            with pytest.raises(Busy):
+                spaces.service(1).templates()
+        finally:
+            release.set()
+            if holder.is_alive():
+                holder.join()
     assert named() == person(3)
     items = spaces.service(1).templates()["items"]
     assert [item["template_id"] for item in items] == [app["template_id"]]

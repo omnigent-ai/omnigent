@@ -1210,8 +1210,7 @@ class SpaceService:
         rename writes first) when a rename stopped between the two, and, when the owner reads
         them, the owner they name with the space's own. Best effort, unless *required*: then an
         owner repair that is due but can't be made now (its lock is busy, or the write failed)
-        raises :class:`Busy`, retryable, rather than answer with settings naming someone else.
-        Under a fence admitted for another space the repair is never made, and none is raised."""
+        raises :class:`Busy`, retryable, rather than answer with settings naming someone else."""
         # One read of the head serves the settings and both checks.
         stored = self._state(space).get("settings", "current")
         settings = self._settings_from(space, stored)
