@@ -1844,7 +1844,7 @@ async def _continue_session(
                 task.id,
             )
         # A retry wakes the same session, which the server refuses while it backs off.
-        progress.retry_would_repeat = await _relaunch_backing_off(deps, session_id)
+        progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
         await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
         return
     else:
@@ -4040,14 +4040,14 @@ async def _await_launch_start(
             return conv, None
 
 
-async def _relaunch_backing_off(deps: FireDeps, session_id: str) -> bool:
+def _relaunch_backing_off(deps: FireDeps, session_id: str) -> bool:
     """Whether the server won't wake the session's sandbox for an automation yet.
 
     After a managed launch fails, automation runs are refused a new one until its
     backoff passes; see :meth:`ManagedLaunchTracker.unattended_backoff`.
     """
     tracker = deps.managed_launches
-    return tracker is not None and await tracker.load_unattended_backoff(session_id) is not None
+    return tracker is not None and tracker.unattended_backoff(session_id) is not None
 
 
 async def _refuse_timer_wake_without_host_here(

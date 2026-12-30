@@ -7932,6 +7932,29 @@ async def test_launch_failure_streak_is_shared_through_the_session(db_uri: str) 
     assert await restarted.load_unattended_backoff(session_id) is None
 
 
+async def test_clearing_a_launch_failure_streak_keeps_a_later_failure_saved_elsewhere(
+    db_uri: str,
+) -> None:
+    """A success whose clear lands after another replica saved a newer failure leaves it."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    succeeded = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_000.0, streak_store=store)
+    failed = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_100.0, streak_store=store)
+    _fail_launch(failed, session_id)
+    await poll_until_async(lambda: _saved_launch_failures(store, session_id) is not None)
+
+    succeeded.begin(session_id)
+    succeeded.finish(session_id)
+    await poll_until_async(lambda: not succeeded._streak_saves)
+    assert '"failures":1' in (_saved_launch_failures(store, session_id) or "")
+
+    # A success after that failure clears it.
+    later = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_200.0, streak_store=store)
+    later.begin(session_id)
+    later.finish(session_id)
+    await poll_until_async(lambda: _saved_launch_failures(store, session_id) is None)
+
+
 async def test_saved_launch_failure_streak_past_its_wait_does_not_hold_back(db_uri: str) -> None:
     """A saved streak whose wait ran out lets an automation try again, and its next
     failure waits longer."""

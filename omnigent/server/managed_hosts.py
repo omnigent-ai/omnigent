@@ -828,14 +828,14 @@ class LaunchFailureStreakStore(Protocol):
 
     def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]: ...
 
-    def set_labels_if_match(
+    def replace_label_if(
         self,
         conversation_id: str,
-        expected: dict[str, str | None],
-        updates: dict[str, str],
+        key: str,
+        *,
+        expected: str | None,
+        value: str | None,
     ) -> bool: ...
-
-    def delete_label(self, conversation_id: str, key: str) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -843,6 +843,10 @@ class _PersistedStreak:
     failures: int
     error: str
     retry_after_epoch: float
+
+    @property
+    def failed_at_epoch(self) -> float:
+        return self.retry_after_epoch - unattended_relaunch_backoff_s(self.failures)
 
 
 def _encode_persisted_streak(streak: _PersistedStreak) -> str:
@@ -936,6 +940,9 @@ class ManagedLaunchTracker:
         self._streak_store = streak_store
         # The streak each session's label holds, as this process last read or wrote it.
         self._saved_streaks: dict[str, LaunchFailureStreak] = {}
+        # When each session's latest launch succeeded here, so clearing its saved
+        # streak keeps a failure another replica saved after that.
+        self._succeeded_at: dict[str, float] = {}
         # Per session, the latest save; each waits for the one before, so saves land in order.
         self._streak_saves: dict[str, asyncio.Task[None]] = {}
 
@@ -1000,6 +1007,7 @@ class ManagedLaunchTracker:
         :param session_id: Session/conversation identifier.
         """
         self._failure_streaks.pop(session_id, None)
+        self._succeeded_at[session_id] = self._wall_clock()
         self._schedule_streak_save(session_id)
         entry = self._by_session.pop(session_id, None)
         if entry is not None:
@@ -1026,6 +1034,7 @@ class ManagedLaunchTracker:
                 error=error,
                 retry_after=self._clock() + unattended_relaunch_backoff_s(failures),
             )
+            self._succeeded_at.pop(session_id, None)
             self._schedule_streak_save(session_id)
         entry.error = error
         entry.settled.set()
@@ -1128,17 +1137,29 @@ class ManagedLaunchTracker:
         key = MANAGED_LAUNCH_FAILURES_LABEL_KEY
         for _ in range(_PERSISTED_STREAK_WRITE_ATTEMPTS):
             streak = self._failure_streaks.get(session_id)
-            if streak is None:
-                await asyncio.to_thread(store.delete_label, session_id, key)
-                self._saved_streaks.pop(session_id, None)
-                return
-            if self._saved_streaks.get(session_id) is streak:
+            if streak is not None and self._saved_streaks.get(session_id) is streak:
                 return
             labels = await asyncio.to_thread(store.get_labels, session_id, (key,))
             if self._failure_streaks.get(session_id) is not streak:
                 continue
             raw = labels.get(key)
             saved = _decode_persisted_streak(raw)
+            if streak is None:
+                self._saved_streaks.pop(session_id, None)
+                succeeded_at = self._succeeded_at.pop(session_id, None)
+                if raw is None or (
+                    saved is not None
+                    and succeeded_at is not None
+                    and saved.failed_at_epoch > succeeded_at
+                ):
+                    return
+                if await asyncio.to_thread(
+                    partial(store.replace_label_if, session_id, key, expected=raw, value=None)
+                ):
+                    return
+                if succeeded_at is not None:
+                    self._succeeded_at.setdefault(session_id, succeeded_at)
+                continue
             if saved is not None and saved.failures >= streak.failures:
                 # Another replica counted failures this one never saw; this failure
                 # comes after them.
@@ -1157,10 +1178,14 @@ class ManagedLaunchTracker:
                 )
             )
             if await asyncio.to_thread(
-                store.set_labels_if_match, session_id, {key: raw}, {key: value}
+                partial(store.replace_label_if, session_id, key, expected=raw, value=value)
             ):
                 self._saved_streaks[session_id] = streak
                 return
+        _logger.warning(
+            "Gave up saving the launch failures of session %s: the saved value kept changing",
+            session_id,
+        )
 
 
 @dataclass
