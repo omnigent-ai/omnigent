@@ -1,4 +1,4 @@
-import { memo, useMemo } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { HighlightedText } from "@/components/ui/quick-pick";
 import { Button } from "@/components/ui/button";
@@ -78,7 +78,7 @@ const SearchResult = memo(function SearchResult({
   );
 });
 
-/** Search results replace the board lanes while a settled query is active. */
+/** A settled search's results, as a flat list or laid out by `renderLanes` in the board's lanes. */
 export function FactoryTicketSearchResults({
   projectId,
   actions,
@@ -89,6 +89,7 @@ export function FactoryTicketSearchResults({
   stages,
   selectedTicketId,
   overlayClearance,
+  renderLanes,
 }: {
   projectId: string;
   actions: TicketActions;
@@ -99,6 +100,8 @@ export function FactoryTicketSearchResults({
   stages: FactoryStage[];
   selectedTicketId: string | null;
   overlayClearance?: string;
+  /** Lays the loaded matches out in stage lanes; `more` is whether more pages remain. */
+  renderLanes?: (results: TicketSearchResult[], more: boolean) => ReactNode;
 }) {
   const search = useInfiniteQuery({
     queryKey: [...factoryKeys.boardView(projectId, viewerId, actions), "search", query],
@@ -129,18 +132,22 @@ export function FactoryTicketSearchResults({
           {search.hasNextPage ? "No matching tickets yet" : `No tickets match “${query}”`}
         </p>
       )}
-      <ul className="flex max-w-3xl flex-col gap-3">
-        {results.map((ticket) => (
-          <li key={ticket.id}>
-            <SearchResult
-              ticket={ticket}
-              query={query}
-              stage={stageById.get(ticket.stage_id)}
-              selected={ticket.id === selectedTicketId}
-            />
-          </li>
-        ))}
-      </ul>
+      {renderLanes ? (
+        results.length > 0 && renderLanes(results, search.hasNextPage)
+      ) : (
+        <ul className="flex max-w-3xl flex-col gap-3">
+          {results.map((ticket) => (
+            <li key={ticket.id}>
+              <SearchResult
+                ticket={ticket}
+                query={query}
+                stage={stageById.get(ticket.stage_id)}
+                selected={ticket.id === selectedTicketId}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
       {search.isError && (
         <div role="alert" className="pt-3 text-sm text-muted-foreground">
           {search.isFetchNextPageError
@@ -187,7 +194,11 @@ export function FactoryTicketSearchResults({
     <section
       aria-label="Ticket search results"
       data-testid="factory-ticket-search-results"
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-4 pb-4"
+      className={cn(
+        "flex min-h-0 min-w-0 flex-1 flex-col px-4 pb-4",
+        // Lanes scroll their own cards; the list scrolls as a whole.
+        !renderLanes && "overflow-y-auto",
+      )}
       style={{ paddingBottom: overlayClearance }}
     >
       <p className="pb-3 text-sm text-muted-foreground" aria-live="polite">
