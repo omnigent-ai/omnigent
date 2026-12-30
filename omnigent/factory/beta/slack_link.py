@@ -530,7 +530,11 @@ async def sync_manager(request: Request, task_id: str, *, removed: bool = False)
 
 
 async def check_manager_host(
-    request: Request, caller: BetaCaller, binding: dict[str, Any] | None
+    request: Request,
+    caller: BetaCaller,
+    binding: dict[str, Any] | None,
+    *,
+    team: FactoryTeam | None,
 ) -> ManagerPlacement | None:
     factory = request.app.state.factory
     check = factory.slack_manager_check_host
@@ -549,6 +553,7 @@ async def check_manager_host(
         host_id,
         caller.project.id,
         task.execution_target if task is not None else "connected_host",
+        team=team,
     )
 
     def unchanged(current: Any) -> None:
@@ -737,6 +742,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request,
         caller: BetaCaller,
         links: Sequence[tuple[dict[str, Any], dict[str, Any] | None]],
+        *,
+        team: FactoryTeam | None,
     ) -> None:
         """Add each link view's manager state, and why it needs action, the same for every
         route. A view's stored payload, when given, is judged without reading it again."""
@@ -749,7 +756,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if links:
                 if caller.is_owner:
                     try:
-                        placement = await check_manager_host(request, caller, None)
+                        placement = await check_manager_host(request, caller, None, team=team)
                         lead_started = placement is not None
                         if placement is None:
                             reason = "Start the Lead, then use Repair to set up its Slack manager"
@@ -789,7 +796,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         page = await asyncio.to_thread(
             _link_page, factory, caller.project.id, team=team, after=after, limit=limit
         )
-        await add_manager_states(request, caller, page.items)
+        await add_manager_states(request, caller, page.items, team=team)
         data = [view for view, _ in page.items]
         if not caller.is_owner:
             data = [
@@ -853,7 +860,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if tasks is not None and existing and existing.get("manager_task_id"):
                 saved_task = await asyncio.to_thread(tasks.get, existing["manager_task_id"])
             if saved_task is None:
-                placement = await check_manager_host(request, caller, existing)
+                placement = await check_manager_host(request, caller, existing, team=team)
         except Exception as error:
             if (
                 isinstance(error, WrongReplicaError)
@@ -986,7 +993,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if previous is not None and previous.payload.get("v") == 1
             else None
         )
-        placement = await check_manager_host(request, caller, binding)
+        placement = await check_manager_host(request, caller, binding, team=team)
         if placement is None:
             if binding is None:
                 raise OmnigentError(
@@ -1114,7 +1121,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         found = await asyncio.to_thread(save)
         if found is None:
             raise OmnigentError("This project has no such Slack link", code=ErrorCode.NOT_FOUND)
-        await add_manager_states(request, caller, [(found, None)])
+        await add_manager_states(request, caller, [(found, None)], team=team)
         return found
 
     @router.get(base + "/audit")

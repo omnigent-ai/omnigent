@@ -12,6 +12,7 @@ from omnigent.server.routes.scheduled_task_permissions import scheduled_task_own
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.team import FactoryTeam
     from omnigent.server.scheduled.fire import FireDeps
 
 
@@ -66,7 +67,12 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
         )
 
     async def check_manager_host(
-        owner: str | None, host_id: str | None, project_id: str, execution_target: str
+        owner: str | None,
+        host_id: str | None,
+        project_id: str,
+        execution_target: str,
+        *,
+        team: FactoryTeam | None,
     ) -> ManagerPlacement | None:
         return await check_private_manager_host(
             manager_session_deps(),
@@ -74,6 +80,7 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
             host_id,
             project_id=project_id,
             execution_target=execution_target,
+            team=team,
         )
 
     runtime.slack_manager_check_host = check_manager_host
@@ -124,10 +131,14 @@ async def check_private_manager_host(
     *,
     project_id: str | None = None,
     execution_target: str = "connected_host",
+    team: FactoryTeam | None,
 ) -> ManagerPlacement | None:
-    """Keep a valid pin or place a manager beside its Lead, using point reads only."""
+    """Keep a valid pin or place a manager beside its Lead, using point reads only.
+
+    A project's verified *team*, as its caller read it, lets its team host place the
+    manager as well as the owner's own.
+    """
     from omnigent.db.account_authority import account_generation
-    from omnigent.factory.team import factory_team
     from omnigent.server.routes._host_launch import _deployment_is_sharded
     from omnigent.server.scheduled import fire as _fire
     from omnigent.stores.host_store import host_is_live
@@ -140,8 +151,6 @@ async def check_private_manager_host(
         owner
     ):
         raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
-    # A team project's verified team host may place the manager as well as the owner's own.
-    team = await asyncio.to_thread(factory_team, factory, project)
     lead = await asyncio.to_thread(factory.live_router_session, project)
     lead_host = (
         await asyncio.to_thread(deps.host_store.get_host, lead.host_id)
@@ -180,7 +189,7 @@ async def check_private_manager_host(
         }:
             # An invalid old pin cannot be kept. Resolve the Lead once, with
             # the same authorization, rather than discovering other hosts.
-            return await check_private_manager_host(deps, owner, project_id=project_id)
+            return await check_private_manager_host(deps, owner, project_id=project_id, team=team)
         if from_lead and error.error_code == "host_not_owned":
             raise OmnigentError(
                 "The Lead runs on a host you don't own", code=ErrorCode.CONFLICT

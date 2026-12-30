@@ -346,7 +346,7 @@ async def test_a_retried_save_starts_again_when_its_watchers_task_was_never_crea
     [task] = watchers(app)
     assert (task.state, task.session_id is not None) == ("active", True)
 
-    async def no_host(*_: Any) -> None:
+    async def no_host(*_: Any, **__: Any) -> None:
         return None
 
     # A retry whose task exists checks no host, so it answers while the Lead is away.
@@ -465,7 +465,7 @@ async def test_a_watcher_with_no_place_to_run_saves_nothing(
 ) -> None:
     app, client, project = await rule_project(make)
 
-    async def place(*_: Any) -> Any:
+    async def place(*_: Any, **__: Any) -> Any:
         return placement
 
     monkeypatch.setattr(app.state.factory, "slack_manager_check_host", place)
