@@ -289,6 +289,15 @@ approvals, or retry an accept after `delivery_unknown`; check the worker and rep
 uncertain outcome to the owner.
 If the tool refuses a prompt as over budget, ask the owner to answer it in person."""
 
+#: How every role picks its next ticket, shared by the Lead, the router and other roles.
+_PRIORITY_RULE = """\
+When choosing what to work on next, take higher-priority tickets first: Urgent, High,
+Medium, Low, then none, keeping today's order within a level, unless the project mandate,
+the role's instructions or a person says otherwise. Use `ticket_list` with `order: "priority"`
+for a stage. Don't change a ticket's priority on your own; only when a person asks.
+Filing at a requester's stated priority counts as that request.
+"""
+
 #: How the Lead coordinates the work once it's on the board.
 COORDINATION_SECTION = (
     """\
@@ -437,6 +446,9 @@ needs a new review. If the worker and the Reviewer still disagree after a few ro
 decide or ask the owner.
 
 ### Keep work moving
+"""
+    + _PRIORITY_RULE
+    + """
 While work is running or waiting on something outside, keep one recurring check every few
 minutes, using a wake-up your session supports rather than waiting in the foreground. On
 each check:
@@ -474,6 +486,10 @@ TICKET_WORK_INSTRUCTIONS = (
 ## Working on tickets
 You work on this project's tickets. The Lead coordinates the board and hands work to the
 project's roles and helper sessions, and the ticket is the record people read.
+
+"""
+    + _PRIORITY_RULE
+    + """
 - **Your assignment.** When another session hands you work, its handoff names the
   ticket, the goal, the scope and approval gates, and the session to report to. Keep to
   that scope: a planning task isn't permission to build. If a handoff names no session to
@@ -567,6 +583,10 @@ a Space where the owner can visualize the project's progress, only after the own
 agrees to a plan that includes it. Follow that section to reuse an existing Home.
 After that agreement and setup, keep its page and progress data current as work advances,
 without waiting for the owner to ask again.
+
+When the agreed plan moves work from another queue, run its import yourself and file
+each open item only once. While a sync automation runs, keep the tickets it files current
+with their source and hand out that work yourself, as you do any other ticket.
 """,
         ROUTING_SECTION,
         COORDINATION_SECTION,

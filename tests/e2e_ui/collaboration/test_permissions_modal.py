@@ -481,22 +481,23 @@ def test_multi_user_shows_enabled_share_button(
     expect(share).to_be_enabled()
 
 
-def test_multi_user_admin_sees_members_and_sharing_settings(
+def test_multi_user_admin_sees_sharing_settings(
     browser: Browser,
     multi_user_server: MultiUserServer,
 ) -> None:
-    """On a NON-single-user server an admin's Settings nav shows the full Admin
-    group — Members, Policies, and Sharing.
+    """On a NON-single-user server an admin's Settings nav shows Sharing and
+    Policies in the Admin group.
 
     Counterpart to ``test_single_user_hides_members_and_sharing_settings``: the
     same auth shape (accounts off / no login) keeps these when the server isn't
     single-user. The admin browser identity is what surfaces the Admin group.
+    Members stays out: header mode mounts no ``GET /auth/users`` for it to list.
     """
     page = _admin_page(browser)
     page.goto(f"{multi_user_server.public_url}/c/{multi_user_server.session_id}")
     page.get_by_test_id("sidebar-profile-settings").click()
     page.wait_for_url("**/settings**", timeout=30_000)
 
-    expect(page.get_by_test_id("settings-nav-members")).to_be_visible(timeout=30_000)
-    expect(page.get_by_test_id("settings-nav-sharing")).to_be_visible()
+    expect(page.get_by_test_id("settings-nav-sharing")).to_be_visible(timeout=30_000)
     expect(page.get_by_test_id("settings-nav-policies")).to_be_visible()
+    expect(page.get_by_test_id("settings-nav-members")).to_have_count(0)

@@ -115,9 +115,10 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 
 - [Factory ticket delivery notices](./factory-ticket-notices.md) covers missed
   role notifications in ticket activity and the router digest.
+- [Factory ticket priority](./factory-ticket-priority.md) covers API writes, indexed work order, role guidance and digest names.
 - [Factory ticket responsibility](./factory-ticket-owner.md) covers the ticket property and its access/recovery states.
-- [Factory ticket creation and media](./factory-ticket-media.md) covers inline
-  filing and image/video context in descriptions and comments.
+- [Factory tickets, priority and media](./factory-ticket-media.md) covers
+  priority editing and card icons, inline filing and image/video context.
 
 - [Factory Config navigation](./factory-rules.md) covers the Factory-only Config shell,
   stable views, the access list with permission levels, and the Share action. **Config → Ticket kinds → Edit**

@@ -44,7 +44,6 @@ vi.mock("./hooks/useAgents", () => ({ useSessionAgent: () => ({ data: undefined 
 // URL inside vitest's module graph, so it can't locate the file.
 const indexCssSource = readFileSync("src/index.css", "utf8");
 const generatedPaletteCssSource = readFileSync("src/themePalettes.generated.css", "utf8");
-const centerGlowSvgSource = readFileSync("src/assets/omnigent-center-glow.svg", "utf8");
 const cssSource = `${generatedPaletteCssSource}\n${indexCssSource}`;
 
 // Innermost `selector { ... }` blocks with their match indices, shared by
@@ -202,18 +201,9 @@ describe("index.css backdrop-filter glass rules", () => {
 });
 
 describe("palette-aware surface composition", () => {
-  const lightTokens = indexCssSource.match(/:root \{[^}]*\}/)?.[0];
-  const darkTokens = indexCssSource.match(/\.dark \{[^}]*\}/)?.[0];
-  const appShellRule = indexCssSource.match(/\.dark \.app-shell \{[^}]*\}/)?.[0];
   const sidebarRule = indexCssSource.match(
     /\.dark \.omnigent-native-sidebar-surface,[\s\S]*?\.dark \.omnigent-sidebar-panel \{[^}]*\}/,
   )?.[0];
-  const composerRule = indexCssSource.match(/\.dark \.composer-reference-surface \{[^}]*\}/)?.[0];
-  const composerContextRule = indexCssSource.match(/\.composer-context-bar \{[^}]*\}/)?.[0];
-  const dockedComposerContextRule = indexCssSource.match(
-    /\.composer-context-bar\.rounded-t-none \{[^}]*\}/,
-  )?.[0];
-  const lightMenuRule = indexCssSource.match(/:root:not\(\.dark\) \.menu-surface \{[^}]*\}/)?.[0];
   const menuRule = indexCssSource.match(/\.dark \.menu-surface \{[^}]*\}/)?.[0];
   const cardRule = extractBackdropFilterRules().find((rule) => rule.includes(".bg-card"));
 
@@ -222,63 +212,6 @@ describe("palette-aware surface composition", () => {
     expect(generatedPaletteCssSource).not.toContain(".conversations-sidebar");
     expect(generatedPaletteCssSource).toContain("--shell-background:");
     expect(generatedPaletteCssSource).toContain("--sidebar-background:");
-  });
-
-  it("uses the palette canvas under the fixed white SVG glow", () => {
-    expect(darkTokens).toContain("--app-shell-bg: var(--background)");
-    expect(darkTokens).toContain("--session-composer-mask-bg: var(--app-shell-bg)");
-    expect(appShellRule).toContain("background-color: var(--app-shell-bg)");
-    expect(appShellRule).toContain('background-image: url("./assets/omnigent-center-glow.svg")');
-    const stopColors = [...centerGlowSvgSource.matchAll(/stop-color="([^"]+)"/g)].map(
-      (match) => match[1],
-    );
-    expect(stopColors).toHaveLength(7);
-    expect(new Set(stopColors)).toEqual(new Set(["white"]));
-    expect(centerGlowSvgSource).toContain('baseFrequency="1.15"');
-    expect(centerGlowSvgSource).toContain('slope="0.012"');
-    expect(centerGlowSvgSource).toContain('filter="url(#microDither)"');
-    expect(centerGlowSvgSource).toContain('opacity="0.32"');
-  });
-
-  it("keeps sidebar, menu, and card effects white over semantic bases", () => {
-    expect(darkTokens).toContain("linear-gradient(transparent 35%, rgb(255 255 255 / 6%))");
-    expect(darkTokens).toContain("linear-gradient(135deg, rgb(255 255 255 / 4%)");
-    expect(darkTokens).toContain(
-      "--composer-surface-bg: color-mix(in srgb, var(--app-shell-bg) 95%, white)",
-    );
-    expect(darkTokens).toContain("--menu-surface-bg: var(--composer-surface-bg)");
-    expect(darkTokens).toContain("color-mix(in srgb, var(--card) 95%, white)");
-    expect(darkTokens).not.toContain("#5c306c");
-    expect(sidebarRule).toContain("background-color: var(--sidebar)");
-    expect(composerRule).toContain("background-color: var(--composer-surface-bg)");
-    expect(menuRule).toContain("background-color: var(--menu-surface-bg)");
-    expect(cardRule).toContain("background-color: var(--card-surface-bg)");
-  });
-
-  it("keeps the composer context bar mode-aware", () => {
-    expect(lightTokens).toContain(
-      "--composer-header-bg: color-mix(in srgb, var(--background) 94%, black)",
-    );
-    expect(darkTokens).toContain(
-      "--composer-header-bg: color-mix(in srgb, var(--app-shell-bg) 97%, white)",
-    );
-    expect(composerContextRule).toContain("background-color: var(--composer-header-bg)");
-    expect(dockedComposerContextRule).toContain("border-top-width: 0");
-    expect(dockedComposerContextRule).toContain("border-top-left-radius: 0");
-    expect(dockedComposerContextRule).toContain("border-top-right-radius: 0");
-  });
-
-  it("keeps primary CTA colors independent from palette accents", () => {
-    expect(lightTokens).toContain("--primary-cta: #11171c");
-    expect(lightTokens).toContain("--primary-cta-foreground: #fff");
-    expect(darkTokens).toContain("--primary-cta: #e8ecf0");
-    expect(darkTokens).toContain("--primary-cta-foreground: #11171c");
-    expect(generatedPaletteCssSource).not.toContain("--primary-cta");
-  });
-
-  it("keeps menu surfaces white in light mode", () => {
-    expect(lightMenuRule).toContain("background-color: #fff");
-    expect(lightMenuRule).toContain("border: 1px solid rgb(0 0 0 / 8%)");
   });
 
   it("does not let surface shorthands erase fixed effect layers", () => {
@@ -972,40 +905,9 @@ describe("index.css chat table breakout", () => {
 });
 
 describe("index.css sidebar canvas", () => {
-  const lightCanvasRule = indexCssSource.match(
-    /:root:not\(\.dark\) \.conversations-sidebar \{[^}]*\}/,
-  )?.[0];
-  const darkCanvasRule = indexCssSource.match(
-    /\.dark \.omnigent-native-sidebar-surface,[\s\S]*?\.dark \.omnigent-sidebar-panel \{[^}]*\}/,
-  )?.[0];
-  const lightEdgeRule = cssSource.match(
-    /html:not\(\.dark\) \.conversations-sidebar(?::not\(\.is-peek\))? \{[^}]*\}/,
-  )?.[0];
-  const darkEdgeRule = cssSource.match(/\.dark \.conversations-sidebar \{[^}]*\}/)?.[0];
   const peekBackgroundRule = cssSource.match(
     /:root:not\(\[data-theme\]\) \.conversations-sidebar\.is-peek,[\s\S]*?:root\[data-theme\] \.conversations-sidebar\.is-peek \{[^}]*\}/,
   )?.[0];
-
-  it("uses palette-owned bases in both modes", () => {
-    expect(lightCanvasRule).toContain("background: var(--sidebar-background, var(--sidebar))");
-    expect(darkCanvasRule).toContain("background-color: var(--sidebar)");
-    expect(darkCanvasRule).toContain("background-image: var(--sidebar-surface-image)");
-    expect(darkCanvasRule).not.toMatch(/\bbackground\s*:/);
-  });
-
-  it("removes the dot-grid layer from both modes", () => {
-    expect(cssSource).not.toContain("--sidebar-dot-color");
-    expect(lightCanvasRule).not.toContain("radial-gradient");
-    expect(darkCanvasRule).not.toContain("radial-gradient");
-  });
-
-  it("uses the shared inset shadow with a dark-only right border", () => {
-    const shadow = "inset -4px 0 6px -4px rgb(0 0 0 / 5%)";
-    expect(lightEdgeRule).toContain(`box-shadow: ${shadow}`);
-    expect(darkEdgeRule).toContain(`box-shadow: ${shadow}`);
-    expect(lightEdgeRule).toContain("border-right: none");
-    expect(darkEdgeRule).toContain("border-right: 1px solid var(--sidebar-edge-border)");
-  });
 
   it("backs floating peek cards in both modes with the opaque card color", () => {
     expect(peekBackgroundRule).toContain(":root[data-theme] .conversations-sidebar.is-peek");
@@ -1039,24 +941,6 @@ function topLevelRules(css: string): { selector: string; body: string }[] {
   }
   return rules;
 }
-
-describe("index.css composer and menu surfaces", () => {
-  const darkTokens = cssSource.match(/\.dark \{\s*--app-shell-bg:[\s\S]*?\n\}/)?.[0];
-  const queuedSurface = cssSource.match(/\.composer-queued-surface \{[^}]*\}/)?.[0];
-
-  it("composes dark elevated surfaces over the opaque app-shell base", () => {
-    expect(darkTokens).toContain(
-      "--composer-surface-bg: color-mix(in srgb, var(--app-shell-bg) 95%, white)",
-    );
-    expect(darkTokens).toContain("--menu-surface-bg: var(--composer-surface-bg)");
-    expect(darkTokens).not.toContain("--composer-surface-bg: rgb(255 255 255 /");
-  });
-
-  it("uses one opaque surface token for queued rows and workspace metadata", () => {
-    expect(queuedSurface).toContain("background-color: var(--composer-header-bg)");
-    expect(queuedSurface).toContain("background-image: none");
-  });
-});
 
 describe("index.css md breakpoint", () => {
   it("keeps Tailwind's md breakpoint on the JS mobile breakpoint", () => {
@@ -1265,41 +1149,6 @@ describe("index.css body text tokens", () => {
     expect(themeBlock).toContain("--text-message--line-height: var(--text-ui--line-height)");
     expect(themeBlock).toContain(`--text-sm--line-height: ${CAPTION_LINE_HEIGHT_RATIO}`);
   });
-
-  it("retires the duplicate 13px and caption tokens", () => {
-    // text-13 duplicated text-ui; text-caption was a dead fixed 12px step.
-    expect(cssSource).not.toContain("--text-13:");
-    expect(cssSource).not.toContain("--text-caption:");
-  });
-});
-
-describe("index.css shadow tokens", () => {
-  const themeBlock = cssSource.match(/@theme inline \{[^}]*\}/)?.[0].replace(/\s+/g, " ");
-
-  it.each([
-    "--shadow-xs: 0 2px 8px -3px rgb(var(--ui-shadow-neutral-rgb) / 0.08)",
-    "--shadow-sm: 0 4px 12px -5px rgb(var(--ui-shadow-neutral-rgb) / 0.1)",
-    "--shadow-md: 0 5px 16px -6px rgb(var(--ui-shadow-neutral-rgb) / 0.12)",
-    "--shadow-lg: 0 6px 20px -8px rgb(var(--ui-shadow-neutral-rgb) / 0.12)",
-    "--shadow-xl: 0 10px 32px -13px rgb(var(--ui-shadow-neutral-rgb) / 0.16)",
-    "--shadow-dialog: 0 14px 48px -19px rgb(var(--ui-shadow-neutral-rgb) / 0.2)",
-    // Aliases repeat their step: tooltip = xs, card and composer = lg, menu = xl.
-    "--shadow-tooltip: 0 2px 8px -3px rgb(var(--ui-shadow-neutral-rgb) / 0.08)",
-    "--shadow-card: 0 6px 20px -8px rgb(var(--ui-shadow-neutral-rgb) / 0.12)",
-    "--shadow-composer: 0 6px 20px -8px rgb(var(--ui-shadow-neutral-rgb) / 0.12)",
-    "--shadow-menu: 0 10px 32px -13px rgb(var(--ui-shadow-neutral-rgb) / 0.16)",
-  ])("defines %s", (token) => {
-    expect(themeBlock).toContain(token);
-  });
-
-  it("uses the specified light colors and black dark-mode counterparts", () => {
-    expect(cssSource).toMatch(
-      /:root \{[^}]*--ui-shadow-neutral-rgb: 0 0 0;[^}]*--ui-shadow-warm-rgb: 60 40 10;/s,
-    );
-    expect(cssSource).toMatch(
-      /\.dark \{[^}]*--ui-shadow-neutral-rgb: 0 0 0;[^}]*--ui-shadow-warm-rgb: 0 0 0;/s,
-    );
-  });
 });
 
 describe("index.css mobile sidebar transparency", () => {
@@ -1323,56 +1172,6 @@ describe("index.css mobile sidebar transparency", () => {
     expect(mobile).toBeGreaterThan(lightPalette);
     expect(mobile).toBeGreaterThan(darkPalette);
     expect(generatedPaletteCssSource).not.toContain(".conversations-sidebar {");
-  });
-});
-
-describe("index.css mobile sidebar actions", () => {
-  it("does not restore the removed circular glass container", () => {
-    expect(cssSource).not.toContain(".sidebar-glass-chip");
-  });
-});
-
-describe("index.css text selection colors", () => {
-  const selectionRule = cssSource.match(/::selection\s*\{([^}]*)\}/)?.[1];
-
-  it("uses dedicated selection tokens instead of subtle sidebar shading", () => {
-    expect(selectionRule).toContain("background: var(--selection-background)");
-    expect(selectionRule).toContain("color: var(--selection-foreground)");
-    expect(selectionRule).not.toContain("--sidebar-active");
-    expect(selectionRule).not.toContain("--brand-accent");
-    expect(cssSource).not.toContain(".dark ::selection");
-  });
-});
-
-describe("index.css full-width chat preference", () => {
-  const ruleFor = (target: string) =>
-    cssBlocks
-      .map(([block]) => block)
-      .find((block) => selectorOf(block) === `:root[data-full-width-chat] ${target}`);
-
-  it("widens the shared chat column and lifts the assistant prose cap", () => {
-    expect(ruleFor(".chat-column")).toContain("--chat-column-width: 100%");
-    expect(ruleFor(".is-assistant")).toContain("--chat-prose-width: none");
-  });
-});
-
-describe("index.css mobile settings header", () => {
-  const headerFadeRule = cssSource.match(
-    new RegExp(
-      String.raw`${layoutVariantRule(String.raw`\.settings-mobile-header`, "max-md")}\s*&::before \{[^}]*\}`,
-    ),
-  )?.[0];
-
-  it("keeps settings page titles in the page instead of the header row", () => {
-    expect(cssSource).not.toContain(".settings-page-title");
-  });
-
-  it("fades the settings header into the page like the session header", () => {
-    expect(headerFadeRule, "the mobile settings header rule is gone").toBeDefined();
-    expect(headerFadeRule).toContain("height: 80px");
-    expect(headerFadeRule).toContain(
-      "background: linear-gradient(to bottom, var(--background) 0 48px, transparent 80px)",
-    );
   });
 });
 

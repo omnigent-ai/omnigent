@@ -2,7 +2,7 @@
 // from the server, so a lane shows even when none of its tickets is on a stage's first
 // page, and every cell pages on its own.
 
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -536,8 +536,13 @@ function GroupCell({
     ...GROUP_QUERY,
   });
   useReportRefusal(cell.error, onRefused, group);
+  const pages = cell.data?.pages;
+  const tickets = useMemo(
+    () => (empty ? [] : (pages?.flatMap((page) => page.data) ?? [])),
+    [empty, pages],
+  );
   let content: ReactNode = renderCards(
-    empty ? [] : (cell.data?.pages ?? []).flatMap((page) => page.data),
+    tickets,
     // A page can come back short while the cell has more.
     !empty && cell.hasNextPage ? "No tickets yet" : "No tickets",
     stage,

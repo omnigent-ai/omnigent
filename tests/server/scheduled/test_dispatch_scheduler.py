@@ -29,6 +29,7 @@ from omnigent.server.scheduled.schedule import (
 )
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.server.scheduled.test_scheduler import FakeClock
 
 _SCHEDULER_LOGGER = "omnigent.server.scheduled.dispatch_scheduler"
@@ -4160,3 +4161,56 @@ async def test_wakes_do_not_put_off_the_periodic_poll(store) -> None:
     finally:
         await scheduler.stop()
     assert len([at for at in due_reads if at >= started]) >= 2
+
+
+async def _failing_polls(
+    store, db_uri, task, failure_backoff, *, count, error_code="launch_failed"
+) -> list[tuple[int, int]]:
+    """Fail the task's next *count* runs; return each one's gap to the next and its statements."""
+    clock = FakeClock(task.next_run_at)
+
+    async def fire(_task, lease):
+        await lease.finish("failed", error_code=error_code)
+
+    scheduler = PersistentTaskScheduler(
+        store,
+        fire,
+        AsyncMock(),
+        now=clock.now,
+        busy_until=AsyncMock(return_value=None),
+        failure_backoff=failure_backoff,
+    )
+    polls = []
+    for _ in range(count):
+        due = store.get(task.id).next_run_at
+        clock.advance(due - clock.now())
+        with recorded_statements(db_uri) as statements:
+            await scheduler.poll_once()
+            await _drain(scheduler)
+        polls.append((store.get(task.id).next_run_at - due, len(statements)))
+    assert [run.status for run in store.list_runs(task.id)[0]] == ["failed"] * count
+    return polls
+
+
+async def test_failing_automations_slow_down_only_while_the_feature_is_on(store, db_uri) -> None:
+    # The server checks a trigger every two minutes, so a wait shows in its next check.
+    task = _task(store, prompt=_TRIGGER_PROMPT, session_mode="continue")
+    # Read at each failure: off, unreadable, on, off again.
+    answers = Mock(side_effect=[False, RuntimeError("flag service down"), True, False])
+    polls = await _failing_polls(store, db_uri, task, answers, count=4)
+    assert [gap for gap, _ in polls] == [120, 120, 5 * 60 + 120, 120]
+    # The first poll also does start-up work, so compare the later ones.
+    _, unreadable, on, off = (statements for _, statements in polls)
+    assert unreadable == off < on
+
+
+async def test_a_proactive_task_is_never_slowed_or_paused(store, db_uri) -> None:
+    from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
+
+    created = store.create(
+        uuid.uuid4().hex, "t", "p", "FREQ=MINUTELY;INTERVAL=10", None, PROACTIVE_AGENT_ID, "UTC"
+    )
+    polls = await _failing_polls(
+        store, db_uri, store.get(created.id), lambda: True, count=8, error_code="host_not_found"
+    )
+    assert [gap for gap, _ in polls] == [600] * 8

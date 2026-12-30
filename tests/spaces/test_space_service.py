@@ -4599,6 +4599,90 @@ def test_session_links_show_readable_spaces_and_route_actions(spaces: Fixture) -
         owner.session_spaces("bad id")
 
 
+def test_concurrent_session_link_and_unlink_replays_count_only_the_committed_write(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import debug_logging as dl
+    from tests._helpers.otlp import capture_otel_counters
+
+    first_writer = spaces.service()
+    second_writer = spaces.service()
+    space = first_writer.create("Board")
+    session = "Session_Replay1"
+
+    def run_with_bag(fn: Callable[[], object]) -> dict[str, str]:
+        bag: dict[str, str] = {}
+        token = dl._audit_attrs_var.set(bag)
+        try:
+            fn()
+            return dict(bag)
+        finally:
+            dl._audit_attrs_var.reset(token)
+
+    real_get = documents_module.ImmutableDocumentStore.get
+
+    with capture_otel_counters(monkeypatch) as counts:
+        # Interleave an identical link commit right after first_writer reads the empty shelf.
+        interleaved: list[dict[str, str]] = []
+
+        def get_then_commit_link(
+            self: documents_module.ImmutableDocumentStore, collection: str, doc_id: str
+        ) -> object:
+            result = real_get(self, collection, doc_id)
+            if collection == "sessions" and not interleaved:
+                monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", real_get)
+                interleaved.append(
+                    run_with_bag(
+                        lambda: second_writer.link_session(space["id"], session, {"linked": True})
+                    )
+                )
+            return result
+
+        monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", get_then_commit_link)
+        replayed_link_bag = run_with_bag(
+            lambda: first_writer.link_session(space["id"], session, {"linked": True})
+        )
+        monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", real_get)
+
+        assert len(interleaved) == 1
+        assert interleaved[0]["space_link_changed"] == "true"
+        assert replayed_link_bag["space_link_action"] == "link"
+        assert replayed_link_bag["space_link_changed"] == "false"
+
+        # Interleave an identical unlink commit after first_writer reads the linked shelf version.
+        interleaved_unlink: list[dict[str, str]] = []
+
+        def get_then_commit_unlink(
+            self: documents_module.ImmutableDocumentStore, collection: str, doc_id: str
+        ) -> object:
+            result = real_get(self, collection, doc_id)
+            if collection == "sessions" and not interleaved_unlink:
+                monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", real_get)
+                interleaved_unlink.append(
+                    run_with_bag(
+                        lambda: second_writer.link_session(space["id"], session, {"linked": False})
+                    )
+                )
+            return result
+
+        monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", get_then_commit_unlink)
+        replayed_unlink_bag = run_with_bag(
+            lambda: first_writer.link_session(space["id"], session, {"linked": False})
+        )
+        monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", real_get)
+
+        assert len(interleaved_unlink) == 1
+        assert interleaved_unlink[0]["space_link_changed"] == "true"
+        assert replayed_unlink_bag["space_link_action"] == "unlink"
+        assert replayed_unlink_bag["space_link_changed"] == "false"
+        assert first_writer.session_spaces(session)["items"] == []
+
+        assert counts("omnigent.spaces.link.changes") == {
+            (("action", "link"), ("caller", "viewer"), ("target", "session")): 1,
+            (("action", "unlink"), ("caller", "viewer"), ("target", "session")): 1,
+        }
+
+
 def test_a_comment_is_marked_addressed_only_while_it_reads_as_delivered(
     spaces: Fixture,
 ) -> None:

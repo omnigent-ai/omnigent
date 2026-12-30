@@ -89,6 +89,10 @@ function measureTextarea(
   const restoreScrollTop = ta.scrollTop;
   const wrapper = ta.parentElement;
   const wrapperHeight = wrapper?.getBoundingClientRect().height ?? 0;
+  // Unchanged text (a maxRows change) keeps the old skip: the content height is the same.
+  const collapse = edit !== "append" && edit !== "unchanged";
+  // Read before the guard writes below, which would make this read force a layout of its own.
+  const restoreAncestorScrollTops = collapse ? cacheAncestorScrollTops(ta) : undefined;
   const restoreHeight = wrapper?.style.height ?? "";
   const restoreOverflow = wrapper?.style.overflow ?? "";
   const pinned = wrapper !== null && wrapperHeight > 0;
@@ -98,15 +102,20 @@ function measureTextarea(
   }
   const restoreOverflowY = ta.style.overflowY;
   ta.style.overflowY = "hidden";
-  let restoreAncestorScrollTops: (() => void) | undefined;
+  let released = false;
+  const releaseGuards = () => {
+    if (released) return;
+    released = true;
+    ta.style.overflowY = restoreOverflowY;
+    if (pinned) {
+      wrapper.style.height = restoreHeight;
+      wrapper.style.overflow = restoreOverflow;
+    }
+  };
   let growth = 0;
   let sizedBox: string | null = null;
   try {
-    // Unchanged text (a maxRows change) keeps the old skip: the content height is the same.
-    if (edit !== "append" && edit !== "unchanged") {
-      restoreAncestorScrollTops = cacheAncestorScrollTops(ta);
-      ta.style.height = "auto";
-    }
+    if (collapse) ta.style.height = "auto";
     if (ta.scrollHeight > 0) {
       const cs = getComputedStyle(ta);
       const lineHeight = parseFloat(cs.lineHeight);
@@ -115,13 +124,16 @@ function measureTextarea(
       const maxHeight = lineHeight * maxRows + paddingTop + paddingBottom;
       const height = Math.min(ta.scrollHeight, maxHeight);
       ta.style.height = height + "px";
-      // A resize alone must leave a scrolled-up reader where they were.
-      const bottom = maxScrollTop(ta);
-      ta.scrollTop =
-        edit && edit !== "unchanged" && bottom > 0 && hasFocusedEndCaret(ta)
-          ? bottom
-          : Math.min(restoreScrollTop, bottom);
-      // Layout is clean here, so reading the box costs nothing.
+      // Released before the box is read back, so the next layout is the final
+      // one and serves the reads below and the caller's in onGrowth.
+      releaseGuards();
+      // A resize alone must leave a scrolled-up reader where they were. At 0 with
+      // no end caret to follow there is nothing to restore, so skip the read.
+      const followEnd = edit !== undefined && edit !== "unchanged" && hasFocusedEndCaret(ta);
+      if (restoreScrollTop > 0 || followEnd) {
+        const bottom = maxScrollTop(ta);
+        ta.scrollTop = followEnd && bottom > 0 ? bottom : Math.min(restoreScrollTop, bottom);
+      }
       sizedBox = boxKey(getComputedStyle(ta));
       if (restoreAncestorScrollTops) {
         restoreAncestorScrollTops();
@@ -136,11 +148,7 @@ function measureTextarea(
     }
   } finally {
     // Release both guards before the next layout so the composer resizes once.
-    ta.style.overflowY = restoreOverflowY;
-    if (pinned) {
-      wrapper.style.height = restoreHeight;
-      wrapper.style.overflow = restoreOverflow;
-    }
+    releaseGuards();
   }
   // Reported only after the guards release: a caller re-pinning a sibling
   // viewport (the transcript under a growing composer) must read the
@@ -154,6 +162,7 @@ function measureTextarea(
 function boxKey(cs: CSSStyleDeclaration): string {
   // Computed sizes ignore ancestor transforms (a dialog's scale-in), unlike the client rect, and
   // read back identically in the observer. Longhands: an engine may serialize shorthands as "".
+  // Compared as numbers: jsdom serializes an unset padding as "0" or "0px" depending on its cache.
   return [
     cs.width,
     cs.height,
@@ -165,7 +174,9 @@ function boxKey(cs: CSSStyleDeclaration): string {
     cs.borderRightWidth,
     cs.borderBottomWidth,
     cs.borderLeftWidth,
-  ].join(" ");
+  ]
+    .map(parseFloat)
+    .join(" ");
 }
 
 /**

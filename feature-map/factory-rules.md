@@ -40,8 +40,11 @@ kind an approval references become proposal cards only the owner can accept.
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
-  The last ticket/session panel is remembered per viewer and project, restored on initial
-  arrival or an in-app link (not Back or Forward), and forgotten when closed.
+  The last view (Home, Board or Config) and ticket/session panel are remembered per viewer
+  and project. Arriving on the bare project URL, initially or by an in-app link (not Back
+  or Forward), opens straight onto them, the Board never showing first; Home and Config come
+  back with their ticket but no session.
+  A closed panel is forgotten.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,
@@ -93,7 +96,11 @@ kind an approval references become proposal cards only the owner can accept.
   On phones, open Team from the project tool picker, then the same Edit team or
   No session entry. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
-  only owners see board readers when returned. These are not product-approver roles.
+  only owners see board readers when returned. Readers with unresolved names show
+  `Loading project name…` while a scan or Retry loads, unless the last scan completed
+  untruncated; `<id> (name not loaded)` after a failed or truncated scan;
+  `Unavailable project` after a complete, successful scan, including its background
+  refreshes. Expand **Project ID** on these rows to see the full ID. These are not product-approver roles.
 - `copy-url`: Copy URL in Ownership & access copies a shareable project link with
   `tab=rules&rules_section=people`, not an open ticket or chat. A successful copy
   shows "Link copied"; a failed copy shows "Couldn't copy the link" with the URL
