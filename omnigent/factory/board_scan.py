@@ -88,16 +88,24 @@ def reminder_id(
 
 def _log_merged(project_id: str, ticket_id: str, url: str, merged_at: object) -> None:
     """Log a merge once, when its reminder's fixed id first saves, keyed like KPIs' PRs."""
-    # Imported here so loading the server doesn't load the beta package.
-    from omnigent.factory.beta.pr_metrics import pr_key
+    try:
+        # Imported here so loading the server doesn't load the beta package.
+        from omnigent.factory.beta.pr_metrics import pr_key
 
+        key = pr_key(url)
+    except (ImportError, ValueError) as exc:
+        # Telemetry never stops the scan's remaining reminders; the error type keeps the URL out.
+        _logger.warning(
+            "Board scan couldn't key a merged PR for telemetry: %s", type(exc).__name__
+        )
+        return
     _logger.info(
         "Factory ticket PR merged",
         extra=debug_event(
             "factory_pr_merged",
             project_id=project_id,
             ticket_id=ticket_id,
-            pr_key=pr_key(url),
+            pr_key=key,
             merged_at=merged_at,
         ),
     )
