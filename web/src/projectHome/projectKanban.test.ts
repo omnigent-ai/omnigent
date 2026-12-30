@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import {
   DEFAULT_AUTOMATION_PROJECT,
+  SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
   SCHEDULED_TASK_LAUNCH_LABEL_KEY,
   SCHEDULED_TASK_ORIGIN_LABEL_KEY,
 } from "@/lib/automationSessions";
@@ -312,8 +313,11 @@ describe("project kanban", () => {
 describe("a board across projects", () => {
   const session = (id: string, updated_at: number, fields: Partial<Conversation> = {}) =>
     ({ id, updated_at, created_at: 1, ...fields }) as Conversation;
+  const origin = { [SCHEDULED_TASK_ORIGIN_LABEL_KEY]: "task" };
   const run = (id: string, updated_at: number) =>
-    session(id, updated_at, { labels: { [SCHEDULED_TASK_ORIGIN_LABEL_KEY]: "task" } });
+    session(id, updated_at, {
+      labels: { ...origin, [SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY]: id },
+    });
   const idsIn = (rows: Conversation[], column: StatusBucket, overview: boolean) =>
     kanbanColumns(rows, () => column, { overview })
       .get(column)!
@@ -353,5 +357,15 @@ describe("a board across projects", () => {
     }
     expect(idsIn(rows, "Working", true)).toEqual(["new", "by hand", "old"]);
     expect(idsIn(rows, "Done", false)).toEqual(["old", "new", "by hand"]);
+  });
+
+  it("keeps a run's forks and the sessions it launched on their own cards", () => {
+    const rows = [
+      run("run", 300),
+      session("fork", 200, { labels: origin }),
+      session("launched", 100, { labels: { [SCHEDULED_TASK_LAUNCH_LABEL_KEY]: "task" } }),
+    ];
+
+    expect(idsIn(rows, "Done", true)).toEqual(["run", "fork", "launched"]);
   });
 });

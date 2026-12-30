@@ -8,7 +8,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
-import { SCHEDULED_TASK_ORIGIN_LABEL_KEY } from "@/lib/automationSessions";
+import {
+  SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+  SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+} from "@/lib/automationSessions";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { clearSessionDrafts, getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
@@ -67,8 +70,15 @@ afterEach(() => {
 
 const session = (id: string, updated_at: number, extra: Partial<Conversation> = {}) =>
   wireListRow(id, { title: id, owner: "alice", permission_level: 4, updated_at, ...extra });
-const many = (count: number) =>
-  Array.from({ length: count }, (_, index) => session(`s${index}`, 1_000 - index));
+const run = {
+  labels: {
+    [SCHEDULED_TASK_ORIGIN_LABEL_KEY]: "task",
+    [SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY]: "run",
+  },
+};
+/** A long list that draws quickly: one automation's runs share a card. */
+const runs = (count: number) =>
+  Array.from({ length: count }, (_, index) => session(`s${index}`, 1_000 - index, run));
 
 function Location() {
   const { pathname, search } = useLocation();
@@ -81,14 +91,14 @@ function renderOverview(
   {
     prompts = {},
     main = null,
-    failAfter,
+    brokenCursor,
   }: {
     /** Each waiting session's prompts, as its snapshot holds them. */
     prompts?: Record<string, Record<string, unknown>[]>;
     /** The viewer's Main session. */
     main?: string | null;
-    /** The page after this session can't be read. */
-    failAfter?: string;
+    /** The page after this session answers with this error. */
+    brokenCursor?: { id: string; status: number; code?: string };
   } = {},
 ) {
   const requests: string[] = [];
@@ -102,10 +112,20 @@ function renderOverview(
         return answer(sessionRowsPage([]));
       }
       const after = searchParams.get("after");
-      if (after !== null && after === failAfter) return answer({}, 500);
+      if (after !== null && after === brokenCursor?.id) {
+        const { status, code } = brokenCursor;
+        return answer({ error: { code, message: "No such page" } }, status);
+      }
       const start = after === null ? 0 : rows.findIndex((row) => row.id === after) + 1;
       const page = rows.slice(start, start + Number(searchParams.get("limit")));
-      return answer(sessionRowsPage(page, start + page.length < rows.length));
+      // As on the real server, a page also brings its sessions' families, past the cursor.
+      const families = new Set(page.flatMap((row) => row.family?.id ?? []));
+      const relatives = rows.filter((row) => row.family && families.has(row.family.id));
+      return answer({
+        ...sessionRowsPage(page, start + page.length < rows.length),
+        data: [...new Set([...page, ...relatives])],
+        page_boundary: page.at(-1) ?? null,
+      });
     }
     if (pathname === "/v1/main-session") return answer({ session_id: main });
     const [, id, items] = /^\/v1\/sessions\/([^/]+)(\/items)?$/.exec(pathname) ?? [];
@@ -141,48 +161,75 @@ function renderOverview(
     </QueryClientProvider>,
   );
   return {
-    mainLoaded: () => waitFor(() => expect(client.isFetching()).toBe(0)),
     // Without the sidebar's own read of pinned sessions.
     pagesRead: () =>
       requests.filter((url) => url.includes("visibility=mine") && !url.includes("pinned")),
-    repliesRead: () => requests.filter((url) => url.includes("/items")),
+    /** Reads of single sessions: their prompts, replies and branches. */
+    cardReads: () => requests.filter((url) => /^\/v1\/sessions\/(?!projects)/.test(url)),
   };
 }
 
 const cards = (lane: string) =>
   within(screen.getByTestId(`kanban-column-${lane}`)).queryAllByTestId("kanban-card");
-const briefMe = async () =>
-  fireEvent.click(await screen.findByRole("button", { name: "Brief me" }));
-
-it("loads 200 sessions in pages, then leaves the rest to Load more", async () => {
-  const { pagesRead } = renderOverview(many(300));
-
-  expect(await screen.findByText("Showing your 210 most recent sessions")).toBeInTheDocument();
-  expect(pagesRead()).toHaveLength(7);
+const briefMe = async () => {
+  await waitFor(() => expect(screen.getByRole("button", { name: "Brief me" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Brief me" }));
+};
+const loadMore = async () => {
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Load more sessions" })).toBeEnabled(),
+  );
   fireEvent.click(screen.getByRole("button", { name: "Load more sessions" }));
-  expect(await screen.findByText("Showing your 240 most recent sessions")).toBeInTheDocument();
-});
-
-it("stops after a page it can't read and keeps what it has", async () => {
-  const { pagesRead } = renderOverview(many(300), { failAfter: "s59" });
-
-  await waitFor(() => expect(pagesRead()).toHaveLength(3));
-  // Long enough for another read, if one were coming.
-  await act(async () => {
+};
+/** Long enough for another page read, if one were coming. */
+const pause = () =>
+  act(async () => {
     await new Promise<void>((resolve) => {
-      setTimeout(resolve, 50);
+      setTimeout(resolve, 60);
     });
   });
-  expect(pagesRead()).toHaveLength(3);
-  expect(screen.getByText("Showing your 60 most recent sessions")).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Load more sessions" })).toBeEnabled();
+
+it("asks for 200 sessions in pages, not counting the families they bring", async () => {
+  const family = { id: "f", representative_id: "s0", pinned: false };
+  const relatives = Array.from({ length: 90 }, (_, index) => session(`old${index}`, 9, { family }));
+  const [lead, ...rest] = runs(300);
+  const { pagesRead } = renderOverview([{ ...lead, family }, ...rest, ...relatives]);
+
+  await screen.findByText(/^300 sessions loaded/, undefined, { timeout: 4_000 });
+  await pause();
+  expect(pagesRead()).toHaveLength(7);
+  await loadMore();
+  expect(await screen.findByText(/^330 sessions loaded/)).toBeInTheDocument();
 });
 
-it("leads with the longest wait, says what it asks, and names each card's project", async () => {
+it("says so when a page can't be read, and leaves the next try to Load more", async () => {
+  const { pagesRead } = renderOverview(runs(90), { brokenCursor: { id: "s59", status: 500 } });
+
+  await screen.findByText("Some sessions couldn’t be loaded.");
+  await pause();
+  expect(pagesRead()).toHaveLength(3);
+  expect(screen.getByTestId("kanban-card-runs")).toHaveTextContent("60 runs");
+  await loadMore();
+  await waitFor(() => expect(pagesRead()).toHaveLength(4));
+  expect(await screen.findByText("Some sessions couldn’t be loaded.")).toBeInTheDocument();
+});
+
+it("gives up on a list whose cursor goes stale every time it starts over", async () => {
+  const brokenCursor = { id: "s29", status: 400, code: "stale_cursor" };
+  const { pagesRead } = renderOverview(runs(90), { brokenCursor });
+  const staleReads = () => pagesRead().filter((url) => url.includes("after="));
+
+  await waitFor(() => expect(staleReads()).toHaveLength(10), { timeout: 4_000 });
+  await pause();
+  expect(staleReads()).toHaveLength(10);
+  expect(screen.getByText(/^30 sessions loaded/)).toBeInTheDocument();
+});
+
+it("leads with the longest wait and names each card's project and, once on screen, what it asks", async () => {
   const family = { id: "f", representative_id: "lead", pinned: false };
   const waiting = { status: "running", pending_elicitations_count: 1 } as const;
   const question = { question: "Which database?", options: [{ label: "Postgres" }] };
-  renderOverview(
+  const { cardReads } = renderOverview(
     [
       session("failed", 900, { status: "failed" }),
       session("late", 800, { ...waiting, pending_elicitations_count: 2, project_id: "p1" }),
@@ -206,11 +253,14 @@ it("leads with the longest wait, says what it asks, and names each card's projec
     },
   );
 
+  await waitFor(() => expect(cards("Needs attention")).toHaveLength(3));
+  expect(cardReads()).toEqual([]);
+  scrollCardsIntoView();
   await waitFor(() => expect(screen.getAllByTestId("kanban-card-prompt")).toHaveLength(2));
   const [first, second, third] = cards("Needs attention");
-  expect(within(first).getByTestId("kanban-card-prompt")).toHaveTextContent("Which database?");
+  expect(within(first).getByTestId("kanban-card-prompt")).toHaveTextContent(/^Which database\?$/);
   expect(within(second).getByTestId("kanban-card-prompt")).toHaveTextContent(
-    "Allow the push? +1 more",
+    "1 of 2: Allow the push?",
   );
   expect(within(second).getByTestId("kanban-card-project")).toHaveTextContent("Payments");
   expect(within(third).getByText("failed")).toBeInTheDocument();
@@ -218,8 +268,7 @@ it("leads with the longest wait, says what it asks, and names each card's projec
 });
 
 it("reads a card's last reply only once the card is on screen, and one per automation", async () => {
-  const run = { labels: { [SCHEDULED_TASK_ORIGIN_LABEL_KEY]: "task" } };
-  const { repliesRead } = renderOverview([
+  const { cardReads } = renderOverview([
     session("run 3", 300, run),
     session("run 2", 200, run),
     session("by hand", 100),
@@ -227,10 +276,15 @@ it("reads a card's last reply only once the card is on screen, and one per autom
 
   await waitFor(() => expect(cards("Done")).toHaveLength(2));
   expect(within(cards("Done")[0]).getByTestId("kanban-card-runs")).toHaveTextContent("2 runs");
-  expect(repliesRead()).toEqual([]);
+  expect(cardReads()).toEqual([]);
   scrollCardsIntoView();
   expect(await screen.findByText("Reply of run%203.")).toBeInTheDocument();
-  expect(repliesRead()).toHaveLength(2);
+  expect(cardReads()).toHaveLength(2);
+
+  // A search finds each run, also one the shared card stood for.
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "run 2" } });
+  expect(cards("Done")).toHaveLength(1);
+  expect(within(cards("Done")[0]).getByText("run 2")).toBeInTheDocument();
 });
 
 it("prefills a new session with the request for a brief", async () => {
@@ -246,9 +300,9 @@ it("prefills a new session with the request for a brief", async () => {
 });
 
 it("asks the Main session beside the board, also when it's already open", async () => {
-  const { mainLoaded } = renderOverview([session("main", 1)], { main: "main" });
-  await screen.findByTestId("kanban-card");
-  await mainLoaded();
+  renderOverview([session("main", 1)], { main: "main" });
+  // Until the Main session is known, a click would start a new session instead.
+  expect(screen.getByRole("button", { name: "Brief me" })).toBeDisabled();
   await briefMe();
   expect(screen.getByTestId("quick-view").textContent).toBe(OVERVIEW_BRIEF_REQUEST);
   expect(screen.getByTestId("location")).toHaveTextContent("/overview?session=main");
@@ -262,21 +316,20 @@ it("asks the Main session beside the board, also when it's already open", async 
   expect(screen.getByTestId("quick-view").textContent).toBe(OVERVIEW_BRIEF_REQUEST);
 });
 
-it("starts a new session for the brief on a phone, which has no room beside the board", async () => {
+it("opens on what needs the viewer on a phone, and starts a new session for the brief", async () => {
   viewport.isMobile = true;
-  const { mainLoaded } = renderOverview([session("main", 1)], { main: "main" });
-  await screen.findByTestId("kanban-card");
-  await mainLoaded();
+  renderOverview([session("main", 1)], { main: "main" });
+  // Phones show one lane at a time; the only card is in Done.
+  expect(await screen.findByRole("tab", { name: /Needs attention/ })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  // There's no room for the Main session beside the board.
   await briefMe();
-
   expect(screen.getByTestId("location")).toHaveTextContent(/^\/\?prompt=/);
 });
 
-it("says so when there are no sessions, and offers a retry when they can't be read", async () => {
-  renderOverview([]);
-  expect(await screen.findByText(/You have no sessions yet/)).toBeInTheDocument();
-  cleanup();
-
+it("offers a retry when the sessions can't be read", async () => {
   vi.stubGlobal("fetch", async () => new Response("{}", { status: 403 }));
   render(
     <QueryClientProvider

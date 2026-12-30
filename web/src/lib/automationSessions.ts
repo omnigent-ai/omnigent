@@ -11,6 +11,17 @@ export const SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY = "omnigent.scheduled_task_ini
 /** The automation whose run's session tree launched the session; forks drop it. */
 export const SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch";
 
+/** The automation whose run created the session itself; null for that run's forks and launches. */
+export function automationOfRun(conversation: {
+  labels?: Record<string, string> | null;
+}): string | null {
+  const labels = conversation.labels ?? {};
+  return (
+    (labels[SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY] && labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY]) ||
+    null
+  );
+}
+
 /**
  * The automation a session belongs to as a run's session or a session a run
  * launched, or `null`. A run's head carries the origin label; its nested agents

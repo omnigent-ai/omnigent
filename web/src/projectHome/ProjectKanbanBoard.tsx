@@ -40,6 +40,7 @@ import {
   SendHorizontalIcon,
   type LucideIcon,
 } from "lucide-react";
+import { usePendingApprovalItems } from "@/components/approvals/pendingApprovals";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -70,6 +71,8 @@ import {
   useUnseenTick,
 } from "@/hooks/useUnseenConversations";
 import { useViewerId } from "@/hooks/useViewerId";
+import { approvalActionSummary } from "@/lib/approvalSubject";
+import { askUserQuestionPayloadOf } from "@/lib/askUserQuestion";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { fetchPreviousAssistantMessage, leadingSentences } from "@/lib/lastAssistantText";
@@ -133,18 +136,11 @@ const HostsByIdContext = createContext<ReadonlyMap<string, Host>>(new Map());
 const ArrivedIdsContext = createContext<ReadonlySet<string>>(new Set());
 const ARRIVAL_HIGHLIGHT_MS = 2000;
 
-/** What a waiting session asks, and how many more of its prompts wait. */
-export interface WaitingPrompt {
-  text: string;
-  more: number;
-}
-const NO_WAITING_PROMPTS: ReadonlyMap<string, WaitingPrompt> = new Map();
 // What cards need from their board; the Overview's also show their project and what they ask.
 const CardOptionsContext = createContext<{
   overview: boolean;
   projectNameOf: (conversation: Conversation) => string | null;
-  waitingPrompts: ReadonlyMap<string, WaitingPrompt>;
-}>({ overview: false, projectNameOf: () => null, waitingPrompts: NO_WAITING_PROMPTS });
+}>({ overview: false, projectNameOf: () => null });
 
 /** Ids of sessions created since the board first loaded, each for a moment. */
 function useArrivedIds(rows: readonly Conversation[], loaded: boolean): ReadonlySet<string> {
@@ -260,7 +256,6 @@ export function KanbanBoard({
   searchQuery = "",
   projectNameOf,
   overview = false,
-  waitingPrompts = NO_WAITING_PROMPTS,
   quickViewHref,
   selectedSessionId = null,
   onCloseQuickView,
@@ -279,8 +274,6 @@ export function KanbanBoard({
   projectNameOf: (conversation: Conversation) => string | null;
   /** The board spans projects: cards name theirs, and lanes are ordered for catching up. */
   overview?: boolean;
-  /** What each waiting session asks, by session id. */
-  waitingPrompts?: ReadonlyMap<string, WaitingPrompt>;
   /** Where each card's quick-view button links; without it, cards have none. */
   quickViewHref?: (conversationId: string) => string;
   /** The session open in quick view, marked on its card. */
@@ -296,17 +289,19 @@ export function KanbanBoard({
   useSessionDraftIds();
   useMutedProjects();
   const nestedCards = useProjectKanbanNestedCardsPreference();
-  const columns = kanbanColumns(rows, columnOf, { nestedCards, overview });
+  const columns = kanbanColumns(rows, columnOf, {
+    nestedCards,
+    overview,
+    // A search shows each run that matches, not the newest one in its place.
+    groupRuns: overview && searchQuery.trim() === "",
+  });
   const arrivedIds = useArrivedIds(rows, status === "ready");
   const { data: hosts } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
     () => new Map((hosts ?? []).map((host) => [host.host_id, host] as const)),
     [hosts],
   );
-  const cardOptions = useMemo(
-    () => ({ overview, projectNameOf, waitingPrompts }),
-    [overview, projectNameOf, waitingPrompts],
-  );
+  const cardOptions = useMemo(() => ({ overview, projectNameOf }), [overview, projectNameOf]);
 
   const [dragged, setDragged] = useState<KanbanCard | null>(null);
   const dragEndedAt = useRef(Number.NEGATIVE_INFINITY);
@@ -390,6 +385,7 @@ export function KanbanBoard({
                       )
                     }
                     renderLane={(column) => renderColumn(column, true)}
+                    initialLane={overview ? "Needs attention" : undefined}
                   />
                 ) : (
                   KANBAN_COLUMNS.map((column) => renderColumn(column))
@@ -422,12 +418,18 @@ export function KanbanBoard({
 export function KanbanLaneTabs({
   cardCounts,
   renderLane,
+  initialLane,
 }: {
   cardCounts: ReadonlyMap<StatusBucket, number>;
   renderLane: (column: StatusBucket) => ReactNode;
+  /** Opens on this lane, even while it has no cards. */
+  initialLane?: StatusBucket;
 }) {
   const [lane, setLane] = useState<StatusBucket>(
-    () => KANBAN_COLUMNS.find((column) => (cardCounts.get(column) ?? 0) > 0) ?? KANBAN_COLUMNS[0],
+    () =>
+      initialLane ??
+      KANBAN_COLUMNS.find((column) => (cardCounts.get(column) ?? 0) > 0) ??
+      KANBAN_COLUMNS[0],
   );
   return (
     <LaneTabs
@@ -734,6 +736,23 @@ function useLastResponsePreview(conversation: Conversation, wanted: boolean): st
   return retained ? leadingSentences(retained, RESPONSE_PREVIEW_SENTENCES) : undefined;
 }
 
+/** What the card's sessions ask the viewer: the newest prompt, numbered when several wait. */
+function WaitingPromptText({ members }: { members: Conversation[] }) {
+  const { items } = usePendingApprovalItems(members);
+  if (items.length === 0) return null;
+  const { elicitation } = items[0];
+  const text =
+    askUserQuestionPayloadOf(elicitation)?.questions[0]?.question ??
+    approvalActionSummary(elicitation) ??
+    elicitation.message;
+  return (
+    <p data-testid="kanban-card-prompt" className="line-clamp-2">
+      {items.length > 1 && `1 of ${items.length}: `}
+      {text.replaceAll("**", "")}
+    </p>
+  );
+}
+
 export function KanbanCardBody({
   card,
   hideAwaitingTag = false,
@@ -751,23 +770,23 @@ export function KanbanCardBody({
   className?: string;
 }) {
   const { conversation, members } = card;
-  const { overview, projectNameOf, waitingPrompts } = useContext(CardOptionsContext);
+  const { overview, projectNameOf } = useContext(CardOptionsContext);
   useMutedProjects();
   const state = withUnreadState(
     getSessionState(conversation),
     showsUnreadFor(conversation, isUnseen(conversation)),
   );
   const nestedCount = members.length - 1;
-  const waitingPrompt = members.map(({ id }) => waitingPrompts.get(id)).find(Boolean);
-  // The Overview can hold hundreds of cards, so each reads its reply once it's on screen.
+  // The Overview can hold hundreds of cards, so each reads its details once it's on screen.
   const [bodyRef, seen] = useHasBeenVisible<HTMLDivElement>(overview);
-  const responsePreview = useLastResponsePreview(conversation, seen && !waitingPrompt);
+  const showsPrompt = overview && members.some((row) => (row.pending_elicitations_count ?? 0) > 0);
+  const responsePreview = useLastResponsePreview(conversation, seen && !showsPrompt);
   const projectName = overview ? projectNameOf(conversation) : null;
   const show = useOptionalSidebarShow();
   const hostsById = useContext(HostsByIdContext);
   const arrived = useContext(ArrivedIdsContext).has(conversation.id);
   const repo = show.includes("repo") ? sessionRepoName(conversation) : null;
-  const branch = useSessionBranch(conversation, show.includes("branch"));
+  const branch = useSessionBranch(conversation, seen && show.includes("branch"));
   const environmentLabel = sessionLocationLabel(conversation, hostsById);
   const EnvironmentIcon =
     conversation.host_id && hostsById.get(conversation.host_id)?.sandbox_provider
@@ -863,17 +882,11 @@ export function KanbanCardBody({
       </div>
       {/* Always two lines tall, so every card keeps one shape. */}
       <div className="h-[2lh] text-sm text-muted-foreground">
-        {waitingPrompt ? (
-          <p data-testid="kanban-card-prompt" className="line-clamp-2">
-            {waitingPrompt.text}
-            {waitingPrompt.more > 0 && ` +${waitingPrompt.more} more`}
+        {showsPrompt && seen && <WaitingPromptText members={members} />}
+        {!showsPrompt && responsePreview && (
+          <p data-testid="kanban-card-response" className="line-clamp-2">
+            {responsePreview}
           </p>
-        ) : (
-          responsePreview && (
-            <p data-testid="kanban-card-response" className="line-clamp-2">
-              {responsePreview}
-            </p>
-          )
         )}
       </div>
       <div

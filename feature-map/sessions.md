@@ -48,9 +48,10 @@ the header menu), and each place is a separate entry point.
   viewer's own sessions from every project and unfiled. Each card names its project.
   Needs attention leads with the longest wait, counting nested sessions, and a waiting
   card shows what is asked instead of the last reply. In Unread and Done, an
-  automation's runs share one card. It loads 200 sessions, then offers **Load more
-  sessions**. **Brief me** puts an editable request for a summary in the Main
-  session's composer beside the board, or in New session without one or on a phone.
+  automation's runs share one card, except while filtering. It asks for 200 sessions,
+  then offers **Load more sessions**. Phones open on Needs attention. **Brief me** puts
+  an editable request for a summary in the Main session's composer beside the board,
+  or in New session without one or on a phone.
 
 - `main-session`: with `main_session` (off by default), the sidebar's logo opens
   `/main` instead of New session; visiting `/main` directly does the same. That page reads the viewer's Main session

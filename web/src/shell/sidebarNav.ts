@@ -5,10 +5,9 @@ import { getOptimisticTitle } from "@/lib/optimisticTitles";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 import {
+  automationOfRun,
   DEFAULT_AUTOMATION_PROJECT,
-  SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
   SCHEDULED_TASK_LAUNCH_LABEL_KEY,
-  SCHEDULED_TASK_ORIGIN_LABEL_KEY,
 } from "@/lib/automationSessions";
 import type { SidebarCustomOrder } from "@/lib/sidebarViewPreferences";
 import { isIndentedSibling, isSessionPinned, orderSessionFamilies } from "@/lib/sessionFamilies";
@@ -215,10 +214,9 @@ export function isSharedAutomationRun(
   viewerId: string | null,
 ): boolean {
   if (isOwnedByViewer(conversation, viewerId)) return false;
-  const labels = conversation.labels ?? {};
-  return Boolean(
-    (labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY] && labels[SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY]) ||
-    labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY],
+  return (
+    automationOfRun(conversation) !== null ||
+    Boolean(conversation.labels?.[SCHEDULED_TASK_LAUNCH_LABEL_KEY])
   );
 }
 

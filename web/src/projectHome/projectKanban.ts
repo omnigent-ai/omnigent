@@ -1,5 +1,5 @@
 import type { Conversation } from "@/hooks/useConversations";
-import { automationRunTaskId } from "@/lib/automationSessions";
+import { automationOfRun } from "@/lib/automationSessions";
 import { canFlagUnread } from "@/lib/sessionMute";
 import { sessionFamilyGroups } from "@/lib/sessionFamilies";
 import {
@@ -142,19 +142,25 @@ function groupKanbanCards(
 
 /**
  * The board's cards by lane, keeping the rows' order. With `overview`, for a board across projects,
- * lanes run newest first, an automation's runs share a card in Unread and Done, and Needs attention
- * leads with the longest wait.
+ * lanes run newest first, an automation's runs share a card in Unread and Done (unless `groupRuns`
+ * is false), and Needs attention leads with the longest wait.
  */
 export function kanbanColumns(
   rows: readonly Conversation[],
   columnOf: (row: Conversation) => StatusBucket,
-  { nestedCards = false, overview = false }: { nestedCards?: boolean; overview?: boolean } = {},
+  {
+    nestedCards = false,
+    overview = false,
+    groupRuns = overview,
+  }: { nestedCards?: boolean; overview?: boolean; groupRuns?: boolean } = {},
 ): Map<StatusBucket, KanbanCard[]> {
   const ordered = overview ? [...rows].sort((a, b) => b.updated_at - a.updated_at) : rows;
   const columns = groupKanbanCards(ordered, columnOf, nestedCards);
   if (!overview) return columns;
-  for (const column of ["Unread", "Done"] as const) {
-    columns.set(column, rollUpAutomationRuns(columns.get(column)!));
+  if (groupRuns) {
+    for (const column of ["Unread", "Done"] as const) {
+      columns.set(column, rollUpAutomationRuns(columns.get(column)!));
+    }
   }
   columns.get("Needs attention")!.sort(compareAttentionCards);
   return columns;
@@ -164,9 +170,8 @@ export function kanbanColumns(
 function rollUpAutomationRuns(cards: readonly KanbanCard[]): KanbanCard[] {
   const groups = new Map<string, KanbanCard[]>();
   for (const card of cards) {
-    // A run that belongs to a family already shares that family's card.
-    const taskId = card.conversation.family ? null : automationRunTaskId(card.conversation);
-    const key = taskId === null ? card.conversation.id : `task:${taskId}`;
+    const automation = automationOfRun(card.conversation);
+    const key = automation === null ? card.conversation.id : `automation:${automation}`;
     groups.set(key, [...(groups.get(key) ?? []), card]);
   }
   return [...groups.values()].map((runs) =>
