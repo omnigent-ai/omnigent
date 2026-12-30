@@ -2753,6 +2753,8 @@ function LanePageLoader({
   const [controlFocused, setControlFocused] = useState(false);
   const [continuationFailed, setContinuationFailed] = useState(false);
   const [retryRequested, setRetryRequested] = useState(false);
+  // React 18 can rerun the effect before the cleared retry flag commits.
+  const retryStarted = useRef(false);
   const [resizeEpoch, setResizeEpoch] = useState(0);
   const [scrollMeasurement, setScrollMeasurement] = useState<{
     data: typeof query.data;
@@ -2838,7 +2840,8 @@ function LanePageLoader({
     paused,
   });
   useEffect(() => {
-    if (!retryRequested || query.isFetching) return;
+    if (!retryRequested || query.isFetching || retryStarted.current) return;
+    retryStarted.current = true;
     setRetryRequested(false);
     budget.current.count = 1;
     setContinuationFailed(false);
@@ -2894,8 +2897,10 @@ function LanePageLoader({
             variant="ghost"
             size="xs"
             onClick={() => {
-              if (continuationFailed || query.isFetchNextPageError) setRetryRequested(true);
-              else void query.refetch();
+              if (continuationFailed || query.isFetchNextPageError) {
+                retryStarted.current = false;
+                setRetryRequested(true);
+              } else void query.refetch();
             }}
           >
             Try again
