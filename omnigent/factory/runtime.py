@@ -73,7 +73,7 @@ from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.planes.session_events import SessionEventSender
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.feature_flags import DeploymentGate
-from omnigent.server.session_hooks import register_session_hooks
+from omnigent.server.session_hooks import TurnTokens, register_session_hooks
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -469,6 +469,31 @@ def role_session_event(
         role_kind="lead" if normalized_identity_id == LEAD_IDENTITY_UUID else "role",
         trigger=trigger,
         **attributes,
+    )
+
+
+def _log_factory_cost(
+    conversation: Conversation, delta_usd: float, tokens: TurnTokens | None
+) -> None:
+    """Log a ``factory_cost`` debug event for a priced Factory turn: ids, model and counts."""
+    if not math.isfinite(delta_usd):
+        return
+    _logger.info(
+        "factory turn priced",
+        # The sink drops None attributes, such as a turn priced without token counts.
+        extra=debug_event(
+            "factory_cost",
+            session_id=conversation.id,
+            project_id=conversation.project_id,
+            root_session_id=conversation.root_conversation_id,
+            identity_id=identity_key((conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)),
+            cost_usd=delta_usd,
+            model=tokens.model if tokens is not None and tokens.model else None,
+            input_tokens=tokens.input_tokens if tokens is not None else None,
+            output_tokens=tokens.output_tokens if tokens is not None else None,
+            cache_read_input_tokens=tokens.cache_read_input_tokens if tokens else None,
+            cache_creation_input_tokens=tokens.cache_creation_input_tokens if tokens else None,
+        ),
     )
 
 
@@ -1274,13 +1299,18 @@ class FactoryRuntime:
         return remove
 
     def cost_delta(
-        self, conversation: Conversation, owner_id: str | None, delta_usd: float
+        self,
+        conversation: Conversation,
+        owner_id: str | None,
+        delta_usd: float,
+        tokens: TurnTokens | None = None,
     ) -> None:
         """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
         sender = self._session_event_sender
         if (
             sender is not None or self._has_eligible_hooks(self._cost_callbacks)
         ) and self.session_active(conversation, owner_id):
+            _log_factory_cost(conversation, delta_usd, tokens)
             if sender is not None and sender.remote_ready(conversation.project_id):
                 if not math.isfinite(delta_usd):
                     return

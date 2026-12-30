@@ -531,7 +531,7 @@ from omnigent.server.schemas import (
     SessionStatusEvent,
     SessionUsageEvent,
 )
-from omnigent.server.session_hooks import notify_stored_turn_end
+from omnigent.server.session_hooks import TurnTokens, notify_stored_turn_end
 from omnigent.server.session_instructions import read_session_init_payload
 from omnigent.server.session_level_cap import (
     continuation_level_cap,
@@ -2623,7 +2623,18 @@ def _accumulate_session_usage(
 
     new_current = conversation_store.increment_session_usage(session_id, delta)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
-    _record_daily_cost(conv, cost_delta, conversation_store)
+    _record_daily_cost(
+        conv,
+        cost_delta,
+        conversation_store,
+        TurnTokens(
+            llm_model or None,
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+        ),
+    )
     return _priced_cost_for_display(new_current)
 
 
@@ -2955,8 +2966,20 @@ def _persist_native_cumulative_usage(
     # Non-negative by the monotonic clamp above; ``max(0.0, ...)`` keeps the
     # daily rollup from ever being clawed back even if that invariant changes.
     # One transaction for the usage and the daily rollup: one commit per report.
+    growth = {key: max(0, int(current.get(key, 0) or 0) - old_tokens[key]) for key in old_tokens}
     _set_usage_and_record_daily_cost(
-        session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
+        session_id,
+        conv,
+        current,
+        max(0.0, new_cost - old_cost),
+        conversation_store,
+        TurnTokens(
+            model_name if isinstance(model_name, str) and model_name else None,
+            growth["input_tokens"],
+            growth["output_tokens"],
+            growth["cache_read_input_tokens"],
+            growth["cache_creation_input_tokens"],
+        ),
     )
     return _priced_cost_for_display(current)
 

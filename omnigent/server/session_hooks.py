@@ -19,6 +19,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from omnigent.db import utils as db_utils
@@ -37,11 +38,26 @@ SLOW_HOOK_SECONDS = 1.0
 DROP_LOG_INTERVAL_SECONDS = 60.0
 
 
+@dataclass(frozen=True)
+class TurnTokens:
+    """The tokens a priced turn used, as its pricing counted them."""
+
+    model: str | None
+    input_tokens: int
+    output_tokens: int
+    cache_read_input_tokens: int
+    cache_creation_input_tokens: int
+
+
 class SessionHooks(Protocol):
     """A feature's reactions to session events. Called on the worker thread, one at a time."""
 
     def cost_delta(
-        self, conversation: Conversation, owner_id: str | None, delta_usd: float
+        self,
+        conversation: Conversation,
+        owner_id: str | None,
+        delta_usd: float,
+        tokens: TurnTokens | None = None,
     ) -> None:
         """A priced turn added *delta_usd* to the session's cost; *owner_id* pays for it."""
         ...
@@ -117,10 +133,15 @@ def register_session_hooks(hooks: SessionHooks) -> Callable[[], None]:
     return unregister
 
 
-def notify_cost_delta(conversation: Conversation, owner_id: str | None, delta_usd: float) -> None:
+def notify_cost_delta(
+    conversation: Conversation,
+    owner_id: str | None,
+    delta_usd: float,
+    tokens: TurnTokens | None = None,
+) -> None:
     """Queue a session's cost delta for the hooks; a no-op when none are registered."""
     if _hooks:
-        _submit(lambda hooks: hooks.cost_delta(conversation, owner_id, delta_usd))
+        _submit(lambda hooks: hooks.cost_delta(conversation, owner_id, delta_usd, tokens))
 
 
 def notify_turn_end(conversation: Conversation, owner_id: str | None, status: str) -> None:

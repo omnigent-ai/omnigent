@@ -360,6 +360,18 @@ def test_no_catalog_entry_or_session_selection_can_claim_the_factory_service() -
     assert selection.selected_services(labels) == ("omnigent_factory",)
 
 
+def _factory_cost_events(caplog: pytest.LogCaptureFixture) -> list[tuple[str, dict[str, Any]]]:
+    """Each logged ``factory_cost`` event's session id and attributes, as the sink keeps them."""
+    return [
+        (
+            record.session_id,
+            {key: value for key, value in record.attributes.items() if value is not None},
+        )
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "factory_cost"
+    ]
+
+
 def _hook_events(app: FastAPI) -> list[Any]:
     events: list[Any] = []
     app.state.factory.on_cost_delta(events.append, enabled=lambda: True)
@@ -382,14 +394,23 @@ async def test_session_hooks_stay_idle_until_a_callback_registers(make: Any, db_
 @pytest.mark.asyncio
 @GATES
 async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
-    make: Any, db_uri: str, features: str, opted_in: bool, open_gate: bool
+    make: Any,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+    features: str,
+    opted_in: bool,
+    open_gate: bool,
 ) -> None:
     app, _, session_id = await make(features, opted_in=opted_in)
     events = _hook_events(app)
     conversations = SqlAlchemyConversationStore(db_uri)
     conversation = conversations.get_conversation(session_id)
+    caplog.set_level(logging.INFO, logger="omnigent.factory.runtime")
+    tokens = session_hooks.TurnTokens("example-model", 1200, 300, 800, 40)
     with recorded_statements(db_uri) as statements:
-        _record_daily_cost(conversation, 0.25, conversations)
+        _record_daily_cost(conversation, 0.25, conversations, tokens)
+        # An unpriced turn reaches no hook and logs nothing.
+        _record_daily_cost(conversation, 0.0, conversations, tokens)
         await session_hooks.notify_stored_turn_end(
             session_id, "completed", conversations, before_position=conversation.next_position
         )
@@ -397,10 +418,26 @@ async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
     if not open_gate:
         assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
         assert events == []
+        assert _factory_cost_events(caplog) == []
         return
     cost, turn = events
     assert (cost.conversation.id, cost.owner_id, cost.delta_usd) == (session_id, None, 0.25)
     assert (turn.conversation.id, turn.status) == (session_id, "completed")
+    assert _factory_cost_events(caplog) == [
+        (
+            session_id,
+            {
+                "project_id": conversation.project_id,
+                "root_session_id": conversation.root_conversation_id,
+                "cost_usd": 0.25,
+                "model": "example-model",
+                "input_tokens": 1200,
+                "output_tokens": 300,
+                "cache_read_input_tokens": 800,
+                "cache_creation_input_tokens": 40,
+            },
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -434,6 +471,50 @@ async def test_native_cost_report_notifies_only_once_its_write_commits(
     ]
     saved = conversations.get_conversation(session_id)
     assert saved is not None and saved.session_usage["total_cost_usd"] == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
+async def test_native_cost_report_logs_its_token_growth_and_role(
+    make: Any, db_uri: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.server.routes._sessions.orchestration import _persist_native_cumulative_usage
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    app, _, session_id = await make("factory", opted_in=True)
+    identity_id = uuid.uuid4().hex
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
+    report = {"model": "example-model", "cumulative_cost_usd": 0.25}
+    first = {"cumulative_input_tokens": 1000, "cumulative_cache_read_input_tokens": 400}
+    _persist_native_cumulative_usage(
+        session_id, {**report, **first, "cumulative_output_tokens": 50}, conversations
+    )
+    assert session_hooks.flush_session_hooks()
+    _hook_events(app)
+    caplog.set_level(logging.INFO, logger="omnigent.factory.runtime")
+    later = {"cumulative_input_tokens": 3000, "cumulative_cache_read_input_tokens": 1000}
+    report["cumulative_cost_usd"] = 0.75
+    _persist_native_cumulative_usage(
+        session_id, {**report, **later, "cumulative_output_tokens": 150}, conversations
+    )
+    # A repeated report has no growth: it is unpriced and logs nothing.
+    _persist_native_cumulative_usage(
+        session_id, {**report, **later, "cumulative_output_tokens": 150}, conversations
+    )
+    assert session_hooks.flush_session_hooks()
+    [(logged_session_id, attributes)] = _factory_cost_events(caplog)
+    assert logged_session_id == session_id
+    assert attributes["cost_usd"] == pytest.approx(0.5)
+    assert {key: attributes[key] for key in attributes if key != "cost_usd"} == {
+        "project_id": conversations.get_conversation(session_id).project_id,
+        "root_session_id": session_id,
+        "identity_id": identity_id,
+        "model": "example-model",
+        "input_tokens": 1400,
+        "output_tokens": 100,
+        "cache_read_input_tokens": 600,
+        "cache_creation_input_tokens": 0,
+    }
 
 
 @pytest.mark.asyncio
