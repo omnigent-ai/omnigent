@@ -907,6 +907,35 @@ def test_has_pending_tracks_parked_messages() -> None:
     assert pending_inputs.has_pending("conv_hp") is False
 
 
+def test_has_pending_from_matches_live_metadata_without_copying_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    origin, author = "automation:task_1", "owner@example.com"
+    first = pending_inputs.record(
+        "conv_a", [_text_block("first")], origin=origin, created_by=author
+    )
+    pending_inputs.record(
+        "conv_expired", [_text_block("second")], origin=origin, created_by=author
+    )
+
+    def unexpected_copy(_value: object) -> None:
+        raise AssertionError("metadata lookup must not copy message content")
+
+    monkeypatch.setattr(pending_inputs.copy, "deepcopy", unexpected_copy)
+    assert pending_inputs.has_pending_from("conv_a", origin=origin, created_by=author)
+    assert not pending_inputs.has_pending_from(
+        "conv_a", origin=origin, created_by="editor@example.com"
+    )
+    assert not pending_inputs.has_pending_from("conv_a", origin="loop", created_by=author)
+    pending_inputs.mark_interrupted("conv_a", [first])
+    assert not pending_inputs.has_pending_from("conv_a", origin=origin, created_by=author)
+    assert pending_inputs.has_pending_from("conv_expired", origin=origin, created_by=author)
+    clock[0] += pending_inputs._TTL_S + 1
+    assert not pending_inputs.has_pending_from("conv_expired", origin=origin, created_by=author)
+
+
 def test_record_with_same_stable_id_returns_existing_pending_id() -> None:
     """A retry POST carrying the same stable_id does not create a new entry."""
     stable = "ab" * 16

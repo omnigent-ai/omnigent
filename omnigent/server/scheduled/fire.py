@@ -1744,10 +1744,10 @@ async def _continue_session(
         return
 
     # A collaborator can copy the tag, so also require the scheduler's author.
-    if task.kind == "automation" and any(
-        item.get("origin") == f"{AUTOMATION_MESSAGE_ORIGIN_PREFIX}{task.id}"
-        and item.get("created_by") == (task.user_id or RESERVED_USER_LOCAL)
-        for item in pending_inputs.snapshot_for(session_id)
+    if task.kind == "automation" and pending_inputs.has_pending_from(
+        session_id,
+        origin=f"{AUTOMATION_MESSAGE_ORIGIN_PREFIX}{task.id}",
+        created_by=task.user_id or RESERVED_USER_LOCAL,
     ):
         await recorder.finish(
             "skipped",
