@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import resource
 import secrets
 import shutil
@@ -280,7 +281,7 @@ def probe_refused_codex_session(
     built_spa: None,
     mock_llm_server_url: str,
     tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[tuple[str, str, Callable[[], None]]]:
+) -> Iterator[tuple[str, str, Callable[[], None], Path]]:
     """A codex-native session whose TUI starts but never starts a thread.
 
     The configured command is a stand-in TUI that stays up without starting a
@@ -288,7 +289,7 @@ def probe_refused_codex_session(
     the kernel refuses every tmux probe the runner starts with ``EAGAIN``, as on
     a host at its process limit. The limit is restored before teardown.
 
-    :returns: ``(base_url, session_id, refuse_runner_processes)``.
+    :returns: ``(base_url, session_id, refuse_runner_processes, runner_log)``.
     """
     if shutil.which("codex") is None:
         pytest.skip("codex CLI is required for the codex-native early-startup rig")
@@ -324,7 +325,7 @@ def probe_refused_codex_session(
             resource.prlimit(runner_pid, resource.RLIMIT_NPROC, (0, limits[1]))
 
         try:
-            yield base_url, session_id, refuse_runner_processes
+            yield base_url, session_id, refuse_runner_processes, work / "runner.log"
         finally:
             with contextlib.suppress(ProcessLookupError):
                 resource.prlimit(runner_pid, resource.RLIMIT_NPROC, limits)
@@ -437,7 +438,7 @@ def test_codex_tui_at_host_process_limit_reports_host_cause(
 @pytest.mark.timeout(300)
 def test_codex_startup_the_runner_cannot_check_fails_with_host_cause(
     page: Page,
-    probe_refused_codex_session: tuple[str, str, Callable[[], None]],
+    probe_refused_codex_session: tuple[str, str, Callable[[], None], Path],
 ) -> None:
     """A starting TUI the runner is refused processes to check fails fast, naming the limit.
 
@@ -446,7 +447,7 @@ def test_codex_startup_the_runner_cannot_check_fails_with_host_cause(
     process. The turn must fail with ``host_process_limit`` within a minute
     instead of waiting on a pane the runner can no longer check.
     """
-    base_url, session_id, refuse_runner_processes = probe_refused_codex_session
+    base_url, session_id, refuse_runner_processes, runner_log = probe_refused_codex_session
     page.goto(f"{base_url}/c/{session_id}")
     _ensure_chat_view(page)
 
@@ -459,9 +460,19 @@ def test_codex_startup_the_runner_cannot_check_fails_with_host_cause(
         assert time.monotonic() < deadline, "the turn never started"
         time.sleep(0.2)
     refuse_runner_processes()
-    expect(page.locator(_ERROR_PILL).first).to_contain_text(
-        "ran out of processes", timeout=int(_REFUSED_PROBE_OUTCOME_TIMEOUT_S * 1000)
-    )
+    try:
+        expect(page.locator(_ERROR_PILL).first).to_contain_text(
+            "ran out of processes", timeout=int(_REFUSED_PROBE_OUTCOME_TIMEOUT_S * 1000)
+        )
+    except AssertionError as error:
+        # Only the runner log names an unexpected cause. CI logs are public, so show no messages.
+        raised = re.findall(
+            r'^ *File ".*?", line \d+, in \S+|^[\w.]*(?:Error|Exception)\b',
+            runner_log.read_text(errors="replace"),
+            re.MULTILINE,
+        )
+        error.add_note("\n".join(["Raised in the runner:", *raised[-40:]]))
+        raise
 
     items = _client.get(f"{base_url}/v1/sessions/{session_id}/items?limit=50", timeout=10.0)
     items.raise_for_status()
