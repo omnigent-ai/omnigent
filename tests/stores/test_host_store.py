@@ -596,6 +596,53 @@ def test_new_host_rejects_name_held_by_tombstone(host_store: HostStore, db_uri: 
     assert host_store.get_host(old_id, include_deleted=True).deleted_at is not None
 
 
+@pytest.mark.parametrize(
+    "connect_path", ["known-host", "reowned-host", "rotated-host-id", "new-host"]
+)
+def test_refreshed_name_renames_the_host_on_each_connect_path(
+    host_store: HostStore, connect_path: str
+) -> None:
+    host_id = uuid.uuid4().hex
+    if connect_path == "known-host":
+        host_store.upsert_on_connect(host_id, "ip-10-90-45-193", "alice@example.test")
+    elif connect_path == "reowned-host":
+        host_store.upsert_on_connect(host_id, "ip-10-90-45-193", "local")
+    elif connect_path == "rotated-host-id":
+        host_store.upsert_on_connect(uuid.uuid4().hex, "ip-10-90-45-193", "alice@example.test")
+
+    host = host_store.upsert_on_connect(
+        host_id,
+        "ip-10-90-45-193",
+        "alice@example.test",
+        allow_host_id_reown=connect_path == "reowned-host",
+        refreshed_name="ip-10-90-37-46",
+    )
+
+    assert (host.host_id, host.name, host.status) == (host_id, "ip-10-90-37-46", "online")
+    assert [h.name for h in host_store.list_hosts("alice@example.test")] == ["ip-10-90-37-46"]
+
+
+def test_refreshed_name_held_elsewhere_keeps_the_registered_name(
+    host_store: HostStore, db_uri: str
+) -> None:
+    live_id, tombstone_id, host_id = (uuid.uuid4().hex for _ in range(3))
+    host_store.upsert_on_connect(live_id, "ip-10-90-37-46", "alice@example.test")
+    host_store.upsert_on_connect(tombstone_id, "ip-10-90-37-47", "alice@example.test")
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlHost).where(SqlHost.host_id == tombstone_id).values(deleted_at=now_epoch())
+        )
+        session.commit()
+    host_store.upsert_on_connect(host_id, "ip-10-90-45-193", "alice@example.test")
+
+    for unavailable in ("ip-10-90-37-46", "ip-10-90-37-47", "h" * 65):
+        host = host_store.upsert_on_connect(
+            host_id, "ip-10-90-45-193", "alice@example.test", refreshed_name=unavailable
+        )
+        assert (host.name, host.status) == ("ip-10-90-45-193", "online"), unavailable
+    assert host_store.get_host(live_id).name == "ip-10-90-37-46"
+
+
 def test_upsert_persists_configured_harnesses(host_store: HostStore) -> None:
     """
     Verify configured_harnesses is written on insert and read back

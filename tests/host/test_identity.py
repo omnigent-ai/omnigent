@@ -9,14 +9,27 @@ from pathlib import Path
 import pytest
 import yaml
 
+from omnigent.host import identity as identity_module
 from omnigent.host.identity import (
     HOST_SLICE_KEY_ENABLED_ENV_VAR,
     export_configured_slice_key,
     host_identity_env_override_active,
     load_host_identity_if_present,
     load_or_create_host_identity,
+    record_registered_host_name,
     reset_host_id,
 )
+
+
+@pytest.fixture
+def config_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read identities from config.yaml regardless of the ambient managed-host env."""
+    monkeypatch.delenv("OMNIGENT_HOST_ID", raising=False)
+    monkeypatch.delenv("OMNIGENT_HOST_NAME", raising=False)
+
+
+def _set_hostname(monkeypatch: pytest.MonkeyPatch, hostname: str) -> None:
+    monkeypatch.setattr(identity_module.socket, "gethostname", lambda: hostname)
 
 
 def test_create_identity_when_no_config(tmp_path: Path) -> None:
@@ -201,6 +214,7 @@ def test_env_override_returns_identity_without_touching_config(
 
     assert identity.host_id == "329c39d03aad39ccf2f8597d596676bd"
     assert identity.name == "managed-env"
+    assert identity.refreshed_name is None
     # The identity file must not be materialized by the env path.
     assert not config_path.exists()
 
@@ -325,6 +339,113 @@ def test_if_present_config_non_uuid_host_id_returns_none(tmp_path: Path) -> None
     assert load_host_identity_if_present(config_path) is None
 
 
+@pytest.mark.usefixtures("config_identity")
+def test_generated_name_follows_a_hostname_change_once_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A re-provisioned box asks to use its new hostname, and saves it only once registered."""
+    config_path = tmp_path / "config.yaml"
+    _set_hostname(monkeypatch, "ip-10-90-45-193")
+    first = load_or_create_host_identity(config_path)
+    assert first.refreshed_name is None
+
+    _set_hostname(monkeypatch, "ip-10-90-37-46")
+    saved = config_path.read_text()
+    stale = load_or_create_host_identity(config_path)
+
+    assert (stale.host_id, stale.name) == (first.host_id, "ip-10-90-45-193")
+    assert stale.refreshed_name == "ip-10-90-37-46"
+    assert config_path.read_text() == saved, "loading must not rename before the server accepts"
+
+    assert record_registered_host_name("ip-10-90-37-46", loaded_name=stale.name, path=config_path)
+    renamed = load_or_create_host_identity(config_path)
+    assert (renamed.host_id, renamed.name) == (first.host_id, "ip-10-90-37-46")
+    assert renamed.refreshed_name is None
+
+
+@pytest.mark.usefixtures("config_identity")
+@pytest.mark.parametrize(
+    ("host_section", "refreshed_name"),
+    [
+        ({"name": "ip-10-90-45-193"}, "ip-10-90-37-46"),
+        ({"name": "ip-172-31-5-9.ec2.internal"}, "ip-10-90-37-46"),
+        ({"name": "ip-10-90-37-46"}, None),
+        ({"name": "my-laptop"}, None),
+        ({"name": "ip-10-90-45-193-dev"}, None),
+        ({"name": "ip-999-90-45-193"}, None),
+        ({"name": "ip-8-8-8-8"}, None),
+        ({"name": "ip-10-90-45-193", "name_from_hostname": None}, None),
+        ({"name": "build-box", "name_from_hostname": "ip-10-90-45-193"}, None),
+    ],
+    ids=[
+        "legacy-ec2",
+        "legacy-ec2-domain",
+        "hostname-unchanged",
+        "chosen-name",
+        "ec2-like-suffix",
+        "invalid-octet",
+        "public-address",
+        "explicit-ec2-shaped",
+        "edited-after-generation",
+    ],
+)
+def test_only_hostname_derived_names_request_a_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_section: dict[str, object],
+    refreshed_name: str | None,
+) -> None:
+    """Configs from before the marker refresh only EC2 private-IP names; chosen names stay."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump({"host": {"host_id": "a" * 32, **host_section}}))
+    _set_hostname(monkeypatch, "ip-10-90-37-46")
+
+    identity = load_or_create_host_identity(config_path)
+
+    assert identity.name == host_section["name"]
+    assert identity.refreshed_name == refreshed_name
+
+
+@pytest.mark.parametrize(
+    "host_section",
+    [{"name": "build-box"}, {"name": "ip-10-90-45-193", "name_from_hostname": None}],
+    ids=["renamed", "made-explicit"],
+)
+def test_record_registered_host_name_keeps_a_change_made_meanwhile(
+    tmp_path: Path, host_section: dict[str, object]
+) -> None:
+    """The save is skipped once config.yaml no longer holds the generated name the host loaded."""
+    config_path = tmp_path / "config.yaml"
+    edited = yaml.safe_dump({"host": {"host_id": "a" * 32, **host_section}})
+    config_path.write_text(edited)
+
+    assert not record_registered_host_name(
+        "ip-10-90-37-46", loaded_name="ip-10-90-45-193", path=config_path
+    )
+    assert config_path.read_text() == edited
+
+
+def test_record_registered_host_name_writes_through_a_symlink(tmp_path: Path) -> None:
+    """A symlinked config.yaml stays a symlink, and its target keeps every other key."""
+    target = tmp_path / "dotfiles" / "omnigent.yaml"
+    target.parent.mkdir()
+    target.write_text(
+        yaml.safe_dump(
+            {"server": "https://example.com", "host": {"host_id": "a" * 32, "name": "ip-10-1-2-3"}}
+        )
+    )
+    config_path = tmp_path / "config.yaml"
+    config_path.symlink_to(target)
+
+    assert record_registered_host_name("ip-10-1-2-4", loaded_name="ip-10-1-2-3", path=config_path)
+
+    assert config_path.is_symlink()
+    assert yaml.safe_load(target.read_text()) == {
+        "server": "https://example.com",
+        "host": {"host_id": "a" * 32, "name": "ip-10-1-2-4", "name_from_hostname": "ip-10-1-2-4"},
+    }
+
+
 def test_reset_host_id_mints_fresh_id_and_keeps_name(tmp_path: Path) -> None:
     """Resetting replaces host_id but preserves the host name and other config.
 
@@ -357,9 +478,13 @@ def test_reset_host_id_mints_fresh_id_and_keeps_name(tmp_path: Path) -> None:
     )
 
 
-def test_reset_host_id_without_existing_identity_creates_one(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("config_identity")
+def test_reset_host_id_without_existing_identity_creates_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Resetting on a machine with no persisted identity still yields a valid one."""
     config_path = tmp_path / "config.yaml"
+    _set_hostname(monkeypatch, "build-box")
 
     old_id, new_id = reset_host_id(config_path)
 
@@ -367,7 +492,9 @@ def test_reset_host_id_without_existing_identity_creates_one(tmp_path: Path) -> 
     assert len(new_id) == 32
     cfg = yaml.safe_load(config_path.read_text())
     assert cfg["host"]["host_id"] == new_id
-    assert cfg["host"]["name"] == socket.gethostname()
+    assert cfg["host"]["name"] == "build-box"
+    _set_hostname(monkeypatch, "build-box-2")
+    assert load_or_create_host_identity(config_path).refreshed_name == "build-box-2"
 
 
 def test_reset_host_id_next_load_returns_the_new_identity(

@@ -85,6 +85,7 @@ from omnigent.host.frames import (
     HostProbeAccountsResultFrame,
     HostRecoverSessionsFrame,
     HostRefreshHarnessesResultFrame,
+    HostRegisteredFrame,
     HostRemoveWorktreeResultFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusResultFrame,
@@ -586,6 +587,7 @@ def create_host_tunnel_router(
                 allow_host_id_reown=allow_host_id_reown,
                 configured_harnesses=frame.configured_harnesses,
                 managed_token=managed_token,
+                refreshed_name=frame.refreshed_name,
             )
             host_persisted = True
             if persisted_host.account_generation is not None:
@@ -626,6 +628,8 @@ def create_host_tunnel_router(
             # started learns the host's gateway backing here, so a server
             # restart converges as soon as each host reconnects.
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
+            if frame.refreshed_name is not None:
+                conn.enqueue(encode_host_frame(HostRegisteredFrame(name=persisted_host.name)))
             if chrome_profile_setup is not None and send_profile_setup:
                 # Queued ahead of any launch, so every runner the host spawns gets it.
                 # A host that predates `*_match` reads every pattern as a regex.
