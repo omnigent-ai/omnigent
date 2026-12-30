@@ -832,6 +832,7 @@ class ManagedStartupInputs:
         factory_delivery: bool = False,
         factory_connection_delivery: dict[str, str] | None = None,
         busy: bool = False,
+        sender_class: InputClass | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -877,14 +878,30 @@ class ManagedStartupInputs:
             user_authored or headers.get(ORCHESTRATION_SOURCE_HEADER)
         ):
             item.data = item.data.model_copy(update={"user_authored": False})
+        scheduled_run = current_scheduled_run()
+        if sender_class is None:
+            if (
+                automatic is not None
+                or scheduled_run is not None
+                or factory_delivery
+                or event.workflow_run_id is not None
+            ):
+                sender_class = "automatic"
+            elif headers.get(ORCHESTRATION_SOURCE_HEADER):
+                sender_class = "agent"
+            elif user_authored and not headers.get(RUNNER_TUNNEL_TOKEN_HEADER):
+                sender_class = "person"
+            else:
+                sender_class = "automatic"
         item.data = item.data.model_copy(
             update={
                 "startup_options": StartupInputOptions(
                     model_override=event.model_override,
                     tools=event.tools,
                     background_titles_enabled=background_session_titles_enabled(headers),
-                    scheduled_run=current_scheduled_run(),
+                    scheduled_run=scheduled_run,
                     automatic=automatic,
+                    sender_class=sender_class,
                     user_authored=user_authored
                     and not (
                         factory_delivery

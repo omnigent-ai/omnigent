@@ -2205,6 +2205,17 @@ def register_events_routes(
         user_authored = human_input or (
             isinstance(request, StartupInputContext) and request.user_authored
         )
+        input_sender_class: InputClass
+        if isinstance(request, StartupInputContext):
+            input_sender_class = request.sender_class
+        elif body.workflow_run_id is not None and not peer_message:
+            input_sender_class = "automatic"
+        elif peer_message or request.headers.get(ORCHESTRATION_SOURCE_HEADER):
+            input_sender_class = "agent"
+        elif user_authored:
+            input_sender_class = "person"
+        else:
+            input_sender_class = "automatic"
         interactive_run_id = (
             conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
             if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
@@ -2763,6 +2774,7 @@ def register_events_routes(
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
+                sender_class=input_sender_class,
                 busy=_session_status_cache.get(current.id, current.live_status)
                 in ("running", "waiting"),
             )
@@ -5477,6 +5489,7 @@ def register_events_routes(
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
+                sender_class=input_sender_class,
                 busy=_session_status_cache.get(conv.id, conv.live_status)
                 in ("running", "waiting"),
             )
@@ -5500,15 +5513,6 @@ def register_events_routes(
             from omnigent.server.child_questions import require_child_question_wake
 
             require_child_question_wake(session_id, body.question_wake)
-        input_sender_class: InputClass
-        if isinstance(request, StartupInputContext):
-            input_sender_class = request.sender_class
-        elif peer_message or request.headers.get(ORCHESTRATION_SOURCE_HEADER):
-            input_sender_class = "agent"
-        elif user_authored:
-            input_sender_class = "person"
-        else:
-            input_sender_class = "automatic"
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,

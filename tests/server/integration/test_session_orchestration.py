@@ -1020,12 +1020,14 @@ async def _send(client, source, target, message="Please inspect the PR"):
 
 
 @pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
+@pytest.mark.parametrize("workflow_label", [False, True], ids=["plain", "workflow-label"])
 async def test_saved_peer_backlog_refuses_the_fifty_first_message(
-    auth_client, auth_app, peers, db_uri, monkeypatch, busy
+    auth_client, auth_app, peers, db_uri, monkeypatch, busy, workflow_label
 ):
     from omnigent.entities.conversation import NewConversationItem
     from omnigent.runtime import pending_inputs
     from omnigent.server.routes._sessions.common import _session_status_cache
+    from omnigent.server.session_journal import open_store
     from omnigent.stores.conversation_store import STARTUP_LABEL
     from tests._helpers.saved_inputs import seed_saved_inputs
 
@@ -1056,7 +1058,28 @@ async def test_saved_peer_backlog_refuses_the_fifty_first_message(
     )
     before = store.list_pending_inputs(target["id"])
     assert len(before) == 50
-    result = await _send(auth_client, source, target)
+    if workflow_label:
+        journal = open_store(store)
+        assert journal is not None
+        plan = journal.append(
+            target["id"],
+            "plan",
+            {"name": "Queue check", "steps": [{"id": "check", "name": "Check"}]},
+            idempotency_key="queue-check-plan",
+        ).entry
+        response = await auth_client.post(
+            f"/v1/sessions/{target['id']}/events",
+            headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+            json={
+                "type": "session_message",
+                "data": {"message": "Please inspect the PR"},
+                "workflow_run_id": plan.id,
+            },
+        )
+        assert response.status_code == 409, response.text
+        result = {"detail": response.text}
+    else:
+        result = await _send(auth_client, source, target)
     assert "50 messages from other agents are already waiting." in result["detail"]
     assert (
         "Wait, or stop its current turn." if busy else "Wait for it to take them, then send again."

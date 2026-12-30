@@ -2,19 +2,21 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, cast
 
+from omnigent.entities.conversation import InputClass
 from omnigent.errors import ErrorCode, OmnigentError
 
-InputClass = Literal["person", "agent", "automatic"]
 PERSON_CAP = 20
 PEOPLE_CAP = 100
 AGENT_CAP = 50
 
 
 def input_class(data: Mapping[str, Any]) -> InputClass:
-    """Classify stored provenance; attribution alone does not imply a person."""
+    """Read the server stamp, falling back to derivation for older saved inputs."""
     options = data.get("startup_options") or {}
+    if (sender_class := options.get("sender_class")) in ("person", "agent", "automatic"):
+        return cast(InputClass, sender_class)
     if (
         (data.get("origin") and data.get("origin") != "session_message")
         or options.get("automatic")

@@ -3,20 +3,42 @@
 from uuid import uuid4
 
 import pytest
+from starlette.datastructures import Headers
 
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime import pending_inputs
+from omnigent.server.host_registry import HostRegistry
+from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import ManagedStartupInputs, restore_pending_inputs
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID, STARTUP_LABEL
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.saved_inputs import seed_saved_inputs
 from tests._helpers.statements import recorded_statements
 
 
-def _message(sender_class: str, index: int = 0) -> NewConversationItem:
-    automatic = sender_class in {"runtime", "notice", "scheduler", "system"}
-    options = StartupInputOptions(user_authored=not automatic and sender_class != "agent")
+def _message(
+    sender_class: str, index: int = 0, *, origin: str | None = None
+) -> NewConversationItem:
+    automatic = sender_class in {
+        "runtime",
+        "notice",
+        "scheduler",
+        "system",
+        "workflow",
+        "runner_tunnel",
+    }
+    sender = "automatic" if automatic else "agent" if sender_class == "agent" else "person"
+    options = StartupInputOptions(
+        user_authored=not automatic and sender_class != "agent",
+        **(
+            {"sender_class": sender}
+            if origin is not None or sender_class in {"workflow", "runner_tunnel"}
+            else {}
+        ),
+    )
     if sender_class == "notice":
         options.automatic = "ticket_update"
     elif sender_class == "scheduler":
@@ -40,7 +62,7 @@ def _message(sender_class: str, index: int = 0) -> NewConversationItem:
             role="user",
             content=[{"type": "input_text", "text": "Keep this text if the send is refused"}],
             user_authored=sender_class != "system",
-            origin="runtime" if sender_class == "runtime" else None,
+            origin=origin or ("runtime" if sender_class == "runtime" else None),
             startup_options=options,
         ),
     )
@@ -50,9 +72,17 @@ def _message(sender_class: str, index: int = 0) -> NewConversationItem:
 @pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
 @pytest.mark.parametrize("over", [False, True], ids=["cap", "cap-plus-one"])
 @pytest.mark.parametrize(
-    "sender_class,cap",
-    [("person", 20), ("all_people", 100), ("agent", 50)]
-    + [(kind, 50) for kind in ("runtime", "notice", "scheduler", "system")],
+    "sender_class,cap,origin",
+    [("person", 20, None), ("all_people", 100, None), ("agent", 50, None)]
+    + [
+        (kind, 50, None)
+        for kind in ("runtime", "notice", "scheduler", "system", "workflow", "runner_tunnel")
+    ]
+    + [
+        pytest.param(sender, cap, origin, id=f"{sender}-forged-{origin}")
+        for sender, cap in (("person", 20), ("all_people", 100))
+        for origin in ("loop", "session_message")
+    ],
 )
 def test_sender_class_admission_grid(
     conversation_store: SqlAlchemyConversationStore,
@@ -61,12 +91,13 @@ def test_sender_class_admission_grid(
     over: bool,
     sender_class: str,
     cap: int,
+    origin: str | None,
 ) -> None:
     store = conversation_store
     store.saved_message_delivery_enabled = lambda: True
     conv = store.create_conversation(labels={STARTUP_LABEL: "pending"})
-    existing = [_message(sender_class, index) for index in range(cap - 1 + over)]
-    incoming = _message(sender_class)
+    existing = [_message(sender_class, index, origin=origin) for index in range(cap - 1 + over)]
+    incoming = _message(sender_class, origin=origin)
 
     def record(item: NewConversationItem) -> str:
         return pending_inputs.record(
@@ -184,3 +215,66 @@ def test_saved_admission_includes_native_inputs_once(
         assert pending_inputs.snapshot_for(conv.id) == before
     finally:
         pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,origin,expected",
+    [
+        ("person", "loop", "person"),
+        ("person", "session_message", "person"),
+        ("workflow", None, "automatic"),
+        ("runner_tunnel", None, "automatic"),
+    ],
+)
+async def test_save_and_restore_preserve_server_sender_class(
+    conversation_store: SqlAlchemyConversationStore,
+    source: str,
+    origin: str | None,
+    expected: str,
+) -> None:
+    store = conversation_store
+    store.saved_message_delivery_enabled = lambda: True
+    conv = store.create_conversation(labels={STARTUP_LABEL: "pending"})
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    event = SessionEventInput(
+        type="message",
+        workflow_run_id=uuid4().hex if source == "workflow" else None,
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Keep the server's provenance"}],
+            "origin": origin,
+            "startup_options": {"sender_class": "automatic" if expected == "person" else "person"},
+        },
+    )
+    headers = Headers(
+        {ORCHESTRATION_SOURCE_HEADER: uuid4().hex}
+        if source == "workflow"
+        else {RUNNER_TUNNEL_TOKEN_HEADER: "test-runner-token"}
+        if source == "runner_tunnel"
+        else {}
+    )
+    try:
+        saved = await inputs.enqueue(
+            conv.id,
+            event,
+            user_id="person@example.com",
+            headers=headers,
+            first=False,
+            user_authored=True,
+        )
+        assert saved.data.startup_options.sender_class == expected
+        if source != "person":
+            assert not saved.data.startup_options.user_authored
+            assert saved.data.startup_options.automatic is None
+        assert store.transition_pending_input(
+            conv.id, saved.id, expected="in_progress", status="incomplete"
+        )
+        await restore_pending_inputs(store, conv.id)
+        counts = pending_inputs.count_waiting(conv.id, excluding=set())
+        assert counts.total == 1
+        assert counts.people == (expected == "person")
+        assert counts.agents == 0
+    finally:
+        pending_inputs.reset_for_tests()
+        await inputs.shutdown()

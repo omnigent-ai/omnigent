@@ -10019,6 +10019,7 @@ def _build_new_item(
             if key
             not in {
                 "user_authored",
+                "sender_class",
                 "factory_level_cap",
                 "factory_source_session_id",
                 "factory_delivery",
@@ -10099,6 +10100,7 @@ def _stable_id_reuse_is_exact_retry(
     for payload in (persisted_payload, request_payload):
         if isinstance(options := payload.get("startup_options"), dict):
             options.pop("user_authored", None)
+            options.pop("sender_class", None)
     # A server stamps the runtime origin and an older or newer one may not, so a
     # retry must not read as a different body over that stamp alone.
     if {persisted_payload.get("origin"), request_payload.get("origin")} <= {

@@ -78,6 +78,8 @@ Limitations (identical to :mod:`pending_elicitations`):
 * Ordinary native entries do not survive a server restart. Durable startup
   entries are restored from conversation items when a transcript arrives.
 * Sender caps refuse excess person and agent messages before recording them.
+  Admitted entries can reach 100 from people and 50 from agents, plus entries
+  held by an in-flight persist or restored after its rollback.
   Above :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries, only automatic
   and interrupted entries may be evicted; admitted messages and entries held
   by a persist keep their slots. A drain still reports at most that many
@@ -96,7 +98,7 @@ later message follows: stale entries are evicted lazily on the next
 same conversation.
 
 Forwarded shell commands can wait behind a native turn longer than the TTL.
-Their identities remain matchable under the queue cap, but their active pending
+Their identities remain matchable under the sender caps, but their active pending
 lease still expires. Failure, rejection, or cancellation retires its shell input.
 """
 
@@ -118,7 +120,7 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
-from omnigent.runtime.queue_limits import InputClass, WaitingInputs, input_class
+from omnigent.runtime.queue_limits import InputClass, WaitingInputs
 
 # Active pending work expires after ten minutes. Forwarded shell correlation
 # survives that lease under the per-conversation cap for delayed mirrors.
@@ -510,8 +512,6 @@ def record(
                 if existing.stable_id == stable_id:
                     return existing.pending_id
         origin = message_label(origin)
-        if origin:
-            sender_class = input_class({"origin": origin})
         if check_limits:
             waiting = _count_waiting_locked(conversation_id, _now())
             waiting.check_room(sender_class, created_by, busy=busy)
@@ -1093,8 +1093,9 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
     simply unheld in place, keeping its slot and order. One that is gone
     (drained without ``hold``, or evicted by the TTL meanwhile) returns to
     the FRONT, since it was the oldest when drained. Compensation never
-    evicts: a queue that refilled meanwhile may exceed the cap by the
-    restored entries until the next :func:`record` trims unheld ones.
+    evicts: restored person and agent entries keep their places, and new sends
+    wait until the queue falls below the sender caps. The next :func:`record`
+    may trim automatic or interrupted entries above the eviction ceiling.
     A reconstructed entry keeps its uncertainty so a later mirror cannot
     declare a possibly recorded message undelivered.
 
