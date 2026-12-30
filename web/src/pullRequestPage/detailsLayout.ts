@@ -80,6 +80,8 @@ export interface PullRequestDetailsState {
     labels: ReactNode;
     /** An integration's merge status, shown above the CI checks. */
     mergeReadiness: ReactNode;
+    /** The status area's ask-the-agent action, absent where the PR has none. */
+    askAgent?: ReactNode;
     /** A stacked PR's advice about landing it, shown with the merge status. */
     stackLanding: ReactNode;
     description: ReactNode;

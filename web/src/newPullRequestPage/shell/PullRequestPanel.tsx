@@ -361,6 +361,7 @@ import {
 import { useRecentHostReturn } from "@/store/hostReturns";
 import { usePullRequestListCounts } from "@/store/pullRequestListCounts";
 import { PullRequestMerge } from "./PullRequestMerge";
+import { PullRequestAskAgent } from "@/pullRequestPage/PullRequestAskAgent";
 import { PullRequestReviewers } from "./PullRequestReviewers";
 import {
   type ReviewerPingPullRequest,
@@ -4319,6 +4320,13 @@ export function PullRequestPanelDetails({
       reviewers: reviewersSection,
       labels: labelsSection,
       mergeReadiness: mergeReadinessSection,
+      askAgent: (
+        <PullRequestAskAgent
+          conversationId={conversationId}
+          pr={pr}
+          unresolvedCount={reviews.page === undefined ? undefined : unresolved.length}
+        />
+      ),
       stackLanding: landingNotice,
       description: descriptionSection,
     },
