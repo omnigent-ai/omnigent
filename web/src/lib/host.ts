@@ -239,6 +239,14 @@ export interface OmnigentHostConfig {
    */
   connectHostCommand?: string;
   /**
+   * Optional embed-only command that replaces the leading `omnigent` in the
+   * resume command for a session with no host, e.g. `"mycli omni"` gives
+   * `mycli omni claude --resume <id> --server <url>`. Separate from
+   * {@link connectHostCommand}, which is a whole command and may already have a
+   * subcommand and options. The wrapper must pass what follows on to Omnigent.
+   */
+  resumeCommandPrefix?: string;
+  /**
    * Optional URL to the host's appearance settings, linked beside the browser
    * embed's automatic theme option. Omitted standalone and hidden in Electron.
    */
@@ -392,6 +400,11 @@ export function getOmnigentPollIntervals(): OmnigentHostConfig["pollIntervals"] 
  */
 export function getOmnigentConnectHostCommand(): OmnigentHostConfig["connectHostCommand"] {
   return hostConfig.connectHostCommand;
+}
+
+/** What a suggested resume command starts with: the host-provided wrapper, else `omnigent`. */
+export function getOmnigentResumeCommandPrefix(): string {
+  return hostConfig.resumeCommandPrefix?.trim() || "omnigent";
 }
 
 /**
