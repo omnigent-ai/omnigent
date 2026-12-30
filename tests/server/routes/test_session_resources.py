@@ -12433,6 +12433,21 @@ async def _raw_file_read(
         return resp.status_code, list(resp.headers.multi_items()), raw
 
 
+def _content_etag(payload: dict[str, object]) -> str:
+    """The strong ``ETag`` a runner issues for a complete text read of *payload*."""
+    return f'"{hashlib.sha256(str(payload["content"]).encode("utf-8")).hexdigest()}"'
+
+
+class _EtagRunnerClient(_FakeRunnerClient):
+    """A runner that sends the content ETag a real runner sends with a complete read."""
+
+    def _make_response(self, method: str, url: str) -> httpx.Response:
+        resp = super()._make_response(method, url)
+        assert isinstance(self._payload, dict)
+        resp.headers["ETag"] = _content_etag(self._payload)
+        return resp
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("accept_encoding", ["gzip", "identity"])
 async def test_large_file_read_forwarded_sends_the_same_response(
@@ -12448,16 +12463,6 @@ async def test_large_file_read_forwarded_sends_the_same_response(
     :returns: None.
     """
     payload = _large_fs_text_read_payload()
-
-    class _EtagRunnerClient(_FakeRunnerClient):
-        """A runner that sends the content ETag a real runner sends with a complete read."""
-
-        def _make_response(self, method: str, url: str) -> httpx.Response:
-            resp = super()._make_response(method, url)
-            digest = hashlib.sha256(str(payload["content"]).encode("utf-8")).hexdigest()
-            resp.headers["ETag"] = f'"{digest}"'
-            return resp
-
     set_runner_router(_FakeRunnerRouter(_EtagRunnerClient(payload=payload)))  # type: ignore[arg-type]
     off_loop = await _raw_file_read(client, accept_encoding)
     monkeypatch.setattr(
@@ -12476,6 +12481,46 @@ async def test_large_file_read_forwarded_sends_the_same_response(
     assert comparable(off_loop[2]) == comparable(on_loop[2])
     assert (dict(off_loop[1]).get("content-encoding") == "gzip") == (accept_encoding == "gzip")
     assert ("x-omnigent-file-scope", "workspace") in off_loop[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forwarded", [True, False], ids=["forwarded", "parsed"])
+async def test_a_complete_file_read_forbids_proxies_from_transforming_it(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, forwarded: bool
+) -> None:
+    """A read with a strong ETag says ``no-transform``; a truncated read, without one, doesn't.
+
+    A small read leaves the server uncompressed, so a compressing proxy in front would
+    otherwise re-encode it and drop the ETag that a save's ``If-Match`` pins.
+
+    :param client: Test HTTP client.
+    :param monkeypatch: Turns forwarding off for the parsed case.
+    :param forwarded: Whether the runner's response is forwarded unparsed.
+    :returns: None.
+    """
+    if not forwarded:
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions.routes_resources._forwardable_runner_json",
+            lambda resp: None,
+        )
+    payload = _fs_text_read_payload(lines=2)
+    set_runner_router(_FakeRunnerRouter(_EtagRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    complete = await client.get(f"{_FS_BASE}/filesystem/src/main.ts")
+
+    assert complete.status_code == 200
+    assert "content-encoding" not in complete.headers
+    assert complete.headers["etag"] == _content_etag(payload)
+    assert complete.headers["cache-control"] == "no-transform"
+
+    truncated = {**payload, "truncated": True}
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=truncated)))  # type: ignore[arg-type]
+
+    partial = await client.get(f"{_FS_BASE}/filesystem/src/main.ts")
+
+    assert partial.status_code == 200
+    assert "etag" not in partial.headers
+    assert "cache-control" not in partial.headers
 
 
 def _large_fs_diff_payload() -> dict[str, object]:

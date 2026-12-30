@@ -409,6 +409,10 @@ def _forwardable_runner_json(resp: httpx.Response) -> bytes | None:
 # bytes can only be an ``encoding`` member, and a read is the only object with one.
 _BASE64_ENCODING_MEMBER = b'"encoding":"base64"'
 
+# A proxy that compresses a response must drop or weaken its strong ETag, which a
+# write's ``If-Match`` then never matches; ``no-transform`` keeps it from re-encoding.
+_FILE_READ_CACHE_CONTROL = "no-transform"
+
 
 # Runner wait for a PR label, reviewer, or merge request, above the runner's 15-second
 # budget for all of its ``gh`` calls, so a slow edit that GitHub applied is not
@@ -3640,6 +3644,7 @@ def register_resources_routes(
             payload.headers.raw.extend(response.headers.raw)
             if runner_etag is not None:
                 payload.headers["ETag"] = runner_etag
+                payload.headers["Cache-Control"] = _FILE_READ_CACHE_CONTROL
             binary = _BASE64_ENCODING_MEMBER in payload.body
         else:
             binary = payload.get("encoding") == "base64"
@@ -3648,6 +3653,7 @@ def register_resources_routes(
                 # A host-served read has no runner to issue one; the validator is
                 # the same strong hash of the content bytes the runner computes.
                 response.headers["ETag"] = etag
+                response.headers["Cache-Control"] = _FILE_READ_CACHE_CONTROL
         if binary:
             skip_gzip(request)
         return payload
