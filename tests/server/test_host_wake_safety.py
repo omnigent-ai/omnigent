@@ -7,6 +7,7 @@ import shlex
 import sys
 import threading
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -18,6 +19,8 @@ from sqlalchemy import update
 
 from omnigent.db.db_models import SqlHost, workspace_scope
 from omnigent.db.utils import get_or_create_engine, now_epoch
+from omnigent.errors import WrongReplicaError
+from omnigent.host.frames import HostHelloFrame
 from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
 from omnigent.onboarding.sandboxes.agent_sandbox_warm_pool import (
     AgentSandboxWarmPoolLauncher,
@@ -25,10 +28,13 @@ from omnigent.onboarding.sandboxes.agent_sandbox_warm_pool import (
 )
 from omnigent.onboarding.sandboxes.base import RemoteCommandResult
 from omnigent.onboarding.sandboxes.types import RepoWorkspace, SandboxCapabilities
+from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import session_stream
 from omnigent.server import feature_flags
 from omnigent.server import managed_hosts as managed
 from omnigent.server.feature_flags import Feature, FeatureFlags, serve_feature_flags
+from omnigent.server.host_registry import HostRegistry
 from omnigent.server.managed_hosts import (
     REQUESTED_HOST_ID_LABEL_KEY,
     ManagedHostLaunch,
@@ -49,7 +55,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, Host, HostStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
-from tests.server.helpers import FakeSandboxLauncher, HostStartInvocation
+from tests.server.helpers import FakeRunnerWebSocket, FakeSandboxLauncher, HostStartInvocation
 
 
 class _WakeProviderBase(FakeSandboxLauncher):
@@ -291,6 +297,89 @@ def _install_wake_sdk(monkeypatch: pytest.MonkeyPatch, api: _WakeSandboxApi) -> 
     package.__dict__.update(client=client, config=config)
     for module in (package, client, config, rest):
         monkeypatch.setitem(sys.modules, module.__name__, module)
+
+
+@pytest.mark.parametrize(
+    ("initial_host", "reconnect_host", "reconnect_runner"),
+    [(True, True, False), (False, True, False), (True, False, True), (True, False, False)],
+    ids=["host-replaced", "host-first-connect", "runner-replaced", "unchanged"],
+)
+@pytest.mark.usefixtures("resume_features")
+async def test_stale_wake_teardown_preserves_reconnections(
+    db_uri: str, initial_host: bool, reconnect_host: bool, reconnect_runner: bool
+) -> None:
+    """A host or runner reconnecting while stale-wake teardown awaits keeps its new tunnel."""
+    hosts, provider, deployment, launch = await _launch(db_uri, running=False)
+    _age_heartbeat(db_uri, launch.host_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(
+        host_id=launch.host_id, runner_id="runner_wake", workspace=launch.workspace
+    )
+    host_registry = HostRegistry()
+    tunnel_registry = TunnelRegistry()
+    host_hello = HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="wake-host")
+    runner_hello = HelloFrame(runner_version="0.1.0", frame_protocol_version=1)
+    if initial_host:
+        stale_host = host_registry.register(
+            launch.host_id, FakeRunnerWebSocket(), host_hello, owner="owner@example.com"
+        )
+        stale_host.last_frame_at = 0
+    stale_runner = tunnel_registry.register("runner_wake", FakeRunnerWebSocket(), runner_hello)
+    stale_runner.last_frame_monotonic = 0
+    state = SimpleNamespace(
+        host_store=hosts,
+        sandbox_config=deployment,
+        managed_launches=ManagedLaunchTracker(),
+        host_registry=host_registry,
+        tunnel_registry=tunnel_registry,
+    )
+    provider.status_gate = threading.Event()
+    wake = asyncio.create_task(
+        _maybe_wake_stale_resumable_managed_sandbox(
+            session_id=conv.id,
+            conv=conv,
+            app_state=state,
+            conversation_store=conversations,
+            expected_host_id=launch.host_id,
+        )
+    )
+    replacement_host = None
+    replacement_runner = None
+    pending = None
+    try:
+        assert await asyncio.to_thread(provider.status_entered.wait, 10)
+        if reconnect_host:
+            replacement_host = host_registry.register(
+                launch.host_id, FakeRunnerWebSocket(), host_hello, owner="owner@example.com"
+            )
+            hosts.upsert_on_connect(
+                host_id=launch.host_id, name=host_hello.name, user_id="owner@example.com"
+            )
+        if reconnect_runner:
+            replacement_runner = tunnel_registry.register(
+                "runner_wake", FakeRunnerWebSocket(), runner_hello
+            )
+            pending = tunnel_registry.open_request("runner_wake", "request_during_wake")
+    finally:
+        provider.status_gate.set()
+        # Without a reconnected host, recovery must still wake it and report the missing tunnel.
+        with nullcontext() if reconnect_host else pytest.raises(WrongReplicaError):
+            assert await wake is False
+
+    try:
+        assert host_registry.get(launch.host_id) is replacement_host
+        assert tunnel_registry.get("runner_wake") is replacement_runner
+        if pending is not None:
+            assert not pending.head_future.done()
+            assert replacement_runner is not None
+            assert replacement_runner.in_flight["request_during_wake"] is pending
+        assert provider.resumed == ([] if reconnect_host else [launch.sandbox_id])
+        assert provider.start_count == (1 if reconnect_host else 2)
+    finally:
+        if pending is not None:
+            tunnel_registry.close_request("runner_wake", "request_during_wake", replacement_runner)
+            pending.head_future.cancel()
+            await asyncio.gather(pending.head_future, return_exceptions=True)
 
 
 @pytest.mark.parametrize("single_flight", [False, True], ids=["legacy", "coordinated"])
