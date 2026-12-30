@@ -734,6 +734,28 @@ async def test_one_slack_channel_per_project(make: Any, concurrent: bool) -> Non
 
 
 @pytest.mark.asyncio
+async def test_team_projects_link_without_the_owner_sharing_pilot(make: Any) -> None:
+    """A verified team's new links skip its owner's sharing pilot, and settings say so."""
+    from omnigent.factory.team import FactoryTeam
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+
+    async def available() -> bool:
+        settings = await client.get(f"/v1/projects/{project}/factory")
+        return settings.json()["slack_connection_available"]
+
+    assert await available() is True
+    app.state.factory_sharing_allowed = lambda _owner_id: False
+    assert await available() is False
+    assert (await _link(client, project)).status_code == 403
+    team = FactoryTeam("team-a", "team-principal@example.test", uuid.uuid4().hex)
+    app.state.factory.factory_team = lambda _project: team
+    assert await available() is True
+    linked = await _link(client, project)
+    assert linked.status_code == 200, linked.text
+
+
+@pytest.mark.asyncio
 async def test_pilot_hook_allows_viewers_but_gates_higher_shares_and_new_links(
     make: Any, db_uri: str
 ) -> None:

@@ -31,7 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
-from omnigent.entities import Agent, ScheduledTask
+from omnigent.entities import Agent, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.reply_settings import (
     TEAM_POSTS_AS_BOT,
@@ -225,6 +225,24 @@ def _link_page(
         ],
         page.next_cursor,
     )
+
+
+def require_new_link_allowed(state: Any, project: Project, *, actor: str | None) -> None:
+    """A verified team's new links need no sharing pilot; any other needs its owner's.
+
+    :raises OmnigentError: ``FORBIDDEN`` when the owner is not in the pilot.
+    """
+    if factory_team(state.factory, project) is None:
+        require_factory_sharing_allowed(state, project.user_id, actor=actor)
+
+
+def new_link_allowed(state: Any, project: Project) -> bool:
+    """Whether :func:`require_new_link_allowed` lets a new link on *project* through."""
+    try:
+        require_new_link_allowed(state, project, actor=None)
+    except OmnigentError:
+        return False
+    return True
 
 
 def _link_for(
@@ -819,10 +837,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if existing is None:
             # Only a new link is refused; a retry for a channel already linked returns it.
             await asyncio.to_thread(
-                require_factory_sharing_allowed,
-                request.app.state,
-                caller.project.user_id,
-                actor=caller.user_id,
+                require_new_link_allowed, request.app.state, caller.project, actor=caller.user_id
             )
         placement = None
         placement_error = None

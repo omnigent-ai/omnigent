@@ -127,6 +127,7 @@ async def check_private_manager_host(
 ) -> ManagerPlacement | None:
     """Keep a valid pin or place a manager beside its Lead, using point reads only."""
     from omnigent.db.account_authority import account_generation
+    from omnigent.factory.team import factory_team
     from omnigent.server.routes._host_launch import _deployment_is_sharded
     from omnigent.server.scheduled import fire as _fire
     from omnigent.stores.host_store import host_is_live
@@ -139,6 +140,8 @@ async def check_private_manager_host(
         owner
     ):
         raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
+    # A team project's verified team host may place the manager as well as the owner's own.
+    team = await asyncio.to_thread(factory_team, factory, project)
     lead = await asyncio.to_thread(factory.live_router_session, project)
     lead_host = (
         await asyncio.to_thread(deps.host_store.get_host, lead.host_id)
@@ -165,9 +168,9 @@ async def check_private_manager_host(
     try:
         generation = account_generation(owner) if owner is not None else None
         if lead is not None and host_id == lead.host_id:
-            host = _fire._require_pinned_host(lead_host, owner, generation, host_id)
+            host = _fire._require_pinned_host(lead_host, owner, generation, host_id, team=team)
         else:
-            host = await _fire._authorize_pinned_host(deps, owner, generation, host_id)
+            host = await _fire._authorize_pinned_host(deps, owner, generation, host_id, team=team)
     except _fire._CannotLaunchScheduledFire as error:
         if not from_lead and error.error_code in {
             "host_not_found",
