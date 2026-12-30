@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import spaces as spaces_routes
 from omnigent.server.app import create_app
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_OWNER,
     LEVEL_READ,
@@ -43,7 +45,17 @@ from omnigent.stores.space_store.local import LocalSpaceStore
 from omnigent.telemetry.anon import anon_user_id
 from omnigent.telemetry.installation_id import get_installation_id
 from omnigent.util.uuid import normalize_uuid
+from tests._helpers.home_space import (
+    as_user,
+    files_by_content,
+    home_project,
+    home_space_app,
+    share_project,
+    share_session,
+)
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import is_write_statement, recorded_statements
+from tests.server.helpers import create_test_session
 from tests.spaces.grant_store import SpaceGrantStore
 
 pytestmark = pytest.mark.asyncio
@@ -689,6 +701,33 @@ async def test_an_agent_writes_only_from_a_private_session(
     assert (await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))).status_code == 200
 
 
+async def test_an_agent_reads_no_spaces_once_its_session_is_shared_for_comment(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    created = await client.post("/v1/spaces", json={"name": "From agent"}, headers=agent)
+    assert created.status_code == 201, created.text
+    space_id = created.json()["id"]
+
+    # Bob's comments reach Alice's agent, so a Comment grant closes her spaces to it.
+    stores.permissions.grant(BOB, session.id, LEVEL_COMMENT)
+    for method, path in (
+        ("POST", "/v1/spaces"),
+        ("GET", "/v1/spaces"),
+        ("GET", f"/v1/spaces/{space_id}"),
+    ):
+        refused = await client.request(
+            method, path, json={"name": "Again"} if method == "POST" else None, headers=agent
+        )
+        assert refused.status_code == 403, (method, path, refused.text)
+        assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
+    assert (await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))).status_code == 200
+
+
 async def test_deleting_a_space_deletes_who_it_was_shared_with(
     client: httpx.AsyncClient, stores: SimpleNamespace
 ) -> None:
@@ -937,6 +976,194 @@ async def test_a_space_is_shown_only_beside_a_session_its_viewer_can_read(
     stores.permissions.grant(BOB, private, LEVEL_EDIT)
     current = await client.get(f"{base}/session", headers=_as(ALICE))
     assert current.json()["session_id"] is None
+
+
+async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    app = home_space_app(db_uri, tmp_path)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=as_user(ALICE)
+    ) as client:
+        ids = await home_project(client, app, db_uri)
+        base = f"/v1/spaces/{ids['space']}"
+        before = files_by_content(tmp_path / "spaces")
+        with recorded_statements(db_uri) as statements:
+            lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json() == {
+            "session_id": None,
+            "version": None,
+            "home_session_id": ids["lead"],
+        }
+        # A lookup changes nothing: no write statement, and no stored byte. Its reads are the
+        # request's viewer/account reads (2), the resolver's six (see test_home_router.py), and
+        # the router's eligibility check (2), which reuses the loaded conversation and project
+        # and reads its grants on a bounded scan.
+        reads = [s for s in statements if not s.startswith("PRAGMA")]
+        assert [s for s in statements if is_write_statement(s)] == []
+        assert len(reads) == 10, len(reads)
+        # Every label read is restricted to the keys the lookup needs, never a whole-session scan.
+        label_reads = [s for s in reads if "conversation_labels" in s]
+        assert label_reads and all('"key" IN (' in s for s in label_reads), label_reads
+        assert files_by_content(tmp_path / "spaces") == before
+        plain = (await client.get(f"{base}/session")).json()
+        assert plain == {"session_id": None, "version": None}
+
+        # A distinct registration in this project reuses the resolver's project-policy check.
+        other = (await create_test_session(client))["id"]
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(other, ids["project"])
+        registered = await client.put(f"{base}/session", json={"session_id": other})
+        assert registered.status_code == 200, registered.text
+        before = files_by_content(tmp_path / "spaces")
+        with recorded_statements(db_uri) as statements:
+            lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["session_id"] == other
+        assert lookup.json()["home_session_id"] == ids["lead"]
+        reads = [s for s in statements if not s.startswith("PRAGMA")]
+        assert not [s for s in statements if is_write_statement(s)]
+        for table in ("projects", "project_shares", "project_identities"):
+            assert len([s for s in reads if re.search(rf"\bFROM\s+{table}\b", s)]) == 1
+        assert len(reads) == 17, len(reads)
+        assert files_by_content(tmp_path / "spaces") == before
+        # Reusing the project check never bypasses the session's own editor grants.
+        share_session(db_uri, other, BOB, LEVEL_EDIT)
+        lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["session_id"] is None
+        assert lookup.json()["home_session_id"] == ids["lead"]
+
+        # A registration in another project still gets its own project policy check.
+        different = await home_project(client, app, db_uri, name="Other board")
+        registered = await client.put(f"{base}/session", json={"session_id": different["lead"]})
+        assert registered.status_code == 200, registered.text
+        share_project(db_uri, different["project"], BOB, LEVEL_EDIT)
+        lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["session_id"] is None
+        assert lookup.json()["home_session_id"] == ids["lead"]
+
+        # Sharing the project invalidates an ordinary session's earlier private registration.
+        non_router = (await create_test_session(client))["id"]
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(non_router, ids["project"])
+        registered = await client.put(f"{base}/session", json={"session_id": non_router})
+        assert registered.status_code == 200, registered.text
+        share_project(db_uri, ids["project"], BOB, LEVEL_EDIT)
+        lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["home_session_id"] == ids["lead"]
+        refused = await client.put(f"{base}/session", json={"session_id": non_router})
+        assert refused.status_code == 403, refused.text
+
+        revision = await client.post(
+            f"{base}/revisions",
+            json={"html": "<main>Home</main>", "sdk_version": 1, "actions": [_ACTION]},
+        )
+        assert revision.status_code == 201, revision.text
+        publication = await client.post(
+            f"{base}/publish", json={"revision_id": revision.json()["id"], "if_version": None}
+        )
+        assert publication.status_code == 200, publication.text
+        action_body = {
+            "action": "run_card",
+            "params": {"cardId": "first"},
+            "operation_id": "home-action",
+        }
+        action = await client.post(f"{base}/actions", json=action_body)
+        assert action.status_code == 201, action.text
+        # The old registration remains stored, so delivery must recheck the exact target session.
+        refused = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": non_router}
+        )
+        assert refused.status_code == 403, refused.text
+        replay = await client.post(f"{base}/actions", json=action_body)
+        assert replay.status_code == 201, replay.text
+        assert replay.json()["delivered"] is False
+
+        # Read access to another owner's project session cannot borrow the router's authority.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=as_user(BOB)
+        ) as bob_client:
+            read_only = (await create_test_session(bob_client))["id"]
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(read_only, ids["project"])
+        share_session(db_uri, read_only, ALICE, LEVEL_READ)
+        refused = await client.put(f"{base}/session", json={"session_id": read_only})
+        assert refused.status_code == 403, refused.text
+
+        # The browser's shared-Home lifecycle uses the same session_id-only write.
+        registered = await client.put(
+            f"{base}/session", json={"session_id": ids["lead"]}, headers=as_user(ALICE)
+        )
+        assert registered.status_code == 200, registered.text
+        assert (await client.get(f"{base}/session")).json()["session_id"] == ids["lead"]
+
+        # The Home authorization belongs to this Space, never another Space owned by Alice.
+        unrelated = await client.put(
+            f"/v1/spaces/{different['space']}/session", json={"session_id": ids["lead"]}
+        )
+        assert unrelated.status_code == 403, unrelated.text
+        delivery = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": ids["lead"]}
+        )
+        assert delivery.status_code == 200, delivery.text
+        replay = await client.post(f"{base}/actions", json=action_body)
+        assert replay.status_code == 201, replay.text
+        assert replay.json()["delivered"] is True
+
+        # Changing the linked Home invalidates this Space's existing registration.
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+        settings = SqlAlchemyFactorySettingsStore(db_uri)
+        settings.update(
+            ids["project"], actor_user_id=ALICE, changes={"home_space_id": different["space"]}
+        )
+        assert (await client.get(f"{base}/session")).json()["session_id"] is None
+        refused = await client.put(f"{base}/session", json={"session_id": ids["lead"]})
+        assert refused.status_code == 403, refused.text
+        settings.update(
+            ids["project"], actor_user_id=ALICE, changes={"home_space_id": ids["space"]}
+        )
+
+        # Caps and a stale binding also invalidate an existing browser registration.
+        from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+        from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+        conversations = SqlAlchemyConversationStore(db_uri)
+        conversations.set_labels(ids["lead"], {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+        with recorded_statements(db_uri) as statements:
+            capped_lookup = await client.get(f"{base}/session")
+        assert capped_lookup.status_code == 200, capped_lookup.text
+        assert capped_lookup.json()["session_id"] is None
+        for table in ("conversations", "projects"):
+            object_reads = [sql for sql in statements if re.search(rf"\bFROM\s+{table}\b", sql)]
+            assert len(object_reads) == 1, (table, object_reads)
+        assert not [sql for sql in statements if is_write_statement(sql)]
+        refused = await client.put(f"{base}/session", json={"session_id": ids["lead"]})
+        assert refused.status_code == 403, refused.text
+        conversations.delete_label(ids["lead"], TURN_LEVEL_CAP_LABEL)
+        assert app.state.factory.identities.set_active_session(
+            ids["project"], LEAD_IDENTITY_UUID, None
+        )
+        assert (await client.get(f"{base}/session")).json()["session_id"] is None
+        refused = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": ids["lead"]}
+        )
+        assert refused.status_code == 403, refused.text
+        assert app.state.factory.identities.set_active_session(
+            ids["project"], LEAD_IDENTITY_UUID, ids["lead"]
+        )
+
+        # Once the router session is shared with an editor, it is no longer eligible: the lookup
+        # routes nowhere, and the viewer's registration of it stops taking actions.
+        share_session(db_uri, ids["lead"], BOB, LEVEL_EDIT)
+        refused = (await client.get(f"{base}/session?project_id={ids['project']}")).json()
+        assert refused["home_session_id"] is None
+        assert (await client.get(f"{base}/session")).json()["session_id"] is None
+        refused_delivery = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": ids["lead"]}
+        )
+        assert refused_delivery.status_code == 403, refused_delivery.text
 
 
 async def test_viewers_read_only_the_published_revision(client: httpx.AsyncClient) -> None:
@@ -2169,6 +2396,325 @@ async def test_a_blank_space_is_told_apart_from_a_drafted_one(
         assert created.status_code == 201, created.text
 
     assert [event.source for event in events] == ["blank", "blank", "draft"]
+
+
+@pytest.fixture()
+def space_counters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Any:
+    """Capture real OTel SDK counter points emitted by Space routes."""
+    from tests._helpers.otlp import capture_otel_counters
+
+    with capture_otel_counters(monkeypatch) as read:
+        yield read
+
+
+async def test_space_create_sources_are_audited_and_counted(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    audit: _AuditRows,
+    space_counters: Any,
+) -> None:
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    runner = token_bound_runner_id(_TOKEN)
+    # 1. Viewer paths: custom prompt, built-in template, blank template, unknown template,
+    #    session rail, omitted legacy API, and spoofed server-only source.
+    for body in (
+        {"name": "Custom", "description": "Track incidents", "source": "new_dialog_custom"},
+        {
+            "name": "Where was I?",
+            "source": "new_dialog_builtin_template",
+            "builtin_template": "where-was-i",
+        },
+        {
+            "name": "Untitled space",
+            "source": "new_dialog_builtin_template",
+            "builtin_template": "blank",
+        },
+        {
+            "name": "Future",
+            "source": "new_dialog_builtin_template",
+            "builtin_template": "future-template-SECRET",
+        },
+        {"name": "Rail", "source": "session_rail"},
+        {"name": "Legacy"},
+        {"name": "Spoofed", "source": "factory_lead", "as_template": True},
+    ):
+        response = await client.post("/v1/spaces", json=body, headers=_as(ALICE))
+        assert response.status_code == 201, response.text
+
+    # 2. Agent paths: regular session (even if client tries to spoof source), Factory Lead,
+    #    subagent under Lead, and side chat on Lead.
+    project_id = "1" * 32
+    normal = stores.conversations.create_conversation(runner_id=runner)
+    lead = stores.conversations.create_conversation(
+        runner_id=runner,
+        project_id=project_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+    )
+    subagent = stores.conversations.create_conversation(
+        runner_id=runner,
+        project_id=project_id,
+        parent_conversation_id=lead.id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+    )
+    side_chat = stores.conversations.create_conversation(
+        runner_id=runner,
+        project_id=project_id,
+        labels={
+            PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID,
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: lead.id,
+        },
+    )
+    for conv in (normal, lead, side_chat):
+        stores.permissions.grant(ALICE, conv.id, LEVEL_OWNER)
+
+    for conv, body in (
+        (normal, {"name": "From chat", "source": "new_dialog_custom"}),
+        (lead, {"name": "From lead"}),
+        (subagent, {"name": "From subagent"}),
+        (side_chat, {"name": "From side chat"}),
+    ):
+        headers = _as(
+            ALICE, **{ORCHESTRATION_SOURCE_HEADER: conv.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+        )
+        response = await client.post("/v1/spaces", json=body, headers=headers)
+        assert response.status_code == 201, response.text
+
+    # 3. Shared template /use and copy routes.
+    tpl = await client.post(
+        "/v1/spaces", json={"name": "Shared Tpl", "as_template": True}, headers=_as(ALICE)
+    )
+    assert tpl.status_code == 201, tpl.text
+    tpl_id = tpl.json()["id"]
+    rev = await client.post(
+        f"/v1/spaces/{tpl_id}/revisions",
+        json={"html": "<main>Tpl</main>", "sdk_version": 1, "capabilities": []},
+        headers=_as(ALICE),
+    )
+    assert rev.status_code == 201, rev.text
+    pub = await client.post(
+        f"/v1/spaces/{tpl_id}/publish",
+        json={"revision_id": rev.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert pub.status_code == 200, pub.text
+    template_id = pub.json()["template_id"]
+    used = await client.post(
+        f"/v1/spaces/templates/{template_id}/use", json={"name": "From tpl"}, headers=_as(ALICE)
+    )
+    assert used.status_code == 201, used.text
+    copied = await client.post(
+        f"/v1/spaces/{used.json()['id']}/copy", json={"name": "Copied"}, headers=_as(ALICE)
+    )
+    assert copied.status_code == 201, copied.text
+
+    rows = await audit.settled("copy_space")
+    create_ends = _ends(rows, "create_space")
+    assert [
+        (
+            row["attributes"]["space_caller"],
+            row["attributes"]["space_create_source"],
+            row["attributes"].get("space_builtin_template"),
+            row["attributes"]["space_as_template"],
+        )
+        for row in create_ends
+    ] == [
+        ("viewer", "new_dialog_custom", None, "false"),
+        ("viewer", "new_dialog_builtin_template", "where-was-i", "false"),
+        ("viewer", "new_dialog_builtin_template", "blank", "false"),
+        ("viewer", "new_dialog_builtin_template", "other", "false"),
+        ("viewer", "session_rail", None, "false"),
+        ("viewer", "viewer_api", None, "false"),
+        ("viewer", "viewer_api", None, "true"),
+        ("agent", "session_agent", None, "false"),
+        ("agent", "factory_lead", None, "false"),
+        ("agent", "session_agent", None, "false"),
+        ("agent", "session_agent", None, "false"),
+        ("viewer", "viewer_api", None, "true"),
+    ]
+    [use_end] = _ends(rows, "use_space_template")
+    assert use_end["attributes"]["space_create_source"] == "shared_template"
+    [copy_end] = _ends(rows, "copy_space")
+    assert copy_end["attributes"]["space_create_source"] == "copy"
+
+    created_counts = space_counters("omnigent.spaces.created")
+    assert (
+        created_counts[
+            (("as_template", "false"), ("caller", "viewer"), ("source", "new_dialog_custom"))
+        ]
+        == 1
+    )
+    assert (
+        created_counts[
+            (
+                ("as_template", "false"),
+                ("builtin_template", "where-was-i"),
+                ("caller", "viewer"),
+                ("source", "new_dialog_builtin_template"),
+            )
+        ]
+        == 1
+    )
+    assert (
+        created_counts[
+            (
+                ("as_template", "false"),
+                ("builtin_template", "other"),
+                ("caller", "viewer"),
+                ("source", "new_dialog_builtin_template"),
+            )
+        ]
+        == 1
+    )
+    assert (
+        created_counts[(("as_template", "false"), ("caller", "agent"), ("source", "factory_lead"))]
+        == 1
+    )
+    assert (
+        created_counts[
+            (("as_template", "false"), ("caller", "agent"), ("source", "session_agent"))
+        ]
+        == 3
+    )
+    assert (
+        created_counts[
+            (("as_template", "false"), ("caller", "viewer"), ("source", "shared_template"))
+        ]
+        == 1
+    )
+    assert (
+        created_counts[(("as_template", "false"), ("caller", "viewer"), ("source", "copy"))] == 1
+    )
+
+
+async def test_session_space_link_and_unlink_audit_and_count_transitions_only(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    audit: _AuditRows,
+    space_counters: Any,
+) -> None:
+    runner = token_bound_runner_id(_TOKEN)
+    session = stores.conversations.create_conversation(runner_id=runner)
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    space = (await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))).json()
+    url = f"/v1/spaces/{space['id']}/sessions/{session.id}"
+
+    # No-op unlink before any link.
+    assert (await client.put(url, json={"linked": False}, headers=_as(ALICE))).status_code == 200
+    # Real link by viewer.
+    assert (await client.put(url, json={"linked": True}, headers=_as(ALICE))).status_code == 200
+    # Repeated link is a no-op.
+    assert (await client.put(url, json={"linked": True}, headers=_as(ALICE))).status_code == 200
+    # Real unlink by viewer.
+    assert (await client.put(url, json={"linked": False}, headers=_as(ALICE))).status_code == 200
+    # Repeated unlink is a no-op.
+    assert (await client.put(url, json={"linked": False}, headers=_as(ALICE))).status_code == 200
+    # Real link by agent.
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    assert (await client.put(url, json={"linked": True}, headers=agent)).status_code == 200
+
+    rows = await audit.settled("link_session", ends=6)
+    link_ends = _ends(rows, "link_session")
+    assert [
+        (
+            row["attributes"]["space_caller"],
+            row["attributes"]["space_link_target"],
+            row["attributes"]["space_link_action"],
+            row["attributes"]["space_link_changed"],
+        )
+        for row in link_ends
+    ] == [
+        ("viewer", "session", "unlink", "false"),
+        ("viewer", "session", "link", "true"),
+        ("viewer", "session", "link", "false"),
+        ("viewer", "session", "unlink", "true"),
+        ("viewer", "session", "unlink", "false"),
+        ("agent", "session", "link", "true"),
+    ]
+    assert space_counters("omnigent.spaces.link.changes") == {
+        (("action", "link"), ("caller", "viewer"), ("target", "session")): 1,
+        (("action", "unlink"), ("caller", "viewer"), ("target", "session")): 1,
+        (("action", "link"), ("caller", "agent"), ("target", "session")): 1,
+    }
+
+
+async def test_no_auth_create_attribution_reads_only_the_three_classifier_labels(
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    audit: _AuditRows,
+    space_counters: Any,
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    lead = stores.conversations.create_conversation(
+        project_id="2" * 32,
+        labels={
+            PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID,
+            "unrelated.one": "noise-1",
+            "unrelated.two": "noise-2",
+        },
+    )
+    app = _app(
+        stores,
+        tmp_path,
+        auth=UnifiedAuthProvider(source="header", local_single_user=True),
+    )
+    engine = get_or_create_engine(stores.db_uri)
+    label_queries: list[tuple[str, Any]] = []
+
+    def record_label_sql(
+        _conn: Any, _cursor: Any, statement: str, parameters: Any, *_rest: Any
+    ) -> None:
+        if "FROM conversation_labels" in statement:
+            label_queries.append((statement, parameters))
+
+    sa.event.listen(engine, "before_cursor_execute", record_label_sql)
+    try:
+        async for local_client in _client(app):
+            response = await local_client.post(
+                "/v1/spaces",
+                json={"name": "Local lead space"},
+                headers={ORCHESTRATION_SOURCE_HEADER: lead.id},
+            )
+            assert response.status_code == 201, response.text
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_label_sql)
+
+    [row] = _ends(await audit.settled("create_space"), "create_space")
+    assert row["attributes"]["space_caller"] == "agent"
+    assert row["attributes"]["space_create_source"] == "factory_lead"
+    assert space_counters("omnigent.spaces.created") == {
+        (("as_template", "false"), ("caller", "agent"), ("source", "factory_lead")): 1,
+    }
+    expected_keys = {
+        PROJECT_IDENTITY_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    }
+    assert len(label_queries) == 1
+    statement, params = label_queries[0]
+    assert re.search(r'conversation_labels\.[`"]?key[`"]?\s+IN\s*\(', statement), statement
+    bound_values = set(params.values() if isinstance(params, dict) else params)
+    assert expected_keys <= bound_values
+    assert "unrelated.one" not in bound_values and "unrelated.two" not in bound_values
 
 
 def test_an_emitter_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:

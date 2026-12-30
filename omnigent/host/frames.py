@@ -85,6 +85,8 @@ CAP_CODEX_SIDE_CHAT_RESUME = "codex_side_chat_resume"
 CAP_CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
 # The host answers ``host.mcp_servers`` with its user-level MCP inventory:
 CAP_MCP_INVENTORY = "mcp_inventory"
+# Exact session and generation teardown evidence, retained after process exit.
+CAP_SESSION_STOP_STATUS = "session_stop_status"
 CAP_HARNESS_STARTUP = "harness_startup"
 CAP_PLUGINS = "plugins"
 CAP_SKILL_CONTENT = "skill_content"
@@ -129,6 +131,10 @@ CAP_CHROME_PROFILE_SETUP_CONFIG = "chrome_profile_setup_config"
 # The host copies the owner's cookies for chosen sites from their everyday
 # Google Chrome into its running host-owned Chrome (``host.chrome_copy_sign_ins``):
 CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
+# The copy also takes ``all_sites``: every site in the owner's everyday Chrome.
+CAP_CHROME_COPY_ALL_SIGN_INS = "chrome_copy_all_sign_ins"
+# A copy result names at most this many sites per list; one of every site gives totals too.
+MAX_REPORTED_COPY_SITES = 50
 # The host turns its host-owned Chrome on or off without a restart and saves it as
 # ``host.chrome_browser`` (``host.chrome_browser_config``):
 CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
@@ -151,6 +157,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_MCP_REGISTRY,
     CAP_TCP_EGRESS,
     CAP_MCP_INVENTORY,
+    CAP_SESSION_STOP_STATUS,
     CAP_HARNESS_STARTUP,
     CAP_REFRESH_HARNESSES,
     CAP_WORKTREE_CREATE_BUDGET,
@@ -170,7 +177,7 @@ HOST_CAPABILITIES: list[str] = [
 ]
 # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
 if sys.platform == "darwin":
-    HOST_CAPABILITIES.append(CAP_CHROME_COPY_SIGN_INS)
+    HOST_CAPABILITIES.extend([CAP_CHROME_COPY_SIGN_INS, CAP_CHROME_COPY_ALL_SIGN_INS])
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
     HOST_CAPABILITIES.append(CAP_WORKSPACE_API)
@@ -291,6 +298,8 @@ class HostFrameKind(str, Enum):
     STOP_RUNNER = "host.stop_runner"
     STOP_RUNNER_RESULT = "host.stop_runner_result"
     RUNNER_EXITED = "host.runner_exited"
+    SESSION_STOP_STATUS = "host.session_stop_status"
+    SESSION_STOP_STATUS_RESULT = "host.session_stop_status_result"
     RUNNER_STATUS = "host.runner_status"
     RUNNER_STATUS_RESULT = "host.runner_status_result"
     STAT = "host.stat"
@@ -532,6 +541,8 @@ class HostLaunchRunnerFrame:
         falls back to stopping every runner launched for ``session_id``; an
         empty tuple stops none, e.g. after /clear moved the old runner to
         another session.
+    :param stop_evidence: Hold persistent runner exit evidence for this launch.
+        Absent or false preserves startup without a lifetime lock.
     :param session_env_handoff_id: Opaque ID of the launching CLI's local
         forwarded-environment handoff, e.g. ``"3qA0x_7Kp2..."``. ``None`` when
         no CLI handed values to this launch, as for a server-driven restart.
@@ -548,6 +559,7 @@ class HostLaunchRunnerFrame:
     mcp_disabled_servers_active_harnesses: list[str] | None = None
     session_env_handoff_id: str | None = None
     recovery: bool = False
+    stop_evidence: bool = False
 
 
 @dataclass
@@ -591,10 +603,12 @@ class HostStopRunnerFrame:
         e.g. ``"req_def456"``.
     :param runner_id: Runner to stop, e.g.
         ``"runner_token_abc123..."``.
+    :param stop_evidence: Include exact-generation exit confirmation for cleanup.
     """
 
     request_id: str
     runner_id: str
+    stop_evidence: bool = False
 
 
 @dataclass
@@ -606,11 +620,15 @@ class HostStopRunnerResultFrame:
     :param status: ``"stopped"`` or ``"failed"``.
     :param error: Error message when ``status`` is ``"failed"``.
         ``None`` on success.
+    :param exit_confirmed: The runner process for this launch generation has exited;
+        omitted for legacy stop callers. This covers only this runner process. Harnesses
+        and their tool children may still be running; the host doesn't observe their exit.
     """
 
     request_id: str
     status: str
     error: str | None = None
+    exit_confirmed: bool | None = None
 
 
 @dataclass
@@ -682,6 +700,30 @@ class HostRunnerStatusResultFrame:
     """
 
     request_id: str
+    status: str
+
+
+@dataclass
+class HostSessionStopStatusFrame:
+    """Server → host: ask for teardown evidence for one session generation."""
+
+    request_id: str
+    session_id: str
+    runner_id: str
+
+
+@dataclass
+class HostSessionStopStatusResultFrame:
+    """Host → server: stopped, teardown_in_progress, running, or unknown.
+
+    "stopped" means the runner process for this launch generation has exited. "stopped" covers
+    only this runner process. Harnesses and their tool children may still be running; the host
+    doesn't observe their exit.
+    """
+
+    request_id: str
+    session_id: str
+    runner_id: str
     status: str
 
 
@@ -1436,6 +1478,9 @@ class HostWorkspaceCallFrame:
         call, or ``None`` from an older server, which counts as on.
     :param github_etag_reads: The server's ``github_etag_reads`` flag on a pull request call,
         or ``None`` from an older server, which counts as off.
+    :param working_copy_snapshot: The server's ``working_copy_snapshot`` flag on a call that
+        reads snapshots; ``True`` turns them on for the call, anything else leaves the
+        host's own flag.
     """
 
     request_id: str
@@ -1447,6 +1492,7 @@ class HostWorkspaceCallFrame:
     account_rights: bool = False
     github_read_budget: bool | None = None
     github_etag_reads: bool | None = None
+    working_copy_snapshot: bool | None = None
 
 
 @dataclass
@@ -1951,7 +1997,7 @@ class HostChromeProfileSetupCompletedFrame:
     """Host → server, unsolicited: how a setup ended.
 
     :param reason: A fixed failure code when *success* is false, e.g.
-        ``"abandoned"`` or ``"window_closed"``; never a page URL.
+        ``"window_closed"`` or ``"cancelled"``; never a page URL.
     :param message: The user-facing text for *reason*.
     """
 
@@ -2081,12 +2127,15 @@ class HostChromeCopySignInsFrame:
         domains) or why it can't run; nothing is read beyond Chrome's ``Local State``.
     :param domains: Bare domains to copy, e.g. ``["example.com"]``; the host's
         setting's ``copy_sign_in_domains`` when ``None``.
+    :param all_sites: Copy every site the everyday Chrome has; ``domains`` is then
+        ignored. Sent only to a host with :data:`CAP_CHROME_COPY_ALL_SIGN_INS`.
     """
 
     request_id: str
     session_id: str
     preview: bool = False
     domains: list[str] | None = None
+    all_sites: bool = False
 
 
 @dataclass
@@ -2103,6 +2152,9 @@ class HostChromeCopySignInsResultFrame:
     :param domains_rejected: Listed domains with a cookie the host's Chrome didn't keep.
     :param skipped: Cookies that couldn't be decrypted.
     :param source_profile: The everyday Chrome profile's name, as Chrome shows it.
+    :param sites_total: For a copy of every site, how many sites it had; each list
+        names at most :data:`MAX_REPORTED_COPY_SITES`.
+    :param sites_copied_total: For a copy of every site, how many have a cookie kept.
     """
 
     request_id: str
@@ -2116,6 +2168,8 @@ class HostChromeCopySignInsResultFrame:
     domains_rejected: list[str] = field(default_factory=list)
     skipped: int = 0
     source_profile: str | None = None
+    sites_total: int | None = None
+    sites_copied_total: int | None = None
 
 
 HostFrame = (
@@ -2129,6 +2183,8 @@ HostFrame = (
     | HostStopRunnerFrame
     | HostStopRunnerResultFrame
     | HostRunnerExitedFrame
+    | HostSessionStopStatusFrame
+    | HostSessionStopStatusResultFrame
     | HostRunnerStatusFrame
     | HostRunnerStatusResultFrame
     | HostStatFrame
@@ -2359,6 +2415,8 @@ def encode_host_frame(frame: HostFrame) -> str:
             )
         if frame.scheduled_run is not None:
             payload["scheduled_run"] = frame.scheduled_run.model_dump()
+        if frame.stop_evidence:
+            payload["stop_evidence"] = True
         if frame.recovery:
             payload["recovery"] = True
         if frame.superseded_runner_ids is not None:
@@ -2377,22 +2435,24 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostStopRunnerFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.STOP_RUNNER.value,
-                "request_id": frame.request_id,
-                "runner_id": frame.runner_id,
-            }
-        )
+        payload = {
+            "kind": HostFrameKind.STOP_RUNNER.value,
+            "request_id": frame.request_id,
+            "runner_id": frame.runner_id,
+        }
+        if frame.stop_evidence:
+            payload["stop_evidence"] = True
+        return _encode_payload(payload)
     if isinstance(frame, HostStopRunnerResultFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.STOP_RUNNER_RESULT.value,
-                "request_id": frame.request_id,
-                "status": frame.status,
-                "error": frame.error,
-            }
-        )
+        payload = {
+            "kind": HostFrameKind.STOP_RUNNER_RESULT.value,
+            "request_id": frame.request_id,
+            "status": frame.status,
+            "error": frame.error,
+        }
+        if frame.exit_confirmed is not None:
+            payload["exit_confirmed"] = frame.exit_confirmed
+        return _encode_payload(payload)
     if isinstance(frame, HostRunnerExitedFrame):
         return _encode_payload(
             {
@@ -2418,6 +2478,20 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
             }
         )
+    if isinstance(frame, HostSessionStopStatusFrame | HostSessionStopStatusResultFrame):
+        stop_status_payload: _JsonObject = {
+            "kind": (
+                HostFrameKind.SESSION_STOP_STATUS_RESULT.value
+                if isinstance(frame, HostSessionStopStatusResultFrame)
+                else HostFrameKind.SESSION_STOP_STATUS.value
+            ),
+            "request_id": frame.request_id,
+            "session_id": frame.session_id,
+            "runner_id": frame.runner_id,
+        }
+        if isinstance(frame, HostSessionStopStatusResultFrame):
+            stop_status_payload["status"] = frame.status
+        return _encode_payload(stop_status_payload)
     if isinstance(frame, HostStatFrame):
         return _encode_payload(
             {
@@ -2790,6 +2864,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **(
                     {"github_etag_reads": frame.github_etag_reads}
                     if frame.github_etag_reads is not None
+                    else {}
+                ),
+                **(
+                    {"working_copy_snapshot": frame.working_copy_snapshot}
+                    if frame.working_copy_snapshot is not None
                     else {}
                 ),
             }
@@ -3210,6 +3289,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "session_id": frame.session_id,
                 "preview": frame.preview,
                 "domains": frame.domains,
+                # Absent when off, so the frame stays as an older host knows it.
+                **({"all_sites": True} if frame.all_sites else {}),
             }
         )
     if isinstance(frame, HostChromeCopySignInsResultFrame):
@@ -3227,6 +3308,15 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "domains_rejected": frame.domains_rejected,
                 "skipped": frame.skipped,
                 "source_profile": frame.source_profile,
+                # Only a copy of every site has totals; absent, the frame is as before.
+                **(
+                    {
+                        "sites_total": frame.sites_total,
+                        "sites_copied_total": frame.sites_copied_total,
+                    }
+                    if frame.sites_total is not None
+                    else {}
+                ),
             }
         )
     raise TypeError(f"unknown host frame type: {type(frame).__name__}")
@@ -3513,6 +3603,19 @@ def _decode_known_host_frame(
             return _decode_stop_runner_result(msg)
         case HostFrameKind.RUNNER_EXITED:
             return _decode_runner_exited(msg)
+        case HostFrameKind.SESSION_STOP_STATUS:
+            return HostSessionStopStatusFrame(
+                request_id=_required_str(msg, "request_id"),
+                session_id=_required_str(msg, "session_id"),
+                runner_id=_required_str(msg, "runner_id"),
+            )
+        case HostFrameKind.SESSION_STOP_STATUS_RESULT:
+            return HostSessionStopStatusResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                session_id=_required_str(msg, "session_id"),
+                runner_id=_required_str(msg, "runner_id"),
+                status=_required_str(msg, "status"),
+            )
         case HostFrameKind.RUNNER_STATUS:
             return _decode_runner_status(msg)
         case HostFrameKind.RUNNER_STATUS_RESULT:
@@ -3645,6 +3748,11 @@ def _decode_known_host_frame(
                 github_etag_reads=(
                     _optional_bool(msg, "github_etag_reads")
                     if msg.get("github_etag_reads") is not None
+                    else None
+                ),
+                working_copy_snapshot=(
+                    _optional_bool(msg, "working_copy_snapshot")
+                    if msg.get("working_copy_snapshot") is not None
                     else None
                 ),
             )
@@ -3870,6 +3978,7 @@ def _decode_known_host_frame(
                 domains=(
                     None if msg.get("domains") is None else _optional_str_list(msg, "domains")
                 ),
+                all_sites=_optional_bool(msg, "all_sites"),
             )
         case HostFrameKind.CHROME_COPY_SIGN_INS_RESULT:
             copied = _optional_nullable_int(msg, "copied")
@@ -3880,12 +3989,14 @@ def _decode_known_host_frame(
                 error=_optional_nullable_str(msg, "error"),
                 reason=_optional_nullable_str(msg, "reason"),
                 copied=copied if copied is not None else 0,
-                domains=_optional_str_list(msg, "domains"),
-                domains_copied=_optional_str_list(msg, "domains_copied"),
-                domains_without_cookies=_optional_str_list(msg, "domains_without_cookies"),
-                domains_rejected=_optional_str_list(msg, "domains_rejected"),
+                domains=_reported_sites(msg, "domains"),
+                domains_copied=_reported_sites(msg, "domains_copied"),
+                domains_without_cookies=_reported_sites(msg, "domains_without_cookies"),
+                domains_rejected=_reported_sites(msg, "domains_rejected"),
                 skipped=skipped if skipped is not None else 0,
                 source_profile=_optional_nullable_str(msg, "source_profile"),
+                sites_total=_optional_nullable_int(msg, "sites_total"),
+                sites_copied_total=_optional_nullable_int(msg, "sites_copied_total"),
             )
     raise ValueError(f"unhandled host frame kind: {kind.value!r}")  # pragma: no cover
 
@@ -3985,6 +4096,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
         recovery=_optional_bool(msg, "recovery"),
+        stop_evidence=_optional_bool(msg, "stop_evidence"),
         binding_token=_required_str(msg, "binding_token"),
         workspace=_required_str(msg, "workspace"),
         session_id=_optional_nullable_str(msg, "session_id"),
@@ -4033,6 +4145,7 @@ def _decode_stop_runner(msg: _JsonObject) -> HostStopRunnerFrame:
     return HostStopRunnerFrame(
         request_id=_required_str(msg, "request_id"),
         runner_id=_required_str(msg, "runner_id"),
+        stop_evidence=_optional_bool(msg, "stop_evidence"),
     )
 
 
@@ -4048,6 +4161,9 @@ def _decode_stop_runner_result(
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
         error=_optional_nullable_str(msg, "error"),
+        exit_confirmed=(
+            _required_bool(msg, "exit_confirmed") if "exit_confirmed" in msg else None
+        ),
     )
 
 
@@ -4931,6 +5047,18 @@ def _optional_profile_setup(msg: _JsonObject, key: str = "profile_setup") -> _Js
     if value is not None and not isinstance(value, dict):
         raise ValueError(f"{key!r} must be an object")
     return value
+
+
+def _reported_sites(msg: _JsonObject, key: str) -> list[str]:
+    """A copy result's site list, cut to :data:`MAX_REPORTED_COPY_SITES` before it's checked.
+
+    The receiver's own bound: what follows (validation, copies, the route's JSON) stays small
+    whatever a host sends.
+    """
+    val = msg.get(key, [])
+    if isinstance(val, list):
+        val = val[:MAX_REPORTED_COPY_SITES]
+    return _optional_str_list({key: val}, key)
 
 
 def _optional_str_list(msg: _JsonObject, key: str) -> list[str]:

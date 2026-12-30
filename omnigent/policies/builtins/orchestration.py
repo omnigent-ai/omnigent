@@ -792,6 +792,11 @@ def worktree_guard(
             for key in ("path", "file_path", "notebook_path")
             if isinstance(value := args.get(key), str)
         ]
+        # An ACP edit or move can name several filesystem targets; the executor
+        # collects them all into ``paths``, and each must pass.
+        normalized_paths = args.get("paths")
+        if isinstance(normalized_paths, list):
+            paths.extend(path for path in normalized_paths if isinstance(path, str))
         if event["data"].get("name") in CODEX_NATIVE_WRITE_TOOLS:
             # A patch can touch several files: check each, so an in-tree first file
             # cannot vouch for an escaping later one, and refuse one we cannot read.

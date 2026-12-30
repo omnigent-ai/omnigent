@@ -19,12 +19,14 @@ from contextvars import ContextVar
 from typing import Any
 
 from omnigent.entities import NON_CONTENT_ITEM_TYPES, Conversation, ScheduledTask
-from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE, factory_target
+from omnigent.factory.managed_tasks import WatcherTarget, watcher_target
+from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE
 from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
+    ProjectFence,
 )
 
 # Sent when an automation that starts from a session has no instructions of its own.
@@ -55,7 +57,7 @@ class SourceCopyIncompleteError(RuntimeError):
 # The replaced-manager checkpoint a manager run's prompt names; set per run by the fire path.
 MANAGER_CHECKPOINT: ContextVar[str | None] = ContextVar("manager_checkpoint", default=None)
 # The (target, task id) whose checkpoint this run named; cleared once its prompt is accepted.
-MANAGER_CHECKPOINT_CLAIM: ContextVar[tuple[tuple[str, str], str] | None] = ContextVar(
+MANAGER_CHECKPOINT_CLAIM: ContextVar[tuple[WatcherTarget, str] | None] = ContextVar(
     "manager_checkpoint_claim", default=None
 )
 # A replaced sandbox manager's saved record, already fenced; set per run by the fire path.
@@ -74,7 +76,8 @@ def run_prompt_text(task: ScheduledTask) -> str:
     text = task.prompt
     if task.source_session_id is not None:
         text = task.prompt.strip() or SOURCE_RUN_OPENER
-    if factory_target(task.prompt) is None:
+    target = watcher_target(task.prompt)
+    if target is None:
         return text
     checkpoint = MANAGER_CHECKPOINT.get()
     if checkpoint is not None:
@@ -82,6 +85,8 @@ def run_prompt_text(task: ScheduledTask) -> str:
     recovery = MANAGER_RECOVERY.get()
     if recovery is not None:
         text = f"{text.rstrip()}\n\n{recovery}"
+    if target.kind != "slack_binding":
+        return text
     return f"{text.rstrip()}\n\n{MANAGER_SENDER_FACTS_NOTE}"
 
 
@@ -182,6 +187,7 @@ def copy_session(
     copy_journal: bool = True,
     terminal_launch_args: list[str] | None = None,
     override_terminal_launch_args: bool = False,
+    fence_project: ProjectFence = False,
 ) -> Conversation:
     """Copy a session's history, files and settings into a new top-level session.
 
@@ -218,7 +224,12 @@ def copy_session(
     :raises SourceCopyIncompleteError: When a file row could not be created.
     """
     from omnigent.db.utils import generate_file_id
+    from omnigent.server.routes._sessions.common import (  # noqa: FlagLocalImports
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    )
+    from omnigent.stores.conversation_store import ProjectFenceOptions
 
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     file_id_map: dict[str, str] = {}
     source_files: list[Any] = []
     if file_store is not None and artifact_store is not None:
@@ -242,12 +253,17 @@ def copy_session(
         copy_journal=copy_journal,
         override_terminal_launch_args=terminal_launch_args,
         override_terminal_launch_args_set=override_terminal_launch_args,
-        dropped_label_keys=_NEVER_COPIED_LABEL_KEYS | dropped_label_keys,
+        dropped_label_keys=(
+            _NEVER_COPIED_LABEL_KEYS
+            | dropped_label_keys
+            | {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY}
+        ),
         extra_labels=labels,
         carry_history_into_native=carry_history_into_native,
         resume_source_native_session=False,
         up_to_response_id=up_to_response_id,
         project_id=project_id,
+        **fence_options,
         file_id_map=file_id_map,
         created_by=created_by,
     )
@@ -304,6 +320,7 @@ def run_copy_dropped_label_keys(
     from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
     from omnigent.mcp_selection import MCP_SELECTION_PREFIX
     from omnigent.server.routes._sessions.common import (
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
         _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
         _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
     )
@@ -311,6 +328,7 @@ def run_copy_dropped_label_keys(
     dropped = {
         FORK_SOURCE_LABEL_KEY,
         # A run launches with the task's permission mode; its runtime reports the mode.
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
         _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
         _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
         UI_MODE_LABEL_KEY,

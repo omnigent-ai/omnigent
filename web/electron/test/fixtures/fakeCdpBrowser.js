@@ -180,7 +180,10 @@ class FakeCdpBrowser {
       });
     }
     this.emitToPage(page.targetId, "Page.frameNavigated", { frame });
-    this.emitToPage(page.targetId, "Page.frameStoppedLoading", { frameId: page.frameId });
+    // `hangLoads`: a load that commits and never finishes.
+    if (!this.hangLoads) {
+      this.emitToPage(page.targetId, "Page.frameStoppedLoading", { frameId: page.frameId });
+    }
   }
 
   /** A request the page makes; resolves with the watch's decision. */
@@ -221,22 +224,25 @@ class FakeCdpBrowser {
     this.emitToPage(targetId, "Network.webSocketCreated", { requestId: "WS1", url });
   }
 
-  /** Hold the next `method` Chrome is sent until the returned release is called. */
-  holdNext(method) {
+  /**
+   * Hold the next `method` Chrome is sent (whose params `match`, if given) until the returned
+   * release is called.
+   */
+  holdNext(method, match = () => true) {
     let release;
     const released = new Promise((resolve) => {
       release = resolve;
     });
     this.held ??= new Map();
-    this.held.set(method, released);
+    this.held.set(method, { released, match });
     return release;
   }
 
   handle(message) {
     const held = this.held?.get(message.method);
-    if (held) {
+    if (held && held.match(message.params ?? {})) {
       this.held.delete(message.method);
-      void held.then(() => this.handle(message));
+      void held.released.then(() => this.handle(message));
       return undefined;
     }
     this.sent.push(message);
@@ -371,6 +377,8 @@ class FakeCdpBrowser {
         return this.navigateTo(page, params.url);
       case "Page.reload":
         this.reply(id, {}, sessionId);
+        // `ignoreHistory`: Chrome takes the command and the page stays as it was.
+        if (this.ignoreHistory) return undefined;
         page.loaderId = `L${this.nextLoader++}`;
         return this.emitLoad(page, this.ipFor(page.url));
       case "Page.getNavigationHistory":
@@ -382,6 +390,7 @@ class FakeCdpBrowser {
       case "Page.navigateToHistoryEntry": {
         const index = page.history.findIndex((entry) => entry.id === params.entryId);
         this.reply(id, {}, sessionId);
+        if (this.ignoreHistory) return undefined;
         page.historyIndex = index;
         page.url = page.history[index].url;
         page.loaderId = `L${this.nextLoader++}`;

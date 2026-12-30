@@ -1,3 +1,6 @@
+// Guards the renderer's reads of the session's device binding, and which desktop shells count
+// as able to show this Mac's Chrome. The server route and the desktop global are the fakes.
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { settingsRouteTable } from "@/test/settingsPageRoutes";
 import { macChromeViewerBridge, readSessionBinding, sessionBinding } from "./macChrome";
@@ -39,19 +42,16 @@ describe("readSessionBinding", () => {
 describe("macChromeViewerBridge", () => {
   const agentPart = { version: 1, deviceId: vi.fn(), consent: vi.fn(), agent: vi.fn() };
 
-  it("is absent on a shell with only the agent part, so the tab keeps the host's view", () => {
-    vi.stubGlobal("omnigentDesktop", { kind: "electron", macChrome: agentPart });
-    expect(macChromeViewerBridge()).toBeNull();
-  });
-
-  it("is the bridge when it has the viewer part too", () => {
+  it("is the bridge only on a shell with the viewer part, so the tab keeps the host's view", () => {
     const full = { ...agentPart, attachViewer: vi.fn() };
-    vi.stubGlobal("omnigentDesktop", { kind: "electron", macChrome: full });
-    expect(macChromeViewerBridge()).toBe(full);
-  });
-
-  it("is absent off the desktop", () => {
-    vi.stubGlobal("omnigentDesktop", undefined);
-    expect(macChromeViewerBridge()).toBeNull();
+    const shells: [unknown, unknown][] = [
+      [{ kind: "electron", macChrome: agentPart }, null],
+      [{ kind: "electron", macChrome: full }, full],
+      [undefined, null],
+    ];
+    for (const [desktop, bridge] of shells) {
+      vi.stubGlobal("omnigentDesktop", desktop);
+      expect(macChromeViewerBridge()).toBe(bridge);
+    }
   });
 });

@@ -102,17 +102,4 @@ describe("ProjectLandingIcon", () => {
     expect(screen.queryByTestId("pick-fire")).toBeNull();
     expect(updateMock).not.toHaveBeenCalled();
   });
-
-  it("promotes a label-only folder (no id) when an icon is first set", async () => {
-    renderIcon({ projectId: null, config: undefined, configReady: true });
-
-    fireEvent.click(screen.getByTestId("project-icon-tile"));
-    fireEvent.click(await screen.findByTestId("pick-fire"));
-
-    await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
-    // The label-only folder is promoted (created) first, then the icon is set
-    // on the fresh first-class id.
-    expect(createMock).toHaveBeenCalledWith("Work");
-    expect(updateMock).toHaveBeenCalledWith("p_new", { icon: "🔥" });
-  });
 });

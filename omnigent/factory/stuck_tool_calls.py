@@ -182,7 +182,7 @@ class StuckToolCallCheck:
         if (
             router is None
             or router.archived
-            or is_session_closed(router.labels, router.title)
+            or is_session_closed(router.labels, router.title, conversation_id=router.id)
             or parse_id(router.project_id) != parse_id(project_id)
             or router.id == stuck_session_id
             or router.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity_id

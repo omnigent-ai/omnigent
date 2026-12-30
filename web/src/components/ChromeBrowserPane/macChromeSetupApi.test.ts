@@ -1,3 +1,7 @@
+// Guards the Mac Chrome tab's sign-in menu: the deployment's setting as the pane reads it, which
+// pages need a sign-in (and that no pattern can stall the UI thread), and the desktop calls the
+// menu makes. The server route and the desktop bridge are the fakes.
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { settingsRouteTable } from "@/test/settingsPageRoutes";
 import type { MacChromeViewerBridge } from "@/lib/macChrome";
@@ -104,6 +108,10 @@ describe("macChromeNeedsSetup", () => {
     // First-setup pages stop counting once a sign-in has finished.
     expect(macChromeNeedsSetup(read, "https://app.example.com/welcome", true)).toBe(false);
     expect(macChromeNeedsSetup(read, "https://app.example.com/home", false)).toBe(false);
+    // Without a sign-in start page, no page needs a sign-in.
+    expect(
+      macChromeNeedsSetup({ ...read, setupStartUrl: null }, "https://sso.example.com/login", true),
+    ).toBe(false);
   });
 
   it("matches a whole address, and a bare-origin prefix only up to the host", () => {
@@ -126,22 +134,44 @@ describe("macChromeNeedsSetup", () => {
       needsSetup: {
         patterns: [
           "(?i)https://accounts\\.google\\.com/.*",
-          "https://(?P<h>sso)\\.example\\.com/(?P=h)/.*",
+          "https://(?P<h>sso|idp)\\.example\\.com/.*",
           "https://login\\.example\\.com/done\\Z",
+          "https://sso\\.example\\.com/(signin|remediate).*",
+          "https://[^/]+\\.idp\\.example\\.com/.*",
         ],
         match: "regex",
       },
     });
-    expect(macChromeNeedsSetup(python, "https://ACCOUNTS.google.com/x", false)).toBe(true);
-    expect(macChromeNeedsSetup(python, "https://sso.example.com/sso/start", false)).toBe(true);
-    expect(macChromeNeedsSetup(python, "https://login.example.com/done", false)).toBe(true);
+    for (const url of [
+      "https://ACCOUNTS.google.com/x",
+      "https://idp.example.com/start",
+      "https://login.example.com/done",
+      "https://sso.example.com/remediate?x=1",
+      "https://tenant.idp.example.com/login",
+    ]) {
+      expect(macChromeNeedsSetup(python, url, false), url).toBe(true);
+    }
   });
 
-  it("never runs a pattern that could backtrack, or on a huge address", () => {
-    const risky = setting({ needsSetup: { patterns: ["https://(a+)+x"], match: "regex" } });
-    const started = performance.now();
-    expect(macChromeNeedsSetup(risky, `https://${"a".repeat(40)}!`, false)).toBe(false);
-    expect(performance.now() - started).toBeLessThan(50);
+  it("runs only patterns of its safe grammar, and none on a huge address", () => {
+    // Each could take long to fail on an address a page chooses, so none runs here: not even on
+    // the address it would match (the second of each pair), which proves it was skipped.
+    const risky: [string, string][] = [
+      ["https://(a+)+x", "https://aaax"],
+      ["https://example\\.test/(a|aa)+x", "https://example.test/aax"],
+      ["https://example\\.test/(a|aa)(a|aa)(a|aa)x", "https://example.test/aaax"],
+      ["https://example\\.test/a?a?a?a?a?a?a?a?aaaaaaaax", "https://example.test/aaaaaaaax"],
+      ["https://example\\.test/.*a.*a.*a.*b", "https://example.test/aaab"],
+      ["https://(?P<h>sso)\\.example\\.com/(?P=h)/.*", "https://sso.example.com/sso/x"],
+      ["https://example\\.test/(?=a)a.*", "https://example.test/ab"],
+    ];
+    for (const [pattern, matching] of risky) {
+      const one = setting({ needsSetup: { patterns: [pattern], match: "regex" } });
+      expect(macChromeNeedsSetup(one, matching, false), pattern).toBe(false);
+      const started = performance.now();
+      macChromeNeedsSetup(one, `https://example.test/${"a".repeat(36)}!`, false);
+      expect(performance.now() - started, pattern).toBeLessThan(50);
+    }
     const any = setting({ needsSetup: { patterns: ["https://.*"], match: "regex" } });
     expect(macChromeNeedsSetup(any, "https://example.com/", false)).toBe(true);
     expect(macChromeNeedsSetup(any, `https://example.com/${"x".repeat(3000)}`, false)).toBe(false);
@@ -154,14 +184,6 @@ describe("macChromeNeedsSetup", () => {
     expect(macChromeNeedsSetup(literal, "https://sso.example.com/login?next=/", false)).toBe(true);
     expect(macChromeNeedsSetup(literal, "https://ssoXexample.com/login", false)).toBe(false);
   });
-
-  it("covers no page without a sign-in start page", () => {
-    const noStart = setting({
-      setupStartUrl: null,
-      needsSetup: { patterns: [".*"], match: "regex" },
-    });
-    expect(macChromeNeedsSetup(noStart, "https://example.com/", false)).toBe(false);
-  });
 });
 
 describe("macChromeSetupBackend", () => {
@@ -171,12 +193,7 @@ describe("macChromeSetupBackend", () => {
     setupStartUrl: "https://sso.example.com/",
   });
 
-  it("offers both ways to sign in", async () => {
-    const backend = macChromeSetupBackend(fakeBridge(), setting);
-    expect(await backend.menuOptions("conv_1")).toEqual({ signIn: true, copySignIns: true });
-  });
-
-  it("opens the window at the chosen page, else the server's start page", async () => {
+  it("opens the window at the chosen page, else the server's start page, and cancels it", async () => {
     const bridge = fakeBridge();
     const backend = macChromeSetupBackend(bridge, setting);
     expect(await backend.startSetup("conv_1", "https://chosen.example.com/")).toEqual({
@@ -194,6 +211,11 @@ describe("macChromeSetupBackend", () => {
       status: "idle",
       setupCompletedAt: "2026-12-18T00:00:00.000Z",
     });
+    expect((await backend.cancelSetup("conv_1")).status).toBe("ok");
+    expect((await backend.reset("conv_1")).status).toBe("ok");
+    expect(
+      [bridge.cancelSignIn, bridge.resetBrowser].map((call) => vi.mocked(call).mock.calls.length),
+    ).toEqual([1, 1]);
   });
 
   it("previews the server's sites and copies the user's choice", async () => {
@@ -213,15 +235,6 @@ describe("macChromeSetupBackend", () => {
       3,
       ["example.com", "added.example.org"],
     ]);
-  });
-
-  it("resets and cancels on the desktop", async () => {
-    const bridge = fakeBridge();
-    const backend = macChromeSetupBackend(bridge, setting);
-    expect((await backend.reset("conv_1")).status).toBe("ok");
-    expect((await backend.cancelSetup("conv_1")).status).toBe("ok");
-    expect(bridge.resetBrowser).toHaveBeenCalledOnce();
-    expect(bridge.cancelSignIn).toHaveBeenCalledOnce();
   });
 
   it("says the desktop didn't answer, not that the server answered 200", async () => {

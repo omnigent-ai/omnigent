@@ -181,7 +181,7 @@ export const PULL_REQUEST_REFRESH_ENTRY = settingsEntry({
   section: "general",
   label: "Open pull request refresh",
   description:
-    "How often an open pull request checks GitHub for changes: every 30 seconds, or every 10 seconds with Faster, which uses more of the host's GitHub API budget. Either way, it pauses while the window isn't focused and slows down while nobody uses it.",
+    "How often an open pull request checks GitHub for changes: every 2 minutes, or every 10 seconds with Faster, which uses more of the host's GitHub API budget. Either way, it pauses while the window isn't focused and slows down while nobody uses it.",
   keywords: ["pull requests", "refresh", "poll", "interval", "github", "api", "rate limit"],
   choices: ["Standard", "Faster"],
 });
@@ -237,7 +237,7 @@ export const MANAGED_MEMORY_ENTRY = settingsEntry({
     pathPrefix: "Path prefix",
     filter: "Filter",
     search: "Search memories",
-    selectPage: "Select all on this page",
+    selectPage: "Select all shown",
     previous: "Previous page",
     next: "Next page",
     delete: "Delete selected memories",
@@ -262,7 +262,13 @@ export const MANAGED_MEMORY_ENTRY = settingsEntry({
   overlays: { delete: { captured: true, dialogActions: ["Cancel"] } },
   regions: {
     entries: {
-      rowActions: { view: "View memory", select: { dataName: true } },
+      rowActions: {
+        view: { dataName: true },
+        select: { dataName: true },
+        folder: { dataName: true },
+        retryFolder: { dataName: true },
+        moreInFolder: { dataName: true },
+      },
     },
   },
 });

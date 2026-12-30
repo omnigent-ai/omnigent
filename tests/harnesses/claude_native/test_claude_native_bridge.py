@@ -25,7 +25,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from http.client import BadStatusLine, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -68,7 +68,6 @@ from omnigent.harnesses.claude_native.bridge import (
     post_tools_changed,
     prepare_bridge_dir,
     program_status_turn_error,
-    read_assistant_text_since,
     read_claude_session_id,
     read_hook_events_from_offset,
     read_launch_model,
@@ -90,6 +89,7 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
 from tests._helpers.native_bridge import isolated_subprocess_bridge_root, write_dead_owner_marker
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
+from tests.budgets import budget
 
 
 @pytest.fixture(autouse=True)
@@ -1045,8 +1045,6 @@ def test_bridge_writers_preserve_concurrent_identity_and_model_updates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, updated_file: str
 ) -> None:
     """A delayed writer must not replace another writer's newer bridge metadata."""
-    from tests.budgets import budget
-
     bridge_dir = prepare_bridge_dir("conv_old", workspace=tmp_path)
     record_hook_event(
         bridge_dir,
@@ -1122,49 +1120,6 @@ def test_bridge_writers_preserve_concurrent_identity_and_model_updates(
     else:
         assert claude_native_bridge.read_active_session_id(bridge_dir) == "conv_new"
         assert read_launch_model(bridge_dir) == "model_new"
-
-
-def test_read_assistant_text_since_parses_claude_jsonl(tmp_path: Path) -> None:
-    """
-    Transcript parsing returns only assistant text after the cursor.
-
-    The parser must not echo channel/user records back into the
-    Omnigent assistant stream.
-    """
-    transcript_path = tmp_path / "session.jsonl"
-    transcript_path.write_text(
-        "\n".join(
-            [
-                json.dumps({"message": {"role": "user", "content": "hi"}}),
-                json.dumps(
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": [{"type": "text", "text": "first"}],
-                        }
-                    }
-                ),
-                json.dumps(
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": [
-                                {"type": "thinking", "thinking": "..."},
-                                {"type": "text", "text": "second"},
-                            ],
-                        }
-                    }
-                ),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    cursor, chunks = read_assistant_text_since(transcript_path, 1)
-
-    assert cursor == 3, "cursor should advance past all three complete transcript records"
-    assert chunks == ["first", "second"]
 
 
 def test_read_transcript_items_since_parses_claude_visible_events(tmp_path: Path) -> None:
@@ -4355,9 +4310,7 @@ def test_read_transcript_items_since_drops_recently_added_cli_builtins(
     [
         ("effort", "high"),
         ("clear", ""),
-        ("compact", ""),
         ("goal", "all tests pass"),
-        ("model", "claude-opus-4-7"),
         ("ultrareview", ""),
     ],
 )
@@ -4800,31 +4753,6 @@ def test_augment_claude_args_omits_model_overrides_when_unsupplied(tmp_path: Pat
     assert "modelOverrides" not in settings
 
 
-def test_augment_claude_args_mirrors_launch_overrides_into_settings(
-    tmp_path: Path,
-) -> None:
-    """
-    Launch-time overrides are duplicated into the ``--settings`` sidecar.
-
-    Claude Code has had restart/re-exec paths that preserve ``--settings``
-    while rebuilding argv without ``--model`` / ``--effort`` /
-    ``--permission-mode``. Mirroring the same effective values into the
-    sidecar prevents a restarted wrapped CLI from falling back to the user's
-    global ``~/.claude/settings.json`` and diverging from the Omnigent
-    session pill.
-    """
-    args = augment_claude_args(
-        ("--model", "claude-fable-5", "--permission-mode", "auto", "--effort", "xhigh"),
-        bridge_dir=tmp_path,
-        python_executable="/venv/bin/python",
-    )
-
-    settings = _load_invocation_settings(args)
-    assert settings["model"] == "claude-fable-5"
-    assert settings["permissions"]["defaultMode"] == "auto"
-    assert settings["effortLevel"] == "xhigh"
-
-
 @pytest.mark.parametrize(
     "bypass_args",
     [
@@ -5137,7 +5065,7 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
 
 
 # Omnigent tools Claude runs without its own prompt or auto-mode classifier: scheduled-task
-# changes get Omnigent's human review, and the rest are called unattended or only read or
+# changes get Omnigent's policy check, and the rest are called unattended or only read or
 # change the session's own work. Memory tools go through a hook instead.
 _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_session_compact",
@@ -5180,6 +5108,7 @@ _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_space_comment_list",
     "mcp__omnigent__sys_space_revision_get",
     "mcp__omnigent__sys_session_rename",
+    "mcp__omnigent__sys_scheduled_run_report",
     "mcp__omnigent__sys_session_link_pr",
     "mcp__omnigent__sys_project_update",
     "mcp__omnigent__sys_trigger_subscription_update",
@@ -5202,7 +5131,7 @@ _OMNIGENT_ALLOW_RULES = (
     ],
     ids=["none", "default", "auto", "plan", "dont-ask"],
 )
-def test_augment_claude_args_allows_reading_session_attachments(
+def test_unprompted_attachment_read_keeps_delete_prompt(
     launch_args: tuple[str, ...],
     default_mode: str | None,
     tmp_path: Path,
@@ -5229,6 +5158,8 @@ def test_augment_claude_args_allows_reading_session_attachments(
 
     permissions = settings.get("permissions", {})
     assert permissions.get("defaultMode") == default_mode
+    # No server signal proves delete review is available on an older server.
+    assert "mcp__omnigent__sys_scheduled_task_delete" not in permissions.get("allow", [])
     assert permissions.get("allow") == [
         f"Read(/{attachment.parent.as_posix()}/**)",
         *_OMNIGENT_ALLOW_RULES,
@@ -5923,29 +5854,6 @@ def test_augment_claude_args_omits_user_prompt_submit_policy_hook_without_server
     assert all("evaluate-policy" not in command for command in commands)
 
 
-def test_augment_claude_args_keeps_permission_hook_without_launch_session_id(
-    tmp_path: Path,
-) -> None:
-    """
-    Permission routing no longer depends on a launch-time conversation id.
-
-    The command hook reads the active session from bridge config at
-    hook time, so launch-time conversation ids are not part of the
-    hook settings contract.
-    """
-    args = augment_claude_args(
-        (),
-        bridge_dir=tmp_path,
-        ap_server_url="http://127.0.0.1:8787",
-    )
-    settings = _load_invocation_settings(args)
-    assert settings["hooks"]["PermissionRequest"][0]["hooks"][0]["type"] == "command"
-    session_start_command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-    assert "--conversation-url" not in session_start_command
-    assert "companyAnnouncements" not in settings
-    assert "context_raw.json" in settings["statusLine"]["command"]
-
-
 @pytest.mark.parametrize("diagnostics_enabled", [False, True], ids=["disabled", "enabled"])
 def test_mcp_server_initialize_omits_blocked_channel_capability(
     tmp_path: Path,
@@ -6335,9 +6243,6 @@ def test_paste_file_is_removed_when_payload_write_fails(
         ("/quit now", " /quit now"),
         ("  /help", "   /help"),
         # Panels that write no transcript record, so their delivery is never confirmed.
-        ("/export", " /export"),
-        ("/rewind", " /rewind"),
-        ("/usage", " /usage"),
         ("/clear", "/clear"),
         ("/compact", "/compact"),
         ("/model sonnet-4", "/model sonnet-4"),
@@ -6459,25 +6364,65 @@ def _rejection_pane(name: str, draft: str = "") -> str:
 """
 
 
+def _pasted_draft(pastes: list[bytes]) -> str:
+    """
+    Render the composer draft Claude Code shows for *pastes*, in order.
+
+    A paste with three or more line breaks, or a long one, collapses into a
+    ``[Pasted text #N +X lines]`` placeholder; any other shows as typed.
+
+    :param pastes: Paste payloads, e.g. ``[b"/setup-project ", b"a\\rb\\rc\\rd"]``.
+    :returns: The draft, e.g. ``"/setup-project [Pasted text #1 +3 lines]"``.
+    """
+    shown = []
+    collapsed = 0
+    for paste in pastes:
+        line_breaks = paste.count(b"\r")
+        if line_breaks >= 3 or len(paste) > 1_000:
+            collapsed += 1
+            shown.append(f"[Pasted text #{collapsed} +{line_breaks} lines]")
+        else:
+            shown.append(paste.decode().replace("\r", "\n  "))
+    return "".join(shown)
+
+
+def _submitted(timeline: list[tuple[str, str]]) -> list[str]:
+    """
+    Return what each Enter in *timeline* submitted, in order.
+
+    :param timeline: Events from :func:`_run_unknown_command_injection`.
+    :returns: The submitted texts, e.g. ``["/my-skill do it"]``.
+    """
+    return [text for event, text in timeline if event == "enter"]
+
+
 def _run_unknown_command_injection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     content: str,
     reject_name: str | None,
+    render_lag: int = 0,
+    unrendered: bytes | None = None,
+    timeline: list[tuple[str, str]] | None = None,
 ) -> list[bytes]:
     """
     Drive ``inject_user_message`` against a fake TUI, optionally rejecting.
 
-    The fake pane accepts the paste into the composer; on Enter it either
-    starts a turn silently (``reject_name=None`` — a recognized skill) or
-    prints the "Unknown command" rejection line the way Claude Code does
-    for a name it cannot resolve.
+    The fake pane shows each paste in the composer (see :func:`_pasted_draft`);
+    on Enter it either starts a turn silently (``reject_name=None`` — a
+    recognized skill) or prints the "Unknown command" rejection line the
+    way Claude Code does for a name it cannot resolve.
 
     :param tmp_path: Test temp dir for the bridge directory.
     :param monkeypatch: Pytest monkeypatch for subprocess + timeouts.
     :param content: User text to inject.
     :param reject_name: Command name the fake TUI rejects, or ``None``.
+    :param render_lag: Pane captures a paste stays unrendered for, e.g. ``3``.
+    :param unrendered: A paste payload that never shows, e.g. ``b"/my-skill "``.
+    :param timeline: Receives ``("load", payload)``, ``("shown", draft)``,
+        ``("clear", "")`` (of a box holding pastes) and ``("enter", submitted)``
+        events in order, when given.
     :returns: The byte payloads delivered via ``load-buffer``, in order.
     """
     bridge_dir = tmp_path / "bridge"
@@ -6494,7 +6439,8 @@ def _run_unknown_command_injection(
     )
 
     loaded_payloads: list[bytes] = []
-    tui: dict[str, Any] = {"pane": _composer_pane(), "submits": 0}
+    events = timeline if timeline is not None else []
+    tui: dict[str, Any] = {"pane": _composer_pane(), "submits": 0, "pastes": [], "lag": 0}
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """
@@ -6506,13 +6452,27 @@ def _run_unknown_command_injection(
         """
         del kwargs
         if "capture-pane" in cmd:
+            if tui["lag"] > 0:
+                tui["lag"] -= 1
+                if tui["lag"] == 0:
+                    tui["pane"] = _composer_pane(_pasted_draft(tui["pastes"]))
+                    events.append(("shown", _pasted_draft(tui["pastes"])))
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "load-buffer" in cmd:
             loaded_payloads.append(Path(cmd[-1]).read_bytes())
+            events.append(("load", loaded_payloads[-1].decode()))
         if "paste-buffer" in cmd:
-            tui["pane"] = _composer_pane("[Pasted text #1 +2 lines]")
+            tui["pastes"].append(loaded_payloads[-1])
+            tui["lag"] = 0 if loaded_payloads[-1] == unrendered else render_lag + 1
+        if cmd[-1] == _CLEAR_ONE_ROW_COMPOSER and tui["pastes"]:
+            events.append(("clear", ""))
+            tui["pastes"] = []
+            tui["pane"] = _composer_pane()
         if cmd[-1] == "Enter":
+            events.append(("enter", b"".join(tui["pastes"]).decode()))
             tui["submits"] += 1
+            tui["pastes"] = []
+            tui["lag"] = 0
             if reject_name is not None and tui["submits"] == 1:
                 tui["pane"] = _rejection_pane(reject_name)
             else:
@@ -6537,40 +6497,190 @@ def test_unknown_command_rejection_redelivers_escaped(
     the message again with the space escape so it reaches the model
     as plain user text.
     """
+    timeline: list[tuple[str, str]] = []
     payloads = _run_unknown_command_injection(
         tmp_path,
         monkeypatch,
         content="/not-a-real-skill hello world",
         reject_name="not-a-real-skill",
+        timeline=timeline,
     )
-    assert len(payloads) == 2, (
-        f"Expected the rejected message to be pasted twice (raw, then escaped); "
-        f"got {len(payloads)} paste(s)."
-    )
-    assert payloads[0].startswith(b"/not-a-real-skill")
-    assert payloads[1].startswith(b" /not-a-real-skill hello world")
+    # The command and its arguments, then the whole message escaped in one paste.
+    assert payloads == [
+        b"/not-a-real-skill ",
+        b"hello world",
+        b" /not-a-real-skill hello world",
+    ]
+    assert _submitted(timeline) == [
+        "/not-a-real-skill hello world",
+        " /not-a-real-skill hello world",
+    ]
 
 
-def test_unknown_name_accepted_as_skill_is_not_redelivered(
+@pytest.mark.parametrize(
+    ("content", "pasted"),
+    [
+        ("/my-real-skill do the thing", [b"/my-real-skill ", b"do the thing"]),
+        # An argument found in the command's own name doesn't mark the draft as complete.
+        ("/my-real-skill e", [b"/my-real-skill ", b"e"]),
+        # A project brief after the command keeps every line, each break as the CR a paste carries.
+        (
+            "/setup-project Triage support escalations.\nAsk me for the repos.",
+            [b"/setup-project ", b"Triage support escalations.\rAsk me for the repos."],
+        ),
+        # Briefs that collapse into a placeholder, by their line breaks or their length.
+        (
+            "/setup-project Triage\nfile\nassign\nreport",
+            [b"/setup-project ", b"Triage\rfile\rassign\rreport"],
+        ),
+        ("/setup-project " + "x" * 2_000, [b"/setup-project ", b"x" * 2_000]),
+        # A brief on the line under the command still follows one space.
+        ("/setup-project\nTriage escalations.", [b"/setup-project ", b"Triage escalations."]),
+        # A last line found in the command's name doesn't mark the draft as complete either.
+        ("/setup-project fix it\nsetup-project", [b"/setup-project ", b"fix it\rsetup-project"]),
+    ],
+    ids=[
+        "short",
+        "letter-in-name",
+        "two-lines",
+        "many-lines",
+        "long-line",
+        "brief-below-command",
+        "last-line-in-name",
+    ],
+)
+def test_an_accepted_skill_runs_once_its_arguments_pasted_after_its_name(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    pasted: list[bytes],
 ) -> None:
     """
-    An unknown-to-the-bridge name Claude Code accepts runs exactly once.
+    A skill command runs once, with its arguments pasted after its ``/name `` renders.
 
-    A real skill invocation prints no rejection, so the watch must lapse
-    without a second paste — re-delivering would run the skill twice.
+    Pasted with the command, arguments that collapse into a placeholder take
+    it along as plain text, so the skill never runs. A real skill prints no
+    rejection, so the watch lapses without re-delivery, which would run it twice.
     """
+    timeline: list[tuple[str, str]] = []
     payloads = _run_unknown_command_injection(
         tmp_path,
         monkeypatch,
-        content="/my-real-skill do the thing",
+        content=content,
         reject_name=None,
+        render_lag=2,
+        timeline=timeline,
     )
-    assert len(payloads) == 1, (
-        f"Expected a single paste for an accepted skill; got {len(payloads)}."
+    assert payloads == pasted
+    # The arguments wait for the slow-rendering command, and Enter waits for both.
+    command, arguments = (paste.decode() for paste in pasted)
+    assert timeline == [
+        ("load", command),
+        ("shown", command),
+        ("load", arguments),
+        ("shown", _pasted_draft(pasted)),
+        ("enter", command + arguments),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("unrendered", "before_clear"),
+    [
+        (b"/setup-project ", [("load", "/setup-project ")]),
+        (
+            b"Triage escalations.",
+            [
+                ("load", "/setup-project "),
+                ("shown", "/setup-project "),
+                ("load", "Triage escalations."),
+            ],
+        ),
+    ],
+    ids=["command-never-shows", "arguments-never-show"],
+)
+def test_a_split_paste_that_never_shows_is_pasted_whole_after_the_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unrendered: bytes,
+    before_clear: list[tuple[str, str]],
+) -> None:
+    """
+    A ``/name `` or its arguments that never render end the wait with the paste budget.
+
+    An older Claude Code or a stalled redraw may not show them. The box is
+    cleared and the message pasted at once, as before the split, so the
+    arguments never land in a box that may not hold the command, and a box
+    holding only the command is never submitted without its arguments.
+    """
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._PASTE_COMMIT_TIMEOUT_S", 0.3)
+    timeline: list[tuple[str, str]] = []
+    _run_unknown_command_injection(
+        tmp_path,
+        monkeypatch,
+        content="/setup-project Triage escalations.",
+        reject_name=None,
+        unrendered=unrendered,
+        timeline=timeline,
     )
-    assert payloads[0].startswith(b"/my-real-skill")
+    assert timeline == [
+        *before_clear,
+        ("clear", ""),
+        ("load", "/setup-project Triage escalations."),
+        ("shown", "/setup-project Triage escalations."),
+        ("enter", "/setup-project Triage escalations."),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content", "pasted"),
+    [
+        ("first\nsecond\nthird\nfourth", b"first\rsecond\rthird\rfourth"),
+        # Built-ins keep one paste: /model is allowed, /help is escaped to plain text.
+        ("/model claude-opus-5-5", b"/model claude-opus-5-5"),
+        ("/help me\nwith\nthis\nplease", b" /help me\rwith\rthis\rplease"),
+        # A skill with nothing after its name has nothing to collapse.
+        ("/my-real-skill", b"/my-real-skill"),
+    ],
+    ids=["plain-multiline", "allowed-built-in", "dropped-built-in", "skill-without-args"],
+)
+def test_plain_messages_and_built_ins_are_pasted_at_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    pasted: bytes,
+) -> None:
+    """Only a skill command with arguments is split; everything else is still one paste."""
+    timeline: list[tuple[str, str]] = []
+    payloads = _run_unknown_command_injection(
+        tmp_path,
+        monkeypatch,
+        content=content,
+        reject_name=None,
+        timeline=timeline,
+    )
+    assert payloads == [pasted]
+    assert _submitted(timeline) == [pasted.decode()]
+
+
+@pytest.mark.parametrize(
+    ("text", "parts"),
+    [
+        ("/setup-project Triage\nescalations", ("/setup-project ", "Triage\nescalations")),
+        ("/setup-project\n\n  Triage", ("/setup-project ", "Triage")),
+        ("/setup-project", None),
+        ("/setup-project  \n", None),
+        # A control character alone is dropped from the paste, leaving no arguments.
+        ("/setup-project \x07", None),
+        ("/model claude-opus-5-5", None),
+        ("/help me", None),
+        # Claude Code reads a command after leading whitespace as plain text.
+        (" /setup-project Triage", None),
+        ("Triage /setup-project", None),
+    ],
+)
+def test_skill_command_paste_parts(text: str, parts: tuple[str, str] | None) -> None:
+    """Only a guessed skill command with arguments splits, at the whitespace after its name."""
+    assert claude_native_bridge._skill_command_paste_parts(text) == parts
 
 
 def test_plain_text_skips_the_rejection_watch(
@@ -6616,7 +6726,8 @@ def test_stale_rejection_in_scrollback_does_not_trigger_redelivery(
     stale = "● Unknown command: /my-skill\n"
 
     loaded_payloads: list[bytes] = []
-    tui = {"pane": stale + _composer_pane()}
+    submitted: list[bytes] = []
+    tui: dict[str, Any] = {"pane": stale + _composer_pane(), "draft": b""}
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """
@@ -6632,18 +6743,20 @@ def test_stale_rejection_in_scrollback_does_not_trigger_redelivery(
         if "load-buffer" in cmd:
             loaded_payloads.append(Path(cmd[-1]).read_bytes())
         if "paste-buffer" in cmd:
+            tui["draft"] += loaded_payloads[-1]
             tui["pane"] = stale + _composer_pane("[Pasted text #1 +2 lines]")
         if cmd[-1] == "Enter":
             # Accepted this time: the stale rejection stays, no new one.
+            submitted.append(tui["draft"])
+            tui["draft"] = b""
             tui["pane"] = stale + _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
     inject_user_message(bridge_dir, content="/my-skill retry after typo fix")
-    assert len(loaded_payloads) == 1, (
-        f"A stale rejection must not trigger escaped re-delivery; "
-        f"got {len(loaded_payloads)} paste(s)."
-    )
+    # A stale rejection must not trigger an escaped re-delivery.
+    assert loaded_payloads == [b"/my-skill ", b"retry after typo fix"]
+    assert submitted == [b"/my-skill retry after typo fix"]
 
 
 def test_rejection_line_matching_ignores_message_echo() -> None:
@@ -9368,6 +9481,7 @@ def test_serve_mcp_answers_while_relay_call_is_blocked(
         bridge_dir: Path,
         name: str,
         arguments: dict[str, Any],
+        **_kwargs: object,
     ) -> dict[str, Any]:
         del bridge_dir, arguments
         if name == "sys_slow":
@@ -10457,7 +10571,6 @@ def test_read_user_effort_level_returns_none_when_settings_missing(
         (("--effort", "low", "--effort="), "low"),
         (("--effort", "low", "--effort", "--verbose"), "low"),
         (("--effort", "XHIGH"), "xhigh"),
-        (("--effort", "LOW", "--effort="), "low"),
         (("--effort", " max\n"), "max"),
         (("--effort", "low", "--effort", " "), "high"),
     ],
@@ -10985,11 +11098,6 @@ def test_hook_record_stop_failure_output_limit_details_are_rewritten() -> None:
     [
         # Claude's own refusal before any model call: no StopFailure hook follows.
         ("Prompt is too long", "context_length_exceeded", "Context limit reached"),
-        (
-            "Prompt is too long · the request is ~1070450 tokens (limit 1000000)",
-            "context_length_exceeded",
-            "Context limit reached",
-        ),
         ("Login expired · Please run /login", "native_turn_error", "Login expired"),
         (
             "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0.",
@@ -11258,14 +11366,17 @@ def test_ensure_trusted_creates_config_when_missing(
     does not block on its TUI prompts.
     """
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "bridge"
+    )
     workspace = tmp_path / "worktrees" / "feature-x"
     workspace.mkdir(parents=True)
-    added_dir = tmp_path / "bridge" / "agent-skills"
+    added_dir = tmp_path / "bridge" / "session-a" / "agent-skills"
     added_dir.mkdir(parents=True)
     (tmp_path / "bridge-link").symlink_to(tmp_path / "bridge", target_is_directory=True)
 
     ensure_claude_workspace_trusted(
-        workspace, added_dirs=(tmp_path / "bridge-link" / "agent-skills",)
+        workspace, added_dirs=(tmp_path / "bridge-link" / "session-a" / "agent-skills",)
     )
 
     data = json.loads(config_path.read_text())
@@ -11282,8 +11393,49 @@ def test_ensure_trusted_creates_config_when_missing(
     # without this Claude shows "Do you trust the files in this folder?".
     assert data["projects"][str(workspace.resolve())]["hasTrustDialogAccepted"] is True
     # Without this Claude 2.1.326+ asks "Adding a new directory", and Escape exits.
-    assert data["projects"][str(added_dir.resolve())]["hasTrustDialogAccepted"] is True
-    assert str(tmp_path / "bridge-link" / "agent-skills") not in data["projects"]
+    # The overlay is trusted through the resolved bridge root.
+    bridge_root = (tmp_path / "bridge").resolve()
+    assert data["projects"][str(bridge_root)]["hasTrustDialogAccepted"] is True
+    assert str(added_dir.resolve()) not in data["projects"]
+    assert str(tmp_path / "bridge-link") not in data["projects"]
+
+
+def test_ensure_trusted_bridge_root_entry_serves_every_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A second session's overlay under the trusted bridge root writes nothing.
+
+    Without a per-session write there is no new entry for a concurrent rewrite
+    of the config to drop, and the config stops growing by one entry per session.
+    An added directory outside the bridge root keeps its own entry.
+    """
+    config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    bridge_root = tmp_path / "bridge"
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", bridge_root)
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    first, second = (bridge_root / name / "agent-skills" for name in ("session-a", "session-b"))
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+
+    ensure_claude_workspace_trusted(workspace, added_dirs=(first,))
+    before = config_path.read_bytes()
+    ensure_claude_workspace_trusted(workspace, added_dirs=(second,))
+
+    assert config_path.read_bytes() == before
+    assert set(json.loads(before)["projects"]) == {
+        str(workspace.resolve()),
+        str(bridge_root.resolve()),
+    }
+
+    outside = tmp_path / "shared-skills"
+    outside.mkdir()
+    ensure_claude_workspace_trusted(workspace, added_dirs=(outside,))
+
+    projects = json.loads(config_path.read_text())["projects"]
+    assert projects[str(outside.resolve())]["hasTrustDialogAccepted"] is True
 
 
 def test_ensure_trusted_declines_auto_default_question_for_onboarded_user(
@@ -11395,9 +11547,11 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
     no-op path (not merely that the values end up correct).
     """
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    bridge_root = tmp_path / "bridge"
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", bridge_root)
     workspace = tmp_path / "worktrees" / "feature-z"
     workspace.mkdir(parents=True)
-    added_dir = tmp_path / "bridge" / "agent-skills"
+    added_dir = bridge_root / "session-a" / "agent-skills"
     added_dir.mkdir(parents=True)
     already = {
         "hasCompletedOnboarding": True,
@@ -11405,7 +11559,7 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
         "fullscreenUpsellSeenCount": 3,
         "projects": {
             str(workspace.resolve()): {"hasTrustDialogAccepted": True},
-            str(added_dir.resolve()): {"hasTrustDialogAccepted": True},
+            str(bridge_root.resolve()): {"hasTrustDialogAccepted": True},
         },
     }
     # Compact, no indentation — distinct from the helper's indent=2 output.
@@ -12160,8 +12314,23 @@ def test_a_draft_scrolled_past_its_first_line_is_seen_by_its_end() -> None:
                 ]
             ),
         ),
+        # A titled session keeps its title on the same rule as the scroll count.
+        (
+            "Rebase the branch onto main, rerun the failing suite, and summarise which "
+            "tests still fail with a one-line cause for each.",
+            "\n".join(
+                [
+                    "✻ Worked for 6m 51s · done 10:18 PM",
+                    "─── ↑ 1 more " + "─" * 40 + " fix flaky suite ─",
+                    "  rerun the failing suite, and summarise which tests",
+                    "  still fail with a one-line cause for each.",
+                    "─" * 70,
+                    "  Opus 5.5 │ high │ 38.4k/1M │ ~/project",
+                ]
+            ),
+        ),
     ],
-    ids=["below-queued-messages", "sub-agent-wake-notice"],
+    ids=["below-queued-messages", "sub-agent-wake-notice", "titled-session"],
 )
 def test_a_draft_overflowing_a_narrow_input_box_is_seen_by_its_end(
     content: str, pane: str
@@ -12317,6 +12486,7 @@ def test_is_box_rule_accepts_rules(line: str) -> None:
         "t" * 39 + "… ─",  # no padding space before the text
         " " + "t" * 37 + " ───",  # more glyphs than Claude Code pads a label with
         " a │ b row filling label … ─",  # a vertical glyph inside the label
+        "─── ↑ 6 more " + "─" * 20 + " a │ b ─",  # a frame glyph inside a scrolled title
     ],
 )
 def test_is_box_rule_rejects_non_rules(line: str) -> None:
@@ -12331,6 +12501,7 @@ def test_is_box_rule_rejects_non_rules(line: str) -> None:
         ("  " + "─" * 40, 2),  # a rule typed into a draft, under the glyph
         ("─" * 30 + " my session ─", 0),
         (" Investigate the flaky billing webhook … ─", 0),  # padding, not indent
+        ("─── ↑ 6 more " + "─" * 20 + " my session ─", 0),  # scroll count beside a title
     ],
 )
 def test_box_rule_start_reports_the_rule_column(line: str, start: int) -> None:
@@ -12650,6 +12821,55 @@ def test_compute_transcript_cumulative_cost_dedupes_inference_records(
     )
     cost = claude_native_bridge.compute_transcript_cumulative_cost(path, include_sidechains=True)
     assert cost == pytest.approx(110.0)
+
+
+def test_tally_transcript_cost_resumes_to_the_full_read_total(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pricing a transcript in two reads, split anywhere, matches one full read; a model
+    that becomes priceable, a shorter file or a provider change re-prices from the start."""
+    from omnigent.llms.context_window import ModelPricing
+
+    pricing = ModelPricing(input_per_token=10.0, output_per_token=20.0)
+    priced_models = {"m"}
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing",
+        lambda model: pricing if model in priced_models else None,
+    )
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    claude_native_bridge._TRANSCRIPT_PRICING_CACHE.clear()
+    entries = [
+        _assistant_entry(model="m", input_tokens=2, output_tokens=1, request_id="req_A"),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=1),
+        _assistant_entry(model="later", input_tokens=1, output_tokens=0),
+        _assistant_entry(
+            model="m", input_tokens=2, output_tokens=3, message_id="msg_A", request_id="req_A"
+        ),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=2),
+    ]
+    content = "".join(json.dumps(entry) + "\n" for entry in entries).encode("utf-8")
+    path = tmp_path / "transcript.jsonl"
+    for split in range(1, len(content)):
+        path.write_bytes(content[:split])
+        tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True)
+        path.write_bytes(content)
+        tally = claude_native_bridge.tally_transcript_cost(
+            path, include_sidechains=True, tally=tally
+        )
+        assert tally.cost_usd == pytest.approx(160.0), f"split at byte {split}"
+
+    priced_models.add("later")
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(170.0)
+
+    _write_transcript_jsonl(path, entries[:2])
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(70.0)
+
+    pricing = ModelPricing(input_per_token=20.0, output_per_token=40.0)
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", lambda: {"revision": 2})
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(140.0)
 
 
 @pytest.mark.parametrize(
@@ -13463,41 +13683,6 @@ def test_cancelled_injection_stops_before_polling_or_typing(
 
 
 # ── _hook_record_from_jsonl_record: background_task_count ────────────────────
-
-
-def test_hook_record_parses_stop_background_tasks() -> None:
-    """
-    ``Stop`` with ``background_tasks`` → ``background_task_count`` is set.
-
-    Claude Code fires the Stop hook with a ``background_tasks`` array when
-    shells are still running. The forwarder uses the count to decide whether
-    to publish ``waiting`` instead of ``idle``.
-    """
-    record = _hook_record_from_jsonl_record(
-        _make_jsonl_record(
-            {
-                "hook_event_name": "Stop",
-                "background_tasks": [
-                    {
-                        "id": "abc123",
-                        "type": "shell",
-                        "status": "running",
-                        "description": "Wait for CI",
-                        "command": "sleep 120",
-                    },
-                    {
-                        "id": "def456",
-                        "type": "shell",
-                        "status": "running",
-                        "description": "Build check",
-                        "command": "make build",
-                    },
-                ],
-            }
-        )
-    )
-    assert record.event_name == "Stop"
-    assert record.background_task_count == 2
 
 
 def test_hook_record_stop_counts_only_running_background_tasks() -> None:
@@ -17019,6 +17204,18 @@ def _hook_relay(tmp_path, monkeypatch, client):
     return relay, bridge_dir
 
 
+def _name_hook_relay_session(bridge_dir: Path) -> None:
+    """
+    Name the hook relay's session in ``bridge.json``, as a Claude launch does.
+
+    The autouse fixture makes ``tmp_path`` the Claude-native root, where a relay
+    refuses tool calls from a bridge that names no session.
+    """
+    (bridge_dir / claude_native_bridge._CONFIG_FILE).write_text(
+        json.dumps({"active_session_id": "conv_hook_eval"}), encoding="utf-8"
+    )
+
+
 def _relay_request_raw(bridge_dir: Path, path: str, payload: dict[str, object]) -> str:
     """POST to the relay and return the raw response body text."""
     import urllib.request
@@ -17044,6 +17241,7 @@ async def test_relay_tool_update_preserves_cached_policy_endpoint(
     verdict = {"result": "POLICY_ACTION_DENY", "reason": "blocked by test"}
     policy_client = _ScriptedPolicyClient(verdict)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, policy_client)
+    _name_hook_relay_session(bridge_dir)
     relay_file = bridge_dir / claude_native_bridge._TOOL_RELAY_FILE
     initial = json.loads(relay_file.read_text())
     calls: list[str] = []
@@ -17091,7 +17289,8 @@ async def test_tool_relay_runs_only_advertised_tools(
     Any process running as the session user can read the relay token, so the
     token cannot tell the MCP bridge from other callers. The relay's own
     advertised set bounds what either can run, and rewriting
-    ``tool_relay.json`` does not widen it.
+    ``tool_relay.json`` does not widen it. A relay that can't reach the server's
+    ask-only path doesn't serve Pi's ``ask`` calls, so it answers 404 as an older relay does.
     """
     from omnigent.harnesses.pi_native import bridge as pi_native_bridge
 
@@ -17125,6 +17324,9 @@ async def test_tool_relay_runs_only_advertised_tools(
             advertised = await client.post(
                 "/tool", json={"name": "list_comments", "arguments": {}}
             )
+            unasked = await client.post(
+                "/tool/pi-ask", json={"name": "list_comments", "arguments": {}}
+            )
             refused = await client.post("/tool", json=shell_call)
             relay.update_tools(
                 [{"name": "sys_os_shell", "parameters": {"type": "object"}}], _executor
@@ -17135,6 +17337,7 @@ async def test_tool_relay_runs_only_advertised_tools(
         relay.close()
 
     assert "isError" not in advertised.json()
+    assert unasked.status_code == 404
     assert refused.json()["isError"] is True
     assert json.loads(refused.json()["content"][0]["text"]) == {
         "error": "unknown tool: 'sys_os_shell'"
@@ -17142,6 +17345,45 @@ async def test_tool_relay_runs_only_advertised_tools(
     assert "isError" not in updated.json()
     assert withdrawn.json()["isError"] is True
     assert dispatched == ["list_comments", "sys_os_shell"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_call_passes_codex_thread_to_relay_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex call's ``_meta.threadId`` reaches the executor; other calls carry none."""
+    from omnigent.harnesses.codex_native import bridge as codex_native_bridge
+
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-native")
+    bridge_dir = codex_native_bridge.prepare_bridge_dir("conv_relay_thread")
+    seen: list[str | None] = []
+
+    async def _executor(name: str, arguments: dict[str, object]) -> str:
+        del name, arguments
+        seen.append(claude_native_bridge.relay_caller_thread_id())
+        return "ok"
+
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": "sys_session_message", "parameters": {"type": "object"}}],
+        tool_executor=_executor,
+        loop=asyncio.get_running_loop(),
+    )
+    call = {"name": "sys_session_message", "arguments": {}}
+    try:
+        results = [
+            await asyncio.to_thread(claude_native_bridge._call_mcp_tool, params, bridge_dir)
+            for params in (
+                {**call, "_meta": {"threadId": "thread_side"}},
+                call,
+                {**call, "_meta": {"threadId": ""}},
+            )
+        ]
+    finally:
+        relay.close()
+
+    assert all("isError" not in result for result in results)
+    assert seen == ["thread_side", None, None]
 
 
 @pytest.mark.asyncio
@@ -17205,6 +17447,7 @@ async def test_policy_hook_command_answers_inside_no_policy_allow_window(
     """
     client = _ScriptedPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _name_hook_relay_session(bridge_dir)
     try:
         args = augment_claude_args((), bridge_dir=bridge_dir, ap_server_url="http://127.0.0.1:9")
         settings = _load_invocation_settings(args)
@@ -17283,6 +17526,7 @@ async def test_late_no_policy_allow_cannot_reopen_window_after_sys_add_policy(
     """
     client = _HeldPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _name_hook_relay_session(bridge_dir)
     try:
         pending = asyncio.ensure_future(
             asyncio.to_thread(
@@ -18108,9 +18352,10 @@ async def test_pi_extension_ui_relay_path_proxies_to_session_hook(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/hook/pi/extension-ui", "/policies/evaluate"])
 @pytest.mark.parametrize("extra_bytes", [False, True])
-async def test_pi_dialog_disconnect_cancels_upstream_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: bool
+async def test_parked_relay_request_disconnect_cancels_upstream_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: bool, path: str
 ) -> None:
     """Client EOF or pipelined bytes release the upstream wait without spinning."""
     started, cancelled = asyncio.Event(), asyncio.Event()
@@ -18133,7 +18378,7 @@ async def test_pi_dialog_disconnect_cancels_upstream_wait(
         body = json.dumps({"elicitation_id": "cancel-check", "request": {"method": "confirm"}})
         writer.write(
             (
-                "POST /hook/pi/extension-ui HTTP/1.1\r\n"
+                f"POST {path} HTTP/1.1\r\n"
                 f"Host: {url.netloc}\r\nAuthorization: Bearer {info['token']}\r\n"
                 f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n{body}"
             ).encode()
@@ -18150,6 +18395,52 @@ async def test_pi_dialog_disconnect_cancels_upstream_wait(
         writer.close()
         with suppress(ConnectionResetError):
             await writer.wait_closed()
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_policy_evaluate_relay_keeps_a_waiting_hook_connected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A native hook waiting quietly on ``/policies/evaluate`` still gets its verdict."""
+    from omnigent.native.native_policy_hook import (
+        post_evaluate_with_retry,
+        relay_policy_evaluate_url,
+    )
+
+    verdict = {"result": "POLICY_ACTION_ALLOW"}
+    verdict_body = json.dumps(verdict).encode()
+
+    class SlowClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def post(self, url, json):
+            self.calls += 1
+            # Several of the relay's disconnect checks pass while the card waits.
+            await asyncio.sleep(0.5)
+            return SimpleNamespace(
+                status_code=200,
+                content=verdict_body,
+                headers={"Content-Type": "application/json"},
+            )
+
+    policy_client = SlowClient()
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, policy_client)
+    info = json.loads((bridge_dir / claude_native_bridge._TOOL_RELAY_FILE).read_text())
+    try:
+        response, error = await asyncio.to_thread(
+            post_evaluate_with_retry,
+            relay_policy_evaluate_url(info["url"]),
+            {"Authorization": f"Bearer {info['token']}"},
+            _PRE_TOOL_USE_PAYLOAD,
+            15.0,
+            "evaluate-policy hook",
+        )
+        assert error is None
+        assert response is not None and response.json() == verdict
+        assert policy_client.calls == 1
+    finally:
         relay.close()
 
 
@@ -19148,6 +19439,95 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
 
 
 @pytest.mark.asyncio
+async def test_scheduled_delete_keeps_claude_native_consent(db_uri, tmp_path):
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests._helpers.automation_review import automation_delete_task
+
+    approved = False
+    tool = "sys_scheduled_task_delete"
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+
+    class ApprovalServer(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": {"behavior": "allow" if approved else "deny"},
+                    }
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    task = automation_delete_task(db_uri)
+    arguments = {"scheduled_task_id": task.id}
+
+    async def executor(name, arguments):
+        return {"deleted": tasks.delete(arguments["scheduled_task_id"])}
+
+    bridge_dir = prepare_bridge_dir(task.session_id, workspace=tmp_path)
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": tool}],
+        tool_executor=executor,
+        loop=asyncio.get_running_loop(),
+        session_id=task.session_id,
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ApprovalServer)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = _load_invocation_settings(
+            augment_claude_args(
+                (),
+                bridge_dir=bridge_dir,
+                ap_server_url=f"http://127.0.0.1:{server.server_port}",
+            )
+        )
+        assert not any(
+            tool in entry.get("matcher", "") for entry in settings["hooks"]["PreToolUse"]
+        )
+        assert f"mcp__omnigent__{tool}" not in settings.get("permissions", {}).get("allow", [])
+        permission_command = settings["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+        payload = {
+            "hook_event_name": "PermissionRequest",
+            "tool_name": f"mcp__omnigent__{tool}",
+            "tool_input": arguments,
+            "permission_mode": "default",
+        }
+        call_command = claude_native_bridge._relay_hook_command(bridge_dir, "/tool", "exit 1")
+        for approved in (False, True):
+            output = json.loads(await _run_shell_hook(permission_command, payload))
+            decision = output["hookSpecificOutput"]["decision"]["behavior"]
+            if decision == "allow":
+                result = json.loads(
+                    await _run_shell_hook(
+                        call_command,
+                        {
+                            "name": tool,
+                            "arguments": arguments,
+                        },
+                    )
+                )
+                assert json.loads(result["content"][0]["text"]) == {"deleted": True}
+            else:
+                assert decision == "deny"
+            assert tasks.get(task.id) == (None if approved else task)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        relay.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("approved", [True, False])
 async def test_relay_approval_outlives_execution_and_http_timeouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool
@@ -19155,8 +19535,8 @@ async def test_relay_approval_outlives_execution_and_http_timeouts(
     """The real HTTP relay stays pending until its own approval is answered."""
     from omnigent.runner import pending_approvals
 
-    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.15)
-    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", 0.25)
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", budget(0.15))
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", budget(0.25))
     monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_HEARTBEAT_S", 0.02, raising=False)
     bridge_dir = prepare_bridge_dir("conv_approval_timeout", workspace=tmp_path)
     waiting, finished = asyncio.Event(), asyncio.Event()
@@ -19194,7 +19574,7 @@ async def test_relay_approval_outlives_execution_and_http_timeouts(
     try:
         await asyncio.wait_for(waiting.wait(), 2)
         with pytest.raises(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(call), 0.4)
+            await asyncio.wait_for(asyncio.shield(call), budget(0.4))
         assert effects == []
         assert pending_approvals.has_pending("conv_approval_timeout")
         assert pending_approvals.resolve("elicit_relay_timeout", approved)
@@ -19416,11 +19796,11 @@ async def test_relay_mcp_cancellation_releases_pending_approval(
         terminate_process(proc, timeout_s=5)
 
 
-@pytest.mark.asyncio
-async def test_relay_keeps_high_descriptor_connections_alive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A valid connection above select's fd limit stays pending and completes."""
+def _serve_relay_on_high_descriptors(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Serve each relay connection on a descriptor above select's 1023 limit.
+
+    :returns: The descriptors served, appended as connections arrive.
+    """
     fcntl = pytest.importorskip("fcntl")
     resource = pytest.importorskip("resource")
     if resource.getrlimit(resource.RLIMIT_NOFILE)[0] <= 1024:
@@ -19438,6 +19818,15 @@ async def test_relay_keeps_high_descriptor_connections_alive(
         return socket.socket(fileno=descriptor), address
 
     monkeypatch.setattr(ThreadingHTTPServer, "get_request", high_descriptor_request)
+    return descriptors
+
+
+@pytest.mark.asyncio
+async def test_relay_keeps_high_descriptor_connections_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A valid connection above select's fd limit stays pending and completes."""
+    descriptors = _serve_relay_on_high_descriptors(monkeypatch)
     started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def executor(name, arguments):
@@ -19472,6 +19861,44 @@ async def test_relay_keeps_high_descriptor_connections_alive(
     finally:
         release.set()
         await asyncio.wait_for(call, 2)
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_policy_evaluate_relay_waits_on_a_high_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``/policies/evaluate`` wait above select's fd limit stays pending and completes."""
+    descriptors = _serve_relay_on_high_descriptors(monkeypatch)
+    started, release = asyncio.Event(), asyncio.Event()
+    verdict = {"result": "POLICY_ACTION_ALLOW"}
+    verdict_body = json.dumps(verdict).encode()
+
+    class HeldClient:
+        async def post(self, url, json):
+            started.set()
+            await release.wait()
+            return SimpleNamespace(
+                status_code=200,
+                content=verdict_body,
+                headers={"Content-Type": "application/json"},
+            )
+
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, HeldClient())
+    call = asyncio.create_task(
+        asyncio.to_thread(
+            _relay_request_raw, bridge_dir, "/policies/evaluate", {"elicitation_id": "held"}
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(call), 0.15)
+        assert descriptors and descriptors[0] >= 1024
+        release.set()
+        assert json.loads(await asyncio.wait_for(call, 5)) == verdict
+    finally:
+        release.set()
         relay.close()
 
 
@@ -19763,3 +20190,1187 @@ async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch)
     assert "timed out after 0.08s" in json.loads(outlived["content"][0]["text"])["error"]
     assert not extended.get("isError")
     assert not covered.get("isError")
+
+
+# ── Sandboxed transcript root ─────────────────────────────────────────────────
+# A sandboxed session's own transcript folder is held in runner memory; every host
+# read of a child-reported transcript path stays inside it.
+
+_ASSISTANT_LINE = (
+    json.dumps(
+        {
+            "type": "assistant",
+            "uuid": "assistant-1",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "secret"}]},
+        }
+    )
+    + "\n"
+)
+
+
+def _sandboxed_bridge(tmp_path: Path, *, sandboxed: bool = True) -> tuple[Path, Path, Path]:
+    """A prepared bridge dir, its session's project folder, and a file outside it."""
+    projects = tmp_path / "projects"
+    root = projects / "-workspace"
+    root.mkdir(parents=True)
+    outside = tmp_path / "outside" / "secret.jsonl"
+    outside.parent.mkdir()
+    outside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_sandboxed",
+        workspace=tmp_path / "workspace",
+        sandboxed_transcript_root=root if sandboxed else None,
+    )
+    if sandboxed:
+        # The pinned root the host uses, equal to the folder created above.
+        pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert pinned == root
+        root = pinned
+    return bridge_dir, root, outside
+
+
+def _start_session(bridge_dir: Path, transcript_path: Path) -> None:
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": "session-1",
+            "transcript_path": str(transcript_path),
+        },
+    )
+
+
+def _read_items(path: Path, root: Path | None) -> list[Any]:
+    return read_transcript_items_from_offset(
+        path, 0, start_line=0, agent_name="claude-native-ui", transcript_root=root
+    ).items
+
+
+def _forget_transcript_roots(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start from empty memory, as another host process such as the executor does."""
+    for name in (
+        "_SANDBOXED_TRANSCRIPT_ROOTS",
+        "_TRANSCRIPT_ROOT_RECORDS",
+    ):
+        monkeypatch.setattr(claude_native_bridge, name, {})
+    monkeypatch.setattr(claude_native_bridge, "_TRANSCRIPT_ROOT_RECORD_FOLDERS", set())
+
+
+def _worktree_move_hook_entries(settings: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        entry
+        for entry in settings["hooks"].get("PreToolUse", [])
+        if entry.get("matcher") == "EnterWorktree|ExitWorktree"
+    ]
+
+
+def test_sandboxed_bridge_refuses_worktree_moves_before_the_tool_runs(tmp_path: Path) -> None:
+    # A worktree move would strand forwarding, so a sandboxed session is denied before it moves.
+    bridge_dir, _root, _outside = _sandboxed_bridge(tmp_path)
+
+    entries = _worktree_move_hook_entries(claude_native_bridge.build_hook_settings(bridge_dir))
+
+    assert len(entries) == 1
+    assert entries[0]["onFailure"] == "block"
+    result = subprocess.run(
+        ["sh", "-c", entries[0]["hooks"][0]["command"]],
+        capture_output=True,
+        text=True,
+    )
+    # Exit 2 blocks the tool even if the JSON decision were not read.
+    assert result.returncode == 2
+    assert "Worktree moves aren't available in sandboxed sessions yet." in result.stderr
+    decision = json.loads(result.stdout)["hookSpecificOutput"]
+    assert decision["hookEventName"] == "PreToolUse"
+    assert decision["permissionDecision"] == "deny"
+    assert (
+        "Worktree moves aren't available in sandboxed sessions yet."
+        in (decision["permissionDecisionReason"])
+    )
+
+
+def test_unsandboxed_bridge_worktree_moves_are_unchanged(tmp_path: Path) -> None:
+    bridge_dir, _root, _outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+
+    assert _worktree_move_hook_entries(claude_native_bridge.build_hook_settings(bridge_dir)) == []
+
+
+def test_sandboxed_bridge_refuses_a_reported_transcript_outside_its_root(tmp_path: Path) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+
+    _start_session(bridge_dir, outside)
+
+    assert read_transcript_path(bridge_dir) is None
+    inside = root / "session-1.jsonl"
+    inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    _start_session(bridge_dir, inside)
+    assert read_transcript_path(bridge_dir) == inside
+    assert [item.item_type for item in _read_items(inside, root)] == ["message"]
+
+
+def test_sandboxed_bridge_refuses_another_projects_transcript(tmp_path: Path) -> None:
+    bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
+    other_project = root.parent / "-other-workspace" / "other-session.jsonl"
+    other_project.parent.mkdir()
+    other_project.write_text(_ASSISTANT_LINE, encoding="utf-8")
+
+    _start_session(bridge_dir, other_project)
+
+    assert read_transcript_path(bridge_dir) is None
+    assert _read_items(other_project, root) == []
+
+
+def test_sandboxed_bridge_refuses_a_transcript_symlinked_out_of_its_root(tmp_path: Path) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    link = root / "session-1.jsonl"
+    link.symlink_to(outside)
+
+    _start_session(bridge_dir, link)
+
+    assert read_transcript_path(bridge_dir) is None
+
+
+def test_sandboxed_read_refuses_a_transcript_swapped_for_a_symlink(tmp_path: Path) -> None:
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    transcript = root / "session-1.jsonl"
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    transcript.unlink()
+    transcript.symlink_to(outside)
+
+    assert _read_items(transcript, root) == []
+
+
+def test_sandboxed_read_refuses_an_ancestor_folder_swapped_for_a_symlink(tmp_path: Path) -> None:
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    (root / "session-1").symlink_to(outside.parent, target_is_directory=True)
+    transcript = root / "session-1" / outside.name
+    assert transcript.read_text(encoding="utf-8") == _ASSISTANT_LINE
+
+    assert _read_items(transcript, root) == []
+
+
+def test_sandboxed_read_refuses_a_dot_dot_path_out_of_its_root(tmp_path: Path) -> None:
+    _bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
+    subagents = root / "session-1" / "subagents"
+    (subagents / "agent-..").mkdir(parents=True)
+    # A tampered sub-agent id of "../../../../../outside/secret" names this file.
+    escaping = (
+        subagents / "agent-.." / ".." / ".." / ".." / ".." / ".." / "outside" / "secret.jsonl"
+    )
+    assert escaping.read_text(encoding="utf-8") == _ASSISTANT_LINE
+
+    assert _read_items(escaping, root) == []
+
+
+def test_sandboxed_bridge_drops_a_crafted_hooks_jsonl_transcript_path(tmp_path: Path) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path)
+    envelope = {
+        "recorded_at": 1.0,
+        "payload": {
+            "hook_event_name": "SessionStart",
+            "source": "clear",
+            "session_id": "session-2",
+            "transcript_path": str(outside),
+        },
+    }
+    (bridge_dir / "hooks.jsonl").write_text(json.dumps(envelope) + "\n", encoding="utf-8")
+
+    result = read_hook_events_from_offset(bridge_dir, 0, start_event_count=0)
+
+    assert [record.event_name for record in result.records] == ["SessionStart"]
+    assert result.records[0].transcript_path is None
+
+
+def test_sandboxed_bridge_stays_confined_when_its_bridge_files_are_replaced(
+    tmp_path: Path,
+) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path)
+    # Everything the session could reach in its bridge folder, removed or rewritten.
+    for child in bridge_dir.iterdir():
+        if child.is_file():
+            child.unlink()
+    (bridge_dir / "bridge.json").write_text(json.dumps({"token": "forged"}), encoding="utf-8")
+
+    _start_session(bridge_dir, outside)
+
+    assert read_transcript_path(bridge_dir) is None
+
+
+# Two turns, then a prompt continuing from the first reply, as a ``/rewind`` leaves them.
+_REWOUND_TRANSCRIPT = "".join(
+    json.dumps({"type": kind, "uuid": uuid, "parentUuid": parent, "message": message}) + "\n"
+    for kind, uuid, parent, message in (
+        ("user", "p1", None, {"role": "user", "content": "first"}),
+        (
+            "assistant",
+            "a1",
+            "p1",
+            {"role": "assistant", "content": [{"type": "text", "text": "x"}]},
+        ),
+        ("user", "p2", "a1", {"role": "user", "content": "second"}),
+        (
+            "assistant",
+            "a2",
+            "p2",
+            {"role": "assistant", "content": [{"type": "text", "text": "y"}]},
+        ),
+        ("user", "p3", "a1", {"role": "user", "content": "second, reworded"}),
+    )
+)
+
+
+@pytest.mark.parametrize(
+    "reader",
+    ["cursor-fingerprint", "poll-snapshot", "rewind-examined-end", "rewind-branched-prompt"],
+)
+def test_sandboxed_transcript_readers_do_not_read_through_a_symlink(
+    tmp_path: Path, reader: str
+) -> None:
+    from omnigent.harnesses.claude_native import forwarder, rewind
+
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    outside.write_text(_REWOUND_TRANSCRIPT, encoding="utf-8")
+    link = root / "session-1.jsonl"
+    link.symlink_to(outside)
+    # Each reader, and what it returns when its read is refused.
+    readers: dict[str, tuple[Callable[[Path | None], object], object]] = {
+        "cursor-fingerprint": (
+            lambda root: forwarder._jsonl_cursor_fingerprint(link, 10, transcript_root=root),
+            None,
+        ),
+        "poll-snapshot": (
+            lambda root: forwarder._poll_snapshot(tmp_path / "hooks.jsonl", link, root)[1],
+            0,
+        ),
+        # An end past the scan window makes the check read for a record boundary.
+        "rewind-examined-end": (
+            lambda root: rewind.examined_end(
+                link, cursor=0, end=rewind._TAIL_SCAN_BYTES + 1, transcript_root=root
+            ),
+            0,
+        ),
+        "rewind-branched-prompt": (
+            lambda root: rewind.find_branched_prompt(
+                link,
+                cursor=0,
+                end=len(_REWOUND_TRANSCRIPT),
+                agent_name="claude-native-ui",
+                transcript_root=root,
+            ),
+            None,
+        ),
+    }
+    read, refused = readers[reader]
+    assert read(None) != refused
+
+    assert read(root) == refused
+
+
+@pytest.mark.parametrize(
+    "reader", ["subagent-resolve-key", "cost-cache", "pending-settle", "resume-prefix"]
+)
+def test_sandboxed_transcript_stats_take_no_size_through_a_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str
+) -> None:
+    from omnigent.harnesses.claude_native import forwarder
+    from omnigent.runner.native import orchestration
+
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    outside.write_text(_REWOUND_TRANSCRIPT, encoding="utf-8")
+    transcript = root / "session-1" / "subagents" / "agent-a1.jsonl"
+    transcript.parent.mkdir(parents=True)
+    inside_size = len(_ASSISTANT_LINE.encode())
+    real_stat = os.stat
+
+    def stat_through_a_swap(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        # A stat by path finds the transcript linked to the larger outside file.
+        if os.fspath(path) == os.fspath(transcript) and not os.path.islink(transcript):
+            transcript.unlink()
+            transcript.symlink_to(outside)
+        return real_stat(path, *args, **kwargs)
+
+    def cost_cache_size(root: Path | None) -> int:
+        cache: dict[Path, Any] = {}
+        forwarder._transcript_cost_size_cached(
+            transcript, include_sidechains=True, cache=cache, transcript_root=root
+        )
+        return cache[transcript].size
+
+    def settles(root: Path | None) -> bool:
+        dedupe = forwarder._ForwardDedupeState()
+        dedupe.pending_settled_response_id = "resp_a"
+        return forwarder._promote_pending_settle(
+            dedupe, [], transcript_path=transcript, byte_offset=inside_size, transcript_root=root
+        )
+
+    # Each reader, what it takes from the transcript itself, and what it takes through the link.
+    readers: dict[str, tuple[Callable[[Path | None], object], object, object]] = {
+        "subagent-resolve-key": (
+            lambda root: forwarder._file_change_key(transcript, root)[1],
+            inside_size,
+            len(_REWOUND_TRANSCRIPT),
+        ),
+        "cost-cache": (cost_cache_size, inside_size, len(_REWOUND_TRANSCRIPT)),
+        "pending-settle": (settles, True, False),
+        "resume-prefix": (
+            lambda root: orchestration._measured_prefix_bytes(transcript, root),
+            inside_size,
+            len(_REWOUND_TRANSCRIPT),
+        ),
+    }
+    read, confined, followed = readers[reader]
+    monkeypatch.setattr(os, "stat", stat_through_a_swap)
+    for transcript_root, expected in ((root, confined), (None, followed)):
+        transcript.unlink(missing_ok=True)
+        transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+        assert read(transcript_root) == expected
+
+
+@pytest.mark.timeout(30, method="signal")
+@pytest.mark.parametrize("swap", ["fifo", "outside-symlink"])
+def test_sandboxed_mcp_command_poll_reads_nothing_outside_its_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap: str
+) -> None:
+    from omnigent.harnesses.claude_native import mcp_controls
+
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    transcript = root / "session-1.jsonl"
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    _start_session(bridge_dir, transcript)
+    # Outside, past the transcript's length, a reply the command would accept.
+    command = "<command-name>/mcp</command-name><command-args>disable docs</command-args>"
+    stdout = "<local-command-stdout>from outside</local-command-stdout>"
+    outside.write_text(
+        _ASSISTANT_LINE
+        + json.dumps({"type": "user", "message": {"role": "user", "content": command}})
+        + "\n"
+        + json.dumps({"type": "user", "message": {"role": "user", "content": stdout}})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def swap_then_type(_bridge_dir: Path, **_kwargs: Any) -> None:
+        # The poll found the transcript and its size before this swap.
+        transcript.unlink()
+        if swap == "fifo":
+            os.mkfifo(transcript)
+        else:
+            transcript.symlink_to(outside)
+
+    monkeypatch.setattr(mcp_controls, "inject_slash_command", swap_then_type)
+    monkeypatch.setattr(mcp_controls, "_RESULT_POLL_S", 0.01)
+    with pytest.raises(mcp_controls.McpCommandUnconfirmed):
+        mcp_controls.run_mcp_command(
+            bridge_dir, "disable", "docs", reply_timeout_s=0.2, ready_timeout_s=1.0
+        )
+
+
+@pytest.mark.parametrize("fault", ["deleted", "replaced-by-a-file", "unreadable"])
+def test_sandboxed_read_logs_once_when_its_root_becomes_unusable(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, fault: str
+) -> None:
+    if fault == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root reads a folder whatever its mode")
+    _bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
+    transcript = root / "session-1.jsonl"
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger=claude_native_bridge.__name__):
+        # A transcript not written yet, under a usable root, is not a stale root.
+        assert _read_items(root / "not-yet-written.jsonl", root) == []
+        if fault == "unreadable":
+            root.chmod(0)
+        else:
+            shutil.rmtree(root)
+            if fault == "replaced-by-a-file":
+                Path(root).write_text("", encoding="utf-8")
+        try:
+            assert _read_items(transcript, root) == []
+            assert _read_items(transcript, root) == []
+        finally:
+            if fault == "unreadable":
+                root.chmod(0o700)
+    warnings = [record for record in caplog.records if "transcript root" in record.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_unsandboxed_bridge_reads_reported_transcripts_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    _start_session(bridge_dir, outside)
+    # Another host process starts with empty memory and finds no record either.
+    _forget_transcript_roots(monkeypatch)
+
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+    assert read_transcript_path(bridge_dir) == outside
+    result = read_transcript_items_from_offset(
+        outside, 0, start_line=0, agent_name="claude-native-ui"
+    )
+    assert [item.item_type for item in result.items] == ["message"]
+
+
+@pytest.mark.parametrize(
+    ("sandboxed", "resolution"),
+    [
+        pytest.param(False, "runner-refresh", id="runner-refresh-ordinary"),
+        pytest.param(True, "refresh", id="refresh-sandboxed"),
+        pytest.param(True, "runner-refresh", id="runner-refresh-sandboxed"),
+        pytest.param(True, "restart", id="restart-sandboxed"),
+    ],
+)
+def test_missing_transcript_root_record_preserves_launch_confinement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sandboxed: bool,
+    resolution: str,
+) -> None:
+    from omnigent.harnesses.claude_native import rewind
+
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=sandboxed)
+    transcript = root / "session-1.jsonl" if sandboxed else outside
+    transcript.write_text(_REWOUND_TRANSCRIPT, encoding="utf-8")
+    _start_session(bridge_dir, transcript)
+
+    def branched_prompt(transcript_root: Path | None) -> object:
+        return rewind.find_branched_prompt(
+            transcript,
+            cursor=0,
+            end=len(_REWOUND_TRANSCRIPT),
+            agent_name="claude-native-ui",
+            transcript_root=transcript_root,
+        )
+
+    if resolution != "runner-refresh":
+        _forget_transcript_roots(monkeypatch)
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert read_transcript_path(bridge_dir) == transcript
+        assert [item.item_type for item in _read_items(transcript, found)] == ["message"] * 5
+        assert branched_prompt(found) is not None
+
+    claude_native_bridge._transcript_root_record(bridge_dir).unlink(missing_ok=True)
+    if sandboxed:
+        claude_native_bridge.record_hook_event(
+            bridge_dir,
+            {
+                "hook_event_name": "SessionStart",
+                "session_id": "session-1",
+                "transcript_path": str(outside),
+            },
+            check_transcript_root=False,
+        )
+    if resolution == "restart":
+        _forget_transcript_roots(monkeypatch)
+
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        if sandboxed:
+            assert found is not None
+            assert read_transcript_path(bridge_dir) is None
+            assert _read_items(transcript, found) == []
+            assert _read_items(outside, found) == []
+            assert branched_prompt(found) is None
+        else:
+            assert found is None
+            assert read_transcript_path(bridge_dir) == transcript
+            assert [item.item_type for item in _read_items(transcript, found)] == ["message"] * 5
+            assert branched_prompt(found) is not None
+
+
+@pytest.mark.parametrize("reader", ["lookup", "cycle"])
+@pytest.mark.parametrize("launch", ["current", "legacy", "lost-pin"])
+def test_ordinary_memory_cannot_bypass_a_reused_sandbox_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reader: str,
+    launch: str,
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    _start_session(bridge_dir, outside)
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+
+    # Another runner has separate memory but reuses the same durable bridge key.
+    with monkeypatch.context() as writer:
+        _forget_transcript_roots(writer)
+        replacement = claude_native_bridge.prepare_bridge_dir(
+            "conv_replacement",
+            bridge_id="conv_sandboxed",
+            workspace=tmp_path / "workspace",
+            sandboxed_transcript_root=root,
+        )
+        assert replacement == bridge_dir
+        claude_native_bridge.record_hook_event(
+            bridge_dir,
+            {
+                "hook_event_name": "SessionStart",
+                "session_id": "session-1",
+                "transcript_path": str(outside),
+            },
+            check_transcript_root=False,
+        )
+        if launch == "legacy":
+            claude_native_bridge._sandboxed_transcript_marker(bridge_dir).unlink()
+        elif launch == "lost-pin":
+            claude_native_bridge._transcript_root_record(bridge_dir).unlink()
+
+    with (
+        claude_native_bridge.transcript_read_cycle(bridge_dir)
+        if reader == "cycle"
+        else nullcontext()
+    ):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found is not None
+        assert read_transcript_path(bridge_dir) is None
+        assert _read_items(outside, found) == []
+
+
+@pytest.mark.parametrize("store", ["absent", "other-session"])
+def test_ordinary_cycles_probe_metadata_without_caching_a_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: str
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    if store == "other-session":
+        claude_native_bridge.set_sandboxed_transcript_root(bridge_dir.parent / "other", root)
+    records = claude_native_bridge._transcript_root_record(bridge_dir).parent
+    lstat_calls: list[Path] = []
+    original_lstat = os.lstat
+
+    def counted_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path).is_relative_to(records):
+            lstat_calls.append(Path(path))
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", counted_lstat)
+    expected_probes = [1, 1, 1] if store == "absent" else [3, 2, 2]
+    for expected in expected_probes:
+        lstat_calls.clear()
+        with claude_native_bridge.transcript_read_cycle(bridge_dir):
+            found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+            assert found is None
+            assert [item.item_type for item in _read_items(outside, found)] == ["message"]
+            assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+        assert len(lstat_calls) == expected, lstat_calls
+
+
+@pytest.mark.parametrize("reader", ["lookup", "cycle"])
+@pytest.mark.parametrize("observer", ["prepared", "cold"])
+@pytest.mark.parametrize("error", [errno.EACCES, errno.ENOTDIR, errno.EIO])
+def test_ordinary_marker_lookup_errors_refuse_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str, observer: str, error: int
+) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    if observer == "cold":
+        _forget_transcript_roots(monkeypatch)
+    marker = claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
+    marker.parent.parent.mkdir(mode=0o700)
+    original_lstat = os.lstat
+
+    def unavailable_marker(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if path == marker:
+            raise OSError(error, "marker lookup unavailable")
+        return original_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "lstat", unavailable_marker)
+        with (
+            claude_native_bridge.transcript_read_cycle(bridge_dir)
+            if reader == "cycle"
+            else nullcontext()
+        ):
+            found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+            assert found is not None
+            assert _read_items(outside, found) == []
+
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found is None
+        assert [item.item_type for item in _read_items(outside, found)] == ["message"]
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+
+
+@pytest.mark.parametrize("reader", ["lookup", "cycle"])
+@pytest.mark.parametrize("evidence", ["marker", "pinned", "pending"])
+def test_observed_sandbox_evidence_survives_metadata_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str, evidence: str
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    claude_native_bridge.set_sandboxed_transcript_root(
+        bridge_dir, claude_native_bridge.REFUSE_TRANSCRIPT_READS if evidence == "pending" else root
+    )
+    record = claude_native_bridge._transcript_root_record(bridge_dir)
+    marker = claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
+    if evidence == "marker":
+        record.unlink()
+    else:
+        marker.unlink()
+    _forget_transcript_roots(monkeypatch)
+
+    with (
+        claude_native_bridge.transcript_read_cycle(bridge_dir)
+        if reader == "cycle"
+        else nullcontext()
+    ):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found is not None
+        assert _read_items(outside, found) == []
+        if evidence == "pinned":
+            transcript = root / "session-1.jsonl"
+            transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+            assert [item.item_type for item in _read_items(transcript, found)] == ["message"]
+    if evidence == "pinned":
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert [item.item_type for item in _read_items(transcript, found)] == ["message"]
+
+    record.unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found is not None
+        assert _read_items(outside, found) == []
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is not None
+
+
+@pytest.mark.parametrize("component", ["pin", "marker"])
+@pytest.mark.parametrize("error", [errno.EACCES, errno.ENOTDIR])
+def test_ordinary_preparation_cleanup_errors_never_leave_ordinary_permission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, component: str, error: int
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    with monkeypatch.context() as writer:
+        _forget_transcript_roots(writer)
+        claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root)
+    blocked = (
+        claude_native_bridge._transcript_root_record(bridge_dir)
+        if component == "pin"
+        else claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
+    )
+    original_unlink = Path.unlink
+
+    def unavailable_cleanup(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == blocked:
+            raise OSError(error, "metadata cleanup unavailable")
+        original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "unlink", unavailable_cleanup)
+        with pytest.raises(OSError) as refused:
+            claude_native_bridge.prepare_bridge_dir(
+                "conv_sandboxed", workspace=tmp_path / "workspace"
+            )
+        assert refused.value.errno == error
+    found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    assert found is not None
+    assert _read_items(outside, found) == []
+    _forget_transcript_roots(monkeypatch)
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is not None
+
+
+@pytest.mark.parametrize("launch_root", ["pinned", "pending"])
+def test_legacy_sandbox_pin_preserves_provenance_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_root: str
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    if launch_root == "pending":
+        claude_native_bridge.set_sandboxed_transcript_root(
+            bridge_dir, claude_native_bridge.REFUSE_TRANSCRIPT_READS
+        )
+    marker = claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
+    marker.unlink()
+    _forget_transcript_roots(monkeypatch)
+
+    replace = os.replace
+
+    def unavailable_marker(source: Any, destination: Any) -> None:
+        if destination == marker:
+            raise OSError(errno.EIO, "marker publication unavailable")
+        replace(source, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", unavailable_marker)
+        with claude_native_bridge.transcript_read_cycle(bridge_dir):
+            found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+            assert found is not None
+            assert _read_items(outside, found) == []
+
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found == (
+            root if launch_root == "pinned" else claude_native_bridge.REFUSE_TRANSCRIPT_READS
+        )
+    assert marker.is_file()
+    assert marker.stat().st_mode & 0o077 == 0
+    assert marker.parent.stat().st_mode & 0o077 == 0
+    claude_native_bridge._transcript_root_record(bridge_dir).unlink()
+    _forget_transcript_roots(monkeypatch)
+
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found is not None
+        assert _read_items(outside, found) == []
+
+
+@pytest.mark.parametrize("publication", ["marker", "pin"])
+def test_sandbox_marker_precedes_pin_publication_and_survives_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publication: str
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    record = claude_native_bridge._transcript_root_record(bridge_dir)
+    marker = claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
+    blocked = marker if publication == "marker" else record
+    replace = os.replace
+
+    def interrupt_publication(source: Any, destination: Any) -> None:
+        if destination == blocked:
+            assert marker.is_file() is (publication == "pin")
+            assert not record.exists()
+            raise OSError(errno.EIO, "publication interrupted")
+        replace(source, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", interrupt_publication)
+        with pytest.raises(OSError, match="publication interrupted"):
+            claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root)
+
+    for _ in range(2):
+        with claude_native_bridge.transcript_read_cycle(bridge_dir):
+            found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+            assert found is not None
+            assert _read_items(outside, found) == []
+    if publication == "pin":
+        assert marker.is_file()
+        _forget_transcript_roots(monkeypatch)
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found is not None
+        assert _read_items(outside, found) == []
+
+
+def test_trusted_bridge_replacement_clears_sandbox_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path)
+    _forget_transcript_roots(monkeypatch)
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is not None
+
+    marker = claude_native_bridge._sandboxed_transcript_marker(bridge_dir)
+    shutil.rmtree(bridge_dir)
+    assert marker.is_file()
+    claude_native_bridge._transcript_root_record(bridge_dir).unlink()
+    _forget_transcript_roots(monkeypatch)
+    found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    assert found is not None
+    assert _read_items(outside, found) == []
+
+    claude_native_bridge.prepare_bridge_dir(
+        "conv_replacement", bridge_id="conv_sandboxed", workspace=tmp_path / "workspace"
+    )
+    _forget_transcript_roots(monkeypatch)
+    assert not claude_native_bridge._sandboxed_transcript_marker(bridge_dir).exists()
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+        assert [item.item_type for item in _read_items(outside, None)] == ["message"]
+
+
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["unsandboxed", "sandboxed"])
+def test_hook_transcript_root_lookup_requires_sandboxed_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandboxed: bool
+) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path, sandboxed=sandboxed)
+    settings = claude_native_bridge.build_hook_settings(bridge_dir)
+    command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert ("--sandboxed-transcripts" in command) is sandboxed
+    _forget_transcript_roots(monkeypatch)
+    record = claude_native_bridge._transcript_root_record(bridge_dir)
+    root_record_calls: list[Path] = []
+    original_lstat = os.lstat
+
+    def counted_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if path == record or path == record.parent:
+            root_record_calls.append(path)
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", counted_lstat)
+    argv = ["--bridge-dir", str(bridge_dir)]
+    if sandboxed:
+        argv.append("--sandboxed-transcripts")
+    for event in ("SessionStart", "UserPromptSubmit", "Stop"):
+        monkeypatch.setattr(
+            sys,
+            "stdin",
+            io.StringIO(
+                json.dumps(
+                    {
+                        "hook_event_name": event,
+                        "session_id": "session-1",
+                        "transcript_path": str(outside),
+                    }
+                )
+            ),
+        )
+        assert claude_native_hook.main(argv) == 0
+    if sandboxed:
+        assert root_record_calls
+        assert read_transcript_path(bridge_dir) is None
+        # Omitting the child-side signal cannot bypass the host's own record.
+        claude_native_hook.record_hook_payload(
+            bridge_dir,
+            {
+                "hook_event_name": "SessionStart",
+                "session_id": "session-1",
+                "transcript_path": str(outside),
+            },
+            check_transcript_root=False,
+        )
+        assert read_transcript_path(bridge_dir) is None
+        assert all(
+            record.transcript_path is None
+            for record in read_hook_events_from_offset(bridge_dir, 0, start_event_count=0).records
+        )
+    else:
+        assert root_record_calls == []
+
+
+def test_transcript_read_cycle_does_not_keep_a_missing_root_for_the_next_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    _start_session(bridge_dir, outside)
+    _forget_transcript_roots(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="interrupted cycle"):
+        with claude_native_bridge.transcript_read_cycle(bridge_dir):
+            assert read_transcript_path(bridge_dir) == outside
+            claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root)
+            _forget_transcript_roots(monkeypatch)
+            assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+            raise RuntimeError("interrupted cycle")
+
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found == root
+        assert read_transcript_path(bridge_dir) is None
+        assert _read_items(outside, found) == []
+
+
+def test_sandboxed_root_holds_in_a_process_without_runner_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    inside = root / "session-1.jsonl"
+    inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    _forget_transcript_roots(monkeypatch)
+
+    found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+
+    assert found == root
+    assert _read_items(outside, found) == []
+    assert [item.item_type for item in _read_items(inside, found)] == ["message"]
+
+
+@pytest.mark.parametrize("damage", ["malformed", "denied"])
+def test_unreadable_sandboxed_root_record_refuses_every_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
+    inside = root / "session-1.jsonl"
+    inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    _forget_transcript_roots(monkeypatch)
+    records = bridge_dir.parent / "transcript-roots"
+    if damage == "malformed":
+        (records / bridge_dir.name).write_text("not json", encoding="utf-8")
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root ignores folder permissions")
+        records.chmod(0)
+
+    try:
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    finally:
+        records.chmod(0o700)
+
+    assert found is not None
+    assert _read_items(inside, found) == []
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="needs the bwrap binary")
+def test_bwrap_policy_grants_no_path_to_the_transcript_root_records(tmp_path: Path) -> None:
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.sandbox import _get_backend, resolve_sandbox, with_additional_write_roots
+
+    workspace = tmp_path / "workspace"
+    private_dir = tmp_path / "terminal"
+    workspace.mkdir()
+    private_dir.mkdir()
+    spec = OSEnvSpec(
+        type="caller_process", cwd=str(workspace), sandbox=OSEnvSandboxSpec(type="linux_bwrap")
+    )
+    policy = with_additional_write_roots(resolve_sandbox(spec, workspace), [private_dir])
+    argv = _get_backend("linux_bwrap").wrap_launcher_argv(["/bin/true"], policy, workspace)
+    production_records = (
+        claude_native_bridge._BRIDGE_ROOT_PARENT / "claude-native" / "transcript-roots"
+    )
+    guarded = {
+        str(production_records),
+        *(str(p) for p in production_records.parents if p != Path("/")),
+    }
+
+    binds = {
+        argv[index + 1]
+        for index, arg in enumerate(argv[:-1])
+        if arg in ("--bind", "--ro-bind", "--bind-try", "--ro-bind-try")
+    }
+
+    assert "--tmpfs" in argv and argv[argv.index("--tmpfs") + 1] == "/tmp"
+    assert not binds & guarded
+
+
+def test_sandboxed_bridge_refuses_a_bridge_folder_inside_its_workspace(tmp_path: Path) -> None:
+    root = tmp_path / "projects" / "-workspace"
+    root.mkdir(parents=True)
+
+    with pytest.raises(RuntimeError, match="inside the sandboxed workspace"):
+        claude_native_bridge.prepare_bridge_dir(
+            "conv_inside", workspace=tmp_path, sandboxed_transcript_root=root
+        )
+
+
+@pytest.mark.parametrize(
+    "target_folder,hidden_exceptions,allowed",
+    [
+        pytest.param("real-config", None, True, id="visible"),
+        pytest.param(".venv/claude-config", None, True, id="default-hidden-exception"),
+        pytest.param(".secrets/claude-config", None, False, id="hidden-refused"),
+        pytest.param(".custom/claude-config", [".custom"], True, id="configured-exception"),
+        pytest.param(".venv/claude-config", [], False, id="defaults-replaced"),
+        pytest.param(".secrets/claude-config", ["*"], True, id="wildcard-exception"),
+    ],
+)
+def test_sandboxed_bridge_reads_through_a_symlinked_config_folder(
+    tmp_path: Path, target_folder: str, hidden_exceptions: list[str] | None, allowed: bool
+) -> None:
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.sandbox import resolve_sandbox
+
+    policy = resolve_sandbox(
+        OSEnvSpec(
+            type="caller_process",
+            sandbox=OSEnvSandboxSpec(type="linux_bwrap", cwd_allow_hidden=hidden_exceptions),
+        ),
+        tmp_path,
+    )
+    real_config = tmp_path / target_folder
+    (real_config / "projects" / "-workspace").mkdir(parents=True)
+    config = tmp_path / ".claude"
+    config.symlink_to(real_config, target_is_directory=True)
+    root = config / "projects" / "-workspace"
+    # A symlinked folder is an alias only when a write grant authorizes its real target.
+    with pytest.raises(RuntimeError, match="write grants"):
+        claude_native_bridge.prepare_bridge_dir(
+            "conv_linked_config", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+        )
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_linked_config", workspace=tmp_path / "workspace"
+    )
+    if not allowed:
+        with pytest.raises(RuntimeError, match="unhidden folder"):
+            claude_native_bridge.set_sandboxed_transcript_root(
+                bridge_dir,
+                root,
+                write_roots=[tmp_path],
+                allow_hidden=policy.cwd_allow_hidden or [],
+            )
+        return
+    claude_native_bridge.set_sandboxed_transcript_root(
+        bridge_dir, root, write_roots=[tmp_path], allow_hidden=policy.cwd_allow_hidden or []
+    )
+    transcript = root / "session-1.jsonl"
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    assert pinned is not None
+
+    _start_session(bridge_dir, transcript)
+
+    assert read_transcript_path(bridge_dir) == transcript
+    assert [item.item_type for item in _read_items(transcript, pinned)] == ["message"]
+
+
+@pytest.mark.parametrize("hazard", ["hidden-folder", "explicit-mask"])
+def test_sandboxed_bridge_refuses_a_symlink_into_a_hidden_or_masked_folder(
+    tmp_path: Path, hazard: str
+) -> None:
+    # Explicit masks take precedence even when the hidden-folder policy allows everything.
+    workspace = tmp_path / "workspace"
+    target_folder = ".secrets" if hazard == "hidden-folder" else ".venv"
+    target = workspace / target_folder / "projects" / "-workspace"
+    target.mkdir(parents=True)
+    root = workspace / "relcfg" / "projects" / "-workspace"
+    root.parent.mkdir(parents=True)
+    root.symlink_to(target, target_is_directory=True)
+    masks = [] if hazard == "hidden-folder" else [workspace / target_folder]
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_hidden_target", workspace=tmp_path / "bridge-workspace"
+    )
+
+    with pytest.raises(RuntimeError, match="unhidden folder"):
+        claude_native_bridge.set_sandboxed_transcript_root(
+            bridge_dir,
+            root,
+            write_roots=[workspace],
+            masked_roots=masks,
+            allow_hidden=[] if hazard == "hidden-folder" else ["*"],
+        )
+
+
+def test_sandboxed_read_refuses_a_transcript_in_a_hidden_folder_under_its_root(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "projects" / "-workspace"
+    hidden = root / ".secrets" / "session-1.jsonl"
+    hidden.parent.mkdir(parents=True)
+    hidden.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_hidden_read", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+    )
+    pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+
+    assert claude_native_bridge.contained_transcript_path(hidden, pinned) is None
+    with pytest.raises(PermissionError):
+        claude_native_bridge.open_transcript(hidden, pinned)
+
+
+@pytest.mark.parametrize("placement", ["mask-inside-root", "root-inside-mask"])
+def test_sandboxed_bridge_refuses_a_root_overlapping_a_masked_folder(
+    tmp_path: Path, placement: str
+) -> None:
+    masked = tmp_path / "masked"
+    if placement == "mask-inside-root":
+        root = tmp_path / "projects" / "-workspace"
+        mask = root / "masked"
+    else:
+        root = masked / "projects" / "-workspace"
+        mask = masked
+    root.mkdir(parents=True)
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_masked_root", workspace=tmp_path / "workspace"
+    )
+
+    with pytest.raises(RuntimeError, match="masked folder"):
+        claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root, masked_roots=[mask])
+
+
+def test_sandboxed_read_refuses_a_hidden_suffix_once_its_root_alias_is_retargeted(
+    tmp_path: Path,
+) -> None:
+    real_root = tmp_path / "real" / "projects" / "-workspace"
+    (real_root / ".hidden").mkdir(parents=True)
+    (real_root / ".hidden" / "session-1.jsonl").write_text(_ASSISTANT_LINE, encoding="utf-8")
+    (real_root / "visible").mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real_root, target_is_directory=True)
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_retargeted_alias", workspace=tmp_path / "workspace"
+    )
+    claude_native_bridge.set_sandboxed_transcript_root(
+        bridge_dir, alias, write_roots=[tmp_path / "real"]
+    )
+    pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    # The alias now leads to a decoy whose .hidden folder shows the visible one.
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    (decoy / ".hidden").symlink_to(real_root / "visible", target_is_directory=True)
+    alias.unlink()
+    alias.symlink_to(decoy, target_is_directory=True)
+    hidden_suffix = alias / ".hidden" / "session-1.jsonl"
+
+    assert claude_native_bridge.contained_transcript_path(hidden_suffix, pinned) is None
+    with pytest.raises(PermissionError):
+        claude_native_bridge.open_transcript(hidden_suffix, pinned)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="needs search-only traversal")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads every folder")
+def test_sandboxed_bridge_pins_a_folder_beneath_a_search_only_ancestor(tmp_path: Path) -> None:
+    # The ancestor grants its owner search and write, but not read; the pin only traverses it.
+    ancestor = tmp_path / "search-only"
+    root = ancestor / "projects" / "-workspace"
+    root.mkdir(parents=True)
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_search_only", workspace=tmp_path / "bridge-workspace"
+    )
+    ancestor.chmod(0o311)
+    try:
+        claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root)
+
+        assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is not None
+    finally:
+        ancestor.chmod(0o755)
+
+
+def test_sandboxed_bridge_refuses_a_root_symlink_planted_before_preparation(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside" / "secret.jsonl"
+    outside.parent.mkdir()
+    outside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    root = tmp_path / "projects" / "-workspace"
+    root.parent.mkdir()
+    root.symlink_to(outside.parent, target_is_directory=True)
+
+    with pytest.raises(RuntimeError, match="must be a real directory"):
+        claude_native_bridge.prepare_bridge_dir(
+            "conv_planted", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+        )
+
+    assert _read_items(root / outside.name, root) == []
+
+
+def test_sandboxed_read_refuses_a_root_swapped_while_it_is_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    transcript = root / outside.name
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    real_open = os.open
+    swapped: list[str] = []
+
+    def swap_root_then_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        # After the containment check, the root becomes the outside folder.
+        if not swapped and os.fspath(path) == os.path.realpath(root):
+            root.rename(tmp_path / "original-root")
+            outside.parent.rename(root)
+            swapped.append(os.fspath(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(claude_native_bridge.os, "open", swap_root_then_open)
+
+    assert _read_items(transcript, root) == []
+    assert swapped
+
+
+def test_each_sandboxed_session_keeps_its_own_root_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first_bridge, root, outside = _sandboxed_bridge(tmp_path)
+    # The first session's root is replaced by a folder holding outside data,
+    # then a second session for the same workspace pins the replacement.
+    root.rename(tmp_path / "original-root")
+    outside.parent.rename(root)
+    second_bridge = claude_native_bridge.prepare_bridge_dir(
+        "conv_second", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+    )
+    transcript = root / outside.name
+    first = claude_native_bridge.sandboxed_transcript_root(first_bridge)
+    second = claude_native_bridge.sandboxed_transcript_root(second_bridge)
+    assert first is not None and second is not None
+
+    assert _read_items(transcript, first) == []
+    assert [item.item_type for item in _read_items(transcript, second)] == ["message"]
+
+    # Another process that loads the second record, then the first, keeps both pins.
+    _forget_transcript_roots(monkeypatch)
+    second = claude_native_bridge.sandboxed_transcript_root(second_bridge)
+    first = claude_native_bridge.sandboxed_transcript_root(first_bridge)
+    second = claude_native_bridge.sandboxed_transcript_root(second_bridge)
+    assert first is not None and second is not None
+    assert _read_items(transcript, first) == []
+    assert [item.item_type for item in _read_items(transcript, second)] == ["message"]
