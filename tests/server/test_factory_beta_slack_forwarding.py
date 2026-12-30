@@ -918,6 +918,48 @@ async def test_hardened_forward_saves_its_cap_before_delivery(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caps_enabled", [True, False], ids=["saved-input", "dispatched"])
+async def test_a_replayed_forward_is_refused_and_the_next_message_in_its_thread_isnt(
+    manager: Any, monkeypatch: pytest.MonkeyPatch, caps_enabled: bool
+) -> None:
+    """A forward's message is noted once the Lead's input is saved, so a replay of it is refused
+    as a duplicate, while another message in the same thread is forwarded."""
+    env, sent = manager, []
+    env.app.state.factory_forwarded_caps_enabled = lambda: caps_enabled
+    runner = _fake_runner(monkeypatch, sent)
+
+    async def forward(message_ts: str, text: str) -> httpx.Response:
+        message = f"Slack C0FORWARD {message_ts}\nroot 1700000000.000100\n{text}"
+        event = {"type": "session_message", "data": {"message": message}}
+        return await env.client.post("/v1/sessions/lead/events", headers=env.headers, json=event)
+
+    def saved(text: str) -> int:
+        conversations = env.conversations
+        items = [*conversations.list_items(env.router).data]
+        items += conversations.list_pending_inputs(env.router)
+        return len(
+            {item.id for item in items if text in json.dumps(item.model_dump(), default=str)}
+        )
+
+    try:
+        first = await forward("1700000000.000100", "Login fails")
+        assert first.is_success, first.text
+        assert saved("Login fails") == 1
+        replayed = await forward("1700000000.000100", "Login fails")
+        assert replayed.status_code == 409, replayed.text
+        assert replayed.json()["error"] == {
+            "code": ErrorCode.CONFLICT,
+            "message": forwarding.ALREADY_FORWARDED,
+        }
+        assert saved("Login fails") == 1
+        later = await forward("1700000000.000200", "Billing is wrong too")
+        assert later.is_success, later.text
+        assert saved("Billing is wrong too") == 1
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
 async def test_a_seventh_forward_retries_after_an_earlier_input_ends(
     manager: Any,
     monkeypatch: pytest.MonkeyPatch,

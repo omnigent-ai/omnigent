@@ -25,6 +25,8 @@ class ForwardingDestination:
     context: str
     #: What the forward's connection-delivery notice names.
     delivery: ConnectionDelivery | None = None
+    #: The forwarded message's key, noted once the forward is saved.
+    replay: str | None = None
 
 
 def forwarding_destination(
@@ -33,6 +35,7 @@ def forwarding_destination(
     source: Conversation,
     *,
     input_available: bool = True,
+    message: object = None,
 ) -> ForwardingDestination | None:
     """Run the beta hook only when the server has a Factory runtime."""
     if factory is None:
@@ -41,7 +44,7 @@ def forwarding_destination(
         return None
     from omnigent.factory.beta.slack_forwarding import forwarding_destination as destination
 
-    return destination(factory, tasks, source, input_available=input_available)
+    return destination(factory, tasks, source, input_available=input_available, message=message)
 
 
 def forwarding_context(
@@ -51,14 +54,24 @@ def forwarding_context(
     target_id: str,
     *,
     input_available: bool = True,
+    message: object = None,
 ) -> ForwardingDestination | None:
     """Validate a concrete destination after the messaging path resolves its alias."""
-    destination = forwarding_destination(factory, tasks, source, input_available=input_available)
+    destination = forwarding_destination(
+        factory, tasks, source, input_available=input_available, message=message
+    )
     if destination is None:
         return None
     if destination.session_id != target_id:
         raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
     return destination
+
+
+def note_forward(factory: FactoryRuntime, destination: ForwardingDestination) -> None:
+    """Note a saved forward through the beta hook, so a replay of it is refused."""
+    from omnigent.factory.beta.slack_forwarding import note_forward as note
+
+    note(factory, destination)
 
 
 def link_context(project_id: str, binding_id: str, channel_id: str) -> str:
