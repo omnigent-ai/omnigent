@@ -465,7 +465,53 @@ def _shell_segments(command: str) -> list[ShellSegment]:
 _CAPTURED_CREATE_ASSIGNMENT = re.compile(
     r"\s*(?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=(?P<substitution>\$\(|`)"
 )
-_NON_CREATING_FLAGS = frozenset({"--help", "-h", "--dry-run", "--web", "-w"})
+_CREATE_VALUE_FLAGS = frozenset(
+    {
+        "--title",
+        "-t",
+        "--body",
+        "-b",
+        "--body-file",
+        "-F",
+        "--base",
+        "-B",
+        "--head",
+        "-H",
+        "--label",
+        "-l",
+        "--reviewer",
+        "-r",
+        "--assignee",
+        "-a",
+        "--milestone",
+        "-m",
+        "--project",
+        "-p",
+        "--repo",
+        "-R",
+        "--template",
+        "-T",
+    }
+)
+_CREATE_SWITCH_FLAGS = frozenset(
+    {"--fill", "-f", "--fill-first", "--fill-verbose", "--draft", "-d", "--no-maintainer-edit"}
+)
+
+
+def _only_creating_flags(arguments: Sequence[str]) -> bool:
+    """Accept only known create flags, consuming each value flag's argument."""
+    remaining = iter(arguments)
+    for token in remaining:
+        if token.startswith("--") and "=" in token:
+            name = token.split("=", 1)[0]
+            if name not in _CREATE_VALUE_FLAGS and name not in _CREATE_SWITCH_FLAGS:
+                return False
+        elif token in _CREATE_VALUE_FLAGS:
+            if next(remaining, None) is None:
+                return False
+        elif token not in _CREATE_SWITCH_FLAGS:
+            return False
+    return True
 
 
 def _captured_segments(command: str) -> list[ShellSegment]:
@@ -490,7 +536,7 @@ def _captured_segments(command: str) -> list[ShellSegment]:
     segments = _shell_segments(body)
     if len(segments) != 1 or segments[0].raw_tokens[:3] != ("gh", "pr", "create"):
         return []
-    if any(token in _NON_CREATING_FLAGS for token in segments[0].raw_tokens[3:]):
+    if not _only_creating_flags(segments[0].raw_tokens[3:]):
         return []
     return [replace(segments[0], captured=True)]
 

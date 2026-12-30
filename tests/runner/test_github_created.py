@@ -346,6 +346,9 @@ def test_creates_inside_substitutions_record_the_printed_pr(
         "PR=$(gh pr create --fill <&9); echo " + NEW,
         "PR=$(gh pr create --fill --dry-run); echo " + NEW,
         "PR=$(gh pr create --web); echo " + NEW,
+        "PR=$(gh pr create --help=true); echo " + NEW,
+        "PR=$(gh pr create -fw); echo " + NEW,
+        "PR=$(gh pr create --title x --editor); echo " + NEW,
     ],
 )
 def test_substitutions_without_a_create_record_nothing(
