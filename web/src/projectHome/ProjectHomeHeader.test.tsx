@@ -1522,7 +1522,9 @@ describe("ProjectHomeTitle", () => {
         </section>,
       );
       fireEvent.click(chat);
-      expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead");
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `?${viewSearch && `${viewSearch}&`}session=session-lead`,
+      );
       expect(screen.getByRole("textbox", { name: "Lead message" })).toHaveFocus();
       state.leadSession = null;
       await act(async () => {

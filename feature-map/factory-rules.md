@@ -34,8 +34,9 @@ kind an approval references become proposal cards only the owner can accept.
   select Mandate. There is no Project tools tab. View and section links push
   normal browser history and preserve unrelated query parameters. Old
   `tab=summary` links show Board.
-  Ticket search in the board controls row leaves Config for Board, removes `tab`,
-  and keeps the other URL parameters, including an open ticket and chat.
+  Ticket search in the board controls row leaves Config for Board, removes `tab`
+  and Config's side chat (`session`), and keeps the other URL parameters, including
+  an open ticket and its chat. Board then brings back its own side chat.
 - `mounted-state`: Board stays mounted; Config contents mount on the first
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages, ticket drafts and board scroll. Phone ticket overlays

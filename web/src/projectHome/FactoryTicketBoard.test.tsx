@@ -6981,6 +6981,25 @@ describe("Factory team session panel", () => {
         expect(localStorage.getItem(configStorageKey)).toBeNull();
         expect(screen.queryByTestId("project-session-panel")).toBeNull();
         expect(location()).toBe("/projects/Payments?tab=rules");
+
+        // Searching from Config shows the Board without carrying Config's chat there.
+        await showView("Board", null);
+        fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+        await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
+        expect(localStorage.getItem(storageKey)).toBeNull();
+        await showView("Config", "factory-rules-content");
+        fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+        await waitFor(() => expect(localStorage.getItem(configStorageKey)).toBe("lead-1"));
+        fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
+          target: { value: "login redirect" },
+        });
+        await screen.findByRole("region", { name: "Ticket search results" });
+        expect(currentView()).toBe("Board");
+        await waitFor(() => expect(localStorage.getItem(viewStorageKey)).toBeNull());
+        expect(location()).toBe("/projects/Payments");
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        expect(localStorage.getItem(storageKey)).toBeNull();
+        expect(localStorage.getItem(configStorageKey)).toBe("lead-1");
       });
 
       it("comes back to Home with the Lead chat left open beside it", async () => {

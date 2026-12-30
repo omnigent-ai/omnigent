@@ -1071,6 +1071,8 @@ export function useProjectTicketSearchNavigation() {
     if (query.trim() !== "" && ["home", "rules"].includes(searchParams.get("tab") ?? "")) {
       const next = new URLSearchParams(searchParams);
       next.delete("tab");
+      // The view's chat stays with that view; the Board brings back its own.
+      next.delete(PROJECT_PANEL_SESSION_PARAM);
       replaceSearchParams(next);
     }
   };
