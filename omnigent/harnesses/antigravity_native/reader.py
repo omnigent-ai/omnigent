@@ -2119,7 +2119,7 @@ async def _process_committed_step(
             state.active_turn_input_at = None
             state.planner_seen_for_turn = False
             state.cancelled_tool_for_turn = False
-        # Telemetry: model-change detection on USER_INPUT (design §10.4).
+        # Telemetry: model-change detection on USER_INPUT and PLANNER_RESPONSE (design §10.4).
         await _maybe_emit_model_change(
             step,
             client=client,

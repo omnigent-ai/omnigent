@@ -2945,7 +2945,9 @@ async def test_planner_model_usage_reports_runtime_model_substitution(
 ) -> None:
     """A planner executed on another model emits the actual model after the requested one."""
     user = _user_input_with_model("MODEL_PLACEHOLDER_M20", step_index=0)
-    planner = _planner_with_model_usage(step_index=2, model_enum="MODEL_PLACEHOLDER_M132")
+    planner = _planner_with_model_usage(
+        step_index=2, model_enum="MODEL_PLACEHOLDER_M132", with_requested_model=False
+    )
     frames = [_frame([user]), _frame([user, planner])]
     sink = _PostSink()
 
@@ -2998,7 +3000,7 @@ async def test_unknown_executed_model_enum_posts_raw_enum(
 ) -> None:
     """An unknown runtime-substituted enum is reported raw rather than dropped."""
     unknown_enum = "MODEL_PLACEHOLDER_M999"
-    planner = _planner_with_model_usage(model_enum=unknown_enum)
+    planner = _planner_with_model_usage(model_enum=unknown_enum, with_requested_model=False)
     frames = [_frame([planner])]
     sink = _PostSink()
 
