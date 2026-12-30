@@ -159,6 +159,31 @@ describe("MarkdownCommentPlugin comment permission", () => {
       expect(queryByText("Add comment") !== null).toBe(shown);
     },
   );
+
+  it("keeps the button for text selected again right after the editor lost focus", () => {
+    vi.useFakeTimers();
+    try {
+      editor = makeEditor();
+      stubMeasurableSelection();
+      const { queryByText } = renderPlugin();
+      act(() => {
+        editor!.view.dom.dispatchEvent(new FocusEvent("focus"));
+        editor!.view.dom.dispatchEvent(new FocusEvent("blur"));
+        editor!.view.dom.dispatchEvent(new FocusEvent("focus"));
+        editor!.commands.setTextSelection({ from: 5, to: 10 });
+      });
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(queryByText("Add comment")).not.toBeNull();
+
+      act(() => {
+        editor!.view.dom.dispatchEvent(new FocusEvent("blur"));
+      });
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(queryByText("Add comment")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("MarkdownCommentPlugin state sync", () => {

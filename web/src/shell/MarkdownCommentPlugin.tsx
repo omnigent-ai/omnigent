@@ -198,7 +198,11 @@ export function MarkdownCommentPlugin({
       setButtonPos({ top: rect.top - 36, left: rect.left });
     };
 
-    const hideButton = () => setTimeout(() => setButtonPos(null), 150);
+    // Focus can return with a new selection before the delay ends; that button stays.
+    const hideButton = () =>
+      setTimeout(() => {
+        if (!editor.isFocused) setButtonPos(null);
+      }, 150);
 
     editor.on("selectionUpdate", updateButton);
     editor.on("blur", hideButton);
