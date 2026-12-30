@@ -24,7 +24,7 @@ from omnigent.inference_config import (
 from omnigent.models import model_catalog
 from omnigent.models.model_catalog import ModelEntry, ResolvedModelProvider
 from omnigent.models.model_metadata import ModelCapability, ModelWireAPI
-from omnigent.models.model_override import validate_model_override
+from omnigent.models.model_override import MODEL_OVERRIDE_MAX_LEN, validate_model_override
 from omnigent.onboarding.provider_config import ProviderEntry, load_providers, resolve_secret
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.databricks_identity import resolve_databricks_token
@@ -32,6 +32,29 @@ from omnigent.server.databricks_identity import resolve_databricks_token
 
 def _invalid(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+
+
+_MAX_GATEWAY_MODELS = 1024
+
+
+def _gateway_option(model: str, row: dict[str, Any], default: str) -> dict[str, Any]:
+    """Persist only bounded picker metadata from the approved provider row."""
+    option: dict[str, Any] = {"id": model, "isDefault": model == default}
+    if (label := row.get("displayName")) is not None:
+        if not isinstance(label, str) or len(label) > 256:
+            raise _invalid("Invalid gateway model display name.")
+        option["displayName"] = label
+    if (efforts := row.get("supportedReasoningEfforts")) is not None:
+        if not isinstance(efforts, list) or len(efforts) > 16:
+            raise _invalid("Invalid gateway model reasoning efforts.")
+        options = []
+        for entry in efforts:
+            effort = entry.get("reasoningEffort") if isinstance(entry, dict) else None
+            if not isinstance(effort, str) or len(effort) > 32:
+                raise _invalid("Invalid gateway model reasoning effort.")
+            options.append({"reasoningEffort": effort})
+        option["supportedReasoningEfforts"] = options
+    return option
 
 
 def _endpoint(value: object) -> str:
@@ -198,7 +221,24 @@ class SandboxInferenceService:
             if resolved is None:
                 return None
             policy, rows, profile = resolved
-            available = {validate_model_override(row["id"]): row for row in rows}
+            approved = policy.model_allowlist or ()
+            if len(rows) > _MAX_GATEWAY_MODELS or len(approved) > _MAX_GATEWAY_MODELS:
+                raise _invalid(f"Gateway model lists cannot exceed {_MAX_GATEWAY_MODELS} entries.")
+            if any(
+                not isinstance(value, str) or len(value) > MODEL_OVERRIDE_MAX_LEN
+                for value in (profile, policy.provider, policy.default_model or "", *approved)
+            ):
+                raise _invalid("Invalid gateway policy identifier.")
+            available = {}
+            for row in rows:
+                model = row.get("id") if isinstance(row, dict) else None
+                if not isinstance(model, str) or len(model) > MODEL_OVERRIDE_MAX_LEN:
+                    continue
+                try:
+                    if validate_model_override(model) == model:
+                        available[model] = row
+                except ValueError:
+                    continue
         except OmnigentError:
             raise
         except Exception as exc:
@@ -229,6 +269,10 @@ class SandboxInferenceService:
                 }
             },
         }
+        try:
+            parse_inference_config(runtime)
+        except ValueError as exc:
+            raise _invalid(str(exc)) from exc
         revision = inference_revision(runtime, {"target_id": target_id, "owner": owner})
         return {
             "version": 1,
@@ -244,7 +288,7 @@ class SandboxInferenceService:
                 "provider_label": policy.provider,
                 "default_model": default,
                 "status": "ready",
-                "models": [{**available[model], "isDefault": model == default} for model in ids],
+                "models": [_gateway_option(model, available[model], default) for model in ids],
             },
         }
 

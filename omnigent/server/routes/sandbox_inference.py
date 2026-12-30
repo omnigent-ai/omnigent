@@ -142,16 +142,20 @@ async def prepare_create_inference(
     if not configured_snapshot(snapshot):
         return snapshot, model_override
     assert snapshot is not None
-    if snapshot.get("model_policy") and (
-        spec.executor.auth is not None
-        or profile
-        or getattr(body, "harness_override", None) == "auto"
-        or getattr(body, "subagent_routing_override", None) == "on"
-    ):
-        raise OmnigentError(
-            "Use the sandbox gateway without automatic routing for approved models.",
-            code=ErrorCode.INVALID_INPUT,
-        )
+    if snapshot.get("model_policy"):
+        if spec.executor.auth is not None or profile:
+            raise OmnigentError(
+                "The agent's credentials conflict with the gateway model policy.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if (
+            getattr(body, "harness_override", None) == "auto"
+            or getattr(body, "subagent_routing_override", None) == "on"
+        ):
+            raise OmnigentError(
+                "Use the sandbox gateway without automatic routing for approved models.",
+                code=ErrorCode.INVALID_INPUT,
+            )
     resolve_bound_provider(snapshot["runtime_config"], harness, spec.executor.auth)
     if spec.executor.profile:
         raise OmnigentError(

@@ -614,6 +614,46 @@ async def test_unbound_harness_keeps_its_baseline_when_a_binding_is_added_later(
     assert (await service.catalog(snapshot))["configured"] is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rows, allowed, error",
+    [
+        ([{"id": "main"}] * 1025, ("main",), "cannot exceed"),
+        ([{"id": "main"}], ("main",) * 1025, "cannot exceed"),
+        ([{"id": "main"}], ("main", "x" * 257), "identifier"),
+        ([{"id": "main", "displayName": "x" * 257}], None, "display name"),
+        ([{"id": "main", "supportedReasoningEfforts": [{}] * 17}], None, "reasoning efforts"),
+        (
+            [{"id": "main", "supportedReasoningEfforts": [{"reasoningEffort": "x" * 33}]}],
+            None,
+            "reasoning effort",
+        ),
+        ([{"id": "invalid id"}], None, "No approved models"),
+    ],
+)
+async def test_gateway_policy_rejects_invalid_catalog(monkeypatch, rows, allowed, error):
+    from omnigent.inference_config import HarnessInferenceBinding
+
+    state = _state()
+    state.sandbox_config.default.host_config = None
+    service = SandboxInferenceService(state)
+    policy = HarnessInferenceBinding("Gateway", "main", allowed)
+    monkeypatch.setattr(service, "model_policy", AsyncMock(return_value=(policy, rows, "DEFAULT")))
+    with pytest.raises(OmnigentError, match=error):
+        await service.prepare("agent_sandbox", "codex", "alice")
+
+
+def test_gateway_restore_discards_new_deployment_inference_only():
+    from omnigent.server.managed_hosts import deployment_with_inference_snapshot
+
+    deployment = _state().sandbox_config
+    deployment.default.host_config["other"] = "retained"
+    restored = deployment_with_inference_snapshot(deployment, {"model_policy": True})
+    assert restored.default.host_config == {"providers": {}, "inference": {}, "other": "retained"}
+    assert deployment.default.host_config["providers"]["bifrost"]
+    assert deployment.default.host_config["inference"]["harnesses"]
+
+
 def test_legacy_restore_does_not_adopt_new_inference_bindings():
     from omnigent.server.managed_hosts import deployment_with_inference_snapshot
 
