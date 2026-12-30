@@ -30,6 +30,7 @@ user files, never a space's::
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -39,6 +40,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, cast
@@ -88,11 +90,12 @@ from omnigent.spaces.progress import (
     derive_ledger_progress,
     session_tree_status,
 )
-from omnigent.spaces.telemetry import html_size_bucket, note
+from omnigent.spaces.telemetry import html_size_bucket, note, record_space_link
 from omnigent.stores.space_store import (
     MAX_FILE_BYTES,
     MAX_OWNED_PAGE_SIZE,
     MAX_SPACE_NAME_CHARS,
+    AccessWithheld,
     PrefixedFiles,
     Space,
     SpaceFiles,
@@ -142,7 +145,11 @@ DRAFTS_ROOT = "drafts"
 # Their space session and its open actions.
 USER_SESSION_ROOT = "session"
 SHARE_MODES = ("space", "template")
+# Spaces one listing reads at once: enough to flatten a page, few enough for a store's limits.
+_LIST_CONCURRENCY = 8
 MAX_PINNED_SPACES = 50
+# Pins kept in all, with those withheld from the viewer for now, which don't count above.
+MAX_STORED_PINS = 2 * MAX_PINNED_SPACES
 # Other people's spaces the viewer opened, newest first: "Shared with you" where the store
 # can't list shares. Reopening one within the interval doesn't rewrite the list.
 MAX_OPENED_SPACES = 50
@@ -617,6 +624,12 @@ def _logical_revision(stored: dict) -> dict:
 
 def _encode_template_cursor(position: tuple[int, str]) -> str:
     return f"{-position[0]}.{position[1]}"
+
+
+def _keeps_link(permissions: SpacePermissions) -> bool:
+    """Whether the viewer keeps a pin or an opened entry for a space: they can read it, or
+    policy only withholds it for now."""
+    return permissions.read or permissions.withheld
 
 
 def _template_cursor(value: Any) -> tuple[int, str] | None:
@@ -1155,7 +1168,11 @@ class SpaceService:
     def _settings(self, space: Space) -> dict:
         """The space's settings, ``{"mode", "name", "owner_id", "owner_registration"}``; a
         space from before they were kept reads as space mode with its metadata's name."""
-        current = self._state(space).get("settings", "current")
+        return self._settings_from(space, self._state(space).get("settings", "current"))
+
+    @staticmethod
+    def _settings_from(space: Space, current: Document | None) -> dict:
+        """:meth:`_settings` from the settings head *current*, already read."""
         value = current.value if current is not None and isinstance(current.value, dict) else {}
         return {
             "mode": value.get("mode") if value.get("mode") in SHARE_MODES else "space",
@@ -1166,10 +1183,20 @@ class SpaceService:
 
     def _reconciled_settings(self, space: Space) -> dict:
         """The settings, first bringing their name in line with the metadata's (the one a
-        rename writes first) when a rename stopped between the two. Best effort."""
-        settings = self._settings(space)
+        rename writes first) when a rename stopped between the two, and, when the owner reads
+        them, the owner they name with the space's own. Best effort."""
+        # One read of the head serves the settings and both checks.
         stored = self._state(space).get("settings", "current")
-        if stored is not None and stored.value.get("name") != space.name:
+        settings = self._settings_from(space, stored)
+        if stored is not None and (
+            stored.value.get("name") != space.name
+            # The space's owner comes from the store, never from its settings, which others who
+            # may publish can write. Only the owner's own read repairs it.
+            or (
+                stored.value.get("owner_id") != space.owner_id
+                and self.viewer.user_id == space.owner_id
+            )
+        ):
             if fences_another_space(space.id):
                 # Read under a fence admitted for another space: the repair is a write to this
                 # one, its own owner's to make. Answer with the name the metadata holds.
@@ -1184,7 +1211,7 @@ class SpaceService:
                         settings = self._save_settings(current, name=current.name)
                         repaired = True
             except (StoreError, OSError):
-                _log.warning("could not repair a space's settings name", exc_info=True)
+                _log.warning("could not repair a space's settings", exc_info=True)
             if repaired and self._on_repair is not None:
                 # Outside the file lock: the cache's own lock is never held across a store call.
                 self._on_repair(space.id)
@@ -1232,6 +1259,7 @@ class SpaceService:
 
     def _app(self, space: Space, permissions: SpacePermissions) -> dict:
         publication = self._publication(space)
+        settings = self._reconciled_settings(space)
         return {
             "id": space.id,
             "name": space.name,
@@ -1243,10 +1271,12 @@ class SpaceService:
             "published_revision": publication["value"]["revision_id"] if publication else None,
             "version": publication["version"] if publication else None,
             "permissions": permissions.to_dict(),
-            "share_mode": self._reconciled_settings(space)["mode"],
+            "share_mode": settings["mode"],
             "template_id": self.store.template_id(space.id),
             "draft": self._draft(space, publication),
-            "pending_revision_id": self._pending_revision(space, permissions, publication),
+            "pending_revision_id": self._pending_revision(
+                space, permissions, publication, settings["mode"]
+            ),
         }
 
     def _note_pending(self, space: Space, revision_id: str) -> None:
@@ -1298,13 +1328,13 @@ class SpaceService:
         _log.warning("could not update a template's pending draft", exc_info=True)
 
     def _pending_revision(
-        self, space: Space, permissions: SpacePermissions, publication: dict | None
+        self, space: Space, permissions: SpacePermissions, publication: dict | None, mode: str
     ) -> str | None:
         """The viewer's newest draft of a template they may publish, while it is unpublished;
         ``None`` otherwise, so a space's response reads the same for everyone else. Publishing
         clears it (:meth:`_clear_pending`), so an older revision republished later doesn't bring
         it back."""
-        if not permissions.publish or self._settings(space)["mode"] != "template":
+        if not permissions.publish or mode != "template":
             return None
         current = ImmutableDocumentStore(
             self._own(space), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
@@ -1462,10 +1492,31 @@ class SpaceService:
         )
         # One batched lookup for the page, not one per space.
         permissions = self.access.permissions_many(self.viewer.user_id, owned)
-        return {
-            "items": [self._app(space, permissions[space.id]) for space in owned],
-            "next_cursor": next_cursor,
-        }
+        return {"items": self._apps(owned, permissions), "next_cursor": next_cursor}
+
+    def _apps(
+        self, spaces: Sequence[Space], permissions: dict[str, SpacePermissions]
+    ) -> list[dict]:
+        """:meth:`_app` for each of *spaces*, in their order, a few at a time: on a remote
+        store each is several round trips. The first failure in that order is raised, as one
+        at a time; spaces not started by then are not read."""
+        if len(spaces) < 2:
+            return [self._app(space, permissions[space.id]) for space in spaces]
+        with ThreadPoolExecutor(
+            max_workers=min(len(spaces), _LIST_CONCURRENCY), thread_name_prefix="space-list"
+        ) as pool:
+            # Each in a copy of the request's context: its write fence, workspace and caller.
+            futures = [
+                pool.submit(
+                    contextvars.copy_context().run, self._app, space, permissions[space.id]
+                )
+                for space in spaces
+            ]
+            try:
+                return [future.result() for future in futures]
+            finally:
+                for future in futures:
+                    future.cancel()
 
     def get(self, app_id: str) -> dict:
         return self._app(*self._resolve(app_id))
@@ -1556,10 +1607,16 @@ class SpaceService:
             for item in opened
             if item["space_id"] in found and permissions.get(item["space_id"], NO_ACCESS).read
         ]
-        if len(readable) != len(opened):
+        kept = [
+            item
+            for item in opened
+            if item["space_id"] in found
+            and _keeps_link(permissions.get(item["space_id"], NO_ACCESS))
+        ]
+        if len(kept) != len(opened):
             # Revoked, deleted or now the viewer's own: forget them.
             try:
-                self._save_shelf("opened", "all", current, {"items": readable})
+                self._save_shelf("opened", "all", current, {"items": kept})
             except (StoreError, OSError):
                 _log.warning("could not prune the opened spaces", exc_info=True)
             for item in opened:
@@ -1811,7 +1868,8 @@ class SpaceService:
         """``(template ID, settings, published revision)`` of a template the viewer may use.
 
         :raises NotFound: For a malformed or unknown ID, one not shared with the viewer as a
-            template, or one not published.
+            template, or one not published (:class:`AccessWithheld` when policy refuses it only
+            for now).
         """
         if not isinstance(template_id, str):
             raise NotFound("Template not found")
@@ -1830,12 +1888,17 @@ class SpaceService:
         owner = settings["owner_id"]
         registration = settings.get("owner_registration")
         mine = owner == self.viewer.user_id and registration == self.viewer.registration
-        if not mine and (
-            settings.get("mode") != "template"
-            or not self.access.can_use_template(
-                self.viewer.user_id, template_id, owner, registration
+        try:
+            usable = mine or (
+                settings.get("mode") == "template"
+                and self.access.can_use_template(
+                    self.viewer.user_id, template_id, owner, registration
+                )
             )
-        ):
+        except AccessWithheld:
+            # The viewer reads this message: it must not say the policy is why.
+            raise AccessWithheld("Template not found") from None
+        if not usable:
             raise NotFound("Template not found")
         if publication is None:
             raise NotFound("This template has not been published")
@@ -2010,6 +2073,9 @@ class SpaceService:
                 found = self._template(entry["template_id"])
                 if self._owns_template(found[1]):
                     raise NotFound("The viewer's own template")
+            except AccessWithheld:
+                kept.append(entry)  # Refused by policy for now.
+                continue
             except NotFound:
                 forgotten = True  # Gone, no longer shared with the viewer, or theirs.
                 continue
@@ -2102,13 +2168,29 @@ class SpaceService:
         # Session IDs may hold capitals, which document IDs do not allow.
         return hashlib.sha256(session_id.encode()).hexdigest()[:32]
 
-    def _save_shelf(self, collection: str, doc_id: str, current: Any, value: dict) -> None:
+    def _save_shelf(
+        self,
+        collection: str,
+        doc_id: str,
+        current: Any,
+        value: dict,
+        *,
+        outcome: WriteOutcome | None = None,
+    ) -> None:
         operation_id = f"{collection}-" + _digest([current.version if current else None, value])
         if current is None:
-            self._shelf.create(collection, doc_id, value, operation_id, self.viewer.user_id)
+            self._shelf.create(
+                collection, doc_id, value, operation_id, self.viewer.user_id, outcome=outcome
+            )
         elif current.value != value:
             self._shelf.replace(
-                collection, doc_id, value, current.version, operation_id, self.viewer.user_id
+                collection,
+                doc_id,
+                value,
+                current.version,
+                operation_id,
+                self.viewer.user_id,
+                outcome=outcome,
             )
         else:
             return
@@ -2122,19 +2204,25 @@ class SpaceService:
         )
         return current, pins
 
-    def _readable_pins(self, pins: list[dict]) -> dict[str, Space]:
-        """The pinned spaces the viewer can still read, keyed by ID.
-
-        A space deleted, or no longer shared with them, since they pinned it drops out,
-        and so does its name.
-        """
+    def _kept_pins(self, pins: list[dict]) -> dict[str, tuple[Space, SpacePermissions]]:
+        """The pinned spaces the viewer can still read, and those withheld from them for now,
+        keyed by ID. One deleted, or no longer shared with them, since they pinned it drops
+        out."""
         ids = [pin["id"] for pin in pins if isinstance(pin.get("id"), str)]
         found = self.store.get_many(ids)
         permissions = self.access.permissions_many(self.viewer.user_id, list(found.values()))
         return {
-            app_id: space
+            app_id: (space, permissions[app_id])
             for app_id, space in found.items()
-            if permissions.get(app_id, NO_ACCESS).read
+            if _keeps_link(permissions.get(app_id, NO_ACCESS))
+        }
+
+    def _readable_pins(self, pins: list[dict]) -> dict[str, Space]:
+        """The pinned spaces the viewer can read now, keyed by ID; no other's name is shown."""
+        return {
+            app_id: space
+            for app_id, (space, permissions) in self._kept_pins(pins).items()
+            if permissions.read
         }
 
     def _owns_any(self) -> bool:
@@ -2164,19 +2252,27 @@ class SpaceService:
     def pin(self, app_id: str, body: dict) -> dict:
         """Pins or unpins a space the viewer can read, whoever owns it.
 
-        Saving the shelf also drops pins the viewer can no longer read.
+        Saving the shelf also drops pins the viewer can no longer read, but not those
+        withheld from them for now.
         """
         pinned = body.get("pinned")
         if not isinstance(pinned, bool):
             raise InvalidInput("pinned must be true or false")
         current, pins = self._pins()
-        readable = self._readable_pins(pins)
-        others = [pin for pin in pins if pin.get("id") != app_id and pin.get("id") in readable]
+        kept = self._kept_pins(pins)
+        others = [pin for pin in pins if pin.get("id") != app_id and pin.get("id") in kept]
         if pinned:
-            space, _ = self._resolve(app_id)
-            others.append({"id": app_id, "name": space.name})
-            if len(others) > MAX_PINNED_SPACES:
+            self._resolve(app_id)
+            hidden = [pin["id"] for pin in others if not kept[pin["id"]][1].read]
+            # Pinning one again adds nothing, even past the limit once withheld pins return.
+            if app_id not in kept and len(others) - len(hidden) >= MAX_PINNED_SPACES:
                 raise CapacityExceeded(f"At most {MAX_PINNED_SPACES} spaces can be pinned")
+            # Hidden pins can't be seen to be unpinned, so they never refuse a new one; past the
+            # stored limit the oldest of them make room.
+            dropped = set(hidden[: max(len(others) + 1 - MAX_STORED_PINS, 0)])
+            # IDs alone: a shelf shows each space's current name, and 100 long ones wouldn't fit.
+            others = [{"id": pin["id"]} for pin in others if pin["id"] not in dropped]
+            others.append({"id": app_id})
         if len(others) != len(pins) or pinned:
             self._save_shelf("pins", "all", current, {"items": others})
         return self.shelf()
@@ -2254,7 +2350,9 @@ class SpaceService:
         if self.sessions is not None and not self.sessions.available(session_id):
             raise NotFound("Session not found")
 
-    def link_session(self, app_id: str, session_id: str, body: dict) -> dict:
+    def link_session(
+        self, app_id: str, session_id: str, body: dict, *, caller: str = "viewer"
+    ) -> dict:
         """Shows a space beside one of the viewer's sessions, or stops showing it there.
 
         Showing it there also makes that session the viewer's space session when they
@@ -2271,11 +2369,14 @@ class SpaceService:
             raise InvalidInput("handles_actions must be true or false")
         key = self._session_key(session_id)
         current, shown, hidden = self._session_lists(session_id)
+        was_shown = app_id in shown
+        action = "link" if linked else "unlink"
+        changed = (not was_shown) if linked else was_shown
         if linked:
             space, permissions = self._resolve(app_id)
             self._require_session(session_id)
             # Showing it again keeps its place, so the session's tabs do not reorder.
-            if app_id not in shown:
+            if not was_shown:
                 shown.append(app_id)
             if len(shown) > MAX_SESSION_SPACES:
                 raise CapacityExceeded(f"A session can show at most {MAX_SESSION_SPACES} spaces")
@@ -2288,7 +2389,7 @@ class SpaceService:
                 and self._takes_space_actions(space, permissions, session_id)
             ):
                 self._register_space_session(space, session_id)
-        elif app_id in shown:
+        elif was_shown:
             shown = [value for value in shown if value != app_id]
             hidden = [app_id, *(value for value in hidden if value != app_id)][
                 :MAX_HIDDEN_SESSION_SPACES
@@ -2298,8 +2399,14 @@ class SpaceService:
         # create that first wrote the document, which the store answers without writing.
         # Nothing is stored for a session that never showed a space.
         if current is None and not shown and not hidden:
+            note(space_link_target="session", space_link_action=action, space_link_changed=False)
             return self.session_spaces(session_id)
-        self._save_shelf("sessions", key, current, value)
+        outcome = WriteOutcome()
+        self._save_shelf("sessions", key, current, value, outcome=outcome)
+        committed = changed and outcome.created
+        note(space_link_target="session", space_link_action=action, space_link_changed=committed)
+        if committed:
+            record_space_link(target="session", action=action, caller=caller)
         return self.session_spaces(session_id)
 
     # -- comments ---------------------------------------------------------------------

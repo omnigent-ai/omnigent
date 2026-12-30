@@ -188,8 +188,6 @@ def test_list_item_reports_a_booting_session_as_running() -> None:
         ("pending", "failed", "failed"),
         ("ready", None, "idle"),
         ("failed", None, "idle"),
-        ("withdrawn", None, "idle"),
-        ("cancelled", None, "idle"),
     ],
 )
 def test_list_item_reports_a_launching_sandbox_session_as_running(

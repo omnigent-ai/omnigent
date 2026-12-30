@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast";
 import { useAutomationsEnabled } from "@/hooks/useConversations";
+import { runNowErrorMessage, showScheduledTaskActionFailed } from "@/hooks/useFactoryWatcher";
 import { useNow } from "@/hooks/useNow";
 import {
   useRunScheduledTaskNow,
@@ -21,7 +22,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { automationPagePath } from "@/lib/automationFromSession";
 import { sharedAutomationsListed } from "@/lib/permissionsApi";
 import { useNavigate } from "@/lib/routing";
-import { ScheduledTaskApiError, type ScheduledTask } from "@/lib/scheduledTasksApi";
+import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 import { NO_UNAVAILABLE_TOOLS, type FactoryProjectToolId } from "./FactoryProjectToolsRail";
 
 const CreateScheduledTaskDialog = lazy(() =>
@@ -214,7 +215,13 @@ function AutomationRow({ task }: { task: ScheduledTask }) {
         onPauseToggle={(target) =>
           update.mutate(
             { id: target.id, input: { state: target.state === "paused" ? "active" : "paused" } },
-            { onError: () => showToast("Couldn't update the automation") },
+            {
+              onError: (error) =>
+                showScheduledTaskActionFailed(
+                  target.state === "paused" ? "resume the automation" : "pause the automation",
+                  error,
+                ),
+            },
           )
         }
         onRunNow={(target) =>
@@ -223,12 +230,7 @@ function AutomationRow({ task }: { task: ScheduledTask }) {
               showToast(
                 "Run triggered, it will start shortly. Open automation details to check run history.",
               ),
-            onError: (error) =>
-              showToast(
-                error instanceof ScheduledTaskApiError && error.status === 409
-                  ? "This run is already in progress"
-                  : "Couldn't start the run",
-              ),
+            onError: (error) => showToast(runNowErrorMessage(target, error)),
           })
         }
       />

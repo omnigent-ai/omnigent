@@ -788,26 +788,6 @@ function CodeViewerBody({
         : null,
     [projectFile, fileQuery.data, path],
   );
-  const projectMedia = useMemo(
-    () =>
-      projectFile &&
-      fileQuery.data &&
-      !fileQuery.isError &&
-      isVideoFile(path, fileQuery.data.content_type)
-        ? fileContentToBlob(fileQuery.data)
-        : null,
-    [projectFile, fileQuery.data, fileQuery.isError, path],
-  );
-  const [projectVideoUrl, setProjectVideoUrl] = useState<string | null>(null);
-  useEffect(() => {
-    if (!projectMedia) {
-      setProjectVideoUrl(null);
-      return;
-    }
-    const url = URL.createObjectURL(projectMedia);
-    setProjectVideoUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [projectMedia]);
   const activeCommentId = activeSelection?.comment_id;
   const previewComments = useMemo(
     () => [...comments, ...addressedComments.filter((c) => c.id === activeCommentId)],
@@ -1177,15 +1157,6 @@ function CodeViewerBody({
         </Button>
       </div>
     );
-  if (projectFile && isVideoFile(path, fileQuery.data?.content_type))
-    return projectVideoUrl && mediaActive ? (
-      <video
-        src={projectVideoUrl}
-        controls
-        aria-label={projectFile.file.title || path}
-        className="max-h-full max-w-full"
-      />
-    ) : null;
   if (isVideoFile(path, fileQuery.data?.content_type)) {
     if (!mediaActive) return null;
     return (
@@ -1193,7 +1164,7 @@ function CodeViewerBody({
         <VideoPlayer
           conversationId={conversationId}
           path={path}
-          title={path.split("/").pop() ?? path}
+          title={projectFile?.file.title || (path.split("/").pop() ?? path)}
         />
       </div>
     );
@@ -1396,7 +1367,9 @@ function CodeViewerBody({
                 data-project-document={projectFile.projectId}
                 data-project-file={projectFile.file.id}
               >
-                <ProjectMarkdown linkComponent={ProjectMarkdownLink}>{content}</ProjectMarkdown>
+                <ProjectMarkdown linkComponent={ProjectMarkdownLink} allowLongTokens>
+                  {content}
+                </ProjectMarkdown>
               </div>
             </Suspense>
           ) : undefined
