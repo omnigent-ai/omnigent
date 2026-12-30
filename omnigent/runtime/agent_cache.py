@@ -310,42 +310,45 @@ class AgentCache:
             directory.
         """
         workdir = self._cache_path(agent_id)
-        with self._staging_dir() as staging_dir, self._repair_lock():
+        with self._staging_dir() as staging_dir:
             spec = self._load_spec(
                 bundle_bytes,
                 dest=staging_dir,
                 expand_env=expand_env,
             )
             (staging_dir / _LOCATION_MARKER).write_text(bundle_location, encoding="utf-8")
-            workdir = self._cache_path(agent_id)
-            backup_dir: Path | None = None
-            published = False
-            try:
-                if workdir.is_dir():
-                    backup_dir = Path(tempfile.mkdtemp(prefix="backup-", dir=staging_dir.parent))
-                    workdir.rename(backup_dir / "previous")
+            with self._repair_lock():
+                workdir = self._cache_path(agent_id)
+                backup_dir: Path | None = None
+                published = False
                 try:
-                    staging_dir.rename(workdir)
-                except OSError as publish_error:
-                    if backup_dir is not None:
-                        try:
-                            (backup_dir / "previous").rename(workdir)
-                        except OSError as restore_error:
-                            self._specs.pop(agent_id, None)
-                            restore_error.add_note(
-                                f"Previous cached bundle retained at {backup_dir / 'previous'}"
-                            )
-                            # Surface failed recovery, preserving the publish error as its cause.
-                            raise restore_error from publish_error
-                    raise
-                published = True
-            finally:
-                # A failed rollback retains its backup for manual recovery/cleanup.
-                # Crash remnants also need manual cleanup; no automatic reaper runs.
-                if backup_dir is not None and (
-                    published or not (backup_dir / "previous").exists()
-                ):
-                    _cleanup_staging_dir(backup_dir)
+                    if workdir.is_dir():
+                        backup_dir = Path(
+                            tempfile.mkdtemp(prefix="backup-", dir=staging_dir.parent)
+                        )
+                        workdir.rename(backup_dir / "previous")
+                    try:
+                        staging_dir.rename(workdir)
+                    except OSError as publish_error:
+                        if backup_dir is not None:
+                            try:
+                                (backup_dir / "previous").rename(workdir)
+                            except OSError as restore_error:
+                                self._specs.pop(agent_id, None)
+                                restore_error.add_note(
+                                    f"Previous cached bundle retained at {backup_dir / 'previous'}"
+                                )
+                                # Surface failed recovery, keeping the publish error as its cause.
+                                raise restore_error from publish_error
+                        raise
+                    published = True
+                finally:
+                    # A failed rollback retains its backup for manual recovery/cleanup.
+                    # Crash remnants also need manual cleanup; no automatic reaper runs.
+                    if backup_dir is not None and (
+                        published or not (backup_dir / "previous").exists()
+                    ):
+                        _cleanup_staging_dir(backup_dir)
         self._specs[agent_id] = (bundle_location, spec)
         return LoadedAgent(spec=spec, workdir=workdir)
 
