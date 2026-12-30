@@ -164,7 +164,14 @@ export function SpaceTemplateGallery({
     try {
       if (step === null) {
         const name = template.revision ? template.name : UNTITLED_SPACE;
-        step = { templateId: template.id, space: await createSpace(name), done: false };
+        step = {
+          templateId: template.id,
+          space: await createSpace(name, undefined, {
+            source: "new_dialog_builtin_template",
+            builtinTemplate: template.id,
+          }),
+          done: false,
+        };
         setProgress(step);
       }
       const { space } = step;

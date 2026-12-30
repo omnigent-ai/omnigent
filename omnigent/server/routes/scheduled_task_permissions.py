@@ -112,21 +112,26 @@ def scheduled_task_owner_id(user_id: str | None) -> str | None:
     return None if user_id == RESERVED_USER_LOCAL else user_id
 
 
+def owned_by_stored_owner(
+    task: ScheduledTask, owner_id: str | None, *, include_deleted: bool = False
+) -> bool:
+    """Whether the live *task* is stored as *owner_id*'s, without an account generation check.
+
+    Include deleted rows only when checking who may replace or retire them.
+    """
+    return (include_deleted or task.state != "deleted") and task.user_id == owner_id
+
+
 def owns_scheduled_task(
     task: ScheduledTask, owner_id: str | None, *, include_deleted: bool = False
 ) -> bool:
     """Whether *owner_id* (``None`` for the local user) owns the live *task*.
 
     In accounts mode, a re-registered name does not own the old account's tasks.
-    Include deleted rows only when checking who may replace or retire them.
     """
-    return (
-        (include_deleted or task.state != "deleted")
-        and task.user_id == owner_id
-        and (
-            current_account_user() is None
-            or task.account_generation == account_generation(owner_id or RESERVED_USER_LOCAL)
-        )
+    return owned_by_stored_owner(task, owner_id, include_deleted=include_deleted) and (
+        current_account_user() is None
+        or task.account_generation == account_generation(owner_id or RESERVED_USER_LOCAL)
     )
 
 
