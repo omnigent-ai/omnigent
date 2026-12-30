@@ -98,6 +98,7 @@ class LoopbackResponsesProvider(http.server.ThreadingHTTPServer):
 
     def __init__(self, models: list[dict[str, Any]] | None = None) -> None:
         self.requests: list[dict[str, Any]] = []
+        self.request_headers: list[dict[str, str]] = []
         self.models = models or []
         super().__init__(("127.0.0.1", 0), _LoopbackHandler)
 
@@ -123,6 +124,7 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
         self.server.requests.append(body)
+        self.server.request_headers.append(dict(self.headers.items()))
         self._send(200, "text/event-stream", sse_text_response(CANARY_REPLY))
 
     def log_message(self, *args: object) -> None:

@@ -1407,9 +1407,9 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             ['model="m"'],
             "Databricks",
             ['model="m"', "features.hooks=true"],
-            0,
+            1,
             False,
-            id="no_pin",
+            id="no_pin_reads_inherited_providers",
         ),
     ],
 )
@@ -1483,7 +1483,9 @@ async def test_malformed_config_read_keeps_the_launch_model_provider_pin(
     server.config_overrides = ['model_provider="omnigent_databricks"', 'model="m"']
     client = _ConfigReadStartupClient(response=response)
 
-    await server._pin_effective_model_provider(client)
+    config = await server._read_effective_config(client)
+    if config is not None:
+        server._pin_effective_model_provider(config)
 
     assert server.config_overrides == ['model_provider="omnigent_databricks"', 'model="m"']
     assert [method for method, _params in client.requests] == ["config/read"]
