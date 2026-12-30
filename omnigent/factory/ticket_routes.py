@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, model_validator
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
@@ -31,6 +31,7 @@ from omnigent.factory.ticket_store import (
     OWNER_ID_MAX_CHARS,
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
+    priority_levels,
 )
 from omnigent.factory.work_rules import approval_id_input
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
@@ -53,6 +54,8 @@ _CURSOR_MAX_CHARS = 200
 _LANE_CURSOR_MAX_CHARS = 1_400
 _QUERY_MAX_CHARS = 500
 OWNER_FILTER_MAX = 100
+#: One value per priority level, 0 through 4.
+PRIORITY_FILTER_MAX = 5
 _AUDIENCE = (
     "Who it's for. Left out, a person's comment is for the human and an agent's for "
     "agents; a final update is always for the human."
@@ -268,14 +271,23 @@ OwnerFilter = Annotated[
 ]
 
 
+def _bound_priorities(levels: list[Any] | None) -> list[Any] | None:
+    if levels is not None and len(levels) > PRIORITY_FILTER_MAX:
+        raise HTTPException(400, f"Select at most {PRIORITY_FILTER_MAX} priority values")
+    return levels
+
+
 PriorityFilter = Annotated[
     list[int] | None,
     Query(description="Priority levels 0 through 4; repeat to match any selected level"),
+    BeforeValidator(_bound_priorities),
 ]
 
 
 def _priority_echo(levels: list[int] | None) -> dict[str, Any]:
-    return {"applied_priorities": sorted(set(levels))} if levels is not None else {}
+    return (
+        {"applied_priorities": sorted(priority_levels(levels) or ())} if levels is not None else {}
+    )
 
 
 def _owners(values: list[str] | None) -> str | tuple[str, ...] | None:
@@ -938,6 +950,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: reader,
         stage_id: StageFilter = None,
         priority: PriorityFilter = None,
+        order: Literal["newest", "priority"] = "newest",
         needs: NeedsFilter | None = None,
         owner: OwnerFilter = None,
         kind: str | None = Query(default=None, max_length=64),
@@ -954,12 +967,13 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             inbox.read_state,
             stage_id=stage_id,
             priority=priority,
+            order=order,
             needs=needs,
             owner=_owners(owner),
             kind=kind,
             after=after,
             limit=limit,
         )
-        return _listing(page, owner, priority)
+        return _listing(page, priority=priority)
 
     return router

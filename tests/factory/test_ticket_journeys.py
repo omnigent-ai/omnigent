@@ -3815,14 +3815,14 @@ async def test_expected_position_guards_ticket_writes(board: Any, db_uri: str) -
     assert legacy["title"] == "Legacy edit"
 
 
-@pytest.mark.parametrize("needs", [False, True])
+@pytest.mark.parametrize("needs,order", [(False, "newest"), (True, "newest"), (False, "priority")])
 async def test_priority_routes_keep_pages_markers_and_counts_aligned(
-    board: Any, needs: bool
+    board: Any, needs: bool, order: str
 ) -> None:
     """Guard multi-level HTTP parsing, filter-bound cursors and markers over real ticket pages."""
     call = board.request
     rows = []
-    for index, level in enumerate((0, 2, 4, 1, 2, 0, 1)):
+    for index, level in enumerate((0, 2, 4, 1, 2, 0, 2)):
         row = await call(
             "POST",
             title=f"Example work {index}",
@@ -3840,14 +3840,19 @@ async def test_priority_routes_keep_pages_markers_and_counts_aligned(
                 )
                 .values(created_at=1000 + index)
             )
-    query = "stage_id=open&priority=2&priority=0&priority=2&limit=2" + (
+    levels = (0, 2) if order == "newest" else (1, 2)
+    query = f"stage_id=open&priority=2&priority={levels[0]}&priority=2&order={order}&limit=1" + (
         "&needs=input" if needs else ""
     )
     expected = [
         row["id"]
         for index, row in reversed(list(enumerate(rows)))
-        if row["priority"] in (0, 2) and (not needs or index % 2)
+        if row["priority"] in levels and (not needs or index % 2)
     ]
+    if order == "priority":
+        expected.sort(
+            key=lambda ticket_id: next(row["priority"] for row in rows if row["id"] == ticket_id)
+        )
     after, found = None, []
     while True:
         suffix = query + ("&after=" + after if after else "")
@@ -3857,7 +3862,7 @@ async def test_priority_routes_keep_pages_markers_and_counts_aligned(
         )
         assert response.status_code == 200, response.text
         reads = response.json()
-        assert reads["applied_priorities"] == page["applied_priorities"] == [0, 2]
+        assert reads["applied_priorities"] == page["applied_priorities"] == list(levels)
         ids = [row["id"] for row in page["data"]]
         assert [row["ticket_id"] for row in reads["data"]] == ids
         assert all(row["unread"] for row in reads["data"])
@@ -3866,15 +3871,16 @@ async def test_priority_routes_keep_pages_markers_and_counts_aligned(
         after = page["next_cursor"]
         if after is None:
             break
-        await call("GET", f"?stage_id=open&priority=1&after={after}", status=400)
+        await call("GET", f"?stage_id=open&priority=3&after={after}", status=400)
         await call("GET", f"?stage_id=review&priority=0&priority=2&after={after}", status=400)
         await call("GET", f"?stage_id=open&after={after}", status=400)
     assert found == expected
     for endpoint in ("/summary", "/counts"):
         counts = await call(
-            "GET", endpoint + "?priority=0&priority=2" + ("&needs=input" if needs else "")
+            "GET",
+            endpoint + f"?priority={levels[0]}&priority=2" + ("&needs=input" if needs else ""),
         )
-        assert counts["applied_priorities"] == [0, 2]
+        assert counts["applied_priorities"] == list(levels)
         assert next(row for row in counts["stages"] if row["id"] == "open")["count"] == len(
             expected
         )
@@ -3896,3 +3902,88 @@ async def test_priority_routes_keep_pages_markers_and_counts_aligned(
                 extra = "priority=1&group=kind&value=bug"
             await call("GET", f"{endpoint}?{base}{extra}", status=status)
     await call("GET", "?priority=1", status=400)
+
+
+async def test_priority_order_without_filter_keeps_read_state_pages_aligned(board: Any) -> None:
+    """Guard shared listing and marker cursors when only priority ordering is requested."""
+    rows = [
+        await board.request("POST", title="Older urgent work", priority=1),
+        await board.request("POST", title="Newer high work", priority=2),
+    ]
+    with board.factory.tickets._engine.begin() as connection:
+        for index, row in enumerate(rows):
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.project_id == board.project,
+                    SqlProjectTicket.id == row["id"],
+                )
+                .values(created_at=1000 + index)
+            )
+    after = None
+    for index, expected in enumerate(rows):
+        query = "?stage_id=open&order=priority&limit=1" + ("&after=" + after if after else "")
+        page = await board.request("GET", query)
+        response = await board.client.get(
+            f"/v1/projects/{board.project}/read-state{query}", headers=AS_ALICE
+        )
+        assert response.status_code == 200, response.text
+        reads = response.json()
+        assert (
+            [row["ticket_id"] for row in reads["data"]]
+            == [row["id"] for row in page["data"]]
+            == [expected["id"]]
+        )
+        assert reads["next_cursor"] == page["next_cursor"]
+        after = page["next_cursor"]
+        assert (after is not None) == (index == 0)
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        "needs=input",
+        "owner=nobody@example.com",
+        "owner=nobody@example.com&owner=other@example.com",
+        "kind=unmatched",
+    ],
+)
+async def test_read_state_without_priority_preserves_unfiltered_pages(
+    board: Any, filters: str
+) -> None:
+    """Guard legacy marker pages and cursor continuation when unrelated filters are present."""
+    for title in ("Older work", "Newer work"):
+        await board.request("POST", title=title)
+    path = f"/v1/projects/{board.project}/read-state?stage_id=open&limit=1"
+    after = None
+    found = []
+    while True:
+        suffix = "&after=" + after if after else ""
+        baseline = await board.client.get(path + suffix, headers=AS_ALICE)
+        filtered = await board.client.get(path + suffix + "&" + filters, headers=AS_ALICE)
+        assert baseline.status_code == filtered.status_code == 200, filtered.text
+        assert "applied_owners" not in filtered.json()
+        assert filtered.json() == baseline.json()
+        found.extend(row["ticket_id"] for row in filtered.json()["data"])
+        after = baseline.json()["next_cursor"]
+        if after is None:
+            break
+    assert len(found) == 2
+
+
+@pytest.mark.parametrize("count", [5, 6, 1000])
+async def test_priority_routes_bound_raw_values(board: Any, count: int) -> None:
+    """Guard the raw priority budget across routes, including duplicate-only requests."""
+    query = "&".join(["priority=1"] * count)
+    for path in (
+        f"/v1/projects/{board.project}/tickets?stage_id=open&",
+        f"/v1/projects/{board.project}/tickets/summary?",
+        f"/v1/projects/{board.project}/tickets/counts?",
+        f"/v1/projects/{board.project}/read-state?stage_id=open&",
+    ):
+        response = await board.client.get(path + query, headers=AS_ALICE)
+        assert response.status_code == (200 if count == 5 else 400), response.text
+        if count == 5:
+            assert response.json()["applied_priorities"] == [1]
+        else:
+            assert response.json()["detail"] == "Select at most 5 priority values"

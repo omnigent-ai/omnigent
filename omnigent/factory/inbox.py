@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
@@ -61,15 +61,16 @@ def read_state(
     *,
     stage_id: str | None = None,
     priority: Sequence[int] | None = None,
+    order: Literal["newest", "priority"] = "newest",
     needs: str | None = None,
     owner: OwnerSelection = None,
     kind: str | None = None,
     after: str | None = None,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """What the caller has read of one page of the board's tickets, newest first."""
+    """What the caller has read of one page in the requested board order."""
     _require_reader(caller)
-    if priority is not None or needs is not None or owner is not None or kind is not None:
+    if priority is not None or order == "priority":
         from omnigent.factory import tickets
 
         listing = tickets.list_tickets(
@@ -77,6 +78,7 @@ def read_state(
             caller,
             stage_id=stage_id,
             priority=priority,
+            order=order,
             needs=needs,
             owner=owner,
             kind=kind,
