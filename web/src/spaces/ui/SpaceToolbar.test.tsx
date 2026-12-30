@@ -76,7 +76,11 @@ const VIEW_ONLY = spaceFixture({
 beforeEach(() => {
   vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: true });
 });
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  // Clearing keeps an implementation; a test's server answer must not reach the next test.
+  transport.fetch.mockReset();
+});
 
 describe("the space's name", () => {
   it("renames in place: Enter saves, Escape cancels", async () => {

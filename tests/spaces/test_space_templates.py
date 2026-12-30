@@ -1056,12 +1056,21 @@ def test_an_owner_opening_their_own_link_doesnt_list_it_as_shared(spaces: Fixtur
 def test_a_copy_of_a_copy_keeps_the_original_template(spaces: Fixture) -> None:
     app = publish_template(spaces)
     first = spaces.service(2).use_template(app["template_id"], {})
+    # What the template was when it was used, whatever happens to it afterwards.
+    original = {
+        "template_id": app["template_id"],
+        "revision_id": app["published_revision"],
+        "template_name": "Synthetic course",
+        "publisher": person(1),
+        "publisher_name": "Ada Lovelace",
+    }
+    spaces.service(1).rename(app["id"], {"name": "Renamed course"})
+    spaces.service(1).delete(app["id"])
     second = spaces.service(2).copy(first["id"], {})
     spaces.access.share(second, 3, READ)
 
-    shown = named(spaces, 3).get(second["id"])["origin"]
-    assert shown["template_id"] == app["template_id"]
-    assert shown["publisher"] == person(1)
+    assert named(spaces, 2).get(first["id"])["origin"] == original
+    assert named(spaces, 3).get(second["id"])["origin"] == original
 
 
 def test_a_space_made_before_origins_named_their_template_still_opens(spaces: Fixture) -> None:

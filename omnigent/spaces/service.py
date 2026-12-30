@@ -1800,15 +1800,16 @@ class SpaceService:
                 )
             # Before publishing, so the copy's rules count these records as existing data.
             target = ImmutableDocumentStore(files, "data", limits=_DATA_STORE_LIMITS)
-            copier = self._copy_actor(copied) if records else None
-            for collection, record_id, record in records:
-                target.create(
-                    collection,
-                    record_id,
-                    record,
-                    "copy-" + _digest([collection, record_id]),
-                    copier,
-                )
+            if records:
+                copier = self._copy_actor(copied)
+                for collection, record_id, record in records:
+                    target.create(
+                        collection,
+                        record_id,
+                        record,
+                        "copy-" + _digest([collection, record_id]),
+                        copier,
+                    )
             with self._lifecycle(copied):
                 return self._publish(copied, permissions, {"revision_id": value["id"]})
         except BaseException:
