@@ -250,6 +250,24 @@ class AgentSessionScope:
             permission_store=self._permission_store,
         )
 
+    def runner_hosts_private_session(
+        self, connection: HTTPConnection, session: Conversation
+    ) -> bool:
+        """Verify a child create came from its parent's runner and only the owner can steer it."""
+        from omnigent.server.routes._mac_chrome_input import OWNER_PRIVATE_GRANT_PAGE
+
+        return runner_hosts_session(
+            connection,
+            session,
+            owner=self._owner(connection),
+            auth_provider=self._auth_provider,
+            conversation_store=self._conversations,
+            permission_store=self._permission_store,
+            conversation_cache={session.id: session},
+            owner_private=True,
+            grant_page_limit=OWNER_PRIVATE_GRANT_PAGE,
+        )
+
     def hidden(
         self, target: Any, source: AgentSource, cache: dict[str, Any] | None = None
     ) -> bool:
