@@ -1701,8 +1701,8 @@ def test_provider_config_marks_cached_models_stale_only_when_live_refresh_fails(
         assert recovered.routable_models == ("system.ai.claude-opus-4-8",)
 
 
-def _stage_cached_models_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Route ucode config through a workspace whose live discovery fails."""
+def _stage_cached_model_state(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Supply a cached workspace with a stale default and a credential helper."""
     from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
 
     workspace_state = UcodeWorkspaceState(
@@ -1717,12 +1717,17 @@ def _stage_cached_models_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
         },
     )
     monkeypatch.setattr(
-        "omnigent.onboarding.databricks_config.get_workspace_url_for_profile",
-        lambda profile: "https://example.databricks.com",
-    )
-    monkeypatch.setattr(
         "omnigent.onboarding.ucode_state.read_ucode_state",
         lambda workspace_url: workspace_state,
+    )
+    return workspace_state.workspace_url
+
+
+def _stage_cached_models_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = _stage_cached_model_state(monkeypatch)
+    monkeypatch.setattr(
+        "omnigent.onboarding.databricks_config.get_workspace_url_for_profile",
+        lambda profile: workspace,
     )
 
     def _raise(profile: str | None) -> SimpleNamespace:
@@ -11513,7 +11518,7 @@ def test_resolve_native_claude_config_databricks_provider_uses_ucode(
 def test_bound_databricks_catalog_replaces_stale_profile_default(
     _isolated_provider_config: Path, monkeypatch: pytest.MonkeyPatch, governed: bool
 ) -> None:
-    from dataclasses import replace
+    from unittest.mock import Mock
 
     from omnigent.inference_config import inference_config_scope
 
@@ -11525,19 +11530,32 @@ def test_bound_databricks_catalog_replaces_stale_profile_default(
         "inference": {"harnesses": {"claude-native": binding}},
     }
 
-    stale = _gateway_probe_config(ANTHROPIC_DEFAULT_OPUS_MODEL="stale")
-
-    def profile_config(entry, *, refresh_models):
-        assert entry.profile == "DEFAULT" and refresh_models is not governed
-        return replace(stale, model="stale")
-
-    monkeypatch.setattr(claude_native, "_native_claude_config_from_entry", profile_config)
+    workspace = _stage_cached_model_state(monkeypatch)
+    profile = _isolated_provider_config / ".databrickscfg"
+    profile.write_text(f"[DEFAULT]\nhost = {workspace}\n")
+    monkeypatch.setattr("omnigent.onboarding.databricks_config._DATABRICKSCFG_PATH", profile)
+    credentials = Mock(return_value=SimpleNamespace(host=workspace, token="token"))
+    discover = Mock(
+        return_value=DatabricksClaudeCatalog(families={"opus": "live"}, model_ids=("live",))
+    )
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace", credentials
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog", discover
+    )
     with inference_config_scope(config):
         launch = claude_native.resolve_native_claude_config(spec=_no_auth_claude_spec())
-    assert launch is not None and launch.api_key_helper == stale.api_key_helper
+    assert launch is not None and launch.api_key_helper == "printf token"
     assert launch.routable_models == (selected,)
-    assert launch.model == (selected if governed else "stale")
-    assert launch.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == (selected if governed else "stale")
+    assert launch.model == (selected if governed else "live")
+    assert launch.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == launch.model
+    if governed:
+        credentials.assert_not_called()
+        discover.assert_not_called()
+    else:
+        credentials.assert_called_once_with("DEFAULT")
+        discover.assert_called_once_with(workspace, "token")
 
 
 def test_resolve_native_claude_config_ambient_key(
