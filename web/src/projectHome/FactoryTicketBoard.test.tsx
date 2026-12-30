@@ -2347,11 +2347,13 @@ describe("Factory project navigation", () => {
     expect(screen.queryByRole("link", { name: "Summary" })).toBeNull();
     expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
     expect(await screen.findByRole("button", { name: "Lead chat" })).toBeVisible();
-    const boardLocation = new URL(
-      screen.getByTestId("location").textContent!,
-      "https://example.test",
-    );
-    expect(Object.fromEntries(boardLocation.searchParams)).toEqual({ folder: "notes" });
+    await waitFor(() => {
+      const boardLocation = new URL(
+        screen.getByTestId("location").textContent!,
+        "https://example.test",
+      );
+      expect(Object.fromEntries(boardLocation.searchParams)).toEqual({ folder: "notes" });
+    });
     expect(
       recorded.some(({ path }) =>
         /\/(telemetry|merged-prs|line-stats|attribution)(?:\?|$)/.test(path),
@@ -6373,16 +6375,25 @@ describe("Factory team session panel", () => {
       },
     );
 
-    it.each(["ticket", "session"])("lets an explicit %s URL win", async (surface) => {
-      localStorage.setItem(storageKey, "lead-1");
+    it.each([
+      { surface: "ticket", view: "Board" },
+      { surface: "session", view: "Board" },
+      { surface: "session", view: "Config" },
+    ])("lets an explicit $surface URL win on $view", async ({ surface, view }) => {
+      const configStorageKey = storageKey.replace("sessionPanel", "rulesSessionPanel");
+      for (const key of [storageKey, configStorageKey]) localStorage.setItem(key, "lead-1");
+      const viewKey = view === "Config" ? configStorageKey : storageKey;
+      const otherViewKey = view === "Config" ? storageKey : configStorageKey;
       serve({
         owned: true,
         level: LEVEL_EDIT,
+        betaAvailable: true,
         override: serveRoster(
           rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
         ),
       });
-      const search = surface === "ticket" ? `ticket=${TICKET_ID}` : "session=designer-1";
+      const panelSearch = surface === "ticket" ? `ticket=${TICKET_ID}` : "session=designer-1";
+      const search = view === "Config" ? `tab=rules&${panelSearch}` : panelSearch;
       renderHome(true, `/projects/Payments?${search}`);
 
       if (surface === "ticket") {
@@ -6392,7 +6403,10 @@ describe("Factory team session panel", () => {
         expect(await screen.findByRole("complementary", { name: "Designer chat" })).toBeVisible();
       }
       expect(screen.getByTestId("location")).toHaveTextContent(search);
-      expect(localStorage.getItem(storageKey)).toBe(surface === "ticket" ? null : "designer-1");
+      await waitFor(() =>
+        expect(localStorage.getItem(viewKey)).toBe(surface === "ticket" ? null : "designer-1"),
+      );
+      expect(localStorage.getItem(otherViewKey)).toBe(surface === "ticket" ? null : "lead-1");
       expect(localStorage.getItem(ticketStorageKey)).toBe(
         surface === "ticket" ? `ticket=${TICKET_ID}` : null,
       );
@@ -6551,14 +6565,18 @@ describe("Factory team session panel", () => {
     );
 
     it.each([
-      { surface: "ticket", departure: "history" },
-      { surface: "session", departure: "history" },
-      { surface: "session", departure: "host page" },
-      { surface: "session", departure: "Config" },
+      { surface: "ticket", departure: "history", view: "Board" },
+      { surface: "session", departure: "history", view: "Board" },
+      { surface: "session", departure: "history", view: "Config" },
+      { surface: "session", departure: "host page", view: "Board" },
+      { surface: "session", departure: "Config", view: "Board" },
     ])(
-      "keeps Back to a bare board from restoring a remembered $surface (departure=$departure)",
-      async ({ surface, departure }) => {
-        const key = surface === "ticket" ? ticketStorageKey : storageKey;
+      "keeps Back to a bare $view from restoring a remembered $surface (departure=$departure)",
+      async ({ surface, departure, view }) => {
+        const viewSearch = view === "Config" ? "?tab=rules" : "";
+        const sessionKey =
+          view === "Config" ? storageKey.replace("sessionPanel", "rulesSessionPanel") : storageKey;
+        const key = surface === "ticket" ? ticketStorageKey : sessionKey;
         const choice = surface === "ticket" ? `ticket=${TICKET_ID}` : "lead-1";
         localStorage.setItem(key, choice);
         const host = departure !== "history";
@@ -6582,7 +6600,7 @@ describe("Factory team session panel", () => {
           undefined,
           host
             ? { routing: constantKeyRouting }
-            : { entries: ["/projects/Payments", "/elsewhere"] },
+            : { entries: [`/projects/Payments${viewSearch}`, "/elsewhere"] },
         );
         if (host) {
           await waitFor(() => expect(releaseRoster).toBeTypeOf("function"));
@@ -6599,8 +6617,8 @@ describe("Factory team session panel", () => {
         fireEvent.click(
           within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
         );
-        await screen.findByTestId("factory-ticket-board");
-        await screen.findByRole("link", { name: /Fix the login redirect/ });
+        if (view === "Config") await screen.findByTestId("factory-rules-content");
+        else await screen.findByRole("link", { name: /Fix the login redirect/ });
         if (host)
           await act(async () => {
             rosterPending = false;
@@ -6609,7 +6627,7 @@ describe("Factory team session panel", () => {
         await screen.findByRole("button", { name: "Lead chat" });
         // Flush the board arrival effects before checking that no panel was restored.
         await act(async () => {});
-        expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+        expect(screen.getByTestId("location").textContent).toBe(`/projects/Payments${viewSearch}`);
         expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
         expect(screen.queryByTestId("project-session-panel")).toBeNull();
         expect(localStorage.getItem(key)).toBe(choice);
@@ -6620,7 +6638,9 @@ describe("Factory team session panel", () => {
         if (surface === "ticket") await screen.findByTestId("factory-ticket-panel");
         else await screen.findByRole("complementary", { name: "Lead chat" });
         expect(screen.getByTestId("location")).toHaveTextContent(
-          surface === "ticket" ? `?ticket=${TICKET_ID}` : "?session=lead-1",
+          surface === "ticket"
+            ? `?ticket=${TICKET_ID}`
+            : `${viewSearch ? `${viewSearch}&` : "?"}session=lead-1`,
         );
       },
     );
@@ -6905,6 +6925,119 @@ describe("Factory team session panel", () => {
         expect(await screen.findByTestId("project-session-panel")).toBeVisible();
         await waitFor(() => expect(location()).toBe("/projects/Payments?session=lead-1"));
         expect(localStorage.getItem(viewStorageKey)).toBeNull();
+      });
+
+      it("keeps each view's Lead chat open or closed as the viewer switches views", async () => {
+        const configStorageKey = storageKey.replace("sessionPanel", "rulesSessionPanel");
+        serveViews();
+        renderHome(true, undefined, withViews);
+        const views = within(await screen.findByRole("navigation", { name: "Project views" }));
+        const showView = async (view: string, content: string | null) => {
+          fireEvent.click(views.getByRole("link", { name: view }));
+          if (content) expect(await screen.findByTestId(content)).toBeVisible();
+          else await screen.findByRole("link", { name: /Fix the login redirect/ });
+          expect(currentView()).toBe(view);
+        };
+        fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+        await screen.findByRole("complementary", { name: "Lead chat" });
+        // Clicking the view already shown keeps its chat.
+        await showView("Board", null);
+        expect(screen.getByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        expect(location()).toBe("/projects/Payments?session=lead-1");
+        expect(localStorage.getItem(storageKey)).toBe("lead-1");
+
+        await showView("Config", "factory-rules-content");
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        expect(location()).toBe("/projects/Payments?tab=rules");
+        fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        expect(screen.getByTestId("factory-rules-content")).toBeVisible();
+        expect(location()).toBe("/projects/Payments?tab=rules&session=lead-1");
+        await waitFor(() => expect(localStorage.getItem(configStorageKey)).toBe("lead-1"));
+        await showView("Config", "factory-rules-content");
+        expect(screen.getByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        expect(location()).toBe("/projects/Payments?tab=rules&session=lead-1");
+        expect(localStorage.getItem(configStorageKey)).toBe("lead-1");
+
+        await showView("Home", "factory-home-space");
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        await showView("Board", null);
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?session=lead-1"));
+        await showView("Config", "factory-rules-content");
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?tab=rules&session=lead-1"));
+
+        // Closing Config's chat leaves the Board's open.
+        fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+        await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
+        expect(localStorage.getItem(configStorageKey)).toBeNull();
+        expect(localStorage.getItem(storageKey)).toBe("lead-1");
+        await showView("Board", null);
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        await showView("Config", "factory-rules-content");
+        // Config's restore has run once it records Config as the last view.
+        await waitFor(() => expect(localStorage.getItem(viewStorageKey)).toBe("rules"));
+        expect(localStorage.getItem(configStorageKey)).toBeNull();
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        expect(location()).toBe("/projects/Payments?tab=rules");
+
+        // Searching from Config shows the Board without carrying Config's chat there.
+        await showView("Board", null);
+        fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+        await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
+        expect(localStorage.getItem(storageKey)).toBeNull();
+        await showView("Config", "factory-rules-content");
+        fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+        await waitFor(() => expect(localStorage.getItem(configStorageKey)).toBe("lead-1"));
+        fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
+          target: { value: "login redirect" },
+        });
+        await screen.findByRole("region", { name: "Ticket search results" });
+        expect(currentView()).toBe("Board");
+        await waitFor(() => expect(localStorage.getItem(viewStorageKey)).toBeNull());
+        expect(location()).toBe("/projects/Payments");
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        expect(localStorage.getItem(storageKey)).toBeNull();
+        expect(localStorage.getItem(configStorageKey)).toBe("lead-1");
+      });
+
+      it("comes back to Home with the Lead chat left open beside it", async () => {
+        const homeStorageKey = storageKey.replace("sessionPanel", "homeSessionPanel");
+        serveViews();
+        renderHome(true, "/projects/Payments?tab=home", withViews);
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        expect(screen.getByTestId("factory-home-space")).toBeVisible();
+        await waitFor(() => expect(localStorage.getItem(homeStorageKey)).toBe("lead-1"));
+        expect(localStorage.getItem(storageKey)).toBeNull();
+
+        fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+        await screen.findByText("Elsewhere");
+        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?tab=home&session=lead-1"));
+        expect(currentView()).toBe("Home");
+      });
+
+      it("lets a ticket opened beside Home replace every view's remembered chat", async () => {
+        const homeStorageKey = storageKey.replace("sessionPanel", "homeSessionPanel");
+        const configStorageKey = storageKey.replace("sessionPanel", "rulesSessionPanel");
+        for (const key of [storageKey, homeStorageKey, configStorageKey])
+          localStorage.setItem(key, "lead-1");
+        serveViews();
+        renderHome(true, `/projects/Payments?tab=home&ticket=${TICKET_ID}`, withViews);
+        const panel = await screen.findByTestId("factory-ticket-panel");
+        await within(panel).findByText("It loops after sign-in.");
+        await waitFor(() => {
+          expect(localStorage.getItem(storageKey)).toBeNull();
+          expect(localStorage.getItem(homeStorageKey)).toBeNull();
+          expect(localStorage.getItem(configStorageKey)).toBeNull();
+        });
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
       });
 
       it.each(

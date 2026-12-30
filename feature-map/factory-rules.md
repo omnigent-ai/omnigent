@@ -34,17 +34,18 @@ kind an approval references become proposal cards only the owner can accept.
   select Mandate. There is no Project tools tab. View and section links push
   normal browser history and preserve unrelated query parameters. Old
   `tab=summary` links show Board.
-  Ticket search in the board controls row leaves Config for Board, removes `tab`,
-  and keeps the other URL parameters, including an open ticket and chat.
+  Ticket search in the board controls row leaves Config for Board, removes `tab`
+  and Config's side chat (`session`), and keeps the other URL parameters, including
+  an open ticket and its chat. Board then brings back its own side chat.
 - `mounted-state`: Board stays mounted; Config contents mount on the first
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
   The last view (Home, Board or Config) and ticket/session panel are remembered per viewer
   and project. Arriving on the bare project URL, initially or by an in-app link (not Back
-  or Forward), opens straight onto them, the Board never showing first; Home and Config come
-  back with their ticket but no session.
-  A closed panel is forgotten.
+  or Forward), opens straight onto them, the Board never showing first. Each view keeps its
+  own side chat (such as the Lead's), which returns when the viewer switches back to that
+  view or comes back to the project on it. A closed panel is forgotten for its view only.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,
