@@ -1,11 +1,12 @@
 "use client";
 
+import { TraceExpansionContext } from "./TraceDisclosureTrigger";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { UIMessage } from "ai";
 import { ArrowDownIcon, DownloadIcon } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
-import { createContext, useCallback, useLayoutEffect, useMemo } from "react";
+import { useCallback, useLayoutEffect, useMemo } from "react";
 import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
 
 export type ConversationProps = ComponentProps<typeof StickToBottom>;
@@ -16,16 +17,13 @@ export interface ConversationScrollLock {
   state: { isAtBottom: boolean; escapedFromLock: boolean };
 }
 
-export const ConversationScrollLockContext = createContext<ConversationScrollLock | null>(null);
-
 // Module handle so non-React scroll helpers (deep links, activity rail,
 // Cmd+Alt nav) can release the bottom-lock without Conversation context.
 let activeScrollLock: ConversationScrollLock | null = null;
 
 /**
  * Release StickToBottom's bottom-lock so a programmatic scroll is not
- * overridden by the next content-resize ``scrollToBottom``. Same recipe as
- * JumpToTopButton / the "Worked for" fold snap. No-op outside a conversation.
+ * overridden by the next content-resize ``scrollToBottom``. No-op outside a conversation.
  */
 export function releaseConversationScrollLock(): void {
   if (!activeScrollLock) return;
@@ -34,15 +32,7 @@ export function releaseConversationScrollLock(): void {
   activeScrollLock.state.escapedFromLock = true;
 }
 
-/**
- * Exposes the bottom-lock controls to deep descendants without the
- * library's throwing hook: a component that repositions the scroll (the
- * "Worked for" fold's snap-to-top) must release the lock first or the
- * resize-driven scrollToBottom yanks its scroll back to the bottom, and
- * it must no-op when rendered outside a conversation (tests, previews).
- * `stopScroll`/`state` exist at runtime but not in the library's public
- * types — same cast as ChatPage's ConversationScrollRefBridge.
- */
+/** Manual trace expansion pauses the same conversation that owns the clicked row. */
 const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
   const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> &
     ConversationScrollLock;
@@ -59,9 +49,9 @@ const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
     };
   }, [value]);
   return (
-    <ConversationScrollLockContext.Provider value={value}>
+    <TraceExpansionContext.Provider value={ctx.stopScroll}>
       {children}
-    </ConversationScrollLockContext.Provider>
+    </TraceExpansionContext.Provider>
   );
 };
 

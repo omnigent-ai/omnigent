@@ -430,8 +430,10 @@ from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
     STARTUP_SETTLED_BY_LABEL,
+    ConversationHostChangedError,
     ConversationNotFoundError,
     NameAlreadyExistsError,
+    ProjectFence,
     muted_label_key,
     runner_seen_is_fresh,
 )
@@ -2279,6 +2281,7 @@ def _publish_elicitation_request_to_ancestors(
     event: dict[str, Any],
     *,
     conversations: dict[str, Conversation] | None = None,
+    ancestor_ids: tuple[str, ...] | None = None,
 ) -> list[str]:
     """
     Mirror a child elicitation request into each ancestor stream.
@@ -2288,33 +2291,40 @@ def _publish_elicitation_request_to_ancestors(
         e.g. ``"conv_child123"``.
     :param event: Event whose ``elicitation_id`` selects the child's current
         entry; mirrored as-is only when it has no id.
-    :param conversations: Receives the rows loaded while finding ancestors.
+    :param conversations: Receives loaded rows, or supplies their roots with *ancestor_ids*.
+    :param ancestor_ids: Reuse a validated parent-only chain instead of discovering it again.
     :returns: Ancestors that received the card, reused for assignment updates.
     """
     roots: dict[str, str] = {}
-    ancestor_ids = _ancestor_session_ids(
-        conv_store, session_id, roots=roots, conversations=conversations
-    )
+    if ancestor_ids is None:
+        ancestors = _ancestor_session_ids(
+            conv_store, session_id, roots=roots, conversations=conversations
+        )
+    else:
+        # Reuse parent links and root IDs already validated for this answer.
+        ancestors = list(ancestor_ids)
+        if conversations is not None:
+            roots = {key: conv.root_conversation_id for key, conv in conversations.items()}
     # A recorded root lets snapshots of other trees skip a pending session unread.
     if session_id in roots:
         pending_elicitations.record_root(session_id, roots[session_id])
-    if not ancestor_ids:
+    if not ancestors:
         return []
     elicitation_id = event.get("elicitation_id")
     with _ancestor_elicitation_mirror_lock:
         if isinstance(elicitation_id, str) and elicitation_id:
             # Mirror the child's current entry: a newer delivery state or a
             # resolution may have landed while this mirror waited for a thread.
-            current = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            current = pending_elicitations.identity_for(session_id, elicitation_id)
             if current is None:
                 return []
-            event = current[1]
+            event = current
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id)
-        for ancestor_id in ancestor_ids:
+        for ancestor_id in ancestors:
             session_stream.publish(ancestor_id, mirrored)
             if ancestor_id in roots:
                 pending_elicitations.record_root(ancestor_id, roots[ancestor_id])
-    return ancestor_ids
+    return ancestors
 
 
 def _publish_elicitation_resolved_to_ancestors(
@@ -2343,7 +2353,7 @@ def _publish_elicitation_resolved_to_ancestors(
         _ancestor_session_ids(conv_store, session_id) if ancestor_ids is None else ancestor_ids
     )
     with _ancestor_elicitation_mirror_lock:
-        if pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is not None:
+        if pending_elicitations.identity_for(session_id, elicitation_id) is not None:
             return  # The child re-asked under this id; its request mirror owns the card.
         for ancestor_id in ancestors:
             _publish_elicitation_resolved(
@@ -2354,6 +2364,8 @@ def _publish_elicitation_resolved_to_ancestors(
 def _pending_elicitation_snapshot_for_session(
     conv_store: ConversationStore,
     conv: Conversation,
+    *,
+    include_generation: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Return pending elicitation events visible from a session snapshot.
@@ -2375,7 +2387,7 @@ def _pending_elicitation_snapshot_for_session(
     :returns: Pending elicitation event dicts suitable for
         :class:`SessionResponse.pending_elicitations`.
     """
-    events = pending_elicitations.snapshot_for(conv.id)
+    events = pending_elicitations.snapshot_for(conv.id, include_generation=include_generation)
     other_pending = [
         session_id
         for session_id in pending_elicitations.pending_session_ids()
@@ -2397,7 +2409,9 @@ def _pending_elicitation_snapshot_for_session(
         if isinstance(event.get("elicitation_id"), str)
     }
     for child_id in _pending_descendant_session_ids(conv_store, conv, other_pending):
-        for event in pending_elicitations.snapshot_for(child_id):
+        for event in pending_elicitations.snapshot_for(
+            child_id, include_generation=include_generation
+        ):
             elicitation_id = event.get("elicitation_id")
             if isinstance(elicitation_id, str) and elicitation_id in seen:
                 continue
@@ -4232,6 +4246,50 @@ def deferred_wake_actor_enforced() -> bool:
     return os.environ.get(_DEFERRED_WAKE_ACTOR_ENV_VAR, "1").strip() != "0"
 
 
+async def _forward_pending_approval_to_runner(
+    session_id: str,
+    data: dict[str, Any],
+    *,
+    resolved_by: str | None,
+    before_send: Callable[[], Awaitable[str | None]] | None = None,
+    deadline_epoch: float | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> str:
+    """Send once to a runner endpoint that acknowledges a live waiter, never a legacy event."""
+    if client is None:
+        return "not_delivered"
+    if before_send is not None and (refusal := await before_send()) is not None:
+        return refusal
+    try:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{data['elicitation_id']}/resolve",
+            json={
+                "result": {k: v for k, v in data.items() if k != "elicitation_id"},
+                "resolved_by": resolved_by,
+                "deadline_epoch": deadline_epoch,
+            },
+            timeout=10.0,
+        )
+        if response.status_code in (404, 405, 501):
+            return "unsupported"
+        if response.status_code in (401, 403, 422):
+            return "not_delivered"
+        if response.status_code == 503:
+            refusal = response.json()
+            if isinstance(refusal, dict) and refusal.get("delivery_refused") is True:
+                return "not_delivered"
+        if response.status_code == 200:
+            receipt = response.json()
+            outcome = receipt.get("outcome") if isinstance(receipt, dict) else None
+            if outcome in ("accepted", "stale", "expired", "unsupported", "not_delivered"):
+                return outcome
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        return "not_delivered"
+    except (httpx.HTTPError, ConnectionError, ValueError):
+        pass
+    return "delivery_unknown"
+
+
 async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
@@ -4240,6 +4298,7 @@ async def _forward_approval_to_runner(
     resolved_by: str | None = None,
     conversation: Conversation | None = None,
     agents_by_id: Mapping[str, Agent] | None = None,
+    on_not_delivered: Callable[[], None] | None = None,
 ) -> bool:
     """
     Forward an approval verdict to the session's bound runner.
@@ -4294,7 +4353,11 @@ async def _forward_approval_to_runner(
             timeout=10.0,
         )
         return 200 <= response.status_code < 300
-    except (httpx.HTTPError, ConnectionError):
+    except (httpx.HTTPError, ConnectionError) as exc:
+        if on_not_delivered is not None and isinstance(
+            exc, (httpx.ConnectError, httpx.ConnectTimeout)
+        ):
+            on_not_delivered()
         _logger.exception(
             "Approval forward failed for %r",
             session_id,
@@ -7455,12 +7518,14 @@ class _HostLaunchAttempt:
         `omnigent setup` ..."``; ``None`` when there was no error.
     :param acknowledged: Whether the host confirmed ``status="launched"``;
         timeout and lost-connection attempts remain unconfirmed.
+    :param host_binding_changed: Whether pinned admission observed a different host.
     """
 
     runner_id: str
     error_code: str | None = None
     error: str | None = None
     acknowledged: bool = False
+    host_binding_changed: bool = False
 
 
 async def _launch_runner_on_host(*args: Any, **kwargs: Any) -> _HostLaunchAttempt:
@@ -7687,6 +7752,8 @@ async def _launch_runner_on_host_impl(
     replace_move_claim: bool = False,
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
+    expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> _HostLaunchAttempt:
     """
     Ask a host to spawn a runner for a session and capture the result.
@@ -7714,6 +7781,8 @@ async def _launch_runner_on_host_impl(
     :param host_conn: The live ``HostConnection`` for the host.
     :param replace_move_claim: Whether this launch may replace a move's claim
         on the runner; only the move's own sandbox launch may.
+    :param original_launch: The session as its launch first read it. Its filing and
+        archive state decide cleanup's guard through refreshes.
     :returns: The :class:`_HostLaunchAttempt` — the new runner id plus any
         structured refusal from the host.
     """
@@ -7734,6 +7803,13 @@ async def _launch_runner_on_host_impl(
                 runner_id=conv.runner_id or "",
                 error_code="session_not_found",
                 error="session was deleted while its relaunch was in flight",
+            )
+        if expected_host_id is not None and fresh.host_id != expected_host_id:
+            return _HostLaunchAttempt(
+                runner_id=fresh.runner_id or "",
+                error_code="session_binding_changed",
+                error="the session's host changed before runner launch",
+                host_binding_changed=True,
             )
         from omnigent.server.managed_hosts import is_move_claim
 
@@ -7772,6 +7848,8 @@ async def _launch_runner_on_host_impl(
             replace_move_claim=replace_move_claim,
             recovery=recovery,
             recovery_allowed=recovery_allowed,
+            **({"expected_host_id": expected_host_id} if expected_host_id is not None else {}),
+            original_launch=original_launch if original_launch is not None else conv,
         )
         # Re-insert so the plain dict's insertion order is newest-last, then
         # evict from the front once past the cap.
@@ -7839,6 +7917,8 @@ async def _launch_runner_on_host_locked(
     replace_move_claim: bool = False,
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
+    expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> _HostLaunchAttempt:
     """The launch round-trip proper; runs under the conversation's lock."""
     from dataclasses import replace
@@ -7879,20 +7959,43 @@ async def _launch_runner_on_host_locked(
             )
         recovery = launching
     try:
-        # Only while the runner is still the one this launch read, so a claim a
-        # move took meanwhile isn't overwritten. The host may have changed: an
-        # admitted launch still goes ahead after its host is revoked.
+        # Do not overwrite a newer runner claim. A host constraint also survives
+        # admission; unconstrained launches may outlive host revocation. Cleanup's guard
+        # decides from the launch's own read: a refresh may see cleanup's archive or unfiling.
+        launch = original_launch if original_launch is not None else conv
+        project_id = launch.project_id or conv.project_id
+        expected = (
+            replace(conv, project_id=project_id, archived=launch.archived)
+            if project_id is not None
+            else conv
+        )
+        binding_options: dict[str, Any] = (
+            {"expected_binding": expected}
+            if expected_host_id is not None
+            else {"expected_runner": expected}
+        )
         bound_conv = await asyncio.to_thread(
             conversation_store.replace_runner_id,
             conv.id,
             new_runner_id,
-            expected_runner=conv,
+            **binding_options,
         )
-    except ValueError:
+    except ConversationNotFoundError:
+        if expected_host_id is None:
+            raise
+        return _HostLaunchAttempt(
+            runner_id=conv.runner_id or "",
+            error_code="session_not_found",
+            error="session was deleted before its runner could start",
+        )
+    except ValueError as exc:
         return _HostLaunchAttempt(
             runner_id=conv.runner_id or "",
             error_code="session_binding_changed",
             error="the session's host or runner changed before the runner could start",
+            host_binding_changed=(
+                expected_host_id is not None and isinstance(exc, ConversationHostChangedError)
+            ),
         )
     _notify_runner_rebound(conv.id)
     if recovery:
@@ -8073,6 +8176,10 @@ class _ManagedLaunchSuperseded(Exception):
     """The session was rebound or its launch withdrawn during provisioning."""
 
 
+class _ManagedHostBindingSuperseded(_ManagedLaunchSuperseded):
+    """A host pin lost its binding while the replacement sandbox was provisioning."""
+
+
 def _role_launch_withdrawn(conv: Conversation) -> bool:
     """A role restart withdrew this launch under the binding lock."""
     return (
@@ -8092,6 +8199,7 @@ def _persist_managed_binding(
     relaunch_host: Host | None = None,
     held_runner_id: str | None = None,
     reused_session: Conversation | None = None,
+    expected_host_id: str | None = None,
 ) -> Conversation:
     """Bind and check withdrawal on the resulting row, including during shutdown."""
     if reused_session is not None:
@@ -8115,34 +8223,42 @@ def _persist_managed_binding(
     snapshot = sandbox_profile or (
         sandbox_profiles.get_session_snapshot(session_id) if sandbox_profiles is not None else None
     )
-    if snapshot is None and held_runner_id is not None:
-        try:
+    host_binding_options: dict[str, Any] = (
+        {"expected_host_id": expected_host_id} if expected_host_id is not None else {}
+    )
+    conv: Conversation | None = None
+    try:
+        if snapshot is None and held_runner_id is not None:
             conv = conversation_store.set_host_id(
                 session_id,
                 managed.host_id,
                 managed.workspace,
                 expected_runner_id=held_runner_id,
+                **host_binding_options,
             )
-        except ValueError as exc:
-            raise _ManagedLaunchSuperseded from exc
-    elif snapshot is None:
-        conv = conversation_store.set_host_id(session_id, managed.host_id, managed.workspace)
-    else:
-        try:
+        elif snapshot is None:
+            conv = conversation_store.set_host_id(
+                session_id, managed.host_id, managed.workspace, **host_binding_options
+            )
+        else:
             conversation_store.bind_profiled_host(
                 session_id,
                 managed.host_id,
                 managed.workspace,
                 snapshot,
                 expected_runner_id=held_runner_id,
+                **host_binding_options,
             )
-        except ValueError as exc:
-            if held_runner_id is None:
-                raise
-            raise _ManagedLaunchSuperseded from exc
+    except ConversationHostChangedError as exc:
+        raise _ManagedHostBindingSuperseded from exc
+    except ValueError as exc:
+        if held_runner_id is None:
+            raise
+        raise _ManagedLaunchSuperseded from exc
+    if snapshot is not None:
         conv = conversation_store.get_conversation(session_id)
-        if conv is None:
-            raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
+    if conv is None:
+        raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
     if relaunch_host is None and held_runner_id is None and _role_launch_withdrawn(conv):
         raise _ManagedLaunchSuperseded
     return _drop_claude_launch_args_from_another_host(conversation_store, conv)
@@ -8428,7 +8544,7 @@ def _start_managed_launch_task(
         if failed is not None and failed.error is not None:
             await settle(await hold_to_settle(), record_failure(failed.error))
 
-    launch_task = asyncio.create_task(launch_and_record_failure())
+    launch_task = conversation_store.create_background_task(launch_and_record_failure())
     if entry is not None and startup is not None:
         entry.settlement_pending = True
 
@@ -9906,6 +10022,7 @@ def _build_new_item(
                 "factory_level_cap",
                 "factory_source_session_id",
                 "factory_delivery",
+                "factory_connection_delivery",
             }
         }
 
@@ -11218,6 +11335,7 @@ def _build_policy_engine_from_spec_impl(
     automation_factory: Any = None,
     automation_owner: str | None = None,
     automation_task: Any = None,
+    automation_project: Any = None,
     automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """Build an engine for *spec*, reusing a conversation row when held.
@@ -11248,6 +11366,7 @@ def _build_policy_engine_from_spec_impl(
         automation_factory=automation_factory,
         automation_owner=automation_owner,
         automation_task=automation_task,
+        automation_project=automation_project,
         automation_delete_review=automation_delete_review,
     )
 
@@ -11800,6 +11919,7 @@ async def _stream_live_events(
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
     viewer_owns_session: Callable[[], Awaitable[bool]] | None = None,
+    still_readable: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -11871,6 +11991,10 @@ async def _stream_live_events(
     :param viewer_owns_session: Whether this viewer owns the session, asked at most
         once, when a browser action names its bound desktop. Only the owner sees that
         device; ``None`` shows it to no one.
+    :param still_readable: Whether the viewer may still read the session, asked before an
+        event other than a heartbeat at most once per session-updates rescan interval.
+        ``False`` ends the stream without ``[DONE]``, so the reconnect gets the open
+        check's 404.
     :returns: An async iterator of SSE message strings.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
@@ -11888,6 +12012,14 @@ async def _stream_live_events(
             presence_root_id, session_id, viewer_user_id, viewer_idle
         )
     owns_session: bool | None = None
+    access_checked_at = time.monotonic()
+    recheck_interval_s = 0.0
+    if still_readable is not None:
+        # Imported here, once per stream: the sessions facade imports this module.
+        from omnigent.server.routes import sessions as _facade
+
+        # The session-updates stream's cadence, so both drop a lost viewer together.
+        recheck_interval_s = _facade._SESSION_UPDATES_RESCAN_INTERVAL_S
     try:
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
@@ -11907,6 +12039,13 @@ async def _stream_live_events(
         ) as live_events:
             async for event in live_events:
                 event_type = event.get("type")
+                # A heartbeat carries no session data, so an idle stream reads nothing.
+                if still_readable is not None and event_type != "session.heartbeat":
+                    now = time.monotonic()
+                    if now - access_checked_at >= recheck_interval_s:
+                        access_checked_at = now
+                        if not await still_readable():
+                            return
                 if not isinstance(event_type, str):
                     raise ValueError(
                         f"session stream event missing string ``type`` field: {event!r}",
@@ -12714,6 +12853,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_OUTCOME_LABEL_KEY,
         SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
         SCHEDULED_TASK_POLICIES_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
@@ -12721,6 +12861,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
+        TIMER_WAKE_FAILURE_LABEL_PREFIX,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -12752,12 +12893,14 @@ def _reject_server_reserved_label_seed(
         # Clients copy a snapshot's labels on /clear; the server sets the window itself.
         del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
     for key in list(labels):
-        if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+        if key.startswith(LOOP_TIMER_LABEL_PREFIX) or key.casefold().startswith(
+            TIMER_WAKE_FAILURE_LABEL_PREFIX
+        ):
             if not at_creation:
                 raise OmnigentError(
-                    "Loop labels are server-internal", code=ErrorCode.INVALID_INPUT
+                    "Timer labels are server-internal", code=ErrorCode.INVALID_INPUT
                 )
-            # Native /clear may copy loop labels exposed by an older server.
+            # Native /clear may copy timer labels exposed by an older server.
             del labels[key]
     if any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels):
         raise OmnigentError(
@@ -12767,6 +12910,8 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+        # Only the run's own agent reports its outcome, through the scheduled-run route.
+        SCHEDULED_TASK_OUTCOME_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         # Deleting a session also deletes the automation this label names.
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
@@ -12968,6 +13113,7 @@ def _persist_stored_session_bundle(
     inference_model: str | None = None,
     git_branch: str | None = None,
     created_by: str | None = None,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist database rows for a bundle already written to artifacts.
@@ -12998,6 +13144,9 @@ def _persist_stored_session_bundle(
         inference_kwargs["inference_snapshot"] = inference_snapshot
     if inference_model is not None:
         inference_kwargs["model_override"] = inference_model
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         created = conversation_store.create_session_with_agent(
             agent_id=agent_id,
@@ -13013,6 +13162,7 @@ def _persist_stored_session_bundle(
             parent_conversation_id=metadata.parent_session_id,
             runner_id=runner_id,
             project_id=metadata.project_id,
+            **fence_options,
             host_id=metadata.host_id,
             created_by=created_by,
             **inference_kwargs,
@@ -13068,6 +13218,7 @@ def _persist_session_for_uploaded_agent(
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
     git_branch: str | None = None,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist a top-level session bound to the agent row of an earlier, identical upload.
@@ -13083,6 +13234,9 @@ def _persist_session_for_uploaded_agent(
     :raises SQLAlchemyError: If the database transaction fails for
         any non-integrity reason.
     """
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         conversation = conversation_store.create_conversation(
             agent_id=agent.id,
@@ -13093,6 +13247,7 @@ def _persist_session_for_uploaded_agent(
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
             project_id=metadata.project_id,
+            **fence_options,
             inference_snapshot=inference_snapshot,
             labels=metadata.labels,
             reasoning_effort=metadata.reasoning_effort,
@@ -13143,17 +13298,27 @@ _MAX_OWNER_LINEAGE_DEPTH = 32
 
 
 def _lineage_session_owner(
-    conversation_store: ConversationStore, conv: Conversation
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    *,
+    ancestry: Mapping[str, Conversation | None] | None = None,
 ) -> str | None:
-    """Return the nearest owner grant in the session lineage, if known."""
+    """Return the nearest owner grant in the session lineage, if known.
+
+    :param ancestry: Ancestor rows the caller already read, by id; only the others are read.
+    """
     current = conv
     for _ in range(_MAX_OWNER_LINEAGE_DEPTH):
         owner = conversation_store.get_session_owner(current.id, owner_only=True)
         if owner is not None:
             return owner
-        if current.parent_conversation_id is None:
+        parent_id = current.parent_conversation_id
+        if parent_id is None:
             return None
-        parent = conversation_store.get_conversation(current.parent_conversation_id)
+        if ancestry is not None and parent_id in ancestry:
+            parent = ancestry[parent_id]
+        else:
+            parent = conversation_store.get_conversation(parent_id, label_keys=())
         if parent is None:
             return None
         current = parent
@@ -14339,6 +14504,12 @@ async def _load_model_options(
                 extra={"session_id": session_id},
             )
             break
+        _logger.debug(
+            "Runner model-options answer for %s: HTTP %d",
+            session_id,
+            resp.status_code,
+            extra={"session_id": session_id},
+        )
         if resp.status_code != 200:
             # An older runner has no unified route; drop to the harness-named
             # one without consuming a retry.

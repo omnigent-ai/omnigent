@@ -113,6 +113,20 @@ def auth_app(
     startup_permissions: SqlAlchemyPermissionStore,
 ) -> FastAPI:
     """The shared auth-enabled app, with managed sandboxes configured."""
+    return _auth_app(
+        db_uri, tmp_path, startup_permissions, local_single_user=getattr(request, "param", False)
+    )
+
+
+def _auth_app(
+    db_uri: str,
+    tmp_path: Path,
+    permissions: SqlAlchemyPermissionStore,
+    *,
+    local_single_user: bool = False,
+    **options: Any,
+) -> FastAPI:
+    """Build the auth-enabled sandbox app; *options* go to ``create_app``."""
     from omnigent.server.auth import UnifiedAuthProvider
 
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -122,10 +136,8 @@ def auth_app(
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
-        permission_store=startup_permissions,
-        auth_provider=UnifiedAuthProvider(
-            source="header", local_single_user=getattr(request, "param", False)
-        ),
+        permission_store=permissions,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=local_single_user),
         host_store=HostStore(db_uri),
         sandbox_config=parse_sandbox_config(
             {
@@ -134,7 +146,22 @@ def auth_app(
                 "modal": {"image": "docker.io/test/omnigent-host:latest"},
             }
         ),
+        **options,
     )
+
+
+def test_runner_recovery_option_reaches_the_sandbox_startup_inputs(
+    auth_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    startup_permissions: SqlAlchemyPermissionStore,
+) -> None:
+    """With sandboxes configured, create_app builds its startup inputs with the option."""
+    assert auth_app.state.startup_inputs.runner_recovery_enabled is True
+    app = _auth_app(db_uri, tmp_path / "off", startup_permissions, runner_inputs_recovery=False)
+    inputs = app.state.startup_inputs
+    assert inputs is app.state.session_inputs
+    assert inputs.runner_recovery_enabled is False
 
 
 @pytest_asyncio.fixture
@@ -173,7 +200,7 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
     "case", ["failed", "cancelled", "settle", "retry", "ceiling", "snapshot", "flag_off"]
 )
 async def test_saved_queue_admission_matches_visible_waiting_inputs(
-    teardown_env: _Env, case: str
+    teardown_env: _Env, case: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # This real-store journey guards hidden leftovers filling admission while the view is empty.
     env = teardown_env
@@ -199,6 +226,10 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
 
     startup = env.app.state.startup_inputs
     if case == "flag_off":
+        updated_at = env.conv_store.get_conversation(session_id).updated_at
+        monkeypatch.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: updated_at
+        )
         with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
             accepted = env.conv_store.append(session_id, [saved("in_progress")])[0]
         appends = [

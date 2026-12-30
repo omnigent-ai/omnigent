@@ -8,6 +8,7 @@ not the TUI still attached to the planning thread.
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 import time
 import uuid
@@ -37,6 +38,19 @@ _PLAN_CARD = '[data-testid="approval-card"][data-state="pending"]'
 _CLEAR_CONTEXT = "Yes, clear context and implement"
 _IMPLEMENTATION_PROMPT = "Implement the plan in a fresh context"
 _SETTLE_S = 20.0
+
+
+def _implementation_turn(base_url: str, session_id: str, mock_url: str) -> str:
+    """Tell a turn Codex never sent from a reply the session never got."""
+    session = httpx.get(f"{base_url}/v1/sessions/{session_id}", timeout=10.0).json()
+    items = httpx.get(f"{base_url}/v1/sessions/{session_id}/items", timeout=10.0).json()["data"]
+    requests = httpx.get(f"{mock_url}/mock/requests", timeout=10.0).json()["requests"]
+    sent = [_IMPLEMENTATION_PROMPT in json.dumps(request.get("input")) for request in requests]
+    return (
+        f"session status: {session.get('status')!r}; "
+        f"items: {[(item['type'], item.get('role')) for item in items]}; "
+        f"Codex requests with the plan: {sum(sent)} of {len(sent)}"
+    )
 
 
 def _terminal_id(base_url: str, session_id: str) -> str:
@@ -135,9 +149,17 @@ def test_plan_clear_context_terminal_follows_new_session(
         )
         new_session_id = page.url.rsplit("/c/", 1)[1].split("?", 1)[0]
         _ensure_chat_view(page)
-        expect(page.locator(_ASSISTANT, has_text=implemented).first).to_be_visible(
-            timeout=_TURN_TIMEOUT_MS
-        )
+        try:
+            expect(page.locator(_ASSISTANT, has_text=implemented).first).to_be_visible(
+                timeout=_TURN_TIMEOUT_MS
+            )
+        except AssertionError as error:
+            try:
+                note = _implementation_turn(base_url, new_session_id, mock_llm_server_url)
+            except Exception as failure:
+                note = f"implementation turn unavailable: {failure!r}"
+            error.add_note(note)
+            raise
         expect(page.locator(_WORKING)).to_have_count(0, timeout=_TURN_TIMEOUT_MS)
         page.wait_for_timeout(2_000)
 

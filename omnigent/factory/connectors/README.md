@@ -17,15 +17,15 @@ Linear creation uses createdAt and immutable issue and team ids. Request nodes
 and pageInfo, and follow endCursor while hasNextPage is true. Issue renames do not
 change identity. Only visible, retained issues can be observed.
 
-GitHub creation uses created_at. Check whether each PR in the issues feed has
-a pull representation with the same repository-local number, then keep the
-immutable pull id for PR identity. Missing pull representations report a gap. Read each pull's issue events or timeline. Pass history keyed by
-the pull's numeric id. Review request history uses event id and created_at;
+GitHub creation uses created_at. Skip PRs in the issues feed; the pulls feed carries
+them under the same repository-local number, which is the item's identity (the
+number the item read takes). Read each pull's issue events or timeline. Pass history
+keyed by the pull's number. Review request history uses event id and created_at;
 every re-request is distinct. Missing per-pull history reports a coverage gap;
 an explicit empty history means no requests. Outstanding requested_reviewers
 and requested_teams form a separate
 snapshot capability with unknown occurrence time; it cannot detect re-requests.
-Repository names and issue numbers are not source or item identities. The caller
+Repository names are not source identities; the repository's numeric id is. The caller
 must verify the repository's numeric id before binding feeds, follow REST Link
 pagination for every feed and every per-pull event page, and checkpoint the
 combined page only when all constituent feeds have been accepted.
@@ -64,7 +64,9 @@ Only then call confirmed_cursor with durably_accepted=True. The caller owns
 checkpoint persistence and must retain the previous checkpoint on retries or gaps.
 An accepted final page returns CheckpointState.COMPLETE, distinct from an absent
 checkpoint. Every occurrence identity uses provider, provider instance, immutable
-item id, event and occurrence id. Source ids remain available for scope matching;
+item id, event and occurrence id. GitHub's identity also carries the repository id
+because its numbers are only unique per repository. Source ids remain available
+for scope matching;
 moving an item does not repeat its creation or historical occurrences. Reviewer filter values
 use user:<id> or team:<id> to keep the two namespaces distinct.
 HTTP 429 responses and GraphQL RATELIMITED errors in a 2xx response return a
