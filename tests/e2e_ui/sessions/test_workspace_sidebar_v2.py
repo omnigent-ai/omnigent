@@ -329,7 +329,7 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
 
 
 # Counts what the tab just left still draws, or takes a click at, over the 300ms after `tab` is
-# selected: its buttons and badges ease their inherited `visibility` over 150ms, over the new tab.
+# selected.
 _COUNT_GHOSTS = """
 (tab) => {
   window.__ghosts = null;
@@ -346,14 +346,12 @@ _COUNT_GHOSTS = """
     let worst = 0;
     while (performance.now() - start < 300) {
       await new Promise((frame) => requestAnimationFrame(frame));
-      for (const panel of document.querySelectorAll("[data-workspace-tab-panel]")) {
-        const style = getComputedStyle(panel);
-        if (style.visibility !== "hidden") continue;
+      for (const panel of document.querySelectorAll("[data-tab-hidden]")) {
         const left = [...panel.querySelectorAll("*")].filter((el) => {
           const box = el.getBoundingClientRect();
           if (box.width === 0) return false;
           const at = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-          const drawn = style.opacity !== "0" && getComputedStyle(el).visibility === "visible";
+          const drawn = el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
           return drawn || (at !== null && panel.contains(at));
         });
         worst = Math.max(worst, left.length);

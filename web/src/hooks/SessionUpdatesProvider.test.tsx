@@ -28,6 +28,7 @@ import {
   resetLivenessLedgerForTests,
   streamLiveness,
 } from "@/lib/livenessLedger";
+import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import {
   clearRecentlyCreated,
   type ConversationsInfiniteData,
@@ -89,7 +90,8 @@ function conv(id: string): Conversation {
     created_at: 0,
     updated_at: 0,
     labels: {},
-    permission_level: 100,
+    // No owner on the row: the viewer's own owner-level grant makes it theirs.
+    permission_level: LEVEL_OWNER,
   };
 }
 
