@@ -247,6 +247,7 @@ class EventContext(TypedDict, total=False):
     path_pass: bool
     guarded_task_change: bool
     claude_sdk_preapproved: bool
+    active_watch_count: int
 
 
 class PolicyEvent(TypedDict, total=False):

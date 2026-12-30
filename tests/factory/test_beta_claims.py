@@ -28,7 +28,7 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from omnigent.factory.beta.workers import run_sweep
-from omnigent.factory.managed_tasks import SLACK
+from omnigent.factory.managed_tasks import SLACK, WatcherTarget
 from omnigent.factory.runtime import BETA_RETENTION_INTERVAL_SECONDS, FactoryRuntime
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
@@ -107,6 +107,30 @@ def test_a_binding_and_its_claim_are_written_moved_and_deleted_together(
     assert _claims(store) == {} and store.get_doc(project, BINDING, binding) is None
     assert _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == _counted(db_uri, project, BINDING) == 0
     assert _unlink(store, project, binding) is None
+
+
+def test_watcher_metadata_writes_take_the_claim_their_kind_holds(
+    store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    """A kind that holds no claim takes metadata writes as a plain compare; a binding can't."""
+    assert beta_store.held_claim(BINDING) == CLAIM and beta_store.held_claim("note") is None
+    store.put_doc(project, "note", "n1", {"v": 1, "manager_operation": None})
+    write = partial(store.update_claim_metadata, project, "note", "n1", claim_kind=None)
+    assert not write({"manager_task_id": "t1"}, expected_metadata={"manager_operation": "x"})
+    assert write({"manager_task_id": "t1"}, expected_metadata={"manager_operation": None})
+    released = store.cleanup_claim_metadata(
+        project,
+        "note",
+        "n1",
+        {"manager_task_id": None},
+        claim_kind=None,
+        expected_metadata={"manager_task_id": "t1"},
+    )
+    assert released and store.get_doc(project, "note", "n1").payload["manager_task_id"] is None
+    binding = uuid.uuid4().hex
+    _link(store, project, binding, "C0PLAIN")
+    with pytest.raises(beta_store.BetaStoreError):
+        store.update_claim_metadata(project, BINDING, binding, {"x": 1}, claim_kind=None)
 
 
 def test_a_moved_binding_locks_both_claims_before_any_counter(
@@ -338,7 +362,7 @@ def test_displaced_watcher_cleanup_deletes_only_its_generated_watcher(
     runtime.slack_manager_tasks = lambda: tasks
     if kind == "retargeted":
         task = tasks.update(original, prompt="Owner's unrelated work")
-    cleanup_pending_manager(runtime, project, binding, payload, actor=None, provider=SLACK)
+    cleanup_pending_manager(runtime, WatcherTarget(project, binding, BINDING), payload, actor=None)
     assert tasks.get(original) == (task if kind == "retargeted" else None)
     assert store.get_doc(project, BINDING, binding).payload["manager_pending_retirement"] is None
     runtime._stores.pop("beta")

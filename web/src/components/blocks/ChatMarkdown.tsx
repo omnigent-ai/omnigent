@@ -53,6 +53,7 @@ import {
   ticketReferenceFromHref,
 } from "@/lib/factoryTicketReferences";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { useDisplayedTranscriptId } from "@/components/chat/displayedTranscript";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
@@ -112,7 +113,11 @@ import {
   sessionGithubHosts,
   sessionPullRequestTarget,
 } from "@/lib/pullRequestReferences/reference";
-import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import {
+  type CodeHostPullRequest,
+  parseCodeHostPullRequestUrl,
+  pullRequestLinkParts,
+} from "@/lib/codeHosts";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
@@ -553,6 +558,10 @@ export function WorkspaceFileLink({
   } = useWorkspaceFileOpener(path, true);
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
+  // A transcript can show its conversation before the viewer names it, so its links pin there.
+  const displayedTranscriptId = useDisplayedTranscriptId();
+  const pinConversationId =
+    displayedTranscriptId === undefined ? conversationId : (displayedTranscriptId ?? undefined);
   const rebasePath = useRebasePath();
   const inRouter = useInRouterContext();
   const { root, home } = useChatLinkWorkspacePaths();
@@ -592,7 +601,7 @@ export function WorkspaceFileLink({
         : null;
     if (spacePath) {
       return (
-        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+        <ChatLinkPin href={rebased} conversationId={pinConversationId} label={children}>
           <ServerSpaceLink
             href={rebased}
             path={spacePath}
@@ -643,7 +652,7 @@ export function WorkspaceFileLink({
     );
     if (!video) {
       return (
-        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+        <ChatLinkPin href={rebased} conversationId={pinConversationId} label={children}>
           <WithChatPullRequestMenu
             href={rebased}
             reference={
@@ -668,7 +677,7 @@ export function WorkspaceFileLink({
     }
     return (
       <>
-        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+        <ChatLinkPin href={rebased} conversationId={pinConversationId} label={children}>
           {link}
         </ChatLinkPin>
         <MessageVideo
@@ -877,7 +886,12 @@ interface ChatPullRequestReferenceLook {
  * plain click opens the PR where the user chose; a side chat's links act for the side chat's own
  * session, which reaches the sidebar on screen through the opener its menu registers.
  */
-function WithChatPullRequestMenu({
+function WithChatPullRequestMenu(props: React.ComponentProps<typeof ChatPullRequestMenu>) {
+  if (!props.resolved && (!props.href || !pullRequestLinkParts(props.href))) return props.children;
+  return <ChatPullRequestMenu {...props} />;
+}
+
+function ChatPullRequestMenu({
   href,
   resolved = null,
   reference,
@@ -1319,7 +1333,10 @@ function longestUnbrokenRun(text: string): number {
  * `text` must be exactly what the renderer gets, math delimiters already
  * normalized to `$$`.
  */
-export function isPathologicalText(text: string): boolean {
+export function isPathologicalText(
+  text: string,
+  { allowLongTokens = false }: { allowLongTokens?: boolean } = {},
+): boolean {
   if (text.length > MAX_MARKDOWN_TEXT_LENGTH) return true;
   if (longestUnbrokenRun(text) <= MAX_UNBROKEN_TOKEN_LENGTH) return false;
   // Math lays out its whole source unbroken, link syntax included.
@@ -1327,6 +1344,8 @@ export function isPathologicalText(text: string): boolean {
   // Reject known parser-amplification shapes before parsing.
   if ((text.match(/\]\(<?https?:\/\//gi)?.length ?? 0) > MAX_PARSED_LINK_TAILS) return true;
   if ((text.match(/[[\]*_`~<|]/g)?.length ?? 0) > MAX_PARSED_DELIMITERS) return true;
+  // Project previews wrap long tokens, but still need the parser guards above.
+  if (allowLongTokens) return false;
   // Only parse when cutting every `](http…` tail, link or not, could bring the runs under the limit.
   const linkTailsCut = text.replace(/\]\(<?https?:\/\/\S*/gi, "");
   if (longestUnbrokenRun(linkTailsCut) > MAX_UNBROKEN_TOKEN_LENGTH) return true;
@@ -1630,6 +1649,7 @@ export function FilePathAwareMessageResponse({
   children,
   breaks = false,
   literalHtml = false,
+  allowLongTokens = false,
   leadingCommand,
   isStreaming = false,
   linkPullRequestRefs = false,
@@ -1642,6 +1662,7 @@ export function FilePathAwareMessageResponse({
 }: React.ComponentProps<typeof MessageResponse> & {
   breaks?: boolean;
   literalHtml?: boolean;
+  allowLongTokens?: boolean;
   linkPullRequestRefs?: boolean | PullRequestRefOptions;
   linkFactoryTicketRefs?: boolean;
   personMentions?: readonly PersonMentionForm[];
@@ -1753,8 +1774,8 @@ export function FilePathAwareMessageResponse({
   // It checks the throttled text, the exact string the renderer gets, so its
   // parse runs at most once per throttle window.
   const pathological = useMemo(
-    () => isString && isPathologicalText(throttledText),
-    [isString, throttledText],
+    () => isString && isPathologicalText(throttledText, { allowLongTokens }),
+    [isString, throttledText, allowLongTokens],
   );
   if (pathological) {
     return <PlainTextFallback text={children as string} className={props.className} />;
@@ -1804,6 +1825,7 @@ export function ProseMarkdown({
   className,
   components,
   allowWorkspaceImages,
+  allowLongTokens,
   personMentions,
   roleMentions,
   linkPullRequestRefs,
@@ -1812,6 +1834,7 @@ export function ProseMarkdown({
   className?: string;
   components?: React.ComponentProps<typeof MessageResponse>["components"];
   allowWorkspaceImages?: boolean;
+  allowLongTokens?: boolean;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   linkPullRequestRefs?: boolean | PullRequestRefOptions;
@@ -1823,6 +1846,7 @@ export function ProseMarkdown({
       literalHtml
       components={components}
       allowWorkspaceImages={allowWorkspaceImages}
+      allowLongTokens={allowLongTokens}
       personMentions={personMentions}
       roleMentions={roleMentions}
       linkPullRequestRefs={linkPullRequestRefs}

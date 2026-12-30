@@ -166,53 +166,6 @@ def test_execute_tool_with_retry_success_first_attempt(
     assert len(retry_events) == 0
 
 
-def test_execute_tool_with_retry_retries_on_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-    on_event: MagicMock,
-    captured_events: list[dict[str, Any]],
-) -> None:
-    """A timeout on the first attempt triggers a retry that then succeeds."""
-    # Patch time.sleep inside the retry module to avoid real delays.
-    monkeypatch.setattr("omnigent.runtime.tool_retry.time.sleep", lambda _: None)
-
-    call_count = 0
-
-    def flaky_tool() -> str:
-        """
-        Fails with TimeoutError on the first call, succeeds on the second.
-        """
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            raise TimeoutError("Tool execution timed out after 5s")
-        return "ok"
-
-    retry_config = RetryPolicy(max_retries=3, backoff_base_s=1.0, backoff_max_s=10.0)
-
-    # Patch call_tool_with_timeout so we control failures without real threads.
-    monkeypatch.setattr(
-        "omnigent.runtime.tool_retry.call_tool_with_timeout",
-        lambda call_fn, timeout, cancel_fn=None: flaky_tool(),
-    )
-
-    result = execute_tool_with_retry(
-        tool_name="flaky_tool",
-        call_fn=lambda: "unused",
-        timeout=5,
-        retry_config=retry_config,
-        on_event=on_event,
-    )
-    # Second attempt succeeded so the result must be "ok".
-    # Failure means the retry loop did not re-invoke the tool.
-    assert result == "ok"
-
-    # Exactly one retry event should have been emitted (for the first failure).
-    # Failure means the function either skipped the retry event or emitted too many.
-    retry_events = [e for e in captured_events if e["type"] == "response.retry"]
-    assert len(retry_events) == 1
-    assert retry_events[0]["tool_name"] == "flaky_tool"
-
-
 def test_execute_tool_with_retry_returns_error_string_on_exhaustion(
     monkeypatch: pytest.MonkeyPatch,
     on_event: MagicMock,

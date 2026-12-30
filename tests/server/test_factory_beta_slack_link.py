@@ -7,12 +7,14 @@ import hashlib
 import json
 import re
 import threading
+import time
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import Mock, patch
 
 import httpx
@@ -23,14 +25,24 @@ from fastapi import FastAPI
 
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta import slack_link
+from omnigent.factory.beta.connection_rules import (
+    SOURCE_ID_FIELDS,
+    ConnectionAccountRef,
+    ConnectionRule,
+    ConnectionRuleStore,
+)
 from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
 from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE, BetaClaimTakenError
+from omnigent.factory.beta.watcher_health import MANAGER_OPERATION_TIMEOUT_SECONDS
+from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget, first_line_text
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
+from tests.debug_log_helpers import capture_debug_rows
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta import make as _beta_make
 
@@ -129,6 +141,23 @@ def _connect_manager_host(
 
 def _links(project: str) -> str:
     return f"/v1/projects/{project}/slack/links"
+
+
+def _connection_usage(app: FastAPI, project: str) -> list[tuple[str, dict[str, Any]]]:
+    """The project's stored connection usage events by name, once queued ones land.
+
+    The stream orders a day's events by random id, so the order of writes isn't kept."""
+    from tests.factory.test_beta_usage import _events
+
+    events = _events(app.state.factory, project)
+    return sorted(
+        (
+            (event["name"], event["props"])
+            for event in events
+            if event["name"].startswith("connection.")
+        ),
+        key=lambda name_and_props: name_and_props[0],
+    )
 
 
 async def _project(client: httpx.AsyncClient, db_uri: str) -> str:
@@ -242,6 +271,18 @@ def test_a_link_s_slack_ids_are_tidied_and_checked() -> None:
     ):
         with pytest.raises(OmnigentError):
             slack_link._cleaned(SlackLinkBody(**bad))
+
+
+def _reply(app: FastAPI, session_id: str, text: str) -> None:
+    """Add a watcher's completed reply to its session."""
+    from omnigent.entities import MessageData, NewConversationItem
+
+    reply = MessageData(
+        role="assistant", agent="manager", content=[{"type": "output_text", "text": text}]
+    )
+    app.state.factory.conversation_store.append(
+        session_id, [NewConversationItem(type="message", response_id="t", data=reply)]
+    )
 
 
 async def _manager(make: Any, **kwargs: Any) -> tuple[Any, Any, str, dict[str, Any], Any]:
@@ -601,6 +642,74 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
 
 
 @pytest.mark.asyncio
+async def test_a_team_projects_link_offers_no_sender_and_keeps_posting_as_omni(
+    make: Any, db_uri: str
+) -> None:
+    from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory.beta.kinds import DOC_KINDS
+    from omnigent.factory.beta.reply_settings import TEAM_POSTS_AS_BOT
+    from omnigent.factory.team import FactoryTeam
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    factory = app.state.factory
+    factory.slack_reply_instructions = lambda *_: "Reply as the bot."
+    calls: list[str] = []
+
+    def team_of(found: Any) -> FactoryTeam | None:
+        # The managed hook reads its database, so it must never run on the event loop.
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            calls.append(found.id)
+        else:
+            calls.append("on the event loop")
+        return FactoryTeam("team-1", "principal-1", "host-1") if found.id == project else None
+
+    factory.factory_team = team_of
+
+    async def once(sent: Any) -> httpx.Response:
+        # Each request reads the team once, off the loop, however many views it builds.
+        calls.clear()
+        response = await sent
+        assert calls == [project], response.text
+        return response
+
+    linked = (await once(_link(client, project))).json()
+    # The bot is the only sender, so the view offers no choice of one.
+    assert (linked["post_as_bot"], linked["post_as_bot_available"]) == (True, False)
+    settings = f"{_links(project)}/{linked['id']}/reply-settings"
+    bot_off = {"allow_lead_reply": True, "ask_ticket_link": False, "post_as_bot": False}
+    refused = await once(client.put(settings, json=bot_off))
+    assert refused.status_code == 400 and TEAM_POSTS_AS_BOT in refused.text
+    off = {"allow_lead_reply": False, "ask_ticket_link": False, "post_as_bot": True}
+    saved = (await once(client.put(settings, json=off))).json()
+    assert (saved["allow_lead_reply"], saved["post_as_bot"]) == (False, True)
+    stored = factory.beta.get_doc(project, "slack_binding", linked["id"]).payload
+    assert stored["reply_as_bot"] is True
+    # Turning replies back on, as the settings form sends it, still posts as the bot.
+    on = {"allow_lead_reply": True, "ask_ticket_link": False, "post_as_bot": saved["post_as_bot"]}
+    assert (await once(client.put(settings, json=on))).json()["post_as_bot"] is True
+    # A second link, past the cap as a lowered cap can leave one, goes in directly.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.insert(SqlBetaFactoryDoc).values(
+                workspace_id=current_workspace_id(),
+                project_id=project,
+                kind=DOC_KINDS["slack_binding"].code,
+                doc_key=uuid.uuid4().hex.encode(),
+                payload={**stored, "channel_id": "C0SECOND"},
+                updated_at=1,
+            )
+        )
+    listed = (await once(client.get(_links(project)))).json()["data"]
+    assert [link["post_as_bot_available"] for link in listed] == [False, False]
+    summary = await client.get(f"/v1/projects/{project}/factory/connections")
+    assert summary.json()["slack_count"] == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("concurrent", [False, True])
 async def test_one_slack_channel_per_project(make: Any, concurrent: bool) -> None:
     from omnigent.factory.beta import slack_manager
@@ -622,6 +731,59 @@ async def test_one_slack_channel_per_project(make: Any, concurrent: bool) -> Non
         assert sharing.call_count == (2 if concurrent else 1)
     assert linked.json()["channel_id"] in refused.text and "Unlink" in refused.text
     assert (await client.get(_links(project))).json()["data"] == [linked.json()]
+
+
+@pytest.mark.asyncio
+async def test_team_projects_link_without_the_owner_sharing_pilot(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A verified team's new links skip its owner's sharing pilot, and settings say so."""
+    from omnigent.factory.team import FactoryTeam
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+
+    async def available() -> bool:
+        settings = await client.get(f"/v1/projects/{project}/factory")
+        return settings.json()["slack_connection_available"]
+
+    assert await available() is True
+    app.state.factory_sharing_allowed = lambda _owner_id: False
+    assert await available() is False
+    assert (await _link(client, project)).status_code == 403
+
+    def unreadable(_project: Any) -> FactoryTeam | None:
+        raise RuntimeError("team lookup failed")
+
+    # Settings read an unreadable team as unavailable; a new link fails without a claim.
+    app.state.factory.factory_team = unreadable
+    assert await available() is False
+    with pytest.raises(RuntimeError, match="team lookup failed"):
+        await _link(client, project)
+    assert _claim(app) is None
+    principal = "team-principal@example.test"
+    team_host = _connect_manager_host(app, db_uri, monkeypatch, owner=principal)
+    lead = app.state.factory.live_router_session(app.state.factory.project(project))
+    app.state.factory.conversation_store.set_host_id(lead.id, team_host, workspace="/home/owner")
+    team = FactoryTeam("team-a", principal, team_host)
+    app.state.factory.factory_team = lambda _project: team
+    assert await available() is True
+    linked = await _link(client, project)
+    assert linked.status_code == 200, linked.text
+    # Fire stays owner-only, so a team-host pin needs repair.
+    reason = f"connected host {team_host!r} is not owned by the scheduled task owner"
+    found = linked.json()
+    assert (found["manager_state"], found["manager_reason"]) == ("needs_repair", reason)
+
+    def stored() -> tuple[Any, ...]:
+        links = app.state.factory.beta.list_docs(project, slack_link.BINDING_KIND, limit=2)
+        return _claim(app), [(doc.key, doc.payload) for doc in links.items]
+
+    # A retry for the linked channel fails the same way and leaves the link and claim alone.
+    before = stored()
+    app.state.factory.factory_team = unreadable
+    with pytest.raises(RuntimeError, match="team lookup failed"):
+        await _link(client, project)
+    assert stored() == before
 
 
 @pytest.mark.asyncio
@@ -956,8 +1118,8 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
     assert shared.status_code == 200, shared.text
     task_path = f"/v1/scheduled-tasks/{automation.id}"
     assert (await client.get(task_path, headers=headers(BOB))).status_code == 200
-    # A collaborator's request carries no account generation for the owner, so a rule
-    # watcher must still read as managed for them, and stay theirs to view only.
+    # A rule's watcher reads as managed, and like a Slack link's it stays out of a
+    # collaborator's inherited reads.
     rule_id = uuid.uuid4().hex
     header = {"source": "jira", "factoryTarget": {"projectId": project, "ruleId": rule_id}}
     with app.state.factory_owner_scope(ALICE):
@@ -977,17 +1139,16 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
         id=rule_id,
         account_ref=ConnectionAccountRef("example", ALICE),
     )
-    assert ConnectionRuleStore(app.state.factory.beta).put(rule, expected_revision=None)
+    assert ConnectionRuleStore(app.state.factory.beta).put(rule)
     watcher_path = f"/v1/scheduled-tasks/{watcher.id}"
     shared_list = {"project_id": project}
     owner_detail = (await client.get(watcher_path)).json()["managed_by"]
-    reader_detail = (await client.get(watcher_path, headers=headers(BOB))).json()["managed_by"]
+    assert owner_detail is not None and owner_detail["connection_id"] == rule_id
+    assert (await client.get(watcher_path, headers=headers(BOB))).status_code == 404
     reader_list = (
         await client.get("/v1/scheduled-tasks/shared", params=shared_list, headers=headers(BOB))
     ).json()["scheduled_tasks"]
-    [reader_row] = [item["managed_by"] for item in reader_list if item["id"] == watcher.id]
-    assert owner_detail is not None and owner_detail["connection_id"] == rule_id
-    assert reader_detail == reader_row == owner_detail
+    assert watcher.id not in [item["id"] for item in reader_list]
     for state in ("active", "paused"):
         if state == "paused":
             paused = await client.post(f"{_links(project)}/{binding['id']}/pause")
@@ -1048,7 +1209,7 @@ async def test_connection_summary_counts_each_providers_readable_rules(
     def seed(provider: str, *, paused: bool = False, copies: int = 0) -> None:
         state = "paused" if paused else "active"
         rule = replace(_rule(project, None, provider, "none"), desired_state=state)
-        assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
+        assert ConnectionRuleStore(beta).put(rule)
         # Writes are rate limited and capped, so more copies go in directly.
         payload = beta.get_doc(project, "connection_rule", rule.id).payload
         keys = [uuid.uuid4().hex for _ in range(copies)]
@@ -1268,9 +1429,15 @@ async def test_slack_link_conflict_names_the_owners_project_without_sign_in(make
 
 @pytest.mark.asyncio
 async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
-    _, client, project, _ = await make("factory", opted_in=True, people=True)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()["id"]
+    # A retried link changes nothing, so it counts nothing.
+    assert (await _link(client, project)).json()["id"] == binding
     await client.delete(f"{_links(project)}/{binding}")
+    assert _connection_usage(app, project) == [
+        ("connection.added", {"provider": "slack"}),
+        ("connection.removed", {"provider": "slack"}),
+    ]
     url = f"/v1/projects/{project}/slack/audit"
     pages = [(await client.get(url, params={"limit": 1})).json()]
     pages.append((await client.get(url, params={"after": pages[0]["next_cursor"]})).json())
@@ -1602,6 +1769,267 @@ async def test_unknown_binding_never_authorizes_task_retirement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "reason"),
+    [
+        ("github", "Use Connections to repair this GitHub watcher."),
+        ("jira", "This server can't run this Jira watcher."),
+    ],
+)
+async def test_a_rule_watchers_fire_is_judged_against_its_rule(
+    make: Any, provider: Literal["github", "jira"], reason: str
+) -> None:
+    """A rule watcher's fire is judged against its stored rule. A provider this server can't run
+    is refused; a live provider's watcher passes that check, and this one needs Repair."""
+    app, _client, project, _binding, task = await _manager(make)
+    factory, tasks = app.state.factory, app.state.scheduled_task_store
+    owner = factory.project(project).user_id
+    definition = PROVIDERS[provider]
+    rule = ConnectionRule(
+        id=uuid.uuid4().hex,
+        project_id=project,
+        provider=provider,
+        provider_instance="example",
+        # Each a source its provider's first line names.
+        source_scope={
+            SOURCE_ID_FIELDS[provider]: 10001,
+            definition.source_name: "example/widgets" if provider == "github" else "EXAMPLE",
+        },
+        scope_key="example",
+        account_ref=ConnectionAccountRef("example", owner),
+        events=list(definition.poll_instructions),
+        filters={},
+        desired_state="active",
+        revision=1,
+        manager_task_id=task.id,
+        created_by=owner,
+        created_at=1,
+        request_key=uuid.uuid4().hex,
+    )
+    assert ConnectionRuleStore(factory.beta).put(rule)
+    header = {"source": provider, "factoryTarget": {"projectId": project, "ruleId": rule.id}}
+    prompt = f"<!-- omnigent-trigger v1 {json.dumps(header, separators=(',', ':'))} -->\nWatch"
+    with capture_debug_rows("server") as rows:
+        delivered, run = await _fire(app, tasks.update(task.id, prompt=prompt))
+    assert delivered == [] and (run.status, run.error) == ("skipped", reason)
+    assert tasks.get(task.id).state == "paused"
+    # The skip names its Factory and watcher by ids and enums only.
+    expected = {
+        "project_id": project,
+        "connection_kind": "connection_rule",
+        "connection_id": rule.id,
+        "provider": provider,
+        "task_id": task.id,
+        "error_code": "factory_slack_binding_unavailable",
+    }
+    skips = [row for row in rows if row.get("event_name") == "factory_watcher_fire_skipped"]
+    assert [{key: row["attributes"].get(key) for key in expected} for row in skips] == [expected]
+
+
+def _saved_rule(
+    factory: Any, project: str, owner: str, provider: str, source: str
+) -> WatcherTarget:
+    """Store a rule on *source*, as a save would, and return its watcher's target."""
+    rule = ConnectionRule(
+        id=uuid.uuid4().hex,
+        project_id=project,
+        provider=provider,
+        provider_instance="example",
+        source_scope={SOURCE_ID_FIELDS[provider]: 10001, PROVIDERS[provider].source_name: source},
+        scope_key="example",
+        account_ref=ConnectionAccountRef("example", owner),
+        events=list(PROVIDERS[provider].poll_instructions),
+        filters={},
+        desired_state="active",
+        revision=1,
+        created_by=owner,
+        created_at=1,
+        request_key=uuid.uuid4().hex,
+    )
+    assert ConnectionRuleStore(factory.beta).put(rule)
+    return WatcherTarget(project, rule.id, "connection_rule", provider)
+
+
+@pytest.mark.asyncio
+async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -> None:
+    """Start and both Repairs read the live check the fire reads before writing anything: a
+    Jira rule's are refused and Resume leaves its watcher paused, while a GitHub rule's
+    sandbox Repair replaces its watcher from the rule and reads or saves no Slack record."""
+    from omnigent.factory.beta.slack_manager import (
+        ensure_manager,
+        repair_sandbox_manager,
+        set_desired_state,
+        watcher_configuration,
+    )
+
+    app, _client, project, _binding, task = await _manager(make)
+    factory, tasks = app.state.factory, app.state.scheduled_task_store
+    record = factory.project(project)
+    owner, agent = record.user_id, task.agent_id
+
+    sandbox = ManagerPlacement(execution_target="managed_sandbox")
+    interrupted: list[str] = []
+    github = _saved_rule(factory, project, owner, "github", "example/widgets")
+    first = ensure_manager(factory, record, github, agent, placement=sandbox)
+    # Its run ended with a reply in the rule's format, which has no Slack threads.
+    session = factory.conversation_store.create_conversation()
+    tasks.update(first["manager_task_id"], session_id=session.id)
+    line = first_line_text(
+        PROVIDERS["github"],
+        "example/widgets",
+        "1",
+        "issue_opened",
+        "https://github.com/example/widgets/issues/1",
+    )
+    text = f"Forwarded {line}\n\nCHECKED_THROUGH: 2026-01-01T00:00:00Z\nAccepted: {line}"
+    _reply(app, session.id, text)
+    repaired = await asyncio.to_thread(
+        repair_sandbox_manager,
+        factory,
+        record,
+        github,
+        agent,
+        placement=sandbox,
+        interrupt=interrupted.append,
+    )
+    built = watcher_configuration(github, repaired)
+    assert built is not None and repaired["manager_task_id"] != first["manager_task_id"]
+    assert tasks.get(repaired["manager_task_id"]).prompt == built[1]["prompt"]
+    assert not {"slack_recovery", "slack_checked_through", "manager_residual"} & repaired.keys()
+
+    jira = _saved_rule(factory, project, owner, "jira", "EXAMPLE")
+    key = (project, "connection_rule", jira.connection_id)
+
+    def saved() -> tuple[object, object]:
+        # Claiming the rule for a refused step still moves the document's updated_at.
+        return replace(factory.beta.get_doc(*key), updated_at=0), tasks.list()
+
+    def refused(step: Callable[[], object]) -> None:
+        before = saved()
+        with pytest.raises(OmnigentError) as refusal:
+            step()
+        assert refusal.value.message == "This server can't run this Jira watcher."
+        assert saved() == before
+
+    def start() -> None:
+        ensure_manager(factory, record, jira, agent, placement=ManagerPlacement())
+
+    refused(start)
+    header = {
+        "source": "jira",
+        "factoryTarget": {"projectId": project, "ruleId": jira.connection_id},
+    }
+    task = tasks.update(
+        task.id, prompt=f"<!-- omnigent-trigger v1 {json.dumps(header)} -->\nWatch"
+    )
+    assert factory.beta.update_claim_metadata(*key, {"manager_task_id": task.id}, claim_kind=None)
+    # Its current watcher is active, and a refused Repair neither pauses nor interrupts it.
+    refused(
+        lambda: repair_sandbox_manager(
+            factory, record, jira, agent, placement=sandbox, interrupt=interrupted.append
+        )
+    )
+    task = tasks.update(task.id, state="paused")
+    assert factory.beta.update_claim_metadata(*key, {"desired_state": "paused"}, claim_kind=None)
+    refused(start)
+    resumed = set_desired_state(factory, jira, "active", actor=owner)
+    assert resumed["desired_state"] == "active" and tasks.get(task.id).state == "paused"
+    assert interrupted == []
+
+
+@pytest.mark.asyncio
+async def test_a_rules_sandbox_repair_retires_only_a_watcher_its_operation_holds(
+    make: Any,
+) -> None:
+    """A deleted watcher's sandbox Repair saves no Slack record, and a Repair whose marker
+    another operation took over leaves the watcher in place."""
+    from omnigent.factory.beta.slack_manager import ensure_manager, repair_sandbox_manager
+
+    app, _client, project, _binding, task = await _manager(make)
+    factory, tasks = app.state.factory, app.state.scheduled_task_store
+    record = factory.project(project)
+    github = _saved_rule(factory, project, record.user_id, "github", "example/widgets")
+    sandbox = ManagerPlacement(execution_target="managed_sandbox")
+
+    def repair(placement: ManagerPlacement) -> dict[str, Any]:
+        return repair_sandbox_manager(
+            factory, record, github, task.agent_id, placement=placement, interrupt=lambda _: None
+        )
+
+    first = ensure_manager(factory, record, github, task.agent_id, placement=sandbox)
+    tasks.delete(first["manager_task_id"])
+    rebuilt = await asyncio.to_thread(repair, sandbox)
+    assert rebuilt["manager_task_id"] != first["manager_task_id"]
+    assert not {"slack_recovery", "slack_checked_through", "manager_residual"} & rebuilt.keys()
+
+    def take_over(_task: object) -> None:
+        marker = {"token": uuid.uuid4().hex, "started_at": int(factory.beta.now())}
+        changed = {"manager_operation": marker}
+        assert factory.beta.update_claim_metadata(
+            project, "connection_rule", github.connection_id, changed, claim_kind=None
+        )
+
+    with pytest.raises(OmnigentError) as stale:
+        repair(replace(sandbox, guard=take_over))
+    assert stale.value.message.endswith(" changed; retry Repair")
+    survivor = tasks.get(rebuilt["manager_task_id"])
+    assert survivor is not None and survivor.state != "deleted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connection", ["slack_link", "github_rule"])
+async def test_repair_refuses_a_watcher_another_owner_holds(make: Any, connection: str) -> None:
+    """Repair refuses a saved watcher another owner holds and leaves its connection as it was."""
+    app, client, project, binding, task = await _manager(make)
+    factory = app.state.factory
+    with app.state.factory_owner_scope(BOB):
+        foreign = app.state.scheduled_task_store.create(
+            uuid.uuid4().hex,
+            "Slack watcher",
+            task.prompt,
+            task.rrule,
+            BOB,
+            task.agent_id,
+            "UTC",
+            session_mode="continue",
+            host_id=task.host_id,
+        )
+    if connection == "slack_link":
+        key = (project, slack_link.BINDING_KIND, binding["id"])
+        assert factory.beta.update_claim_metadata(
+            *key, {"manager_task_id": foreign.id}, claim_kind=slack_link.CLAIM_KIND
+        )
+        path = f"{_links(project)}/{binding['id']}/repair"
+    else:
+        owner = factory.project(project).user_id
+        rule = ConnectionRule(
+            id=uuid.uuid4().hex,
+            project_id=project,
+            provider="github",
+            provider_instance="github.com",
+            source_scope={"repository_id": 1296269, "repository": "example/widgets"},
+            scope_key="github:1296269",
+            account_ref=ConnectionAccountRef("octo", owner),
+            events=["issue_opened"],
+            filters={},
+            desired_state="active",
+            revision=1,
+            manager_task_id=foreign.id,
+            created_by=owner,
+            created_at=1,
+            request_key=uuid.uuid4().hex,
+        )
+        assert ConnectionRuleStore(factory.beta).put(rule)
+        key = (project, "connection_rule", rule.id)
+        path = f"/v1/projects/{project}/connections/rules/{rule.id}/repair"
+    before = factory.beta.get_doc(*key)
+    refused = await client.post(path)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["message"] == "The watcher changed; retry"
+    assert factory.beta.get_doc(*key) == before
+
+
+@pytest.mark.asyncio
 async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     """Settings owns state and canonical rebuilding, while Automations exposes only reads."""
     from omnigent.factory.beta.slack_manager import manager_configuration
@@ -1609,6 +2037,26 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     app, client, project, binding, original = await _manager(make)
     path = f"{_links(project)}/{binding['id']}"
     assert binding["desired_state"] == "active"
+
+    def unreadable(_project: Any) -> None:
+        raise RuntimeError("team directory unavailable")
+
+    async def refused(action: str, task_id: str) -> None:
+        # A team that can't be read refuses before the link or its scheduled watcher changes.
+        def saved() -> tuple[Any, Any]:
+            doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+            return doc.payload, app.state.scheduled_task_store.get(task_id)
+
+        before = saved()
+        app.state.factory.factory_team = unreadable
+        try:
+            with pytest.raises(RuntimeError, match="team directory unavailable"):
+                await client.post(f"{path}/{action}")
+        finally:
+            app.state.factory.factory_team = None
+        assert saved() == before
+
+    await refused("pause", original.id)
     paused = await client.post(path + "/pause")
     assert paused.status_code == 200, paused.text
     assert paused.json()["desired_state"] == "paused"
@@ -1639,6 +2087,7 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     assert task.prompt == manager_configuration(project, binding["id"], CHANNEL)["prompt"]
     assert task.rrule == manager_configuration(project, binding["id"], CHANNEL)["rrule"]
     assert app.state.scheduled_task_store.get(original.id) is None
+    await refused("resume", task.id)
     resumed = await client.post(path + "/resume")
     assert resumed.status_code == 200 and resumed.json()["desired_state"] == "active"
     assert app.state.scheduled_task_store.get(task.id).state == "active"
@@ -1761,6 +2210,22 @@ async def test_provisioning_failure_and_interrupted_repair_recover(
         linked = await _link(client, project)
     assert linked.status_code == 200 and linked.json()["manager_state"] == "needs_repair"
     binding = linked.json()
+    # Before its watcher exists, a start or Repair in flight shows starting until it expires.
+    kind, claim = slack_link.BINDING_KIND, slack_link.CLAIM_KIND
+    for started_at, state, reason in (
+        (time.time(), "starting", "Repair is in progress; polling is held."),
+        (0, "needs_repair", "A previous repair did not finish; click Repair. Polling is held."),
+        (None, "needs_repair", "Use Repair to restore this Slack manager"),
+    ):
+        marker = None if started_at is None else {"token": "other", "started_at": started_at}
+        assert factory.beta.update_claim_metadata(
+            project, kind, binding["id"], {"manager_operation": marker}, claim_kind=claim
+        )
+        with recorded_statements(engines=[factory.beta._engine]) as statements:
+            listed = (await client.get(_links(project))).json()["data"][0]
+        assert (listed["manager_state"], listed["manager_reason"]) == (state, reason)
+        # Health judges the listed link without reading it again.
+        assert sum("beta_factory_docs" in sql for sql in statements) == 1, statements
     path = f"{_links(project)}/{binding['id']}"
     repaired = await client.post(path + "/repair")
     assert repaired.status_code == 200, repaired.text
@@ -1888,6 +2353,43 @@ async def test_failed_unlink_holds_its_claim_until_retry(make: Any) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("connection", ["slack_link", "github_rule"])
+async def test_a_delete_whose_hold_expires_while_it_retires_keeps_the_connection(
+    make: Any, monkeypatch: pytest.MonkeyPatch, connection: str
+) -> None:
+    """Another operation may take over an expired hold, so its delete is refused."""
+    from omnigent.factory.beta import slack_manager
+
+    app, client, project, binding, task = await _manager(make)
+    factory = app.state.factory
+    if connection == "slack_link":
+        key = (project, slack_link.BINDING_KIND, binding["id"])
+        path, label = f"{_links(project)}/{binding['id']}", "Slack link"
+    else:
+        record = factory.project(project)
+        github = _saved_rule(factory, project, record.user_id, "github", "example/widgets")
+        placement = ManagerPlacement(host_id=task.host_id)
+        start = slack_manager.ensure_manager
+        await asyncio.to_thread(start, factory, record, github, task.agent_id, placement=placement)
+        key = (project, "connection_rule", github.connection_id)
+        path = f"/v1/projects/{project}/connections/rules/{github.connection_id}"
+        label = "GitHub connection"
+    retire = slack_manager.retire_watcher
+
+    def outlive_the_hold(*args: Any, **kwargs: Any) -> Any:
+        retired = retire(*args, **kwargs)
+        later = factory.beta.now() + MANAGER_OPERATION_TIMEOUT_SECONDS
+        monkeypatch.setattr(factory.beta, "now", lambda: later)
+        return retired
+
+    monkeypatch.setattr(slack_manager, "retire_watcher", outlive_the_hold)
+    refused = await client.delete(path)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["message"] == f"The {label} changed; retry"
+    assert factory.beta.get_doc(*key) is not None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scheduler_running", [True, False])
 async def test_unlink_leaves_a_long_run_history_to_a_running_scheduler(
     make: Any, db_uri: str, scheduler_running: bool
@@ -2002,6 +2504,46 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
         assert refused.status_code == 400, refused.text
 
 
+@pytest.mark.asyncio
+async def test_a_failing_team_hook_fails_link_reads_rather_than_read_as_personal(
+    make: Any,
+) -> None:
+    """None from the team hook means personal, so a read that needs the team fails with it."""
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    assert (await _link(client, project)).is_success
+
+    def unreadable(_project: Any) -> None:
+        raise RuntimeError("team directory unavailable")
+
+    app.state.factory.factory_team = unreadable
+    with pytest.raises(RuntimeError, match="team directory unavailable"):
+        await client.get(_links(project))
+    # The summary counts links by state, and no rule provider posts as the bot, so neither
+    # reads the team.
+    for url in ("factory/connections", "connections/rules"):
+        read = await client.get(f"/v1/projects/{project}/{url}")
+        assert read.is_success, read.text
+
+
+async def test_a_failing_team_hook_fails_link_writes_before_they_write(
+    make: Any, db_uri: str
+) -> None:
+    """A new link or a pause whose team can't be read fails before it writes anything."""
+    app, client, project, binding, _ = await _manager(make)
+    fresh = await _project(client, db_uri)
+
+    def unreadable(_project: Any) -> None:
+        raise RuntimeError("team directory unavailable")
+
+    app.state.factory.factory_team = unreadable
+    with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
+        with pytest.raises(RuntimeError, match="team directory unavailable"):
+            await _link(client, fresh, "C0SECOND")
+        with pytest.raises(RuntimeError, match="team directory unavailable"):
+            await client.post(f"{_links(project)}/{binding['id']}/pause")
+    assert not [sql for sql in statements if is_write_statement(sql)]
+
+
 # ── A connected-host Repair carries the replaced manager's checkpoint ─────────
 
 
@@ -2011,18 +2553,9 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
 async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
     make: Any,
 ) -> None:
-    from omnigent.entities import MessageData, NewConversationItem
-
     app, client, project, binding, original = await _manager(make)
     checked = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    reply = MessageData(
-        role="assistant",
-        agent="manager",
-        content=[{"type": "output_text", "text": f"Done.\n\nCHECKED_THROUGH: {checked}"}],
-    )
-    app.state.factory.conversation_store.append(
-        original.session_id, [NewConversationItem(type="message", response_id="t", data=reply)]
-    )
+    _reply(app, original.session_id, f"Done.\n\nCHECKED_THROUGH: {checked}")
 
     def stored() -> Any:
         doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
@@ -2061,3 +2594,19 @@ async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any
     # A fresh pooled connection's PRAGMAs depend on pool timing, not on the poll's work.
     queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
     assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS, "\n".join(queries)
+
+
+@pytest.mark.asyncio
+async def test_a_repairs_held_sync_leaves_an_unusable_replacement_paused(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under its own marker, Repair resumes the replacement only if it could fire."""
+    app, client, project, binding, _ = await _manager(make)
+    unusable = ("session_unusable", "The session can't continue.")
+    monkeypatch.setattr(
+        app.state.factory, "slack_manager_session_problem", lambda task, source: unusable
+    )
+    repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert repaired.status_code == 200, repaired.text
+    replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
+    assert replacement.session_id is not None and replacement.state == "paused"
