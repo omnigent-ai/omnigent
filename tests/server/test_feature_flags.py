@@ -736,6 +736,7 @@ def test_the_working_copy_snapshot_stamp_is_off_unless_turned_on(
 
 def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:
     gates = {
+        Feature.UNATTENDED_PROMPT_TIMEOUT: feature_flags.unattended_prompt_timeout_enabled,
         Feature.KMS_ENVELOPE_WRITES: feature_flags.kms_envelope_writes_enabled,
         Feature.IMPORT_PROGRESS: feature_flags.import_progress_enabled,
         Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,

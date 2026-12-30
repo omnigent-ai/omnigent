@@ -29,6 +29,7 @@ import asyncio
 import contextlib
 import json
 import threading
+import time
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, cast
@@ -5059,6 +5060,148 @@ async def test_pi_extension_ui_hook_malformed_body_400(
         assert response.status_code == 400, response.text
         if elicitation_id == "elicit_pi_" + "e" * 32:
             assert sessions_route._harness_elicitation_owners[elicitation_id] == "another_session"
+
+
+async def _create_unattended_test_session(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    labels: dict[str, str],
+    *,
+    flag_on: bool = True,
+) -> str:
+    """Create a session with *labels*, served with ``unattended_prompt_timeout`` on or off."""
+    from omnigent.server import feature_flags
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    flags = feature_flags.resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "unattended_prompt_timeout" if flag_on else ""}
+    )
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    agent = await create_test_agent(client, "test-permission-unattended")
+    session_id = await _create_session(client, agent["id"])
+    if labels:
+        SqlAlchemyConversationStore(db_uri).set_labels(session_id, labels)
+    return session_id
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "labels", "flag_on", "denial"),
+    [
+        pytest.param(
+            "AskUserQuestion",
+            {"omnigent.created_by_session_id": "conv_launcher"},
+            True,
+            "No one answered this question",
+            id="question-in-an-agent-created-session",
+        ),
+        pytest.param(
+            "Bash",
+            {"omnigent.scheduled_task_run": "run_1"},
+            True,
+            "No one answered this approval request",
+            id="approval-in-an-automation-run",
+        ),
+        pytest.param(
+            "Bash", {"omnigent.scheduled_task_run": "run_1"}, False, None, id="feature-off"
+        ),
+        pytest.param("Bash", {}, True, None, id="person-started"),
+        pytest.param(
+            "Bash",
+            {"omnigent.scheduled_task_origin": "task_1"},
+            True,
+            None,
+            id="persons-fork-of-an-automation-run",
+        ),
+    ],
+)
+async def test_permission_request_hook_denies_an_unanswered_unattended_prompt(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    labels: dict[str, str],
+    flag_on: bool,
+    denial: str | None,
+) -> None:
+    """
+    A prompt nobody answers is denied, and says so, when an agent or automation started
+    the work. Anywhere else the usual wait still ends in an empty reply.
+    """
+    from omnigent.server.routes.sessions import routes_hooks
+
+    session_id = await _create_unattended_test_session(
+        client, db_uri, monkeypatch, labels, flag_on=flag_on
+    )
+    monkeypatch.setattr(routes_hooks, "_UNATTENDED_PROMPT_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 0.5)
+    payload = await _claude_permission_payload(tool_name)
+
+    async with asyncio.timeout(10):
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request", json=payload
+        )
+
+    assert resp.status_code == 200, resp.text
+    if denial is None:
+        assert resp.content == b""
+        return
+    decision = resp.json()["hookSpecificOutput"]["decision"]
+    assert decision["behavior"] == "deny"
+    assert decision["message"].startswith(denial)
+
+
+@pytest.mark.parametrize("answered_between_polls", [False, True])
+async def test_permission_request_hook_unattended_deadline_spans_hook_retries(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    answered_between_polls: bool,
+) -> None:
+    """
+    The deadline runs from the prompt's first park, so a later re-POST is denied at once
+    without a new card. An answer a person gave between the two polls still arrives.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes.sessions import routes_hooks
+
+    session_id = await _create_unattended_test_session(
+        client, db_uri, monkeypatch, {"omnigent.created_by_session_id": "conv_launcher"}
+    )
+    elicitation_id = "elicit_claude_" + "e" * 32
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": _QUESTION,
+        "_omnigent_elicitation_id": elicitation_id,
+    }
+    url = f"/v1/sessions/{session_id}/hooks/permission-request"
+    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    first_poll = asyncio.create_task(client.post(url, json=payload))
+    await drain_task
+    first_poll.cancel()
+    await asyncio.gather(first_poll, return_exceptions=True)
+
+    answers = {"Which bridge?": "Keep overlay"}
+    if answered_between_polls:
+        verdict = await _post_approval(client, session_id, elicitation_id, "accept", answers)
+        assert verdict.status_code == 202, verdict.text
+    deadlines = routes_hooks._unattended_prompt_deadlines
+    assert (session_id, elicitation_id) in deadlines
+    deadlines[session_id, elicitation_id] = time.monotonic() - 1
+    revision = pending_elicitations.revision_for(session_id)
+    async with asyncio.timeout(10):
+        resp = await client.post(url, json=payload)
+
+    decision = resp.json()["hookSpecificOutput"]["decision"]
+    if answered_between_polls:
+        assert decision == {
+            "behavior": "allow",
+            "updatedInput": {**_QUESTION, "answers": answers},
+        }
+    else:
+        assert decision["message"] == routes_hooks._UNANSWERED_QUESTION_DENIAL
+        assert pending_elicitations.revision_for(session_id) == revision
 
 
 async def test_permission_request_hook_denies_an_unanswered_config_edit(

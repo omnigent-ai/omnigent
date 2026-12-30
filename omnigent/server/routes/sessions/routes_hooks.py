@@ -17,6 +17,7 @@ from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
+from cachetools import LRUCache
 from fastapi import (
     APIRouter,
     Depends,
@@ -72,6 +73,7 @@ from omnigent.server.auth import (
     AuthProvider,
     level_satisfies,
 )
+from omnigent.server.feature_flags import unattended_prompt_timeout_enabled
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -135,6 +137,11 @@ from omnigent.spec.types import (
     PolicyAction,
 )
 from omnigent.stores import AgentStore, ConversationStore
+from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+)
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.policy_store import PolicyStore
 
@@ -253,15 +260,60 @@ def _forget_config_edit_card_deadline(session_id: str, elicitation_id: str) -> N
         _config_edit_card_deadlines.pop(session_id, None)
 
 
-def _unanswered_config_edit_denial() -> Response:
-    """The PermissionRequest hook response that denies an unanswered config edit."""
-    denial = {"behavior": "deny", "message": _UNANSWERED_CONFIG_EDIT_DENIAL}
+def _unanswered_denial(message: str) -> Response:
+    """The PermissionRequest hook response that denies a prompt nobody answered."""
+    denial = {"behavior": "deny", "message": message}
     return Response(
         content=json.dumps(
             {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": denial}}
         ),
         media_type="application/json",
     )
+
+
+# How long a prompt waits for a person when an agent or automation is behind the work.
+_UNATTENDED_PROMPT_TIMEOUT_S = 600.0
+_UNANSWERED_QUESTION_DENIAL = (
+    "No one answered this question within 10 minutes, and no one may be watching this "
+    "session. Don't ask it again or wait for a reply. If one option is easy to reverse "
+    "and within what you were asked to do, go with it, and give your choice and reason "
+    "in your final reply. Otherwise leave the work that depends on the answer, and put "
+    "the options and your recommendation in your final reply. Finish everything that "
+    "doesn't depend on it."
+)
+_UNANSWERED_APPROVAL_DENIAL = (
+    "No one answered this approval request within 10 minutes, so it was not approved "
+    "and the call did not run. No one may be watching this session. Don't retry the "
+    "call, look for a way around it or change permission settings. Finish the work "
+    "that doesn't need it, and say in your final reply what you skipped and why."
+)
+# Each unattended prompt's deadline (``time.monotonic()``) by session and elicitation id, set
+# when it first parks so the hook's re-POSTs don't restart it. Losing one restarts that wait.
+_unattended_prompt_deadlines: WorkspaceScopedCache[tuple[str, str], float] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
+# Set by an agent or automation. A person's fork drops them, and a person's next message
+# to a continued session clears its run.
+_AGENT_DRIVEN_LABEL_KEYS = (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+)
+
+
+def _is_agent_driven(conv: Conversation) -> bool:
+    """Whether an agent or automation, not a person, started the session or its current run."""
+    return conv.parent_conversation_id is not None or any(
+        key in conv.labels for key in _AGENT_DRIVEN_LABEL_KEYS
+    )
+
+
+def _unattended_prompt_deadline(session_id: str, elicitation_id: str | None) -> float:
+    """The ``time.monotonic()`` deadline of an unattended prompt, started on its first park."""
+    deadline = time.monotonic() + _UNATTENDED_PROMPT_TIMEOUT_S
+    if elicitation_id is None:
+        return deadline
+    return _unattended_prompt_deadlines.setdefault((session_id, elicitation_id), deadline)
 
 
 def _is_claude_config_edit(tool_name: str, tool_input: dict[str, Any] | None) -> bool:
@@ -640,7 +692,8 @@ def register_hooks_routes(
 
         Response shape follows Claude Code's PermissionRequest hook
         contract: ``hookSpecificOutput.decision.behavior`` is
-        ``"allow"`` or ``"deny"``. On timeout the endpoint returns
+        ``"allow"`` or ``"deny"``. A config edit or unattended prompt that
+        nobody answers is denied. On any other timeout the endpoint returns
         ``200`` with an empty body — Claude Code treats that as
         "defer to the TUI prompt", which matches the wrapper's
         fail-ask contract (UI unreachable / unattended → fall back
@@ -861,11 +914,23 @@ def register_hooks_routes(
         config_edit = is_claude and _guarded_claude_config_edit(tool_name, tool_input)
         timeout_s = _sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S
         config_edit_deadline = math.inf
+        unattended_deadline = math.inf
+        unattended_denial = (
+            _UNANSWERED_QUESTION_DENIAL
+            if tool_name == "AskUserQuestion"
+            else _UNANSWERED_APPROVAL_DENIAL
+        )
         if config_edit:
             config_edit_deadline = _config_edit_card_deadline(session_id, elicitation_id)
             timeout_s = config_edit_deadline - time.monotonic()
             if timeout_s <= 0:
-                return _unanswered_config_edit_denial()
+                return _unanswered_denial(_UNANSWERED_CONFIG_EDIT_DENIAL)
+        elif is_claude and unattended_prompt_timeout_enabled() and _is_agent_driven(conv):
+            unattended_deadline = _unattended_prompt_deadline(session_id, elicitation_id)
+            timeout_s = unattended_deadline - time.monotonic()
+            # An answer that arrived between two polls still counts.
+            if timeout_s <= 0 and elicitation_id not in _harness_pre_resolved_elicitations:
+                return _unanswered_denial(unattended_denial)
         result = await _publish_and_wait_for_harness_elicitation(
             request,
             session_id=session_id,
@@ -893,18 +958,18 @@ def register_hooks_routes(
             and time.monotonic() + _CONFIG_EDIT_DEADLINE_SLACK_S >= config_edit_deadline
         ):
             # Keep the deadline so a retry after timeout is denied too.
-            return _unanswered_config_edit_denial()
+            return _unanswered_denial(_UNANSWERED_CONFIG_EDIT_DENIAL)
         if result is None:
+            resolved_elsewhere = getattr(request.state, "elicitation_resolved_elsewhere", False)
+            timed_out = time.monotonic() + _CONFIG_EDIT_DEADLINE_SLACK_S >= unattended_deadline
+            if timed_out and not resolved_elsewhere:
+                return _unanswered_denial(unattended_denial)
             # Disconnect or timeout. Either way Claude is no
             # longer waiting on this response; empty 2xx → Claude
             # defers to its built-in TUI prompt (fail-ask). A prompt a
             # mirrored result settled in the TUI is flagged by header, so
             # the hook can tell it apart without a body old hooks would parse.
-            headers = (
-                {RESOLVED_ELSEWHERE_HEADER: "1"}
-                if getattr(request.state, "elicitation_resolved_elsewhere", False)
-                else None
-            )
+            headers = {RESOLVED_ELSEWHERE_HEADER: "1"} if resolved_elsewhere else None
             return Response(status_code=status.HTTP_200_OK, headers=headers)
 
         behavior = "allow" if result.action == "accept" else "deny"

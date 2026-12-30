@@ -186,7 +186,9 @@ implements them separately, so a fix for one harness does not reach the others.
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to
-  ask in chat text.
+  ask in chat text. With the default-off `unattended_prompt_timeout` flag, a
+  question or approval that nobody answers within 10 minutes, when an agent or
+  automation started the work, is denied and Claude is told to carry on without it.
 - `parent-questions`: the live default-off `child_questions_to_parent` flag lets
   Claude native and Codex native children send `child_question` for a direct
   parent's `sys_session_answer_question` answer within 60 seconds. Claude SDK
