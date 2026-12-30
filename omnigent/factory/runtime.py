@@ -563,9 +563,11 @@ class FactoryRuntime:
             max_workers=4, thread_name_prefix="factory-slack-manager"
         )
         self.slack_manager_loop: asyncio.AbstractEventLoop | None = None
-        self.slack_manager_check_host: (
-            Callable[[str | None, str | None, str, str], Awaitable[ManagerPlacement | None]] | None
-        ) = None
+        # Called as (owner, host_id, project_id, execution_target, *, team), with the team
+        # its caller read for the request.
+        self.slack_manager_check_host: Callable[..., Awaitable[ManagerPlacement | None]] | None = (
+            None
+        )
         self.slack_manager_create_session: (
             Callable[[ScheduledTask, Project], PreparedManagerSession] | None
         ) = None

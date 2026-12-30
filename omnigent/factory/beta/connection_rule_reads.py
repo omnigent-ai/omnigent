@@ -295,7 +295,8 @@ async def _placement(
     provider: ConnectionProvider,
 ) -> ManagerPlacement:
     """Beside the Lead, as a Slack link's manager runs; refused before anything is written."""
-    placement = await check_manager_host(request, caller, payload)
+    team = await asyncio.to_thread(factory_team, request.app.state.factory, caller.project)
+    placement = await check_manager_host(request, caller, payload, team=team)
     if placement is None:
         raise OmnigentError("Start the Lead, then try again", code=ErrorCode.CONFLICT)
     if placement.execution_target == "managed_sandbox":
