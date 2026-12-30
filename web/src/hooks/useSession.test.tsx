@@ -13,7 +13,12 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
 import { getSessionHost } from "@/lib/sessionHost";
 import { getSessionSlim } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
-import { prefetchSessionHostChain, useSession } from "./useSession";
+import {
+  isCachedAncestor,
+  prefetchSessionHostChain,
+  useSession,
+  useSessionReadWhenActive,
+} from "./useSession";
 
 const getSessionSlimMock = vi.mocked(getSessionSlim);
 
@@ -99,6 +104,40 @@ describe("useSession — refresh_state", () => {
     expect(getSessionSlimMock).toHaveBeenCalledTimes(1);
     await flush(5 * 60_000);
     expect(getSessionSlimMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("useSessionReadWhenActive", () => {
+  function withMode(mode: string): Session {
+    return { id: "conv_1", permissionMode: mode } as unknown as Session;
+  }
+
+  // An idle session's mode can change after the snapshot was cached; a dialog
+  // opened later must show the confirmed mode, not the cached one.
+  it("re-reads a cached snapshot each time it turns on, and not while off", async () => {
+    const { client, Wrapper } = harness();
+    client.setQueryData(["session", "conv_1"], withMode("old"));
+    getSessionSlimMock.mockResolvedValue(withMode("new"));
+    const { result, rerender } = renderHook(
+      ({ active }) => useSessionReadWhenActive("conv_1", active),
+      { wrapper: Wrapper, initialProps: { active: false } },
+    );
+    await flush();
+    expect(getSessionSlimMock).not.toHaveBeenCalled();
+
+    rerender({ active: true });
+    await flush();
+    expect(getSessionSlimMock).toHaveBeenCalledTimes(1);
+    expect(result.current.session).toEqual(withMode("new"));
+    expect(client.getQueryData(["session", "conv_1"])).toEqual(withMode("new"));
+
+    rerender({ active: false });
+    rerender({ active: true });
+    await flush();
+    expect(getSessionSlimMock).toHaveBeenCalledTimes(2);
+
+    await flush(5 * 60_000);
+    expect(getSessionSlimMock).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -301,5 +340,22 @@ describe("prefetchSessionHostChain", () => {
 
     expect(getSessionSlimMock).toHaveBeenCalledTimes(16);
     expect(getSessionHost("boundary_0")).toBe("host_at_budget");
+  });
+});
+
+describe("isCachedAncestor", () => {
+  it("finds an ancestor along the cached parent chain and stops at an uncached hop", () => {
+    const client = new QueryClient();
+    client.setQueryData(["session", "conv_parent"], {
+      id: "conv_parent",
+      parentSessionId: "conv_root",
+    });
+    client.setQueryData(["session", "conv_root"], { id: "conv_root", parentSessionId: null });
+
+    expect(isCachedAncestor(client, "conv_parent", "conv_parent")).toBe(true);
+    expect(isCachedAncestor(client, "conv_parent", "conv_root")).toBe(true);
+    expect(isCachedAncestor(client, "conv_parent", "conv_sibling")).toBe(false);
+    expect(isCachedAncestor(client, "conv_uncached", "conv_root")).toBe(false);
+    expect(isCachedAncestor(client, null, "conv_root")).toBe(false);
   });
 });

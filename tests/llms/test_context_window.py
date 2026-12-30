@@ -87,21 +87,6 @@ def test_resolve_effective_context_window_override_bypasses_declared_window(
     assert seen == ["small-200k-model"]
 
 
-def test_resolve_effective_context_window_declared_window_wins_without_override(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An explicit ``model_override=None`` keeps the declared-window fast path."""
-
-    def _boom(_model: str) -> int:
-        raise AssertionError("catalog lookup must not run when no override is active")
-
-    monkeypatch.setattr(context_window, "get_model_context_window", _boom)
-    assert (
-        resolve_effective_context_window(1_000_000, "claude-opus-4-8", model_override=None)
-        == 1_000_000
-    )
-
-
 def test_compute_llm_cost_prices_cache_tokens_at_their_own_rates() -> None:
     """
     Cache reads/writes are billed at their own rates, not the input rate.
@@ -352,6 +337,9 @@ def test_encoded_context_window_resolves_anthropic_1m_beta_suffix() -> None:
     assert _encoded_context_window("CLAUDE-OPUS-4-8[1M]") == 1_000_000
     # Databricks-hosted Claude (contains "claude") also resolves.
     assert _encoded_context_window("databricks-claude-opus-4-8[1m]") == 1_000_000
+    assert _encoded_context_window("us.anthropic.claude-opus-4-8-v1:0[1m]") == 1_000_000
+    assert _encoded_context_window("us.anthropic.claude-sonnet-4-6-v1[1m]:0") == 1_000_000
+    assert _encoded_context_window("claude-opus-4-8[1m]:0") == 1_000_000
     # Without the suffix the encoded path defers to catalog metadata.
     assert _encoded_context_window("claude-opus-4-8") is None
     # The rule is Claude-scoped: a non-Claude id ending in [1m] is NOT forced to

@@ -95,16 +95,12 @@ _CLAUDE_FAMILY_HARNESSES: frozenset[str] = frozenset(
 # dispatch gate instead of leaking a ``HARNESS_ANTIGRAVITY_MODEL`` the SDK can
 # never route.
 _ANTIGRAVITY_FAMILY_HARNESSES: frozenset[str] = frozenset(
-    {
-        "antigravity",
-        "agy",
-        "google-antigravity",
-        # The native agy TUI bridge is equally Gemini-native (it drives the
-        # same Gemini-backed ``agy`` runtime), so it shares the reject-list.
-        "antigravity-native",
-        "native-antigravity",
-    }
+    {"antigravity", "agy", "google-antigravity"}
 )
+# The native agy harness is deliberately absent above: it passes the override to
+# ``agy --model``, whose catalog is the signed-in account's (Gemini plus Claude/GPT)
+# and never lists Databricks-served spellings, even behind a Databricks profile.
+_ANTIGRAVITY_NATIVE_HARNESSES: frozenset[str] = frozenset({"antigravity-native"})
 # A ``databricks-`` gateway prefix marks an id bound to the Databricks gateway,
 # which antigravity never reaches — a definitive mismatch on its own.
 _DATABRICKS_GATEWAY_PREFIX = "databricks-"
@@ -158,9 +154,12 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
     Single-vendor harnesses reject the other family and ids whose family
     cannot be determined — failing loud at dispatch beats an opaque
     harness/gateway error after spawn.
-    The Gemini-native ``antigravity`` harness rejects the Claude/GPT
+    The Gemini-native ``antigravity`` SDK harness rejects the Claude/GPT
     families and any ``databricks-`` gateway id (it has no gateway path),
     but accepts Gemini shapes and bare/ambiguous ids the SDK may honor.
+    The native ``antigravity-native`` harness rejects only Databricks-served
+    ids (:func:`is_databricks_model_id`): the agy CLI serves whatever its
+    account's catalog lists, under agy's own model names.
     Multi-model harnesses (pi, openai-agents) accept any validated id.
 
     :param harness: Harness id from the sub-agent spec, alias or
@@ -197,6 +196,12 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
             f"Databricks-gateway models; got {model!r}. Use a Gemini id "
             "or the claude_code / codex / pi worker for those families."
         )
+    if canon in _ANTIGRAVITY_NATIVE_HARNESSES and is_databricks_model_id(model):
+        return (
+            f"harness {canon!r} launches the agy CLI, which takes the ids `agy models` "
+            f"lists, not Databricks-served ids; got {model!r}. Use an agy model id, "
+            "or the claude_code / codex / pi worker for gateway models."
+        )
     return None
 
 
@@ -210,9 +215,24 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
 _MECHANICAL_VENDOR_ID_RE = re.compile(r"^(?:claude|gpt|glm|kimi)-[a-z0-9][a-z0-9.-]*$")
 
 _DATABRICKS_MODEL_PREFIX = "databricks-"
+_SYSTEM_AI_MODEL_PREFIX = "system.ai."
 
 # Provider kinds whose endpoints take bare canonical vendor ids.
 _VENDOR_DIRECT_PROVIDER_KINDS = frozenset({"key", "subscription"})
+
+
+def is_databricks_model_id(model: str) -> bool:
+    """
+    Whether *model* names a Databricks-served model.
+
+    :param model: A model id, e.g. ``"system.ai.gpt-5-4"``,
+        ``"databricks-gpt-5-4"`` or ``"databricks/databricks-gpt-5-4"``.
+    :returns: ``True`` for the Unity Catalog, legacy serving-endpoint and
+        ``databricks/`` provider-routed spellings, in any letter case.
+    """
+    return model.lower().startswith(
+        (_SYSTEM_AI_MODEL_PREFIX, _DATABRICKS_MODEL_PREFIX, "databricks/")
+    )
 
 
 def canonical_model_spelling(model: str) -> str:
@@ -236,9 +256,8 @@ def canonical_model_spelling(model: str) -> str:
         bare = model[len(_DATABRICKS_MODEL_PREFIX) :]
         if _MECHANICAL_VENDOR_ID_RE.fullmatch(bare):
             return bare
-    _SYSTEM_AI_PREFIX = "system.ai."
-    if model.startswith(_SYSTEM_AI_PREFIX):
-        bare = model[len(_SYSTEM_AI_PREFIX) :]
+    if model.startswith(_SYSTEM_AI_MODEL_PREFIX):
+        bare = model[len(_SYSTEM_AI_MODEL_PREFIX) :]
         if _MECHANICAL_VENDOR_ID_RE.fullmatch(bare):
             return bare
     return model
@@ -254,17 +273,18 @@ def normalize_model_for_provider(model: str, provider_kind: str | None) -> str:
     order-independent — checking first keeps error text quoting exactly
     what the caller sent). Two transforms, both prefix-mechanical:
 
-    - Databricks-gateway child + a bare canonical id of a localizable
-      family (claude / gpt / glm / kimi) → prepend ``databricks-``
-      (``claude-opus-4-8`` → ``databricks-claude-opus-4-8``).
-    - Vendor-direct child (API key / CLI subscription) + a
-      ``databricks-``-prefixed id of one → strip the prefix
-      (``databricks-gpt-5-4`` → ``gpt-5-4``).
+    - Databricks-gateway child + a legacy ``databricks-`` id of ANY family
+      (e.g. ``databricks-meta-llama-...``) → replace that prefix with the
+      Unity Catalog ``system.ai.`` prefix. Bare canonical claude / gpt /
+      glm / kimi ids (:data:`_MECHANICAL_VENDOR_ID_RE`) gain that prefix too.
+    - Vendor-direct child (API key / CLI subscription) + a mechanically
+      prefixed Databricks id → strip the prefix.
 
-    Anything non-mechanical (slash/colon/bracket shapes, families outside
-    :data:`_MECHANICAL_VENDOR_ID_RE`, gateway/local/unknown provider kinds)
-    passes through unchanged — the existing fail-loud harness/gateway error
-    remains the safety net for genuinely unroutable ids.
+    Anything else passes through unchanged: other bare ids (slash/colon/
+    bracket shapes, families outside :data:`_MECHANICAL_VENDOR_ID_RE`) and
+    gateway/local/unknown provider kinds. The existing fail-loud
+    harness/gateway error remains the safety net for genuinely unroutable
+    ids.
 
     :param model: A model id that already passed
         :func:`validate_model_override`, e.g. ``"claude-sonnet-4-6"``.
@@ -274,8 +294,11 @@ def normalize_model_for_provider(model: str, provider_kind: str | None) -> str:
     :returns: The localized model id, or *model* unchanged.
     """
     if provider_kind == "databricks":
-        if _MECHANICAL_VENDOR_ID_RE.fullmatch(model):
-            return _DATABRICKS_MODEL_PREFIX + model
+        if model.startswith(_DATABRICKS_MODEL_PREFIX):
+            return _SYSTEM_AI_MODEL_PREFIX + model[len(_DATABRICKS_MODEL_PREFIX) :]
+        canonical = canonical_model_spelling(model)
+        if _MECHANICAL_VENDOR_ID_RE.fullmatch(canonical):
+            return _SYSTEM_AI_MODEL_PREFIX + canonical
         return model
     if provider_kind in _VENDOR_DIRECT_PROVIDER_KINDS:
         return canonical_model_spelling(model)

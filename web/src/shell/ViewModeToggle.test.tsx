@@ -156,9 +156,13 @@ describe("ViewModeToggle", () => {
     fireEvent.pointerMove(chatSegment().parentElement!, { pointerType: "mouse" });
     const tooltip = await screen.findByRole("tooltip");
     expect(tooltip).toHaveTextContent("Chat view");
-    expect(
-      Array.from(tooltip.querySelectorAll('[data-slot="kbd"]'), (key) => key.textContent),
-    ).toEqual([MOD_KEY, ALT_KEY, "\\"]);
+    expect(tooltip).toHaveClass("menu-surface", "bg-popover", "text-popover-foreground");
+    expect(tooltip).not.toHaveClass("bg-neutral-900", "text-white");
+    const keys = Array.from(tooltip.querySelectorAll<HTMLElement>('[data-slot="kbd"]'));
+    expect(keys.map((key) => key.textContent)).toEqual([MOD_KEY, ALT_KEY, "\\"]);
+    for (const key of keys) {
+      expect(key).toHaveClass("bg-muted", "text-muted-foreground");
+    }
   });
 
   it("keeps the Terminal segment usable and shows a spinner while the terminal is coming up", () => {
@@ -187,6 +191,36 @@ describe("ViewModeToggle", () => {
     renderToggle(makeCtx({ setView, terminalsAvailable: false, view: "terminal" }));
     fireEvent.click(chatSegment());
     expect(setView).toHaveBeenCalledWith("chat");
+  });
+});
+
+describe("ViewModeToggle in the chat pane's strip", () => {
+  function renderPaneToggle(ctx: TerminalFirstContextValue) {
+    return render(
+      <TooltipProvider>
+        <TerminalFirstContextProvider value={ctx}>
+          <ViewModeToggle variant="pane" />
+        </TerminalFirstContextProvider>
+      </TooltipProvider>,
+    );
+  }
+
+  it("draws a recessed track sized to the strip's row, with the active segment lit", () => {
+    renderPaneToggle(makeCtx({ view: "terminal" }));
+    const track = screen.getByRole("group", { name: "Switch between chat and terminal" });
+    expect(track).toHaveAttribute("data-variant", "pane");
+    expect(track).toHaveClass("view-mode-track");
+    expect(track).not.toHaveClass("w-[74px]");
+    expect(terminalSegment()).toHaveAttribute("data-active");
+    expect(terminalSegment()).toHaveClass("view-mode-segment", "h-5");
+    expect(chatSegment()).not.toHaveAttribute("data-active");
+  });
+
+  it("switches views as the header's switch does", () => {
+    const ctx = makeCtx();
+    renderPaneToggle(ctx);
+    fireEvent.click(terminalSegment());
+    expect(ctx.setView).toHaveBeenCalledWith("terminal");
   });
 });
 

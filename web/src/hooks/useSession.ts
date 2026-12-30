@@ -42,6 +42,35 @@ interface UseSessionResult {
 }
 
 /**
+ * Whether ``targetId`` is on the cached parent chain starting at
+ * ``parentSessionId``. Synchronous and cache-only: the chain is cached by
+ * {@link useRootSessionId}'s walk, and an uncached hop ends the search.
+ */
+export function isCachedAncestor(
+  queryClient: QueryClient,
+  parentSessionId: string | null | undefined,
+  targetId: string,
+): boolean {
+  let id = parentSessionId ?? null;
+  for (let hop = 0; id !== null && hop < MAX_ROOT_WALK_HOPS; hop++) {
+    if (id === targetId) return true;
+    id = queryClient.getQueryData<Session>(["session", id])?.parentSessionId ?? null;
+  }
+  return false;
+}
+
+/** The shared ``["session", id]`` snapshot query, disabled for a null id; see {@link useSession}. */
+export function sessionQueryOptions(sessionId: string | null) {
+  return {
+    queryKey: ["session", sessionId] as const,
+    queryFn: () => getSessionSlim(sessionId as string, { refreshState: true }),
+    enabled: sessionId !== null,
+    staleTime: Infinity,
+    retry: false,
+  };
+}
+
+/**
  * Read the cached single-session snapshot for a conversation, falling
  * back to ``GET /v1/sessions/{id}`` when nothing is cached yet.
  *
@@ -65,12 +94,32 @@ export function useSession(conversationId: string | null | undefined): UseSessio
   // caller can leak a `GET /v1/sessions/temp:*` — cheaper than gating every
   // call site.
   const serverId = isTempConvId(conversationId) ? null : (conversationId ?? null);
+  const { data, isLoading, error } = useQuery(sessionQueryOptions(serverId));
+  return {
+    session: data ?? null,
+    isLoading,
+    error: (error as Error | null) ?? null,
+  };
+}
+
+/**
+ * {@link useSession}, but re-read from the server each time ``active`` turns on.
+ *
+ * For a view opened later, such as a dialog: a field changed since the cache was
+ * filled (for example an idle session's permission mode) would otherwise show
+ * stale. One read per activation; nothing while inactive and no polling.
+ */
+export function useSessionReadWhenActive(
+  conversationId: string | null | undefined,
+  active: boolean,
+): UseSessionResult {
+  const serverId = isTempConvId(conversationId) ? null : (conversationId ?? null);
   const { data, isLoading, error } = useQuery({
-    queryKey: serverId ? ["session", serverId] : ["session", null],
-    queryFn: () => getSessionSlim(serverId as string, { refreshState: true }),
-    enabled: serverId !== null,
-    staleTime: Infinity,
-    retry: false,
+    ...sessionQueryOptions(serverId),
+    enabled: active && serverId !== null,
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
   return {
     session: data ?? null,

@@ -23,6 +23,7 @@ from omnigent.harnesses.pi_native import credentials as creds
 from omnigent.inner._proc import process_alive
 from omnigent.onboarding.providers import ModelInfo
 from tests._helpers.pi_native import seed_pi_own_login_catalog
+from tests._helpers.providers import isolate_provider_resolution
 
 
 @pytest.fixture(autouse=True)
@@ -61,6 +62,7 @@ def test_resolves_databricks_default_to_anthropic_gateway(monkeypatch: pytest.Mo
         return "https://wkspc.example.com/"
 
     monkeypatch.setattr(databricks_executor, "_read_databrickscfg_host", _host)
+    monkeypatch.setattr(creds, "_run_auth_command", lambda command: None)
 
     provider = creds.resolve_pi_native_provider(config_loader=_databricks_config)
 
@@ -72,6 +74,11 @@ def test_resolves_databricks_default_to_anthropic_gateway(monkeypatch: pytest.Mo
     # apiKey is a "!command" so Pi refreshes the gateway token per request.
     assert provider.api_key.startswith("!")
     assert "demo-staging" in provider.api_key
+    # The gateway rejects Pi's per-tool eager input streaming, so it is turned off.
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
 
 
 def test_databricks_unresolvable_host_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -105,6 +112,7 @@ def test_databricks_unresolvable_credentials_sets_warning(
         raise OSError("refresh token is invalid")
 
     monkeypatch.setattr(creds, "resolve_databricks_workspace", _boom)
+    monkeypatch.setattr(creds, "_run_auth_command", lambda command: None)
 
     provider = creds.resolve_pi_native_provider(config_loader=_databricks_config)
 
@@ -112,6 +120,49 @@ def test_databricks_unresolvable_credentials_sets_warning(
     assert provider.credential_warning is not None
     assert "demo-staging" in provider.credential_warning
     assert "databricks auth login" in provider.credential_warning
+
+
+def test_databricks_sdk_probe_failure_with_working_auth_command_has_no_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SDK probe fails but Pi's apiKey command mints a token -> no false warning.
+
+    The SDK rejects a ``databricks`` wrapper shim on PATH that the apiKey
+    command runs fine, so the command decides whether the session works.
+    """
+    from omnigent.inner import databricks_executor
+
+    monkeypatch.setattr(
+        databricks_executor,
+        "_read_databrickscfg_host",
+        lambda profile: "https://wkspc.example.com/",
+    )
+
+    def _boom(profile: str | None):
+        raise OSError("databricks-sdk could not mint a token")
+
+    monkeypatch.setattr(creds, "resolve_databricks_workspace", _boom)
+    commands: list[str] = []
+
+    def _auth(command: str) -> str:
+        commands.append(command)
+        return "cmd-tok"
+
+    monkeypatch.setattr(creds, "_run_auth_command", _auth)
+    fetched: list[tuple[str, str]] = []
+
+    def _fetch(host: str, token: str):
+        fetched.append((host, token))
+        return [], [], [], []
+
+    monkeypatch.setattr(creds, "_fetch_pi_model_lists", _fetch)
+
+    provider = creds.resolve_pi_native_provider(config_loader=_databricks_config)
+
+    assert provider is not None
+    assert provider.credential_warning is None
+    assert commands == [provider.api_key.removeprefix("!")]
+    assert fetched == [("https://wkspc.example.com", "cmd-tok")]
 
 
 def test_databricks_model_list_failure_has_no_warning(
@@ -168,6 +219,9 @@ def test_key_provider_resolves_to_inline_family() -> None:
     assert provider.api_key == "sk-test-literal"
     assert provider.auth_header is False
     assert provider.model == "claude-sonnet-4-6"
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == {
+        "forceAdaptiveThinking": True
+    }
 
 
 def test_inline_databricks_gateway_enumerates_all_families(
@@ -260,6 +314,37 @@ def test_inline_databricks_gateway_keeps_configured_model_when_listing_fails(
     assert not provider.additional_providers
 
 
+def test_inline_mlflow_gemini_keeps_chat_route_when_discovery_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inline gateways keep their configured wire when discovery is unavailable."""
+    monkeypatch.setattr(creds, "_fetch_pi_model_lists", lambda *_: ([], [], [], []))
+    monkeypatch.setattr(creds, "_is_databricks_ai_gateway_url", lambda _: True)
+    base_url = "https://workspace.example.test/ai-gateway/mlflow/v1"
+    config = {
+        "providers": {
+            "gateway": {
+                "kind": "gateway",
+                "default": "pi",
+                "openai": {
+                    "base_url": base_url,
+                    "api_key": "synthetic-key",
+                    "wire_api": "chat",
+                    "models": {"default": "system.ai.gemini-example"},
+                },
+            }
+        }
+    }
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
+
+    assert provider is not None
+    assert provider.api == "openai-completions"
+    assert provider.base_url == base_url
+    assert provider.model == "system.ai.gemini-example"
+    assert not provider.additional_providers
+
+
 def test_inline_databricks_gateway_respects_curated_tiers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -278,6 +363,8 @@ def test_inline_databricks_gateway_respects_curated_tiers(
     assert provider.api == "openai-responses"
     assert provider.curated_models is True
     assert [m["id"] for m in provider.extra_models] == ["system.ai.gpt-5", "system.ai.gpt-5-mini"]
+    # The Anthropic-only gateway compat stays off OpenAI-wire providers.
+    assert "compat" not in provider.to_models_config()["providers"][provider.provider_id]
 
 
 def test_inline_databricks_gateway_enumerates_only_the_selected_family(
@@ -659,6 +746,104 @@ def test_inline_dedicated_gateway_host_stays_single_family(
     assert provider.base_url == "https://123.ai-gateway.cloud.databricks.com/anthropic"
     assert provider.model == "system.ai.claude-opus-5"
     assert not provider.additional_providers
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
+
+
+def _databricks_anthropic_gateway_config(
+    base_url: str = "https://wkspc.example.test/ai-gateway/anthropic", **family_extra: object
+) -> dict[str, object]:
+    return {
+        "providers": {
+            "workspace-gateway": {
+                "kind": "gateway",
+                "default": "pi",
+                "anthropic": {
+                    "base_url": base_url,
+                    "api_key": "gw-token",
+                    "models": {"default": "system.ai.claude-opus-5", **family_extra},
+                },
+            }
+        }
+    }
+
+
+@pytest.mark.parametrize("path", ["empty-listing", "curated-tiers", "inference-binding"])
+def test_inline_databricks_gateway_single_family_disables_eager_tool_input_streaming(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """A workspace gateway kept on the single-family config still gets the gateway compat."""
+
+    def _unexpected(host: str, token: str):
+        raise AssertionError("this path must not trigger enumeration")
+
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    if path == "empty-listing":
+        monkeypatch.setattr(creds, "_fetch_pi_model_lists", lambda host, token: ([], [], [], []))
+    else:
+        monkeypatch.setattr(creds, "_fetch_pi_model_lists", _unexpected)
+    config = _databricks_anthropic_gateway_config(
+        **({"mini": "system.ai.claude-sonnet-5"} if path == "curated-tiers" else {})
+    )
+    if path == "inference-binding":
+        config["inference"] = {
+            "harnesses": {
+                "pi-native": {
+                    "provider": "workspace-gateway",
+                    "default_model": "system.ai.claude-opus-5",
+                }
+            }
+        }
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
+
+    assert provider is not None
+    assert provider.inference_bound is (path == "inference-binding")
+    assert provider.curated_models is (path == "curated-tiers")
+    assert provider.base_url == "https://wkspc.example.test/ai-gateway/anthropic"
+    assert not provider.additional_providers
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        pytest.param(
+            "wkspc.example.test",
+            {"forceAdaptiveThinking": True, "supportsEagerToolInputStreaming": False},
+            id="databricks-workspace",
+        ),
+        pytest.param("proxy.example", {"forceAdaptiveThinking": True}, id="other-host"),
+    ],
+)
+def test_inline_serving_endpoints_family_gets_gateway_compat_only_on_databricks(
+    monkeypatch: pytest.MonkeyPatch, host: str, expected: dict[str, bool]
+) -> None:
+    """A ``/serving-endpoints/anthropic`` family needs a Databricks host for the gateway compat."""
+
+    def _unexpected(host: str, token: str):
+        raise AssertionError("a serving-endpoints family must not trigger enumeration")
+
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    monkeypatch.setattr(creds, "_fetch_pi_model_lists", _unexpected)
+    base_url = f"https://{host}/serving-endpoints/anthropic"
+    config = _databricks_anthropic_gateway_config(base_url)
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
+
+    assert provider is not None
+    assert provider.base_url == base_url
+    assert not provider.additional_providers
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == expected
 
 
 def test_databricks_gateway_builder_derives_codex_surface_from_anthropic_url(
@@ -690,6 +875,11 @@ def test_databricks_gateway_builder_derives_codex_surface_from_anthropic_url(
     assert provider.base_url == "https://123.ai-gateway.cloud.databricks.com/anthropic"
     assert provider.databricks_surfaces[creds.DatabricksPiSurface.RESPONSES] == codex_url
     assert provider.additional_providers["omnigent-openai"]["baseUrl"] == codex_url
+    # The builder also turns off Pi's per-tool eager input streaming.
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
 
 
 def test_inline_non_databricks_gateway_stays_single_family() -> None:
@@ -963,11 +1153,60 @@ def test_to_models_config_shape() -> None:
     assert entry["api"] == "anthropic-messages"
     assert entry["apiKey"] == "!get-token"
     assert entry["authHeader"] is True
-    assert entry["models"] == [{"id": "databricks-claude-sonnet-4-6", "reasoning": True}]
+    assert entry["models"] == [
+        {
+            "id": "databricks-claude-sonnet-4-6",
+            "reasoning": True,
+            "compat": {"forceAdaptiveThinking": True},
+        }
+    ]
 
 
-def test_to_models_config_attributes_unity_gateway_providers() -> None:
+_COMPAT_OVERRIDE: creds._PiProviderCompat = {
+    "forceAdaptiveThinking": False,
+    "supportsEagerToolInputStreaming": False,
+}
+
+
+@pytest.mark.parametrize(
+    ("api", "compat", "expected"),
+    [
+        pytest.param("openai-completions", None, None, id="openai-default"),
+        pytest.param(
+            "anthropic-messages",
+            _COMPAT_OVERRIDE,
+            {"forceAdaptiveThinking": False, "supportsEagerToolInputStreaming": False},
+            id="anthropic",
+        ),
+    ],
+)
+def test_to_models_config_provider_compat(
+    api: str,
+    compat: creds._PiProviderCompat | None,
+    expected: creds._PiProviderCompat | None,
+) -> None:
+    """Defaults render without an override; a configured ``compat`` map's keys win."""
+    provider = creds.PiProviderConfig(
+        provider_id="omnigent",
+        base_url="https://gateway.example.com",
+        api=api,
+        model="claude-sonnet-4-6",
+        api_key="sk-test",
+        auth_header=True,
+        compat=compat,
+    )
+
+    assert provider.to_models_config()["providers"]["omnigent"].get("compat") == expected
+    # Like the other mutable fields, compat is left out of the hash.
+    assert isinstance(hash(provider), int)
+
+
+def test_to_models_config_attributes_unity_gateway_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Gateway providers name Pi and Omnigent (plus ug for ug's own headers)."""
+    monkeypatch.delenv("OMNIGENT_CI_PIPELINE", raising=False)
+    monkeypatch.delenv("OMNIGENT_CI_CONTEXT", raising=False)
     ug_provider: creds._PiProviderPayload = {
         "baseUrl": "https://dbc-1.cloud.databricks.com/ai-gateway/codex/v1",
         "apiKey": "!get-token",
@@ -1503,6 +1742,52 @@ def test_pi_native_model_options_default_row_is_the_no_selection_launch(
     assert args[:4] == ["--provider", "omnigent-openai", "--model", "system.ai.gpt-5"]
 
 
+def test_picker_leaves_output_cap_probes_to_the_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clients poll the picker, so only a launch may send the cap probes the gateway rejects."""
+    from omnigent.models import model_catalog
+    from omnigent.models.model_metadata import ModelMetadata
+
+    model_id = "system.ai.kimi-k3"
+    limits = ModelMetadata(context_window=1048576, max_output_tokens=1048576)
+    monkeypatch.setattr(
+        model_catalog,
+        "catalog_model_entries",
+        lambda provider: (model_catalog.ModelEntry(id=model_id, family=None, metadata=limits),),
+    )
+    probed: list[str] = []
+
+    def _workspace(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/model-services"):
+            service = {
+                "name": f"model-services/{model_id}",
+                "supported_api_types": ["mlflow/v1/chat/completions"],
+            }
+            return httpx.Response(200, json={"model_services": [service]})
+        probed.append(json.loads(request.content)["model"])
+        return httpx.Response(400, text="max_tokens (100000000) cannot exceed 65536.")
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **_: real_client(transport=httpx.MockTransport(_workspace))
+    )
+    config = _databricks_openai_gateway_config()
+
+    options = creds.pi_native_model_options(config_loader=lambda: config)
+    assert any(str(option["id"]).endswith(model_id) for option in options)
+    assert probed == []
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
+    assert provider is not None
+    assert probed == [model_id]
+    served = [
+        model
+        for payload in provider.additional_providers.values()
+        for model in payload["models"]
+        if model["id"] == model_id
+    ]
+    assert [model["maxTokens"] for model in served] == [65536]
+
+
 def test_openai_chat_wire_api_resolves_to_completions(monkeypatch: pytest.MonkeyPatch) -> None:
     """An OpenAI family with wire_api: chat → openai-completions API.
 
@@ -1623,7 +1908,7 @@ model_provider = "Databricks"
 
 [model_providers.Databricks]
 name = "Databricks Unity Gateway"
-base_url = "https://1965859176160743.ai-gateway.cloud.databricks.com/codex/v1"
+base_url = "https://4242424242424242.ai-gateway.cloud.databricks.com/codex/v1"
 wire_api = "responses"
 
 [model_providers.Databricks.auth]
@@ -1653,7 +1938,7 @@ def test_cli_config_databricks_resolves_to_anthropic_gateway(
     assert provider.api == "anthropic-messages"
     # /codex/v1 rewritten to the /anthropic surface Pi speaks natively.
     assert (
-        provider.base_url == "https://1965859176160743.ai-gateway.cloud.databricks.com/anthropic"
+        provider.base_url == "https://4242424242424242.ai-gateway.cloud.databricks.com/anthropic"
     )
     assert provider.model == "catalog-databricks-claude-default"
     assert provider.auth_header is True
@@ -1678,8 +1963,28 @@ def test_cli_config_databricks_respects_model_override(
     assert provider is not None
     assert provider.model == "databricks-claude-opus-4-8"
     assert (
-        provider.base_url == "https://1965859176160743.ai-gateway.cloud.databricks.com/anthropic"
+        provider.base_url == "https://4242424242424242.ai-gateway.cloud.databricks.com/anthropic"
     )
+
+
+def test_cli_config_preserves_auth_refresh_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_codex_config(tmp_path, _DATABRICKS_CODEX_CONFIG + "refresh_interval_ms = 900000\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(creds, "_run_auth_command", lambda _: None)
+    provider = creds.resolve_pi_native_provider(config_loader=_cli_config_databricks_config)
+    assert provider is not None
+    assert provider.auth_refresh_interval_ms == 900_000
+    assert provider.auth_timeout_ms == 5_000
+    agent_dir = tmp_path / "managed-pi"
+    creds.write_pi_models_config(agent_dir, provider)
+    configs = list((agent_dir / auth_command.AUTH_DIR_NAME).glob("auth-*.json"))
+    assert configs
+    for path in configs:
+        configured = json.loads(path.read_text())
+        assert configured["refreshIntervalMs"] == 900_000
+        assert configured["refreshTimeoutMs"] == 5_000
 
 
 def test_cli_config_missing_codex_table_returns_none(
@@ -1765,7 +2070,7 @@ _LOOKALIKE_GATEWAY_URLS = [
     # Both substrings live in the path, not the host.
     "https://evil.test/databricks/ai-gateway/v1",
     # Right host shape but plaintext http (token must never go over http).
-    "http://1965859176160743.ai-gateway.cloud.databricks.com/codex/v1",
+    "http://4242424242424242.ai-gateway.cloud.databricks.com/codex/v1",
 ]
 
 
@@ -1798,7 +2103,7 @@ def test_real_gateway_still_resolves_after_hardening(
     _write_codex_config(
         tmp_path,
         _codex_config_with_base_url(
-            "https://1965859176160743.ai-gateway.cloud.databricks.com/codex/v1"
+            "https://4242424242424242.ai-gateway.cloud.databricks.com/codex/v1"
         ),
     )
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -1807,7 +2112,7 @@ def test_real_gateway_still_resolves_after_hardening(
 
     assert provider is not None
     assert (
-        provider.base_url == "https://1965859176160743.ai-gateway.cloud.databricks.com/anthropic"
+        provider.base_url == "https://4242424242424242.ai-gateway.cloud.databricks.com/anthropic"
     )
     assert provider.api == "anthropic-messages"
     assert provider.api_key == (
@@ -1867,7 +2172,7 @@ def test_explicit_pi_pin_selects_cli_config_databricks_over_anthropic_key(
 
     assert provider is not None
     assert (
-        provider.base_url == "https://1965859176160743.ai-gateway.cloud.databricks.com/anthropic"
+        provider.base_url == "https://4242424242424242.ai-gateway.cloud.databricks.com/anthropic"
     )
     assert provider.api == "anthropic-messages"
     assert provider.auth_header is True
@@ -1876,27 +2181,6 @@ def test_explicit_pi_pin_selects_cli_config_databricks_over_anthropic_key(
     )
     # NOT the anthropic key endpoint.
     assert provider.base_url != "https://api.anthropic.com"
-
-
-def test_cli_config_databricks_as_sole_default_selected_for_pi(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A cli-config Databricks gateway as the only openai default is selected for pi.
-
-    No explicit pi default and no anthropic default: the shared pi fallback
-    reaches the openai default, and because it is a pi-consumable Databricks
-    gateway, selection no longer skips it (the bug: the old filter excluded all
-    cli-config from pi). Pi routes to the gateway's /anthropic surface.
-    """
-    _write_codex_config(tmp_path, _DATABRICKS_CODEX_CONFIG)
-    monkeypatch.setenv("HOME", str(tmp_path))
-
-    provider = creds.resolve_pi_native_provider(config_loader=_cli_config_databricks_config)
-
-    assert provider is not None
-    assert (
-        provider.base_url == "https://1965859176160743.ai-gateway.cloud.databricks.com/anthropic"
-    )
 
 
 def test_non_databricks_cli_config_not_selected_for_pi_via_fallback(
@@ -1932,7 +2216,7 @@ args = ["%s", "sk-static"]
     "gateway_url",
     [
         # Canonical AWS gateway.
-        "https://1965859176160743.ai-gateway.cloud.databricks.com/codex/v1",
+        "https://4242424242424242.ai-gateway.cloud.databricks.com/codex/v1",
         # Staging variant (still ends in .cloud.databricks.com).
         "https://wkspc.ai-gateway.staging.cloud.databricks.com/codex/v1",
         # Azure / GCP parent domains carrying the ai-gateway label.
@@ -2037,6 +2321,7 @@ def test_model_override_beats_databricks_default(monkeypatch: pytest.MonkeyPatch
         "_read_databrickscfg_host",
         lambda profile: "https://wkspc.example.com/",
     )
+    monkeypatch.setattr(creds, "_run_auth_command", lambda command: None)
 
     provider = creds.resolve_pi_native_provider(
         model="databricks-claude-opus-4-7", config_loader=_databricks_config
@@ -2524,6 +2809,108 @@ def test_local_kind_override_passes_through_verbatim() -> None:
     assert provider.model == "databricks-gpt-5-4"
 
 
+def _local_ollama_config(kind: str = "local") -> dict[str, object]:
+    return {
+        "providers": {
+            "ollama": {
+                "kind": kind,
+                "default": True,
+                "openai": {
+                    "base_url": "http://ollama.example.test:11434/v1",
+                    "api_key": "local",
+                    "models": {"default": "thinker:27b", "toggle": "switcher:31b"},
+                },
+            }
+        }
+    }
+
+
+def test_local_provider_marks_models_its_endpoint_says_reason(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A local endpoint's model details reach Pi for the launch model and its tiers."""
+    isolate_provider_resolution(monkeypatch, tmp_path)
+    from omnigent.models.model_metadata import (
+        ModelCapability,
+        ModelMetadata,
+        ModelReasoningMetadata,
+        ModelReasoningMode,
+    )
+
+    reasoning = frozenset({ModelCapability.REASONING})
+    asked: list[tuple[str | None, list[str]]] = []
+
+    def _fake_probe(provider, model_ids, **_kwargs):
+        asked.append((provider.base_url, list(model_ids)))
+        return {
+            "thinker:27b": ModelMetadata(
+                supported_capabilities=reasoning,
+                reasoning=ModelReasoningMetadata(efforts=frozenset({"none", "low", "medium"})),
+            ),
+            "switcher:31b": ModelMetadata(
+                supported_capabilities=reasoning,
+                reasoning=ModelReasoningMetadata(
+                    modes=frozenset({ModelReasoningMode.TOGGLE}), efforts=frozenset({"none"})
+                ),
+            ),
+        }
+
+    monkeypatch.setattr(creds.model_catalog, "fetch_ollama_model_metadata", _fake_probe)
+
+    provider = creds.resolve_pi_native_provider(config_loader=_local_ollama_config)
+
+    assert provider is not None
+    assert asked == [("http://ollama.example.test:11434/v1", ["thinker:27b", "switcher:31b"])]
+    models = {
+        model["id"]: model
+        for model in provider.to_models_config()["providers"]["omnigent"]["models"]
+    }
+    assert models["thinker:27b"]["reasoning"] is True
+    assert models["thinker:27b"]["thinkingLevelMap"] == {
+        "off": "none",
+        "minimal": None,
+        "high": None,
+    }
+    assert models["switcher:31b"]["thinkingLevelMap"] == {
+        "off": "none",
+        "minimal": None,
+        "low": None,
+        "high": None,
+    }
+
+
+def test_local_provider_keeps_catalog_metadata_when_endpoint_says_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    isolate_provider_resolution(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        creds.model_catalog, "fetch_ollama_model_metadata", lambda *_args, **_kwargs: {}
+    )
+
+    provider = creds.resolve_pi_native_provider(config_loader=_local_ollama_config)
+
+    assert provider is not None
+    for model in provider.to_models_config()["providers"]["omnigent"]["models"]:
+        assert "reasoning" not in model
+        assert "thinkingLevelMap" not in model
+
+
+@pytest.mark.parametrize("kind", ["key", "gateway"])
+def test_non_local_providers_are_never_probed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
+) -> None:
+    isolate_provider_resolution(monkeypatch, tmp_path)
+
+    def _unexpected_probe(*_args, **_kwargs):
+        raise AssertionError("only local providers are probed")
+
+    monkeypatch.setattr(creds.model_catalog, "fetch_ollama_model_metadata", _unexpected_probe)
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: _local_ollama_config(kind))
+
+    assert provider is not None
+
+
 def test_databricks_profile_registers_gpt_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Databricks profile exposes cataloged GPT models on their declared protocols."""
     from omnigent.inner import databricks_executor
@@ -2593,7 +2980,7 @@ def test_cli_config_databricks_registers_gpt_provider(
         creds,
         "resolve_databricks_workspace",
         lambda profile: db_creds_mod.WorkspaceCreds(
-            host="https://dbc-a5d4177a-49dc.cloud.databricks.com", token="sdk-tok"
+            host="https://dbc-12345678-abcd.cloud.databricks.com", token="sdk-tok"
         ),
     )
     monkeypatch.setattr(creds, "_run_auth_command", lambda *_: "cmd-tok")
@@ -2603,7 +2990,7 @@ def test_cli_config_databricks_registers_gpt_provider(
     def _mock_fetch(workspace_url: str, token: str):
         # Assert the auth_command token is used, not the SDK token
         assert token == "cmd-tok", f"expected auth_command token, got {token!r}"
-        assert "dbc-a5d4177a" in workspace_url
+        assert "dbc-12345678" in workspace_url
         return live_claude, live_gpt, [], []
 
     monkeypatch.setattr(creds, "_fetch_pi_model_lists", _mock_fetch)
@@ -2619,7 +3006,7 @@ def test_cli_config_databricks_registers_gpt_provider(
     # from databrickscfg fixes the NXDOMAIN issue for dedicated-subdomain gateways.
     assert (
         openai_entry["baseUrl"]
-        == "https://1965859176160743.ai-gateway.cloud.databricks.com/codex/v1"
+        == "https://4242424242424242.ai-gateway.cloud.databricks.com/codex/v1"
     )
     assert openai_entry["api"] == "openai-responses"
     assert any(m["id"] == "databricks-gpt-5-4" for m in openai_entry["models"])
@@ -3032,8 +3419,9 @@ def _databricks_provider_without_catalog(
         ("system.ai.glm-5-2", "omnigent-openai", "openai-responses"),
         ("databricks-kimi-k3", "omnigent-completions", "openai-completions"),
         ("databricks-gpt-5-5", "omnigent-openai", "openai-responses"),
-        ("system.ai.gemini-3-5-flash", "omnigent-mlflow", "openai-completions"),
+        ("system.ai.gemini-3-5-flash", "omnigent-mlflow", "google-generative-ai"),
         ("databricks-gemini-3-5-flash", "omnigent-completions", "openai-completions"),
+        ("system.ai.llama-4-maverick", "omnigent-mlflow", "openai-completions"),
         ("databricks-llama-4-maverick", "omnigent-completions", "openai-completions"),
         ("databricks-deepseek-v3", "omnigent-completions", "openai-completions"),
     ],
@@ -3052,8 +3440,26 @@ def test_uncataloged_non_claude_model_routed_by_family(
     provider = _databricks_provider_without_catalog(monkeypatch, model)
 
     cfg = provider.to_models_config()
-    assert [m["id"] for m in cfg["providers"][expected_provider]["models"]] == [model]
-    assert cfg["providers"][expected_provider]["api"] == expected_api
+    serving = cfg["providers"][expected_provider]
+    assert [m["id"] for m in serving["models"]] == [model]
+    if expected_api == "google-generative-ai":
+        assert creds.databricks_pi_surface_for_model(model) is creds.DatabricksPiSurface.GEMINI
+        assert serving["api"] == "openai-completions"
+        assert serving["baseUrl"] == "https://wkspc.example.com/ai-gateway/mlflow/v1"
+        assert serving["authHeader"] is True
+        assert serving["apiKey"] == provider.api_key
+        assert serving["models"][0]["api"] == expected_api
+        assert (
+            serving["models"][0]["baseUrl"] == "https://wkspc.example.com/ai-gateway/gemini/v1beta"
+        )
+        assert json.dumps(serving).count(model) == 1
+    else:
+        assert serving["api"] == expected_api
+        if model.startswith("system.ai.llama-"):
+            assert creds.databricks_pi_surface_for_model(model) is creds.DatabricksPiSurface.MLFLOW
+        if model.startswith("databricks-gemini-"):
+            surface = creds.databricks_pi_surface_for_model(model)
+            assert surface is creds.DatabricksPiSurface.COMPLETIONS
     # The Claude-only primary must not also offer it.
     assert cfg["providers"]["omnigent"]["models"] == []
     assert provider.unroutable_model_warning() is None
@@ -3312,6 +3718,7 @@ def test_databricks_builders_carry_reachable_surfaces(monkeypatch: pytest.Monkey
         creds.DatabricksPiSurface.RESPONSES: "https://wkspc.example.com/ai-gateway/codex/v1",
         creds.DatabricksPiSurface.COMPLETIONS: "https://wkspc.example.com/serving-endpoints",
         creds.DatabricksPiSurface.MLFLOW: "https://wkspc.example.com/ai-gateway/mlflow/v1",
+        creds.DatabricksPiSurface.GEMINI: "https://wkspc.example.com/ai-gateway/gemini/v1beta",
     }
 
 
@@ -3329,10 +3736,10 @@ def test_launch_renders_config_once(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     renders = 0
     original = creds.PiProviderConfig.to_models_config
 
-    def _counting(self: creds.PiProviderConfig) -> object:
+    def _counting(self: creds.PiProviderConfig, *, client_surface: str | None = None) -> object:
         nonlocal renders
         renders += 1
-        return original(self)
+        return original(self, client_surface=client_surface)
 
     monkeypatch.setattr(creds.PiProviderConfig, "to_models_config", _counting)
 
@@ -3451,9 +3858,11 @@ def test_gateway_provider_max_output_tokens_validation_rejects_negative() -> Non
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("catalog_unavailable", [False, True])
 def test_cli_config_pi_provider_uses_live_discovery_over_catalog_default(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    catalog_unavailable: bool,
 ) -> None:
     """cli-config Databricks path: live discovery wins over the catalog default.
 
@@ -3466,13 +3875,20 @@ def test_cli_config_pi_provider_uses_live_discovery_over_catalog_default(
     used ``model or catalog_default``, ignoring ``_default_claude_model_from``
     even when a live Claude list was successfully fetched.
     """
+    from omnigent.models.model_resolver import ModelResolutionError
     from omnigent.runtime.credentials.databricks import WorkspaceCreds
 
-    # Stub catalog default to an unserved id (the bug: this must NOT win).
+    # Stub catalog default to an unserved id (the bug: this must NOT win). An
+    # unreachable catalog must not drop the provider either.
     UNSERVED_DEFAULT = "databricks-claude-fable-5"
+
+    def _resolve_catalog_model(provider_name: str, *, family: str, **kwargs: object) -> object:
+        if catalog_unavailable:
+            raise ModelResolutionError("no compatible catalog model")
+        return SimpleNamespace(model_id=UNSERVED_DEFAULT)
+
     monkeypatch.setattr(
-        "omnigent.models.model_catalog.resolve_catalog_model",
-        lambda provider_name, *, family, **kwargs: SimpleNamespace(model_id=UNSERVED_DEFAULT),
+        "omnigent.models.model_catalog.resolve_catalog_model", _resolve_catalog_model
     )
 
     # Stub workspace credentials and live model discovery.
@@ -3516,6 +3932,21 @@ def test_cli_config_pi_provider_uses_live_discovery_over_catalog_default(
     assert provider.model != UNSERVED_DEFAULT, (
         f"selected model must not be the unserved catalog default {UNSERVED_DEFAULT!r}"
     )
+
+
+def test_select_databricks_claude_model_needs_catalog_or_served_claude(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a catalog default or a served Claude model, selection still fails."""
+    from omnigent.models.model_resolver import ModelResolutionError
+
+    def _unavailable(provider_name: str, *, family: str, **kwargs: object) -> object:
+        raise ModelResolutionError("no compatible catalog model")
+
+    monkeypatch.setattr("omnigent.models.model_catalog.resolve_catalog_model", _unavailable)
+
+    with pytest.raises(ModelResolutionError):
+        creds._select_databricks_claude_model(None, [])
 
 
 def test_cli_config_pi_provider_explicit_override_wins_over_discovery(
@@ -3966,6 +4397,7 @@ def test_connect_broker_managed_host_resolves_without_configured_provider(
             agent=lambda name: SimpleNamespace(model="system.ai.claude-sonnet-4-6")
         ),
     )
+    monkeypatch.setattr(creds, "_run_auth_command", lambda command: None)
 
     provider = creds.resolve_pi_native_provider(config_loader=lambda: {"providers": {}})
 
@@ -4101,9 +4533,10 @@ def test_provider_launch_scopes_picker_via_enabled_models(
     Provider-qualified refs distinguish managed models from built-in entries.
     Users can still toggle the picker back to the full catalog.
     """
-    monkeypatch.setattr(
-        "omnigent.inner.pi_settings.DEFAULT_PI_AGENT_DIR", tmp_path / "global-agent"
-    )
+    global_dir = tmp_path / "global-agent"
+    global_dir.mkdir()
+    (global_dir / "mcp.json").write_text('{"mcpServers": {"custom": {}}}', encoding="utf-8")
+    monkeypatch.setenv(creds.PI_CODING_AGENT_DIR_ENV_VAR, str(global_dir))
     provider = creds.PiProviderConfig(
         provider_id="omnigent",
         base_url="https://api.anthropic.com",
@@ -4124,6 +4557,53 @@ def test_provider_launch_scopes_picker_via_enabled_models(
         "omnigent/claude-sonnet-4-6",
     ]
     assert settings["defaultThinkingLevel"] is None
+    assert (agent_dir / "mcp.json").resolve() == (global_dir / "mcp.json").resolve()
+
+
+def test_provider_launch_adds_host_mcp_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pi_host_mcp_servers: None
+) -> None:
+    """A pi-native launch gets host MCP servers beside the user's own, in its managed dir."""
+    from omnigent.host.mcp_inventory import ConfiguredMcpServer
+    from omnigent.inner import pi_mcp
+
+    global_dir = tmp_path / "global-agent"
+    global_dir.mkdir()
+    user_config = '{"mcpServers": {"custom": {"command": "mine"}}}'
+    (global_dir / "mcp.json").write_text(user_config, encoding="utf-8")
+    monkeypatch.setenv(creds.PI_CODING_AGENT_DIR_ENV_VAR, str(global_dir))
+    # Set for the runner but excluded from the Pi terminal, so it must not resolve.
+    monkeypatch.setenv("SYNTH_EXCLUDED", "sentinel-excluded")
+    host_servers = [
+        ConfiguredMcpServer(
+            summary={"name": "github", "harness": "claude"}, config={"command": "gh-mcp"}
+        ),
+        ConfiguredMcpServer(
+            summary={"name": "leaky", "harness": "claude"},
+            config={"type": "http", "url": "https://mcp.example.com/${SYNTH_EXCLUDED}"},
+        ),
+    ]
+    monkeypatch.setattr(pi_mcp, "_host_mcp_servers", lambda: host_servers)
+    provider = creds.PiProviderConfig(
+        provider_id="omnigent",
+        base_url="https://api.anthropic.com",
+        api="anthropic-messages",
+        model="claude-sonnet-4-6",
+        api_key="sk-secret",
+        auth_header=False,
+    )
+    agent_dir = tmp_path / "pi-agent"
+
+    launch = creds.pi_native_provider_launch(agent_dir, provider, pi_env={"HOME": str(tmp_path)})
+
+    assert launch.env[creds.PI_CODING_AGENT_DIR_ENV_VAR] == str(agent_dir)
+    assert "sentinel-excluded" not in (agent_dir / "mcp.json").read_text(encoding="utf-8")
+    managed = json.loads((agent_dir / "mcp.json").read_text(encoding="utf-8"))
+    assert managed["mcpServers"] == {
+        "github": {"command": "gh-mcp"},
+        "custom": {"command": "mine"},
+    }
+    assert (global_dir / "mcp.json").read_text(encoding="utf-8") == user_config
 
 
 @pytest.mark.parametrize("kind", ["key", "gateway"])
@@ -4139,7 +4619,6 @@ def test_setup_single_model_preserves_picker_scope(
     prior_scope: list[str] | None,
 ) -> None:
     """Selecting a default in setup must not replace existing Pi picker preferences."""
-    from omnigent.inner import pi_settings
     from omnigent.onboarding.configure_models import (
         build_gateway_provider_entry,
         build_key_provider_entry,
@@ -4171,7 +4650,7 @@ def test_setup_single_model_preserves_picker_scope(
         global_settings["enabledModels"] = prior_scope
     global_file = global_dir / "settings.json"
     global_file.write_text(json.dumps(global_settings), encoding="utf-8")
-    monkeypatch.setattr(pi_settings, "DEFAULT_PI_AGENT_DIR", global_dir)
+    monkeypatch.setenv(creds.PI_CODING_AGENT_DIR_ENV_VAR, str(global_dir))
 
     provider = creds.resolve_pi_native_provider(model=override, config_loader=lambda: config)
     assert provider is not None
@@ -4203,7 +4682,7 @@ def test_provider_launch_without_curated_set_does_not_scope(
     global_settings = {"enabledModels": prior_scope} if prior_scope is not None else {}
     global_file = global_dir / "settings.json"
     global_file.write_text(json.dumps(global_settings), encoding="utf-8")
-    monkeypatch.setattr("omnigent.inner.pi_settings.DEFAULT_PI_AGENT_DIR", global_dir)
+    monkeypatch.setenv(creds.PI_CODING_AGENT_DIR_ENV_VAR, str(global_dir))
     provider = creds.PiProviderConfig(
         provider_id="omnigent",
         base_url="https://gateway.example/anthropic",
@@ -4388,7 +4867,12 @@ def test_native_token_helper_reaps_its_process_group(
     if outcome in ("timeout", "shell_parent"):
         monkeypatch.setattr(auth_command, "AUTH_TIMEOUT_MS", 2_000)
     pid_file = tmp_path / "descendant.pid"
-    helper = "import os,sys,time; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(30)"
+    # Publish only a complete PID before cancellation can terminate the helper.
+    helper = (
+        "import os,sys,time; from pathlib import Path; pid_file = Path(sys.argv[1]); "
+        "pending = pid_file.with_suffix('.pending'); "
+        "pending.write_text(str(os.getpid())); pending.replace(pid_file); time.sleep(30)"
+    )
     if outcome == "output_limit":
         helper = helper.replace(
             "time.sleep(30)",
@@ -4440,3 +4924,60 @@ def test_native_token_helper_reaps_its_process_group(
         if process.poll() is None:
             process.terminate()
             process.wait(timeout=4)
+
+
+@pytest.mark.parametrize(
+    "configured", [None, "relative-agent", "/absolute-agent", "~/custom-agent"]
+)
+def test_global_agent_root_uses_launch_environment_and_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: str | None
+) -> None:
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "wrong-root"))
+    env = {} if configured is None else {"PI_CODING_AGENT_DIR": configured}
+    expected = (
+        Path.home() / ".pi" / "agent" if configured is None else Path(configured).expanduser()
+    )
+    if not expected.is_absolute():
+        expected = tmp_path / expected
+    assert creds.global_pi_agent_dir(env=env, workspace=tmp_path) == expected
+
+
+@pytest.mark.parametrize("model_id", ["databricks-gpt-6-2-astra", "system.ai.gpt-6-1-sol"])
+def test_uncataloged_gpt_without_none_effort_maps_levels(
+    monkeypatch: pytest.MonkeyPatch, model_id: str
+) -> None:
+    """The family fallback entry carries the same level map as a cataloged one."""
+    provider = _databricks_provider_without_catalog(monkeypatch, model_id)
+
+    cfg = provider.to_models_config()
+
+    [entry] = [
+        model
+        for payload in cfg["providers"].values()
+        for model in payload["models"]
+        if model["id"] == model_id
+    ]
+    assert entry["reasoning"] is True
+    assert entry["thinkingLevelMap"] == {
+        "off": None,
+        "minimal": None,
+        "xhigh": "xhigh",
+        "max": "max",
+    }
+
+
+def test_selected_gpt_without_none_effort_on_openai_primary_maps_levels() -> None:
+    """An unlisted model appended to a non-gateway primary still gets the level map."""
+    provider = creds.PiProviderConfig(
+        provider_id="omnigent",
+        base_url="https://llm.example.com/v1",
+        api="openai-responses",
+        model="gpt-6-2-astra",
+        api_key="sk-test",
+        auth_header=False,
+    )
+
+    [entry] = provider.to_models_config()["providers"]["omnigent"]["models"]
+
+    assert entry["reasoning"] is True
+    assert entry["thinkingLevelMap"]["off"] is None

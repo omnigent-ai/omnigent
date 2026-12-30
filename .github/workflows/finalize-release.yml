@@ -42,7 +42,7 @@ jobs:
   # Maintainer-only, same gate as release.yml.
   authorize:
     if: github.repository == 'omnigent-ai/omnigent'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require admin/maintain role
@@ -62,7 +62,7 @@ jobs:
 
   checks:
     needs: authorize
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       release_id: ${{ steps.draft.outputs.release_id }}
@@ -198,6 +198,10 @@ jobs:
               echo ""
               echo "Advisory, not blocking. Merge/close these before merging the docs-publish PR:"
               echo "$open"
+              echo ""
+              echo "Any still open after the docs-publish PR merges are swept by docs-leftovers.yml:"
+              echo "closed if their docs are already on main, moved to main if they still apply,"
+              echo "otherwise labeled docs-leftover for a redraft."
             } | tee -a "$GITHUB_STEP_SUMMARY"
             echo "::warning::${count} open doc PR(s) still target ${docs_branch} (non-blocking) — see the run summary."
           else
@@ -208,7 +212,7 @@ jobs:
   publish:
     needs: [authorize, checks]
     if: needs.checks.outputs.already_published != 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: publish-release
     steps:

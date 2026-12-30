@@ -12,6 +12,7 @@ import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { useSessionActionRestrictions } from "@/hooks/useSessionActionRestrictions";
 import { SESSION_ACTIONS_LOADING } from "@/lib/sessionCapabilities";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { getOmnigentConnectHostCommand } from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { CliCommandBlock } from "./CliCommandBlock";
 import { ForkSessionForm } from "./ForkSessionDialog";
@@ -31,7 +32,9 @@ const HOST_OWNER_ARCA_DESCRIPTION =
 const HOST_VIEWER_DESCRIPTION =
   "This session's host machine is offline and only its owner can reconnect it.";
 
-const RUN_DESCRIPTION =
+/** What a session that isn't host-bound and whose runner stopped says, here and in its shell tabs. */
+export const LOCAL_RECONNECT_TITLE = "Agent disconnected";
+export const LOCAL_RECONNECT_DESCRIPTION =
   "Run the command below from the machine where you started this session to reconnect.";
 
 /**
@@ -54,7 +57,8 @@ export type ReconnectState = "host_offline" | "local_stranded";
  * 1. `host_offline` — `omnigent host` re-registers the host
  *    machine; the server relaunches the session's runner on demand once
  *    it's back. No `--resume` and no agent YAML (the host launches
- *    whatever the session was bound to), regardless of wrapper.
+ *    whatever the session was bound to), regardless of wrapper. A
+ *    host-configured `connectHostCommand` replaces this command whole.
  * 2. `local_stranded` — the session isn't host-bound, so the user
  *    relaunches a runner directly. claude-native sessions
  *    (`wrapper === "claude-code-native-ui"`) use `omnigent claude
@@ -75,18 +79,23 @@ export function buildReconnectCommand({
   wrapper,
   harness,
   state,
+  connectHostCommand,
 }: {
   conversationId: string;
   serverUrl: string;
   wrapper?: string | null;
   harness?: string | null;
   state: ReconnectState;
+  /** The host-configured connect command, shown as is for `host_offline`. */
+  connectHostCommand?: string | null;
 }): string {
   // Backslash-continued so the command stays readable inside a narrow
   // dialog AND remains valid when pasted into a shell.
   const quotedServerUrl = quoteShellArgument(serverUrl);
   if (state === "host_offline") {
-    return ["omnigent host \\", `  --server ${quotedServerUrl}`].join("\n");
+    return (
+      connectHostCommand?.trim() || ["omnigent host \\", `  --server ${quotedServerUrl}`].join("\n")
+    );
   }
   // Every native TUI wrapper resumes through its own verb (`omnigent devin
   // --resume …`), and the verb is the registry key — the generic
@@ -209,10 +218,17 @@ export function ReconnectSessionDialog({
   const showCommand = isOwner || !isHostReconnect;
   const defaultTab = showCommand ? "reconnect" : "clone";
   const resolvedTab = forkRestriction ? "reconnect" : (selectedTab ?? defaultTab);
-  const command = buildReconnectCommand({ conversationId, serverUrl, wrapper, harness, state });
+  const command = buildReconnectCommand({
+    conversationId,
+    serverUrl,
+    wrapper,
+    harness,
+    state,
+    connectHostCommand: getOmnigentConnectHostCommand(),
+  });
   // Titles mirror the unreachable banner's wording ("Host is offline —
   // click to reconnect" / "Agent disconnected — click to reconnect").
-  const title = isHostReconnect ? "Host is offline" : "Agent disconnected";
+  const title = isHostReconnect ? "Host is offline" : LOCAL_RECONNECT_TITLE;
   const description = isHostReconnect
     ? isOwner
       ? canReconnectArca
@@ -221,7 +237,7 @@ export function ReconnectSessionDialog({
           ? HOST_OWNER_THIS_MACHINE_DESCRIPTION
           : HOST_OWNER_DESCRIPTION
       : `${HOST_VIEWER_DESCRIPTION} ${forkRestriction ?? "Clone the session to continue in a copy you own."}`
-    : RUN_DESCRIPTION;
+    : LOCAL_RECONNECT_DESCRIPTION;
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
@@ -345,11 +361,9 @@ export function ReconnectSessionDialog({
                 </div>
               )}
             </TabsContent>
-            {/* forceMount keeps the fork form's state (notably the
-              created-fork ref after a failed launch) across tab switches —
-              losing it would re-fork on retry. The explicit hidden class is
-              required: `flex` would otherwise override the native [hidden]
-              display:none that Radix puts on the inactive panel. */}
+            {/* forceMount keeps the fork form and its running clone across tab
+              switches. The hidden class is required: `flex` would otherwise
+              override the [hidden] display:none Radix puts on inactive panels. */}
             <TabsContent
               value="clone"
               forceMount
@@ -361,6 +375,7 @@ export function ReconnectSessionDialog({
                 sourceWorkspace={sourceWorkspace}
                 sourceHostId={sourceHostId}
                 sourceGitBranch={sourceGitBranch}
+                visible={open && resolvedTab === "clone"}
                 onClose={() => onOpenChange(false)}
               />
             </TabsContent>

@@ -17,11 +17,13 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import yaml
 
@@ -35,7 +37,12 @@ from omnigent.spec.parser import (
     discover_host_skills,
     skill_matches_names,
 )
+from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import AgentSpec, SkillSpec
+
+if TYPE_CHECKING:
+    from omnigent.inner.datamodel import OSEnvSpec
+    from omnigent.inner.sandbox import SandboxPolicy
 
 _log = logging.getLogger(__name__)
 
@@ -99,10 +106,18 @@ class SkillSourceContext:
         (``$CODEX_HOME``), else ``None`` for the ``home/.codex`` default;
         injected so tests can pin it. Used only for native codex, mirroring
         the terminal, which honors ``$CODEX_HOME`` for its skills.
+    :param pi_agent_dir: Pi's resolved agent directory when configured
+        (``$PI_CODING_AGENT_DIR``), else ``None`` for the ``home/.pi/agent``
+        default; injected so tests can pin it. Relative values resolve against
+        the primary workspace root, matching Pi's runtime behavior.
     :param is_native: Whether the session's harness is a native CLI harness.
         Set by :func:`resolve_harness_skills` from the harness id. Gates the
         terminal-matching resolution (including config-home tiers)
         so it applies only to native harnesses, never the in-process SDK ones.
+    :param warnings: When not ``None``, providers append a user-facing note
+        for each source they could not read (for example a failed
+        ``codex plugin list``), so callers can show an incomplete catalog as
+        incomplete rather than empty.
     """
 
     roots: tuple[Path, ...]
@@ -112,6 +127,9 @@ class SkillSourceContext:
     claude_config_dir: Path | None = None
     codex_home: Path | None = None
     is_native: bool = False
+    warnings: list[str] | None = None
+    pi_agent_dir: Path | None = None
+    os_env: OSEnvSpec | None = None
 
 
 SkillSource = Callable[[SkillSourceContext], list[SkillSpec]]
@@ -123,15 +141,23 @@ def skill_source_context_from_env(
     harness: str | None,
     skills_filter: str | list[str] = "all",
     bundle_dir: Path | None = None,
+    warnings: list[str] | None = None,
+    os_env: OSEnvSpec | None = None,
 ) -> SkillSourceContext:
     """Use the same ambient harness configuration for host and runner discovery."""
     configured_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    family = _harness_family(harness)
     codex_home: Path | None = None
-    if _harness_family(harness) == "codex":
+    if family == "codex":
         from omnigent.inner.codex_executor import _codex_home_config_source_from_env
 
         # Nested runners can inherit a private Codex home; use its original source.
         codex_home = _codex_home_config_source_from_env()
+    pi_agent_dir: Path | None = None
+    if family == "pi":
+        from omnigent.harnesses.pi_native.credentials import global_pi_agent_dir
+
+        pi_agent_dir = global_pi_agent_dir(workspace=roots[0] if roots else None)
     return SkillSourceContext(
         roots=roots,
         home=Path.home(),
@@ -141,6 +167,9 @@ def skill_source_context_from_env(
             Path(configured_claude_dir).expanduser() if configured_claude_dir else None
         ),
         codex_home=codex_home,
+        pi_agent_dir=pi_agent_dir,
+        warnings=warnings,
+        os_env=os_env,
     )
 
 
@@ -269,8 +298,85 @@ def resolve_harness_skills(ctx: SkillSourceContext, harness: str | None) -> list
     return [s for s in _dedup(provider(native_ctx)) if s.user_invocable]
 
 
+# Skills Omnigent ships, each for agents that have the tool group it drives. A skill
+# with no group is for the sessions the server offers it to (``SESSION_FRAMEWORK_SKILLS``).
+FRAMEWORK_SKILLS_DIR = Path(__file__).resolve().parent.parent / "resources" / "skills"
+_FRAMEWORK_SKILL_GROUPS: dict[str, str | None] = {
+    "workflow": "journal",
+    "save-workflow": "journal",
+    "import-memory": "memory",
+    "space": "spaces",
+    "orchestrator": "scheduled_tasks",
+    "setup-project": None,
+}
+# These also need their server feature enabled; the others follow their tool group alone
+# (the runner turns ``spaces`` off for a server without spaces).
+WORKFLOW_FRAMEWORK_SKILLS = frozenset({"workflow", "save-workflow"})
+SESSION_TRIGGER_FRAMEWORK_SKILLS = frozenset({"orchestrator"})
+# Offered only to a session whose session-init names them, e.g. a Factory project's Lead.
+SESSION_FRAMEWORK_SKILLS = frozenset({"setup-project"})
+
+
+def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
+    """Names of the skills Omnigent ships for the agent's tool groups, e.g. ``["workflow"]``.
+
+    Each lives in ``FRAMEWORK_SKILLS_DIR / name``. Without a spec, return every
+    framework name so reused bundles can remove disabled framework-owned links.
+    """
+    return [
+        name
+        for name, group in _FRAMEWORK_SKILL_GROUPS.items()
+        if spec is None or group is None or getattr(spec.tool_groups, group)
+    ]
+
+
+def framework_skills(
+    spec: AgentSpec,
+    *,
+    workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
+) -> list[SkillSpec]:
+    """The skills Omnigent ships for the agent's tool groups, e.g. ``workflow``.
+
+    Like bundled skills, they ignore ``skills_filter``; an agent drops one by
+    turning its tool group off, e.g. ``tool_groups.journal: false``. A memory
+    skill follows the memory group alone, so a caller whose server has no memory
+    must turn that group off first (``omnigent.memory_availability``).
+
+    :param workflows_enabled: Whether the server offers workflows; required for
+        the workflow skills only.
+    :param session_triggers_enabled: Whether the server enables omnigent event
+        triggers; required for the ``orchestrator`` skill.
+    :param session_skills: The skills the server offers this session in its
+        session-init, e.g. ``{"setup-project"}``; required for each of
+        ``SESSION_FRAMEWORK_SKILLS``.
+    """
+    names = {
+        name
+        for name in framework_skill_names(spec)
+        if (workflows_enabled or name not in WORKFLOW_FRAMEWORK_SKILLS)
+        and (session_triggers_enabled or name not in SESSION_TRIGGER_FRAMEWORK_SKILLS)
+        and (name in session_skills or name not in SESSION_FRAMEWORK_SKILLS)
+    }
+    if not names or not FRAMEWORK_SKILLS_DIR.is_dir():
+        return []
+    return [
+        skill
+        for skill in _discover_skills(FRAMEWORK_SKILLS_DIR, skipped=[])
+        if skill.name in names
+    ]
+
+
 def resolve_session_skills(
-    spec: AgentSpec, roots: tuple[Path, ...], bundle_dir: Path | None
+    spec: AgentSpec,
+    roots: tuple[Path, ...],
+    bundle_dir: Path | None,
+    *,
+    warnings: list[str] | None = None,
+    workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> list[SkillSpec]:
     """Use identical precedence and filters for menu discovery and invocation."""
     from omnigent.harness_aliases import canonicalize_harness
@@ -280,17 +386,46 @@ def resolve_session_skills(
     seen_dirs = {s.skill_dir.resolve() for s in spec.skills if s.skill_dir is not None}
     harness = canonicalize_harness(spec.executor.harness_kind)
     ctx = skill_source_context_from_env(
-        roots=roots, harness=harness, skills_filter=spec.skills_filter, bundle_dir=bundle_dir
+        roots=roots,
+        harness=harness,
+        skills_filter=spec.skills_filter,
+        bundle_dir=bundle_dir,
+        warnings=warnings,
+        os_env=spec.os_env,
     )
     for skill in resolve_harness_skills(ctx, harness):
         if skill.name in seen:
             continue
-        if skill.skill_dir is not None and skill.skill_dir.resolve() in seen_dirs:
-            continue
-        seen.add(skill.name)
+        resolved_dir = None
         if skill.skill_dir is not None:
-            seen_dirs.add(skill.skill_dir.resolve())
+            try:
+                resolved_dir = skill.skill_dir.resolve()
+            except FileNotFoundError:
+                _log.warning("Skipping host skill whose directory disappeared during discovery")
+                continue
+            if resolved_dir in seen_dirs:
+                continue
+            # A native bundle's link to a session skill the server no longer offers.
+            if (
+                skill.name in SESSION_FRAMEWORK_SKILLS - session_skills
+                and resolved_dir == (FRAMEWORK_SKILLS_DIR / skill.name).resolve()
+            ):
+                continue
+        seen.add(skill.name)
+        if resolved_dir is not None:
+            seen_dirs.add(resolved_dir)
         merged.append(skill)
+    # Last, so an agent's or user's own skill of the same name wins.
+    merged.extend(
+        skill
+        for skill in framework_skills(
+            spec,
+            workflows_enabled=workflows_enabled,
+            session_triggers_enabled=session_triggers_enabled,
+            session_skills=session_skills,
+        )
+        if skill.user_invocable and skill.name not in seen
+    )
     return merged
 
 
@@ -406,6 +541,31 @@ def _plugin_asset_id(key: str, kind: str, source: str = "") -> str:
     return hashlib.sha256(json.dumps([key, kind, source]).encode()).hexdigest()
 
 
+def _trusted_plugin_roots(plugins_root: Path) -> tuple[Path, ...]:
+    """The resolved plugins root and any usable user-linked shared cache target."""
+    # Profile managers (e.g. ccs) symlink ``plugins/cache`` to a cache shared
+    # across config dirs; its target is as trusted as the root that links it.
+    plugin_roots = [plugins_root]
+    cache_link = plugins_root / "cache"
+    try:
+        if cache_link.is_symlink():
+            # Strict: a non-strict resolve can lexically collapse ``..`` past a
+            # loop and name a real directory the link can't actually reach.
+            cache_target = cache_link.resolve(strict=True)
+            if cache_target.is_dir():
+                plugin_roots.append(cache_target)
+            else:
+                _log.warning(
+                    "Ignoring plugins cache %s: target %s is not a directory",
+                    cache_link,
+                    cache_target,
+                )
+    except (OSError, RuntimeError) as exc:
+        # A loop or dangling link raises here; the root alone keeps other plugins usable.
+        _log.warning("Ignoring unresolvable plugins cache %s: %s", cache_link, exc)
+    return tuple(plugin_roots)
+
+
 def _plugin_install_paths(
     ctx: SkillSourceContext, enabled: set[str] | None = None
 ) -> dict[str, Path]:
@@ -416,11 +576,9 @@ def _plugin_install_paths(
     plugins = data.get("plugins")
     if not isinstance(plugins, dict):
         return {}
-    # installPath values from installed_plugins.json are trusted only within
-    # the Claude plugins cache root; anything pointing elsewhere is logged and
-    # skipped so a tampered/odd manifest can't turn an arbitrary directory into
-    # a discovery root.
+    # Only user-owned plugin roots can become discovery roots.
     plugins_root = (_claude_user_dir(ctx) / "plugins").resolve()
+    plugin_roots = _trusted_plugin_roots(plugins_root)
     out: dict[str, Path] = {}
     for key, entries in plugins.items():
         if (enabled is not None and key not in enabled) or not isinstance(entries, list):
@@ -435,56 +593,136 @@ def _plugin_install_paths(
             # A relative installPath is resolved against the plugins root
             # (its only sensible base), never the runner's cwd.
             path_obj = Path(path)
-            resolved = (path_obj if path_obj.is_absolute() else plugins_root / path_obj).resolve()
-            if not resolved.is_relative_to(plugins_root):
+            try:
+                resolved = (
+                    path_obj if path_obj.is_absolute() else plugins_root / path_obj
+                ).resolve()
+            except (OSError, RuntimeError) as exc:
                 _log.warning(
-                    "Skipping plugin %r: installPath %r is outside %s",
+                    "Skipping entry for plugin %r: installPath %r is unresolvable: %s",
                     key,
                     path,
-                    plugins_root,
+                    exc,
                 )
-                break
+                continue
+            if not any(resolved.is_relative_to(root) for root in plugin_roots):
+                _log.warning(
+                    "Skipping entry for plugin %r: installPath is outside the trusted roots",
+                    key,
+                )
+                continue
+            # Python 3.13+ returns a dead path for a symlink loop instead of
+            # raising; only an existing directory can be the plugin's install.
+            # On 3.12, ``is_dir`` raises for an unsearchable parent directory.
+            try:
+                is_dir = resolved.is_dir()
+            except OSError as exc:
+                _log.warning(
+                    "Skipping entry for plugin %r: installPath %r is unreadable: %s",
+                    key,
+                    path,
+                    exc,
+                )
+                continue
+            if not is_dir:
+                _log.warning(
+                    "Skipping entry for plugin %r: installPath %r is not a directory", key, path
+                )
+                continue
             out[key] = resolved
             break
     return out
 
 
-# Claude Code's plugin command loader stops at these bounds; so does the menu.
-_MAX_PLUGIN_COMMAND_BYTES = 1024 * 1024
-_MAX_PLUGIN_COMMAND_DEPTH = 32
-_MAX_PLUGIN_COMMAND_DIRS = 4096
-_PLUGIN_COMMAND_SUMMARY_CHARS = 100
+# Claude Code's command-loader bounds; the ``.claude/commands`` walk reuses them as a safety net.
+_MAX_COMMAND_BYTES = 1024 * 1024
+_MAX_COMMAND_DEPTH = 32
+_MAX_COMMAND_DIRS = 4096
+_COMMAND_SUMMARY_CHARS = 100
 
 
-def _plugin_command_summary(body: str) -> str:
+def _command_summary(body: str) -> str:
     """Claude Code's fallback label: the first non-empty body line, heading marker dropped."""
     for line in body.splitlines():
         text = re.sub(r"^#+\s+", "", line.strip())
         if text:
-            if len(text) > _PLUGIN_COMMAND_SUMMARY_CHARS:
-                return text[: _PLUGIN_COMMAND_SUMMARY_CHARS - 3] + "..."
+            if len(text) > _COMMAND_SUMMARY_CHARS:
+                return text[: _COMMAND_SUMMARY_CHARS - 3] + "..."
             return text
     return ""
 
 
-def _parse_plugin_command(command_md: Path, segments: tuple[str, ...]) -> SkillSpec | None:
-    """Parse one plugin command file the way Claude Code names and labels it.
+def _parse_command(
+    command_md: Path,
+    segments: tuple[str, ...],
+    *,
+    name_from_frontmatter: bool,
+    confine_to: Path | None = None,
+    expected: os.stat_result | None = None,
+) -> SkillSpec | None:
+    """Parse one command file the way Claude Code names and labels it.
 
     *segments* is the command's path under its commands root, e.g.
-    ``("reports", "weekly")`` for ``commands/reports/weekly.md``; a frontmatter
-    ``name`` replaces the last segment. Frontmatter is optional and the
-    description falls back to the body's first line. Commands carry no
-    ``skill_dir`` because sibling command files are not skill resources.
+    ``("reports", "weekly")`` for ``commands/reports/weekly.md``. With
+    *name_from_frontmatter* (plugin commands), a frontmatter ``name`` replaces
+    the last segment; Claude Code ignores it for ``.claude/commands`` files.
+    Frontmatter is optional and the description falls back to the body's first
+    line. Commands carry no ``skill_dir`` because sibling command files are not
+    skill resources.
+
+    With *confine_to*, the file is read beneath that directory without
+    following any symlink, so a link created after discovery is refused rather
+    than read. Where that read can't run, *expected* (the entry the walk saw)
+    must match the file opened.
 
     :returns: The command, or ``None`` for an unreadable or oversized file.
     """
     try:
-        if command_md.stat().st_size > _MAX_PLUGIN_COMMAND_BYTES:
-            _log.warning("Skipping oversized plugin command %s", command_md)
-            return None
-        text = command_md.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        _log.warning("Skipping unreadable plugin command %s: %s", command_md, exc)
+        confined_reader = None
+        if confine_to is not None:
+            # Lazy import, only for project commands: omnigent.inner imports this module.
+            from omnigent.runner import environment_filesystem
+
+            # Without directory-relative opens (Windows) the confined read can't run, so the
+            # plain read stays; the walk has already skipped linked entries there.
+            if environment_filesystem._BENEATH_SUPPORTED:
+                confined_reader = environment_filesystem.read_regular_file_beneath
+        if confine_to is not None and confined_reader is not None:
+            data = confined_reader(
+                confine_to, command_md.relative_to(confine_to).as_posix(), _MAX_COMMAND_BYTES
+            )
+            if data is None:
+                _log.warning("Skipping unreadable or linked command %s", command_md)
+                return None
+            if len(data) > _MAX_COMMAND_BYTES:
+                _log.warning("Skipping oversized command %s", command_md)
+                return None
+            # Universal newlines, as the read_text below applies, so CRLF
+            # frontmatter still parses.
+            text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        else:
+            with open(command_md, "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if expected is not None and (opened.st_dev, opened.st_ino) != (
+                    expected.st_dev,
+                    expected.st_ino,
+                ):
+                    # A file saved by rename after the walk is still fine when the path
+                    # now names, without a link, the very file that was opened.
+                    current = os.lstat(command_md)
+                    if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino) != (
+                        opened.st_dev,
+                        opened.st_ino,
+                    ):
+                        _log.warning("Skipping command %s: it changed after discovery", command_md)
+                        return None
+                if opened.st_size > _MAX_COMMAND_BYTES:
+                    _log.warning("Skipping oversized command %s", command_md)
+                    return None
+                data = handle.read(_MAX_COMMAND_BYTES + 1)
+            text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except (ImportError, OSError, UnicodeDecodeError, ValueError) as exc:
+        _log.warning("Skipping unreadable command %s: %s", command_md, exc)
         return None
     *parents, name = segments
     description = ""
@@ -503,7 +741,7 @@ def _parse_plugin_command(command_md: Path, segments: tuple[str, ...]) -> SkillS
                 frontmatter = None
         if isinstance(frontmatter, dict):
             raw_name = frontmatter.get("name")
-            if isinstance(raw_name, str) and raw_name.strip():
+            if name_from_frontmatter and isinstance(raw_name, str) and raw_name.strip():
                 name = raw_name.strip()
             raw = frontmatter.get("description")
             if isinstance(raw, str):
@@ -511,7 +749,7 @@ def _parse_plugin_command(command_md: Path, segments: tuple[str, ...]) -> SkillS
             user_invocable = not _falsey_flag(frontmatter.get("user-invocable", True))
     return SkillSpec(
         name=":".join((*parents, name)),
-        description=description or _plugin_command_summary(body),
+        description=description or _command_summary(body),
         content=body.strip(),
         skill_dir=None,
         user_invocable=user_invocable,
@@ -574,7 +812,7 @@ def _discover_plugin_commands(
         return entry.name[:-3] if entry.name.endswith(".md") else entry.name
 
     def _add(command_md: Path, segments: tuple[str, ...]) -> None:
-        spec = _parse_plugin_command(command_md, segments)
+        spec = _parse_command(command_md, segments, name_from_frontmatter=True)
         if spec is not None:
             out.append(spec)
 
@@ -582,7 +820,7 @@ def _discover_plugin_commands(
         # *prefix* names the children; *own* names the directory itself when it holds a skill.md.
         nonlocal scanned, bounded
         scanned += 1
-        if len(prefix) >= _MAX_PLUGIN_COMMAND_DEPTH or scanned > _MAX_PLUGIN_COMMAND_DIRS:
+        if len(prefix) >= _MAX_COMMAND_DEPTH or scanned > _MAX_COMMAND_DIRS:
             if not bounded:
                 _log.warning(
                     "Plugin %r: commands beyond the walk's bounds skipped: %s", key, directory
@@ -628,6 +866,464 @@ def _discover_plugin_commands(
             _add(source, (_stem(source),))
         else:
             _log.warning("Plugin %r: declared command path %s is missing or not .md", key, source)
+    return out
+
+
+def _claude_command_roots(
+    ctx: SkillSourceContext,
+) -> list[tuple[Path, Path | None, Path | None]]:
+    """
+    The ``commands`` directories Claude Code reads, in its load order.
+
+    The user tier comes first, then the workspace and its ancestors up to the
+    repository root, stopping short of the home directory as Claude Code does.
+    Claude Code walks ``.claude/skills`` differently, so the two walks differ too.
+
+    :returns: ``(commands_dir, project, containment)`` triples, where *project*
+        is the directory holding a project tier's ``.claude`` and *containment*
+        the repository root its links and reads stay within (the tier's own
+        directory outside a repository); both ``None`` for the user tier.
+    """
+    roots: list[tuple[Path, Path | None, Path | None]] = [
+        (_claude_user_dir(ctx) / "commands", None, None)
+    ]
+    if not ctx.roots:
+        return roots
+    project = repo_scope_dirs(ctx.roots[0], home=ctx.home, outside_repo="ancestors")
+    repo_root = project[-1] if project and (project[-1] / ".git").exists() else None
+    return roots + [
+        (directory / ".claude" / "commands", directory, repo_root or directory)
+        for directory in project
+    ]
+
+
+# Each linked project-tier entry is logged once per process; catalog scans repeat every minute.
+_logged_skipped_links: set[str] = set()
+_MAX_LOGGED_SKIPPED_LINKS = 1000
+
+
+def _warn_once(key: str, message: str, *args: object) -> None:
+    """Log *message* once per *key*.
+
+    Not through ``ctx.warnings``, which would shorten the catalog cache.
+    """
+    if key in _logged_skipped_links or len(_logged_skipped_links) >= _MAX_LOGGED_SKIPPED_LINKS:
+        return
+    _logged_skipped_links.add(key)
+    _log.warning(message, *args)
+
+
+def _log_skipped_link(path: Path) -> None:
+    """Log a linked project-tier command or folder the walk skips, once per path."""
+    try:
+        if not stat.S_ISLNK(os.lstat(path).st_mode):
+            return
+    except OSError:  # An unsearchable parent: the walk skips it with a warning of its own.
+        return
+    _warn_once(str(path), "Skipping linked project command path %s", path)
+
+
+# Backends that confine no files: a session under one reads whatever the user can.
+_FILE_UNCONFINED_SANDBOXES = frozenset({"none", "windows_jobobject"})
+
+
+@dataclass(frozen=True)
+class _SandboxView:
+    """The real paths one resolved sandbox policy lets the session write into and read."""
+
+    writable: tuple[Path, ...]
+    readable: tuple[Path, ...]
+    readable_files: tuple[Path, ...]
+    masks: tuple[Path, ...]
+    allow_hidden: frozenset[str]
+    recursive: bool
+
+    def writes(self, directory: Path) -> bool:
+        return any(directory.is_relative_to(root) for root in self.writable)
+
+    def shows(self, path: Path) -> bool:
+        """Whether the sandbox shows *path*, as the backends' dotfile and ``mask_paths`` masks do.
+
+        Hidden names are checked against every readable root holding *path*, a grant
+        nested in cwd included, which can only refuse more than the backend masks.
+        """
+        if any(path.is_relative_to(mask) for mask in self.masks):
+            return False
+        holders = [root for root in self.readable if path.is_relative_to(root)]
+        if not holders:
+            return path in self.readable_files
+        for holder in holders:
+            parts = path.relative_to(holder).parts
+            if any(self._masked_name(part) for part in (parts if self.recursive else parts[:1])):
+                return False
+        return True
+
+    def _masked_name(self, name: str) -> bool:
+        return (
+            name.startswith(".") and "*" not in self.allow_hidden and name not in self.allow_hidden
+        )
+
+
+# Fail closed: every directory counts as writable and nothing as shown.
+_UNKNOWN_SANDBOX_VIEW = _SandboxView((Path(os.sep),), (), (), (), frozenset(), True)
+
+
+class _SandboxLinkPolicy:
+    """Decides which project-tier links a filesystem sandbox lets the session read.
+
+    A link in a directory the session can write is followed only to a path the
+    sandbox shows, and everything read beneath such a link is held to the same
+    rule. The policy is the backend's own resolution, for both the workspace and
+    the spec's declared ``cwd``: a link is followed only if both resolutions show
+    its target. A policy that cannot be resolved refuses every project link.
+    Nothing is resolved until a link is met.
+    """
+
+    def __init__(self, os_env: OSEnvSpec, workspace: Path, home: Path) -> None:
+        self._os_env = os_env
+        self._workspace = Path(os.path.realpath(workspace))
+        self._home = home
+
+    @cached_property
+    def _views(self) -> tuple[_SandboxView, ...]:
+        try:
+            # Lazy, like the confined reader: omnigent.inner imports this module.
+            from omnigent.inner import sandbox as sandboxing
+
+            sandbox = self._os_env.sandbox or sandboxing._default_sandbox_for_platform()
+            if sandbox.type in _FILE_UNCONFINED_SANDBOXES:
+                return ()
+            cwds = {self._workspace}
+            if self._os_env.cwd:
+                declared = self._workspace / os.path.expanduser(self._os_env.cwd)
+                cwds.add(Path(os.path.realpath(declared)))
+            return tuple(
+                self._view(sandboxing.resolve_sandbox(self._os_env, cwd), cwd, sandbox.type)
+                for cwd in sorted(cwds)
+            )
+        except (ImportError, NotImplementedError, OSError, ValueError) as exc:
+            _warn_once(
+                f"sandbox:{exc}",
+                "Skipping linked project commands: the session's sandbox policy "
+                "could not be resolved: %s",
+                exc,
+            )
+            return (_UNKNOWN_SANDBOX_VIEW,)
+
+    def _view(self, policy: SandboxPolicy, cwd: Path, backend_type: str) -> _SandboxView:
+        def real(paths: Iterable[Path] | None) -> tuple[Path, ...]:
+            return tuple(Path(os.path.realpath(path)) for path in paths or ())
+
+        masks = real(policy.mask_paths)
+        if backend_type == "darwin_seatbelt":
+            # Seatbelt denies ~/Library unless a grant names it; refusing it always is stricter.
+            masks += real([self._home / "Library"])
+        return _SandboxView(
+            writable=(self._workspace, cwd, *real(policy.write_roots)),
+            readable=(cwd, *real(policy.write_roots), *real(policy.read_roots)),
+            readable_files=real(policy.write_files),
+            masks=masks,
+            allow_hidden=frozenset(policy.cwd_allow_hidden or ()),
+            recursive=policy.cwd_hidden_scan_recursive,
+        )
+
+    def session_writable(self, directory: Path) -> bool:
+        """Whether the session could have created a link in *directory*."""
+        if not self._views:
+            return False
+        real = Path(os.path.realpath(directory))
+        return any(view.writes(real) for view in self._views)
+
+    def shows(self, path: Path) -> bool:
+        return all(view.shows(path) for view in self._views)
+
+
+@dataclass(frozen=True)
+class _ProjectLinks:
+    """How one project tier follows links.
+
+    :param containment: The resolved repository root every followed link and read stays within.
+    :param policy: The session's sandbox policy, or ``None`` outside a session.
+    :param commands_root: The tier's own real ``commands`` tree when it was not
+        reached through a link the session can write. Its ``.md`` files load as commands
+        anyway, so an alias to one exposes nothing new.
+    """
+
+    containment: Path
+    policy: _SandboxLinkPolicy | None
+    commands_root: Path | None
+
+    def follow(self, link: Path, *, directory: bool, sandboxed: bool) -> tuple[Path | None, bool]:
+        """The real path *link* may be followed to (or ``None``), and whether the policy
+        applies beneath it.
+
+        In a sandboxed walk, every link counts as writable by the session.
+        """
+        target = _in_repo_link_target(link, self.containment, directory=directory)
+        if target is None or self.policy is None:
+            return target, False
+        session_writable = sandboxed or self.policy.session_writable(link.parent)
+        if not session_writable or self._already_listed(target, directory=directory):
+            return target, False
+        return (target, True) if self.policy.shows(target) else (None, False)
+
+    def _already_listed(self, target: Path, *, directory: bool) -> bool:
+        return (
+            self.commands_root is not None
+            and target.is_relative_to(self.commands_root)
+            and (directory or target.name.endswith(".md"))
+        )
+
+
+def _in_repo_link_target(link: Path, containment: Path, *, directory: bool) -> Path | None:
+    """The real path a project-tier link points at, if the walk may follow it, else ``None``.
+
+    A link is followed only to a path inside *containment* (the resolved repository
+    root) and outside its ``.git``: a directory when *directory*, else a non-hidden
+    ``.md`` or ``.markdown`` file (any case). The path returned has no links left in
+    it; files beneath it are read without following links.
+    """
+    target = Path(os.path.realpath(link))
+    if target == containment or not target.is_relative_to(containment):
+        return None
+    if target.relative_to(containment).parts[0] == ".git":
+        return None
+    if directory:
+        return target if target.is_dir() else None
+    # Case-insensitive, and .markdown too, as a regular in-repo file would be read.
+    if target.suffix.lower() not in (".md", ".markdown"):
+        return None
+    if target.name.startswith(".") or not target.is_file():
+        return None
+    return target
+
+
+def _discover_claude_commands(
+    commands_dir: Path,
+    seen_files: set[tuple[int, int]],
+    project: Path | None = None,
+    containment: Path | None = None,
+    policy: _SandboxLinkPolicy | None = None,
+) -> list[SkillSpec]:
+    """
+    Read one ``.claude/commands`` root the way Claude Code's loader names it.
+
+    Each ``*.md`` file is the command named by its path joined with ``:``
+    (``ops/deploy.md`` is ``ops:deploy``). A directory holding a ``skill.md`` is
+    the one command named by that directory, though its subdirectories still
+    load. A file already in *seen_files* (device, inode) is skipped so a file
+    reached twice loads once.
+
+    The user tier follows symlinks, as Claude Code does. A project tier
+    (*project* set) follows a link (a command file, a folder, or the tier's
+    ``.claude`` or ``commands``) only to a path in the same repository
+    (*containment*) outside ``.git``, and a linked file only to a non-hidden
+    ``.md``. Under a filesystem sandbox (*policy* set), a link in a directory
+    the session can write is followed only to a path the sandbox shows, and
+    everything read beneath such a link is held to the same rule. Other links
+    are skipped. Files are read beneath the repository root without following
+    links.
+    """
+    links: _ProjectLinks | None = None
+    start = commands_dir
+    sandboxed = False
+    if project is not None:
+        try:
+            # Resolved once per tier; every link and read below is checked against it.
+            root = Path(os.path.realpath(containment or project))
+        except OSError:
+            return []
+        claude_dir = project / ".claude"
+        # The directories holding the tier's linked .claude or commands.
+        link_parents = [
+            parent
+            for link, parent in ((claude_dir, project), (commands_dir, claude_dir))
+            if os.path.islink(link)
+        ]
+        if link_parents:
+            target = _in_repo_link_target(commands_dir, root, directory=True)
+            if (
+                target is not None
+                and policy is not None
+                and any(map(policy.session_writable, link_parents))
+            ):
+                sandboxed = True
+                target = target if policy.shows(target) else None
+            if target is None:
+                _log_skipped_link(claude_dir if os.path.islink(claude_dir) else commands_dir)
+                return []
+            start = target
+        links = _ProjectLinks(root, policy, None if sandboxed else Path(os.path.realpath(start)))
+    if not start.is_dir():
+        return []
+    out: list[SkillSpec] = []
+    visited: set[tuple[int, int]] = set()
+
+    def _report(exc: OSError) -> None:
+        _log.warning("Skipping unreadable commands dir: %s", exc)
+
+    # Real folders to walk, with the command-name segments of where each was
+    # linked in, and whether everything under it must be shown by the sandbox.
+    pending: list[tuple[Path, tuple[str, ...], bool]] = [(start, (), sandboxed)]
+    while pending:
+        walk_root, prefix, walk_screened = pending.pop(0)
+        out.extend(
+            _walk_claude_commands(
+                walk_root,
+                prefix,
+                walk_screened,
+                commands_dir,
+                seen_files,
+                visited,
+                pending,
+                links,
+                _report,
+            )
+        )
+        if len(visited) > _MAX_COMMAND_DIRS:
+            break
+    return out
+
+
+def _walk_claude_commands(
+    walk_root: Path,
+    prefix: tuple[str, ...],
+    sandboxed: bool,
+    commands_dir: Path,
+    seen_files: set[tuple[int, int]],
+    visited: set[tuple[int, int]],
+    pending: list[tuple[Path, tuple[str, ...], bool]],
+    links: _ProjectLinks | None,
+    report: Callable[[OSError], None],
+) -> list[SkillSpec]:
+    """One ``os.walk`` of :func:`_discover_claude_commands`; queues followed folder links.
+
+    In a *sandboxed* walk (one under a link the session can write), a folder or file the
+    session's sandbox hides is skipped.
+    """
+    out: list[SkillSpec] = []
+    bounded = False
+    follow = links is None
+    policy = links.policy if links is not None and sandboxed else None
+    for current, dirnames, filenames in os.walk(walk_root, onerror=report, followlinks=follow):
+        directory = Path(current)
+        relative = (*prefix, *directory.relative_to(walk_root).parts)
+        if policy is not None and not policy.shows(directory):
+            _warn_once(
+                str(directory),
+                "Skipping project commands the session's sandbox hides: %s",
+                directory,
+            )
+            dirnames.clear()
+            continue
+        try:
+            info = directory.stat()
+        except OSError:
+            dirnames.clear()
+            continue
+        if (info.st_dev, info.st_ino) in visited:
+            # A symlink loop, or a second link to a directory already read.
+            dirnames.clear()
+            continue
+        visited.add((info.st_dev, info.st_ino))
+        if len(relative) >= _MAX_COMMAND_DEPTH or len(visited) > _MAX_COMMAND_DIRS:
+            if not bounded:
+                _log.warning("Commands beyond the walk's bounds skipped: %s", directory)
+            bounded = True
+            dirnames.clear()
+            continue
+        if links is not None:
+            # os.walk lists linked subfolders but does not descend into them without
+            # followlinks; an in-repo one is walked from its real path instead.
+            for name in sorted(dirnames):
+                if not os.path.islink(directory / name):
+                    continue
+                target, sandboxed_target = links.follow(
+                    directory / name, directory=True, sandboxed=sandboxed
+                )
+                if target is None:
+                    _log_skipped_link(directory / name)
+                else:
+                    pending.append((target, (*relative, name), sandboxed_target))
+        dirnames.sort()
+        markdown: list[tuple[str, os.stat_result, Path]] = []
+        for name in sorted(filenames):
+            if not name.endswith(".md"):
+                continue
+            read_path = directory / name
+            try:
+                file_info = read_path.stat(follow_symlinks=follow)
+                if stat.S_ISLNK(file_info.st_mode) and links is not None:
+                    linked, _ = links.follow(read_path, directory=False, sandboxed=sandboxed)
+                    if linked is None:
+                        _log_skipped_link(read_path)
+                        continue
+                    read_path = linked
+                    file_info = read_path.stat(follow_symlinks=False)
+                elif policy is not None and not policy.shows(read_path):
+                    _warn_once(
+                        str(read_path),
+                        "Skipping a project command the session's sandbox hides: %s",
+                        read_path,
+                    )
+                    continue
+            except OSError:  # a dangling symlink
+                continue
+            if stat.S_ISREG(file_info.st_mode):
+                markdown.append((name, file_info, read_path))
+        skill_md = next((entry for entry in markdown if entry[0].lower() == "skill.md"), None)
+        if skill_md is not None:
+            # As in Claude Code, a skill.md at the root names the root itself (``/commands``).
+            name, file_info, read_path = skill_md
+            entries = [(file_info, read_path, relative or (commands_dir.name,))]
+        else:
+            entries = [
+                (file_info, read_path, (*relative, name.removesuffix(".md")))
+                for name, file_info, read_path in markdown
+            ]
+        for file_info, read_path, segments in entries:
+            if (file_info.st_dev, file_info.st_ino) in seen_files:
+                continue
+            seen_files.add((file_info.st_dev, file_info.st_ino))
+            spec = _parse_command(
+                read_path,
+                segments,
+                name_from_frontmatter=False,
+                confine_to=links.containment if links is not None else None,
+                # Only project commands are checked against the walk's entry; a personal
+                # command saved by rename mid-scan must not drop for the catalog's cache lifetime.
+                expected=file_info if links is not None else None,
+            )
+            if spec is not None:
+                out.append(spec)
+    return out
+
+
+def _claude_code_commands(ctx: SkillSourceContext) -> list[SkillSpec]:
+    """
+    Claude Code's ``.claude/commands`` entries, personal before project.
+
+    Reading the user tier first lets a personal command win a name collision
+    with a project one, as in Claude Code. Commands obey ``skills_filter`` like
+    host skills: ``"none"`` (which launches Claude without user or project
+    settings) lists none, and a list selects by name.
+    """
+    if ctx.skills_filter == "none":
+        return []
+    filter_names = set(ctx.skills_filter) if isinstance(ctx.skills_filter, list) else None
+    policy = (
+        _SandboxLinkPolicy(ctx.os_env, ctx.roots[0], ctx.home)
+        if ctx.os_env is not None and ctx.roots
+        else None
+    )
+    seen_files: set[tuple[int, int]] = set()
+    out: list[SkillSpec] = []
+    for commands_dir, project, containment in _claude_command_roots(ctx):
+        for spec in _discover_claude_commands(
+            commands_dir, seen_files, project, containment, policy
+        ):
+            if filter_names is None or skill_matches_names(spec, filter_names):
+                out.append(spec)
     return out
 
 
@@ -684,11 +1380,12 @@ def select_claude_portable_skills(
 
 def claude_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
     """
-    Claude host skills plus enabled plugins.
+    Claude host skills and commands plus enabled plugins.
 
     Native Claude loads its own tiers before the bridged ``.agents`` skills,
-    so an existing Claude command wins a collision. SDK discovery retains
-    the generic host walk.
+    so a native skill wins a collision with a bridged one. Its ``.claude/commands``
+    entries come after the skills, which win a same-named command as they do
+    in Claude Code. SDK discovery retains the generic host walk.
     """
     if ctx.is_native:
         # Claude still loads every native skill when a named subset is requested.
@@ -696,12 +1393,16 @@ def claude_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
             replace(ctx, skills_filter="all") if isinstance(ctx.skills_filter, list) else ctx
         )
         native = _claude_code_skills(native_ctx)
-        standalone = [
-            skill
-            for skill in native
-            if not isinstance(ctx.skills_filter, list)
-            or skill_matches_names(skill, ctx.skills_filter)
-        ] + select_claude_portable_skills(_claude_code_skills(ctx, ".agents"), native)
+        standalone = (
+            [
+                skill
+                for skill in native
+                if not isinstance(ctx.skills_filter, list)
+                or skill_matches_names(skill, ctx.skills_filter)
+            ]
+            + select_claude_portable_skills(_claude_code_skills(ctx, ".agents"), native)
+            + _claude_code_commands(ctx)
+        )
     else:
         standalone = _generic_host_skills(ctx)
     return standalone + _claude_plugin_skills(ctx)
@@ -714,10 +1415,18 @@ def codex_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
     Reuses the Codex executor's own helpers — ``codex_skill_sources`` (the
     shared source-list builder) and ``select_codex_skill_dirs`` (the shared
     selector) — so the menu draws from the same roots and selection the
-    executor symlinks into ``$CODEX_HOME/skills/``. The menu is the subset of
-    that selection whose ``SKILL.md`` parses: the executor links by existence,
-    so a present-but-unparseable skill is linked but not shown (correct — Codex
-    won't register a malformed skill as a command either).
+    executor symlinks into ``$CODEX_HOME/skills/``, plus the native repo-scope
+    ``.agents/skills`` dirs Codex reads from its workspace cwd (first root).
+    The menu is the subset of that selection whose ``SKILL.md`` parses: the
+    executor links by existence, so a present-but-unparseable skill is linked
+    but not shown (correct — Codex won't register a malformed skill as a
+    command either).
+
+    Native skills come first and ignore ``skills_filter``: Codex loads repo
+    skills whatever the filter and ranks them above the linked user skills.
+    Codex lists every same-named copy, and a plain ``$name`` that matches more
+    than one injects none of them. Codex has no precedence within the repo
+    scope, so the nearest directory wins here.
 
     A native ``codex-native`` session honors ``$CODEX_HOME``: its launch seeds
     the per-bridge home from the ``$CODEX_HOME``-resolved host home, so the menu
@@ -742,17 +1451,24 @@ def codex_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
     from omnigent.spec.codex_plugin_skills import discover_codex_plugin_skills
 
     host_override = ctx.codex_home if ctx.is_native else None
-    sources = codex_skill_sources(ctx.bundle_dir, ctx.home, codex_home=host_override)
+    cwd = ctx.roots[0] if ctx.roots else None
+    sources = codex_skill_sources(
+        ctx.bundle_dir, ctx.home, codex_home=host_override, workspace=cwd
+    )
+    selected = select_codex_skill_dirs("all", sources.native)
+    for name, skill_dir in select_codex_skill_dirs(ctx.skills_filter, sources.linked).items():
+        selected.setdefault(name, skill_dir)
     out: list[SkillSpec] = []
-    for name, skill_dir in select_codex_skill_dirs(ctx.skills_filter, sources).items():
+    for name, skill_dir in selected.items():
         try:
             spec = _parse_skill(skill_dir / "SKILL.md")
         except (OmnigentError, OSError):  # best-effort discovery
             continue
         out.append(replace(spec, name=name))
     codex_home = host_override if host_override is not None else ctx.home / ".codex"
-    cwd = ctx.roots[0] if ctx.roots else None
-    out.extend(discover_codex_plugin_skills(codex_home, ctx.skills_filter, cwd=cwd))
+    out.extend(
+        discover_codex_plugin_skills(codex_home, ctx.skills_filter, cwd=cwd, warnings=ctx.warnings)
+    )
     return out
 
 
@@ -803,12 +1519,12 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
     """
     agy's skill directories with their namespace, in discovery order.
 
-    The five sources agy's own ``/skills`` panel lists (live-verified, agy
-    1.1.9 — the panel prints these paths verbatim)::
+    The supported skill sources, in Omnigent's first-match order::
 
         <workspace>/.agents/skills/<skill>/SKILL.md          "Workspace"
         ~/.gemini/antigravity-cli/skills/<skill>/SKILL.md    "Global"
         ~/.gemini/skills/<skill>/SKILL.md                    "Shared"
+        ~/.gemini/config/skills/<skill>/SKILL.md             global config
         ~/.gemini/config/plugins/<plugin>/skills/<skill>/…   imported plugins
         ~/.gemini/antigravity-cli/builtin/skills/<skill>/…   shipped builtins
 
@@ -826,7 +1542,7 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
 
     :param ctx: Session discovery context. ``home`` is the real user home, which
         is truthful for every source above even though agy runs under a
-        bridge-owned ``--gemini_dir``: the plugin, Global and Shared trees are
+        bridge-owned ``--gemini_dir``: the plugin and home skill trees are
         linked back to the real home by ``_seed_isolated_agy_plugins`` /
         ``_seed_isolated_agy_skills``; the workspace tree is not under the Gemini
         dir at all; and agy recreates its builtins in whatever Gemini dir it is
@@ -845,6 +1561,7 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
     for bare in (
         gemini / "antigravity-cli" / "skills",
         gemini / "skills",
+        gemini / "config" / "skills",
     ):
         if bare.is_dir():
             dirs.append((bare, None))
@@ -869,7 +1586,7 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
 
 def antigravity_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
     """
-    agy's own skills: enabled ``~/.gemini`` plugins plus shipped builtins.
+    agy's workspace, home, plugin and builtin skills.
 
     agy owns a host-skill mechanism (a ``/skills`` TUI listing backed by
     :func:`_agy_skill_dirs`), and unlike Pi's that mechanism is enumerable — so
@@ -917,31 +1634,26 @@ def antigravity_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
 
 
 def pi_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
+    """Discover enabled Pi host skills using Pi's own offline resource loader.
+
+    Pi loads bundled skills via ``--skill`` (already carried by ``spec.skills``)
+    and auto-discovers global, workspace, configured-path, and installed-package
+    skills at runtime when ``skills_filter == "all"``. For ``"none"`` and
+    named-list filters, the Pi executor passes ``--no-skills`` so host
+    auto-discovery is suppressed; this provider matches that boundary by
+    returning ``[]`` for those filters.
+
+    Returned entries are named ``skill:<pi_name>`` so selecting a skill in the
+    composer emits ``/skill:<pi_name>`` matching Pi's invocation syntax and
+    preserving Pi's frontmatter naming and precedence rules.
+
+    :param ctx: Session discovery context.
+    :returns: Enabled Pi host skills in Pi precedence order, or ``[]`` (with a
+        warning appended to ``ctx.warnings`` when discovery is unavailable).
     """
-    Pi exposes no *extra* discoverable skills to the menu.
+    from omnigent.spec.pi_skill_sources import discover_pi_host_skills
 
-    Pi has its **own** host-skill mechanism: it loads bundle skills via
-    ``--skill`` (already carried by ``spec.skills``, which the runner
-    unions in separately) and runs its own auto-discovery at runtime,
-    sourcing from Pi's internal extension layout. omnigent can't enumerate
-    that layout to name/resolve those skills for the menu, so listing any
-    would risk surfacing a command Pi can't invoke. Hence the explicit
-    no-op (under-report when unsure).
-
-    This is why Pi gets a dedicated provider rather than the generic
-    ``~/.claude/skills`` fallback: the fallback's skills are resolvable by
-    omnigent on harnesses that have *no* host-skill mechanism of their own
-    (the unregistered SDK/CLI harnesses — antigravity, qwen — which route a
-    typed skill through omnigent's own resolve+inject), but Pi's competing,
-    unenumerable mechanism makes that fallback unsafe. The distinction is
-    "does the harness own an unenumerable host-skill mechanism", not the
-    vendor.
-
-    :param ctx: Session discovery context (unused).
-    :returns: Always an empty list.
-    """
-    del ctx
-    return []
+    return discover_pi_host_skills(ctx)
 
 
 def devin_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
@@ -1011,17 +1723,16 @@ def devin_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
 # _generic_host_skills in resolve_harness_skills — the ~/.claude/skills walk,
 # whose skills omnigent resolves+injects regardless of vendor.
 #
-# The dividing line is whether the harness owns a host-skill mechanism, and if
-# so whether omnigent can enumerate it:
+# The dividing line is whether the harness owns a host-skill mechanism:
 #
-#   no mechanism            -> generic walk (omnigent injects the skill text)
-#   mechanism, enumerable   -> dedicated provider listing what the agent has
-#                              (claude, codex, cursor, antigravity/agy)
-#   mechanism, unenumerable -> explicit no-op (pi) — listing anything would
-#                              risk surfacing a command the harness can't run
+#   no mechanism -> generic walk (omnigent injects the skill text)
+#   mechanism    -> dedicated provider listing what the agent actually loads
+#                   (claude, codex, cursor, devin, pi, antigravity/agy)
 #
 # agy moved from the first row to the second when it gained plugin + builtin
 # skills; it is enumerable (see antigravity_host_skills), so it lists its own.
+# pi uses the installed Pi package's offline resource resolver so discovery
+# matches Pi's own settings, packages, frontmatter naming, and precedence.
 _SKILL_SOURCES: dict[str | None, SkillSource] = {
     "claude": claude_host_skills,
     "codex": codex_host_skills,

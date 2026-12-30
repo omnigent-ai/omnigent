@@ -43,7 +43,7 @@ _STOPPED_SERVER_AND_DAEMON = _StoppedLocalProcesses(server=True, daemon=True)
 
 
 def _uv_registry_info() -> _InstalledWheelInfo:
-    """A registry uv-tool install → ``uv tool upgrade omnigent`` (runnable)."""
+    """A registry uv-tool install has a runnable, copy-mode upgrade command."""
     return _InstalledWheelInfo(
         install_time_epoch=0.0,
         installer="uv",
@@ -56,7 +56,7 @@ def _uv_registry_info() -> _InstalledWheelInfo:
 
 
 def _git_install_info() -> _InstalledWheelInfo:
-    """A git/VCS uv-tool install → ``uv tool install --reinstall git+…``."""
+    """A git/VCS uv-tool install → ``uv tool install --reinstall --link-mode copy git+…``."""
     return _InstalledWheelInfo(
         install_time_epoch=0.0,
         installer="uv",
@@ -173,7 +173,7 @@ def test_upgrade_runs_installer_and_drains_first(
     # Drain happened before the stop, before the install ran; the restart came last.
     assert events == ["drained", "stop(force=False)", "install", "restart"]
     assert restarted == [_STOPPED_SERVER_AND_DAEMON]
-    assert ran == ["uv tool upgrade omnigent"]
+    assert ran == ["uv tool upgrade --reinstall --link-mode copy omnigent"]
     assert "Upgraded to v0.2.0" in result.output
     assert "Re-run your command" not in result.output
 
@@ -341,27 +341,30 @@ def _patch_restart_subprocess(monkeypatch: pytest.MonkeyPatch, run: object) -> N
     )
 
 
+_RESTART_START = ["start", "--server", "", "--no-open", "--non-interactive"]
+_RESTART_PAIR = ["server", "--background", "--two-process"]
+
+
 @pytest.mark.parametrize(
-    ("stopped", "expected_args"),
+    ("stopped", "expected_commands"),
     [
+        (_StoppedLocalProcesses(server=True, daemon=True), [_RESTART_START]),
+        (_StoppedLocalProcesses(server=False, daemon=True), [_RESTART_START]),
+        (_StoppedLocalProcesses(server=True, daemon=False), [["server", "--background"]]),
+        (_StoppedLocalProcesses(server=True, daemon=False, two_process=True), [_RESTART_PAIR]),
         (
-            _StoppedLocalProcesses(server=True, daemon=True),
-            ["start", "--server", "", "--no-open", "--non-interactive"],
+            _StoppedLocalProcesses(server=True, daemon=True, two_process=True),
+            [_RESTART_PAIR, _RESTART_START],
         ),
-        (
-            _StoppedLocalProcesses(server=False, daemon=True),
-            ["start", "--server", "", "--no-open", "--non-interactive"],
-        ),
-        (_StoppedLocalProcesses(server=True, daemon=False), ["server", "--background"]),
     ],
 )
 def test_restart_after_upgrade_relaunches_what_stopped_in_a_fresh_interpreter(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     stopped: _StoppedLocalProcesses,
-    expected_args: list[str],
+    expected_commands: list[list[str]],
 ) -> None:
-    """A hosting daemon comes back via ``start``; a bare server via ``server --background``."""
+    """A hosting daemon comes back via ``start``, after its two-process pair when it had one."""
     calls: list[tuple[list[str], dict[str, str]]] = []
 
     def _run(
@@ -375,7 +378,7 @@ def test_restart_after_upgrade_relaunches_what_stopped_in_a_fresh_interpreter(
     _restart_local_processes_after_upgrade(stopped)
 
     assert [argv for argv, _env in calls] == [
-        [sys.executable, "-P", "-m", "omnigent.cli", *expected_args]
+        [sys.executable, "-P", "-m", "omnigent.cli", *args] for args in expected_commands
     ]
     # The relaunched CLI must not print a release notice about the version it just left.
     assert calls[0][1]["OMNIGENT_NO_UPDATE_CHECK"] == "1"
@@ -384,21 +387,30 @@ def test_restart_after_upgrade_relaunches_what_stopped_in_a_fresh_interpreter(
 
 
 @pytest.mark.parametrize(
-    ("base_path", "ambient", "expected"),
+    ("field", "env_var"),
+    [("base_path", "OMNIGENT_WEB_BASE_PATH"), ("frame_ancestors", "OMNIGENT_FRAME_ANCESTORS")],
+)
+@pytest.mark.parametrize(
+    ("setting", "ambient", "expected"),
     [
         ("/proxy/6767", None, "/proxy/6767"),
         ("/proxy/6767", "/explicit", "/explicit"),
         ("", None, None),
     ],
 )
-def test_restart_after_upgrade_forwards_the_stopped_servers_base_path(
-    monkeypatch: pytest.MonkeyPatch, base_path: str, ambient: str | None, expected: str | None
+def test_restart_after_upgrade_forwards_the_stopped_servers_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    env_var: str,
+    setting: str,
+    ambient: str | None,
+    expected: str | None,
 ) -> None:
-    """The stop clears the base-path sidecar, so the relaunch gets it via the environment."""
+    """The stop clears the settings sidecars, so the relaunch gets them via the environment."""
     if ambient is None:
-        monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH", raising=False)
+        monkeypatch.delenv(env_var, raising=False)
     else:
-        monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", ambient)
+        monkeypatch.setenv(env_var, ambient)
     envs: list[dict[str, str]] = []
 
     def _run(
@@ -410,10 +422,10 @@ def test_restart_after_upgrade_forwards_the_stopped_servers_base_path(
     _patch_restart_subprocess(monkeypatch, _run)
 
     _restart_local_processes_after_upgrade(
-        _StoppedLocalProcesses(server=True, daemon=False, base_path=base_path)
+        _StoppedLocalProcesses(server=True, daemon=False, **{field: setting})
     )
 
-    assert envs[0].get("OMNIGENT_WEB_BASE_PATH") == expected
+    assert envs[0].get(env_var) == expected
 
 
 def test_restart_after_upgrade_is_a_no_op_when_nothing_was_running(
@@ -439,6 +451,12 @@ def test_restart_after_upgrade_is_a_no_op_when_nothing_was_running(
             "Could not restart the background server (exit status 1). "
             "Start it again with `{cli} server --background`.",
         ),
+        (
+            _StoppedLocalProcesses(server=True, daemon=True, two_process=True),
+            "Could not restart the host daemon and background server (exit status 1). "
+            "Start it again with `{cli} server --background --two-process && "
+            '{cli} start --server ""`.',
+        ),
     ],
 )
 def test_restart_after_upgrade_failure_hints_the_matching_command(
@@ -447,12 +465,19 @@ def test_restart_after_upgrade_failure_hints_the_matching_command(
     stopped: _StoppedLocalProcesses,
     message: str,
 ) -> None:
-    """A restart that fails leaves the manual command for what was stopped."""
-    _patch_restart_subprocess(monkeypatch, lambda *_a, **_k: _completed(1))
+    """A failed relaunch stops there and leaves the manual command for what was stopped."""
+    calls: list[list[str]] = []
+
+    def _fail(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(argv)
+        return _completed(1)
+
+    _patch_restart_subprocess(monkeypatch, _fail)
 
     _restart_local_processes_after_upgrade(stopped)
 
     assert message.format(cli=cli_invocation()) in capsys.readouterr().err
+    assert len(calls) == 1
 
 
 def test_restart_after_upgrade_reports_an_unlaunchable_command(
@@ -507,20 +532,35 @@ def test_stop_counts_only_a_terminated_daemon(
     )
 
 
-def test_stop_captures_the_servers_base_path_before_clearing_it(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("server_stopped", [True, False])
+def test_stop_captures_the_servers_settings_and_pair_mode_before_clearing_them(
+    monkeypatch: pytest.MonkeyPatch, server_stopped: bool
 ) -> None:
     _stop_path(monkeypatch, outcome=_STOP_TERMINATED)
-    sidecar = {"base_path": "/proxy/6767"}
-    monkeypatch.setattr("omnigent.cli._read_local_server_base_path", lambda: sidecar["base_path"])
+    monkeypatch.setattr(
+        "omnigent.cli.local_server_status",
+        lambda: LocalServerInfo(running=False, pid=None, port=None, url=None),
+    )
+    state = {"base_path": "/proxy/6767", "frame_ancestors": "https://ide.example", "pair": True}
+    monkeypatch.setattr("omnigent.cli._read_local_server_base_path", lambda: state["base_path"])
+    monkeypatch.setattr(
+        "omnigent.cli._read_local_server_frame_ancestors", lambda: state["frame_ancestors"]
+    )
+    monkeypatch.setattr(
+        "omnigent.planes.supervisor.local_pair_is_running", lambda _root: state["pair"]
+    )
 
-    def _stop_and_clear_sidecar() -> bool:
-        sidecar["base_path"] = ""
-        return True
+    def _stop_and_clear() -> bool:
+        state.update(base_path="", frame_ancestors="", pair=False)
+        return server_stopped
 
-    monkeypatch.setattr("omnigent.cli.stop_local_omnigent_server", _stop_and_clear_sidecar)
+    monkeypatch.setattr("omnigent.cli.stop_local_omnigent_server", _stop_and_clear)
 
-    assert _stop_local_server_and_daemon(force=False).base_path == "/proxy/6767"
+    stopped = _stop_local_server_and_daemon(force=False)
+
+    assert (stopped.base_path, stopped.frame_ancestors) == ("/proxy/6767", "https://ide.example")
+    # Only a pair the stop took down is relaunched in pair mode.
+    assert stopped.two_process is server_stopped
 
 
 def test_stop_reports_a_server_that_will_not_exit(
@@ -776,7 +816,7 @@ def test_upgrade_pre_passes_prerelease_flag_to_installer(
     result = CliRunner().invoke(cli, ["upgrade", "--pre"])
 
     assert result.exit_code == 0, result.output
-    assert ran == ["uv tool upgrade omnigent --prerelease allow"]
+    assert ran == ["uv tool upgrade --reinstall --link-mode copy omnigent --prerelease allow"]
 
 
 # ── ``omni update`` alias ────────────────────────────────────────────
@@ -956,7 +996,8 @@ def test_upgrade_git_install_repulls_and_verifies_commit(
 
     assert result.exit_code == 0, result.output
     assert ran == [
-        f"uv tool install --reinstall{_UV_PY} git+https://github.com/omnigent-ai/omnigent.git"
+        f"uv tool install --reinstall --link-mode copy{_UV_PY} "
+        "git+https://github.com/omnigent-ai/omnigent.git"
     ]
     assert "Updated to git bbbbbbbbb" in result.output
     assert restarted == [_StoppedLocalProcesses(server=True, daemon=False)]
@@ -1056,7 +1097,7 @@ def test_nightly_suggestion_shapes_per_installer() -> None:
     # install before the replacement is built, and nightlies build from source,
     # so a failed build would leave nothing behind.
     assert (uv.command, uv.runnable) == (
-        f"uv tool install --reinstall{_UV_PY} {spec}",
+        f"uv tool install --reinstall --link-mode copy{_UV_PY} {spec}",
         True,
     )
     pipx = _build_nightly_upgrade_suggestion(info_for("pipx"), version)
@@ -1111,7 +1152,7 @@ def test_upgrade_nightly_installs_pinned_tag(
 
     assert result.exit_code == 0, result.output
     assert ran == [
-        f"uv tool install --reinstall{_UV_PY} "
+        f"uv tool install --reinstall --link-mode copy{_UV_PY} "
         "git+https://github.com/omnigent-ai/omnigent@v0.2.0.dev20260804"
     ]
     assert "Upgraded to nightly v0.2.0.dev20260804" in result.output
@@ -1168,7 +1209,7 @@ def test_nightly_suggestion_preserves_and_unions_extras() -> None:
 
     assert suggestion.runnable
     assert suggestion.command == (
-        f"uv tool install --reinstall{_UV_PY} "
+        f"uv tool install --reinstall --link-mode copy{_UV_PY} "
         "git+https://github.com/omnigent-ai/omnigent@v0.9.0.dev20260804#egg=omnigent[all,server]"
     )
 
@@ -1220,7 +1261,7 @@ def test_upgrade_nightly_dry_run_prints_without_running(
 
     assert result.exit_code == 0, result.output
     assert (
-        f"Would run: uv tool install --reinstall{_UV_PY} "
+        f"Would run: uv tool install --reinstall --link-mode copy{_UV_PY} "
         "git+https://github.com/omnigent-ai/omnigent@v0.2.0.dev20260804" in result.output
     )
 
@@ -1259,7 +1300,7 @@ def test_nightly_uv_never_uses_destructive_force() -> None:
             )
             command = _build_nightly_upgrade_suggestion(info, version).command
             assert "--force" not in command, command
-            assert command.startswith(f"uv tool install --reinstall{_UV_PY} ")
+            assert command.startswith(f"uv tool install --reinstall --link-mode copy{_UV_PY} ")
             # Always the nightly tag, never the fork's recorded URL.
             assert f"git+https://github.com/omnigent-ai/omnigent@v{version}" in command
 

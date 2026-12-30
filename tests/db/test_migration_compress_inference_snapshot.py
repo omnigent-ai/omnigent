@@ -13,10 +13,10 @@ from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
-from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
 from omnigent.db.compression import decode, encode
 from omnigent.db.utils import _build_alembic_config, get_or_create_engine
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.migrations import migration_connection
 
 _TABLE = "omnigent_conversation_metadata"
 _PREVIOUS = "kk1a2b3c4d5e"
@@ -26,12 +26,9 @@ _MIGRATION = "omnigent.db.migrations.versions.ll1a2b3c4d5e_compress_inference_sn
 
 def _migrate(engine: sa.Engine, revision: str, *, downgrade: bool = False) -> None:
     config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    with engine.connect() as connection:
-        if engine.dialect.name == "cockroachdb":
-            _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
+    with migration_connection(engine) as connection:
         config.attributes["connection"] = connection
         (command.downgrade if downgrade else command.upgrade)(config, revision)
-        connection.commit()
 
 
 def _rows(engine: sa.Engine) -> dict[tuple[int, bytes], sa.Row]:
@@ -150,16 +147,6 @@ def test_compression_migration_retains_fitting_snapshots_and_all_sessions(
         assert columns["inference_snapshot"]["nullable"]
         assert isinstance(columns["inference_snapshot"]["type"], sa.LargeBinary)
         assert not any(name.startswith("_inference_snapshot") for name in columns)
-        store = SqlAlchemyConversationStore(db_uri)
-        for (workspace_id, row_id), value in original.items():
-            if workspace_id != 0:
-                continue
-            conversation = store.get_conversation(row_id.hex())
-            assert conversation is not None
-            assert conversation.title == "Preserve conversation"
-            expected = None if value is None or value == oversized else json.loads(value)
-            assert conversation.inference_snapshot == expected
-            assert conversation.session_state == {"untouched": True}
 
         _migrate(engine, _PREVIOUS, downgrade=True)
         for key, row in _rows(engine).items():
@@ -172,6 +159,19 @@ def test_compression_migration_retains_fitting_snapshots_and_all_sessions(
             with Operations.context(MigrationContext.configure(connection)):
                 migration.upgrade()
         assert _rows(engine) == after
+
+        # The store maps the latest schema, so read the migrated rows at head.
+        _migrate(engine, "head")
+        store = SqlAlchemyConversationStore(db_uri)
+        for (workspace_id, row_id), value in original.items():
+            if workspace_id != 0:
+                continue
+            conversation = store.get_conversation(row_id.hex())
+            assert conversation is not None
+            assert conversation.title == "Preserve conversation"
+            expected = None if value is None or value == oversized else json.loads(value)
+            assert conversation.inference_snapshot == expected
+            assert conversation.session_state == {"untouched": True}
     finally:
         _migrate(engine, "head")
 

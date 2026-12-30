@@ -124,21 +124,6 @@ def test_runtime_caps_llm_defaults_to_none() -> None:
     assert caps.llm is None
 
 
-def test_runtime_caps_accepts_llm_config() -> None:
-    """
-    RuntimeCaps stores the provided LLMConfig on the ``llm``
-    field.
-
-    What breaks if this fails: the ``llm`` field is not wired
-    into the dataclass, so the CLI can't pass it through.
-    """
-    llm = _make_server_llm()
-    caps = RuntimeCaps(llm=llm)
-    # Verify the exact object is stored, not a copy or None.
-    assert caps.llm is llm
-    assert caps.llm.model == "openai/gpt-4o-mini"
-
-
 # ── parse_server_llm ────────────────────────────────────────────────────────
 
 
@@ -448,22 +433,6 @@ def test_evaluation_context_llm_client_defaults_to_none() -> None:
     assert ctx.llm_client is None
 
 
-def test_evaluation_context_accepts_llm_client() -> None:
-    """
-    ``EvaluationContext`` accepts a ``llm_client`` value.
-
-    What breaks if this fails: the field is not on the frozen
-    dataclass, so ``replace(ctx, llm_client=...)`` would raise.
-    """
-    sentinel = object()
-    ctx = EvaluationContext(
-        phase=Phase.REQUEST,
-        content="hello",
-        llm_client=sentinel,
-    )
-    assert ctx.llm_client is sentinel
-
-
 # ── _build_event includes llm_client ────────────────────────────────────────
 
 
@@ -600,26 +569,34 @@ def test_build_policy_llm_client_constructs_from_config() -> None:
     assert result._request_timeout == 60
 
 
-def test_build_policy_llm_client_normalizes_databricks_prefix() -> None:
+@pytest.mark.parametrize(
+    ("primary", "fallback"),
+    [
+        ("databricks-claude-sonnet-4", "databricks-claude-3-5-haiku"),
+        ("system.ai.claude-sonnet-4", "system.ai.claude-3-5-haiku"),
+    ],
+)
+def test_build_policy_llm_client_normalizes_databricks_prefix(primary: str, fallback: str) -> None:
     """
-    Bare ``databricks-`` model names get the ``databricks/``
-    provider prefix, on both the primary model and every fallback.
+    Bare Databricks model names (``databricks-`` and Unity Catalog
+    ``system.ai.``) get the ``databricks/`` provider prefix, on both
+    the primary model and every fallback.
 
-    What breaks if this fails: hosted fallback calls route to
+    What breaks if this fails: hosted judge calls route to
     ``/responses`` on the Databricks gateway and 400 (the exact
     bug the primary-model fixup already guards against).
     """
     llm_config = LLMConfig(
-        model="databricks-claude-sonnet-4",
-        fallback_models=["databricks-claude-3-5-haiku", "openai/gpt-4o-mini"],
+        model=primary,
+        fallback_models=[fallback, "openai/gpt-4o-mini"],
     )
     result = _build_policy_llm_client(llm_config, None)
 
     assert result is not None
-    assert result._model == "databricks/databricks-claude-sonnet-4"
+    assert result._model == f"databricks/{primary}"
     # Fallbacks get the same fixup; already-prefixed ids pass through.
     assert result._fallback_models == [
-        "databricks/databricks-claude-3-5-haiku",
+        f"databricks/{fallback}",
         "openai/gpt-4o-mini",
     ]
 

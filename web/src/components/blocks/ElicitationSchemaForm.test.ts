@@ -87,8 +87,8 @@ describe("isComplete", () => {
     expect(isComplete(boolOnly, { force: false })).toBe(true);
   });
 
-  it("rejects whitespace as an answer", () => {
-    expect(isComplete(fields, { branch: "   ", channel: "beta" })).toBe(false);
+  it("accepts an explicitly entered string without inventing length constraints", () => {
+    expect(isComplete(fields, { branch: "   ", channel: "beta" })).toBe(true);
   });
 });
 
@@ -110,20 +110,113 @@ describe("toContent", () => {
     });
   });
 
-  it("coerces a number field so the server gets a number", () => {
-    // The input element hands back a string; the schema asked for an integer.
-    expect(toContent(fields, { branch: "b", channel: "beta", holdback: "3" }).holdback).toBe(3);
-  });
-
   it("omits an untouched optional field", () => {
     // Sending "" would read as answered-with-nothing rather than unanswered.
     const content = toContent(fields, { branch: "b", channel: "beta", holdback: "" });
     expect("holdback" in content).toBe(false);
   });
+});
 
-  it("keeps a false boolean", () => {
-    const content = toContent(fields, { branch: "b", channel: "beta", notify: false });
-    expect(content.notify).toBe(false);
+describe("MCP multi-select arrays", () => {
+  const fields = schemaFields({
+    properties: {
+      channels: {
+        type: "array",
+        items: { type: "string", enum: ["alpha", "beta", "gamma"] },
+        minItems: 1,
+        maxItems: 2,
+      },
+      retry: { type: "integer" },
+      notify: { type: "boolean" },
+    },
+    required: ["channels"],
+  });
+
+  it("requires valid selections within the server's bounds", () => {
+    expect(isComplete(fields, {})).toBe(false);
+    expect(isComplete(fields, { channels: [] })).toBe(false);
+    expect(isComplete(fields, { channels: ["alpha", "beta", "gamma"] })).toBe(false);
+    expect(isComplete(fields, { channels: ["other"] })).toBe(false);
+    expect(isComplete(fields, { channels: ["alpha", "gamma"] })).toBe(true);
+  });
+
+  it("preserves selected strings alongside false and zero", () => {
+    expect(toContent(fields, { channels: ["alpha", "gamma"], retry: "0", notify: false })).toEqual({
+      channels: ["alpha", "gamma"],
+      retry: 0,
+      notify: false,
+    });
+  });
+
+  it("preserves an explicitly empty optional array", () => {
+    const optional = schemaFields({
+      properties: { channels: { type: "array", items: { type: "string", enum: ["alpha"] } } },
+    });
+    expect(isComplete(optional, {})).toBe(true);
+    expect(isComplete(optional, { channels: [] })).toBe(true);
+    expect(toContent(optional, { channels: [] })).toEqual({ channels: [] });
+  });
+
+  it("enforces numeric bounds including zero", () => {
+    const bounded = schemaFields({
+      properties: { count: { type: "integer", minimum: 0, maximum: 2 } },
+      required: ["count"],
+    });
+    expect(isComplete(bounded, { count: "0" })).toBe(true);
+    expect(isComplete(bounded, { count: "-1" })).toBe(false);
+    expect(isComplete(bounded, { count: "3" })).toBe(false);
+  });
+
+  it("validates titled single and multi-select values by their constants", () => {
+    const titled = schemaFields({
+      properties: {
+        tier: { type: "string", oneOf: [{ const: "pro", title: "Professional" }] },
+        channels: {
+          type: "array",
+          items: {
+            anyOf: [
+              { const: "a", title: "Alpha" },
+              { const: "b", title: "Beta" },
+            ],
+          },
+        },
+      },
+      required: ["tier", "channels"],
+    });
+    expect(isComplete(titled, { tier: "pro", channels: ["b"] })).toBe(true);
+    expect(isComplete(titled, { tier: "Professional", channels: ["b"] })).toBe(false);
+    expect(toContent(titled, { tier: "pro", channels: ["b"] })).toEqual({
+      tier: "pro",
+      channels: ["b"],
+    });
+  });
+});
+
+describe("empty string answers", () => {
+  const fields = schemaFields({
+    properties: {
+      answer: { type: "string" },
+      optional: { type: "string", default: "" },
+      nonempty: { type: "string", minLength: 1 },
+    },
+    required: ["answer"],
+  });
+
+  it("distinguishes a missing required value from an explicit empty string", () => {
+    expect(isComplete(fields, {})).toBe(false);
+    expect(isComplete(fields, { answer: "" })).toBe(true);
+    expect(isComplete(fields, { answer: "", nonempty: "" })).toBe(false);
+    expect(toContent(fields, { answer: "", optional: "" })).toEqual({ answer: "", optional: "" });
+  });
+
+  it("measures Unicode length in code points", () => {
+    const unicode = schemaFields({
+      properties: { text: { type: "string", minLength: 1, maxLength: 1 } },
+      required: ["text"],
+    });
+    expect(isComplete(unicode, { text: "😀" })).toBe(true);
+    expect(isComplete(unicode, { text: "😀a" })).toBe(false);
+    expect(isComplete(unicode, { text: "" })).toBe(false);
   });
 });
 
@@ -168,13 +261,6 @@ describe("an untouched optional boolean", () => {
 
   it("is sent once it is actually set to false", () => {
     expect(toContent(fields, { notify: false }).notify).toBe(false);
-  });
-
-  it("keeps a declared default", () => {
-    const withDefault = schemaFields({
-      properties: { notify: { type: "boolean", default: true } },
-    });
-    expect(toContent(withDefault, { notify: true }).notify).toBe(true);
   });
 });
 

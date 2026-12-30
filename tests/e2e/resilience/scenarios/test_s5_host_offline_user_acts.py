@@ -32,13 +32,6 @@ _KNOWN_GAPS = {
         "given while the host was offline never reaches Claude",
         [("approve", 150)],
     ),
-    **contract.gaps(
-        "R3: a message sent while the host is unreachable is accepted (202), then the "
-        "relaunch fails with runner_failed_to_start; the message is never delivered and "
-        "the failure stays after the host returns",
-        [("send", 20), ("send", 150)],
-        harnesses=("claude", "codex"),
-    ),
 }
 #: A refusal slower than this is not "at once" for a user waiting on a button.
 _PROMPT_REFUSAL_S = 35.0
@@ -87,12 +80,7 @@ def test_s5_host_offline_user_acts(
         ended = time.time()
         _check_outcome(report, lab, driver, entered, action, accepted)
         contract.check_settled_idle(report, lab, session_id)
-        next_turn = contract.eventually_round_trip(driver)
-        report.check(
-            "next_turn_round_trips",
-            next_turn is not None,
-            "" if next_turn else "a new message after recovery got no reply",
-        )
+        contract.eventually_round_trip(driver, report)
         if outage_s < contract.GRACE_S:
             contract.check_no_failure(
                 report, watcher, started, max(time.time(), ended + contract.SETTLE_S)

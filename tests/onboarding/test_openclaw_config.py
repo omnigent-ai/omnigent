@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -297,7 +298,9 @@ def test_unreadable_config_is_soft_error(
     assert discovery.errors[0].message == "permission denied"
 
 
-def test_deeply_nested_json5_is_soft_error(tmp_path: Path) -> None:
+def test_deeply_nested_json5_is_soft_error(tmp_path: Path, restore_recursion_limit: None) -> None:
+    # CEL raises the process-wide limit; 100 JSON5 levels need the default of 1000.
+    sys.setrecursionlimit(1000)
     openclaw = tmp_path / "openclaw.json"
     openclaw.write_text("[" * 100 + "]" * 100, encoding="utf-8")
 

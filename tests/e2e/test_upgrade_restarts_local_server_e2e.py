@@ -71,12 +71,12 @@ _SIMPLE_INDEX_PAGE = """<!DOCTYPE html><html><body>
 </body></html>
 """
 
-# Stand-in for the real installer: `uv tool upgrade omnigent` advances the
-# fabricated install's recorded version (what the CLI re-probes) and the
+# Stand-in for the real installer: `uv tool upgrade --reinstall --link-mode copy omnigent`
+# advances the fabricated install's recorded version (what the CLI re-probes) and the
 # runtime's VERSION constant (what the restarted processes import and serve).
 _FAKE_UV = """#!/bin/sh
 set -e
-if [ "$1 $2 $3" != "tool upgrade omnigent" ]; then
+if [ "$*" != "tool upgrade --reinstall --link-mode copy omnigent" ]; then
   echo "fake uv: unexpected arguments: $*" >&2
   exit 1
 fi

@@ -88,6 +88,7 @@ def validate(spec: AgentSpec) -> ValidationResult:
     _validate_executor_type(spec, result)
     _validate_llm(spec, result)
     _validate_reasoning_effort(spec, result)
+    _validate_variant(spec, result)
     _validate_interaction(spec, result)
     _validate_skills(spec, result)
     _validate_mcp_servers(spec, result)
@@ -242,6 +243,27 @@ def _validate_reasoning_effort(spec: AgentSpec, result: ValidationResult) -> Non
         result.add("executor.reasoning_effort", str(exc))
 
 
+def _validate_variant(spec: AgentSpec, result: ValidationResult) -> None:
+    """
+    Validate ``executor.variant`` as a bare variant name.
+
+    opencode-native sends the pin as the model id's ``#variant`` suffix, so an
+    empty or padded value, or one containing ``#``, would corrupt that id.
+
+    :param spec: The agent spec to check.
+    :param result: Accumulator for any validation errors found.
+    """
+    variant = spec.executor.variant
+    if variant is None:
+        return
+    if not variant or variant != variant.strip() or "#" in variant:
+        result.add(
+            "executor.variant",
+            f"must be a variant name such as 'max', without '#' or surrounding spaces; "
+            f"got {variant!r}",
+        )
+
+
 def _validate_interaction(spec: AgentSpec, result: ValidationResult) -> None:
     """
     Validate input and output modalities against allowed values.
@@ -319,12 +341,16 @@ def _validate_mcp_servers(spec: AgentSpec, result: ValidationResult) -> None:
     :param spec: The agent spec to check.
     :param result: Accumulator for any validation errors found.
     """
+    from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+
     seen_names: set[str] = set()
     for i, mcp in enumerate(spec.mcp_servers):
         prefix = f"mcp_servers[{i}]"
         # Duplicate names
         if mcp.name in seen_names:
             result.add(f"{prefix}.name", f"duplicate MCP server name: {mcp.name!r}")
+        if mcp.name.casefold() == FACTORY_MCP_SERVICE:
+            result.add(f"{prefix}.name", f"{mcp.name!r} is reserved for the server's tools")
         seen_names.add(mcp.name)
         if mcp.transport == "http":
             if mcp.url is None:
@@ -551,6 +577,7 @@ def _validate_os_env(spec: AgentSpec, result: ValidationResult) -> None:
         list(getattr(sandbox, "egress_rules", None) or []) if sandbox is not None else []
     )
     git_ssh = list(getattr(sandbox, "git_ssh", None) or []) if sandbox is not None else []
+    tcp_egress = list(getattr(sandbox, "tcp_egress", None) or []) if sandbox is not None else []
 
     if start_in_scratch and fork:
         result.add(
@@ -583,6 +610,16 @@ def _validate_os_env(spec: AgentSpec, result: ValidationResult) -> None:
         result.add(
             "os_env.sandbox.git_ssh",
             "git_ssh requires linux_bwrap or darwin_seatbelt for hard network enforcement",
+        )
+    if tcp_egress and sandbox_type not in _EGRESS_CAPABLE_BACKENDS:
+        result.add(
+            "os_env.sandbox.tcp_egress",
+            "tcp_egress requires linux_bwrap or darwin_seatbelt for hard network enforcement",
+        )
+    if tcp_egress and egress_rules:
+        result.add(
+            "os_env.sandbox.tcp_egress",
+            "tcp_egress cannot coexist with HTTP egress_rules",
         )
 
 

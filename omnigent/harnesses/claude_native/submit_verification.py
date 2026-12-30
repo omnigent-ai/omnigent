@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 from omnigent.util.json_types import JsonObject
 
@@ -26,14 +26,26 @@ class SubmitBoundary:
     byte_offset: int
     prefix_sha256: str
     file_id: tuple[int, int] | None
+    # A sandboxed session's transcript root; reads of ``path`` stay under it.
+    transcript_root: Path | None = None
 
 
-def capture_submit_boundary(path: Path, native_session_id: str) -> SubmitBoundary | None:
+def _open(path: Path, transcript_root: Path | None) -> BinaryIO:
+    if transcript_root is None:
+        return path.open("rb")
+    from omnigent.harnesses.claude_native.bridge import open_transcript
+
+    return open_transcript(path, transcript_root)
+
+
+def capture_submit_boundary(
+    path: Path, native_session_id: str, transcript_root: Path | None = None
+) -> SubmitBoundary | None:
     """Capture a complete append boundary; unreadable or partial files stay unknown."""
     try:
         path = path.resolve()
         try:
-            with path.open("rb") as handle:
+            with _open(path, transcript_root) as handle:
                 identity = os.fstat(handle.fileno())
                 file_id = (identity.st_dev, identity.st_ino)
                 handle.seek(0, 2)
@@ -50,6 +62,7 @@ def capture_submit_boundary(path: Path, native_session_id: str) -> SubmitBoundar
             byte_offset=offset,
             prefix_sha256=hashlib.sha256(prefix).hexdigest(),
             file_id=file_id,
+            transcript_root=transcript_root,
         )
     except (OSError, ValueError, RuntimeError):
         return None
@@ -58,7 +71,7 @@ def capture_submit_boundary(path: Path, native_session_id: str) -> SubmitBoundar
 def read_fresh_submit_records(boundary: SubmitBoundary) -> list[JsonObject]:
     """Return complete appended records while the captured file still matches."""
     try:
-        with boundary.path.open("rb") as handle:
+        with _open(boundary.path, boundary.transcript_root) as handle:
             identity = os.fstat(handle.fileno())
             if boundary.file_id is not None and boundary.file_id != (
                 identity.st_dev,
@@ -99,30 +112,42 @@ def has_matching_hook_refusal(
     """Match a fresh explicit refusal only to stop retries, without assigning ownership."""
     for entry in read_fresh_submit_records(boundary):
         if (
-            entry.get("type") != "system"
-            or entry.get("isSidechain") is True
+            entry.get("isSidechain") is True
             or entry.get("sessionId") != boundary.native_session_id
             or not isinstance(entry.get("uuid"), str)
             or not entry["uuid"]
         ):
             continue
-        content = entry.get("content")
-        if not isinstance(content, str) or not content.startswith(_BLOCKED_HEADER):
-            continue
-        body = content.removeprefix(_BLOCKED_HEADER)
-        ending = entry.get("promptSubmitEnding")
-        if isinstance(ending, dict):
-            outcome = ending.get("ending")
-            if not isinstance(outcome, dict) or outcome.get("kind") != "blocked_by_hook":
-                continue
-            reason = outcome.get("reason")
-            if not isinstance(reason, str) or not body.startswith(reason + _PROMPT_SEPARATOR):
-                continue
-            prompt = body[len(reason + _PROMPT_SEPARATOR) :]
-        elif ending is None and body.count(_PROMPT_SEPARATOR) == 1:
-            _reason, _separator, prompt = body.partition(_PROMPT_SEPARATOR)
-        else:
-            continue
-        if normalize_prompt(prompt) == submitted_text:
+        blocked = hook_blocked_prompt(entry)
+        if blocked is not None and normalize_prompt(blocked[1]) == submitted_text:
             return True
     return False
+
+
+def hook_blocked_prompt(entry: JsonObject) -> tuple[str, str] | None:
+    """
+    Split Claude's record of a prompt a ``UserPromptSubmit`` hook blocked.
+
+    :param entry: Decoded Claude transcript record.
+    :returns: The hook's reason and the original prompt, or ``None`` when the
+        record is not a hook block or the two cannot be told apart.
+    """
+    if entry.get("type") != "system":
+        return None
+    content = entry.get("content")
+    if not isinstance(content, str) or not content.startswith(_BLOCKED_HEADER):
+        return None
+    body = content.removeprefix(_BLOCKED_HEADER)
+    ending = entry.get("promptSubmitEnding")
+    if isinstance(ending, dict):
+        outcome = ending.get("ending")
+        if not isinstance(outcome, dict) or outcome.get("kind") != "blocked_by_hook":
+            return None
+        reason = outcome.get("reason")
+        if not isinstance(reason, str) or not body.startswith(reason + _PROMPT_SEPARATOR):
+            return None
+        return reason, body[len(reason + _PROMPT_SEPARATOR) :]
+    if ending is None and body.count(_PROMPT_SEPARATOR) == 1:
+        reason, _separator, prompt = body.partition(_PROMPT_SEPARATOR)
+        return reason, prompt
+    return None

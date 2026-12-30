@@ -24,6 +24,15 @@ def test_lane_rules_distinguish_cli_output_from_internal_results() -> None:
     assert "output is only an error message, hint, or status line" in lanes
     assert "`omnigent host` prints the wrong error after login expires" in lanes
     assert "written evidence is enough when no user interface shows the result" in lanes
+    assert (
+        "Judge that by what one user sees in one session, not by the host-level "
+        "symptom the ticket reports" in lanes
+    )
+    assert "Pane and process lifecycle changes are filmable here" in lanes
+    assert "shorten the idle window by exporting `OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S`" in lanes
+    assert "The variable only reaches a runner the recorder starts" in lanes
+    assert "The shortened window is not the whole wait" in lanes
+    assert "do not type into, click, focus, or resize it" in lanes
     assert "an error string, a value, a log line" not in lanes
 
 
@@ -103,3 +112,16 @@ def test_caption_rules_reach_the_agent_without_treating_hidden_labels_as_visible
     assert "Quote only text the viewer can see" in lanes
     assert "quote only visibly rendered text" in instructions
     assert "hidden accessibility labels and backend logs are not screen evidence" in instructions
+
+
+def test_caption_absence_claims_stay_scoped_to_the_checked_element() -> None:
+    lanes = _normalized(_DEV / "recording-lanes.md")
+    instructions = _loaded_repro_instructions()
+    assert "A driver check covers only the element it targets" in lanes
+    assert "a spinner on its sidebar row, and a sub-agent count badge" in lanes
+    assert "An absence check on the chat pane's indicator supports" in lanes
+    assert "Check every such place before claiming that none shows the state" in lanes
+    assert "An absence check covers only the element it targets" in instructions
+    assert "name the checked element" in instructions
+    assert "after checking only the chat pane" in instructions
+    assert "unless every place showing that state was checked" in instructions

@@ -26,6 +26,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ReconnectSessionDialog, buildReconnectCommand } from "./ReconnectSessionDialog";
 import { useSessionActionRestrictions } from "@/hooks/useSessionActionRestrictions";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { SESSION_ACTIONS_LOADING } from "@/lib/sessionCapabilities";
 
 vi.mock("@/hooks/useSessionActionRestrictions", () => ({
@@ -46,10 +47,12 @@ vi.mock("./ForkSessionDialog", () => ({
     sourceWorkspace?: string | null;
     sourceHostId?: string | null;
     sourceGitBranch?: string | null;
+    visible: boolean;
     onClose: () => void;
   }) => (
     <div
       data-testid="fork-session-form-stub"
+      data-visible={String(props.visible)}
       data-source-session-id={props.sourceSessionId}
       data-source-title={props.sourceTitle ?? ""}
       data-source-workspace={props.sourceWorkspace ?? ""}
@@ -107,6 +110,34 @@ describe("buildReconnectCommand", () => {
     });
     expect(cmd).toContain("omnigent host");
     expect(cmd).not.toContain("omnigent claude");
+  });
+
+  it("shows a host-configured connect command as is for host_offline", () => {
+    // The configured command is the whole command: no `omnigent host` and
+    // nothing appended, not even `--server`.
+    const cmd = buildReconnectCommand({
+      conversationId: "conv_host_wrap",
+      serverUrl: "https://ws.example",
+      state: "host_offline",
+      connectHostCommand: " mycli omni ",
+    });
+    expect(cmd).toBe("mycli omni");
+    expect(cmd).not.toContain("omnigent host");
+    expect(cmd).not.toContain("--server");
+  });
+
+  it("ignores connectHostCommand for local_stranded (runner resume, not a host)", () => {
+    // The configured command only replaces connecting a host; a stranded
+    // runner still resumes through the run form.
+    const cmd = buildReconnectCommand({
+      conversationId: "conv_stranded",
+      serverUrl: "https://ws.example",
+      state: "local_stranded",
+      connectHostCommand: "mycli omni",
+    });
+    expect(cmd).toContain("omnigent run path/to/agent.yaml");
+    expect(cmd).toContain("--resume conv_stranded");
+    expect(cmd).not.toBe("mycli omni");
   });
 
   it("emits the generic run form for a local_stranded session", () => {
@@ -296,6 +327,16 @@ describe("<ReconnectSessionDialog />", () => {
     expect(clonePanelState()).toBe("inactive");
   });
 
+  it("shows the host-configured connect command to a host_offline owner", () => {
+    setOmnigentHostConfig({ connectHostCommand: "mycli omni" });
+    try {
+      renderDialog({ state: "host_offline", isOwner: true });
+      expect(screen.getByTestId("reconnect-session-command")).toHaveTextContent(/^mycli omni$/);
+    } finally {
+      setOmnigentHostConfig({});
+    }
+  });
+
   it("offers the host switch to a host_offline owner and hands off to that dialog", () => {
     // The composer badge no longer carries a switch link while offline, so
     // this is the only way to escape a host that isn't coming back.
@@ -349,6 +390,20 @@ describe("<ReconnectSessionDialog />", () => {
       "Forking this sandbox session is not supported yet.",
     );
     expect(screen.queryByText(/Clone the session to continue/)).not.toBeInTheDocument();
+  });
+
+  it("offers Clone for a sandbox session while keeping Switch host disabled", () => {
+    vi.mocked(useSessionActionRestrictions).mockReturnValue({
+      forkDisabledReason: undefined,
+      switchHostDisabledReason: "Switching hosts is not supported for this sandbox session yet.",
+    });
+    renderDialog({ state: "host_offline", isOwner: true });
+
+    expect(screen.getByTestId("reconnect-session-switch-host")).toBeDisabled();
+    expect(screen.getByTestId("reconnect-session-tab-clone")).not.toBeDisabled();
+    switchToTab("reconnect-session-tab-clone");
+    expect(clonePanelState()).toBe("active");
+    expect(screen.queryByTestId("switch-host-dialog-stub")).not.toBeInTheDocument();
   });
 
   it("keeps a non-owner on Clone while loading, then selects Reconnect when unsupported", () => {
@@ -462,6 +517,15 @@ describe("<ReconnectSessionDialog />", () => {
     expect(form).toHaveAttribute("data-source-workspace", "/Users/me/repo");
     expect(form).toHaveAttribute("data-source-host-id", "host_1");
     expect(form).toHaveAttribute("data-source-git-branch", "main");
+  });
+
+  it("shows the force-mounted fork form only while the Clone tab is active", () => {
+    renderDialog();
+    expect(screen.getByTestId("fork-session-form-stub")).toHaveAttribute("data-visible", "false");
+    switchToTab("reconnect-session-tab-clone");
+    expect(screen.getByTestId("fork-session-form-stub")).toHaveAttribute("data-visible", "true");
+    switchToTab("reconnect-session-tab-reconnect");
+    expect(screen.getByTestId("fork-session-form-stub")).toHaveAttribute("data-visible", "false");
   });
 
   it("the fork form's onClose closes the dialog", () => {

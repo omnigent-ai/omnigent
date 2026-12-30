@@ -26,8 +26,11 @@ import type { RefObject } from "react";
 import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "./codeViewerHelpers";
 import { MarkdownCommentPlugin } from "./MarkdownCommentPlugin";
+import { createMarkdownDocumentExtensions } from "./markdownDocumentExtensions";
+import { installMarkdownParserPatch } from "./tiptapMarkdownPatches";
 import {
   createCommentDecorationExtension,
+  commentDecorationKey,
   type CommentDecorationState,
 } from "./TipTapCommentExtension";
 
@@ -35,11 +38,9 @@ const CONTENT = "The quick brown fox jumps over the lazy dog.";
 
 let editor: Editor | null = null;
 let commentStateRef: RefObject<CommentDecorationState | null>;
-let contentRef: RefObject<string>;
 
 beforeEach(() => {
   commentStateRef = { current: null };
-  contentRef = { current: CONTENT };
 });
 
 afterEach(() => {
@@ -83,7 +84,7 @@ interface RenderOpts {
     sel: { start_index: number; end_index: number; anchor_content: string } | null,
   ) => void;
   pendingBodyRef?: RefObject<string>;
-  canEdit?: boolean;
+  canComment?: boolean;
 }
 
 function renderPlugin(opts: RenderOpts = {}) {
@@ -91,14 +92,14 @@ function renderPlugin(opts: RenderOpts = {}) {
   const utils = render(
     <MarkdownCommentPlugin
       editor={editor}
-      contentRef={contentRef}
+      content={CONTENT}
       commentStateRef={commentStateRef}
       comments={opts.comments ?? []}
       isDirty={opts.isDirty ?? false}
       activeSelection={opts.activeSelection ?? null}
       onSetActiveSelection={onSetActiveSelection}
       pendingBodyRef={opts.pendingBodyRef}
-      canEdit={opts.canEdit}
+      canComment={opts.canComment}
     />,
   );
   return { ...utils, onSetActiveSelection };
@@ -128,7 +129,77 @@ describe("MarkdownCommentPlugin render", () => {
 // State sync into the decoration extension
 // ---------------------------------------------------------------------------
 
+describe("MarkdownCommentPlugin comment permission", () => {
+  // jsdom lays nothing out, so stand in a measurable selection rect.
+  function stubMeasurableSelection() {
+    const rect = { width: 40, height: 16, top: 100, left: 20 } as DOMRect;
+    vi.spyOn(window, "getSelection").mockReturnValue({
+      rangeCount: 1,
+      getRangeAt: () => ({ getClientRects: () => [rect], getBoundingClientRect: () => rect }),
+    } as unknown as Selection);
+  }
+
+  // Later editors in this file must get jsdom's real selection back.
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    { canComment: true, shown: true },
+    { canComment: false, shown: false },
+  ])(
+    "a text selection offers Add comment only when canComment=$canComment",
+    ({ canComment, shown }) => {
+      editor = makeEditor();
+      stubMeasurableSelection();
+      const { queryByText } = renderPlugin({ canComment });
+      act(() => {
+        editor!.commands.setTextSelection({ from: 5, to: 10 });
+      });
+      expect(queryByText("Add comment") !== null).toBe(shown);
+    },
+  );
+});
+
 describe("MarkdownCommentPlugin state sync", () => {
+  it("rebuilds existing highlights against the newly saved content without a click or new comment", () => {
+    installMarkdownParserPatch();
+    const raw = `word **word** word\n\n[Details](https://example.invalid/${"x".repeat(100)})`;
+    editor = new Editor({
+      element: document.createElement("div"),
+      extensions: [
+        ...createMarkdownDocumentExtensions("conv_1", "file.md"),
+        createCommentDecorationExtension(commentStateRef),
+      ],
+      content: raw,
+      contentType: "markdown",
+    });
+    const comments = [makeComment({ start_index: 7, end_index: 11, anchor_content: "word" })];
+    const props = {
+      editor,
+      commentStateRef,
+      comments,
+      activeSelection: null,
+      isDirty: false,
+      onSetActiveSelection: vi.fn(),
+    };
+    const { rerender } = render(<MarkdownCommentPlugin {...props} content={raw} />);
+    act(() => {
+      editor!.commands.insertContentAt(
+        editor!.state.doc.content.size,
+        `<p>${"tail ".repeat(80)}</p>`,
+      );
+    });
+    const saved = editor.getMarkdown();
+    rerender(<MarkdownCommentPlugin {...props} content={saved} />);
+    expect(commentStateRef.current?.rawContent).toBe(saved);
+    expect(
+      commentDecorationKey
+        .getState(editor.state)
+        ?.find()
+        .map(({ from, to }) => ({ from, to })),
+    ).toEqual([{ from: 6, to: 10 }]);
+  });
   // WHY: the sync effect must populate commentStateRef from the props.
   it("populates commentStateRef.current from props", () => {
     editor = makeEditor();
@@ -196,7 +267,7 @@ describe("MarkdownCommentPlugin pending-range cleanup", () => {
     rerender(
       <MarkdownCommentPlugin
         editor={editor}
-        contentRef={contentRef}
+        content={CONTENT}
         commentStateRef={commentStateRef}
         comments={[]}
         isDirty={false}
