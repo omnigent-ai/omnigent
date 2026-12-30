@@ -14124,3 +14124,43 @@ async def test_sdk_watch_review_trusts_only_the_bound_runners_report(
     assert "requestState" in body, body
     if case == "at-cap":
         assert "already runs 5 watchers" in body, body
+
+
+@pytest.mark.parametrize(
+    ("ending", "settled", "outcome"),
+    [
+        ("confirmed", ("succeeded", None), "completed"),
+        ("unconfirmed", ("succeeded", None), "idle_unconfirmed"),
+        ("stopped", ("succeeded", None), "interrupted"),
+        ("agent_reported", ("failed", "agent_reported_blocked"), "turn_failed"),
+        ("runner_gone", ("failed", "incomplete"), "runner_lost"),
+    ],
+)
+async def test_a_turn_end_records_how_it_ended_beside_its_status(
+    db_uri: str, ending: str, settled: tuple[str, str | None], outcome: str
+) -> None:
+    from omnigent.server.routes import sessions
+    from tests._helpers.scheduled_runs import recorded_outcome, recording_run_outcomes
+
+    conv_id = uuid.uuid4().hex
+    _, run_id = _seed_running_run_for_conv(db_uri, conv_id)
+    conversations, runs = SqlAlchemyConversationStore(db_uri), SqlAlchemyScheduledTaskStore(db_uri)
+    if ending == "agent_reported":
+        report = {SCHEDULED_TASK_OUTCOME_LABEL_KEY: f"{run_id} blocked The build broke"}
+        conversations.set_labels(conv_id, report)
+    try:
+        with recording_run_outcomes(conversations, runs):
+            sessions._publish_status(conv_id, "running")
+            if ending == "stopped":
+                sessions._interrupt_fenced_sessions.add(conv_id)
+            if ending == "runner_gone":
+                sessions._publish_status(conv_id, "failed", scheduled_run_outcome="failed")
+            else:
+                confirmed = ending in {"confirmed", "agent_reported"}
+                sessions._publish_status(conv_id, "idle", turn_completed=confirmed)
+        run = runs.get_run(run_id)
+        assert run is not None and (run.status, run.error_code) == settled
+        assert recorded_outcome(runs, run_id) == (outcome, "turn_ended")
+    finally:
+        sessions._interrupt_fenced_sessions.discard(conv_id)
+        sessions._session_status_cache.pop(conv_id, None)

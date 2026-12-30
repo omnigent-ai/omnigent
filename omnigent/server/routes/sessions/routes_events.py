@@ -296,6 +296,7 @@ from omnigent.server.routes._sessions.helpers import (
     _resolve_harness,
     _response_agent_name_from_store,
     _RunnerForwardResult,
+    _scheduled_policy_deny_hint,
     _session_status_from_cache,
     _set_background_tasks,
     _set_background_work_running,
@@ -2860,7 +2861,9 @@ def register_events_routes(
                 # turn never dispatched, and a phantom ``running`` would fold a
                 # concurrent live bubble mid-stream.
                 _publish_input_deny_terminal(session_id, conv, reason)
-                _publish_status(session_id, "idle")
+                _publish_status(
+                    session_id, "idle", scheduled_turn_outcome=_scheduled_policy_deny_hint(conv)
+                )
                 # Return the same shape the client expects from POST
                 # /events so postEvent doesn't throw on an unexpected
                 # response body. queued=False signals the event was
@@ -2898,7 +2901,9 @@ def register_events_routes(
                 # the message branch above for why the idle is required and the
                 # leading running is not).
                 _publish_input_deny_terminal(session_id, conv, reason)
-                _publish_status(session_id, "idle")
+                _publish_status(
+                    session_id, "idle", scheduled_turn_outcome=_scheduled_policy_deny_hint(conv)
+                )
                 activity.attributes.update(
                     outcome="denied", policy_verdict=_input_verdict.get("verdict")
                 )

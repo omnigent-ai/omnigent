@@ -779,6 +779,8 @@ class ScheduledTaskStore(ABC):
         finished_at: int,
         error: str | None = None,
         error_code: str | None = None,
+        execution_outcome: str | None = None,
+        delivery_stage: str | None = None,
     ) -> ScheduledTaskRun | None:
         """
         Transition a still-``running`` run to a terminal status.
@@ -797,6 +799,11 @@ class ScheduledTaskStore(ABC):
         :param error: Optional failure detail (only for ``failed``).
         :param error_code: Optional short failure classification (only for
             ``failed``), e.g. ``"incomplete"``.
+        :param execution_outcome: How the run ended (see
+            :mod:`omnigent.server.scheduled.run_outcome`), or ``None`` to leave it
+            unrecorded. It never changes *status*.
+        :param delivery_stage: The transition this write records, or ``None`` to keep
+            the last one.
         :returns: The updated :class:`ScheduledTaskRun` if a ``running`` run
             was transitioned; ``None`` if no matching ``running`` run existed
             (not found, or already terminal).

@@ -166,3 +166,20 @@ def test_d1_downgrade_keeps_columns(tmp_path: Path) -> None:
             ).one() == (1, 4)
     finally:
         engine.dispose()
+
+
+def test_runs_settle_without_the_columns_while_recording_is_off(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    from tests._helpers.import_host_harness import serving_features
+
+    store.create_run(_RUN, _TASK, "running", 42)
+    with serving_features(set()):
+        run = store.update_run(
+            _RUN,
+            status="succeeded",
+            finished_at=43,
+            execution_outcome="completed",
+            delivery_stage="turn_ended",
+        )
+    assert run is not None and run.status == "succeeded"

@@ -833,11 +833,11 @@ stateDiagram-v2
 - Startup failures use the executor's `error_code`, such as `host_offline`,
   `launch_failed`, or `sandbox_registration_timeout`. Recovery uses
   `startup_expired`.
-- Any idle edge records `succeeded`. A failed session records `failed`, including
-  a saved prompt that could not be delivered. A runner gone past its liveness
-  window is failed as `incomplete` when sessions are listed or stopped, and a run
-  still `running` after 6 hours is failed as `incomplete` when the task's runs are
-  read.
+- Once the agent has started on a run, any idle edge records `succeeded`, unless the
+  agent reported a failure. A failed session records `failed`, including a saved
+  prompt that could not be delivered. A runner gone past its liveness window is failed
+  as `incomplete` when sessions are listed or stopped, and a run still `running` after
+  6 hours is failed as `incomplete` when the task's runs are read.
 
 ### When the server stops partway
 
@@ -911,8 +911,9 @@ flowchart TD
 These came from reading the code and have not been checked against a running
 deployment:
 
-- Any idle edge on a fired session records the run `succeeded`, including a user
-  pressing Stop or a policy denying the prompt. This would overstate fire success.
+- An idle edge records the run `succeeded` even when a user pressed Stop or a policy
+  denied the prompt. This overstates fire success. With `scheduled_run_outcomes` on,
+  the run's `execution_outcome` tells these apart.
 - Recovery tears down only managed sandboxes. If a connected-host startup stops
   after launching the runner but before sending the prompt, the run fails and the
   idle runner stays on the host.
@@ -1385,6 +1386,20 @@ are a lower bound, and missing sent events cannot establish non-delivery or zero
 duplicates. Delivery latency also includes dispatch bookkeeping time. Correlate
 `turn_dispatched` or `native_input_forward_finished` and runner records when
 investigating these cases; they do not replace a durable delivery ledger.
+
+With `scheduled_run_outcomes` on, the run row also records how the run ended
+(`execution_outcome`, defined in `run_outcome.py`) and its last transition
+(`delivery_stage`: `session_running`, `prompt_delivered`, `startup_failed` or
+`turn_ended`). `NULL` means not recorded, never success. Limits:
+
+- `idle_unconfirmed` is the usual end for a harness that doesn't confirm its turns
+  finished. It also covers a Stop handled by another replica, an interrupt typed into the
+  harness's own terminal, a denial from the harness's policy hook, and a denied
+  follow-up message.
+- `policy_denied` is recorded only where the prompt passes the server's input policies: a
+  managed sandbox's does, while a connected host's goes straight to the runner.
+- A run that continues a session settles once its prompt is delivered, so it has no
+  outcome. Neither does a skipped run or one given up on as stale.
 
 `startup_ended` outcomes are `running`, `succeeded` (continued-session delivery),
 `failed`, or `skipped`; unresolved startup paths report `lease_lost`,

@@ -53,6 +53,7 @@ from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.scheduled_task import agent_reported_failure
 from omnigent.runtime import pending_elicitations
+from omnigent.server.scheduled import run_outcome
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_OUTCOME_LABEL_KEY,
@@ -372,6 +373,7 @@ def persist_scheduled_run_completion(
     turn_completed: bool = False,
     error_code: str | None = None,
     error: str | None = None,
+    outcome_hint: str | None = None,
 ) -> None:
     """Transition a scheduled-task run to terminal when its turn ends.
 
@@ -411,6 +413,9 @@ def persist_scheduled_run_completion(
     :param error_code: Short failure classification when ``run_status`` is
         ``"failed"`` (e.g. the conversation's ``last_task_error_code``).
     :param error: Optional human-readable failure detail for ``"failed"``.
+    :param outcome_hint: Why the session went idle, when the caller knows:
+        ``"interrupted"`` or ``"policy_denied"``. Refines only the recorded execution
+        outcome (see :mod:`omnigent.server.scheduled.run_outcome`), never the status.
     """
     store = _scheduled_task_store
     if store is None:
@@ -441,6 +446,13 @@ def persist_scheduled_run_completion(
             finished_at=int(time.time()),
             error=detail,
             error_code=code,
+            execution_outcome=run_outcome.turn_end_outcome(
+                status,
+                turn_completed=turn_completed,
+                error_code=code,
+                hint=outcome_hint,
+            ),
+            delivery_stage=run_outcome.STAGE_TURN_ENDED,
         )
 
     submit("scheduled_run_completion", _transition)

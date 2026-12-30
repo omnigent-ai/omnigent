@@ -5504,3 +5504,26 @@ def test_a_full_page_of_stale_running_runs_is_busy_once_then_cleared(
         )
     assert store.get_in_flight_run_for_conversation(conversation_id, running_since=1000)
     assert store.get_in_flight_run_for_conversation(conversation_id, running_since=1000) is None
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_settled_run_records_its_outcome_only_with_the_feature_on(
+    store: SqlAlchemyScheduledTaskStore, enabled: bool
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.scheduled_runs import recorded_outcome
+
+    run_id = _seed_running_run(store, "observed")
+    with serving_features({Feature.SCHEDULED_RUN_OUTCOMES} if enabled else set()):
+        run = store.update_run(
+            run_id,
+            status="succeeded",
+            finished_at=102,
+            execution_outcome="completed",
+            delivery_stage="turn_ended",
+        )
+    assert run is not None and run.status == "succeeded"
+    assert recorded_outcome(store, run_id) == (
+        ("completed", "turn_ended") if enabled else (None, None)
+    )

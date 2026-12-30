@@ -135,6 +135,7 @@ class Feature(StrEnum):
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
     ROTATION_MOVES_SCHEDULED_TASKS = "rotation_moves_scheduled_tasks"
+    SCHEDULED_RUN_OUTCOMES = "scheduled_run_outcomes"
     WORKER_TASK_CHAIN_REVIEW = "worker_task_chain_review"
 
 
@@ -1027,6 +1028,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=False,
     ),
     FeatureDefinition(
+        feature=Feature.SCHEDULED_RUN_OUTCOMES,
+        description="Record how scheduled runs ended and their last delivery stage",
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.ROTATION_MOVES_SCHEDULED_TASKS,
         description=(
             "When a host reconnects under a new host id, move up to 10,000 scheduled tasks "
@@ -1286,6 +1295,16 @@ def managed_resume_single_flight_enabled() -> bool:
     neither and resumes exactly as before.
     """
     return _serving_feature_enabled(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+
+
+def scheduled_run_outcomes_enabled() -> bool:
+    """
+    Whether scheduled-run writes also record how the run ended and its delivery stage.
+
+    Read at each such write, before its transaction. It promises the database has both
+    columns; off, no write names them.
+    """
+    return _serving_feature_enabled(Feature.SCHEDULED_RUN_OUTCOMES)
 
 
 def rotation_moves_scheduled_tasks_enabled() -> bool:

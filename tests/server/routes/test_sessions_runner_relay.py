@@ -5206,3 +5206,42 @@ async def test_forwarded_opener_ids_are_bounded_and_consumed(db_uri: str) -> Non
             assert common._session_response_opener_cache.get(session.id) == (response_id, expected)
     finally:
         _relinquish_session_live_state(session.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_turn", [False, True], ids=["stopped", "next-turn-ended"])
+async def test_a_cancelled_response_marks_only_its_own_turn_interrupted(
+    db_uri: str, next_turn: bool
+) -> None:
+    """The cancelled response lifts the Stop fence before the idle that ends the turn."""
+    import uuid
+
+    from omnigent.server.routes._sessions import common
+    from omnigent.server.routes._sessions.orchestration import _relinquish_session_live_state
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests._helpers.scheduled_runs import recorded_outcome, recording_run_outcomes
+    from tests.server.integration.test_scheduled_tasks_routes import _seed_running_run_for_conv
+    from tests.server.test_factory_turn_actor import _deliver_runner_events
+
+    session_id = uuid.uuid4().hex
+    _, run_id = _seed_running_run_for_conv(db_uri, session_id)
+    conversations, runs = SqlAlchemyConversationStore(db_uri), SqlAlchemyScheduledTaskStore(db_uri)
+    response = {"id": "resp_1", "status": "cancelled", "model": "agent", "created_at": 42}
+    events: list[dict[str, Any]] = [{"type": "response.cancelled", "response": response}]
+    if next_turn:
+        events.append({"type": "response.in_progress", "response": {"id": "resp_2"}})
+    common._interrupt_fenced_sessions.add(session_id)
+    try:
+        with recording_run_outcomes(conversations, runs):
+            await _deliver_runner_events(
+                conversations, session_id, [*events, {"type": "session.status", "status": "idle"}]
+            )
+        run = runs.get_run(run_id)
+        assert run is not None and (run.status, run.error_code) == ("succeeded", None)
+        assert recorded_outcome(runs, run_id) == (
+            "idle_unconfirmed" if next_turn else "interrupted",
+            "turn_ended",
+        )
+    finally:
+        common._interrupt_fenced_sessions.discard(session_id)
+        _relinquish_session_live_state(session_id)

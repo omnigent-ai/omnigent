@@ -769,3 +769,47 @@ def test_events_that_each_get_a_fresh_sandbox_are_claimed_alone(
         if sql.lstrip().upper().startswith("SELECT") and re.search(r"FROM scheduled_tasks\b", sql)
     ]
     assert len(task_reads) == 1, task_reads
+
+
+@pytest.mark.parametrize(
+    ("status", "error_code", "leader_records", "follower_records"),
+    [
+        # The followers' events went into the leader's prompt, so theirs are delivered.
+        ("running", None, (None, "session_running"), (None, "prompt_delivered")),
+        (
+            "failed",
+            "sandbox_create_failed",
+            ("sandbox_boot_failed", "startup_failed"),
+            ("sandbox_boot_failed", "startup_failed"),
+        ),
+        ("skipped", "rate_limited", (None, None), (None, None)),
+    ],
+)
+def test_events_claimed_together_each_record_how_their_startup_ended(
+    store: SqlAlchemyScheduledTaskStore,
+    status: str,
+    error_code: str | None,
+    leader_records: tuple[str | None, str | None],
+    follower_records: tuple[str | None, str | None],
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.scheduled_runs import recorded_outcome
+
+    task = _event_task(store)
+    _record_batch(store, task, ["s1", "s2"])
+    claimed = store.claim_pending_event_runs(
+        _pending_by_occurrence(store)["s1"], now=1_001, lease_seconds=120, limit=50
+    )
+    assert claimed is not None
+    _, leader, [follower] = claimed
+    with serving_features({Feature.SCHEDULED_RUN_OUTCOMES}):
+        assert store.transition_starting_run(
+            leader,
+            now=lambda: 1_010,
+            status=status,
+            error_code=error_code,
+            followers=[follower.id],
+        )
+    assert recorded_outcome(store, leader.id) == leader_records
+    assert recorded_outcome(store, follower.id) == follower_records

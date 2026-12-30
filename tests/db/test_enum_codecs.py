@@ -52,6 +52,16 @@ _CODECS = [
         ec.decode_scheduled_task_run_prompt_dispatch,
     ),
     (
+        ec.SCHEDULED_TASK_RUN_EXECUTION_OUTCOME,
+        ec.encode_scheduled_task_run_execution_outcome,
+        ec.decode_scheduled_task_run_execution_outcome,
+    ),
+    (
+        ec.SCHEDULED_TASK_RUN_DELIVERY_STAGE,
+        ec.encode_scheduled_task_run_delivery_stage,
+        ec.decode_scheduled_task_run_delivery_stage,
+    ),
+    (
         ec.SCHEDULED_TASK_SESSION_MODE,
         ec.encode_scheduled_task_session_mode,
         ec.decode_scheduled_task_session_mode,

@@ -166,6 +166,7 @@ from omnigent.server.scheduled.harness_settings import (
     validate_scheduled_permission_mode,
 )
 from omnigent.server.scheduled.rrule import is_one_time_rule
+from omnigent.server.scheduled.run_outcome import STAGE_STARTUP_FAILED, startup_outcome
 from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
 from omnigent.server.scheduled.run_sharing import (
     delete_task_grants,
@@ -4549,6 +4550,8 @@ async def _fail_running_run(
             finished_at=int(time.time()),
             error=error,
             error_code=error_code,
+            execution_outcome=startup_outcome("failed", error_code),
+            delivery_stage=STAGE_STARTUP_FAILED,
         )
         return updated is not None
 

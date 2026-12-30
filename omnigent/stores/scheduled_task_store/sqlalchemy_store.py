@@ -64,6 +64,8 @@ from omnigent.db.enum_codecs import (
     encode_scheduled_task_execution_target,
     encode_scheduled_task_kind,
     encode_scheduled_task_overlap_mode,
+    encode_scheduled_task_run_delivery_stage,
+    encode_scheduled_task_run_execution_outcome,
     encode_scheduled_task_run_prompt_dispatch,
     encode_scheduled_task_run_status,
     encode_scheduled_task_run_trigger_kind,
@@ -84,6 +86,8 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import scheduled_run_outcomes_enabled
+from omnigent.server.scheduled.run_outcome import startup_outcome, startup_stage
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
     STALE_RUN_MAX_AGE_SECONDS,
@@ -808,6 +812,23 @@ def _claim_event_followers(
     return [_run_to_entity(row) for row in joined]
 
 
+def _records_outcome(outcome: str | None, stage: str | None) -> bool:
+    """Whether a write records these; the feature is read only if there is one to record."""
+    return (outcome is not None or stage is not None) and scheduled_run_outcomes_enabled()
+
+
+def _record_outcome(
+    row: SqlScheduledTaskRun, *, enabled: bool, outcome: str | None, stage: str | None
+) -> None:
+    """Set *row*'s outcome and stage if *enabled*; ``None`` leaves that column alone."""
+    if not enabled:
+        return
+    if outcome is not None:
+        row.execution_outcome = encode_scheduled_task_run_execution_outcome(outcome)
+    if stage is not None:
+        row.delivery_stage = encode_scheduled_task_run_delivery_stage(stage)
+
+
 def _mirror_on_followers(
     session: Session,
     leader: SqlScheduledTaskRun,
@@ -817,6 +838,7 @@ def _mirror_on_followers(
     status: str,
     returned: bool,
     timestamp: int,
+    record_outcomes: bool,
 ) -> None:
     """Give the runs claimed with *leader* the outcome its transition just recorded.
 
@@ -852,14 +874,19 @@ def _mirror_on_followers(
             row.prompt_dispatch = None
             row.conversation_id = None
             continue
-        row.status = encode_scheduled_task_run_status(
-            "succeeded" if status == "running" else status
-        )
+        follower_status = "succeeded" if status == "running" else status
+        row.status = encode_scheduled_task_run_status(follower_status)
         row.lease_expires_at = None
         row.conversation_id = leader.conversation_id
         row.finished_at = timestamp
         row.error = leader.error
         row.error_code = leader.error_code
+        _record_outcome(
+            row,
+            enabled=record_outcomes,
+            outcome=startup_outcome(follower_status, row.error_code),
+            stage=startup_stage(follower_status),
+        )
 
 
 def _began(run: SqlScheduledTaskRun | Row[Any]) -> int:
@@ -2528,6 +2555,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         finished_at: int,
         error: str | None = None,
         error_code: str | None = None,
+        execution_outcome: str | None = None,
+        delivery_stage: str | None = None,
     ) -> ScheduledTaskRun | None:
         """Transition a still-``running`` run to a terminal status.
 
@@ -2536,6 +2565,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         double-transition (see the interface docstring).
         """
         running_code = encode_scheduled_task_run_status("running")
+        record_outcomes = _records_outcome(execution_outcome, delivery_stage)
 
         def write(session: Session) -> ScheduledTaskRun | None:
             task_id = session.scalar(
@@ -2559,6 +2589,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.finished_at = finished_at
             row.error = error
             row.error_code = error_code
+            _record_outcome(
+                row, enabled=record_outcomes, outcome=execution_outcome, stage=delivery_stage
+            )
             result = _run_to_entity(row)
             _purge_finished_deleted_task(session, task, row)
             return result
@@ -3783,6 +3816,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             )
         if run.workspace_id != current_workspace_id():
             return None
+        record_outcomes = _records_outcome(
+            startup_outcome(status, error_code), startup_stage(status)
+        )
 
         def write(session: Session) -> ScheduledTaskRun | None:
             task = session.get(
@@ -3809,6 +3845,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.finished_at = timestamp if outcome in {"succeeded", "failed", "skipped"} else None
             row.error = error
             row.error_code = error_code
+            _record_outcome(
+                row,
+                enabled=record_outcomes,
+                outcome=startup_outcome(outcome, error_code),
+                stage=startup_stage(outcome),
+            )
             result = _run_to_entity(row)
             retried = False
             if retryable and outcome in {"failed", "skipped"} and task is not None:
@@ -3822,6 +3864,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 # Only a retry that waits delivers them; with none, they fail with it.
                 returned=retried,
                 timestamp=timestamp,
+                record_outcomes=record_outcomes,
             )
             if (
                 task is not None
