@@ -65,10 +65,10 @@ ENDPOINT_ENV_VAR = "OMNIGENT_DEBUG_LOG_ENDPOINT"
 PRIMARY_SESSION_ID_ENV_VAR = "OMNIGENT_RUNNER_PRIMARY_SESSION_ID"
 
 # Authenticated user id (email) attribution. The multi-tenant server sets a
-# request-scoped ContextVar per request; the single-user runner/host set the
-# env var once at startup (a process constant — an env var, not a ContextVar,
-# because a ContextVar set at startup is invisible to run_in_executor threads).
+# request-scoped ContextVar per request; a runner gets its owner in this env var
+# at spawn, and the host records its own with ``set_process_user_id``.
 USER_ID_ENV_VAR = "OMNIGENT_USER_ID"
+_process_user_id: str | None = None
 _user_id_var: ContextVar[str | None] = ContextVar("omnigent_debug_user_id", default=None)
 
 # Session attribution for HTTP handlers and scoped lifecycle work on every
@@ -297,6 +297,16 @@ def set_current_user_id(user_id: str | None) -> None:
     _user_id_var.set(user_id or None)
 
 
+def set_process_user_id(user_id: str) -> None:
+    """Record the user this process runs for, once known, for every thread.
+
+    Not kept in ``os.environ``: writing there can fail a subprocess that another
+    thread is starting with "Bad address".
+    """
+    global _process_user_id
+    _process_user_id = user_id
+
+
 @contextlib.contextmanager
 def current_user_id_scope(user_id: str | None) -> Iterator[None]:
     """Bind ``user_id`` for the duration of the block, restoring the prior value on exit."""
@@ -311,12 +321,12 @@ def current_user_id() -> str | None:
     """Best-available user attribution the sink stamps when a record has no explicit user_id.
 
     Request-scoped ContextVar first (multi-tenant server, per request), then the
-    process-constant ``OMNIGENT_USER_ID`` env (single-user runner/host). Both
+    process owner: the host's own, or a runner's ``OMNIGENT_USER_ID`` env. All
     empty -> ``None``. On the runner/host this is the process **owner** (session/
     host owner), which in a shared session can differ from the per-turn initiator
     the server records -- inherent to a per-process attribution column.
     """
-    return _user_id_var.get() or os.environ.get(USER_ID_ENV_VAR) or None
+    return _user_id_var.get() or _process_user_id or os.environ.get(USER_ID_ENV_VAR) or None
 
 
 def set_current_request_id(request_id: str | None) -> None:

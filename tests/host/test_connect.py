@@ -5371,6 +5371,20 @@ async def test_owner_lookup_and_capability_discovery_do_not_delay_registration(
             await _cancel(host._capability_init_task)
 
 
+async def test_owner_lookup_leaves_the_environment_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Readiness threads start CLIs meanwhile, which an environment write can break."""
+    from omnigent import debug_logging
+
+    monkeypatch.setattr(debug_logging, "_process_user_id", None)
+    monkeypatch.setattr(
+        "omnigent.resume_dispatch._resolve_current_user_id", lambda **_: "owner@example.com"
+    )
+    before = dict(os.environ)
+    await _make_host_process()._ensure_owner_user_id(headers={})
+    assert dict(os.environ) == before
+    assert debug_logging.current_user_id() == "owner@example.com"
+
+
 async def test_launch_waits_for_a_pending_owner_lookup(
     tmp_path: Path,
 ) -> None:
