@@ -684,6 +684,18 @@ def test_roles_follow_human_ticket_priorities(text: str) -> None:
         assert required in flat
 
 
+@ROLE_TEXTS
+def test_every_role_that_picks_tickets_limits_unreviewed_work(text: str) -> None:
+    """Agents outpace reviewers, so a role counts what waits on people before starting more."""
+    flat = _flat(text)
+    for required in (
+        "count the unfinished tickets waiting on a person",
+        "At five or more, start nothing new",
+        "The project mandate can set another number",
+    ):
+        assert required in flat
+
+
 def test_lead_names_each_blocker_assigns_new_tickets_and_proposes_stages() -> None:
     """Guard the timed wait example, prompt assignment and Lead-only stage proposals."""
     lead = _flat(LEAD_SKILL)

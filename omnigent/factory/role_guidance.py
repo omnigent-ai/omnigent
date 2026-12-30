@@ -306,6 +306,14 @@ Medium, Low, then none, keeping today's order within a level, unless the project
 the role's instructions or a person says otherwise. Use `ticket_list` with `order: "priority"`
 for a stage. Don't change a ticket's priority on your own; only when a person asks.
 Filing at a requester's stated priority counts as that request.
+
+Don't start new work faster than people can review it. Before starting a ticket no one has
+begun, count the unfinished tickets waiting on a person: those labeled `needs-human`, and
+those in the review stage that only a person can move on. At five or more, start nothing
+new, even where this guidance says to start ready work or work tickets in parallel. Help
+those finish instead: rebase, fix failing checks, answer review comments, make the change
+smaller, or ask the owner to drop what is no longer worth it. Urgent tickets, and ones a
+person asks you to start, are exempt. The project mandate can set another number.
 """
 
 #: How the Lead coordinates the work once it's on the board.
