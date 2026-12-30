@@ -1059,6 +1059,8 @@ def test_where_usernames_ignore_case_the_owner_under_another_case_repairs_and_us
 
     owner.get(app["id"])
     assert named() == person(1)
+    # Without the grant, only the owner check can let them use it.
+    del spaces.access.grants[person(1).upper(), app["id"]]
     assert owner.template(app["template_id"])["template_id"] == app["template_id"]
     # Their own template, so not noted among the templates shared with them.
     assert owner._shelf.get("templates", "all") is None

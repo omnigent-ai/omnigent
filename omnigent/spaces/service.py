@@ -2104,10 +2104,7 @@ class SpaceService:
         )
         owned: list[dict] = []
         for space in spaces:
-            # Reconciled: a template whose settings still name its previous owner (it moved, or
-            # a publisher wrote them) is repaired here, as listing the spaces repairs it, not
-            # left out of its owner's list. A template's repair that fails fails the page,
-            # retryably.
+            # Repaired before the template's owner check, so the owner's template isn't left out.
             if self._reconciled_settings(space, template_required=True)["mode"] != "template":
                 continue
             try:
