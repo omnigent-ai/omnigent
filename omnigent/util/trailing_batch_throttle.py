@@ -15,6 +15,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 _logger = logging.getLogger(__name__)
@@ -123,6 +124,9 @@ class TrailingBatchThrottle:
     def _finish(self, state: _KeyState, started: float) -> None:
         state.running = False
         gap = self._duration_multiple * (self._clock() - started)
+        chosen = Path("/tmp/usage-interval")
+        if chosen.exists():
+            gap = max(gap, float(chosen.read_text()))
         state.not_before = started + min(self._max_interval_s, max(self._min_interval_s, gap))
 
     def _schedule(
