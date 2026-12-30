@@ -748,6 +748,16 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(make: Any) -> 
     app.state.factory_sharing_allowed = lambda _owner_id: False
     assert await available() is False
     assert (await _link(client, project)).status_code == 403
+
+    def unreadable(_project: Any) -> FactoryTeam | None:
+        raise RuntimeError("team lookup failed")
+
+    # Settings read an unreadable team as unavailable; a new link fails without a claim.
+    app.state.factory.factory_team = unreadable
+    assert await available() is False
+    with pytest.raises(RuntimeError, match="team lookup failed"):
+        await _link(client, project)
+    assert _claim(app) is None
     team = FactoryTeam("team-a", "team-principal@example.test", uuid.uuid4().hex)
     app.state.factory.factory_team = lambda _project: team
     assert await available() is True

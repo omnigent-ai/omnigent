@@ -237,10 +237,16 @@ def require_new_link_allowed(state: Any, project: Project, *, actor: str | None)
 
 
 def new_link_allowed(state: Any, project: Project) -> bool:
-    """Whether :func:`require_new_link_allowed` lets a new link on *project* through."""
+    """Whether :func:`require_new_link_allowed` lets a new link on *project* through.
+
+    For the settings read: a team hook that raises reads as not allowed, not an error.
+    """
     try:
         require_new_link_allowed(state, project, actor=None)
     except OmnigentError:
+        return False
+    except Exception:
+        _logger.warning("Couldn't read the project's Factory team", exc_info=True)
         return False
     return True
 
