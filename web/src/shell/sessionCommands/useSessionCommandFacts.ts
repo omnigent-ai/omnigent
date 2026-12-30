@@ -23,6 +23,7 @@ import { PinCapacityContext } from "@/lib/sidebarConfig";
 import {
   useFactoryRoleSessionActionsHidden,
   useFactorySessionProjectFixed,
+  useFactorySessionProjectSharePath,
 } from "@/projectHome/useFactorySessionRole";
 
 import { useCommandContext } from "../commandContext";
@@ -33,6 +34,7 @@ export function useSessionCommandFacts(
   conversation: Conversation | null,
 ): SessionCommandFacts | null {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const projectSharePath = useFactorySessionProjectSharePath(conversation);
   const factoryRoleCurrent = useFactoryRoleSessionActionsHidden(conversation);
   const sessionId = conversation?.id ?? null;
   const viewerId = useSidebarViewerId();
@@ -73,6 +75,7 @@ export function useSessionCommandFacts(
       pinned: isSessionPinned(conversation, new Set(pinnedRows?.map((row) => row.id))),
       indentedSibling: isIndentedSibling(conversation),
       factoryRole: hasFixedFactoryProject(conversation),
+      projectAclOnly: projectSharePath !== null,
       factoryRoleCurrent,
       atPinCapacity,
       pinSaving,
@@ -112,6 +115,7 @@ export function useSessionCommandFacts(
   }, [
     conversation,
     hasFixedFactoryProject,
+    projectSharePath,
     factoryRoleCurrent,
     viewerId,
     projects,

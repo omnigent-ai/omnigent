@@ -60,6 +60,7 @@ const SERVER_INFO: ServerInfo = {
   ...FALLBACK_SERVER_INFO,
   accounts_enabled: true,
   login_url: "/login",
+  user_directory_available: true,
   sibling_sessions: true,
   enabled_connections: ["mcp"],
   session_title_instructions: true,
@@ -755,12 +756,12 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     inlineActions: [
       {
         name: "memory detail error",
-        open: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+        open: () => userEvent.click(screen.getByRole("button", { name: "memory-a" })),
         witness: "Could not load memory.",
         states: {
           "managed-memory": ["loaded", "detail-error", "preference-loaded", "path-filter"],
         },
-        close: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+        close: () => userEvent.click(screen.getByRole("button", { name: "memory-a" })),
       },
     ],
   },

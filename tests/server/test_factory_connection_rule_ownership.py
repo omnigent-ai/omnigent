@@ -38,6 +38,7 @@ from omnigent.factory.beta.store import BetaRevisionConflictError, SqlAlchemyBet
 from omnigent.factory.beta.workers import run_sweep
 from omnigent.factory.managed_tasks import (
     MAX_MANAGED_LOOKUPS,
+    PROVIDERS,
     managed_task_message,
     manager_mutation_guard,
     manager_ownership_policy,
@@ -85,15 +86,18 @@ def _task(tasks: Any, prompt: str = "Watch", *, owner: str | None = None) -> Any
 
 
 def _rule(project: str, task: Any, provider: str, watcher: str) -> ConnectionRule:
+    """A rule on one source, for the first event its provider's watcher reads."""
+    definition = PROVIDERS[provider]
+    source = "example/repository" if provider == "github" else "EXAMPLE"
     return ConnectionRule(
         id=uuid.uuid4().hex,
         project_id=project,
         provider=cast(Literal["jira", "linear", "github", "pagerduty"], provider),
         provider_instance="example",
-        source_scope={"project": "EXAMPLE"},
+        source_scope={definition.source_name: source},
         scope_key="example",
         account_ref=ConnectionAccountRef("example", "owner@example.test"),
-        events=["updated"],
+        events=list(definition.poll_instructions)[:1] or ["updated"],
         filters={},
         desired_state="active",
         revision=1,
@@ -290,7 +294,7 @@ def test_owned_watcher_refuses_mutations(
                     "Use Connections to pause, resume, repair or disconnect it."
                 )
         assert tasks.get(task.id) == task
-        assert tasks.list_running_runs_for_tasks([task.id]) == []
+        assert tasks.list_runs(task.id)[0] == []
     permissions.ensure_user("reader@example.test")
     with pytest.raises(OmnigentError):
         permissions.grant_for_scheduled_task("reader@example.test", task.id, LEVEL_READ)
@@ -396,7 +400,7 @@ def test_watcher_run_requires_active_current_ownership(
         named = provider == "slack" or run_state in ("paused", "repair", "retiring", "opted-out")
         assert refused.value.message == managed_task_message(provider if named else None)
     assert tasks.get(task.id) == task
-    assert tasks.list_running_runs_for_tasks([task.id]) == []
+    assert tasks.list_runs(task.id)[0] == []
     assert beta.get_doc_after_gate(project, kind, connection_id) == before
     managed = request_managed_tasks(request, [task]).get(task.id)
     if run_state in ("orphan", "stale", "copied", "other-owner"):
@@ -692,7 +696,7 @@ def test_managed_watcher_lock_with_hidden_connections(
         else:
             assert managed == {task.id: expected}
         assert tasks.get(task.id) == task
-        assert tasks.list_running_runs_for_tasks([task.id]) == []
+        assert tasks.list_runs(task.id)[0] == []
     finally:
         set_envelope_cipher(cipher, domain=FACTORY_ENVELOPE_DOMAIN)
         request.app.state.factory = original

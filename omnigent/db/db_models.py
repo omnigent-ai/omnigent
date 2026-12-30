@@ -1699,6 +1699,9 @@ class SqlConversationItem(ConversationBase):
     )
 
 
+# Width of the ``conversation_labels.key`` column. Route handlers refuse longer keys
+# before any per-key work, so a request cannot make the server scan an oversized key.
+LABEL_KEY_MAX_LEN = 128
 # Width of the ``conversation_labels.value`` column. Exported so the store
 # (and the session-status error-label path) can clamp values to fit instead
 # of letting an over-length write raise ``DataError`` on PostgreSQL.
@@ -1748,7 +1751,7 @@ class SqlConversationLabel(ConversationBase):
         Uuid16(),
         primary_key=True,
     )
-    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    key: Mapped[str] = mapped_column(String(LABEL_KEY_MAX_LEN), primary_key=True)
     value: Mapped[str] = mapped_column(String(LABEL_VALUE_MAX_LEN))
     updated_at: Mapped[int] = mapped_column(Integer)
 

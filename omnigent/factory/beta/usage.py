@@ -33,7 +33,7 @@ _logger = logging.getLogger(__name__)
 EVENT_PROPERTIES: dict[str, frozenset[str]] = {
     "session.started": frozenset(),
     "ticket.filed": frozenset(),
-    "ticket.updated": frozenset({"changes"}),
+    "ticket.updated": frozenset({"changes", "outcome"}),
     "ticket.commented": frozenset({"audience"}),
     "ticket.asked": frozenset({"reason"}),
     "ticket.approved": frozenset({"action", "kind"}),
@@ -43,13 +43,16 @@ EVENT_PROPERTIES: dict[str, frozenset[str]] = {
     "turn.ended": frozenset({"status"}),
 }
 ROLE_FIELDS = frozenset({"name", "instructions", "agent_id", "model", "effort", "scope"})
-TICKET_CHANGES = frozenset({"stage", "labels", "title", "description", "related"})
+TICKET_CHANGES = frozenset({"stage", "labels", "title", "description", "related", "priority"})
 PROPERTY_VALUES = {
     "audience": frozenset({"human", "agents"}),
     "reason": frozenset({"question", "product-ok", "risk-ok", "owner-ok", "approved"}),
     "action": frozenset({"approve", "withdraw"}),
     "kind": frozenset({"builtin", "custom"}),
+    "outcome": frozenset({"done", "cancelled", "reopened"}),
 }
+#: Who caused an event, in the debug mirror only.
+AUTHOR_KINDS = frozenset({"person", "lead", "role", "agent"})
 TURN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 USAGE_DAYS_MAX = min(DAY_RANGE_MAX, EVENT_STREAMS["usage"].ttl_days)
 #: Bound both database work and memory, even on projects with many surviving records.
@@ -154,6 +157,7 @@ def record(
     session_id: str | None = None,
     subject_id: str | None = None,
     props: dict[str, Any] | None = None,
+    author: str | None = None,
     event_id: str | None = None,
     created_at: int | None = None,
 ) -> None:
@@ -187,6 +191,7 @@ def record(
                 project_id=project_id,
                 event=name,
                 subject_id=subject_id,
+                **({"author": author} if author in AUTHOR_KINDS else {}),
                 **payload["props"],
             ),
         )

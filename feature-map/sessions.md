@@ -60,9 +60,15 @@ the header menu), and each place is a separate entry point.
   independent chats fit in two rows and two columns. Grids live at `/grid/<id>`
   and are saved only in this browser, scoped to server and user.
 - `pin`: standalone sessions and family representatives move to Pinned and back;
-  pinning a representative moves its whole family.
+  pinning a representative moves its whole family. When an embedding client keeps
+  pins to the viewer's own sessions (`pinsIncludeShared` or `sharedAvailable` set to
+  false), a row the viewer doesn't own offers no Pin, as its hover button or in its row
+  and right-click menus. A shared session pinned earlier keeps its pin but stays out of
+  Pinned and offers no Unpin on its row.
 - `pin-undo`: unpinning shows an Undo toast that re-pins the session into its
-  old Pinned slot. Dragging a pinned row into a folder unpins it without one.
+  old Pinned slot. The toast closes after 5 seconds, even while the pointer rests on
+  it, and its × closes it at once. Dragging a pinned row into a folder unpins it
+  without one.
 - `pin-reorder`: drag a pinned row onto another pinned row to change the Pinned
   order, which persists across reloads; dropping an unpinned row onto a pinned
   row pins it above or below that row, by the half it's released over, and
@@ -1397,6 +1403,8 @@ the latest summary and the turns it kept. Past the import caps it keeps the last
 compaction onward and says so.
 Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
+From a script, `omnigent host attach <session-id> --workspace <dir> [--host <id>]`
+does the same on an online host.
 
 **Sidebar row:** hover a row and open its menu, or right-click the row. On a
 non-touch desktop with a sidebar narrower than 320px, hover opens actions in an

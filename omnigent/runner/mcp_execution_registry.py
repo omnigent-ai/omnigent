@@ -26,6 +26,13 @@ _executing_operation: ContextVar[tuple[str, str] | None] = ContextVar(
     "executing_mcp_operation", default=None
 )
 
+
+def executing_operation_id(session_id: str) -> str | None:
+    """The id of the forwarded MCP operation running *session_id*'s current tool, if any."""
+    operation = _executing_operation.get()
+    return operation[1] if operation is not None and operation[0] == session_id else None
+
+
 # Private runner/server protocol fields. The detached error is only actionable
 # when the caller can prove it still owns the matching operation locally.
 MCP_OPERATION_ID_PARAM = "_omnigent_operation_id"
