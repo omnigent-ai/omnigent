@@ -3278,7 +3278,7 @@ class CodexNativeAppServer:
 
     async def _pin_effective_model_provider(self, client: CodexAppServerClient) -> None:
         """
-        Repoint the launch's ``model_provider`` pin at Codex's effective provider.
+        Persist Codex's effective provider attribution and ``model_provider`` pin.
 
         A managed config layer outranks ``-c model_provider``, but a ``--remote``
         TUI still starts its thread under the pinned provider, and Codex 0.166+
@@ -3287,13 +3287,15 @@ class CodexNativeAppServer:
         :param client: Initialized startup client.
         :returns: None.
         """
-        if (
-            self.codex_cli_version is not None
-            and self.codex_cli_version < _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
-        ) or not any(
+        check_model_provider = (
+            self.codex_cli_version is None
+            or self.codex_cli_version >= _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
+        ) and any(
             override.startswith(_MODEL_PROVIDER_OVERRIDE_PREFIX)
             for override in self.config_overrides
-        ):
+        )
+        refresh_attribution = bool(self.app_server_command)
+        if not refresh_attribution and not check_model_provider:
             return
         try:
             response = await asyncio.wait_for(
@@ -3305,6 +3307,22 @@ class CodexNativeAppServer:
             return
         result = response.get("result")
         config = result.get("config") if isinstance(result, dict) else None
+        providers = config.get("model_providers") if isinstance(config, dict) else None
+        if refresh_attribution and isinstance(providers, dict) and providers:
+            # Wrappers add launch-only attribution that is absent from their saved layer.
+            try:
+                self.config_overrides = materialize_codex_provider_config(
+                    self.codex_home,
+                    self.config_overrides,
+                    client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
+                    effective_providers=providers,
+                )
+            except Exception:
+                _logger.warning(
+                    "Could not persist Codex's effective provider attribution", exc_info=True
+                )
+        if not check_model_provider:
+            return
         effective = config.get("model_provider") if isinstance(config, dict) else None
         if not isinstance(effective, str) or not effective:
             return
