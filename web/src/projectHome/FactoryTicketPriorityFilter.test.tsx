@@ -1,13 +1,16 @@
 // Guard stage queries, remembered navigation and mixed-server refusal at the HTTP boundary.
 import { useState } from "react";
 import userEvent from "@testing-library/user-event";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { serveFactoryHttp } from "@/test/factoryHttp";
 import { FactoryTicketBoard } from "./FactoryTicketBoard";
+import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { readSavedTicketFilters, ticketFilterStorageKey } from "./factoryTicketFilters";
 
@@ -27,7 +30,7 @@ const rows = stages.flatMap((stage, s) =>
     description: "",
     stage_id: stage.id,
     priority,
-    labels: [],
+    labels: priority % 2 ? [{ key: "needs-human", value: `@${VIEWER} Choose an option` }] : [],
     related_ids: [],
     requested_by: VIEWER,
     owner_id: VIEWER,
@@ -35,16 +38,28 @@ const rows = stages.flatMap((stage, s) =>
     last_position: 1,
     created_at: 1700000000,
     updated_at: 1700000000,
-    ask: null,
+    ask:
+      priority % 2
+        ? {
+            reason: "question",
+            question: "Choose an option",
+            responders: [VIEWER],
+            raised_by_user_id: "author@example.com",
+          }
+        : null,
   })),
 );
-function serve(omitEcho?: string) {
-  return serveFactoryHttp((url) => {
+function serve(
+  omitEcho?: string,
+  reply = (_url: URL, response: Response): Response | Promise<Response> => response,
+) {
+  const seen = new Set<string>();
+  const answer = (url: URL) => {
     const levels = url.searchParams.getAll("priority").map(Number);
     const selected = rows.filter(
       (row) =>
         (!levels.length || levels.includes(row.priority)) &&
-        (!url.searchParams.has("needs") || row.priority % 2 === 1),
+        (!url.searchParams.has("needs") || row.ask !== null),
     );
     const echo =
       levels.length && !url.pathname.endsWith(omitEcho ?? "unused")
@@ -90,8 +105,8 @@ function serve(omitEcho?: string) {
           .map((row) => ({
             ticket_id: row.id,
             last_position: 1,
-            seen_position: row.priority === 2 ? 1 : null,
-            unread: row.priority !== 2,
+            seen_position: row.priority === 2 || seen.has(row.id) ? 1 : null,
+            unread: row.priority !== 2 && !seen.has(row.id),
           })),
       );
     if (url.pathname === `${BASE}/tickets/search`)
@@ -99,9 +114,37 @@ function serve(omitEcho?: string) {
         selected.map((row) => ({ ...row, match: { field: "title", snippet: "", ranges: [] } })),
       );
     if (url.pathname === `${BASE}/tickets/owner-candidates`) return page([]);
+    const ticket = rows.find((row) => url.pathname.startsWith(`${BASE}/tickets/${row.id}`));
+    if (ticket) {
+      if (url.pathname.endsWith("/seen")) {
+        seen.add(ticket.id);
+        return Response.json({ ticket_id: ticket.id, seen_position: 1 });
+      }
+      if (url.pathname.endsWith("/events"))
+        return page([
+          {
+            id: "comment",
+            position: 1,
+            kind: "comment",
+            user_id: VIEWER,
+            session_id: null,
+            payload: { text: "Priority update" },
+            created_at: 1700000000,
+          },
+        ]);
+      if (url.pathname.endsWith("/sign-offs"))
+        return Response.json({ pending: [], approvals: [], stored_commits: [], last_position: 1 });
+      if (url.pathname === `${BASE}/tickets/${ticket.id}`) return Response.json(ticket);
+      if (
+        ["/sessions", "/attachments", "/pull-requests"].some((path) => url.pathname.endsWith(path))
+      )
+        return page([]);
+    }
+    if (url.pathname === `${BASE}/identities`) return page([]);
     if (url.pathname === "/v1/me") return Response.json({ user_id: VIEWER });
     throw new Error(`Unexpected request ${url.pathname}${url.search}`);
-  });
+  };
+  return serveFactoryHttp((url) => reply(url, answer(url)));
 }
 function Location() {
   const location = useLocation();
@@ -120,6 +163,9 @@ function Location() {
 }
 function Board() {
   const [search, setSearch] = useState("");
+  const location = useLocation();
+  const navigate = useNavigate();
+  const ticketId = new URLSearchParams(location.search).get("ticket");
   return (
     <>
       <input
@@ -143,9 +189,21 @@ function Board() {
         rulesOpen={false}
         rulesView={null}
         searchQuery={search}
-        selectedTicketId={null}
+        selectedTicketId={ticketId}
         scrollPaused={false}
       />
+      {ticketId && (
+        <FactoryTicketPanel
+          projectId={PROJECT}
+          ticketId={ticketId}
+          stages={stages}
+          canEdit={false}
+          boardHref="/board"
+          expanded={false}
+          onExpandedChange={() => {}}
+          onClose={() => navigate("/board")}
+        />
+      )}
     </>
   );
 }
@@ -153,19 +211,21 @@ function mount(entry = "/board", entries = [entry]) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = render(
     <QueryClientProvider client={client}>
-      <TooltipProvider>
-        <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
-          <Link to="/away">Leave</Link>
-          <Link to="/board">Return</Link>
-          <Location />
-          <CardStatusProvider projectId={PROJECT} enabled={false} visible>
-            <Routes>
-              <Route path="/board" element={<Board />} />
-              <Route path="/away" element={<p>Away</p>} />
-            </Routes>
-          </CardStatusProvider>
-        </MemoryRouter>
-      </TooltipProvider>
+      <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
+            <Link to="/away">Leave</Link>
+            <Link to="/board">Return</Link>
+            <Location />
+            <CardStatusProvider projectId={PROJECT} enabled={false} visible>
+              <Routes>
+                <Route path="/board" element={<Board />} />
+                <Route path="/away" element={<p>Away</p>} />
+              </Routes>
+            </CardStatusProvider>
+          </MemoryRouter>
+        </TooltipProvider>
+      </CapabilitiesProvider>
     </QueryClientProvider>,
   );
   return { ...view, client };
@@ -251,6 +311,70 @@ it("chooses multiple levels, persists reloads and keeps counts and unread marker
   await expectStages(5);
   expect(params().has("priority")).toBe(false);
   expect(readSavedTicketFilters(STORAGE).priorities).toBeUndefined();
+  view.client.clear();
+});
+
+it.each([
+  { scenario: "without a refetch", delayed: false, needs: false },
+  { scenario: "after an in-flight lane response arrives", delayed: true, needs: false },
+  { scenario: "with Needs You without a refetch", delayed: false, needs: true },
+  {
+    scenario: "with Needs You after an in-flight lane response arrives",
+    delayed: true,
+    needs: true,
+  },
+])("clears a priority-filtered ticket's dot $scenario", async ({ delayed, needs }) => {
+  let releaseLane!: () => void;
+  const laneHeld = new Promise<void>((resolve) => {
+    releaseLane = resolve;
+  });
+  let laneStarted!: () => void;
+  const lanePending = new Promise<void>((resolve) => {
+    laneStarted = resolve;
+  });
+  let releaseSeen!: () => void;
+  const seenHeld = new Promise<void>((resolve) => {
+    releaseSeen = resolve;
+  });
+  let holdLane = false;
+  serve(undefined, async (url, response) => {
+    if (url.pathname.endsWith("/seen")) await seenHeld;
+    if (
+      holdLane &&
+      url.pathname === `${BASE}/tickets` &&
+      url.searchParams.get("stage_id") === "open"
+    ) {
+      holdLane = false;
+      laneStarted();
+      await laneHeld;
+    }
+    return response;
+  });
+  const view = mount(`/board?${needs ? "needs=you&" : ""}priority=1`);
+  await expectStages(1);
+  const lane = within(screen.getByRole("region", { name: "Open" }));
+  const marker = () => lane.getByTestId("factory-card-comments");
+  expect(marker()).toHaveAttribute("data-unread");
+  // Hold any refresh so the cached marker must clear from the acknowledgement itself.
+  holdLane = true;
+  let refresh: Promise<void> | undefined;
+  if (delayed) {
+    refresh = view.client.invalidateQueries({
+      predicate: (query) => query.queryKey.includes("lane"),
+    });
+    await lanePending;
+  }
+  fireEvent.click(lane.getByRole("link", { name: /Open work 1/ }));
+  await screen.findByText("Priority update");
+  await act(async () => releaseSeen());
+  if (delayed) {
+    await act(async () => {
+      releaseLane();
+      await refresh;
+    });
+  }
+  await waitFor(() => expect(marker()).not.toHaveAttribute("data-unread"));
+  view.unmount();
   view.client.clear();
 });
 

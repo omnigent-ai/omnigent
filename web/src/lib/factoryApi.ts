@@ -580,6 +580,21 @@ export const factoryKeys = {
         ? []
         : ["priority", [...new Set(actions.priority)].toSorted()]),
     ] as const,
+  boardStageLanes: (projectId: string, viewer: string | null) => {
+    const prefix = factoryKeys.boardView(projectId, viewer, {}).slice(0, -2);
+    return ({ queryKey }: { queryKey: readonly unknown[] }) => {
+      if (!prefix.every((part, index) => queryKey[index] === part)) return false;
+      const [needs, owner, segment, priorities, lane] = queryKey.slice(prefix.length);
+      return (
+        owner === null &&
+        ((needs === null && segment === "lane") ||
+          ((needs === null || typeof needs === "string") &&
+            segment === "priority" &&
+            Array.isArray(priorities) &&
+            lane === "lane"))
+      );
+    };
+  },
   boardReadState: (projectId: string, viewer: string | null) =>
     [
       "factory",

@@ -738,7 +738,7 @@ function useMarkSeen(
   const queryClient = useQueryClient();
   useEffect(() => {
     if (lastPosition === undefined) return;
-    const laneKey = [...factoryKeys.boardView(projectId, viewerId, {}), "lane"];
+    const isStageLane = factoryKeys.boardStageLanes(projectId, viewerId);
     markTicketSeen(projectId, ticketId, lastPosition)
       .then(async ({ seen_position }) => {
         // Recorded first, so a board marker read already in flight can't lower it.
@@ -752,11 +752,12 @@ function useMarkSeen(
         // A stale lane response must not restore a marker the server acknowledged.
         const interrupted = queryClient
           .getQueryCache()
-          .findAll({ queryKey: laneKey, predicate: (query) => query.state.fetchStatus !== "idle" })
+          .findAll({
+            predicate: (query) => isStageLane(query) && query.state.fetchStatus !== "idle",
+          })
           .map((query) => ({ query, meta: query.state.fetchMeta }));
         const interruptedKeys = new Set(interrupted.map(({ query }) => query.queryHash));
         await queryClient.cancelQueries({
-          queryKey: laneKey,
           predicate: (query) => interruptedKeys.has(query.queryHash),
         });
         queryClient.setQueriesData<TicketReadPages>(
@@ -779,7 +780,7 @@ function useMarkSeen(
             ),
         );
         queryClient.setQueriesData<InfiniteData<LanePage>>(
-          { queryKey: laneKey },
+          { predicate: isStageLane },
           (data) =>
             data && {
               ...data,
