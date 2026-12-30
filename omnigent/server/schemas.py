@@ -6800,6 +6800,14 @@ class ManagedMemorySettings(BaseModel):
     enabled: bool = Field(strict=True)
 
 
+class CodexHookAutoApproveSettings(BaseModel):
+    """The caller's opt-in to trusting Codex hooks without an approval card."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(strict=True)
+
+
 class SessionTitleInstructionsRequest(BaseModel):
     """Replace the caller's title instructions; null or blank clears them.
 

@@ -844,6 +844,20 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
 
     published_events: list[dict[str, Any]] = []
     forward_calls: list[dict[str, Any]] = []
+    review_availability: list[bool] = []
+    review_started = asyncio.Event()
+
+    async def observe_hook_review(**kwargs: Any) -> None:
+        review_availability.append(kwargs["auto_approve_hooks_available"])
+        review_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.permissions.supervise_codex_hook_review_mirror",
+        observe_hook_review,
+    )
+    # The hook-review mirror only starts for a launch that has a live terminal.
+    monkeypatch.setattr(orchestration, "_codex_exit_watch_decision", lambda **_: (object(), None))
     preload_calls: list[tuple[str, str, list[str] | None, str | None]] = []
     effort_calls: list[tuple[str, str, object]] = []
     plan_calls: list[tuple[str, str, str | None, object]] = []
@@ -900,6 +914,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         :returns: None.
         """
         forward_calls.append(kwargs)
+        await review_started.wait()
 
     monkeypatch.setattr(
         codex_app_mod,
@@ -946,6 +961,8 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     agent_spec = AgentSpec(
         spec_version=1,
         name="codex",
+        # Varied with the directory so both values reach the hook-review mirror.
+        codex_auto_approve_hooks_available=rotated,
         instructions="Be a concise, careful coding assistant.",
         executor=ExecutorSpec(
             type="omnigent",
@@ -1002,12 +1019,13 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             session_init=session_init,
             ensure_comment_relay=_ensure_relay,
         )
-        await asyncio.sleep(0)
+        await asyncio.wait_for(review_started.wait(), timeout=5)
         remembered_dir = orchestration._AUTO_CODEX_BRIDGE_DIRS.get(session_id)
     finally:
         runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
 
+    assert review_availability == [rotated]
     assert terminal_view.id == "terminal_codex_main"
     assert app_server.started is True
     expected_codex_home = codex_native_bridge.codex_home_for_bridge_dir(bridge_dir)

@@ -64,6 +64,7 @@ const SERVER_INFO: ServerInfo = {
   sibling_sessions: true,
   enabled_connections: ["mcp"],
   session_title_instructions: true,
+  codex_auto_approve_hooks: true,
   agent_install: true,
   agent_detail: true,
   features: { custom_agents_settings_ui: true },
@@ -171,6 +172,7 @@ const ROUTES: readonly SettingsRoute[] = [
     },
   },
   { url: "/v1/settings/session-title-instructions", body: { instructions: null, max_chars: 500 } },
+  { url: "/v1/settings/codex-auto-approve-hooks", body: { enabled: false } },
   {
     url: "/v1/mcp-registry/services",
     body: {
@@ -580,7 +582,10 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       ),
       "open-in-desktop-app": "Already running in the desktop app.",
     },
-    states: { "session-title-instructions": ["loaded"] },
+    states: {
+      "session-title-instructions": ["loaded"],
+      "codex-auto-approve-hooks": ["loaded"],
+    },
     setup: () => {
       vi.stubGlobal("omnigentDesktop", {
         kind: "electron",
@@ -727,7 +732,10 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     scenario: "web",
     ready: [TITLES_LOADED],
     hides: GENERAL_WEB_HIDES,
-    states: { "session-title-instructions": ["loaded"] },
+    states: {
+      "session-title-instructions": ["loaded"],
+      "codex-auto-approve-hooks": ["loaded"],
+    },
   },
   {
     section: "managed-memory",
@@ -802,7 +810,10 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     hides: Object.fromEntries(
       Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-open-destination"),
     ),
-    states: { "session-title-instructions": ["loaded"] },
+    states: {
+      "session-title-instructions": ["loaded"],
+      "codex-auto-approve-hooks": ["loaded"],
+    },
   },
   {
     section: "general",
@@ -812,7 +823,10 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     hides: Object.fromEntries(
       Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-refresh"),
     ),
-    states: { "session-title-instructions": ["loaded"] },
+    states: {
+      "session-title-instructions": ["loaded"],
+      "codex-auto-approve-hooks": ["loaded"],
+    },
   },
   {
     section: "general",
@@ -831,6 +845,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ),
     states: {
       "session-title-instructions": ["loaded"],
+      "codex-auto-approve-hooks": ["loaded"],
       "chrome-browser-profile-setup": ["editable"],
     },
     routes: [
@@ -861,6 +876,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ),
     states: {
       "session-title-instructions": ["loaded"],
+      "codex-auto-approve-hooks": ["loaded"],
       "chrome-browser-host-chrome": ["read failed"],
       "chrome-browser-profile-setup": ["editable"],
     },
@@ -878,10 +894,24 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "general",
+    scenario: "web › Codex hook review setting failed to load",
+    ready: [TITLES_LOADED, { label: "Retry loading Codex hook review setting" }],
+    hides: GENERAL_WEB_HIDES,
+    states: {
+      "session-title-instructions": ["loaded"],
+      "codex-auto-approve-hooks": ["load failed"],
+    },
+    routes: [{ url: "/v1/settings/codex-auto-approve-hooks", status: 500, body: {} }],
+  },
+  {
+    section: "general",
     scenario: "web › title instructions saved",
     ready: [TITLES_SAVED],
     hides: GENERAL_WEB_HIDES,
-    states: { "session-title-instructions": ["saved"] },
+    states: {
+      "session-title-instructions": ["saved"],
+      "codex-auto-approve-hooks": ["loaded"],
+    },
     routes: [
       {
         url: "/v1/settings/session-title-instructions",
@@ -894,7 +924,10 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     scenario: "web › title instructions failed to load",
     ready: [TITLES_FAILED],
     hides: GENERAL_WEB_HIDES,
-    states: { "session-title-instructions": ["load failed"] },
+    states: {
+      "session-title-instructions": ["load failed"],
+      "codex-auto-approve-hooks": ["loaded"],
+    },
     routes: [
       {
         url: "/v1/settings/session-title-instructions",
@@ -1617,6 +1650,43 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
       .map((id) => [id, "Its tab list sits above its rows, so its page isn't audited yet."]),
   ),
 };
+
+it("keeps the Codex hook review row and its controls owned after Retry", async () => {
+  resetScenario();
+  const routes = settingsRouteTable([
+    ...ROUTES,
+    { url: "/v1/settings/codex-auto-approve-hooks", status: 500, body: {} },
+  ]);
+  vi.stubGlobal("fetch", routes.fetch);
+  const client = renderSettingsPage("/settings/general");
+  await screen.findByRole("button", { name: "Retry loading Codex hook review setting" });
+  await waitUntilSettled({ client, routes });
+  routes.set({ url: "/v1/settings/codex-auto-approve-hooks", body: { enabled: false } });
+  await userEvent.click(
+    screen.getByRole("button", { name: "Retry loading Codex hook review setting" }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByRole("switch", {
+        name: "Automatically approve Codex hook reviews",
+      }),
+    ).toBeEnabled(),
+  );
+  await waitUntilSettled({ client, routes });
+  expect(
+    wholePageProblems({
+      where: "general › Codex hook review Retry",
+      catalog: SECTION_CATALOGS.general,
+      entries: new Map(SETTINGS_ENTRIES.map((entry) => [entry.id, entry])),
+      hides: GENERAL_WEB_HIDES,
+      drivenStates: new Map([
+        ["session-title-instructions", new Set(["loaded"])],
+        ["codex-auto-approve-hooks", new Set(["loaded"])],
+      ]),
+    }),
+  ).toEqual([]);
+  expect(routes.unmatched).toEqual([]);
+});
 
 describe("every Settings section, rendered by the real page", () => {
   it("answers to the catalog in every audited section but Harnesses", async () => {

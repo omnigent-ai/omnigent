@@ -28,6 +28,7 @@ from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Agent, Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.factory.role_launch import role_requires_approval
+from omnigent.harnesses.codex_native.permissions import CODEX_HOOK_PREFERENCE_HEADER
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.mcp_selection import (
@@ -576,6 +577,12 @@ def register_agent_routes(
             memory_on = not memory_opted_out
         selection_headers[MEMORY_OPT_OUT_HEADER] = "1" if memory_opted_out else "0"
         selection_headers[MEMORY_PREFERENCE_HEADER] = "1" if preference_on else "0"
+        codex_hooks_available = getattr(
+            request.app.state, "codex_auto_approve_hooks_available", None
+        )
+        selection_headers[CODEX_HOOK_PREFERENCE_HEADER] = (
+            "1" if codex_hooks_available is not None and await codex_hooks_available() else "0"
+        )
         selection_headers[MEMORY_HEADER] = "1" if memory_on else "0"
         memory_search_available = getattr(request.app.state, "memory_search_available", None)
         selection_headers[MEMORY_SEARCH_HEADER] = (

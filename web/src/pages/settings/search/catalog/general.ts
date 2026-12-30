@@ -56,6 +56,24 @@ export const SESSION_TITLE_INSTRUCTIONS_ENTRY = settingsEntry({
   },
 });
 
+export const CODEX_AUTO_APPROVE_HOOKS_ENTRY = settingsEntry({
+  id: "codex-auto-approve-hooks",
+  section: "general",
+  available: (availability) => availability.codexAutoApproveHooks,
+  label: "Automatically approve Codex hook reviews",
+  description:
+    'When Codex shows a "Hooks need review" prompt, automatically choose "Trust all and continue" so new or changed hook commands can run without manual approval. Does not change tool approval or sandbox settings.',
+  keywords: ["codex", "hooks", "hook review", "trust", "auto approve"],
+  parts: {
+    toggle: "Automatically approve Codex hook reviews",
+    retry: "Retry loading Codex hook review setting",
+  },
+  presence: {
+    toggle: { states: ["loaded"] },
+    retry: { states: ["load failed"] },
+  },
+});
+
 export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   id: "open-subagents-in-panel",
   section: "general",
@@ -386,6 +404,7 @@ export const GENERAL_SETTINGS = [
   ALWAYS_STEER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
+  CODEX_AUTO_APPROVE_HOOKS_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,

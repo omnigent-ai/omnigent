@@ -7,6 +7,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+import zstandard
 from sqlalchemy import column, insert, table
 
 from omnigent.db.db_models import workspace_scope
@@ -378,3 +379,33 @@ def test_concurrent_choices_leave_exactly_one_main_session(
     # The loser is told what won, and the stored id is the winner's.
     assert results[loser] == winner
     assert stores[0].read_main_session(user_id=ALICE) == winner
+
+
+def test_codex_hook_choice_is_private_and_defaults_off(store: UserSettingsStore) -> None:
+    assert store.get_codex_auto_approve_hooks(user_id=ALICE) is False
+    assert store.save_codex_auto_approve_hooks(True, user_id=ALICE) is True
+    assert store.get_codex_auto_approve_hooks(user_id=ALICE) is True
+    assert store.get_codex_auto_approve_hooks(user_id=BOB) is False
+    assert store.get_codex_auto_approve_hooks(user_id=None) is False
+    assert store.save_codex_auto_approve_hooks(True, user_id=None) is True
+    assert store.save_codex_auto_approve_hooks(False, user_id=ALICE) is False
+    assert store.get_codex_auto_approve_hooks(user_id=None) is True
+    with workspace_scope(101):
+        assert store.get_codex_auto_approve_hooks(user_id=None) is False
+        assert store.get_codex_auto_approve_hooks(user_id=ALICE) is False
+        store.save_codex_auto_approve_hooks(True, user_id=ALICE)
+    assert store.get_codex_auto_approve_hooks(user_id=ALICE) is False
+    with workspace_scope(101):
+        assert store.get_codex_auto_approve_hooks(user_id=ALICE) is True
+
+
+@pytest.mark.parametrize("stored", [b"yes", b"TRUE", b"1", b"\xff\xfe", b"\x00\x01bad"])
+def test_unreadable_codex_hook_choice_fails_closed(
+    store: UserSettingsStore, db_uri: str, stored: bytes
+) -> None:
+    from omnigent.stores.user_settings_store import CODEX_AUTO_APPROVE_HOOKS_PREFERENCE_KEY
+
+    _write_raw_value(db_uri, ALICE, stored, key=CODEX_AUTO_APPROVE_HOOKS_PREFERENCE_KEY)
+    assert store.get_codex_auto_approve_hooks(user_id=ALICE) is False
+    with pytest.raises((ValueError, zstandard.ZstdError)):
+        store.get_codex_auto_approve_hooks(user_id=ALICE, strict=True)

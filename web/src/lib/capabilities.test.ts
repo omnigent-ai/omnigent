@@ -863,6 +863,14 @@ describe("custom agents settings capability", () => {
   );
 
   it.each([undefined, false, "true", true])(
+    "parses codex_auto_approve_hooks strictly: %s",
+    async (stored) => {
+      const parsed = await probe({ codex_auto_approve_hooks: stored });
+      expect(parsed.codex_auto_approve_hooks).toBe(stored === true);
+    },
+  );
+
+  it.each([undefined, false, "true", true])(
     "requires explicit support for PR comment anchors: %s",
     async (supported) => {
       expect((await probe({ comment_anchor_metadata: supported })).comment_anchor_metadata).toBe(

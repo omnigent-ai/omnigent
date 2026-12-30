@@ -1928,6 +1928,21 @@
         "title": "CodexGoalResponse",
         "type": "object"
       },
+      "CodexHookAutoApproveSettings": {
+        "additionalProperties": false,
+        "description": "The caller's opt-in to trusting Codex hooks without an approval card.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "CodexHookAutoApproveSettings",
+        "type": "object"
+      },
       "Comment": {
         "description": "A single review comment anchored to a text range in a file.",
         "properties": {
@@ -9201,6 +9216,11 @@
           "chrome_browser_profile_setup": {
             "default": false,
             "title": "Chrome Browser Profile Setup",
+            "type": "boolean"
+          },
+          "codex_auto_approve_hooks": {
+            "default": false,
+            "title": "Codex Auto Approve Hooks",
             "type": "boolean"
           },
           "codex_nonblocking_decline": {
@@ -32076,6 +32096,66 @@
         "summary": "Fork Session",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/settings/codex-auto-approve-hooks": {
+      "get": {
+        "operationId": "get_codex_auto_approve_hooks_v1_settings_codex_auto_approve_hooks_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodexHookAutoApproveSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Codex Auto Approve Hooks",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "operationId": "save_codex_auto_approve_hooks_v1_settings_codex_auto_approve_hooks_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodexHookAutoApproveSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodexHookAutoApproveSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Codex Auto Approve Hooks",
+        "tags": [
+          "settings"
         ]
       }
     },

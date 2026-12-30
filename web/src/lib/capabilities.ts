@@ -506,6 +506,8 @@ export interface ServerInfo {
    * (``/v1/settings/session-title-instructions``); absent on older servers (off).
    */
   session_title_instructions?: boolean;
+  /** The server stores each user's Codex hook review preference; absent on older servers (off). */
+  codex_auto_approve_hooks?: boolean;
   /**
    * True when Smart Routing creates start in automatic review and accept
    * ``automatic_approval: false`` to opt out; absent on older servers (off).
@@ -1076,6 +1078,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         space_drafts: data.space_drafts === true,
         space_shared_list: data.space_shared_list === true,
         session_title_instructions: data.session_title_instructions === true,
+        codex_auto_approve_hooks: data.codex_auto_approve_hooks === true,
         smart_routing_automatic_approval: data.smart_routing_automatic_approval === true,
         admin_view: data.admin_view === true,
         comment_anchor_metadata: data.comment_anchor_metadata === true,

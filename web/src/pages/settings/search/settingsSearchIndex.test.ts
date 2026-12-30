@@ -64,6 +64,7 @@ const SHOWN: SettingsAvailability = {
   integrationProviders: { github: true, databricks: true },
   projectKanban: true,
   sessionTitleInstructions: true,
+  codexAutoApproveHooks: true,
   proactiveAgent: true,
   memory: true,
   pullRequestsV2: true,
@@ -84,6 +85,7 @@ const HIDDEN: SettingsAvailability = {
   integrationProviders: { github: false, databricks: false },
   projectKanban: false,
   sessionTitleInstructions: false,
+  codexAutoApproveHooks: false,
   proactiveAgent: false,
   memory: false,
   pullRequestsV2: false,
@@ -301,6 +303,7 @@ describe("availability", () => {
     ["project-kanban-board", "projectKanban"],
     ["project-kanban-nested-cards", "projectKanban"],
     ["session-title-instructions", "sessionTitleInstructions"],
+    ["codex-auto-approve-hooks", "codexAutoApproveHooks"],
     ["proactive-agent", "proactiveAgent"],
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
     ["pull-request-open-destination", "pullRequestsV2"],
@@ -314,6 +317,17 @@ describe("availability", () => {
     expect(offered({ ...HIDDEN, [gate]: true })).toContain(id);
   });
 });
+
+it.each(["codex", "hooks", "hook review", "trust", "auto approve"])(
+  "finds the Codex hook review setting by %s",
+  (query) => {
+    const found = searchSettings(
+      query,
+      settingsSearchTargets(SETTINGS_ENTRIES, SECTIONS, SHOWN),
+    ).map((result) => result.target.key);
+    expect(found).toContain("codex-auto-approve-hooks");
+  },
+);
 
 it.each(["pull request refresh", "faster", "api budget"])(
   "finds the open pull request's refresh by %s",

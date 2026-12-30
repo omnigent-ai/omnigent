@@ -50,6 +50,20 @@ it("offers notification search results only after the shell returns settings", a
   await waitFor(() => expect(result.current.notificationSettings).toBe(true));
 });
 
+it("offers Codex hook review search results only with explicit server support and updates live", () => {
+  let info: ServerInfo | "loading" = "loading";
+  const wrapper = ({ children }: PropsWithChildren) => (
+    <CapabilitiesProvider info={info}>{children}</CapabilitiesProvider>
+  );
+  const { result, rerender } = renderHook(() => useSettingsAvailability(), { wrapper });
+  expect(result.current.codexAutoApproveHooks).toBe(false);
+  for (const supported of [undefined, false, true, false]) {
+    info = { ...FALLBACK_SERVER_INFO, codex_auto_approve_hooks: supported };
+    rerender();
+    expect(result.current.codexAutoApproveHooks).toBe(supported === true);
+  }
+});
+
 it("leaves notification search results out when an older shell has no settings", async () => {
   const { result } = renderAvailability(false, false);
   await act(async () => {});

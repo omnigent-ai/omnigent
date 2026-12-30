@@ -44,6 +44,7 @@ _logger = logging.getLogger(__name__)
 
 SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
 MANAGED_MEMORY_PREFERENCE_KEY = "managed_memory_enabled"
+CODEX_AUTO_APPROVE_HOOKS_PREFERENCE_KEY = "codex_auto_approve_hooks"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
 # The session the user last made their Main session.
@@ -204,33 +205,41 @@ class UserSettingsStore:
         except (ValueError, TypeError, zstandard.ZstdError):
             return None
 
-    def get_managed_memory_enabled(self, *, user_id: str | None, strict: bool = False) -> bool:
-        """Return the workspace user's choice; an unset preference stays enabled."""
+    def _get_boolean_preference(
+        self,
+        key: str,
+        *,
+        user_id: str | None,
+        default: bool,
+        strict: bool,
+        query_name: str,
+    ) -> bool:
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
-        with self._session("read_managed_memory_enabled") as session:
+        with self._session(query_name) as session:
             raw = session.scalar(
                 select(type_coerce(SqlPreference.value, LargeBinary)).where(
                     SqlPreference.workspace_id == current_workspace_id(),
                     SqlPreference.user_id == preference_user_id,
-                    SqlPreference.key == MANAGED_MEMORY_PREFERENCE_KEY,
+                    SqlPreference.key == key,
                 )
             )
         if raw is None:
-            return True
-        # Unexpected stored values must not silently re-enable memory.
+            return default
+        # Corrupt values must not silently enable a preference.
         try:
             value = decode(raw, max_decoded_bytes=16)
             if value not in ("true", "false"):
-                raise ValueError("Invalid managed memory preference")
+                raise ValueError(f"Invalid boolean preference: {key}")
             return value == "true"
         except (ValueError, zstandard.ZstdError):
-            _logger.warning("Stored managed memory preference is unreadable; disabling memory")
+            _logger.warning("Stored boolean preference %s is unreadable; disabling it", key)
             if strict:
                 raise
             return False
 
-    def save_managed_memory_enabled(self, enabled: bool, *, user_id: str | None) -> bool:
-        """Persist the authenticated user's choice without changing session settings."""
+    def _save_boolean_preference(
+        self, key: str, enabled: bool, *, user_id: str | None, query_name: str
+    ) -> bool:
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
 
         def write(session: Session) -> None:
@@ -238,12 +247,50 @@ class UserSettingsStore:
             upsert_preference_row(
                 session,
                 user_id=preference_user_id,
-                key=MANAGED_MEMORY_PREFERENCE_KEY,
+                key=key,
                 value="true" if enabled else "false",
             )
 
-        run_write_transaction(self._session_immediate, "save_managed_memory_enabled", write)
+        run_write_transaction(self._session_immediate, query_name, write)
         return enabled
+
+    def get_managed_memory_enabled(self, *, user_id: str | None, strict: bool = False) -> bool:
+        """Return the workspace user's choice; an unset preference stays enabled."""
+        return self._get_boolean_preference(
+            MANAGED_MEMORY_PREFERENCE_KEY,
+            user_id=user_id,
+            default=True,
+            strict=strict,
+            query_name="read_managed_memory_enabled",
+        )
+
+    def save_managed_memory_enabled(self, enabled: bool, *, user_id: str | None) -> bool:
+        """Persist the authenticated user's choice without changing session settings."""
+        return self._save_boolean_preference(
+            MANAGED_MEMORY_PREFERENCE_KEY,
+            enabled,
+            user_id=user_id,
+            query_name="save_managed_memory_enabled",
+        )
+
+    def get_codex_auto_approve_hooks(self, *, user_id: str | None, strict: bool = False) -> bool:
+        """Trust hooks automatically only when the user explicitly opts in."""
+        return self._get_boolean_preference(
+            CODEX_AUTO_APPROVE_HOOKS_PREFERENCE_KEY,
+            user_id=user_id,
+            default=False,
+            strict=strict,
+            query_name="read_codex_auto_approve_hooks",
+        )
+
+    def save_codex_auto_approve_hooks(self, enabled: bool, *, user_id: str | None) -> bool:
+        """Persist the authenticated user's hook approval choice."""
+        return self._save_boolean_preference(
+            CODEX_AUTO_APPROVE_HOOKS_PREFERENCE_KEY,
+            enabled,
+            user_id=user_id,
+            query_name="save_codex_auto_approve_hooks",
+        )
 
     def get_session_title_instructions(self, *, user_id: str | None) -> str | None:
         """Return the user's saved title instructions, or ``None`` when unset or invalid."""
