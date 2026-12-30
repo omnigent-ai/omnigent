@@ -1701,6 +1701,44 @@ async def test_unscheduled_held_wake_sets_no_gap(
             await inputs.shutdown()
 
 
+async def test_persons_held_wake_retries_through_failure_backoff_once(
+    db_uri: str, wake_time: SimpleNamespace
+) -> None:
+    """A person's turn retries a failed wake now, like a message, but never twice at once."""
+    async with wake_environment(db_uri) as env:
+        env.stop_host()
+        env.provider.fail_on_resume = True
+        inputs = ManagedStartupInputs(env.store, env.state.host_registry)
+        app = SimpleNamespace(state=env.state)
+        try:
+            assert await _start(env, "background") == "failed"
+            assert session_wake.wake_start_failures[env.conv.id] == (1, 900)
+            assert env.state.managed_launches.unattended_backoff(env.conv.id) is not None
+            wake_time.now = 60
+            assert await _start(env, "held") == "blocked"
+            assert env.provider.calls["resume"] == 1
+            # Reaching the provider means neither failure backoff refused the person's turn.
+            _wake_held_turn(app, inputs, env.conv, person_authored=True)
+            task = session_wake.wake_starts.get(env.conv.id)
+            assert task is not None and await asyncio.wait_for(task, 10) == "failed"
+            assert env.provider.calls["resume"] == 2
+            assert session_wake.wake_start_failures[env.conv.id] == (2, 1860)
+            wake_time.now = 1800
+            assert await _start(env, "held") == "blocked"
+            env.provider.fail_on_resume = False
+            _wake_held_turn(app, inputs, env.conv, person_authored=True)
+            running = session_wake.wake_starts.get(env.conv.id)
+            assert running is not None
+            _wake_held_turn(app, inputs, env.conv, person_authored=True)
+            assert session_wake.wake_starts.get(env.conv.id) is running
+            assert await asyncio.wait_for(running, 10) == "launched"
+            assert env.provider.calls["resume"] == 3
+            assert len(env.provider.resumed) == 1
+            assert session_wake.wake_start_failures.get(env.conv.id) is None
+        finally:
+            await inputs.shutdown()
+
+
 @pytest.mark.parametrize("minutes_since_held_wake", [20, 10])
 async def test_board_wake_resumes_the_leads_stopped_sandbox(
     db_uri: str,

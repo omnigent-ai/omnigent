@@ -48,11 +48,16 @@ _held_turn_wake_started_at: WorkspaceScopedCache[str, float] = WorkspaceScopedCa
 wake_clock = time.monotonic
 
 
-def wake_due(session_id: str) -> bool:
-    """Whether a wake may start this session now: no start of it is running or backing off."""
+def wake_due(session_id: str, *, attended: bool = False) -> bool:
+    """Whether a wake may start this session now: no start of it is running or backing off.
+
+    An *attended* wake, which a person is waiting on, skips the failure backoff.
+    """
     running = wake_starts.get(session_id)
     if running is not None and not running.done():
         return False
+    if attended:
+        return True
     failed = wake_start_failures.get(session_id)
     return failed is None or wake_clock() >= failed[1]
 
@@ -69,7 +74,8 @@ def start_held_turn_wake(
     """Space held-turn wake starts without changing ordinary wakes or failure backoff.
 
     Only a scheduled task records a start; skipped attempts never extend the gap.
-    A turn a person wrote starts like an ordinary wake but still records its start.
+    A turn a person wrote starts like a message in the session: it skips this gap and
+    failure backoff, but not a start already running, and still records its start.
     """
     from omnigent.server.managed_hosts import UNATTENDED_RELAUNCH_BACKOFF_BASE_S
 
@@ -79,7 +85,12 @@ def start_held_turn_wake(
     if gapped and not person_authored:
         return None
     task = start_session_wake(
-        conv, app_state, conversation_store, runner_router, failure_message=failure_message
+        conv,
+        app_state,
+        conversation_store,
+        runner_router,
+        failure_message=failure_message,
+        attended=person_authored,
     )
     if task is not None:
         _held_turn_wake_started_at[conv.id] = now
@@ -96,6 +107,7 @@ def start_session_wake(
     failure_message: str,
     runner_only: bool = False,
     expected_host_id: str | None = None,
+    attended: bool = False,
 ) -> asyncio.Task[SessionWakeOutcome] | None:
     """Start *conv*'s runner in the background unless a start is running or backing off.
 
@@ -106,9 +118,11 @@ def start_session_wake(
     Without *runner_only*, that host may still be resumed or relaunched; its binding
     is checked before starting and at runner bind. LAUNCHED also covers riding another
     flight's runner.
+    *attended* means a person is waiting, as on a message they sent: the start skips the
+    failure backoff here and in the launch tracker, and a failure still extends it.
     The task reports its outcome; ``None`` means deduplication or backoff prevented scheduling.
     """
-    if not wake_due(conv.id):
+    if not wake_due(conv.id, attended=attended):
         return None
     failed = wake_start_failures.get(conv.id)
 
@@ -173,7 +187,7 @@ def start_session_wake(
                 conversation_store=conversation_store,
                 runner_router=runner_router,
                 request=request,
-                unattended=True,
+                unattended=not attended,
                 runner_only=runner_only,
                 expected_host_id=expected_host_id,
                 on_outcome=report,
