@@ -10186,6 +10186,86 @@ describe("Factory board groups", () => {
     expect(recorded.slice(beforeProject).some(({ path }) => /[?&]owner=/.test(path))).toBe(false);
   });
 
+  it("shows a lane's kept first page and count at once when the board comes back", async () => {
+    let visit = 0;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path, _body, url) => {
+        const after = url.searchParams.get("after");
+        const open = url.searchParams.get("stage_id") === "open";
+        if (path.endsWith("/tickets/summary"))
+          return [
+            200,
+            {
+              stages: [
+                { id: "open", count: 2 + visit },
+                { id: "done", count: 0 },
+              ],
+            },
+          ];
+        if (!path.endsWith("/tickets")) return undefined;
+        const title = `${after ? "Later" : "First"} ${visit}`;
+        const data = open ? [ticket({ id: after ? NEW_TICKET_ID : TICKET_ID, title })] : [];
+        return [200, { data, next_cursor: open && !after ? "more" : null }];
+      },
+    });
+    const approachEnd = observeLanePages();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const board = (
+      <QueryClientProvider client={client}>
+        <TooltipProvider>
+          <MemoryRouter>
+            <FactoryTicketBoard
+              projectId={PROJECT_ID}
+              projectName="Payments"
+              viewerId="owner@example.com"
+              stages={[
+                { id: "open", name: "Open" },
+                { id: "done", name: "Done", is_complete: true },
+              ]}
+              initialStageId="open"
+              canEdit={false}
+              groupings={[]}
+              groupingsReported
+              betaViews={null}
+              viewNavigation={null}
+              rulesOpen={false}
+              rulesView={null}
+              searchQuery=""
+              selectedTicketId={null}
+              scrollPaused={false}
+            />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>
+    );
+    const rendered = render(board);
+    await screen.findByRole("link", { name: /First 0/ });
+    await approachEnd(screen.getByTestId("factory-lane-open").lastElementChild as HTMLElement);
+    await screen.findByRole("link", { name: /Later 0/ });
+    rendered.rerender(<p>Elsewhere</p>);
+    // Long enough for a query nothing watches and nothing keeps to be dropped.
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+    visit = 1;
+    const returned = recorded.length;
+    rendered.rerender(board);
+    const lane = screen.getByTestId("factory-lane-open");
+    expect(within(lane).getByRole("link", { name: /First 0/ })).toBeInTheDocument();
+    expect(within(lane).getByText("2")).toBeInTheDocument();
+    expect(within(lane).getByRole("status", { name: "Refreshing Open" })).toBeInTheDocument();
+    await within(lane).findByRole("link", { name: /First 1/ });
+    await within(lane).findByText("3");
+    expect(within(lane).queryByRole("status", { name: "Refreshing Open" })).toBeNull();
+    // Only the first page was kept and read again; later ones wait for a scroll.
+    expect(within(lane).queryByRole("link", { name: /Later/ })).toBeNull();
+    expect(recorded.slice(returned).some(({ path }) => path.includes("after="))).toBe(false);
+  });
+
   // Guards filtering across HTTP paging, count proof and real comment invalidation.
   const otherOwner = "pat@example.test";
 
@@ -12418,7 +12498,7 @@ describe("Factory board retained state", () => {
     expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
   });
 
-  // Guards the unread boundary after disposable lane pages leave for another board view.
+  // Guards the unread boundary after the lanes leave for another board view, keeping their pages.
   const unreadViews = ["stage", "search", "Owner", "seen", "aborted"];
   const unreadJourneys = [
     ...unreadViews.map((view) => ({ view, action: "Escape" })),
@@ -12527,6 +12607,7 @@ describe("Factory board retained state", () => {
           expect(
             client.getQueryCache().findAll({
               queryKey: [...factoryKeys.boardView(PROJECT_ID, "owner@example.com", {}), "lane"],
+              type: "active",
             }),
           ).toHaveLength(0),
         );
