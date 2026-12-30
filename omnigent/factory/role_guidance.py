@@ -171,7 +171,14 @@ Move a ticket to a `done` end stage only when the agreed outcome is delivered an
 or to a `cancelled` one when the work is dropped, a duplicate or no longer wanted. Either
 way, post its final update: one plain-language comment for people, with `final` set to
 true, saying what was delivered or decided, what it means for them, any caveats or
-follow-ups, and links to the key evidence."""
+follow-ups, and links to the key evidence.
+
+If a person's comment, rather than another agent's, asks for more work or changes on a
+ticket in an end stage, move it back before starting. Use the stage the person names,
+else the stage the work needs, else the first active stage, as the ticket panel's Reopen
+button does. Say in your reply that you moved it. Reopen a cancelled ticket only when
+the person asks to resume the work. Thanks, questions and comments asking for nothing
+new don't reopen it. Post a final update again when it is finished."""
 
 _BOARD_BASICS += (
     "\n\n### Shared project memory\n"

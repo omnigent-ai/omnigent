@@ -3143,10 +3143,14 @@ class FactoryNotifications:
         )
         text = str(event.payload.get("text") or "")
         author = event.actor.user_id
+        ticket_stage = project_stages(settings).get(ticket.stage_id)
+        finished = ticket_stage is not None and ticket_stage.is_complete
 
         def delivery(session: Conversation, why: str) -> _Delivery:
             worker = router is None or session.id != router.id
-            return _Delivery(session, comment_turn(ticket, author, text, why), worker)
+            return _Delivery(
+                session, comment_turn(ticket, author, text, why, finished=finished), worker
+            )
 
         if route.get("after"):
             workers = self._worker_tiers(

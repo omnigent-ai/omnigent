@@ -67,6 +67,7 @@ from omnigent.factory.notifications import (
 from omnigent.factory.responder import (
     ASKER,
     ASSIGNEE,
+    FINISHED_COMMENT_NOTE,
     LATEST,
     MENTIONED,
     MENTIONED_AWAY,
@@ -2052,6 +2053,77 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
             break
     assert len(turns) == 1 and turns[0][0] == lead and paged in turns[0][1]
     assert not board.worker._candidate_cursors
+
+
+@pytest.mark.parametrize(
+    ("stage_id", "commenter", "finished"),
+    [
+        ("done", "person", True),
+        ("cancelled", "person", True),
+        ("open", "person", False),
+        ("done", "role_mention", True),
+        ("done", "session", False),
+        ("open", "session", False),
+        ("removed", "person", False),
+    ],
+)
+async def test_comment_routes_keep_end_stage_context_outside_the_quote(
+    board: _Board, enable_agent_mentions: None, stage_id: str, commenter: str, finished: bool
+) -> None:
+    """Guard stage context across human and session routing with real stores."""
+    project = board.project()
+    lead = board.lead(project)
+    builder = board.role(project, "Builder")
+    author = board.session(project) if commenter == "session" else None
+    board.factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        actor_level=LEVEL_MANAGE,
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+                {
+                    "id": "cancelled",
+                    "name": "Cancelled",
+                    "is_complete": True,
+                    "outcome": "cancelled",
+                },
+            ]
+        },
+        moves={},
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    ticket = board.ticket(project, *([author] if author else []))
+    if stage_id != "removed":
+        tickets.update_ticket(board.factory, board.person(project), ticket, stage_id=stage_id)
+    text = "Please adjust the spacing."
+    if commenter in ("role_mention", "session"):
+        text = f"@Builder {text}"
+    board.comment(project, ticket, text, by=author)
+    if stage_id == "removed":
+        with get_or_create_engine(board.db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(SqlProjectTicket.id == ticket)
+                .values(stage_id=stage_id)
+            )
+
+    await board.worker.run_pass()
+    if commenter == "session" and stage_id == "done":
+        assert board.sent.turns == []
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+        return
+    [turn] = board.sent.turns
+    expected_session = lead if commenter == "person" else builder.active_session_id
+    assert turn.session_id == expected_session
+    assert text in turn.text
+    assert turn.text.count(FINISHED_COMMENT_NOTE) == int(finished)
+    if finished:
+        assert (
+            f"TICKET_COMMENT>>>\n\n{FINISHED_COMMENT_NOTE}\n\nOnly you were asked to answer it."
+        ) in turn.text
 
 
 @pytest.mark.asyncio
