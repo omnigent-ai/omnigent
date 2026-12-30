@@ -336,6 +336,13 @@ _DEFAULT_CACHE_TTL_SECONDS = 300
 # is generous for any realistic deployment.
 _DEFAULT_CACHE_MAX_SIZE = 64
 
+# Upper bound on ``tools/list`` pages followed for one discovery.
+# A paginated server is normally expected to terminate; a server that
+# keeps handing back fresh cursors is cut off here with an error rather
+# than looping forever. Bounded discovery (which stops at its tool
+# target) is widened to its ``discovery_limit`` when that is larger.
+_MAX_DISCOVERY_PAGES = 1000
+
 # Module-level discovery cache: bounded LRU with TTL expiration
 # (via cachetools.TTLCache). Keyed by a stable server identity
 # string (see _cache_key). Survives across ToolManager instances
@@ -917,12 +924,21 @@ class McpServerConnection:
 
         If the cache is fresh, returns cached definitions without
         calling ``tools/list``. Otherwise performs a live
-        ``tools/list`` call and updates the cache.
+        ``tools/list`` call and updates the cache. Paginated
+        ``tools/list`` responses are followed to the last page, so
+        callers see every tool the server exposes, not just the
+        first page.
+
+        When ``discovery_limit`` is set, pagination stops as soon
+        as that many tools have been collected and the result is
+        truncated to the limit; the shared cache is left untouched.
 
         Must be called after ``_open_session()`` so that
         ``self._session`` is live.
 
         :returns: List of MCP tool definitions.
+        :raises ValueError: If the server repeats a cursor or keeps
+            returning new cursors past the pagination bound.
         """
         cached = self._check_cache() if self.discovery_limit is None else None
         if cached is not None:
@@ -936,17 +952,31 @@ class McpServerConnection:
 
         if self._session is None:
             raise RuntimeError("MCP session not initialized — call connect() first")
-        tools_result = await self._session.list_tools()
-        tools = list(tools_result.tools)
-        if self.discovery_limit is not None:
-            seen_cursors: set[str] = set()
-            while tools_result.nextCursor and len(tools) < self.discovery_limit:
-                cursor = tools_result.nextCursor
-                if cursor in seen_cursors:
-                    raise ValueError("MCP discovery repeated a cursor")
-                seen_cursors.add(cursor)
+        # Bounded discovery stops as soon as the tool target is met, so
+        # the page bound is only reached by a misbehaving server. It is
+        # widened for a large explicit limit so the bound never cuts
+        # discovery short before the requested tool count.
+        max_pages = max(_MAX_DISCOVERY_PAGES, self.discovery_limit or 0)
+        tools: list[McpToolDef] = []
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+        for _ in range(max_pages):
+            if cursor is None:
+                tools_result = await self._session.list_tools()
+            else:
                 tools_result = await self._session.list_tools(cursor=cursor)
-                tools.extend(tools_result.tools)
+            tools.extend(tools_result.tools)
+            if self.discovery_limit is not None and len(tools) >= self.discovery_limit:
+                break
+            cursor = tools_result.nextCursor
+            if not cursor:
+                break
+            if cursor in seen_cursors:
+                raise ValueError("MCP discovery repeated a cursor")
+            seen_cursors.add(cursor)
+        else:
+            raise ValueError(f"MCP discovery exceeded the pagination limit ({max_pages} pages)")
+        if self.discovery_limit is not None:
             tools = tools[: self.discovery_limit]
         else:
             self._update_cache(tools)

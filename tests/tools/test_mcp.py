@@ -113,6 +113,7 @@ def _mock_mcp_transport(
     mock_session = AsyncMock()
     mock_tools_result = MagicMock()
     mock_tools_result.tools = tools or []
+    mock_tools_result.nextCursor = None
     mock_session.list_tools.return_value = mock_tools_result
     mock_session.initialize = AsyncMock()
     mock_session.__aenter__ = AsyncMock(return_value=mock_session)
@@ -1658,6 +1659,7 @@ async def test_connect_passes_timeout_to_client_session() -> None:
         mock_session.initialize = AsyncMock()
         mock_tools = MagicMock()
         mock_tools.tools = []
+        mock_tools.nextCursor = None
         mock_session.list_tools.return_value = mock_tools
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=False)
@@ -1721,6 +1723,7 @@ async def test_connect_passes_none_timeout_to_client_session() -> None:
         mock_session.initialize = AsyncMock()
         mock_tools = MagicMock()
         mock_tools.tools = []
+        mock_tools.nextCursor = None
         mock_session.list_tools.return_value = mock_tools
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=False)
@@ -1889,6 +1892,7 @@ def _mock_http_transport(
         mock_session.initialize = AsyncMock()
         mock_tools_result = MagicMock()
         mock_tools_result.tools = tools or []
+        mock_tools_result.nextCursor = None
         mock_session.list_tools.return_value = mock_tools_result
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=False)
@@ -2020,6 +2024,7 @@ async def test_http_falls_back_to_sse_when_streamable_fails(transport: str) -> N
     mock_session.initialize = AsyncMock()
     mock_tools_result = MagicMock()
     mock_tools_result.tools = [_make_mcp_tool_def("legacy_tool")]
+    mock_tools_result.nextCursor = None
     mock_session.list_tools.return_value = mock_tools_result
     mock_session.__aenter__ = AsyncMock(return_value=mock_session)
     mock_session.__aexit__ = AsyncMock(return_value=False)
@@ -2648,6 +2653,7 @@ def _mock_session() -> AsyncMock:
     mock_session = AsyncMock()
     mock_tools_result = MagicMock()
     mock_tools_result.tools = []
+    mock_tools_result.nextCursor = None
     mock_session.list_tools.return_value = mock_tools_result
     mock_session.initialize = AsyncMock()
     mock_session.__aenter__ = AsyncMock(return_value=mock_session)
@@ -3090,5 +3096,165 @@ async def test_bounded_discovery_rejects_repeated_cursor() -> None:
                 await conn.connect()
             assert session.list_tools.await_count == 2
             session.list_tools.assert_awaited_with(cursor="same-page")
+        finally:
+            await conn.close()
+
+
+def _mock_paged_tools_session(pages: list[list[MagicMock]]) -> AsyncMock:
+    """
+    Build a mock session whose ``list_tools()`` answers from *pages*.
+
+    Each call returns the next page's tools with the following page's
+    index as ``nextCursor``; the last page has ``nextCursor=None``.
+
+    :param pages: Tool lists, in page order.
+    :returns: The mock ``ClientSession`` instance.
+    """
+    results = []
+    for index, tools in enumerate(pages):
+        result = MagicMock()
+        result.tools = tools
+        result.nextCursor = str(index + 1) if index + 1 < len(pages) else None
+        results.append(result)
+    session = AsyncMock()
+    session.list_tools.side_effect = results
+    session.initialize = AsyncMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    return session
+
+
+@contextmanager
+def _mock_paged_transport(session: AsyncMock) -> Iterator[AsyncMock]:
+    """
+    Patch the streamable-HTTP transport and ``ClientSession`` to hand
+    back a prepared *session* (e.g. from :func:`_mock_paged_tools_session`).
+    """
+    mock_ctx = AsyncMock()
+    mock_ctx.__aenter__ = AsyncMock(return_value=(MagicMock(), MagicMock(), MagicMock()))
+    mock_ctx.__aexit__ = AsyncMock(return_value=False)
+    with patch("omnigent.tools.mcp.streamablehttp_client", return_value=mock_ctx):
+        with patch("omnigent.tools.mcp.ClientSession", return_value=session):
+            yield session
+
+
+@pytest.mark.asyncio()
+async def test_discovery_follows_tools_list_pagination() -> None:
+    """
+    A paginated ``tools/list`` response is followed to the last page.
+
+    Agents must receive every tool the server exposes, not only the
+    first page (issue #19995).
+    """
+    pages = [
+        [_make_mcp_tool_def("search_issues"), _make_mcp_tool_def("read_issue")],
+        [_make_mcp_tool_def("delete_issue")],
+    ]
+    session = _mock_paged_tools_session(pages)
+    conn = McpServerConnection(config=_make_http_config())
+    with _mock_paged_transport(session):
+        try:
+            tools = await conn.connect()
+        finally:
+            await conn.close()
+
+    assert [tool.name for tool in tools] == [
+        "search_issues",
+        "read_issue",
+        "delete_issue",
+    ]
+    assert session.list_tools.await_count == 2
+    assert session.list_tools.await_args_list[0].kwargs == {}
+    assert session.list_tools.await_args_list[1].kwargs == {"cursor": "1"}
+
+
+@pytest.mark.asyncio()
+async def test_discovery_pagination_populates_cache_with_all_pages() -> None:
+    """
+    The shared cache stores tools from every page, so a cached connect
+    serves the full tool surface too.
+    """
+    config = _make_http_config()
+    pages = [
+        [_make_mcp_tool_def("first_page_tool")],
+        [_make_mcp_tool_def("second_page_tool")],
+    ]
+    session = _mock_paged_tools_session(pages)
+
+    conn = McpServerConnection(config=config)
+    with _mock_paged_transport(session):
+        try:
+            await conn.connect()
+        finally:
+            await conn.close()
+
+    cached = _discovery_cache.get(_cache_key(config))
+    assert cached is not None
+    assert [tool.name for tool in cached] == ["first_page_tool", "second_page_tool"]
+
+
+@pytest.mark.asyncio()
+async def test_bounded_discovery_truncates_across_pages_without_populating_cache() -> None:
+    """
+    Bounded discovery keeps paging until the limit is reached and does
+    not write the partial list into the shared cache.
+    """
+    config = _make_http_config()
+    pages = [
+        [_make_mcp_tool_def("a"), _make_mcp_tool_def("b")],
+        [_make_mcp_tool_def("c"), _make_mcp_tool_def("d")],
+    ]
+    session = _mock_paged_tools_session(pages)
+
+    conn = McpServerConnection(config=config, discovery_limit=3)
+    with _mock_paged_transport(session):
+        try:
+            tools = await conn.connect()
+        finally:
+            await conn.close()
+
+    assert [tool.name for tool in tools] == ["a", "b", "c"]
+    assert session.list_tools.await_count == 2
+    assert _cache_key(config) not in _discovery_cache
+
+
+@pytest.mark.asyncio()
+async def test_unbounded_discovery_rejects_repeated_cursor() -> None:
+    with _mock_mcp_transport() as session:
+        session.list_tools.return_value.nextCursor = "same-page"
+        conn = McpServerConnection(config=_make_http_config())
+        try:
+            with pytest.raises(ValueError, match="repeated a cursor"):
+                await conn.connect()
+            assert session.list_tools.await_count == 2
+        finally:
+            await conn.close()
+
+
+@pytest.mark.asyncio()
+async def test_unbounded_discovery_rejects_runaway_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A server that keeps returning fresh cursors is cut off at the page
+    bound with an error instead of looping forever.
+    """
+    monkeypatch.setattr("omnigent.tools.mcp._MAX_DISCOVERY_PAGES", 3)
+    with _mock_mcp_transport() as session:
+        page_numbers = iter(range(1000))
+
+        async def _fresh_cursor(*args: Any, **kwargs: Any) -> MagicMock:
+            page = next(page_numbers)
+            result = MagicMock()
+            result.tools = [_make_mcp_tool_def(f"tool_{page}")]
+            result.nextCursor = f"cursor-{page + 1}"
+            return result
+
+        session.list_tools.side_effect = _fresh_cursor
+        conn = McpServerConnection(config=_make_http_config())
+        try:
+            with pytest.raises(ValueError, match="pagination limit"):
+                await conn.connect()
+            assert session.list_tools.await_count == 3
         finally:
             await conn.close()
