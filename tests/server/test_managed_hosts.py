@@ -7863,6 +7863,76 @@ async def test_unattended_relaunch_backs_off_after_failed_launches(
     ]
 
 
+@pytest.mark.usefixtures("shared_launch_failure_streaks")
+async def test_unattended_wake_joins_a_repair_begun_while_it_reads_the_backoff(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An automation backing off joins a person's repair launch that began while it read
+    the saved launch state, instead of being refused."""
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(orchestration, "host_resume_supported", lambda *a, **k: False)
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    held = _HeldStreakStore(store)
+    held.release.set()
+    tracker = ManagedLaunchTracker(streak_store=held)
+    _fail_launch(tracker, session_id)
+    await poll_until_async(lambda: not tracker._streak_saves)
+    assert tracker.unattended_backoff(session_id) is not None
+
+    provider_started = asyncio.Event()
+    provider_done = asyncio.Event()
+    launches: list[str] = []
+
+    async def _launch(**kwargs: object) -> None:
+        # The provider boundary: the repair stays in flight until released.
+        launches.append(str(kwargs["session_id"]))
+        provider_started.set()
+        await provider_done.wait()
+        tracker.finish(session_id)
+
+    monkeypatch.setattr(orchestration, "_run_managed_launch", _launch)
+    dead_host = SimpleNamespace(
+        sandbox_provider="modal", user_id=_OWNER, status="offline", updated_at=0
+    )
+    app_state = SimpleNamespace(
+        host_store=SimpleNamespace(get_host=lambda _hid: dead_host, is_online=lambda _hid: False),
+        sandbox_config=SimpleNamespace(configs=()),
+        managed_launches=tracker,
+        agent_store=None,
+        host_registry=None,
+        tunnel_registry=None,
+    )
+    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=None)
+
+    def _relaunch(*, unattended: bool) -> asyncio.Task[bool]:
+        return asyncio.create_task(
+            orchestration._maybe_relaunch_managed_sandbox(
+                session_id=session_id,
+                conv=conv,
+                app_state=app_state,
+                conversation_store=_task_starting_store(),
+                unattended=unattended,
+            )
+        )
+
+    held.release.clear()
+    automation = _relaunch(unattended=True)
+    await asyncio.sleep(0.05)
+    repair = _relaunch(unattended=False)
+    await asyncio.wait_for(provider_started.wait(), 10)
+    held.release.set()
+    # The automation waits on the repair in flight rather than failing.
+    await asyncio.sleep(0.1)  # custom-lint: disable=sleep-then-assert -- proves it stays parked
+    assert not automation.done()
+    provider_done.set()
+    assert await asyncio.wait_for(automation, 10) is True
+    assert await asyncio.wait_for(repair, 10) is True
+    await asyncio.gather(*list(orchestration._managed_launch_tasks))
+    assert launches == [session_id]
+
+
 @pytest.fixture
 def shared_launch_failure_streaks() -> Iterator[None]:
     """Turn on saving managed-launch failure streaks on the session."""
@@ -8439,6 +8509,42 @@ async def test_launch_outcomes_during_a_stalled_save_share_one_bounded_save(
     await poll_until_async(lambda: not tracker._streak_saves)
     assert _saved_failure_count(store, session_id) == 50
     assert session_id not in tracker._unsaved
+
+
+@pytest.mark.usefixtures("shared_launch_failure_streaks")
+async def test_turning_saving_on_keeps_a_backoff_counted_while_it_was_off(
+    db_uri: str,
+) -> None:
+    """Failures counted with saving off keep their backoff once it's turned on, over no
+    label or an older one, unless a later success was saved."""
+    store = SqlAlchemyConversationStore(db_uri)
+    wall = [1_700_000_000.0]
+    tracker = ManagedLaunchTracker(wall_clock=lambda: wall[0], streak_store=store)
+    unlabelled, stale, reset = (store.create_conversation().id for _ in range(3))
+
+    _fail_launch(tracker, stale)
+    await poll_until_async(lambda: not tracker._streak_saves)
+    assert _saved_failure_count(store, stale) == 1
+    wall[0] += 10.0
+    with serving_features(set()):
+        for session_id in (unlabelled, stale, stale, reset):
+            _fail_launch(tracker, session_id)
+
+    unlabelled_backoff = await tracker.load_unattended_backoff(unlabelled)
+    assert unlabelled_backoff is not None
+    assert unlabelled_backoff[0].failures == 1
+    stale_backoff = await tracker.load_unattended_backoff(stale)
+    assert stale_backoff is not None
+    assert stale_backoff[0].failures == 3
+
+    # Another replica's launch succeeds after the failure counted here.
+    wall[0] += 10.0
+    elsewhere = ManagedLaunchTracker(wall_clock=lambda: wall[0], streak_store=store)
+    elsewhere.begin(reset)
+    elsewhere.finish(reset)
+    await poll_until_async(lambda: _saved_failure_count(store, reset) == 0)
+    assert await tracker.load_unattended_backoff(reset) is None
+    assert reset not in tracker._failed_while_unsaved
 
 
 async def test_launch_failure_streaks_with_the_flag_off_touch_no_store(db_uri: str) -> None:

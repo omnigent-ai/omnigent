@@ -1084,6 +1084,9 @@ class ManagedLaunchTracker:
         self._streak_saves: dict[str, asyncio.Task[None]] = {}
         # Sessions being deleted: their outcomes aren't saved.
         self._deleting: dict[str, int] = {}
+        # Per session, when its latest failure here was counted with saving off; turning
+        # saving on keeps that streak unless a later success was saved.
+        self._failed_while_unsaved: dict[str, float] = {}
 
     def begin(self, session_id: str) -> None:
         """
@@ -1164,6 +1167,7 @@ class ManagedLaunchTracker:
         :param session_id: Session/conversation identifier.
         """
         self._forget_unsaved(session_id)
+        self._failed_while_unsaved.pop(session_id, None)
         self._failure_streaks.pop(session_id, None)
         entry = self._by_session.pop(session_id, None)
         if entry is not None:
@@ -1174,8 +1178,8 @@ class ManagedLaunchTracker:
         """
         Save nothing for *session_id* while its deletion runs.
 
-        A save already writing is taken back once it lands, so a label it writes
-        after the deletion's doesn't outlive the session.
+        A save already writing can't outlive the session either: the store refuses
+        its first write once the session is gone.
 
         :param session_id: Session/conversation identifier.
         """
@@ -1281,6 +1285,12 @@ class ManagedLaunchTracker:
                     if host_seen_at is not None and saved.failed_at_epoch < host_seen_at:
                         saved = replace(saved, failures=0)
                     keep_local = outcomes is not None and outcomes.failures > 0
+                    failed_while_unsaved = self._failed_while_unsaved.get(session_id)
+                    if failed_while_unsaved is not None:
+                        if failed_while_unsaved > max(saved.reset_at, host_seen_at or 0.0):
+                            keep_local = True
+                        else:
+                            del self._failed_while_unsaved[session_id]
                     self._adopt_saved_streak(session_id, saved, keep_local=keep_local)
         return self.unattended_backoff(session_id)
 
@@ -1334,9 +1344,13 @@ class ManagedLaunchTracker:
         """Note a launch outcome to save; ``error`` is ``None`` for a success."""
         if session_id in self._deleting:
             return
+        if error is None:
+            self._failed_while_unsaved.pop(session_id, None)
         if self._enabled_streak_store() is None:
             # Off: count in memory only, and leave nothing for a running save to write.
             self._forget_unsaved(session_id)
+            if error is not None:
+                self._failed_while_unsaved[session_id] = self._wall_clock()
             return
         outcomes = self._unsaved.get(session_id)
         if outcomes is None:

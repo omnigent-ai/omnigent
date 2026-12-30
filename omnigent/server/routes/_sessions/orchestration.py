@@ -228,6 +228,7 @@ from omnigent.server.managed_hosts import (
     REQUESTED_HOST_ID_LABEL_KEY,
     ManagedHostLaunch,
     ManagedLaunchTracker,
+    ManagedLaunchWatch,
     ManagedSandboxDeployment,
     RepoWorkspace,
     archive_stop_policy,
@@ -7800,6 +7801,7 @@ async def _maybe_relaunch_managed_sandbox(
             if unattended:
                 await _raise_if_unattended_relaunch_backing_off(
                     tracker,
+                    watch,
                     session_id,
                     host_seen_at=float(host.updated_at) if host_is_live(host) else None,
                 )
@@ -8034,18 +8036,24 @@ async def _managed_host_connected_elsewhere(
 
 
 async def _raise_if_unattended_relaunch_backing_off(
-    tracker: ManagedLaunchTracker, session_id: str, *, host_seen_at: float | None
+    tracker: ManagedLaunchTracker,
+    watch: ManagedLaunchWatch,
+    session_id: str,
+    *,
+    host_seen_at: float | None,
 ) -> None:
     """
     Refuse an unattended relaunch while the session's recent launch failures back off.
 
     :param tracker: The app's launch tracker.
+    :param watch: The caller's watch; a launch begun while the saved state was read
+        is joined, not refused.
     :param session_id: Session/conversation identifier.
     :param host_seen_at: Epoch time the session's host was last seen, when it reads live.
     :raises OmnigentError: 503 naming the failure count, last error and wait.
     """
     backoff = await tracker.load_unattended_backoff(session_id, host_seen_at=host_seen_at)
-    if backoff is None:
+    if backoff is None or watch.joinable() is not None:
         return
     streak, seconds_left = backoff
     minutes_left = max(1, math.ceil(seconds_left / 60))
