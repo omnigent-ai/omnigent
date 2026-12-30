@@ -2207,6 +2207,63 @@ describe("agent suggestions", () => {
     expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
   });
 
+  it("puts a suggestion off, lists it under Later soonest first, and brings it back", async () => {
+    useRealProactiveInbox();
+    const now = Math.floor(Date.now() / 1000);
+    const fake = fakeSuggestionServer(
+      [
+        suggestion({ status: "read" }),
+        suggestion({ id: "far", title: "Far off", status: "snoozed", createdAt: now + 900_000 }),
+      ],
+      identityModule.authenticatedFetch,
+    );
+    toast.dismiss();
+    render(<Toaster />);
+    renderPage(undefined, false, {}, { inbox_items_available: true, inbox_snooze: true });
+    fireEvent.click(await screen.findByRole("button", { name: /Ramp up the flag/ }));
+    const putOff = async () => {
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Later" }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /In 1 hour/ }));
+    };
+
+    await putOff();
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    expect(await screen.findByTestId("inbox-suggestion")).toHaveAttribute("data-expanded", "false");
+    const [chosen, undone] = fake.patches.map(({ body }) => Number(body.snoozed_until));
+    expect(chosen - now).toBeGreaterThanOrEqual(3_600);
+    expect(chosen - now).toBeLessThan(3_660);
+    expect(undone).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: /Ramp up the flag/ }));
+    await putOff();
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+    selectTab("Later");
+    const cards = await screen.findAllByTestId("inbox-snoozed-suggestion");
+    expect(cards.map((card) => card.textContent)).toEqual([
+      expect.stringMatching(/Ramp up the flag — Hidden until .*in (1 hour|60 minutes)/),
+      expect.stringMatching(/Far off — Hidden until .*in 10 days/),
+    ]);
+    expect(screen.queryByTestId("inbox-mark-all-read")).toBeNull();
+    fireEvent.click(within(cards[1]).getByRole("button"));
+    fireEvent.click(within(cards[1]).getByRole("button", { name: "Move to Inbox" }));
+    await waitFor(() => expect(screen.getAllByTestId("inbox-snoozed-suggestion")).toHaveLength(1));
+    selectTab("All");
+    expect(await screen.findByTestId("inbox-suggestion")).toHaveTextContent("Far off");
+  });
+
+  it("offers no Later on a server that can't bring items back", async () => {
+    stub({ items: [suggestion({ status: "read" })], canSnooze: false });
+    renderPage();
+
+    fireEvent.click(await screen.findByRole("button", { name: /Ramp up the flag/ }));
+
+    expect(screen.queryByRole("button", { name: "Later" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Later" })).toBeNull();
+  });
+
   it("offers the next page of suggestions", () => {
     const fetchNextPage = vi.fn();
     stub({ items: [suggestion({ status: "read" })], hasNextPage: true, fetchNextPage });

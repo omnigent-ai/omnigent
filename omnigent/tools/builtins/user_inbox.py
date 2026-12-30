@@ -192,7 +192,8 @@ class SysUserInboxListTool(Tool):
             f"List the user's Inbox items from the last {USER_INBOX_LIST_WINDOW_DAYS} days in "
             "every status, with each item's topic and how the user responded: read, done (an "
             "action taken, or already done), or a Dismiss reason (useful, not relevant, "
-            "incorrect, not now). A withdrawn item was taken back by its posting agent. "
+            "incorrect, not now). A withdrawn item was taken back by its posting agent. A "
+            "snoozed one is hidden until its created_at, when the user wants it back. "
             "Use it before posting to avoid repeats and to learn what the "
             "user wants."
         )

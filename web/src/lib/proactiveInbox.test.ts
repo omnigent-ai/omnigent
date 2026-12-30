@@ -5,6 +5,7 @@ import {
   applySuggestionUpdate,
   reconcileMarkAllRead,
   reconcileSuggestion,
+  snoozeChoices,
   statusAfterUpdate,
   suggestionLinkTarget,
   suggestionOutcome,
@@ -184,6 +185,24 @@ it("maps resolutions to statuses like the server", () => {
   expect(statusAfterUpdate({ resolution: "action_taken", resolutionAction: 0 })).toBe("done");
   expect(statusAfterUpdate({ resolution: "useful" })).toBe("dismissed");
   expect(statusAfterUpdate({ status: "unread" })).toBe("unread");
+  expect(statusAfterUpdate({ snoozedUntil: 1_700_000_000 })).toBe("snoozed");
+  expect(statusAfterUpdate({ snoozedUntil: null })).toBe("read");
+});
+
+it.each([
+  // January 2027: the 3rd is a Sunday.
+  [new Date(2027, 0, 1, 16, 30), ["Jan 1, 5:30 PM", "Jan 2, 9:00 AM", "Jan 4, 9:00 AM"]],
+  [new Date(2027, 0, 3, 23, 30), ["Jan 4, 12:30 AM", "Jan 4, 9:00 AM"]],
+  [new Date(2027, 0, 4, 8, 0), ["Jan 4, 9:00 AM", "Jan 5, 9:00 AM", "Jan 11, 9:00 AM"]],
+])("offers an hour, tomorrow and Monday from %s", (now, times) => {
+  const format = (until: number) =>
+    new Date(until * 1000).toLocaleString("en-US", {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  expect(snoozeChoices(now).map(({ until }) => format(until))).toEqual(times);
 });
 
 it("shows a capped count with a plus", () => {

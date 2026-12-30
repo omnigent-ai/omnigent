@@ -9358,6 +9358,11 @@
             "title": "Inbox Mark All Read",
             "type": "boolean"
           },
+          "inbox_snooze": {
+            "default": false,
+            "title": "Inbox Snooze",
+            "type": "boolean"
+          },
           "installable_harnesses": {
             "items": {
               "type": "string"
@@ -17664,7 +17669,7 @@
       },
       "UpdateInboxItemRequest": {
         "additionalProperties": false,
-        "description": "Body for `PATCH /v1/inbox/items/{item_id}`.\n\n`status` marks an open item read or unread. `resolution` closes an item\n(or reopens it with `\"none\"`) and moves its status to match;\n`\"action_taken\"` also needs `resolution_action`, the action's index.",
+        "description": "Body for `PATCH /v1/inbox/items/{item_id}`.\n\n`status` marks an open item read or unread. `resolution` closes an item\n(or reopens it with `\"none\"`) and moves its status to match;\n`\"action_taken\"` also needs `resolution_action`, the action's index.\n`snoozed_until`, sent alone, hides an open item until that time in epoch\nseconds; a past time brings it back now.",
         "properties": {
           "feedback_text": {
             "anyOf": [
@@ -17711,6 +17716,20 @@
               }
             ],
             "title": "Resolution Action"
+          },
+          "snoozed_until": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 9.223372036854776e+18,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snoozed Until"
           },
           "status": {
             "anyOf": [
@@ -22176,6 +22195,7 @@
                     "enum": [
                       "unread",
                       "read",
+                      "snoozed",
                       "done",
                       "dismissed"
                     ],

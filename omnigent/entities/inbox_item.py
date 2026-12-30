@@ -33,14 +33,15 @@ class InboxItem:
         e.g. ``"rampup-flag"``.
     :param dedupe_key: Versioned duplicate-detection key; see
         :mod:`omnigent.server.inbox_dedupe`.
-    :param status: ``"unread"``, ``"read"``, ``"done"``, or ``"dismissed"``.
+    :param status: ``"unread"``, ``"read"``, ``"snoozed"``, ``"done"``, or ``"dismissed"``.
     :param resolution: How the item was closed: ``"none"`` while open;
         ``"action_taken"`` or ``"already_done"``, which make the status
         ``"done"``; or a Dismiss reason (``"useful"``, ``"not_relevant"``,
         ``"incorrect"``, ``"not_now"``), which makes it ``"dismissed"``. ``"withdrawn"`` also
         dismisses the item, but comes from its posting session, not the owner.
     :param feedback_text: The user's comment, or ``None``.
-    :param created_at: Unix epoch seconds when the item was posted.
+    :param created_at: Unix epoch seconds when the item was posted, or when a snooze
+        brings it back.
     :param resolved_at: When last resolved or withdrawn, in Unix epoch seconds, or ``None``.
     :param expires_at: Unix epoch seconds after which a new post with the
         same key creates a fresh item, or ``None`` for never.

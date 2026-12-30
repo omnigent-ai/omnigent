@@ -19,6 +19,12 @@ describe("inboxFilterPreferences", () => {
     }
   });
 
+  it("does not keep a tab of what has left the open list", () => {
+    writeInboxFilter("awaiting");
+    for (const filter of ["later", "closed"] as const) writeInboxFilter(filter);
+    expect(readInboxFilter()).toBe("awaiting");
+  });
+
   it("falls back to the default for an unknown stored value", () => {
     // A tab this build doesn't render would leave the viewer on an empty list.
     localStorage.setItem("omnigent:inbox-filter", "mentions");

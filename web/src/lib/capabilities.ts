@@ -539,6 +539,8 @@ export interface ServerInfo {
    * on older servers (off).
    */
   inbox_dismiss_all?: boolean;
+  /** An item takes ``snoozed_until``, which hides it until then; absent on older servers (off). */
+  inbox_snooze?: boolean;
   /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
@@ -1087,6 +1089,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         inbox_items_available: data.inbox_items_available === true,
         inbox_mark_all_read: data.inbox_mark_all_read === true,
         inbox_dismiss_all: data.inbox_dismiss_all === true,
+        inbox_snooze: data.inbox_snooze === true,
         scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
         scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
         chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,

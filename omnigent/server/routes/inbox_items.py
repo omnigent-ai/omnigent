@@ -71,7 +71,7 @@ MAX_TOPIC_CHARS = 128
 _STORED_SIZE_LIMIT = f"at most {INBOX_MAX_STORED_BYTES:,} bytes after compression"
 
 InboxItemKind = Literal["followup", "info", "reminder"]
-InboxItemStatus = Literal["unread", "read", "done", "dismissed"]
+InboxItemStatus = Literal["unread", "read", "snoozed", "done", "dismissed"]
 InboxItemResolution = Literal[
     "none", "action_taken", "already_done", "useful", "not_relevant", "incorrect", "not_now"
 ]
@@ -156,6 +156,8 @@ class UpdateInboxItemRequest(BaseModel):
     ``status`` marks an open item read or unread. ``resolution`` closes an item
     (or reopens it with ``"none"``) and moves its status to match;
     ``"action_taken"`` also needs ``resolution_action``, the action's index.
+    ``snoozed_until``, sent alone, hides an open item until that time in epoch
+    seconds; a past time brings it back now.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -164,9 +166,12 @@ class UpdateInboxItemRequest(BaseModel):
     resolution: InboxItemResolution | None = None
     resolution_action: int | None = Field(default=None, ge=0, lt=MAX_ACTIONS_PER_ITEM)
     feedback_text: str | None = Field(default=None, max_length=MAX_FEEDBACK_CHARS)
+    snoozed_until: int | None = Field(default=None, ge=0, le=MAX_EPOCH)
 
     @model_validator(mode="after")
     def _check_combination(self) -> UpdateInboxItemRequest:
+        if self.snoozed_until is not None and self.model_fields_set != {"snoozed_until"}:
+            raise ValueError("snoozed_until goes alone")
         if self.status is not None and self.resolution is not None:
             raise ValueError("set status or resolution, not both")
         if (self.resolution == "action_taken") != (self.resolution_action is not None):
@@ -507,16 +512,21 @@ def create_inbox_items_router(
         status = (
             _RESOLUTION_STATUS[body.resolution] if body.resolution is not None else body.status
         )
+        until = body.snoozed_until
         try:
             item = await asyncio.to_thread(
-                lambda: store.update(
-                    item_id,
-                    owner,
-                    status=status,
-                    resolution=body.resolution,
-                    resolution_action=body.resolution_action,
-                    feedback_text=body.feedback_text,
-                    now=int(time.time()),
+                lambda: (
+                    store.snooze(item_id, owner, until=until)
+                    if until is not None
+                    else store.update(
+                        item_id,
+                        owner,
+                        status=status,
+                        resolution=body.resolution,
+                        resolution_action=body.resolution_action,
+                        feedback_text=body.feedback_text,
+                        now=int(time.time()),
+                    )
                 )
             )
         except InboxItemTooLargeError as exc:
@@ -526,6 +536,8 @@ def create_inbox_items_router(
             ) from exc
         if item is None:
             raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
+        if until is not None and item.status in ("snoozed", "read"):
+            _log_item_update(item, "snooze", "none")
         # A late read/unread PATCH cannot reopen a resolved item.
         if body.resolution is not None or (body.status is not None and item.status == body.status):
             _log_item_update(

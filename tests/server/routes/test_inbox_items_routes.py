@@ -897,6 +897,41 @@ async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespa
     assert (late_read["status"], late_read["resolution"]) == ("dismissed", "not_now")
 
 
+async def test_a_snoozed_item_leaves_the_open_list_until_it_is_brought_back(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    posted = await client.post("/v1/inbox/items", json=_body(), headers=_from(_session(stores)))
+    item = posted.json()["item"]
+    url = f"/v1/inbox/items/{item['id']}"
+    until = item["created_at"] + 3_600
+
+    async def listed(*statuses: str) -> list[str]:
+        page = await client.get("/v1/inbox/items", params={"status": list(statuses)})
+        return [entry["id"] for entry in page.json()["data"]]
+
+    with capture_debug_rows("server") as rows:
+        snoozed = (await client.patch(url, json={"snoozed_until": until})).json()
+        assert (snoozed["status"], snoozed["unread_count"]) == ("snoozed", 0)
+        assert snoozed["created_at"] == until
+        assert (await listed("unread", "read"), await listed("snoozed")) == ([], [item["id"]])
+        back = (await client.patch(url, json={"snoozed_until": 0})).json()
+        assert (back["status"], await listed("read")) == ("read", [item["id"]])
+        # A snooze that arrives after the answer changes nothing.
+        await client.patch(url, json={"resolution": "useful"})
+        late = (await client.patch(url, json={"snoozed_until": until})).json()
+        assert (late["status"], late["resolution"]) == ("dismissed", "useful")
+    events = [row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated"]
+    assert [(event["operation"], event["status"]) for event in events] == [
+        ("snooze", "snoozed"),
+        ("snooze", "read"),
+        ("patch", "dismissed"),
+    ]
+
+    for body in ({"snoozed_until": until, "status": "read"}, {"snoozed_until": -1}):
+        assert (await client.patch(url, json=body)).status_code == 422
+    assert (await client.get("/v1/info")).json()["inbox_snooze"] is True
+
+
 async def test_response_event_records_bounded_fields_without_feedback(
     client: httpx.AsyncClient, stores: SimpleNamespace
 ) -> None:
