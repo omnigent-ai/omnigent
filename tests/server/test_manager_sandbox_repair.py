@@ -23,7 +23,7 @@ from omnigent.entities import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import slack_link
-from omnigent.factory.slack_trigger import factory_target
+from omnigent.factory.managed_tasks import WatcherTarget, watcher_target
 from omnigent.server.startup_inputs import StartupInputContext, session_inputs
 from tests.server.scheduled.test_fire import FakeStartupInputs, _drain_managed_launches
 from tests.server.test_factory_beta_slack_link import (  # noqa: F401 - the make fixture
@@ -164,7 +164,8 @@ def _watchers(app: Any, project: str, binding_id: str, owner: str | None) -> lis
     return [
         task
         for task in app.state.scheduled_task_store.list(owner_user_id=owner)
-        if factory_target(task.prompt) == (project, binding_id) and task.state != "deleted"
+        if watcher_target(task.prompt) == WatcherTarget(project, binding_id, "slack_binding")
+        and task.state != "deleted"
     ]
 
 
@@ -215,9 +216,9 @@ async def _deliver(app: Any, task_id: str, fake: Any, monkeypatch: Any) -> tuple
     replacement = app.state.scheduled_task_store.get(task_id)
     conversations = app.state.factory.conversation_store
     [saved] = conversations.list_pending_inputs(replacement.session_id)
-    target = factory_target(replacement.prompt)
+    target = watcher_target(replacement.prompt)
     assert target is not None
-    project, binding_id = target
+    project, binding_id = target.project_id, target.connection_id
     assert _binding_payload(app, project, binding_id)["manager_initializing"] == task_id
 
     async def accept(

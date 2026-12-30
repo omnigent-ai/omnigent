@@ -434,6 +434,7 @@ import {
   computeNextActiveOverride,
   conversationDisplayLabel,
   dedupeConversationsById,
+  EXPANDED_AUTOMATION_FAMILIES_STORAGE_KEY,
   EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
   groupConversations,
   MAX_STORED_COLLAPSED_SESSION_FAMILIES,
@@ -490,10 +491,12 @@ import {
 } from "./sessionRowMeta";
 import { AutomationSourcesDeleteNotice } from "@/components/scheduled/AutomationSourceDeleteNotice";
 import {
+  automationPagePath,
   canCreateAutomationFromSession,
   automationDeletedWith,
   useDeleteSourceAutomations,
 } from "@/lib/automationFromSession";
+import { automationRunTaskId } from "@/lib/automationSessions";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import { useSessionActionRestrictions } from "@/hooks/useSessionActionRestrictions";
 import {
@@ -3209,31 +3212,6 @@ function ConversationList({
   const grids = useGridSessions();
   const nestedDrafts = useNestedSessionDrafts();
   const draftQueryClient = useQueryClient();
-  const [storedCollapsedFamilies, setCollapsedFamilies] = useState<Set<string>>(
-    () => new Set(readStoredStringList(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY)),
-  );
-  useEffect(() => {
-    writeStoredStringList(
-      COLLAPSED_SESSION_FAMILIES_STORAGE_KEY,
-      [...storedCollapsedFamilies].slice(-MAX_STORED_COLLAPSED_SESSION_FAMILIES),
-    );
-  }, [storedCollapsedFamilies]);
-  const toggleFamily = useCallback((familyId: string) => {
-    setCollapsedFamilies((previous) => {
-      const next = new Set(previous);
-      if (next.has(familyId)) next.delete(familyId);
-      else next.add(familyId);
-      return next;
-    });
-  }, []);
-  // Row-invariant values resolved once here and shared with rows via context
-  // (see IsMobileContext etc.), so each row doesn't run its own copy.
-  const isMobile = useIsMobileViewport();
-  // Phones hide the session title, so they keep nested agents in the sidebar.
-  const nestedAgentsInTitle = useNestedAgentsPlacement() === "title" && !isMobile;
-  const collapsedFamilies: CollapsedSessionFamilies = nestedAgentsInTitle
-    ? EVERY_SESSION_FAMILY_COLLAPSED
-    : storedCollapsedFamilies;
   const serverInfo = useServerInfo();
   // Host metadata is shared by every row tooltip. Resolve it once at the list
   // owner so ordinary rows do not each create their own polling observer.
@@ -3397,6 +3375,85 @@ function ConversationList({
   const allConversations = useMemo(
     () => withNestedSessionDrafts(authoritativeRows, nestedDrafts, unavailableDraftRows),
     [authoritativeRows, nestedDrafts, unavailableDraftRows],
+  );
+  const [storedCollapsedFamilies, setCollapsedFamilies] = useState<Set<string>>(
+    () => new Set(readStoredStringList(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY)),
+  );
+  useEffect(() => {
+    writeStoredStringList(
+      COLLAPSED_SESSION_FAMILIES_STORAGE_KEY,
+      [...storedCollapsedFamilies].slice(-MAX_STORED_COLLAPSED_SESSION_FAMILIES),
+    );
+  }, [storedCollapsedFamilies]);
+  // Automation families default to collapsed, so this set holds the expanded ones.
+  const [expandedAutomationFamilies, setExpandedAutomationFamilies] = useState<Set<string>>(
+    () => new Set(readStoredStringList(EXPANDED_AUTOMATION_FAMILIES_STORAGE_KEY)),
+  );
+  useEffect(() => {
+    writeStoredStringList(
+      EXPANDED_AUTOMATION_FAMILIES_STORAGE_KEY,
+      [...expandedAutomationFamilies].slice(-MAX_STORED_COLLAPSED_SESSION_FAMILIES),
+    );
+  }, [expandedAutomationFamilies]);
+  const automationFamilyIds = useMemo(
+    () =>
+      new Set(
+        allConversations.flatMap((row) =>
+          row.family && automationRunTaskId(row) !== null ? [row.family.id] : [],
+        ),
+      ),
+    [allConversations],
+  );
+  const toggleFamily = useCallback(
+    (familyId: string) => {
+      if (automationFamilyIds.has(familyId)) {
+        setExpandedAutomationFamilies((previous) => {
+          const next = new Set(previous);
+          if (next.has(familyId)) next.delete(familyId);
+          else next.add(familyId);
+          return next;
+        });
+        return;
+      }
+      setCollapsedFamilies((previous) => {
+        const next = new Set(previous);
+        if (next.has(familyId)) next.delete(familyId);
+        else next.add(familyId);
+        return next;
+      });
+    },
+    [automationFamilyIds],
+  );
+  // Opening a nested agent of an automation family expands it, so the open row stays listed.
+  const openRow = allConversations.find((row) => row.id === activeId);
+  const openAutomationFamilyId =
+    openRow?.family && isIndentedSibling(openRow) && automationFamilyIds.has(openRow.family.id)
+      ? openRow.family.id
+      : null;
+  useEffect(() => {
+    if (openAutomationFamilyId === null) return;
+    setExpandedAutomationFamilies((previous) =>
+      previous.has(openAutomationFamilyId)
+        ? previous
+        : new Set(previous).add(openAutomationFamilyId),
+    );
+  }, [openAutomationFamilyId]);
+  // Row-invariant values resolved once here and shared with rows via context
+  // (see IsMobileContext etc.), so each row doesn't run its own copy.
+  const isMobile = useIsMobileViewport();
+  // Phones hide the session title, so they keep nested agents in the sidebar.
+  const nestedAgentsInTitle = useNestedAgentsPlacement() === "title" && !isMobile;
+  const collapsedFamilies: CollapsedSessionFamilies = useMemo(
+    () =>
+      nestedAgentsInTitle
+        ? EVERY_SESSION_FAMILY_COLLAPSED
+        : {
+            has: (familyId: string) =>
+              automationFamilyIds.has(familyId)
+                ? !expandedAutomationFamilies.has(familyId)
+                : storedCollapsedFamilies.has(familyId),
+          },
+    [nestedAgentsInTitle, automationFamilyIds, expandedAutomationFamilies, storedCollapsedFamilies],
   );
   useEffect(() => {
     const knownRows = [
@@ -6244,7 +6301,11 @@ function ConversationSection({
   const activeFamilyHeadId =
     activeFamilyId === undefined ? undefined : fullFamilies.get(activeFamilyId)?.[0]?.id;
   const familyMenuCount = (row: Conversation) => {
-    if (!headsOnly || !row.family) return undefined;
+    if (!row.family) return undefined;
+    // A collapsed automation head badges the runs it hides, as a title-menu family head does.
+    const hidesRuns =
+      headsOnly || (automationRunTaskId(row) !== null && collapsedFamilies.has(row.family.id));
+    if (!hidesRuns) return undefined;
     const members = fullFamilies.get(row.family.id);
     if (!members || members[0].id !== row.id) return undefined;
     return members.filter((member) => member !== row && !member.nested_draft_source_id).length;
@@ -6585,6 +6646,7 @@ export function ConversationMenuItems({
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const info = useServerInfo();
+  const automationTaskId = automationRunTaskId(conversation);
   useMutedProjects();
   const isMuted = isSessionMuted(conversation);
   // Only the project's own menu can lift a mute that comes from the project, and
@@ -6736,6 +6798,18 @@ export function ConversationMenuItems({
           <C.Separator />
         </>
       )}
+      {!kanbanCard &&
+        isOwner &&
+        automationTaskId !== null &&
+        info !== "loading" &&
+        info.automations_enabled !== false && (
+          <C.Item asChild data-testid="open-automation-from-session">
+            <Link to={automationPagePath(info, { id: automationTaskId })} onClick={onNavigate}>
+              <ClockIcon className="size-3.5" />
+              Open automation
+            </Link>
+          </C.Item>
+        )}
       {!kanbanCard && !isArchived && gridOptions.length > 0 && (
         <C.Sub>
           <C.SubTrigger className="mobile-touch-target">
@@ -7618,7 +7692,7 @@ function ConversationRowImpl({
   familyExpanded?: boolean;
   /** Loaded nested sessions under this family parent, for its tooltip. */
   familyNestedCount?: number;
-  /** Nested sessions reached from the session title menu, badged on their hidden family's head. */
+  /** Nested sessions hidden under a collapsed family head (title menu, or an automation family). */
   familyMenuCount?: number;
   /** The family parent's title, for a nested session's tooltip. */
   familyParentTitle?: string;
