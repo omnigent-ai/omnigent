@@ -53,17 +53,14 @@ import {
 } from "./factoryBoardStyles";
 import { StageBadge } from "./FactoryStageAppearance";
 import { ticketLaneLabel as laneLabel, ticketLaneQuery, ticketLanes } from "./factoryTicketLanes";
-import type { ticketFilterRestrictions } from "./factoryTicketFilters";
+import {
+  TICKET_GROUP_LABELS as GROUP_LABELS,
+  type ticketFilterRestrictions,
+} from "./factoryTicketFilters";
 import { useRefreshSettingsOnRefusal, useReportRefusal } from "./useFactoryRefusal";
 
 /** Past this many lanes, the rest start collapsed and load their counts when opened. */
 export const OPEN_LANES = TICKET_COUNTS_MAX_LANES;
-
-const GROUP_LABELS: Record<TicketGroup, string> = {
-  owner: "Owner",
-  kind: "Kind",
-  assignee: "Assignee",
-};
 
 // Dropped once unobserved, with any read still out cancelled through its abort signal, so
 // reopening a lane or returning to a grouping starts each cell from its first page. A
@@ -134,12 +131,11 @@ export function TicketGroupMenu({
         >
           <DropdownMenuRadioItem value="none">None</DropdownMenuRadioItem>
           {groupings.map((option) => {
-            const reason =
-              option === "owner"
-                ? restrictions?.groupOwner
-                : option === "kind"
-                  ? restrictions?.groupKind
-                  : undefined;
+            const reasons: Partial<Record<TicketGroup, string | undefined>> = {
+              owner: restrictions?.groupOwner,
+              kind: restrictions?.groupKind,
+            };
+            const reason = reasons[option];
             return (
               <DropdownMenuRadioItem
                 key={option}

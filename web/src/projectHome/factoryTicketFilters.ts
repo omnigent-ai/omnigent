@@ -4,6 +4,12 @@
 import type { TicketActions, TicketGroup } from "@/lib/factoryApi";
 import { readJson, writeJson } from "./factoryBoardLanes";
 
+export const TICKET_GROUP_LABELS: Record<TicketGroup, string> = {
+  owner: "Owner",
+  kind: "Kind",
+  assignee: "Assignee",
+};
+
 export type TicketNeeds = NonNullable<TicketActions["needs"]>;
 
 /** The filters a board remembers, including choices temporarily set aside during search. */
@@ -62,7 +68,7 @@ export function ticketFilterRestrictions(
         : kind
           ? "Clear the Kind filter to filter by assignee."
           : group !== null
-            ? `Clear Group by ${group === "owner" ? "Owner" : "Kind"} to filter by assignee.`
+            ? `Clear Group by ${TICKET_GROUP_LABELS[group]} to filter by assignee.`
             : undefined,
     owner: kind
       ? "Clear the Kind filter to filter by owner."

@@ -1,7 +1,8 @@
-// Assignee journeys guard the role filter's lists, counts, exclusions, saved choice and older servers.
+// Assignee journeys guard the role filter's lists, counts, exclusions, saved choice, search and older servers.
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { useState } from "react";
+import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
@@ -100,6 +101,13 @@ function serve(
           ? { group: "assignee", value: url.searchParams.get("assignee") }
           : {}),
       });
+    if (url.pathname === `${BASE}/tickets/search`)
+      return page(
+        selected(url, null).map((ticket) => ({
+          ...ticket,
+          match: { field: "title", snippet: ticket.title, ranges: [] },
+        })),
+      );
     if (url.pathname === `${BASE}/read-state`) return page([]);
     if (url.pathname === `${BASE}/tickets/owner-candidates`) return page([]);
     if (url.pathname === "/v1/me") return Response.json({ user_id: VIEWER });
@@ -114,32 +122,41 @@ function Location() {
 }
 
 function SettingsBoard() {
+  const [search, setSearch] = useState("");
   const settings = useQuery({
     queryKey: factoryKeys.settings(PROJECT),
     queryFn: () => getFactorySettings(PROJECT),
   });
-  return settings.data ? (
-    <FactoryTicketBoard
-      projectId={PROJECT}
-      projectName="Synthetic"
-      viewerId={VIEWER}
-      stages={stages}
-      kinds={settings.data.work_rules?.kinds}
-      initialStageId="open"
-      canEdit={false}
-      groupings={ticketGroupings(settings.data)}
-      groupingsReported
-      assigneeSupported={ticketAssigneeFilterSupported(settings.data)}
-      actionFiltersSupported
-      betaViews={null}
-      viewNavigation={null}
-      rulesOpen={false}
-      rulesView={null}
-      searchQuery=""
-      selectedTicketId={null}
-      scrollPaused={false}
-    />
-  ) : null;
+  if (!settings.data) return null;
+  return (
+    <>
+      <input
+        aria-label="Test search"
+        value={search}
+        onChange={(event) => setSearch(event.target.value)}
+      />
+      <FactoryTicketBoard
+        projectId={PROJECT}
+        projectName="Synthetic"
+        viewerId={VIEWER}
+        stages={stages}
+        kinds={settings.data.work_rules?.kinds}
+        initialStageId="open"
+        canEdit={false}
+        groupings={ticketGroupings(settings.data)}
+        groupingsReported
+        assigneeSupported={ticketAssigneeFilterSupported(settings.data)}
+        actionFiltersSupported
+        betaViews={null}
+        viewNavigation={null}
+        rulesOpen={false}
+        rulesView={null}
+        searchQuery={search}
+        selectedTicketId={null}
+        scrollPaused={false}
+      />
+    </>
+  );
 }
 
 function mount(entry = "/board", options: { appDefaults?: boolean } = {}) {
@@ -152,9 +169,12 @@ function mount(entry = "/board", options: { appDefaults?: boolean } = {}) {
     <QueryClientProvider client={client}>
       <TooltipProvider>
         <MemoryRouter initialEntries={[entry]}>
+          <Link to="/away">Leave</Link>
+          <Link to="/board">Return</Link>
           <CardStatusProvider projectId={PROJECT} enabled={false} visible>
             <Routes>
               <Route path="/board" element={<SettingsBoard />} />
+              <Route path="/away" element={<p>Away</p>} />
             </Routes>
           </CardStatusProvider>
           <Location />
@@ -201,7 +221,9 @@ afterEach(() => {
 
 it("narrows the board to a role, then to No role, with its counts and saved choice", async () => {
   const { requests } = serve(["owner", "kind", "assignee"]);
-  const client = mount();
+  // A name isn't a role id, so it's dropped on arrival.
+  const client = mount("/board?assignee=Builder");
+  await waitFor(() => expect(url().has("assignee")).toBe(false));
   await expectCards(tickets.map((ticket) => ticket.title));
   await openFilters();
   fireEvent.click(screen.getByRole("menuitem", { name: /^Assignee/ }));
@@ -253,25 +275,60 @@ it("narrows the board to a role, then to No role, with its counts and saved choi
   client.clear();
 });
 
-it("keeps a removed role listed so it can be cleared", async () => {
-  serve(["owner", "kind", "assignee"]);
-  const removed = "d".repeat(32);
-  const client = mount(`/board?assignee=${removed}&needs=input`);
-  await waitFor(() => expect(screen.getByTestId("factory-ticket-board")).toBeInTheDocument());
-  await openFilters();
-  fireEvent.click(screen.getByRole("menuitem", { name: /^Assignee/ }));
-  const option = await screen.findByRole("menuitemcheckbox", { name: "Removed role" });
-  expect(option).toHaveAttribute("aria-checked", "true");
-  fireEvent.click(option);
-  await closeMenu();
-  await waitFor(() => expect(url().toString()).toBe("needs=input"));
-  client.clear();
-});
+it.each([
+  { roster: "a loaded roster", chosen: "d".repeat(32), label: "Removed role" },
+  // A failed read can't show that the role was removed.
+  { roster: "a failed roster read", chosen: BUILDER, label: "Chosen role" },
+])(
+  "keeps a chosen role missing from $roster listed so it can be cleared",
+  async ({ chosen, label }) => {
+    serve(["owner", "kind", "assignee"], (request) =>
+      label === "Chosen role" && request.pathname === `${BASE}/identities`
+        ? new Response("unavailable", { status: 500 })
+        : undefined,
+    );
+    const client = mount(`/board?assignee=${chosen}&needs=input`);
+    await waitFor(() => expect(screen.getByTestId("factory-ticket-board")).toBeInTheDocument());
+    await openFilters();
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Assignee/ }));
+    const option = await screen.findByRole("menuitemcheckbox", { name: label });
+    expect(option).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(option);
+    await closeMenu();
+    await waitFor(() => expect(url().toString()).toBe("needs=input"));
+    client.clear();
+  },
+);
 
-it("drops an assignee that isn't a role id from the URL", async () => {
-  serve(["owner", "kind", "assignee"]);
-  const client = mount("/board?assignee=Builder&needs=input");
-  await waitFor(() => expect(url().toString()).toBe("needs=input"));
+it("restores the saved role on return and sets it aside during search", async () => {
+  const { requests } = serve(["owner", "kind", "assignee"]);
+  const client = mount();
+  await expectCards(tickets.map((ticket) => ticket.title));
+  await toggleAssignee("Builder");
+  await expectCards(["Open work 2", "Done work 2"]);
+  fireEvent.click(screen.getByRole("link", { name: "Leave" }));
+  await screen.findByText("Away");
+  fireEvent.click(screen.getByRole("link", { name: "Return" }));
+  await expectCards(["Open work 2", "Done work 2"]);
+  expect(url().get("assignee")).toBe(BUILDER);
+
+  const startSearch = requests.length;
+  fireEvent.change(screen.getByRole("textbox", { name: "Test search" }), {
+    target: { value: "work" },
+  });
+  await screen.findAllByTestId("factory-ticket-search-result");
+  await openFilters();
+  expect(
+    screen.getByRole("menuitem", { name: /Clear the search to filter by assignee/ }),
+  ).toHaveAttribute("aria-disabled", "true");
+  await closeMenu();
+  expect(
+    requests.slice(startSearch).filter((request) => request.searchParams.has("assignee")),
+  ).toEqual([]);
+  expect(url().get("assignee")).toBe(BUILDER);
+  expect(readSavedTicketFilters(STORAGE).assignee).toBe(BUILDER);
+  fireEvent.change(screen.getByRole("textbox", { name: "Test search" }), { target: { value: "" } });
+  await expectCards(["Open work 2", "Done work 2"]);
   client.clear();
 });
 

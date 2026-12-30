@@ -31,6 +31,7 @@ import type { ticketFilterRestrictions } from "./factoryTicketFilters";
 type TicketNeeds = NonNullable<TicketActions["needs"]>;
 /** How a chosen role that no longer exists is listed, as the server names it on tickets. */
 const REMOVED_ROLE = "Removed role";
+const CHOSEN_ROLE = "Chosen role";
 
 /** The board's ticket filters in one menu; with nothing checked, the board shows every ticket. */
 export function TicketFilterMenu({
@@ -101,9 +102,16 @@ export function TicketFilterMenu({
         icon: <FactoryAvatar name={role.name} colorKey={role.id} />,
         checked: assignee === role.id,
       })),
-      // A role deleted since it was chosen stays listed, so it can be cleared.
+      // A chosen role missing from the roster stays listed, so it can be cleared. Only a
+      // loaded roster shows it was removed.
       ...(assignee && !roles.some((role) => role.id === assignee) && !identities.isPending
-        ? [{ id: assignee, label: REMOVED_ROLE, checked: true }]
+        ? [
+            {
+              id: assignee,
+              label: identities.isSuccess ? REMOVED_ROLE : CHOSEN_ROLE,
+              checked: true,
+            },
+          ]
         : []),
       {
         id: "",

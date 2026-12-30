@@ -1092,9 +1092,10 @@ browser.
   board controls row, or choose **New ticket**. The same row holds view navigation
   and, beside **Group**, the **Filter tickets** funnel. Its menu filters by
   up to 100 **Owner** selections (**Yours**, other owners, or **No owner**) and
-  **Ticket action** (**Needs you** or **Needs input**);
+  **Ticket action** (**Needs you** or **Needs input**), and, where the server
+  offers it, **Assignee** (a role or **No role**);
   with nothing checked the board shows every ticket, and **Clear filters** unchecks
-  them all. In the phone layout the menu lists both categories in place.
+  them all. In the phone layout the menu lists its categories in place.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select **Total spend** to open its seven-day

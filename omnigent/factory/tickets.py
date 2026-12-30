@@ -2159,7 +2159,6 @@ def _board_listing(
     kind: str | None = None,
     assignee: str | None = None,
 ) -> dict[str, Any]:
-    _require_assignee(factory, assignee, owner=owner, kind=kind)
     if kind is not None:
         with _store_errors():
             ticket_filter(kind=kind)

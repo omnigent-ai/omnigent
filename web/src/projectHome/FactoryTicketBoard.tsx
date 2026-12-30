@@ -214,6 +214,13 @@ const PROJECT_VIEWS: readonly ProjectView[] = ["", "home", "rules"];
 const pendingPanelClears = new Map<string, { ticket?: boolean; sessions?: ProjectView[] }>();
 
 /** The view a project URL's tab names; the Board has no tab. */
+/** A Kind or Assignee filter counts its one lane; the summary can't filter by either. */
+function laneFilterOf(actions: TicketActions): { group: TicketGroup; value: string } | null {
+  if (actions.kind !== undefined) return { group: "kind", value: actions.kind };
+  if (actions.assignee !== undefined) return { group: "assignee", value: actions.assignee };
+  return null;
+}
+
 function projectViewTab(tab: string | null): ProjectView {
   return tab === "home" || tab === "rules" ? tab : "";
 }
@@ -1752,7 +1759,7 @@ export function FactoryTicketBoard({
       (kind !== "" && kinds !== undefined && !kinds.some((configured) => configured.id === kind)));
   const kindLost = unavailableKind(requested.kind);
   const savedKindLost = unavailableKind(savedChoice.kind);
-  // A role deleted since is kept, listed as removed, so its filter can still be cleared.
+  // Dropped where the server reports its groups but can't filter by assignee.
   const unavailableAssignee = (assignee: string | undefined) =>
     assignee !== undefined && groupingsReported && !assigneeSupported;
   const assigneeLost = unavailableAssignee(requested.assignee);
@@ -2035,18 +2042,12 @@ export function FactoryTicketBoard({
       ? chosenGroup
       : null;
   const restrictions = ticketFilterRestrictions(applied, group, searchTerm !== "");
-  const onKindRefused = useRefreshSettingsOnRefusal(projectId);
-  // A Kind or Assignee filter counts its one lane; the summary can't filter by either.
-  const laneFilter: { group: TicketGroup; value: string } | null =
-    actions.kind !== undefined
-      ? { group: "kind", value: actions.kind }
-      : actions.assignee !== undefined
-        ? { group: "assignee", value: actions.assignee }
-        : null;
-  const kindCounts = useQuery({
+  const onLaneRefused = useRefreshSettingsOnRefusal(projectId);
+  const laneFilter = laneFilterOf(actions);
+  const laneCounts = useQuery({
     queryKey:
       laneFilter === null
-        ? [...viewKey, "kind-filter", "inactive-counts"]
+        ? [...viewKey, "lane-filter", "inactive-counts"]
         : [...viewKey, "group", laneFilter.group, "counts", "shared", [laneFilter.value]],
     queryFn: ({ signal }) =>
       getTicketCounts(
@@ -2061,7 +2062,7 @@ export function FactoryTicketBoard({
     staleTime: 0,
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
-  useReportRefusal(kindCounts.error, onKindRefused, laneFilter?.group ?? "kind");
+  useReportRefusal(laneCounts.error, onLaneRefused, laneFilter?.group ?? "kind");
   const summary = useQuery({
     queryKey: [...viewKey, "summary", actionFiltersSupported ? searchTerm : ""],
     enabled: laneFilter === null,
@@ -2077,7 +2078,7 @@ export function FactoryTicketBoard({
   const stageCounts =
     laneFilter === null
       ? summary.data?.stages
-      : kindCounts.data?.lanes.find((lane) => lane.value === laneFilter.value)?.stages;
+      : laneCounts.data?.lanes.find((lane) => lane.value === laneFilter.value)?.stages;
   const counts = new Map((stageCounts ?? []).map((stage) => [stage.id, stage]));
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
   const ends = endStages(stages);
@@ -2378,7 +2379,7 @@ export function FactoryTicketBoard({
                   const stage = stages.find((candidate) => candidate.id === laneId)!;
                   return (
                     <TicketLane
-                      onKindRefused={onKindRefused}
+                      onLaneRefused={onLaneRefused}
                       actions={actions}
                       viewerId={viewerId}
                       inTab
@@ -2402,7 +2403,7 @@ export function FactoryTicketBoard({
                 const cancelled = stageOutcome(stages, stage) === "cancelled";
                 return (
                   <TicketLane
-                    onKindRefused={onKindRefused}
+                    onLaneRefused={onLaneRefused}
                     actions={actions}
                     viewerId={viewerId}
                     key={stage.id}
@@ -2510,7 +2511,7 @@ interface PageMarkers {
 }
 
 const TicketLane = memo(function TicketLane({
-  onKindRefused,
+  onLaneRefused,
   actions,
   viewerId,
   projectId,
@@ -2531,7 +2532,7 @@ const TicketLane = memo(function TicketLane({
   selectedTicketId,
   overlayClearance,
 }: {
-  onKindRefused: () => void;
+  onLaneRefused: () => void;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -2747,7 +2748,7 @@ const TicketLane = memo(function TicketLane({
   });
   useReportRefusal(
     actions.kind !== undefined || actions.assignee !== undefined ? lane.error : null,
-    onKindRefused,
+    onLaneRefused,
     actions.kind !== undefined ? "kind" : "assignee",
   );
   // Cards can sit in their old lanes until the first refresh after a restore lands.
