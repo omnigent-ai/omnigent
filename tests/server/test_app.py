@@ -3165,6 +3165,7 @@ def _attach_live_connection(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch, runner_id: str
 ) -> object:
     """Make the tunnel registry report a live connection and stub relay helpers."""
+    import time
     import types
 
     import omnigent.server.routes.sessions as sessions_routes
@@ -3172,7 +3173,8 @@ def _attach_live_connection(
     async def _noop_async(*_a: object, **_k: object) -> None:
         return None
 
-    connection = types.SimpleNamespace(generation=1)
+    # Mirrors the RunnerSession fields _on_runner_connect reads.
+    connection = types.SimpleNamespace(generation=1, connected_at=time.time())
     monkeypatch.setattr(app.state.tunnel_registry, "get", lambda _rid: connection)
     monkeypatch.setattr(sessions_routes, "_ensure_runner_relay", lambda *a, **k: None)
     monkeypatch.setattr(sessions_routes, "prefetch_session_routing_catalogs", lambda *a, **k: None)

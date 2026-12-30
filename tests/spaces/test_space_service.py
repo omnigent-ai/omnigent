@@ -16,6 +16,7 @@ from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.spaces import constraints as constraints_module
 from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
+from omnigent.spaces.access import WITHHELD, SpacePermissions
 from omnigent.spaces.constraints import ConstraintGuard, ConstraintViolation
 from omnigent.spaces.documents import StoreLimits, WriteOutcome
 from omnigent.spaces.service import (
@@ -4801,6 +4802,76 @@ def test_a_pinned_space_the_viewer_lost_access_to_leaves_their_shelf(spaces: Fix
     assert [pin["id"] for pin in viewer.shelf()["pinned"]] == [mine["id"]]
 
 
+def test_a_pin_on_a_withheld_space_is_hidden_and_kept(spaces: Fixture) -> None:
+    owner = spaces.service()
+    app = owner.create("Board")
+    spaces.access.share(app, 2, READ)
+    viewer = spaces.service(2)
+    viewer.pin(app["id"], {"pinned": True})
+
+    spaces.access.share(app, 2, WITHHELD)
+    owner.rename(app["id"], {"name": "Synthetic secret plan"})
+    assert viewer.shelf()["pinned"] == []
+    # Saving the shelf keeps it, and its new name doesn't reach them.
+    mine = viewer.create("Mine")
+    assert viewer.pin(mine["id"], {"pinned": True})["pinned"] == [
+        {"id": mine["id"], "name": "Mine"}
+    ]
+    spaces.access.share(app, 2, READ)
+    assert [pin["id"] for pin in viewer.shelf()["pinned"]] == [app["id"], mine["id"]]
+
+    # It can still be unpinned while withheld.
+    spaces.access.share(app, 2, WITHHELD)
+    viewer.pin(app["id"], {"pinned": False})
+    spaces.access.share(app, 2, READ)
+    assert [pin["id"] for pin in viewer.shelf()["pinned"]] == [mine["id"]]
+
+
+def test_withheld_pins_never_use_up_the_viewers_limit(spaces: Fixture) -> None:
+    owner, viewer = spaces.service(), spaces.service(2)
+    most = service_module.MAX_PINNED_SPACES
+
+    def pin(name: str) -> str:
+        app = owner.create(name)
+        spaces.access.share(app, 2, READ)
+        viewer.pin(app["id"], {"pinned": True})
+        return app["id"]
+
+    def grant(ids: list[str], permissions: SpacePermissions) -> None:
+        for app_id in ids:
+            spaces.access.share({"id": app_id}, 2, permissions)
+
+    def pinned() -> list[str]:
+        ids, cursor = [], None
+        while True:
+            page = viewer.shelf(cursor=cursor)
+            ids += [item["id"] for item in page["pinned"]]
+            cursor = page["next_cursor"]
+            if cursor is None:
+                return ids
+
+    first = [pin(f"First {index}") for index in range(most)]
+    grant(first, WITHHELD)
+    second = [pin(f"Second {index}") for index in range(most)]
+    assert pinned() == second
+    with pytest.raises(CapacityExceeded):
+        pin("One too many")
+
+    # At the stored limit, a new pin takes the place of the oldest withheld one; the rest
+    # come back when the policy allows them.
+    grant(second, WITHHELD)
+    late = pin("Late")
+    assert pinned() == [late]
+    grant([*first, *second], READ)
+    assert pinned() == [*first[1:], *second, late]
+
+    # Now past the limit, the viewer can still pin one of them again, but not a new one.
+    viewer.pin(first[1], {"pinned": True})
+    assert pinned() == [*first[2:], *second, late, first[1]]
+    with pytest.raises(CapacityExceeded):
+        pin("Still too many")
+
+
 def test_only_publishers_read_unpublished_revisions(spaces: Fixture) -> None:
     owner = spaces.service()
     app = publish_board(owner)
@@ -5391,3 +5462,47 @@ def test_listing_reads_its_spaces_side_by_side_in_order(spaces: Fixture, monkeyp
     failing.update(expected[2:4])
     with pytest.raises(CorruptData, match=f"cannot read {expected[2]}"):
         spaces.service().list_owned()
+
+
+def test_a_capability_dropped_by_one_revision_needs_a_manager_to_come_back(
+    spaces: Fixture,
+) -> None:
+    # The manager approves session reads once. An editor may keep them in later revisions, but
+    # once a revision goes without them, adding them again is new and needs a manager.
+    owner = spaces.service()
+    app = publish_board(owner)
+    spaces.access.share(app, 2, EDIT)
+    editor = spaces.service(2)
+
+    def revision(capabilities: list[str], author: SpaceService = editor) -> str:
+        return author.create_revision(
+            app["id"],
+            {
+                "html": "<main>x</main>",
+                "sdk_version": 1,
+                "capabilities": capabilities,
+                "collections": CARDS,
+            },
+        )["id"]
+
+    kept = editor.publish(
+        app["id"],
+        {"revision_id": revision(["data.read", "sessions.read"]), "if_version": app["version"]},
+    )
+    assert "sessions.read" in editor.content(app["id"])["capabilities"]
+    dropped = editor.publish(
+        app["id"], {"revision_id": revision(["data.read"]), "if_version": kept["version"]}
+    )
+    assert "sessions.read" not in editor.content(app["id"])["capabilities"]
+    readded = revision(["data.read", "sessions.read"])
+    with pytest.raises(SpaceError) as refused:
+        editor.publish(app["id"], {"revision_id": readded, "if_version": dropped["version"]})
+    assert refused.value.status == 403
+    owner.publish(
+        app["id"],
+        {
+            "revision_id": revision(["data.read", "sessions.read"], owner),
+            "if_version": dropped["version"],
+        },
+    )
+    assert "sessions.read" in owner.content(app["id"])["capabilities"]

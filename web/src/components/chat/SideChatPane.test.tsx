@@ -414,6 +414,26 @@ describe("side-chat working indicator", () => {
     );
     expect(screen.getByText("Earlier session history")).toBeInTheDocument();
     expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+    act(() =>
+      entry.setState({
+        blocks: [
+          ...entry.getState().blocks,
+          ...itemsToBlocks([
+            {
+              id: "reply",
+              response_id: "turn",
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              phase: "final_answer",
+              content: [{ type: "output_text", text: "Hello!" }],
+            },
+          ]),
+        ],
+      }),
+    );
+    expect(screen.getByText("Hello!")).toBeVisible();
+    expect(screen.queryByTestId("working-indicator")).toBeNull();
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(localStorage.getItem(`omnigent.sideChatInherited:${childId}`)).toBeNull();
   });
