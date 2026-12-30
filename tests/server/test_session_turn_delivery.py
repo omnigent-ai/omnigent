@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import linecache
+import logging
 import sys
 import threading
 import time
@@ -41,7 +42,7 @@ from omnigent.server.startup_inputs import (
     deliver_turn,
     deliver_turn_result,
 )
-from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+from omnigent.stores.conversation_store import MAX_PENDING_INPUTS, PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -1161,5 +1162,107 @@ async def test_a_full_queue_retries_new_inputs_and_accepts_saved_duplicates(db_u
         )
         saved = conversations.get_item(session.id, fresh)
         assert saved is not None and saved.data.startup_options.automatic == "ticket_update"
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", ["automatic", "typed"])
+async def test_failed_notices_filling_the_queue_make_room_for_factory_delivery(
+    db_uri: str,
+    client_for: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failures: str,
+) -> None:
+    """Failed automatic notices nobody retries must not refuse every later Factory delivery."""
+    from omnigent.entities.conversation import StartupInputOptions
+    from omnigent.stores.automatic_updates import parse_automatic_expiry
+
+    app, client = client_for("factory,saved_message_delivery")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client)
+    session = conversations.create_conversation(agent_id=agent["id"], runner_id=RUNNER)
+    inputs = app.state.session_inputs
+    monkeypatch.setattr(app.state, "tunnel_registry", {RUNNER: object()})
+    sent: list[str] = []
+
+    async def dispatch(
+        context: StartupInputContext, session_id: str, event: SessionEventInput
+    ) -> dict[str, bool | str]:
+        assert await context.claim(conversations, session_id)
+        sent.append(event.data["content"][0]["text"])
+        return {"queued": True}
+
+    inputs.dispatch = dispatch
+    typed = 1 if failures == "automatic" else MAX_PENDING_INPUTS
+    kept = conversations.append(
+        session.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="failed",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "Failed notice"}],
+                    startup_options=StartupInputOptions(
+                        automatic=None if number < typed else "ticket_update"
+                    ),
+                ),
+            )
+            for number in range(MAX_PENDING_INPUTS)
+        ],
+    )[:typed]
+    # Wraps the real read to count how often a deferral reads the session's failures.
+    failure_reads: list[tuple[str, ...]] = []
+    read_by_status = inputs.conversations.list_pending_inputs_by_status
+
+    def counted_read(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("statuses") == ("failed",):
+            failure_reads.append(kwargs["statuses"])
+        return read_by_status(*args, **kwargs)
+
+    monkeypatch.setattr(inputs.conversations, "list_pending_inputs_by_status", counted_read)
+
+    def deliver() -> Awaitable[Any]:
+        return deliver_turn_result(
+            app,
+            inputs,
+            session,
+            "Ticket update",
+            user_id=None,
+            stable_id="e" * 32,
+            automatic="ticket_update",
+            factory_delivery=True,
+        )
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="omnigent.server.startup_inputs"):
+            assert await deliver() is None
+        assert f"Factory delivery deferred for session {session.id}: " in caplog.text
+        assert conversations.get_item(session.id, "e" * 32) is None
+        assert len(failure_reads) == 1
+        assert conversations.list_pending_inputs(session.id) == kept
+        if failures == "typed":
+            # Messages people typed wait for Retry or Stop, without a re-read per deferral.
+            assert await deliver() is None
+            assert len(failure_reads) == 1
+            assert conversations.list_pending_inputs(session.id) == kept
+            assert conversations.get_automatic_expiry(session.id) is None
+            return
+        expired = MAX_PENDING_INPUTS - typed
+        ledger = parse_automatic_expiry(conversations.get_automatic_expiry(session.id))
+        assert ledger.count == expired
+        assert await deliver() == "delivering"
+        await poll_until_async(lambda: "Ticket update" in sent, timeout_s=DELIVERY_TIMEOUT_S)
+        texts = [
+            *sent,
+            *(
+                item.data.model_dump()["content"][0]["text"]
+                for item in conversations.list_pending_inputs(session.id)
+            ),
+        ]
+        assert any(f"about {expired} automatic updates" in text for text in texts), texts
     finally:
         await inputs.shutdown()
