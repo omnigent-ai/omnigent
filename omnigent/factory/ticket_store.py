@@ -2059,9 +2059,9 @@ class SqlAlchemyProjectTicketStore:
         ``cap + 1`` in each, so a count above *cap* means "more than *cap*".
 
         SQL counts capped ranges of ``ix_project_tickets_stage`` or
-        ``ix_project_tickets_stage_priority``. Priority counts share a ``cap + 1``
-        source-row budget across levels in each stage and batch stages by transaction
-        budget. Unfiltered counts use one session for all stages.
+        ``ix_project_tickets_stage_priority``. Each stage uses one statement so moving
+        between selected priorities cannot change its total. Priority counts batch stages
+        by transaction budget. Unfiltered counts use one session for all stages.
         """
         project_id = _require_id(project_id, "project")
         levels = priority_levels(priority)
@@ -2084,26 +2084,19 @@ class SqlAlchemyProjectTicketStore:
         for offset in range(0, len(stages), stages_per_session):
             with self._session("count_tickets_by_stage") as session:
                 for stage_id in stages[offset : offset + stages_per_session]:
-                    count = 0
-                    for level in levels if levels is not None else (None,):
-                        query = (
-                            select(SqlProjectTicket.id)
-                            .with_hint(
-                                SqlProjectTicket, f"FORCE INDEX ({index})", dialect_name="mysql"
-                            )
-                            .where(
-                                *_project_scope(project_id), SqlProjectTicket.stage_id == stage_id
-                            )
-                            .limit(cap + 1 - count)
+                    query = (
+                        select(SqlProjectTicket.id)
+                        .with_hint(
+                            SqlProjectTicket, f"FORCE INDEX ({index})", dialect_name="mysql"
                         )
-                        if level is not None:
-                            query = query.where(SqlProjectTicket.priority == level)
-                        count += (
-                            session.scalar(select(func.count()).select_from(query.subquery())) or 0
-                        )
-                        if count > cap:
-                            break
-                    counts[stage_id] = count
+                        .where(*_project_scope(project_id), SqlProjectTicket.stage_id == stage_id)
+                        .limit(cap + 1)
+                    )
+                    if levels is not None:
+                        query = query.where(SqlProjectTicket.priority.in_(levels))
+                    counts[stage_id] = (
+                        session.scalar(select(func.count()).select_from(query.subquery())) or 0
+                    )
         return counts
 
     def update_ticket(
