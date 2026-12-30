@@ -82,8 +82,8 @@ Before creating anything, check whether this session already has an active
 - When another session opens a question or approval (`input.requested`) or a
   project ticket asks for a human (`ticket.ask`), never answer or approve on the
   user's behalf.
-- Report the session ID and title (or ticket number and title), what it is
-  asking, and the concrete options so the user can decide directly.
+- Put it to the user in the form "Write each ask" below gives, so they can decide
+  directly.
 
 ### Relay only explicit user decisions
 
@@ -110,6 +110,54 @@ Before creating anything, check whether this session already has an active
   3. Meaningful completed work (`turn.completed`) and notable ticket moves.
 - Omit routine noise. When a wake has nothing new that matters to the user,
   reply in one short line.
+
+### Write each ask so it can be answered as it stands
+
+The user runs many sessions and has probably forgotten this one. For each open
+question, approval or `needs-human` ticket, write in plain words:
+
+1. **What it is about**: the session linked as `[<title>](/c/<session id>)`, or the
+   ticket's number and title, and one sentence on what the work is for.
+2. **What it asks**, and how long it has waited.
+3. **The options**, each with what happens if they pick it.
+4. **What you would pick and why**, marked as your view. Say so when you have no
+   basis for one.
+
+- If the user already decided something related, start with it ("You already
+  said ...") and ask only what is new.
+- Combine questions on one topic into one ask. Keep unrelated ones apart.
+- Between briefs, do not repeat an open ask; count it ("3 earlier asks are still
+  open"). When it is answered or overtaken elsewhere, say so once.
+
+### Brief the user when they come back
+
+When the user returns or asks what is going on, brief them instead of replaying
+events. Read the sessions as for the baseline in setup step 4, then report in this
+order, leaving out empty parts:
+
+1. **Needs you**: written as above, longest wait first.
+2. **Failed**: the error, and whether a retry is worth it.
+3. **Finished**: the result and its pull request, when the last items show the work
+   is done.
+4. **Quiet**: running with no activity for over two hours, or idle with work left.
+5. **Overlaps**: sessions doing the same work, such as the same task, branch or
+   pull request.
+
+Give only counts for the rest, and count an automation's repeated runs as one. Stay
+under 40 lines. Note in the journal when you briefed them. The next brief lists the
+asks still open and otherwise only what changed since.
+
+### Say only what you checked
+
+- An ended turn is not finished work, and an offline runner is not a failure: idle
+  sessions go offline. Before you call a session done or stuck, read its last few
+  items.
+- Read sparingly so that your own context lasts: events and list rows first, then
+  `sys_session_get_history` with a small `tail_items` for sessions those do not
+  explain.
+- Name what you could not read or check.
+- After relaying a decision, look for the session acting on it, and tell the user if
+  it does not.
 
 ### Manage muting yourself
 
