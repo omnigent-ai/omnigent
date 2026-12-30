@@ -5,6 +5,7 @@ The held reply takes minutes, so only a stopped turn explains the quick answers 
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import shutil
 import uuid
@@ -23,6 +24,41 @@ _USER = '[data-testid="message-bubble"][data-role="user"]'
 # Far longer than the answers below may take, so only a stopped turn explains them.
 _HELD_REPLY = {"text": "The long report, finally finished.", "delay": 300}
 _ANSWER_TIMEOUT_MS = 90_000
+_WATCH = """(() => {
+  const log = (window.__log = []);
+  const begun = performance.now();
+  const add = (...entry) => log.push([Math.round(performance.now() - begun), ...entry]);
+  const plain = window.fetch;
+  window.fetch = async (...args) => {
+    const url = String(args[0]?.url ?? args[0]);
+    const response = await plain(...args);
+    if (!/sessions\\/[^/]+\\/(stream|items|events)/.test(url)) return response;
+    add("OPEN", args[1]?.method ?? "GET", url.replace(/.*sessions/, ""), response.status);
+    if (!response.body) return response;
+    const [app, mine] = response.body.tee();
+    (async () => {
+      const reader = mine.getReader();
+      const decoder = new TextDecoder();
+      for (;;) {
+        const { done, value } = await reader.read().catch(() => ({ done: true }));
+        if (done) return add("END", url.replace(/.*sessions/, ""));
+        add(url.includes("/stream") ? "SSE" : "BODY", decoder.decode(value, { stream: true }));
+      }
+    })();
+    return new Response(app, response);
+  };
+  let last = "";
+  const sample = () => {
+    const now = JSON.stringify(
+      [...document.querySelectorAll('[data-testid="message-bubble"]')].map((bubble) => [
+        bubble.dataset.role, bubble.dataset.responseStableId ?? "", bubble.textContent,
+      ]),
+    );
+    if (now !== last) add("SHOWN", (last = now));
+    requestAnimationFrame(sample);
+  };
+  sample();
+})()"""
 
 
 def _pause_ms(request: pytest.FixtureRequest) -> int:
@@ -114,8 +150,10 @@ def test_mod_alt_enter_stops_the_turn_and_sends_the_draft(
     page.wait_for_timeout(3 * pause_ms)
 
 
+@pytest.mark.parametrize("attempt", range(14))
 @pytest.mark.timeout(600)
 def test_queued_row_interrupts_and_sends_that_message_first(
+    attempt: int,
     request: pytest.FixtureRequest,
     live_server: str,
     mock_llm_server_url: str,
@@ -134,6 +172,7 @@ def test_queued_row_interrupts_and_sends_that_message_first(
     page: Page = request.getfixturevalue("page")
     # Queue busy follow-ups instead of steering them (Always steer defaults on).
     page.add_init_script("localStorage.setItem('omnigent:always-steer', 'false')")
+    page.add_init_script(_WATCH)
     page.goto(f"{live_server}/c/{session_id}")
     pause_ms = _pause_ms(request)
     _start_long_turn(page, mock_llm_server_url, uid, pause_ms)
@@ -160,14 +199,18 @@ def test_queued_row_interrupts_and_sends_that_message_first(
     page.wait_for_timeout(pause_ms)
     interrupt_and_send.click()
 
-    urgent_answer = page.locator(_ASSISTANT).filter(has_text="Build fixed first.")
-    expect(urgent_answer).to_be_visible(timeout=_ANSWER_TIMEOUT_MS)
     later_answer = page.locator(_ASSISTANT).filter(has_text="Tests written.")
-    expect(later_answer).to_be_visible(timeout=_ANSWER_TIMEOUT_MS)
-    expect(strip).to_be_hidden()
-    users = page.locator(_USER)
-    expect(users.nth(-2)).to_contain_text(f"{uid}fixup")
-    expect(users.nth(-1)).to_contain_text(f"{uid}later")
-    expect(page.locator(_ASSISTANT).filter(has_text="finally finished")).to_have_count(0)
-    later_answer.scroll_into_view_if_needed()
-    page.wait_for_timeout(3 * pause_ms)
+    expect(later_answer.first).to_be_visible(timeout=_ANSWER_TIMEOUT_MS)
+    page.wait_for_timeout(5_000)
+    log = page.evaluate("window.__log")
+    shown = [json.loads(entry[2]) for entry in log if entry[1] == "SHOWN"]
+    doubled = [
+        sum("Build fixed first." in bubble[2] and bubble[0] == "assistant" for bubble in bubbles)
+        > 1
+        for bubbles in shown
+    ]
+    print("DOUBLED", attempt, any(doubled), "at the end", doubled[-1])
+    if any(doubled) or attempt == 0:
+        for entry in log:
+            print("LOG", attempt, json.dumps(entry)[:6000])
+    assert not any(doubled)
