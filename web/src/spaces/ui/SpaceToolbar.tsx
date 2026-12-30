@@ -51,7 +51,7 @@ import { CreateSpaceAutomationDialog, spaceAutomationDraft } from "./CreateSpace
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { spaceErrorMessage, spaceLink } from "./spaceNavigation";
-import { usePinSpace, useRenameSpace, useSpaceShelf } from "./spaceQueries";
+import { usePinSpace, useRenameSpace, useSpace, useSpaceShelf } from "./spaceQueries";
 import type { SpaceComments } from "./useSpaceComments";
 
 /**
@@ -335,6 +335,13 @@ function SpaceDetailsDialog({
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus?: (event: Event) => void;
 }) {
+  // Lists carry no origin, so the single space is read once the details open, unless a cached
+  // copy already has it (one cached from a rename's answer doesn't); until then, or if that
+  // fails, the dialog simply has no "Made from" row.
+  const fetched = useSpace(open && space.origin === undefined ? space.id : null, {
+    withOrigin: true,
+  });
+  const origin = space.origin !== undefined ? space.origin : fetched.data?.origin;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md" onCloseAutoFocus={onCloseAutoFocus}>
@@ -351,6 +358,15 @@ function SpaceDetailsDialog({
           <dd className="m-0 min-w-0 break-all">
             {space.owner_id === space.viewer_id ? "You" : space.owner_id}
           </dd>
+          {origin && (
+            <>
+              <dt className="text-muted-foreground">Made from</dt>
+              <dd className="m-0 min-w-0 break-words">
+                {origin.template_name ?? "A template"}
+                {origin.publisher_name ? `, published by ${origin.publisher_name}` : ""}
+              </dd>
+            </>
+          )}
           <dt className="text-muted-foreground">Link</dt>
           <dd className="m-0 min-w-0">
             <SpaceLinkField spaceId={space.id} />

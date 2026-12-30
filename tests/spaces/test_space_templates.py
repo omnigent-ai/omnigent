@@ -9,11 +9,12 @@ import pytest
 
 from omnigent.spaces.access import TEMPLATE_ONLY
 from omnigent.spaces.documents import ImmutableDocumentStore
-from omnigent.spaces.service import SpaceError, SpaceService
+from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 from omnigent.stores.space_store import (
     AccessWithheld,
     CapacityExceeded,
     Conflict,
+    CorruptData,
     InvalidInput,
     NotFound,
 )
@@ -147,6 +148,20 @@ def test_a_template_grantee_reaches_code_only(spaces: Fixture) -> None:
     assert made["owner_id"] == person(2)
 
 
+NAMES = {person(1): "Ada Lovelace", person(2): "Grace Hopper", person(3): "Sam Doe"}
+# How an agent is told who wrote a record that came with a copy.
+COPIED = {"you": False, "name": None, "copied": True}
+
+
+def named(spaces: Fixture, user: int) -> SpaceService:
+    return SpaceService(
+        spaces.store,
+        spaces.access,
+        SpaceViewer(person(user)),
+        display_names=lambda ids: {i: NAMES.get(i, i) for i in ids},
+    )
+
+
 def test_creating_from_a_template_copies_defaults_never_live_records(spaces: Fixture) -> None:
     app = publish_template(spaces)
     user = spaces.service(2)
@@ -165,7 +180,33 @@ def test_creating_from_a_template_copies_defaults_never_live_records(spaces: Fix
     assert source is not None and source.value == {
         "template_id": app["template_id"],
         "revision_id": app["published_revision"],
+        "template_name": "Synthetic course",
+        "publisher": person(1),
     }
+    # Read back by name, for a space page and for an agent; an ordinary space has none, and
+    # the publisher is the one the store recorded.
+    shown = named(spaces, 2).get(made["id"])["origin"]
+    assert shown == {**source.value, "publisher_name": "Ada Lovelace"}
+    assert named(spaces, 2).describe(made["id"])["origin"] == shown
+    assert spaces.service(1).get(app["id"])["origin"] is None
+    # Made again as its user, the guide's author is not the publisher but the text is copied:
+    # the label says "you" while origin names the template's publisher.
+    described = named(spaces, 2).describe(made["id"])
+    assert described["publisher_label"] == {"you": True}
+    assert described["origin"]["publisher_name"] == "Ada Lovelace"
+    assert "copied from someone else" in described["publisher_note"]
+    # The defaults are the template's text, not the user's, though the user's copy wrote them.
+    lessons = named(spaces, 2).rpc(
+        made["id"],
+        made["published_revision"],
+        "data.v1.list",
+        {"collection": "lessons"},
+        for_agent=True,
+    )
+    assert [item["authors"] for item in lessons["items"]] == [
+        {"created_by": COPIED, "updated_by": COPIED}
+    ]
+    assert "marked copied" in lessons["authors_note"]
 
 
 def test_revoking_or_deleting_the_template_leaves_spaces_made_from_it(spaces: Fixture) -> None:
@@ -1074,3 +1115,128 @@ def test_an_owner_opening_their_own_link_doesnt_list_it_as_shared(spaces: Fixtur
 
     assert owner.templates()["items"] == []
     assert owner._shelf.get("templates", "all") is None
+
+
+def test_a_copy_of_a_copy_keeps_the_original_template(spaces: Fixture) -> None:
+    app = publish_template(spaces)
+    first = spaces.service(2).use_template(app["template_id"], {})
+    # What the template was when it was used, whatever happens to it afterwards.
+    original = {
+        "template_id": app["template_id"],
+        "revision_id": app["published_revision"],
+        "template_name": "Synthetic course",
+        "publisher": person(1),
+        "publisher_name": "Ada Lovelace",
+    }
+    spaces.service(1).rename(app["id"], {"name": "Renamed course"})
+    spaces.service(1).delete(app["id"])
+    second = spaces.service(2).copy(first["id"], {})
+    spaces.access.share(second, 3, READ)
+
+    assert named(spaces, 2).get(first["id"])["origin"] == original
+    assert named(spaces, 3).get(second["id"])["origin"] == original
+
+
+def test_a_space_made_before_origins_named_their_template_still_opens(spaces: Fixture) -> None:
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    app = publish_template(spaces)
+    made = spaces.service(2).use_template(app["template_id"], {})
+    # Rewrites the record as an earlier release wrote it: the two IDs only.
+    state = ImmutableDocumentStore(spaces.store.space_files(made["id"]), "code/state")
+    current = state.get("template", "source")
+    assert current is not None
+    state.replace(
+        "template",
+        "source",
+        {"template_id": app["template_id"], "revision_id": app["published_revision"]},
+        current.version,
+        "older-release",
+        person(2),
+    )
+
+    origin = spaces.service(2).get(made["id"])["origin"]
+    assert origin["template_id"] == app["template_id"]
+    assert origin["template_name"] is None and origin["publisher"] is None
+    assert spaces.service(2).copy(made["id"], {})["name"].startswith("Copy of")
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        b"{not json",
+        # Readable records, each otherwise intact: one whose template ID isn't a string, and
+        # ones whose name or publisher is there but not a string, which a copy would otherwise
+        # keep as missing.
+        {"template_id": 7},
+        {"template_name": ["Synthetic course"]},
+        {"publisher": 7},
+    ],
+    ids=["unreadable", "template-not-text", "name-not-text", "publisher-not-text"],
+)
+def test_a_space_with_a_damaged_origin_opens_but_is_not_copied(
+    spaces: Fixture, damaged: bytes | dict
+) -> None:
+    """Damage can't be used to copy a space without saying where it came from."""
+    app = publish_template(spaces)
+    user = spaces.service(2)
+    made = user.use_template(app["template_id"], {})
+    if isinstance(damaged, dict):
+        from omnigent.spaces.documents import ImmutableDocumentStore
+
+        state = ImmutableDocumentStore(spaces.store.space_files(made["id"]), "code/state")
+        current = state.get("template", "source")
+        assert current is not None
+        value = {**current.value, **damaged}
+        assert isinstance(value.get("revision_id"), str)
+        state.replace("template", "source", value, current.version, "damage", person(2))
+    else:
+        # Damage the stored file itself, below the service.
+        sources = [
+            name
+            for name in spaces.snapshot()
+            if made["id"] in name and "template" in name and "source" in name
+        ]
+        assert sources, "the stored origin was not found"
+        for name in sources:
+            spaces.write_bytes(name, damaged)
+    before = [item["id"] for item in user.list_owned()["items"]]
+
+    if isinstance(damaged, dict) and "template_id" not in damaged:
+        # Opening reads the damaged field as missing and keeps the rest.
+        (field,) = damaged
+        origin = user.get(made["id"])["origin"]
+        assert origin["template_id"] == app["template_id"] and origin[field] is None
+        assert user.describe(made["id"])["origin"] == origin
+    else:
+        assert user.get(made["id"])["origin"] is None
+        assert user.describe(made["id"])["origin"] is None
+    with pytest.raises(CorruptData):
+        user.copy(made["id"], {})
+    assert [item["id"] for item in user.list_owned()["items"]] == before
+
+
+def test_a_copy_waits_for_an_origin_that_cannot_be_read_right_now(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A copy made without its origin would never get it back, so a passing storage failure
+    fails the copy; the space itself still opens."""
+    app = publish_template(spaces)
+    user = spaces.service(2)
+    made = user.use_template(app["template_id"], {})
+    before = [item["id"] for item in user.list_owned()["items"]]
+    real = Path.open
+
+    def failing(self: Path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if "template/source" in self.as_posix():
+            raise OSError("storage is briefly unavailable")
+        return real(self, *args, **kwargs)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(Path, "open", failing)
+        assert user.get(made["id"])["origin"] is None
+        with pytest.raises(OSError, match="briefly unavailable"):
+            user.copy(made["id"], {})
+    assert [item["id"] for item in user.list_owned()["items"]] == before
+    copy = user.copy(made["id"], {})
+    assert user.get(copy["id"])["origin"]["template_id"] == app["template_id"]
