@@ -219,6 +219,7 @@ function extensionOf(filename: string): string {
 export function isProjectTextFile(mime: string, filename: string): boolean {
   return (
     mime.startsWith("text/") ||
+    mime === "application/markdown" ||
     mime === "application/xml" ||
     TEXT_LIKE_APPLICATION_MIMES.has(mime) ||
     (mime === "application/octet-stream" && TEXT_CODE_EXTENSIONS.has(extensionOf(filename)))

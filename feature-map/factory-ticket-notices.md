@@ -7,6 +7,10 @@ next activity digest can show the same short explanation.
 
 - `missed-role` shows a System line for a confirmed miss to a mentioned role or the Reviewer.
 - `router-digest` includes that line in the usual background digest.
+- `priority-digest` names priority changes, for example `priority: none → Urgent`
+  (then High, Medium, Low, or none), with the same meaning in chat cards.
+  See [ticket priority](./factory-ticket-priority.md).
+- `expired-role` shows a System line when an event expires before reaching a role it named.
 - `hourly-limit` allows one line per ticket, role and reason in each UTC hour.
 
 ## How to get to it (user POV)
@@ -29,6 +33,9 @@ off even with Factory enabled.
    digest for that line. The fallback turns arrive separately.
 3. Disable `factory_undelivered_notices` and repeat on a new ticket. There is
    no System line. See `tests/factory/test_notifications.py::test_missed_role_notice_reaches_router_once_per_hour`.
+4. With no router session, comment `@QA please review` and wait out the
+   24-hour pending window. The ticket shows `Not delivered to QA: notification
+   expired`. See `test_expiry_names_the_mentioned_role_within_its_sql_budget`.
 
 ## Gotchas
 
@@ -44,11 +51,22 @@ A pending retry or an uncertain delivery alone produces no notice. Enable
 code; an older replica can settle an event without posting its notices.
 
 Misses are saved when the notifier reserves a route or claims an optional
-delivery. Expiry posts only those saved misses. No expiry posts an
-"expired" line for the role the event waited on, because the deadline check
-runs before planning and `decision.role_id` is unset. A mentioned role with
-no session and no router never reaches a reserve, so its miss isn't saved
-and the event expires silently.
+delivery. Ordinary expiry posts those saved misses first, then an "expired"
+line for each role the event named that never got it: an @mentioned role, or
+the first Reviewer for a move into review. Both share the three-line cap.
+The deadline check runs before planning, so expiry doesn't name a role that
+only planning would find, such as the assignee a person's comment goes to or
+the Reviewer of an agent's comment in review. A removed role, or one
+mentioned by a name it no longer has, gets no line. Expiry reads only the
+project's first page of 100 roles, so a role past it, even a configured
+Reviewer, gets no line. Expiry compares the roles' current sessions with the
+sessions that saved or wrote the event, so a role whose session refused it,
+or one reassigned since delivery, can still be named. A role that can't be
+read still lets its event's saved misses post. A second event that expires
+in the same UTC hour for the same ticket and role shares the first one's
+line. Expiry without a project, digest import expiry, digest expiry and
+expired handoff recovery post no "expired" line; naming the role in recovery
+would need a planning read under the row lock.
 
 Changed handoff recovery posts its saved misses after commit. Unopened
 expiry and legacy digest imports can bypass notices. The three digest

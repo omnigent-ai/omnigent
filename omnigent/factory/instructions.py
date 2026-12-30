@@ -40,7 +40,7 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import role_guidance
 from omnigent.factory.background import background_scope
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.session_overlay import identity_session_launch_window
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
@@ -478,6 +478,8 @@ class FactoryInstructionsProvider:
                     f"<project_start_guidance>\n{_inert(guidance)}\n</project_start_guidance>"
                 )
         spaces_on = bool(identity is not None and identity.is_lead and self._spaces_on())
+        # Connection deliveries go to the router, which is the Lead unless another is chosen.
+        connections_on = identity is not None and self._runtime.beta_open(project.id)
         # Sessions with Factory tools also receive guidance when they have no role.
         from omnigent.factory.identities import router_identity
 
@@ -486,12 +488,23 @@ class FactoryInstructionsProvider:
             if identity is not None and not identity.is_lead
             else None
         )
+        if connections_on and identity is not None and identity.is_lead:
+            # The Lead routes unless the chosen router exists, so only that one is read.
+            chosen = settings.get(ROUTER_SETTING)
+            found = (
+                self._runtime.identities.get_identity(project.id, chosen)
+                if isinstance(chosen, str) and chosen != identity.id
+                else None
+            )
+            known = [identity] if found is None else [identity, found]
+            router_id = router_identity(self._runtime, project, known)
         blocks.append(
             role_guidance.for_session(
                 identity,
                 router_id=router_id,
                 settings=settings,
                 spaces_on=spaces_on,
+                connections_on=connections_on,
             )
         )
         return "\n\n".join((UNTRUSTED_INPUT_NOTICE, *blocks)), window, False
