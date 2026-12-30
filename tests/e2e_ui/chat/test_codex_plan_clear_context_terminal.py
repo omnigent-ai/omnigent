@@ -154,7 +154,11 @@ def test_plan_clear_context_terminal_follows_new_session(
                 timeout=_TURN_TIMEOUT_MS
             )
         except AssertionError as error:
-            error.add_note(_implementation_turn(base_url, new_session_id, mock_llm_server_url))
+            try:
+                note = _implementation_turn(base_url, new_session_id, mock_llm_server_url)
+            except Exception as failure:
+                note = f"implementation turn unavailable: {failure!r}"
+            error.add_note(note)
             raise
         expect(page.locator(_WORKING)).to_have_count(0, timeout=_TURN_TIMEOUT_MS)
         page.wait_for_timeout(2_000)
