@@ -485,6 +485,43 @@ def test_a_row_still_needing_approvals_does_not_say_approved(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+def test_ask_agent_adds_failing_checks_to_the_codemirror_draft(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A PR problem is appended to the rich composer without sending the draft."""
+    features = f"{_FEATURES},chat_composer_codemirror"
+    with _pull_request_stack(
+        tmp_path, features=features, overview=_ONE_OF_SEVERAL_APPROVALS
+    ) as session:
+        posts: list[str] = []
+        page.on(
+            "request",
+            lambda request: (
+                posts.append(request.url)
+                if request.method == "POST"
+                and request.url.endswith(f"/v1/sessions/{session.session_id}/events")
+                else None
+            ),
+        )
+        sidebar = _open_pull_request_list(page, session)
+        composer = page.get_by_label("Message the agent")
+        expect(composer).to_have_class(re.compile(r"\bcm-content\b"), timeout=30_000)
+        composer.fill("Please keep this draft")
+        _open_listed_pull_request(sidebar, _NUMBER)
+        sidebar.get_by_role("button", name="Ask agent to fix").click(timeout=60_000)
+        expect(composer).to_contain_text("Please keep this draft")
+        expect(composer).to_contain_text(f"Please fix this pull request: {_PR_URL}")
+        expect(composer).to_contain_text("The CI checks are failing")
+        expect(composer).to_contain_text("unit-tests")
+        expect(composer).to_be_focused()
+        expect(page.get_by_text("Added to the chat. Review it, then send.")).to_be_visible()
+        assert posts == []
+        capture_dir = os.environ.get("OMNIGENT_E2E_CAPTURES")
+        if capture_dir:
+            page.screenshot(path=str(Path(capture_dir) / "ask-agent-to-fix.png"))
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 @pytest.mark.parametrize(
     ("color_scheme", "purple"),
     [("light", "rgb(117, 63, 204)"), ("dark", "rgb(191, 168, 255)")],
