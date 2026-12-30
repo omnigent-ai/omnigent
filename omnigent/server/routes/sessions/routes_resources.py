@@ -49,6 +49,7 @@ from omnigent.entities.session_resources import (
     session_resource_view_to_dict,
 )
 from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError, WrongReplicaError
+from omnigent.factory.session_overlay import automation_session_launch_window
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
@@ -2538,12 +2539,14 @@ def register_resources_routes(
         if router is not None:
             await asyncio.to_thread(router.require_runtime_support, conv)
         # The window comes from the server's own read, so a client's value never reaches the runner.
-        # Only an identity session has a window, so other sessions skip the read.
+        # An identity session's window is read with its instructions; an automation's needs no read.
+        conv_labels = conv.labels or {}
         launch = (
             await session_init_launch_window(conv)
-            if PROJECT_IDENTITY_LABEL_KEY in (conv.labels or {})
+            if PROJECT_IDENTITY_LABEL_KEY in conv_labels
             else None
         )
+        automation_window = automation_session_launch_window(conv_labels)
         forwarded = {
             key: value for key, value in body.items() if key != AUTO_COMPACT_WINDOW_REQUEST_KEY
         }
@@ -2552,6 +2555,8 @@ def register_resources_routes(
             forwarded[AUTO_COMPACT_WINDOW_REQUEST_KEY] = None
         elif launch is not None and launch.auto_compact_window is not None:
             forwarded[AUTO_COMPACT_WINDOW_REQUEST_KEY] = launch.auto_compact_window
+        elif automation_window is not None:
+            forwarded[AUTO_COMPACT_WINDOW_REQUEST_KEY] = automation_window
         status, payload = await _proxy_post_to_runner(
             session_id,
             path,

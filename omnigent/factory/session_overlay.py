@@ -17,6 +17,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.server.feature_flags import automation_compact_window_enabled
 from omnigent.server.launch_resolver import AUTO_HARNESS_SENTINEL
 from omnigent.stores.conversation_store import (
     AUTO_COMPACT_WINDOW_LABEL_KEY,
@@ -24,6 +25,7 @@ from omnigent.stores.conversation_store import (
     AUTO_COMPACT_WINDOW_MIN,
     PROJECT_IDENTITY_LABEL_KEY,
     auto_compact_window_label_value,
+    takes_auto_compact_window,
 )
 
 # Token count a role session auto-compacts at unless its identity or project sets one.
@@ -206,6 +208,17 @@ def identity_session_launch_window(
     return auto_compact_window_label_value(
         identity_launch_labels(merged)[AUTO_COMPACT_WINDOW_LABEL_KEY]
     )
+
+
+def automation_session_launch_window(labels: Mapping[str, Any]) -> int | None:
+    """The window an automation session launches with while its flag is on, or ``None``.
+
+    A role session resolves its own window, so only a session without the identity binding
+    gets this one, and only where :func:`takes_auto_compact_window` names it an automation's.
+    """
+    if PROJECT_IDENTITY_LABEL_KEY in labels or not takes_auto_compact_window(labels):
+        return None
+    return AUTO_COMPACT_WINDOW_DEFAULT if automation_compact_window_enabled() else None
 
 
 def identity_launch_label_updates(labels: Mapping[str, Any] | None) -> dict[str, str]:

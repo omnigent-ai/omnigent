@@ -16,6 +16,7 @@ from omnigent.runner.identity import EXECUTION_SOURCES
 from omnigent.stores.conversation_store import (
     AUTO_COMPACT_WINDOW_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    takes_auto_compact_window,
 )
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
@@ -143,7 +144,7 @@ def _launch_labels(conversation: Conversation, auto_compact_window: int | None) 
     labels = dict(conversation.labels)
     if auto_compact_window is not None:
         labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(auto_compact_window)
-    elif PROJECT_IDENTITY_LABEL_KEY not in labels:
+    elif not takes_auto_compact_window(labels):
         labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
     return labels
 

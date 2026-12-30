@@ -15,6 +15,7 @@ from omnigent.inner.hook_scripts.subagent_router import read_router_endpoint
 from omnigent.runner import subagent_routing
 from omnigent.runner.app import _build_spawn_env_from_spec, _ensure_session_subagent_router
 from omnigent.runner.native.orchestration import _start_subagent_router_for_native_session
+from omnigent.runner.session_instructions import remember_auto_compact_window
 from omnigent.runner.subagent_routing import SessionRoutingClass
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 
@@ -285,9 +286,9 @@ def test_the_codex_spawn_env_carries_the_catalog_flag_per_session_class(
     assert env.get(CODEX_EXTENDED_CATALOG_ENV_VAR) == expected
 
 
-def test_the_claude_spawn_env_never_carries_the_codex_catalog_flag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _claude_sdk_spawn_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_id: str
+) -> dict[str, str]:
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
@@ -307,14 +308,55 @@ def test_the_claude_spawn_env_never_carries_the_codex_catalog_flag(
         name="x",
         executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
     )
+    env = _build_spawn_env_from_spec(spec, "claude-sdk", session_id=session_id)
+    assert env is not None
+    return env
+
+
+def test_the_claude_spawn_env_never_carries_the_codex_catalog_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     subagent_routing.remember_session_routing_class("conv_spawn_env", _AUTO)
     try:
-        env = _build_spawn_env_from_spec(spec, "claude-sdk", session_id="conv_spawn_env")
+        env = _claude_sdk_spawn_env(tmp_path, monkeypatch, "conv_spawn_env")
     finally:
         subagent_routing.forget_session_routing_class("conv_spawn_env")
 
-    assert env is not None
     assert CODEX_EXTENDED_CATALOG_ENV_VAR not in env
+
+
+@pytest.mark.parametrize(
+    ("extra_labels", "user_window", "expected"),
+    [
+        ({}, None, "250000"),
+        ({}, "90000", None),
+        ({"omnigent.project_identity_id": "r"}, None, None),
+    ],
+    ids=["automation", "user-set", "role"],
+)
+def test_an_automation_window_reaches_the_claude_sdk_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_labels: dict[str, str],
+    user_window: str | None,
+    expected: str | None,
+) -> None:
+    """The process inherits a window the user set, so the spawn env must not replace it."""
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", user_window or "")
+    labels = {
+        "omnigent.scheduled_task_origin": "task",
+        "omnigent.scheduled_task_run": "run",
+        "omnigent.auto_compact_window": "250000",
+        **extra_labels,
+    }
+    remember_auto_compact_window("conv_window", labels)
+    env = _claude_sdk_spawn_env(tmp_path, monkeypatch, "conv_window")
+    assert env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == expected
+
+    # The next launch after the feature is turned off carries no window.
+    remember_auto_compact_window("conv_window", {})
+    env = _claude_sdk_spawn_env(tmp_path, monkeypatch, "conv_window")
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
 
 
 def test_the_genie_spawn_env_never_carries_the_codex_catalog_flag(

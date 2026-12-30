@@ -522,6 +522,20 @@ def auto_compact_window_label_value(raw: object) -> int | None:
     return value if AUTO_COMPACT_WINDOW_MIN <= value <= AUTO_COMPACT_WINDOW_MAX else None
 
 
+def takes_auto_compact_window(labels: Mapping[str, Any] | None) -> bool:
+    """Whether a session may launch with an auto-compaction window.
+
+    A role session has the identity binding. An automation session has both its origin
+    and the run it serves: a fork of a run keeps the origin but not the run, and a person's
+    session that an automation continues has the run but no origin, so neither qualifies.
+    """
+    if labels is None:
+        return False
+    return PROJECT_IDENTITY_LABEL_KEY in labels or (
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY in labels and SCHEDULED_TASK_RUN_LABEL_KEY in labels
+    )
+
+
 def auto_compact_window_for_launch(
     labels: Mapping[str, Any] | None,
     *,
@@ -530,11 +544,11 @@ def auto_compact_window_for_launch(
 ) -> int | None:
     """The window a launch uses, from the session's trusted labels and the server's request.
 
-    Only a session whose labels carry the identity binding can take the request's window
+    Only a session that :func:`takes_auto_compact_window` can take the request's window
     or be switched off by it, and then the stored label applies otherwise. Any other session
     launches with no window.
     """
-    if labels is None or PROJECT_IDENTITY_LABEL_KEY not in labels:
+    if labels is None or not takes_auto_compact_window(labels):
         return None
     if requested_off:
         return None
@@ -546,10 +560,10 @@ def auto_compact_window_for_launch(
 def auto_compact_window_from_labels(labels: Mapping[str, Any] | None) -> int | None:
     """A role session's auto-compaction token count, or ``None``.
 
-    Only a session carrying the identity binding in the same label map has a window,
+    Only a session that :func:`takes_auto_compact_window` in the same label map has a window,
     so a window label copied onto an ordinary session is ignored.
     """
-    if labels is None or PROJECT_IDENTITY_LABEL_KEY not in labels:
+    if labels is None or not takes_auto_compact_window(labels):
         return None
     return auto_compact_window_label_value(labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY))
 

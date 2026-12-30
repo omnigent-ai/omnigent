@@ -65,6 +65,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import feature_flags as feature_flags_module
 from omnigent.server.app import create_app
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -89,6 +90,8 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     auto_compact_window_from_labels,
 )
@@ -485,7 +488,9 @@ async def test_a_role_start_posts_the_current_window_to_its_runner(
         assert labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "120000"
 
 
-@pytest.mark.parametrize("case", ["role", "ordinary", "factory-off"])
+@pytest.mark.parametrize(
+    "case", ["role", "ordinary", "factory-off", "automation", "automation-off"]
+)
 async def test_a_terminal_ensure_forwards_only_the_servers_window(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -504,11 +509,19 @@ async def test_a_terminal_ensure_forwards_only_the_servers_window(
     created = await client.post("/v1/sessions", json={"project_id": project_id}, headers=HEADERS)
     assert created.status_code == 201, created.text
     session_id = created.json()["id"]
-    identity = case != "ordinary"
+    identity = case in ("role", "factory-off")
     if identity:
         SqlAlchemyConversationStore(db_uri).set_labels(
             session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id}
         )
+    if case.startswith("automation"):
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            session_id,
+            {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task_1", SCHEDULED_TASK_RUN_LABEL_KEY: "run_1"},
+        )
+    if case == "automation":
+        flags = resolve_feature_flags({"OMNIGENT_FEATURES": "automation_compact_window"})
+        monkeypatch.setattr(feature_flags_module, "_serving_feature_flags", lambda: flags)
     if case == "factory-off":
         SqlAlchemyFactorySettingsStore(db_uri).update(
             project_id, actor_user_id=ALICE, changes={"enabled": False}
@@ -563,6 +576,10 @@ async def test_a_terminal_ensure_forwards_only_the_servers_window(
     elif identity:
         assert body["auto_compact_window"] == 120_000
         assert window_reads == [session_id]
+    elif case == "automation":
+        # The window of an automation run needs no instruction read, only the flag.
+        assert body["auto_compact_window"] == 250_000
+        assert window_reads == []
     else:
         assert "auto_compact_window" not in body
         assert window_reads == []

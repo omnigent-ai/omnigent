@@ -27,11 +27,13 @@ from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
 from omnigent.runtime import _globals
 from omnigent.runtime.caps import RuntimeCaps
+from omnigent.server import feature_flags
 from omnigent.server.routing_backend import RoutingBackends
 from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.server.session_instructions import (
     register_session_instructions_provider,
     session_init_launch,
+    session_init_payload_with_window,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
@@ -40,6 +42,8 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -1104,3 +1108,56 @@ def test_a_stale_window_label_never_reaches_the_runner(db_uri: str) -> None:
         envelope = parse_runner_session_init_envelope(payload)
         assert envelope is not None
         assert AUTO_COMPACT_WINDOW_LABEL_KEY not in envelope.snapshot.labels, conversation_id
+
+
+@pytest.mark.asyncio
+async def test_an_automation_session_launches_with_the_window_only_while_its_flag_is_on(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An automation run gets the role window; a fork of a run, a person's session an
+    automation continues, and an ordinary session get none. Flag off is the old payload."""
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    agent = agent_store.create(generate_agent_id(), "claude-native-ui", "bundle/loc")
+    automation = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+    conversation_store.set_labels(
+        automation.id,
+        {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task_1", SCHEDULED_TASK_RUN_LABEL_KEY: "run_1"},
+    )
+    run_fork = conversation_store.fork_conversation(automation.id)
+    person = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+    conversation_store.set_labels(person.id, {SCHEDULED_TASK_RUN_LABEL_KEY: "run_1"})
+    plain = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+
+    async def window_in_payload(conversation_id: str) -> str | None:
+        conversation = conversation_store.get_conversation(conversation_id)
+        payload = build_runner_session_init_payload(conversation, server_version="0.6.0.dev0")
+        body = await session_init_payload_with_window(payload, conversation)
+        envelope = parse_runner_session_init_envelope(body)
+        assert envelope is not None
+        return envelope.snapshot.labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY)
+
+    def set_flag(features: str) -> None:
+        flags = feature_flags.resolve_feature_flags({feature_flags.FEATURES_ENV_VAR: features})
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+
+    set_flag("")
+    off_payload = build_runner_session_init_payload(
+        conversation_store.get_conversation(automation.id), server_version="0.6.0.dev0"
+    )
+    assert (
+        await session_init_payload_with_window(
+            off_payload, conversation_store.get_conversation(automation.id)
+        )
+        == off_payload
+    )
+    assert await window_in_payload(automation.id) is None
+
+    set_flag("automation_compact_window")
+    assert await window_in_payload(automation.id) == "250000"
+    assert await window_in_payload(run_fork.id) is None
+    assert await window_in_payload(person.id) is None
+    assert await window_in_payload(plain.id) is None
+
+    set_flag("")
+    assert await window_in_payload(automation.id) is None

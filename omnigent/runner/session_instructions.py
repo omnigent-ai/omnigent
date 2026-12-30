@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import itertools
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 
 import cachetools
@@ -27,10 +28,15 @@ from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
     deliver_claude_instructions_update,
 )
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    auto_compact_window_from_labels,
+)
 
 _latest: dict[str, str] = {}
 _latest_sdk: dict[str, str] = {}
 _latest_skills: dict[str, frozenset[str]] = {}
+_latest_window: dict[str, int] = {}
 _given: dict[str, str | None] = {}
 # Marks a session whose last delivery attempt failed, so the next turn always retries.
 _UNRESOLVED = object()
@@ -79,11 +85,32 @@ def remember_session_skills(session_id: str, names: list[str] | None) -> None:
         _latest_skills.pop(session_id, None)
 
 
+def remember_auto_compact_window(session_id: str, labels: Mapping[str, str]) -> None:
+    """Save the automation window the session's latest init envelope carries.
+
+    A role session's window is not saved: only an automation session's is sent to
+    claude-sdk. An envelope without a window clears it.
+    """
+    window = (
+        None if PROJECT_IDENTITY_LABEL_KEY in labels else auto_compact_window_from_labels(labels)
+    )
+    if window is None:
+        _latest_window.pop(session_id, None)
+    else:
+        _latest_window[session_id] = window
+
+
+def latest_auto_compact_window(session_id: str | None) -> int | None:
+    """The automation window the session's latest init carries, read at its next spawn."""
+    return _latest_window.get(session_id) if session_id is not None else None
+
+
 def forget_session_instructions(session_id: str) -> None:
     """Remove the saved text and skills of a deleted session."""
     _latest.pop(session_id, None)
     _latest_sdk.pop(session_id, None)
     _latest_skills.pop(session_id, None)
+    _latest_window.pop(session_id, None)
     _given.pop(session_id, None)
     _pending.pop(session_id, None)
     _retired.discard(session_id)

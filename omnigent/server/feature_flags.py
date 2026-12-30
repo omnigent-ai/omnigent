@@ -69,6 +69,7 @@ class Feature(StrEnum):
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     AUTOMATION_FAILURE_BACKOFF = "automation_failure_backoff"
+    AUTOMATION_COMPACT_WINDOW = "automation_compact_window"
     SESSION_TIMERS = "session_timers"
     TIMER_WAKE_FAILURE_PAUSE = "timer_wake_failure_pause"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
@@ -337,6 +338,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.32.0",
         frontend_visible=False,
         follows=Feature.SERVING_CAPACITY,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_COMPACT_WINDOW,
+        description=(
+            "Launch the sessions automations start with the 250,000-token auto-compaction window "
+            "Factory role sessions use, so a session kept for days doesn't grow to the model's "
+            "full context. Off, they compact at the harness's own limit"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.AUTOMATION_FAILURE_BACKOFF,
@@ -1250,6 +1262,11 @@ def child_questions_to_parent_stamp() -> bool | None:
     if _serving_feature_flags is None:
         return None
     return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
+
+
+def automation_compact_window_enabled() -> bool:
+    """Whether an automation session launches with the role auto-compaction window, read live."""
+    return _serving_feature_enabled(Feature.AUTOMATION_COMPACT_WINDOW)
 
 
 def kms_envelope_writes_enabled() -> bool:
