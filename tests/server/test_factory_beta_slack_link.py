@@ -139,6 +139,14 @@ def _connect_manager_host(
     return host_id
 
 
+TEAM_HOOK_ERROR = "team directory unavailable"
+
+
+def _unreadable_team(_project: Any) -> None:
+    """A team hook that can't read the deployment's teams."""
+    raise RuntimeError(TEAM_HOOK_ERROR)
+
+
 def _links(project: str) -> str:
     return f"/v1/projects/{project}/slack/links"
 
@@ -752,13 +760,10 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
     assert await available() is False
     assert (await _link(client, project)).status_code == 403
 
-    def unreadable(_project: Any) -> FactoryTeam | None:
-        raise RuntimeError("team lookup failed")
-
     # Settings read an unreadable team as unavailable; a new link fails without a claim.
-    app.state.factory.factory_team = unreadable
+    app.state.factory.factory_team = _unreadable_team
     assert await available() is False
-    with pytest.raises(RuntimeError, match="team lookup failed"):
+    with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
         await _link(client, project)
     assert _claim(app) is None
     principal = "team-principal@example.test"
@@ -781,8 +786,8 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
 
     # A retry for the linked channel fails the same way and leaves the link and claim alone.
     before = stored()
-    app.state.factory.factory_team = unreadable
-    with pytest.raises(RuntimeError, match="team lookup failed"):
+    app.state.factory.factory_team = _unreadable_team
+    with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
         await _link(client, project)
     assert stored() == before
 
@@ -2058,9 +2063,6 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     path = f"{_links(project)}/{binding['id']}"
     assert binding["desired_state"] == "active"
 
-    def unreadable(_project: Any) -> None:
-        raise RuntimeError("team directory unavailable")
-
     async def refused(action: str, task_id: str) -> None:
         # A team that can't be read refuses before the link or its scheduled watcher changes.
         def saved() -> tuple[Any, Any]:
@@ -2068,9 +2070,9 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
             return doc.payload, app.state.scheduled_task_store.get(task_id)
 
         before = saved()
-        app.state.factory.factory_team = unreadable
+        app.state.factory.factory_team = _unreadable_team
         try:
-            with pytest.raises(RuntimeError, match="team directory unavailable"):
+            with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
                 await client.post(f"{path}/{action}")
         finally:
             app.state.factory.factory_team = None
@@ -2532,11 +2534,8 @@ async def test_a_failing_team_hook_fails_link_reads_rather_than_read_as_personal
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     assert (await _link(client, project)).is_success
 
-    def unreadable(_project: Any) -> None:
-        raise RuntimeError("team directory unavailable")
-
-    app.state.factory.factory_team = unreadable
-    with pytest.raises(RuntimeError, match="team directory unavailable"):
+    app.state.factory.factory_team = _unreadable_team
+    with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
         await client.get(_links(project))
     # The summary counts links by state, and no rule provider posts as the bot, so neither
     # reads the team.
@@ -2552,14 +2551,11 @@ async def test_a_failing_team_hook_fails_link_writes_before_they_write(
     app, client, project, binding, _ = await _manager(make)
     fresh = await _project(client, db_uri)
 
-    def unreadable(_project: Any) -> None:
-        raise RuntimeError("team directory unavailable")
-
-    app.state.factory.factory_team = unreadable
+    app.state.factory.factory_team = _unreadable_team
     with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
-        with pytest.raises(RuntimeError, match="team directory unavailable"):
+        with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
             await _link(client, fresh, "C0SECOND")
-        with pytest.raises(RuntimeError, match="team directory unavailable"):
+        with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
             await client.post(f"{_links(project)}/{binding['id']}/pause")
     assert not [sql for sql in statements if is_write_statement(sql)]
 
