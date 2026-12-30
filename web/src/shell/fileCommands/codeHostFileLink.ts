@@ -1,7 +1,6 @@
-// Where a file lives on its code host, so a diff review's header menu, ⌘K and
-// the file viewer can open it there. Plain facts in, no React. A working-copy
-// file links through its workspace's repository context, where its branch is pushed,
-// on its code host or on a Sourcegraph instance that mirrors it.
+// Where a file lives on its code host or a Sourcegraph mirror, so diff review, ⌘K and the
+// file viewer can open it there. Plain facts in, no React; working-copy files link via
+// their workspace's repository context, where the branch is pushed.
 
 import type { SelectedLineRange } from "@pierre/diffs";
 

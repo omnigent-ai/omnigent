@@ -2732,9 +2732,9 @@ function DefaultBaseBranchControl() {
   );
 }
 
-/** The Sourcegraph instance the file viewer's Open in Sourcegraph links to; blank hides it. */
 const SOURCEGRAPH_URL_ERROR_ID = "settings-sourcegraph-url-error";
 
+/** The Sourcegraph instance the file viewer's Open in Sourcegraph links to; blank hides it. */
 function SourcegraphUrlControl() {
   const [value, setValue] = useState(readSourcegraphUrlSetting);
   const invalid = value.trim() !== "" && normalizeSourcegraphUrl(value) === null;

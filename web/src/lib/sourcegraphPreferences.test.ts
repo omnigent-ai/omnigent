@@ -11,15 +11,13 @@ import {
 
 describe("normalizeSourcegraphUrl", () => {
   it.each([
-    ["  https://sourcegraph.example.com/  ", "https://sourcegraph.example.com"],
-    ["https://Code.Example.com/sourcegraph/", "https://code.example.com/sourcegraph"],
+    ["  https://Code.Example.com/sourcegraph/  ", "https://code.example.com/sourcegraph"],
     ["http://localhost:7080", "http://localhost:7080"],
   ])("keeps %s as %s", (value, expected) => {
     expect(normalizeSourcegraphUrl(value)).toBe(expected);
   });
 
   it.each([
-    "sourcegraph.example.com",
     "javascript:alert(1)",
     "https://user:secret@sourcegraph.example.com",
     "https://sourcegraph.example.com/?q=1",

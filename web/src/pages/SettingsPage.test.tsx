@@ -2360,6 +2360,7 @@ describe("SettingsPage", () => {
   it("saves a Sourcegraph URL and says when the text isn't one", () => {
     localStorage.clear();
     renderPage("/settings/git");
+    expect(document.querySelector('[data-settings-item="sourcegraph-url"]')).not.toBeNull();
     const input = screen.getByRole("textbox", { name: "Sourcegraph URL" });
     expect(input).toHaveValue("");
     expect(input).toHaveAccessibleDescription(
@@ -2387,7 +2388,7 @@ describe("SettingsPage", () => {
 
   it("renders the Git rows from their Settings catalog entries", () => {
     renderPage("/settings/git");
-    for (const id of ["always-use-worktree", "default-base-branch", "sourcegraph-url"]) {
+    for (const id of ["always-use-worktree", "default-base-branch"]) {
       expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
     }
     expect(

@@ -2,10 +2,16 @@
 // Settings → Git; remembered per browser and kept in sync across windows. Unset hides
 // the item, since a public instance can't open a private repository.
 
-import { useSyncExternalStore } from "react";
+import { createStoredPreference } from "./storedChoicePreference";
 
 export const SOURCEGRAPH_URL_STORAGE_KEY = "omnigent:sourcegraph-url";
-const CHANGE_EVENT = "omnigent:sourcegraph-url-changed";
+
+// The text as typed, so Settings can show what it can't use; "" when unset.
+const sourcegraphUrlPreference = createStoredPreference<string>(
+  SOURCEGRAPH_URL_STORAGE_KEY,
+  (stored) => stored.trim(),
+  "",
+);
 
 /** The instance's base URL without a trailing slash; null unless a plain http(s) URL. */
 export function normalizeSourcegraphUrl(value: string | null | undefined): string | null {
@@ -23,41 +29,17 @@ export function normalizeSourcegraphUrl(value: string | null | undefined): strin
 }
 
 /** The text saved in Settings, trimmed; "" when nothing is saved or storage is unreadable. */
-export function readSourcegraphUrlSetting(): string {
-  try {
-    return localStorage.getItem(SOURCEGRAPH_URL_STORAGE_KEY)?.trim() ?? "";
-  } catch {
-    return "";
-  }
-}
+export const readSourcegraphUrlSetting = sourcegraphUrlPreference.read;
 
 /** Saves `value` as typed; a blank value clears the setting, which hides the item. */
 export function writeSourcegraphUrlSetting(value: string): void {
-  try {
-    if (value.trim() === "") localStorage.removeItem(SOURCEGRAPH_URL_STORAGE_KEY);
-    else localStorage.setItem(SOURCEGRAPH_URL_STORAGE_KEY, value);
-  } catch {
-    // Storage is unavailable; whatever was saved before stays in effect.
-  }
-  notifySourcegraphUrlChanged();
+  sourcegraphUrlPreference.write(value.trim() === "" ? "" : value);
 }
 
 /** Tells this window's readers about a same-tab write, such as a settings import. */
-export function notifySourcegraphUrlChanged(): void {
-  window.dispatchEvent(new Event(CHANGE_EVENT));
-}
-
-function subscribe(listener: () => void) {
-  window.addEventListener(CHANGE_EVENT, listener);
-  window.addEventListener("storage", listener);
-  return () => {
-    window.removeEventListener(CHANGE_EVENT, listener);
-    window.removeEventListener("storage", listener);
-  };
-}
+export const notifySourcegraphUrlChanged = sourcegraphUrlPreference.notifyChanged;
 
 /** The configured instance's base URL, or null while none is set or the saved text isn't one. */
 export function useSourcegraphUrl(): string | null {
-  const saved = useSyncExternalStore(subscribe, readSourcegraphUrlSetting, () => "");
-  return normalizeSourcegraphUrl(saved);
+  return normalizeSourcegraphUrl(sourcegraphUrlPreference.use());
 }
