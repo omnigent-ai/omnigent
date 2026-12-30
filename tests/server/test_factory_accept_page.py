@@ -505,6 +505,41 @@ async def test_a_receipt_is_sent_only_while_its_connection_authorizes_it(
     assert_backlog_matches_receipts(beta, rule)
 
 
+@pytest.mark.parametrize("single_user", [True, False], ids=["single-user", "multi-user"])
+async def test_an_ownerless_projects_receipt_is_the_local_users_on_a_single_user_server(
+    routed: Routed, db_uri: str, monkeypatch: pytest.MonkeyPatch, single_user: bool
+) -> None:
+    """A project without an owner keeps its rules under the local user. A single-user server
+    delivers their receipts once, as the local user; any other server sends nothing."""
+    beta, rule = routed.beta, routed.rule
+    local = {"connection_ref": rule.account_ref.connection_ref, "principal_user_id": "local"}
+    _write_rule(beta, rule, account_ref=local)
+    rule = replace(rule, account_ref=replace(rule.account_ref, principal_user_id="local"))
+    ownerless = update(SqlProject).where(SqlProject.id == rule.project_id)
+    with SqlAlchemyProjectStore(db_uri)._engine.begin() as connection:
+        connection.execute(ownerless.values(user_id=None))
+    receipt = beta.accept_forwarded(rule, rule.manager_task_id, occurrence()).receipt
+    assert receipt is not None and receipt.principal_user_id == "local"
+    if single_user:
+        monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    else:
+        monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+    routed.answers.append(httpx.Response(200, json={"result": "delivering"}))
+    delivered = await routed.send(receipt)
+    stored = PendingDelivery.from_payload(receipts(beta, rule)[0].payload)
+    if single_user:
+        assert delivered.state == stored.state == "delivered"
+        [(turn, scoped_user, _)] = routed.turns
+        assert json.loads(turn.content)["user_id"] == scoped_user == "local"
+    else:
+        assert (delivered.state, stored.reason) == (
+            "invalidated",
+            DeliveryReason.ACCESS_UNAVAILABLE,
+        )
+        assert routed.turns == []
+    assert_backlog_matches_receipts(beta, rule)
+
+
 @pytest.mark.parametrize("database_error", [OperationalError, StatementError])
 def test_atomicity_and_restricted_database_error(ready: Any, database_error: Any) -> None:
     beta, _, rule = ready
