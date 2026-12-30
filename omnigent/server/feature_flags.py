@@ -138,6 +138,7 @@ class Feature(StrEnum):
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
     ROTATION_MOVES_SCHEDULED_TASKS = "rotation_moves_scheduled_tasks"
     WORKER_TASK_CHAIN_REVIEW = "worker_task_chain_review"
+    PULL_REQUEST_WATCH = "pull_request_watch"
 
 
 class FeatureIntent(StrEnum):
@@ -181,6 +182,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.PULL_REQUEST_WATCH,
+        description="Let a session's agent wake when its linked pull request needs work",
+        owner="server",
+        review_by_release="0.34.0",
     ),
     FeatureDefinition(
         feature=Feature.KMS_ENVELOPE_WRITES,
@@ -1250,6 +1257,13 @@ def child_questions_to_parent_stamp() -> bool | None:
     if _serving_feature_flags is None:
         return None
     return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
+
+
+def pull_request_watch_stamp() -> bool | None:
+    """The server's live pull-request watch answer; absent outside a serving process."""
+    if _serving_feature_flags is None:
+        return None
+    return _serving_feature_enabled(Feature.PULL_REQUEST_WATCH)
 
 
 def kms_envelope_writes_enabled() -> bool:

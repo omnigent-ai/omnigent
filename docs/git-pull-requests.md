@@ -91,6 +91,10 @@ Provider-specific JSON fields belong in `pr_from_object`; common `html_url` and
 `url` fields are handled centrally. A failing provider is isolated so it cannot
 change a tool's result or prevent another provider from recording requests.
 
+## Watching a linked pull request
+
+`sys_watch_pull_request` lets a session's agent wait for its linked GitHub pull request instead of polling it. Each look reads the PR as the panel does, with no model calls, and wakes the session once per batch of news: a failing check (a re-run with a new link counts again), a merge conflict, a review decision, a new comment or inline review comment, or a merge or close. A failing check is held while others are pending, up to 10 minutes. Looks run every minute while checks are pending or news arrives, and back off to 15 minutes while quiet. The watch ends at its expiry, when the PR merges or closes, after 20 wakes, or after 5 consecutive failed reads. It needs the account it reads as, so only GitHub supports it today. The server's `pull_request_watch` flag is checked before every look, so turning it off stops a running watch; while the server cannot be asked, a look is skipped. The watch lives in the runner's memory, so a runner restart ends it, as it does for `sys_watch_set`.
+
 ## Server storage
 
 The server owns which requests belong to a session; the runner or host remains

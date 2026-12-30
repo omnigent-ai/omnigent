@@ -23,6 +23,8 @@ UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
     "sys_timer_set",
     "sys_timer_cancel",
     "sys_watch_cancel",
+    # Reads the session's linked PR and schedules wakes; runs no command.
+    "sys_watch_pull_request",
     "sys_reminder_set",
     # Saved workflows (a save never replaces one), and a workflow's questions to the user.
     "sys_workflow_list",

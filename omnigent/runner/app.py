@@ -284,6 +284,7 @@ from omnigent.runtime import (
     child_questions_stamp,
     routing_stamp,
     set_remote_child_questions_available,
+    set_remote_pull_request_watch_available,
     set_remote_routing_available,
 )
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
@@ -3661,6 +3662,7 @@ def create_runner_app(
         _server_version = envelope.server_version
         set_remote_routing_available(envelope.smart_routing_available)
         set_remote_child_questions_available(envelope.child_questions_to_parent)
+        set_remote_pull_request_watch_available(envelope.pull_request_watch)
         _server_accepts_inferred_status = envelope.accepts_inferred_status
         _server_accepts_input_only_failures = envelope.accepts_input_only_failures
         if _server_accepts_input_only_failures:
@@ -3734,6 +3736,7 @@ def create_runner_app(
         _turn_automation_delegation.pop(session_id, None)
         if envelope is None:
             set_remote_child_questions_available(None)
+            set_remote_pull_request_watch_available(None)
             if os.environ.get("OMNIGENT_INFERENCE_CONFIG"):
                 from omnigent.runner.session_init_protocol import validate_runner_inference_config
 
