@@ -191,8 +191,13 @@ def test_session_pr_selection_and_unlink(
 
 
 @pytest.mark.parametrize("viewport_width", [1280, 390], ids=["desktop", "mobile"])
+@pytest.mark.parametrize("leave_first", [True, False])
 def test_session_pr_list_long_title(
-    page: Page, seeded_session: tuple[str, str], tmp_path: Path, viewport_width: int
+    page: Page,
+    seeded_session: tuple[str, str],
+    tmp_path: Path,
+    viewport_width: int,
+    leave_first: bool,
 ) -> None:
     base_url, session_id = seeded_session
     # With the Repository field shown, a long identity follows the title in the row.
@@ -248,7 +253,12 @@ def test_session_pr_list_long_title(
         header.get_by_role("button", name="Link a PR", exact=True).click()
         expect(panel.get_by_role("textbox", name="Pull request URL")).to_be_visible()
         # A mouse resting on the button opens its tooltip, which covers Cancel.
-        page.mouse.move(0, 0)
+        if leave_first:
+            page.mouse.move(0, 0)
+        page.wait_for_timeout(1500)
+        print("TOOLTIPS", leave_first, page.get_by_role("tooltip").all_inner_texts())
+        if not leave_first:
+            page.mouse.move(0, 0)
         panel.get_by_role("button", name="Cancel", exact=True).click()
     row = panel.get_by_role("button", name=label, exact=True)
     expect(row).to_have_attribute("title", label)
