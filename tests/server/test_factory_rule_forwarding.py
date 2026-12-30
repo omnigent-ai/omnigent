@@ -180,7 +180,13 @@ async def watcher(request: Any, manager: Any, monkeypatch: pytest.MonkeyPatch) -
         target = WatcherTarget(env.project, rule.id, "connection_rule", provider)
         project = env.factory.project(env.project)
         started = await asyncio.to_thread(
-            ensure_manager, env.factory, project, target, env.agent_id, placement=env.placement
+            ensure_manager,
+            env.factory,
+            project,
+            target,
+            env.agent_id,
+            placement=env.placement,
+            actor=owner,
         )
         await _fire(env, started["manager_task_id"])
         source = env.tasks.get(started["manager_task_id"]).session_id
