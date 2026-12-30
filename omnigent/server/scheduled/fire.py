@@ -107,6 +107,7 @@ from omnigent.native.permission_modes import (
     PERMISSION_LAUNCH_ARGS,
     genie_session_permission_mode,
 )
+from omnigent.runtime import pending_inputs
 from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -692,7 +693,10 @@ def _prompt_event(prompt: str, *, trigger_check: bool = False) -> SessionEventIn
 def _task_event(task: ScheduledTask) -> SessionEventInput:
     """The message a firing sends: a loop's or task's prompt, or a timer's hidden wake."""
     if task.kind != "timer":
-        return _prompt_event(run_prompt_text(task), trigger_check=is_trigger_automation(task))
+        event = _prompt_event(run_prompt_text(task), trigger_check=is_trigger_automation(task))
+        if task.kind == "automation":
+            event.data["origin"] = f"automation:{task.id}"
+        return event
     if timer_origin(task.name) == "loop":
         # A /loop tick is the prompt itself, shown in the transcript and tagged so
         # the web can label it as the loop's rather than the user's.
@@ -1735,6 +1739,18 @@ async def _continue_session(
         reason, error_code = inherited
         await recorder.finish(
             "failed", conversation_id=session_id, error=reason, error_code=error_code
+        )
+        return
+
+    if task.kind == "automation" and any(
+        item.get("origin") == f"automation:{task.id}"
+        for item in pending_inputs.snapshot_for(session_id)
+    ):
+        await recorder.finish(
+            "skipped",
+            conversation_id=session_id,
+            error="This automation's previous prompt is still waiting in the session queue.",
+            error_code="previous_run_active",
         )
         return
 
@@ -4315,7 +4331,7 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
             # No browser preference applies to a fire; keep the server default.
             await deps.startup_inputs.enqueue(
                 conv.id,
-                _prompt_event(run_prompt_text(task), trigger_check=is_trigger_automation(task)),
+                _task_event(task),
                 user_id=task.user_id or RESERVED_USER_LOCAL,
                 headers=Headers({BACKGROUND_SESSION_TITLES_HEADER: "on"}),
                 user_authored=False,

@@ -3731,6 +3731,61 @@ async def test_continue_sends_the_prompt_into_the_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_now", "cleared_by"),
+    [(False, "consumed"), (True, "interrupted"), (False, "evicted"), (False, "restart")],
+)
+async def test_continue_skips_while_its_previous_prompt_waits(
+    run_now: bool, cleared_by: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import pending_inputs
+
+    session = _continued_session()
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _continuing_task(), "task_2": _continuing_task(id="task_2")}
+    )
+    deps = _deps(store, conversation_store=_ExistingConversationStore(session))
+
+    async def queue_prompt(conv: Any, task: ScheduledTask) -> None:
+        event = fire_mod._task_event(task)
+        pending_inputs.record(conv.id, event.data["content"], origin=event.data.get("origin"))
+
+    try:
+        await _fire_legacy(deps, run_now=False, launch_dispatch=queue_prompt)
+        [first] = pending_inputs.snapshot_for(session.id)
+        await _fire_legacy(deps, run_now=run_now, launch_dispatch=queue_prompt)
+
+        assert pending_inputs.snapshot_for(session.id) == [first]
+        assert [run["status"] for run in store.runs] == ["succeeded", "skipped"]
+        assert store.runs[-1]["error_code"] == "previous_run_active"
+        assert "previous prompt" in store.runs[-1]["error"]
+
+        # Identical text from another automation must still queue in this session.
+        if cleared_by == "evicted":
+            monkeypatch.setattr(pending_inputs, "_MAX_ENTRIES_PER_CONVERSATION", 1)
+        await build_on_fire(deps, launch_dispatch=queue_prompt)(0, "task_2")
+        await _drain()
+        assert store.runs[-1]["status"] == "succeeded"
+        if cleared_by == "consumed":
+            pending_inputs.resolve(session.id, first["pending_id"])
+        elif cleared_by == "interrupted":
+            pending_inputs.mark_interrupted(session.id, [first["pending_id"]])
+        elif cleared_by == "restart":
+            pending_inputs.reset_for_tests()
+        else:
+            assert first not in pending_inputs.snapshot_for(session.id)
+        waiting = len(pending_inputs.snapshot_for(session.id))
+        await _fire_legacy(deps, run_now=run_now, launch_dispatch=queue_prompt)
+        assert len(pending_inputs.snapshot_for(session.id)) == (
+            1 if cleared_by == "evicted" else waiting + 1
+        )
+        assert store.runs[-1]["status"] == "succeeded"
+    finally:
+        for pending_id in pending_inputs.pending_ids(session.id):
+            pending_inputs.resolve(session.id, pending_id)
+
+
+@pytest.mark.asyncio
 async def test_continue_without_a_session_creates_one_and_keeps_it() -> None:
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(rows={"task_1": _task(session_mode="continue")})
