@@ -2734,16 +2734,17 @@ def register_core_routes(
                 user_id=user_id,
             )
         agent_sibling = False
+        sibling_permission_source: Conversation | None = None
         if source is not None and request.app.state.feature_flags.enabled(
             Feature.SIBLING_SESSIONS
         ):
             body.sibling_source_id = source.root_conversation_id
             agent_sibling = True
         if body.sibling_source_id is not None:
-            from omnigent.server.session_families import authorize_sibling_source
+            from omnigent.server.session_families import resolve_sibling_source
 
-            sibling_source = await asyncio.to_thread(
-                authorize_sibling_source,
+            resolved_sibling = await asyncio.to_thread(
+                resolve_sibling_source,
                 request,
                 body.sibling_source_id,
                 user_id,
@@ -2753,6 +2754,7 @@ def register_core_routes(
                 host_id=body.host_id,
                 host_type=body.host_type,
             )
+            sibling_source = resolved_sibling.root
             if body.initial_items:
                 raise OmnigentError(
                     "Siblings start a fresh conversation", code=ErrorCode.INVALID_INPUT
@@ -2774,6 +2776,10 @@ def register_core_routes(
             else:
                 body.sibling_source_id = sibling_source.id
                 body.project_id = sibling_source.project_id
+                # The session the person clicked sets the mode. An agent's own nested
+                # session keeps the creator's launch rules instead.
+                if not agent_sibling:
+                    sibling_permission_source = resolved_sibling.direct
         launching_task = None
         launch_tree: LaunchTree | Exception | None = None
         if source is not None:
@@ -2827,6 +2833,7 @@ def register_core_routes(
             running_task=running_task,
             continuation=continuation,
             level_cap=source_level_cap,
+            sibling_source=sibling_permission_source,
         )
         if body.parent_session_id is not None:
             # A runner reconciles and retries its own timed-out child create, so
@@ -2882,6 +2889,7 @@ def register_core_routes(
         propagate_identity_race: bool = False,
         level_cap: int | None = None,
         role_session: RoleSessionRequest | None = None,
+        sibling_source: Conversation | None = None,
         activity: ActivityLog,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
@@ -2896,6 +2904,8 @@ def register_core_routes(
             project identity's session for.
         :param level_cap: The most the session may ever do in its project, set only by
             the server.
+        :param sibling_source: The session a person added this nested agent from, whose
+            permission mode the new session inherits.
         :param activity: Gets the session once it stands, until a failure undoes it.
         """
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
@@ -2951,6 +2961,7 @@ def register_core_routes(
                     continuation=continuation,
                     level_cap=level_cap,
                     role_session=role_session,
+                    sibling_source=sibling_source,
                 )
                 # Notify the runner about the new session so it can resolve
                 # the spec and cache sub_agent_name before the first turn.
@@ -3348,11 +3359,12 @@ def register_core_routes(
             raise HTTPException(status_code=422, detail=[_multipart_missing_detail("bundle")])
         parsed_metadata = _parse_session_create_metadata(metadata)
         await scope_session_create(request, parsed_metadata)
+        multipart_sibling_permission_source: Conversation | None = None
         if parsed_metadata.sibling_source_id is not None:
-            from omnigent.server.session_families import authorize_sibling_source
+            from omnigent.server.session_families import resolve_sibling_source
 
-            sibling_source = await asyncio.to_thread(
-                authorize_sibling_source,
+            resolved_sibling = await asyncio.to_thread(
+                resolve_sibling_source,
                 request,
                 parsed_metadata.sibling_source_id,
                 user_id,
@@ -3362,6 +3374,8 @@ def register_core_routes(
                 host_id=parsed_metadata.host_id,
                 host_type=parsed_metadata.host_type,
             )
+            sibling_source = resolved_sibling.root
+            multipart_sibling_permission_source = resolved_sibling.direct
             if (
                 "project_id" in parsed_metadata.model_fields_set
                 and parsed_metadata.project_id != sibling_source.project_id
@@ -3696,6 +3710,9 @@ def register_core_routes(
                         agent_cache=agent_cache,
                         request=request,
                         project=project_resolution.project,
+                        sibling_source=multipart_sibling_permission_source,
+                        permission_store=permission_store,
+                        user_id=user_id,
                     )
                 )
                 try:

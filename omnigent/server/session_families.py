@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from itertools import batched
+from typing import NamedTuple
 
 from fastapi import Request
 
@@ -32,6 +33,13 @@ _FAMILY_GRANT_BATCH_SIZE = 1000
 _logger = logging.getLogger(__name__)
 
 
+class SiblingSource(NamedTuple):
+    """The family root a sibling joins and the session the caller named."""
+
+    root: Conversation
+    direct: Conversation
+
+
 def authorize_sibling_source(
     request: Request,
     source_id: str,
@@ -43,6 +51,29 @@ def authorize_sibling_source(
     host_id: str | None,
     host_type: str,
 ) -> Conversation:
+    return resolve_sibling_source(
+        request,
+        source_id,
+        user_id,
+        conversations,
+        permissions,
+        parent_id=parent_id,
+        host_id=host_id,
+        host_type=host_type,
+    ).root
+
+
+def resolve_sibling_source(
+    request: Request,
+    source_id: str,
+    user_id: str | None,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+    *,
+    parent_id: str | None,
+    host_id: str | None,
+    host_type: str,
+) -> SiblingSource:
     if not request.app.state.feature_flags.enabled(Feature.SIBLING_SESSIONS):
         raise OmnigentError("Nested agents are disabled", code=ErrorCode.FORBIDDEN)
     if parent_id is not None or permissions is None or user_id is None:
@@ -51,6 +82,7 @@ def authorize_sibling_source(
             code=ErrorCode.INVALID_INPUT,
         )
     source = require_owned_session(source_id, user_id, conversations, permissions, private=True)
+    direct = source
     while (
         source.parent_conversation_id is not None or source.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
     ):
@@ -69,7 +101,7 @@ def authorize_sibling_source(
             raise OmnigentError(
                 "Only the source session's sandbox can be reused", code=ErrorCode.FORBIDDEN
             )
-    return source
+    return SiblingSource(root=source, direct=direct)
 
 
 def require_sibling_destination(

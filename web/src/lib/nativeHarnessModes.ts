@@ -9,6 +9,8 @@ import {
   CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
   CLAUDE_NATIVE_PERMISSION_MODES,
 } from "@/lib/claudePermissionMode";
+import { codexApprovalModeFromSession } from "@/lib/codexApprovalMode";
+import { nativeCodingAgentForWrapper, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
 
 /** One selectable mode: value + label + blurb + the CLI flags it maps to. */
 export interface NativeHarnessMode {
@@ -48,6 +50,12 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
   "antigravity-native": {
     default: "manual",
     skip: "full-access",
+  },
+  "devin-native": {
+    normal: "manual",
+    "accept-edits": "edit-automatic",
+    smart: "automatic",
+    dangerous: "full-access",
   },
   genie: {
     "ask-for-approval": "manual",
@@ -351,7 +359,9 @@ export const NEW_AUTOMATION_PERMISSION_MODES: Readonly<Record<string, string>> =
 };
 
 /** Create-time permission choices shared by New Chat and automations. */
-export function nativePermissionOptions(harness: string | null | undefined) {
+export function nativePermissionOptions(
+  harness: string | null | undefined,
+): (Omit<NativeHarnessMode, "args"> & { args?: string[] })[] {
   switch (harness) {
     case "claude-native":
       return CLAUDE_NATIVE_PERMISSION_MODES;
@@ -368,6 +378,203 @@ export function nativePermissionOptions(harness: string | null | undefined) {
     default:
       return [];
   }
+}
+
+export interface SessionPermissionSource {
+  harness?: string | null;
+  labels?: Record<string, string | null> | null;
+  terminalLaunchArgs?: readonly string[] | null;
+}
+
+function lastOptionValue(args: readonly string[], flags: readonly string[]): string | null {
+  let value: string | null = null;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (flags.includes(arg)) {
+      const next = args[index + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        value = next;
+        index += 1;
+      } else {
+        value = null;
+      }
+    } else if (flags.some((flag) => arg.startsWith(`${flag}=`))) {
+      value = arg.slice(arg.indexOf("=") + 1);
+    }
+  }
+  return value;
+}
+
+function hasCodexProfileFlag(args: readonly string[]): boolean {
+  return args.some(
+    (arg) =>
+      arg === "--profile" || arg === "-p" || arg.startsWith("--profile=") || arg.startsWith("-p="),
+  );
+}
+
+function codexLaunchPermissionMode(args: readonly string[]): string | null {
+  if (args.includes("--dangerously-bypass-approvals-and-sandbox")) return "bypass";
+  if (hasCodexProfileFlag(args)) return null;
+  const sandboxOption = lastOptionValue(args, ["--sandbox", "-s"]);
+  const approvalOption = lastOptionValue(args, ["--ask-for-approval", "-a"]);
+  let sandboxConfig: string | null = null;
+  let approvalConfig: string | null = null;
+  let reviewer: string | null = null;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    let config: string | null = null;
+    if (arg === "-c" || arg === "--config") {
+      const next = args[index + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        config = next;
+        index += 1;
+      }
+    } else if (arg.startsWith("-c=") || arg.startsWith("--config=")) {
+      config = arg.slice(arg.indexOf("=") + 1);
+    }
+    if (!config) continue;
+    const separator = config.indexOf("=");
+    if (separator < 0) continue;
+    const key = config.slice(0, separator).trim();
+    const value = config
+      .slice(separator + 1)
+      .trim()
+      .replace(/^["']|["']$/g, "");
+    if (key === "sandbox_mode") sandboxConfig = value;
+    if (key === "approval_policy") approvalConfig = value;
+    if (key === "approvals_reviewer") reviewer = value;
+  }
+  const sandbox = sandboxOption ?? sandboxConfig;
+  const approval = approvalOption ?? approvalConfig;
+  if (sandbox === "danger-full-access" && approval === "never") return "full-access";
+  if (approval !== "on-request") return null;
+  if (sandbox === "read-only") return "read-only";
+  if (sandbox === "workspace-write") {
+    if (reviewer === "auto_review") return "approve-for-me";
+    if (reviewer === "user") return "ask-for-approval";
+  }
+  return null;
+}
+
+/** A source's confirmed permission mode; approval-skipping labels alone are not trusted. */
+export function sessionPermissionMode(
+  session: SessionPermissionSource | null | undefined,
+): { harness: string; mode: string } | null {
+  if (!session) return null;
+  const harness = session.harness
+    ? canonicalNativeHarness(session.harness)
+    : nativeCodingAgentForWrapper(session.labels?.[WRAPPER_LABEL_KEY])?.harness;
+  if (!harness) return null;
+  const launchArgs = session.terminalLaunchArgs ?? [];
+  const terminator = launchArgs.indexOf("--");
+  const args = terminator < 0 ? launchArgs : launchArgs.slice(0, terminator);
+  const valid = (mode: string | null): mode is string =>
+    mode !== null && nativePermissionOptions(harness).some((option) => option.value === mode);
+  let mode: string | null = null;
+  switch (harness) {
+    case "claude-native": {
+      const reported = session.labels?.["omnigent.claude_native.permission_mode"];
+      if (reported === "unknown") return { harness, mode: "default" };
+      if (reported && ["default", "auto", "acceptEdits", "plan"].includes(reported)) {
+        return { harness, mode: reported };
+      }
+      mode = args.includes("--dangerously-skip-permissions")
+        ? "bypassPermissions"
+        : lastOptionValue(args, ["--permission-mode"]);
+      break;
+    }
+    case "codex-native": {
+      const reported = codexApprovalModeFromSession(session);
+      const launched =
+        session.labels?.[CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] === "1"
+          ? "bypass"
+          : codexLaunchPermissionMode(args);
+      if (
+        launched === "bypass" &&
+        (!reported || reported === "full-access" || reported === "bypass")
+      ) {
+        return { harness, mode: "bypass" };
+      }
+      if (hasCodexProfileFlag(args)) return null;
+      if (
+        reported &&
+        CODEX_NATIVE_APPROVAL_MODES.some(
+          (option) => option.value === reported && option.value !== "default",
+        )
+      ) {
+        if (reported === "full-access") {
+          return launched === reported ? { harness, mode: reported } : null;
+        }
+        return launched === null || launched === reported ? { harness, mode: reported } : null;
+      }
+      mode = launched;
+      break;
+    }
+    case "cursor-native":
+      mode = args.includes("--yolo")
+        ? "yolo"
+        : args.includes("--auto-review")
+          ? "auto-review"
+          : lastOptionValue(args, ["--mode"]);
+      break;
+    case "antigravity-native":
+      mode = args.includes("--dangerously-skip-permissions") ? "skip" : null;
+      break;
+    case "devin-native":
+      mode = lastOptionValue(args, ["--permission-mode"]);
+      break;
+    case "genie":
+      mode = lastOptionValue(args, ["--genie-permission-mode"]);
+      break;
+  }
+  return valid(mode) ? { harness, mode } : null;
+}
+
+function isUnflaggedPermissionDefault(harness: string, mode: string): boolean {
+  return (
+    (["codex-native", "cursor-native", "antigravity-native"].includes(harness) &&
+      mode === "default") ||
+    (harness === "devin-native" && mode === "normal")
+  );
+}
+
+/** Keep the exact same-harness mode, or its unambiguous cross-harness counterpart. */
+export function inheritedPermissionMode(
+  sourceHarness: string,
+  sourceMode: string,
+  targetHarness: string | null | undefined,
+): string | null {
+  const source = canonicalNativeHarness(sourceHarness);
+  const target = targetHarness ? canonicalNativeHarness(targetHarness) : null;
+  if (
+    !nativePermissionOptions(source).some((option) => option.value === sourceMode) ||
+    nativePermissionOptions(target).length === 0
+  )
+    return null;
+  if (source === target) return sourceMode;
+  if (isUnflaggedPermissionDefault(source, sourceMode)) return null;
+  const concept = PERMISSION_MODE_CONCEPTS[source]?.[sourceMode];
+  if (!concept || !target) return null;
+  if (target === "claude-native" && concept === "manual") return "default";
+  if (target === "codex-native" && concept === "manual") return "ask-for-approval";
+  if (target === "codex-native" && concept === "full-access") return "full-access";
+  if (target === "cursor-native" && concept === "read-only") return "plan";
+  const matches = Object.entries(PERMISSION_MODE_CONCEPTS[target] ?? {})
+    .filter(
+      ([mode, modeConcept]) =>
+        modeConcept === concept && !isUnflaggedPermissionDefault(target, mode),
+    )
+    .map(([mode]) => mode);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/** The mode the composer previews while the server resolves inheritance at creation. */
+export function inheritedPermissionModeForSession(
+  session: SessionPermissionSource | null | undefined,
+  targetHarness: string | null | undefined,
+): string | null {
+  const source = sessionPermissionMode(session);
+  return source ? inheritedPermissionMode(source.harness, source.mode, targetHarness) : null;
 }
 
 /** The named mode each harness starts in by default, e.g. Codex's "default". */

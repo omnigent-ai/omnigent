@@ -78,6 +78,12 @@ import type { HostWorktree } from "@/hooks/useHostWorktrees";
 import { NewChatLandingScreen, resetLandingDraft } from "./NewChatDialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { readHarnessOptions, writeHarnessOption } from "@/lib/modePreferences";
+import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
+import {
+  CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+  nativePermissionOptions,
+} from "@/lib/nativeHarnessModes";
 
 // A project-driven visit (`?project=` resolved to a first-class project id)
 // creates the session WITH `project_id`: the server files it atomically and
@@ -389,6 +395,229 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+});
+
+describe("Add nested agent permission inheritance", () => {
+  function permissionAgent(harness: string): AvailableAgent {
+    const native = nativeCodingAgentForHarness(harness);
+    return agent({
+      id: `ag_${harness}`,
+      name: native?.agentName ?? "genie",
+      display_name: native?.displayName ?? "Genie",
+      harness,
+    });
+  }
+
+  function setPermissionSource(harness: string, mode: string): void {
+    searchParams = new URLSearchParams("sibling=source");
+    setProjects([]);
+    const option = nativePermissionOptions(harness).find((entry) => entry.value === mode);
+    const terminalLaunchArgs =
+      harness === "claude-native"
+        ? ["--permission-mode", mode]
+        : option && "args" in option
+          ? option.args
+          : [];
+    vi.mocked(getSessionSlim).mockResolvedValue({
+      ...SOURCE_SESSION,
+      harness,
+      terminalLaunchArgs,
+      labels:
+        harness === "codex-native" && mode === "bypass"
+          ? { [CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY]: "1" }
+          : {},
+    });
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [permissionAgent(harness)],
+    } as ReturnType<typeof useAvailableAgents>);
+  }
+
+  function pickPermission(mode: string): void {
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-permission-chip"), { button: 0 });
+    fireEvent.click(screen.getByTestId(`new-chat-landing-permission-option-${mode}`));
+  }
+
+  it.each([
+    ["claude-native", "auto", "Auto", "plan"],
+    ["claude-native", "plan", "Plan", "auto"],
+    ["claude-native", "bypassPermissions", "Bypass permissions", "default"],
+    ["codex-native", "bypass", "Bypass approvals & sandbox", "read-only"],
+    ["codex-native", "full-access", "Full Access", "ask-for-approval"],
+    ["codex-native", "approve-for-me", "Approve for me", "read-only"],
+    ["cursor-native", "yolo", "Yolo", "plan"],
+    ["antigravity-native", "skip", "Skip permissions", "default"],
+    ["devin-native", "dangerous", "Dangerous", "normal"],
+    ["genie", "approve-for-me", "Approve for me", "ask-for-approval"],
+    ["genie", "full-access", "Full Access", "ask-for-approval"],
+  ])(
+    "previews %s %s without sending or remembering an untouched seed",
+    async (harness, mode, label, remembered) => {
+      setPermissionSource(harness, mode);
+      writeHarnessOption(harness, { mode: remembered });
+      renderLanding({ sibling_sessions: true });
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveTextContent(label),
+      );
+      expect(readHarnessOptions(harness).mode).toBe(remembered);
+      const body = await submitAndReadBody();
+      expect(body.sibling_source_id).toBe("source");
+      expect(body).not.toHaveProperty("terminal_launch_args");
+      expect(body).not.toHaveProperty("permission_mode");
+      expect(body.labels).not.toHaveProperty(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY);
+      expect(readHarnessOptions(harness).mode).toBe(remembered);
+    },
+  );
+
+  it.each(["auto", "bypassPermissions"])(
+    "sends an explicit Claude Manual override of %s",
+    async (sourceMode) => {
+      setPermissionSource("claude-native", sourceMode);
+      renderLanding({ sibling_sessions: true });
+      await screen.findByTestId("new-chat-landing-permission-chip");
+      pickPermission("default");
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveTextContent("Manual");
+      expect((await submitAndReadBody()).terminal_launch_args).toEqual([
+        "--permission-mode",
+        "default",
+      ]);
+      expect(readHarnessOptions("claude-native").mode).toBe("default");
+    },
+  );
+
+  it.each([
+    ["codex-native", "full-access", "default", []],
+    ["codex-native", "bypass", "default", []],
+    ["cursor-native", "yolo", "default", []],
+    ["antigravity-native", "skip", "default", []],
+    ["devin-native", "dangerous", "normal", []],
+    ["genie", "approve-for-me", "full-access", ["--genie-permission-mode", "full-access"]],
+  ] as const)(
+    "sends an explicit %s default instead of inheriting %s",
+    async (harness, sourceMode, mode, args) => {
+      setPermissionSource(harness, sourceMode);
+      renderLanding({ sibling_sessions: true });
+      await screen.findByTestId("new-chat-landing-permission-chip");
+      pickPermission(mode);
+      const body = await submitAndReadBody();
+      expect(body.terminal_launch_args).toEqual(args);
+      expect(body).not.toHaveProperty("permission_mode");
+      expect(body.labels).not.toHaveProperty(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY);
+      expect(readHarnessOptions(harness).mode).toBe(mode);
+    },
+  );
+
+  it("uses only the typed field for an explicit non-default Genie override", async () => {
+    setPermissionSource("genie", "full-access");
+    renderLanding({ sibling_sessions: true });
+    await screen.findByTestId("new-chat-landing-permission-chip");
+    pickPermission("ask-for-approval");
+    const body = await submitAndReadBody();
+    expect(body.permission_mode).toBe("ask-for-approval");
+    expect(body).not.toHaveProperty("terminal_launch_args");
+    expect(readHarnessOptions("genie").mode).toBe("ask-for-approval");
+  });
+
+  it("sends the normal Codex bypass label for an explicit override", async () => {
+    setPermissionSource("codex-native", "approve-for-me");
+    renderLanding({ sibling_sessions: true });
+    await screen.findByTestId("new-chat-landing-permission-chip");
+    pickPermission("bypass");
+    const body = await submitAndReadBody();
+    expect(body.labels).toHaveProperty(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY, "1");
+    expect(body).not.toHaveProperty("terminal_launch_args");
+    expect(readHarnessOptions("codex-native").mode).toBe("bypass");
+  });
+
+  it.each([
+    ["auto", "Approve for me"],
+    ["bypassPermissions", "Full Access"],
+  ])(
+    "maps Claude %s when switching to Codex without inheriting remembered preferences",
+    async (sourceMode, label) => {
+      setPermissionSource("claude-native", sourceMode);
+      vi.mocked(useAvailableAgents).mockReturnValue({
+        data: [permissionAgent("claude-native"), permissionAgent("codex-native")],
+      } as ReturnType<typeof useAvailableAgents>);
+      writeHarnessOption("codex-native", { mode: "read-only" });
+      renderLanding({ sibling_sessions: true });
+      await screen.findByTestId("new-chat-landing-permission-chip");
+      selectAgent("ag_codex-native");
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveTextContent(label),
+      );
+      const body = await submitAndReadBody();
+      expect(body.agent_id).toBe("ag_codex-native");
+      expect(body).not.toHaveProperty("terminal_launch_args");
+      expect(body.labels).not.toHaveProperty(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY);
+      expect(readHarnessOptions("codex-native").mode).toBe("read-only");
+    },
+  );
+
+  it.each([false, true])(
+    "scopes explicit edits to their harness across switches (return=%s)",
+    async (returnToClaude) => {
+      setPermissionSource("claude-native", "auto");
+      vi.mocked(useAvailableAgents).mockReturnValue({
+        data: [permissionAgent("claude-native"), permissionAgent("codex-native")],
+      } as ReturnType<typeof useAvailableAgents>);
+      renderLanding({ sibling_sessions: true });
+      await screen.findByTestId("new-chat-landing-permission-chip");
+      pickPermission("plan");
+      selectAgent("ag_codex-native");
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveTextContent(
+          "Approve for me",
+        ),
+      );
+      if (returnToClaude) {
+        selectAgent("ag_claude-native");
+        await waitFor(() =>
+          expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveTextContent("Plan"),
+        );
+      }
+      const body = await submitAndReadBody();
+      if (returnToClaude) expect(body.terminal_launch_args).toEqual(["--permission-mode", "plan"]);
+      else expect(body).not.toHaveProperty("terminal_launch_args");
+    },
+  );
+
+  it.each([false, true])(
+    "preserves inherited versus explicitly overridden parked drafts (edited=%s)",
+    async (edited) => {
+      setPermissionSource("claude-native", "auto");
+      writeHarnessOption("claude-native", { mode: "plan" });
+      const { unmount } = renderLanding({ sibling_sessions: true });
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveTextContent("Auto"),
+      );
+      if (edited) pickPermission("default");
+      unmount();
+      expect(landingDrafts.get("source")?.draft?.permissionModeEdited).toBe(edited);
+      writeHarnessOption("claude-native", { mode: "dontAsk" });
+      renderLanding({ sibling_sessions: true });
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveTextContent(
+          edited ? "Manual" : "Auto",
+        ),
+      );
+      const body = await submitAndReadBody();
+      if (edited) expect(body.terminal_launch_args).toEqual(["--permission-mode", "default"]);
+      else expect(body).not.toHaveProperty("terminal_launch_args");
+      expect(readHarnessOptions("claude-native").mode).toBe(edited ? "default" : "dontAsk");
+    },
+  );
+
+  it("keeps remembered modes and launch args for a source whose mode is unknown", async () => {
+    setPermissionSource("claude-native", "auto");
+    vi.mocked(getSessionSlim).mockResolvedValue({ ...SOURCE_SESSION, harness: "claude-native" });
+    writeHarnessOption("claude-native", { mode: "plan" });
+    renderLanding({ sibling_sessions: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveTextContent("Plan"),
+    );
+    expect((await submitAndReadBody()).terminal_launch_args).toEqual(["--permission-mode", "plan"]);
+    expect(readHarnessOptions("claude-native").mode).toBe("plan");
+  });
 });
 
 describe("NewChatLandingScreen project-aware create (first-class project_id)", () => {

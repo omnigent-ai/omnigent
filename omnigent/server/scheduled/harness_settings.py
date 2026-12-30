@@ -358,6 +358,9 @@ def codex_confirmed_permission_mode(session: Conversation) -> str | None:
     launched = _launch_permission_mode(session, "codex-native")
     if reported is None or not presets.get(reported):
         return launched
+    if launched == "bypass" and reported == "full-access":
+        # Codex reports full access while it runs under the bypass-sandbox launch.
+        return "bypass"
     if launched is not None or reported in APPROVAL_SKIPPING_PERMISSION_MODES:
         return reported if launched == reported else None
     options = _launch_options(session)
