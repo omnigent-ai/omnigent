@@ -535,6 +535,40 @@ async def _thread_ticket(env: Any) -> str:
     return ticket.json()["id"]
 
 
+async def test_a_slack_thread_has_at_most_one_open_ticket(manager: Any) -> None:
+    """A follow-up updates the thread's open ticket instead of filing a second one."""
+    env = manager
+    first = await _thread_ticket(env)
+    tickets = f"/v1/projects/{env.project}/tickets"
+    thread = {
+        "key": "slack-thread",
+        "value": "https://slack.com/archives/C0FORWARD/p1700000000000100",
+    }
+    second = await env.client.post(tickets, json={"title": "Again", "labels": [thread]})
+    assert second.status_code == 409 and first in second.text, second.text
+    # The same permalink with a reply's query names the same thread.
+    reply = {**thread, "value": thread["value"] + "?thread_ts=1700000000.000100"}
+    assert (
+        await env.client.post(tickets, json={"title": "Again", "labels": [reply]})
+    ).status_code == 409
+    # The ticket may name its own thread again, and another thread is free.
+    kept = await env.client.patch(f"{tickets}/{first}", json={"add_labels": [thread]})
+    assert kept.status_code == 200, kept.text
+    other = {**thread, "value": "https://slack.com/archives/C0FORWARD/p1700000000000200"}
+    elsewhere = await env.client.post(tickets, json={"title": "Elsewhere", "labels": [other]})
+    assert elsewhere.is_success, elsewhere.text
+    # Another open ticket can't take the thread with an update either.
+    taken = await env.client.patch(
+        f"{tickets}/{elsewhere.json()['id']}", json={"add_labels": [thread]}
+    )
+    assert taken.status_code == 409 and first in taken.text, taken.text
+    # Once the thread's ticket ends, a new request in it may file one.
+    done = await env.client.patch(f"{tickets}/{first}", json={"stage_id": "done"})
+    assert done.status_code == 200, done.text
+    again = await env.client.post(tickets, json={"title": "New request", "labels": [thread]})
+    assert again.is_success, again.text
+
+
 @pytest.mark.parametrize("team", [False, True], ids=["personal", "team"])
 @pytest.mark.parametrize("hook", ["unset", "text", "none", "empty"])
 @pytest.mark.parametrize("reply_as_bot", [None, False, True])
@@ -1450,6 +1484,7 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
         "refused_before_send=true",
         "after_waiting",
         "in the Slack thread:",
+        "A thread has at most one open ticket",
     ):
         assert rule in guidance
     posts = []

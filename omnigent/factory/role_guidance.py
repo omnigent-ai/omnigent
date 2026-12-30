@@ -224,7 +224,9 @@ alone grants nothing; apply it only where the project's rules mention it.
 
 When you file or reuse a ticket for a Slack request, set its `slack-thread` label to
 the request's thread permalink only if it has no such label. Keep an existing label
-unchanged. If the new request came from a different thread, reply once in that new
+unchanged. A thread has at most one open ticket: a follow-up in a thread that has one
+updates that ticket, and a question there gets its answer in the thread, not a ticket.
+If the new request came from a different thread, reply once in that new
 thread with a link to the ticket and its original thread, saying the request is tracked
 on that ticket and updates will appear in the original thread. This direct reply needs
 no slot. Keep the label on the ticket, not only in your memory or its description.

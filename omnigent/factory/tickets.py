@@ -258,15 +258,22 @@ def _label(label: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _labels(
-    factory: FactoryRuntime, project: Project, labels: Sequence[Mapping[str, Any]]
+    factory: FactoryRuntime,
+    project: Project,
+    labels: Sequence[Mapping[str, Any]],
+    *,
+    ticket_id: str | None = None,
 ) -> list[dict[str, str]]:
-    """*labels* checked, with an assignee in its stored form."""
+    """*labels* checked, with an assignee in its stored form.
+
+    :param ticket_id: The ticket they're written to, when it already exists.
+    """
     checked = [_label(label) for label in labels]
     if len({label["key"] for label in checked}) != len(checked):
         raise _invalid("Label keys must be unique")
     if len(checked) > LABELS_MAX:
         raise _invalid(f"A ticket can have at most {LABELS_MAX} labels")
-    factory.validate_ticket_labels(project, checked)
+    factory.validate_ticket_labels(project, checked, ticket_id=ticket_id)
     if any(label["key"] == ASSIGNEE_LABEL for label in checked):
         roles = project_roles(factory.identities, project)
         checked = [
@@ -1118,6 +1125,7 @@ def create_ticket(
         )
     # Published as soon as the commit returns, before any read that could still fail.
     factory.ticket_events_written(ticket, recorded)
+    factory.record_ticket_threads(caller.project, ticket.id, validated_labels)
     factory.queue_usage(
         "ticket.filed",
         project_id=caller.project.id,
@@ -1215,7 +1223,7 @@ def update_ticket(
         if description is not None
         else None
     )
-    validated_labels = _labels(factory, caller.project, add_labels)
+    validated_labels = _labels(factory, caller.project, add_labels, ticket_id=ticket_key)
     added = _scanned_labels(caller, validated_labels, found)
     removed = {key.strip() for key in remove_labels}
     if removed & {label["key"] for label in added}:
@@ -1359,6 +1367,7 @@ def update_ticket(
         return _with_ask(factory, caller, ticket)
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket, events)
+    factory.record_ticket_threads(caller.project, ticket.id, validated_labels)
     if any(event.kind == "updated" for event in events):
         changes = {
             {"stage_id": "stage", "related_ids": "related"}.get(field, field)

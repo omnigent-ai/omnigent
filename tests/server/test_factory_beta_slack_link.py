@@ -2372,15 +2372,17 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
     path = f"/v1/projects/{project}/tickets"
     existing = await client.post(path, json={"title": "Existing Slack request"})
     assert existing.is_success, existing.text
-    label = {"key": "slack-thread", "value": permalink}
-    for method, url, body in (
-        ("POST", path, {"title": "Slack request", "labels": [label]}),
-        ("PATCH", f"{path}/{existing.json()['id']}", {"add_labels": [label]}),
+    filed = {"key": "slack-thread", "value": permalink}
+    # Another thread in the same channel, since a thread has at most one open ticket.
+    label = {**filed, "value": permalink.replace("p1700000000000100", "p1700000000000200")}
+    for method, url, body, written in (
+        ("POST", path, {"title": "Slack request", "labels": [filed]}, filed),
+        ("PATCH", f"{path}/{existing.json()['id']}", {"add_labels": [label]}, label),
     ):
         response = await client.request(method, url, json=body)
         if accepted:
             assert response.is_success, response.text
-            assert label in response.json()["labels"]
+            assert written in response.json()["labels"]
         else:
             assert response.status_code == 400, response.text
             assert response.json()["error"]["code"] == "invalid_input"
