@@ -537,8 +537,25 @@ async def _thread_ticket(env: Any) -> str:
 
 async def test_a_slack_thread_has_at_most_one_open_ticket(manager: Any) -> None:
     """A follow-up updates the thread's open ticket instead of filing a second one."""
+    from omnigent.factory.beta.kinds import DOC_KINDS
+
     env = manager
-    first = await _thread_ticket(env)
+    kinds: list[Any] = []
+    claim, link = (DOC_KINDS[kind].code for kind in (slack_link.CLAIM_KIND, "slack_binding"))
+
+    def read(_conn: Any, _cursor: Any, _sql: str, _params: Any, context: Any, _many: Any) -> None:
+        if current_query_name() == "omnigent.factory.beta.store.select_doc":
+            kinds.append(_values(context).get("kind_1"))
+
+    async def resolved_once(write: Any) -> Any:
+        # Recording the ticket against its thread reuses the link its validation read.
+        kinds.clear()
+        with _database_events(env, before_cursor_execute=read):
+            written = await write
+        assert [kind for kind in kinds if kind in (claim, link)] == [claim, link]
+        return written
+
+    first = await resolved_once(_thread_ticket(env))
     tickets = f"/v1/projects/{env.project}/tickets"
     thread = {
         "key": "slack-thread",
@@ -552,7 +569,9 @@ async def test_a_slack_thread_has_at_most_one_open_ticket(manager: Any) -> None:
         await env.client.post(tickets, json={"title": "Again", "labels": [reply]})
     ).status_code == 409
     # The ticket may name its own thread again, and another thread is free.
-    kept = await env.client.patch(f"{tickets}/{first}", json={"add_labels": [thread]})
+    kept = await resolved_once(
+        env.client.patch(f"{tickets}/{first}", json={"add_labels": [thread]})
+    )
     assert kept.status_code == 200, kept.text
     other = {**thread, "value": "https://slack.com/archives/C0FORWARD/p1700000000000200"}
     elsewhere = await env.client.post(tickets, json={"title": "Elsewhere", "labels": [other]})
@@ -567,6 +586,34 @@ async def test_a_slack_thread_has_at_most_one_open_ticket(manager: Any) -> None:
     assert done.status_code == 200, done.text
     again = await env.client.post(tickets, json={"title": "New request", "labels": [thread]})
     assert again.is_success, again.text
+
+
+async def test_a_failed_thread_note_after_the_commit_keeps_the_ticket(
+    manager: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The ticket commits before its thread is noted, so a failed note is only logged."""
+    from omnigent.factory.beta.kinds import DOC_KINDS
+
+    env = manager
+    entry = DOC_KINDS["slack_thread"].code
+
+    def fail(_conn: Any, _cursor: Any, _sql: str, _params: Any, context: Any, _many: Any) -> None:
+        if (
+            current_query_name() == "omnigent.factory.beta.store.put_doc"
+            and _values(context).get("kind_1") == entry
+        ):
+            raise sa.exc.SQLAlchemyError("Synthetic database outage")
+
+    with (
+        caplog.at_level("ERROR", logger="omnigent.factory.runtime"),
+        _database_events(env, before_cursor_execute=fail),
+    ):
+        first = await _thread_ticket(env)
+    assert f"Couldn't note ticket {first}'s Slack thread" in caplog.text
+    tickets = f"/v1/projects/{env.project}/tickets"
+    assert (await env.client.get(f"{tickets}/{first}")).is_success
+    # Without the note, a later duplicate check misses the ticket.
+    assert (await _thread_ticket(env)) != first
 
 
 @pytest.mark.parametrize("team", [False, True], ids=["personal", "team"])

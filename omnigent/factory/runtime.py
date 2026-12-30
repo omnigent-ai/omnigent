@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI, Request
     from sqlalchemy.orm import Session
 
+    from omnigent.factory.beta.slack_threads import SlackThread
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
     from omnigent.factory.team import FactoryTeam
@@ -2525,20 +2526,22 @@ class FactoryRuntime:
         labels: Sequence[dict[str, str]],
         *,
         ticket_id: str | None = None,
-    ) -> None:
-        """Validate optional thread links at the shared ticket-write boundary.
+    ) -> list[SlackThread]:
+        """Validate optional thread links at the shared ticket-write boundary, returning the
+        threads they resolve to for :meth:`record_ticket_threads`.
 
         A thread has at most one open ticket. *ticket_id* is the ticket being written, if it
         exists, which may keep its own thread.
         """
         if not self._checks_thread_labels(project, labels):
-            return
+            return []
         from omnigent.factory.beta.slack_threads import (
             THREAD_LABEL,
             open_thread_ticket,
             resolve_thread,
         )
 
+        threads = []
         for label in labels:
             if label["key"] == THREAD_LABEL:
                 thread = resolve_thread(self, project, label["value"])
@@ -2549,28 +2552,24 @@ class FactoryRuntime:
                         "instead of filing another",
                         code=ErrorCode.CONFLICT,
                     )
+                threads.append(thread)
+        return threads
 
     def record_ticket_threads(
-        self, project: Project, ticket_id: str, labels: Sequence[dict[str, str]]
+        self, project: Project, ticket_id: str, threads: Sequence[SlackThread]
     ) -> None:
-        """Note the thread a written ``slack-thread`` label names, for the one-ticket check."""
-        if not self._checks_thread_labels(project, labels):
+        """Note the *threads* a ticket write validated, for the one-ticket check."""
+        if not threads:
             return
-        from omnigent.factory.beta.slack_threads import (
-            THREAD_LABEL,
-            record_thread_ticket,
-            resolve_thread,
-        )
-        from omnigent.factory.beta.store import BetaStoreError
+        from omnigent.factory.beta.slack_threads import record_thread_ticket
 
-        for label in labels:
-            if label["key"] == THREAD_LABEL:
-                try:
-                    thread = resolve_thread(self, project, label["value"])
-                    record_thread_ticket(self, project, thread, ticket_id)
-                except (OmnigentError, BetaStoreError):
-                    # The ticket is written; only a later duplicate check misses it.
-                    _logger.warning("Couldn't note ticket %s's Slack thread", ticket_id)
+        for thread in threads:
+            try:
+                record_thread_ticket(self, project, thread, ticket_id)
+            except Exception:
+                # The ticket is committed, so failing here would make a retry file it again;
+                # only a later duplicate check misses it.
+                _logger.exception("Couldn't note ticket %s's Slack thread", ticket_id)
 
     def mount_beta(self, app: FastAPI, *, auth_provider: AuthProvider | None) -> None:
         """Mount the beta features' routes and serve their tools. Runs no query.

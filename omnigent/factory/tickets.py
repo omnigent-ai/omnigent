@@ -30,7 +30,7 @@ import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from urllib.parse import unquote
 
 from sqlalchemy.orm import Session
@@ -137,6 +137,9 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.work_rules import InvalidWorkRules, WorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+
+if TYPE_CHECKING:
+    from omnigent.factory.beta.slack_threads import SlackThread
 
 logger = logging.getLogger(__name__)
 
@@ -263,8 +266,9 @@ def _labels(
     labels: Sequence[Mapping[str, Any]],
     *,
     ticket_id: str | None = None,
-) -> list[dict[str, str]]:
-    """*labels* checked, with an assignee in its stored form.
+) -> tuple[list[dict[str, str]], list[SlackThread]]:
+    """*labels* checked, with an assignee in its stored form, and the Slack threads they
+    name, resolved for :meth:`FactoryRuntime.record_ticket_threads`.
 
     :param ticket_id: The ticket they're written to, when it already exists.
     """
@@ -273,7 +277,7 @@ def _labels(
         raise _invalid("Label keys must be unique")
     if len(checked) > LABELS_MAX:
         raise _invalid(f"A ticket can have at most {LABELS_MAX} labels")
-    factory.validate_ticket_labels(project, checked, ticket_id=ticket_id)
+    threads = factory.validate_ticket_labels(project, checked, ticket_id=ticket_id)
     if any(label["key"] == ASSIGNEE_LABEL for label in checked):
         roles = project_roles(factory.identities, project)
         checked = [
@@ -282,7 +286,7 @@ def _labels(
             else label
             for label in checked
         ]
-    return checked
+    return checked, threads
 
 
 def labels_after(
@@ -1023,7 +1027,7 @@ def create_ticket(
     description = _scanned(
         caller, "description", _description(description), DESCRIPTION_MAX_CHARS, found
     )
-    validated_labels = _labels(factory, caller.project, labels)
+    validated_labels, threads = _labels(factory, caller.project, labels)
     stored = _scanned_labels(caller, validated_labels, found)
     created: dict[str, Any] = {"title": title, "description": description, "labels": stored}
     if priority:
@@ -1125,7 +1129,7 @@ def create_ticket(
         )
     # Published as soon as the commit returns, before any read that could still fail.
     factory.ticket_events_written(ticket, recorded)
-    factory.record_ticket_threads(caller.project, ticket.id, validated_labels)
+    factory.record_ticket_threads(caller.project, ticket.id, threads)
     factory.queue_usage(
         "ticket.filed",
         project_id=caller.project.id,
@@ -1223,7 +1227,7 @@ def update_ticket(
         if description is not None
         else None
     )
-    validated_labels = _labels(factory, caller.project, add_labels, ticket_id=ticket_key)
+    validated_labels, threads = _labels(factory, caller.project, add_labels, ticket_id=ticket_key)
     added = _scanned_labels(caller, validated_labels, found)
     removed = {key.strip() for key in remove_labels}
     if removed & {label["key"] for label in added}:
@@ -1367,7 +1371,7 @@ def update_ticket(
         return _with_ask(factory, caller, ticket)
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket, events)
-    factory.record_ticket_threads(caller.project, ticket.id, validated_labels)
+    factory.record_ticket_threads(caller.project, ticket.id, threads)
     if any(event.kind == "updated" for event in events):
         changes = {
             {"stage_id": "stage", "related_ids": "related"}.get(field, field)
