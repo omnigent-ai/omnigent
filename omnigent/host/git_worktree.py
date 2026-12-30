@@ -8,12 +8,16 @@ designs/SESSION_GIT_WORKTREE.md.
 
 from __future__ import annotations
 
+import fnmatch
 import logging
 import os
 import re
+import shutil
+import stat
 import subprocess
 import time
 from collections.abc import Mapping
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +47,8 @@ _CREATE_DEADLINE: ContextVar[tuple[float, float] | None] = ContextVar(
 
 # Max directory-collision suffixes (``-2`` .. ``-N``) before giving up.
 _MAX_DIR_COLLISION_SUFFIX: int = 50
+_WORKTREE_INCLUDE_MAX_FILES = 1000
+_WORKTREE_INCLUDE_MAX_BYTES = 100 * 1024 * 1024
 
 # Chars git refuses in a ref: space, control chars, ``~^:?*[\``, DEL.
 # (``..``, leading ``-``/``.``, ``/`` edges, ``.lock``, ``@{`` are
@@ -136,6 +142,7 @@ def _exec_git(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        errors="surrogateescape",
         timeout=timeout,
         check=False,
     )
@@ -723,11 +730,158 @@ def _create_worktree(
             except WorktreeError:
                 _logger.warning("Could not roll back worktree %s", worktree_path, exc_info=True)
             raise
+    _CREATE_DEADLINE.set((deadline, budget_s))
+    _copy_worktree_includes(repo_root, worktree_path, deadline, budget_s)
     return CreatedWorktree(
         worktree_path=str(worktree_path),
         branch=branch_name,
         workspace=str(worktree_path / relative_directory),
     )
+
+
+def _include_names_directory(patterns: str, directory: str) -> bool:
+    """Check if a pattern's first name matches a name in the ignored directory's path."""
+    components = directory.rstrip("/").split("/")
+    for pattern in patterns.split("\n"):
+        pattern = pattern.rstrip("\r")
+        if not pattern or pattern[0] in "#!":
+            continue
+        if pattern.startswith((r"\#", r"\!")):
+            pattern = pattern[1:]
+        anywhere = pattern.startswith("**/") or "/" not in pattern.rstrip("/")
+        first = pattern.removeprefix("**/").lstrip("/").split("/", 1)[0]
+        first = re.sub(
+            r"\\(.)", lambda match: f"[{match[1]}]" if match[1] in "*?[" else match[1], first
+        )
+        names = components if anywhere else components[:1]
+        if any(fnmatch.fnmatchcase(name, first) for name in names):
+            return True
+    return False
+
+
+def _copy_worktree_include_file(
+    repo_root: str, worktree_path: Path, name: str, created_dirs: set[Path]
+) -> int | None:
+    """Copy one file without following symlinks or overwriting a destination."""
+    parts = name.split("/")
+    source, destination = Path(repo_root), worktree_path
+    for part in parts[:-1]:
+        source, destination = source / part, destination / part
+        if destination.is_symlink() or (os.path.lexists(destination) and not destination.is_dir()):
+            raise OSError("destination parent is a symlink or not a directory")
+        if not destination.exists():
+            destination.mkdir()
+            created_dirs.add(destination)
+    source, destination = source / parts[-1], destination / parts[-1]
+    if os.path.lexists(destination):
+        return None
+    info = source.lstat()
+    try:
+        shutil.copy2(source, destination, follow_symlinks=False)
+    except OSError:
+        destination.unlink(missing_ok=True)
+        raise
+    return info.st_size
+
+
+def _copy_worktree_includes(
+    repo_root: str, worktree_path: Path, deadline: float, budget_s: float
+) -> None:
+    """Copy included, ignored files within the create budget, warning on failures."""
+    # Only the main checkout chooses which private files may enter a worktree.
+    include = Path(repo_root) / ".worktreeinclude"
+    try:
+        if not stat.S_ISREG(include.lstat().st_mode):
+            raise OSError(".worktreeinclude is not a regular file")
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        _logger.warning("Cannot read .worktreeinclude; files left out: %s", exc)
+        return
+    issues: list[str] = []
+    try:
+        patterns = os.fsdecode(include.read_bytes())
+        ignored = _run_git(
+            ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+            cwd=repo_root,
+        )
+        if ignored.returncode:
+            raise _git_error("could not list ignored files", ignored)
+        matches = _run_git(
+            ["ls-files", "--others", "--ignored", f"--exclude-from={include}", "-z"], cwd=repo_root
+        )
+        if matches.returncode:
+            raise _git_error("could not list .worktreeinclude matches", matches)
+        ignored_paths = set(ignored.stdout.split("\0"))
+        singles: list[str] = []
+        directories: dict[str, list[str]] = {}
+        for path in matches.stdout.split("\0"):
+            if not path or path.endswith("/"):
+                continue
+            _time_left(deadline, budget_s)
+            parts = path.split("/")
+            parent = next(
+                (
+                    "/".join(parts[:i]) + "/"
+                    for i in range(1, len(parts))
+                    if "/".join(parts[:i]) + "/" in ignored_paths
+                ),
+                None,
+            )
+            if path not in ignored_paths and (
+                parent is None or not _include_names_directory(patterns, parent)
+            ):
+                continue
+            if parent is None:
+                singles.append(path)
+            else:
+                directories.setdefault(parent, []).append(path)
+        copied_files = copied_bytes = 0
+        for name, paths in [(path, [path]) for path in singles] + list(directories.items()):
+            _time_left(deadline, budget_s)
+            label = f"{name} ({len(paths)} files)" if name in directories else repr(name)
+            if copied_files + len(paths) > _WORKTREE_INCLUDE_MAX_FILES:
+                issues.append(f"{label}: file limit")
+                continue
+            try:
+                group_bytes = sum((Path(repo_root) / path).lstat().st_size for path in paths)
+            except OSError as exc:
+                issues.append(f"{label}: {exc}")
+                continue
+            if copied_bytes + group_bytes > _WORKTREE_INCLUDE_MAX_BYTES:
+                issues.append(f"{label}: byte limit")
+                continue
+            created_files: list[Path] = []
+            created_dirs: set[Path] = set()
+            group_copied_bytes = 0
+            try:
+                for path in paths:
+                    _time_left(deadline, budget_s)
+                    size = _copy_worktree_include_file(
+                        repo_root, worktree_path, path, created_dirs
+                    )
+                    if size is not None:
+                        created_files.append(worktree_path / path)
+                        group_copied_bytes += size
+            except (OSError, WorktreeError) as exc:
+                for file in reversed(created_files):
+                    with suppress(OSError):
+                        file.unlink()
+                for directory in sorted(
+                    created_dirs, key=lambda item: len(item.parts), reverse=True
+                ):
+                    with suppress(OSError):
+                        directory.rmdir()
+                issues.append(f"{label}: {exc}")
+                if isinstance(exc, WorktreeError):
+                    break
+            else:
+                copied_files += len(created_files)
+                copied_bytes += group_copied_bytes
+    except (OSError, WorktreeError) as exc:
+        issues.append(f"remaining files left out: {exc}")
+    if issues:
+        _logger.warning(".worktreeinclude left files out: %s", "; ".join(issues))
 
 
 def _main_repo_for_worktree(worktree_path: str, *, timeout: float | None = None) -> str:

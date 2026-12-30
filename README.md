@@ -494,6 +494,13 @@ not installed, too old to accept the request, or does not respond within five
 seconds. URLs with base paths or query/fragment selectors stay in the browser
 to preserve their destination.
 
+For host-created worktrees, add a `.worktreeinclude` file to the main checkout
+with [gitignore patterns](https://code.claude.com/docs/en/worktrees#copy-gitignored-files-into-worktrees)
+for ignored files to copy, such as `.env`. Existing files are never overwritten.
+Copying is limited to 1,000 files and 100 MB; directories that exceed the
+remaining limit are skipped whole with a warning. This does not apply to
+sandboxes that clone a repository.
+
 A session can also start itself: the **Automations** page runs an agent on a
 recurring schedule. See the [automations guide](https://github.com/omnigent-ai/omnigent/blob/main/docs/AUTOMATIONS.md)
 for the schedule format, the REST API, and the current limits.

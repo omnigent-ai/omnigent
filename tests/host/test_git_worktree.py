@@ -8,6 +8,7 @@ root resolution, or removal ordering fails loud here.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -145,6 +146,225 @@ def git_repo(tmp_path: Path) -> Iterator[Path]:
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "init")
     yield repo
+
+
+def test_worktreeinclude_copies_only_listed_gitignored_files(git_repo: Path) -> None:
+    (git_repo / ".gitignore").write_text("*.secret\nnested/.gitignore\n")
+    (git_repo / ".worktreeinclude").write_text(
+        "*.secret\n!skip.secret\nnested/\nvisible.txt\nREADME.md\n"
+    )
+    (git_repo / "yes.secret").write_text("yes")
+    (git_repo / "yes.secret").chmod(0o751)
+    (git_repo / "line\nbreak.secret").write_text("odd name")
+    odd_name = os.fsdecode(b"odd-\xff.secret")
+    (git_repo / odd_name).write_text("undecodable name")
+    (git_repo / "skip.secret").write_text("skip")
+    (git_repo / "unlisted.secret").write_text("unlisted")
+    (git_repo / "visible.txt").write_text("visible")
+    nested = git_repo / "nested"
+    nested.mkdir()
+    (nested / ".gitignore").write_text("inside.txt\n")
+    (nested / "inside.txt").write_text("nested")
+    (git_repo / "README.md").write_text("local modification")
+    # The final negation excludes this otherwise ignored file.
+    with (git_repo / ".worktreeinclude").open("a") as include:
+        include.write("!unlisted.secret\n")
+
+    worktree = Path(create_worktree(repo_path=str(git_repo), branch_name="include").worktree_path)
+
+    assert (worktree / "yes.secret").read_text() == "yes"
+    assert (worktree / "yes.secret").stat().st_mode & 0o777 == 0o751
+    assert (worktree / "line\nbreak.secret").read_text() == "odd name"
+    assert (worktree / odd_name).read_text() == "undecodable name"
+    assert (worktree / "nested/inside.txt").read_text() == "nested"
+    assert (worktree / "README.md").read_text() == "hi"
+    assert not (worktree / "skip.secret").exists()
+    assert not (worktree / "unlisted.secret").exists()
+    assert not (worktree / "visible.txt").exists()
+
+
+@pytest.mark.parametrize(
+    ("pattern", "path", "copied"),
+    [
+        ("**/config.json", "vendor/nested/config.json", False),
+        ("vendor/**/config.json", "vendor/nested/config.json", True),
+        (r"vendor\*/**/config.json", "vendor*/nested/config.json", True),
+        ("**/.claude/skills/*.md", ".claude/skills/skill.md", True),
+        (".env", "node_modules/pkg/.env", False),
+    ],
+)
+def test_worktreeinclude_wholly_ignored_directory_patterns(
+    git_repo: Path, pattern: str, path: str, copied: bool
+) -> None:
+    (git_repo / ".gitignore").write_text("vendor*/\n.claude/\nnode_modules/\n.env\n")
+    (git_repo / ".worktreeinclude").write_text(pattern + "\n")
+    (git_repo / ".env").write_text("root")
+    source = git_repo / path
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("nested")
+
+    worktree = Path(create_worktree(repo_path=str(git_repo), branch_name="include").worktree_path)
+
+    assert (worktree / path).exists() is copied
+    if pattern == ".env":
+        assert (worktree / ".env").read_text() == "root"
+
+
+def test_worktreeinclude_uses_main_checkout_for_existing_branch_and_subdirectory(
+    git_repo: Path,
+) -> None:
+    (git_repo / ".gitignore").write_text("*.secret\n")
+    (git_repo / ".worktreeinclude").write_text("branch.secret\n")
+    (git_repo / "sub").mkdir()
+    (git_repo / "sub/tracked").write_text("tracked")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-qm", "prepare branch")
+    _git(git_repo, "branch", "target")
+    linked = git_repo.parent / "linked"
+    _git(git_repo, "worktree", "add", "-qb", "source", str(linked))
+    (git_repo / ".worktreeinclude").write_text("main.secret\n")
+    (git_repo / "main.secret").write_text("main checkout")
+    (git_repo / "branch.secret").write_text("not listed by main")
+    (linked / "main.secret").write_text("linked checkout")
+
+    created = create_worktree(
+        repo_path=str(linked / "sub"), branch_name="target", existing_branch=True
+    )
+    worktree = Path(created.worktree_path)
+
+    assert created.workspace == str(worktree / "sub")
+    assert (worktree / "main.secret").read_text() == "main checkout"
+    assert not (worktree / "branch.secret").exists()
+    assert (worktree / ".worktreeinclude").read_text() == "branch.secret\n"
+
+
+def test_worktreeinclude_symlinks_and_existing_destinations(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = git_repo.parent / "outside"
+    outside.mkdir()
+    (outside / "secret").write_text("outside")
+    (git_repo / ".gitignore").write_text("/link\n/local\n/dangling\n/blocked/\n")
+    (git_repo / ".worktreeinclude").write_text("link\nlocal\ndangling\nblocked/\n")
+    (git_repo / "link").symlink_to(outside / "secret")
+    (git_repo / "local").write_text("source")
+    (git_repo / "dangling").write_text("source")
+    (git_repo / "blocked").mkdir()
+    (git_repo / "blocked/secret").write_text("not outside")
+    real_run = git_worktree_module._run_git_within_budget
+
+    def run_and_populate(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        result = real_run(args, **kwargs)
+        if args[:2] == ["worktree", "add"] and result.returncode == 0:
+            destination = Path(args[args.index("-b") + 2])
+            (destination / "local").write_text("already here")
+            (destination / "dangling").symlink_to(outside / "missing")
+            (destination / "blocked").symlink_to(outside, target_is_directory=True)
+        return result
+
+    monkeypatch.setattr(git_worktree_module, "_run_git_within_budget", run_and_populate)
+    worktree = Path(create_worktree(repo_path=str(git_repo), branch_name="include").worktree_path)
+
+    assert (worktree / "link").is_symlink()
+    assert (worktree / "link").readlink() == outside / "secret"
+    assert (worktree / "local").read_text() == "already here"
+    assert (worktree / "dangling").is_symlink()
+    assert not (outside / "missing").exists()
+    assert (outside / "secret").read_text() == "outside"
+
+
+@pytest.mark.parametrize("limit", ["files", "bytes"])
+def test_worktreeinclude_limit_warns_and_keeps_worktree(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, limit: str
+) -> None:
+    (git_repo / ".gitignore").write_text("big/\nsmall/\nzz.env\n")
+    (git_repo / ".worktreeinclude").write_text("big/\nsmall/\nzz.env\n")
+    for directory in ("big", "small"):
+        (git_repo / directory).mkdir()
+    for name in ("a", "b", "c"):
+        (git_repo / "big" / name).write_text("123")
+    (git_repo / "small" / "only").write_text("456")
+    (git_repo / "zz.env").write_text("789")
+    monkeypatch.setattr(
+        git_worktree_module, "_WORKTREE_INCLUDE_MAX_FILES", 2 if limit == "files" else 1000
+    )
+    monkeypatch.setattr(
+        git_worktree_module, "_WORKTREE_INCLUDE_MAX_BYTES", 6 if limit == "bytes" else 100000000
+    )
+
+    worktree = Path(create_worktree(repo_path=str(git_repo), branch_name="include").worktree_path)
+
+    assert not (worktree / "big").exists()
+    assert (worktree / "small/only").read_text() == "456"
+    assert (worktree / "zz.env").read_text() == "789"
+    assert "big/ (3 files)" in caplog.text
+    assert "limit" in caplog.text.lower()
+    assert _current_branch(worktree) == "include"
+
+
+def test_worktreeinclude_copy_failure_warns_and_keeps_worktree(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    (git_repo / ".gitignore").write_text("group/\n")
+    (git_repo / ".worktreeinclude").write_text("group/\n")
+    (git_repo / "group").mkdir()
+    for name in ("a.secret", "bad.secret"):
+        (git_repo / "group" / name).write_text("secret")
+    real_copy = git_worktree_module.shutil.copy2
+
+    def fail_copy(source: Path, destination: Path, **kwargs: Any) -> None:
+        if source.name == "bad.secret":
+            destination.write_text("partial")
+            raise OSError("copy failed")
+        real_copy(source, destination, **kwargs)
+
+    monkeypatch.setattr(git_worktree_module.shutil, "copy2", fail_copy)
+    worktree = Path(create_worktree(repo_path=str(git_repo), branch_name="include").worktree_path)
+
+    assert "copy failed" in caplog.text
+    assert "group/" in caplog.text
+    assert not (worktree / "group").exists()
+    assert _current_branch(worktree) == "include"
+
+
+def test_worktreeinclude_parent_directory_negation_follows_git(git_repo: Path) -> None:
+    (git_repo / ".gitignore").write_text("config/\n")
+    (git_repo / ".worktreeinclude").write_text("config/\n!config/skip.secret\n")
+    (git_repo / "config").mkdir()
+    (git_repo / "config/skip.secret").write_text("still matched")
+    worktree = Path(create_worktree(repo_path=str(git_repo), branch_name="include").worktree_path)
+    assert (worktree / "config/skip.secret").read_text() == "still matched"
+
+
+def test_worktreeinclude_timeout_warns_and_keeps_worktree(
+    git_repo: Path, timed_git: _TimedGit, caplog: pytest.LogCaptureFixture
+) -> None:
+    (git_repo / ".worktreeinclude").write_text(".env\n")
+    source = _subdirectory_repo_with_unfetched_base(git_repo)
+    timed_git.time_out.add("ls-files")
+    worktree = Path(
+        create_worktree(repo_path=str(source), branch_name="include", timeout_s=10).worktree_path
+    )
+    assert "timed out" in caplog.text
+    assert "left out" in caplog.text
+    assert ("ls-files", 10.0) in timed_git.bounds
+    assert _current_branch(worktree) == "include"
+
+
+def test_no_worktreeinclude_adds_no_git_calls(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    real_run = git_worktree_module._run_git
+
+    def record(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(git_worktree_module, "_run_git", record)
+    create_worktree(repo_path=str(git_repo), branch_name="without-include")
+
+    assert not any(args[0] in {"ls-files", "check-ignore"} for args in calls)
 
 
 @pytest.mark.parametrize("base_branch", [None, "main", "master"])
