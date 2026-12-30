@@ -33,6 +33,7 @@ from omnigent.factory.role_guidance import (
     home_space_section,
 )
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.stall import parse_wait
 from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
@@ -657,3 +658,42 @@ def test_roles_follow_human_ticket_priorities(text: str) -> None:
         "Filing at a requester's stated priority counts as that request",
     ):
         assert required in flat
+
+
+def test_lead_names_each_blocker_assigns_new_tickets_and_proposes_stages() -> None:
+    """Guard the blocker check, prompt assignment and owner-approved stage proposals."""
+    lead = _flat(LEAD_SKILL)
+    check = lead.split("### Keep work moving", 1)[1].split("###", 1)[0]
+    assert "Know each unfinished ticket's blocker and next step" in check
+    assert "keep a `needs-human` ask with the exact question" in check
+    assert "Change it only when the blocker changes, and remove it when the wait ends" in check
+    # The example the Lead copies must be a wait the stall scanner can time.
+    example = check.split("such as `", 1)[1].split("`", 1)[0]
+    assert parse_wait([{"key": "waiting", "value": example}]) is not None
+    for text in (lead, _flat(ROUTER_GUIDANCE)):
+        assert "Assign each new ticket as soon as you file or triage it" in text
+        assert "If the only fitting role is busy, assign it anyway" in text
+    stages = lead.split("### Changing stages", 1)[1].split("###", 1)[0]
+    assert "propose a layout to the owner yourself" in stages
+    assert "when a ticket enters and leaves it" in stages
+    assert "Apply it only after the owner's own yes" in stages
+    assert "propose a layout" not in _flat(ROUTER_GUIDANCE)
+
+
+def test_setup_always_proposes_stages_fitted_to_the_goal() -> None:
+    """Guard the Workflow question, its per-stage rules and how setup applies them."""
+    skill = (FRAMEWORK_SKILLS_DIR / "setup-project" / "SKILL.md").read_text()
+    ask = _flat(skill.split("## 2. Ask the owner\n", 1)[1].split("## 3.", 1)[0])
+    assert ask.index("**Review:**") < ask.index("5. **Workflow:**")
+    for required in (
+        "who moves tickets in and out, and what must be true to leave it",
+        "the default path from the first stage to Done",
+        "Propose the current stages when they fit",
+        "code changes with review:",
+        "research:",
+        "ops:",
+    ):
+        assert required in ask
+    setup = _flat(skill.split("## 5. Set up the stages and team\n", 1)[1].split("## 6.", 1)[0])
+    assert "only when the agreed stages differ from the current ones" in setup
+    assert "instructions of at most 500 characters" in setup
