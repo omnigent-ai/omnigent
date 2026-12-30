@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -1625,6 +1626,26 @@ async def test_held_turn_connect_then_drop_keeps_one_wake_per_gap(
                 if pending is not None:
                     await asyncio.wait_for(pending, 10)
                 assert env.provider.calls == before
+            # A concurrent retry reads before the first save, so only its save sees the duplicate.
+            with patch.object(inputs.conversations, "get_item", return_value=None):
+                assert (
+                    await deliver_turn_result(
+                        app,
+                        inputs,
+                        env.conv,
+                        "Third",
+                        user_id=None,
+                        stable_id=third,
+                        person_authored=True,
+                    )
+                    is None
+                )
+            pending = session_wake.wake_starts.get(env.conv.id)
+            if pending is not None:
+                await asyncio.wait_for(pending, 10)
+            assert env.provider.calls == before
+            pending_ids = [item.id for item in env.store.list_pending_inputs(env.conv.id)]
+            assert pending_ids.count(third) == 1
         finally:
             await inputs.shutdown()
             if runner is not None:

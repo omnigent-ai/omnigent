@@ -575,10 +575,10 @@ async def test_golden_requests_and_replies(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("form", ["inprocess", "http"])
-async def test_only_a_persons_new_held_turn_skips_the_wake_gap(
+async def test_both_planes_carry_a_persons_flag_to_the_held_turn_wake(
     runtime_init: None, db_uri: str, tmp_path: Path, form: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Both transports carry the person's flag; an automatic turn keeps the old wire bytes.
+    # Only a person's new turn reaches the wake flagged; automatic turns keep the old wire bytes.
     from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
     from omnigent.server import startup_inputs
 

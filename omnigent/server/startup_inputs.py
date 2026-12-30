@@ -653,7 +653,7 @@ async def deliver_turn_result(
         factory_delivery = factory_delivery and _feature_enabled(
             app, Feature.FACTORY_DIGEST_WRITES
         )
-        await inputs.enqueue(
+        persisted = await inputs.enqueue(
             conv.id,
             event,
             user_id=user_id,
@@ -669,6 +669,8 @@ async def deliver_turn_result(
             ),
             factory_delivery=factory_delivery,
         )
+        # A concurrent delivery saved this turn first, so this one keeps the held-turn gap.
+        person_authored = person_authored and not persisted.deduplicated
     except FactoryDeliveryCollision:
         raise
     except FactoryDeliveryDeferred as exc:
