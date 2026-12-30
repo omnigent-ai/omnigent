@@ -277,3 +277,53 @@ def test_recorded_clip_bounds_match_native(
         context.close()
     assert shots[0].size == shots[1].size
     assert ImageChops.difference(*shots).getbbox() is None
+
+
+@pytest.mark.parametrize("round_number", range(12))
+def test_diagnose_capture(browser: Browser, tmp_path: Path, round_number: int) -> None:
+    """Count refused screenshots of fresh recorded pages, with and without a paint wait."""
+    import json
+    import time
+
+    frames = "() => new Promise(d => requestAnimationFrame(() => requestAnimationFrame(d)))"
+    for attempt in range(60):
+        waits = attempt % 2 == 1
+        context = browser.new_context(
+            device_scale_factor=2, record_video_dir=str(tmp_path / "video")
+        )
+        page = context.new_page()
+        page.set_content(_PAGE)
+        if waits:
+            page.evaluate(frames)
+        started = time.monotonic()
+        failed = ""
+        try:
+            page.screenshot()
+        except Error as error:
+            failed = str(error).splitlines()[0]
+        took = time.monotonic() - started
+        if failed or took > 1:
+            state = page.evaluate(
+                "() => [document.visibilityState, performance.now(),"
+                " performance.getEntriesByType('paint').map(p => [p.name, p.startTime])]"
+            )
+            again = time.monotonic()
+            try:
+                page.screenshot()
+                second = "ok"
+            except Error as error:
+                second = str(error).splitlines()[0]
+            second_took = round(time.monotonic() - again, 2)
+            row = [
+                round_number,
+                attempt,
+                waits,
+                round(took, 2),
+                failed,
+                state,
+                second,
+                second_took,
+            ]
+            print("CAPTURE", json.dumps(row))
+        context.close()
+    print("ROUND", round_number, "done")
