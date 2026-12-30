@@ -49,6 +49,7 @@ from omnigent.runtime.tool_output import MAX_TOOL_OUTPUT_BYTES
 from omnigent.server.background_session_titles import BackgroundTitleRequest
 from omnigent.server.host_session_recovery import HostSessionRecoverer
 from omnigent.server.routes._sessions.helpers import (
+    _TUI_INJECT_FORWARD_TIMEOUT_S,
     _NativeTerminalEnsureOutcome,
     _RunnerForwardResult,
 )
@@ -13901,6 +13902,8 @@ async def test_patch_permission_mode_persists_label_and_forwards_event(
         body: dict[str, Any] | None = None
         if request.content:
             body = json.loads(request.content)
+        if body and body.get("type") == "permission_mode_change":
+            assert request.extensions["timeout"]["read"] == _TUI_INJECT_FORWARD_TIMEOUT_S
         captured.append(_ForwardedEffort(url=str(request.url), body=body))
         return httpx.Response(200, json={"permission_mode": confirmed_mode})
 
@@ -13930,6 +13933,7 @@ async def test_patch_permission_mode_persists_label_and_forwards_event(
     assert forwards[0].body == {
         "type": "permission_mode_change",
         "permission_mode": requested_mode,
+        "extended_tui_timeout": True,
     }
 
 

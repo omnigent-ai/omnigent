@@ -6,6 +6,8 @@ import { GitPullRequestIcon } from "lucide-react";
 import {
   type InfiniteData,
   keepPreviousData,
+  infiniteQueryOptions,
+  matchQuery,
   type QueryClient,
   useInfiniteQuery,
   useQuery,
@@ -19,10 +21,12 @@ import {
   type Page,
 } from "@/lib/factoryApi";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { TicketPullRequestLink } from "./TicketPullRequestLink";
 import { FactoryTicketPullRequestInput } from "./FactoryTicketPullRequestInput";
 import { useFactoryDraft } from "./factoryTicketDrafts";
+import { ticketSectionMountOptions } from "./ticketSectionMountOptions";
 
 // A glance, not a feed: nothing polls it, and reopening within a minute reuses the last read.
 const PULL_REQUEST_STATUS_STALE_MS = 60_000;
@@ -46,8 +50,19 @@ export function useLoadedTicketPullRequests(
 ): LoadedTicketPullRequests {
   const client = useQueryClient();
   const subscribe = useCallback(
-    (onChange: () => void) => client.getQueryCache().subscribe(onChange),
-    [client],
+    (onChange: () => void) =>
+      client.getQueryCache().subscribe((event) => {
+        // Observer setup can notify during render without changing the listing.
+        if (event.type.startsWith("observer")) return;
+        if (
+          matchQuery(
+            { queryKey: factoryKeys.ticketPullRequests(projectId, ticketId), exact: true },
+            event.query,
+          )
+        )
+          onChange();
+      }),
+    [client, projectId, ticketId],
   );
   const data = useSyncExternalStore(subscribe, () =>
     client.getQueryData<Listing>(factoryKeys.ticketPullRequests(projectId, ticketId)),
@@ -100,13 +115,29 @@ export async function refreshTicketPullRequests(
   }
 }
 
+export function factoryTicketPullRequestsOptions(projectId: string, ticketId: string) {
+  return infiniteQueryOptions({
+    queryKey: factoryKeys.ticketPullRequests(projectId, ticketId),
+    queryFn: ({ pageParam }) =>
+      listTicketPullRequests(projectId, ticketId, pageParam).catch((error: unknown) => {
+        if (isMissing(error)) return NO_LINKS;
+        throw error;
+      }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
+  });
+}
+
 export function FactoryTicketPullRequests({
   projectId,
   ticketId,
   attachment,
+  openedAt,
 }: {
   projectId: string;
   ticketId: string;
+  openedAt?: number;
   attachment?: {
     pending: boolean;
     error?: unknown;
@@ -123,14 +154,8 @@ export function FactoryTicketPullRequests({
   const formId = useId();
   const attachButton = useRef<HTMLButtonElement>(null);
   const linked = useInfiniteQuery({
-    queryKey: factoryKeys.ticketPullRequests(projectId, ticketId),
-    queryFn: ({ pageParam }) =>
-      listTicketPullRequests(projectId, ticketId, pageParam).catch((error: unknown) => {
-        if (isMissing(error)) return NO_LINKS;
-        throw error;
-      }),
-    initialPageParam: null as string | null,
-    getNextPageParam: (page) => page.next_cursor,
+    ...factoryTicketPullRequestsOptions(projectId, ticketId),
+    ...ticketSectionMountOptions(openedAt),
   });
   const pages = linked.data?.pages ?? [];
   const canAttach =

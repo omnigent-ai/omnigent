@@ -10,10 +10,13 @@ server waits behind it.
 The server and runner are real, and nothing is slowed. The workspace is a git
 repository with 9,900 untracked build outputs, just under the runner's
 10,000-entry listing cap. A few Changes panels list the changes at once while a probe GETs
-``/health`` every 25 ms. Every probe call that overlaps the listings must answer
-within the limit, and each listing must carry every file. The probe runs outside
-pytest so its GC cannot inflate server latency. On failure, correlate probe
-stages with server loop lag, GC pauses and listing milestones.
+``/health`` every 25 ms. The server must never keep its loop from running for
+longer than the limit while it uses CPU itself, every probe call must answer
+within a looser wall-clock limit, and each listing must carry every file. A CI
+machine can pause the whole server for longer than the first limit; the server
+uses almost no CPU then, which tells the pause apart from a regression. On
+failure, correlate probe stages with server loop lag, GC pauses and listing
+milestones.
 
 Run:
     uv run --no-sync pytest \\
@@ -54,10 +57,11 @@ _REPO = Path(__file__).resolve().parents[2]
 # few files the runner itself adds to the workspace.
 _FILE_COUNT = 9_900
 _LISTINGS = 3
-# A healthy call answers in a few milliseconds during the listings. Parsing and
-# rendering one 10,000-entry listing on the loop holds every call for well over
-# 100 ms.
-_MAX_PROBE_LATENCY_S = 0.05
+# Server CPU time, on any thread, while the loop is late. Healthy is a few milliseconds.
+# Parsing and rendering one 10,000-entry listing on the loop takes well over 100 ms.
+_MAX_LOOP_HOLD_CPU_S = 0.05
+# Catches a loop blocked without using CPU. Machine pauses have reached 0.15 s here.
+_MAX_PROBE_LATENCY_S = 0.5
 _MIN_PROBE_CALLS = 5
 
 _SERVER_BOOTSTRAP = (
@@ -75,6 +79,7 @@ async def monitored_loop(server):
     loop = asyncio.get_running_loop()
     recorder = GCRecorder()
     lag = []
+    loop_holds = []
     previous_thread_cpu = time.thread_time()
     previous_process_cpu = time.process_time()
 
@@ -91,6 +96,7 @@ async def monitored_loop(server):
                 f"process-cpu {(process_cpu - previous_process_cpu) * 1000:.1f} ms"
             )
             lag.append((name, due, now))
+            loop_holds.append((process_cpu - previous_process_cpu, due, now))
         previous_thread_cpu = thread_cpu
         previous_process_cpu = process_cpu
         timer = loop.call_later(0.005, tick, now + 0.005)
@@ -103,7 +109,7 @@ async def monitored_loop(server):
         timer.cancel()
         gc.callbacks.remove(recorder)
         with open(os.environ["E2E_SERVER_TIMINGS"], "w") as output:
-            json.dump(lag + recorder.pauses, output)
+            json.dump({"events": lag + recorder.pauses, "loop_holds": loop_holds}, output)
 
 
 uvicorn.Server.main_loop = monitored_loop
@@ -269,6 +275,20 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
         assert_responsive(window, max_latency_s=_MAX_PROBE_LATENCY_S, min_samples=_MIN_PROBE_CALLS)
     except AssertionError as stalled:
         problems.append(str(stalled))
+    timings = json.loads(server_timings.read_text()) if server_timings.exists() else None
+    if timings is None:
+        problems.append("the server wrote no loop timings")
+    else:
+        hold_cpu_s = max(
+            (cpu for cpu, due, now in timings["loop_holds"] if due <= ended and now >= started),
+            default=0.0,
+        )
+        print(f"busiest loop hold: {hold_cpu_s * 1000:.1f} ms of server CPU")
+        if hold_cpu_s > _MAX_LOOP_HOLD_CPU_S:
+            problems.append(
+                f"the server held its loop with {hold_cpu_s * 1000:.0f} ms of its own work "
+                f"(limit {_MAX_LOOP_HOLD_CPU_S * 1000:.0f} ms)"
+            )
     if problems:
         origin = datetime.fromtimestamp(started_wall, UTC).isoformat(timespec="microseconds")
 
@@ -300,10 +320,8 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
                     diagnostics.append(f"  {source} {len(matches) - 50} more events")
 
             overlaps("probe", list(slow.gc_pauses))
-            if server_timings.exists():
-                overlaps("server (loop lag >=1 ms or GC)", json.loads(server_timings.read_text()))
-            else:
-                diagnostics.append("  server timings unavailable")
+            if timings is not None:
+                overlaps("server (loop lag >=1 ms or GC)", timings["events"])
 
         diagnostics.extend(
             f"  pytest {name} {offset(start)}..{offset(end)}"
