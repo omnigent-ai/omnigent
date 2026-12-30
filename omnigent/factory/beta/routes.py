@@ -12,6 +12,7 @@ gives 429 with ``Retry-After``, and a cipher that can't be reached right now giv
 # No ``from __future__ import annotations``: FastAPI reads the dependency annotations.
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -20,11 +21,15 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from sqlalchemy.exc import StatementError
 
+from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Project
+from omnigent.entities.project import is_project_owner
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.memory import (
+    MemoryEdit,
     MemoryList,
+    MemoryNotFoundError,
     MemorySearch,
     MemorySizeError,
     MemoryWrite,
@@ -62,7 +67,18 @@ class BetaCaller:
     @property
     def is_owner(self) -> bool:
         """Whether the caller owns the project, by ``projects.user_id``."""
-        return self.project.user_id == self.user_id
+        return is_project_owner(self.project, self.user_id)
+
+
+async def owner_scope(
+    request: Request, caller: BetaCaller, needed: bool
+) -> AbstractContextManager[object]:
+    """The owner's account scope for a reader who reads the owner's watchers, when *needed*."""
+    if needed and not caller.is_owner and current_account_user() is not None:
+        return await asyncio.to_thread(
+            request.app.state.factory_owner_scope, caller.project.user_id
+        )
+    return nullcontext()
 
 
 def _not_found() -> OmnigentError:
@@ -107,7 +123,7 @@ class BetaGate:
                 project = factory.project(project_id)
                 if project is None or not factory.project_active(project):
                     raise _not_found()
-                if project.user_id == user_id:
+                if is_project_owner(project, user_id):
                     level: int | None = LEVEL_MANAGE
                 elif owner_only:
                     level = None
@@ -206,6 +222,20 @@ def memory_routes(router: APIRouter, gate: BetaGate) -> None:
             # The router's message for a cap is about document counts, so report the size limit.
             raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
 
+    @router.patch(f"{base}/entry")
+    async def memory_edit(
+        request: Request,
+        body: MemoryEdit,
+        caller: editor,
+    ) -> dict[str, str | int]:
+        memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
+        try:
+            return await asyncio.to_thread(memory.edit, body.path, body.edits, body.append_text)
+        except MemoryNotFoundError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.NOT_FOUND) from exc
+        except MemorySizeError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+
     @router.get(f"{base}/entry")
     async def memory_read(request: Request, path: str, caller: reader) -> dict[str, str]:
         memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
@@ -272,9 +302,11 @@ def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     from omnigent.factory.beta.mandates import add_routes as add_mandate_routes
     from omnigent.factory.beta.pr_metrics import add_routes as add_pr_metrics_routes
     from omnigent.factory.beta.slack_link import add_routes as add_slack_link_routes
+    from omnigent.factory.beta.work_rules_tools import add_routes as add_work_rules_routes
 
     router = APIRouter(route_class=BetaRoute, include_in_schema=False)
     gate = BetaGate(auth_provider)
+    add_work_rules_routes(router, gate)
     add_mandate_routes(router, gate)
     add_slack_link_routes(router, gate)
     add_connection_rule_routes(router, gate)

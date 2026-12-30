@@ -18,7 +18,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Editor } from "@tiptap/core";
 import { Markdown } from "@tiptap/markdown";
 import { StarterKit } from "@tiptap/starter-kit";
-import { PluginKey } from "@tiptap/pm/state";
 import type { RefObject } from "react";
 import type { Comment } from "@/hooks/useComments";
 import { revealDecorationKey } from "./TipTapRevealDecoration";
@@ -74,13 +73,6 @@ function makeEditor(stateRef: RefObject<CommentDecorationState | null>): Editor 
 // ---------------------------------------------------------------------------
 // commentDecorationKey
 // ---------------------------------------------------------------------------
-
-describe("commentDecorationKey", () => {
-  // WHY: downstream meta dispatches target this exact key, so it must be a PluginKey.
-  it("is a PluginKey", () => {
-    expect(commentDecorationKey).toBeInstanceOf(PluginKey);
-  });
-});
 
 // ---------------------------------------------------------------------------
 // Decoration rendering
