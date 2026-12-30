@@ -169,7 +169,7 @@ function truncatedField(
   // Drop a `\u` escape the cut split, unless its backslash is itself escaped.
   const value = match[2]
     ? match[1]!
-    : match[1]!.replace(/(?<!\\)((?:\\\\)*)\\u[0-9a-fA-F]{0,3}$/, "$1");
+    : match[1]!.replace(/(^|[^\\])((?:\\\\)*)\\u[0-9a-fA-F]{0,3}$/, "$1$2");
   try {
     const decoded = JSON.parse(`"${value}"`) as string;
     if (match[2]) return { value: decoded, whole: true };
@@ -282,6 +282,8 @@ function digestEvent(line: string): Omit<TicketUpdateEvent, "ticketId"> | null {
     const stage = /^stage: (.*)$/.exec(part)?.[1];
     const labels = /^labels: (.*)$/.exec(part)?.[1];
     const title = /^title: (.*)$/.exec(part)?.[1];
+    const priority =
+      /^priority: (none|Urgent|High|Medium|Low) → (none|Urgent|High|Medium|Low)$/.exec(part);
     const changed = /^(.*) changed$/.exec(part);
     if (stage !== undefined) {
       const names = splitEscaped(stage, " → ");
@@ -298,6 +300,12 @@ function digestEvent(line: string): Omit<TicketUpdateEvent, "ticketId"> | null {
       // A file's title sits on the event itself, as its saved payload keeps it.
       if (kind === "output") payload.title = unescapeField(title);
       else changes.title = unescapeField(title);
+    } else if (priority) {
+      const levels = ["none", "Urgent", "High", "Medium", "Low"];
+      changes.priority = {
+        before: levels.indexOf(priority[1]!),
+        after: levels.indexOf(priority[2]!),
+      };
     } else if (changed) {
       for (const key of changed[1]!.split(", ")) changes[key.replaceAll(" ", "_")] = true;
     }

@@ -1,11 +1,76 @@
 """Requests and replies shared by the plane interfaces."""
 
+import math
 from datetime import date
-from typing import Any, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from omnigent.stores.conversation_store import DeliveryClaim
+
+PROMPT_ANSWER_CONTENT_LIMIT = 32 * 1024
+PROMPT_ANSWER_LIST_LIMIT = 1024
+
+
+def bounded_prompt_answer_content(value: Any) -> Any:
+    """Bound work and escaped JSON size before validators or serializers traverse values."""
+    if value is None:
+        return value
+    if not isinstance(value, dict) or len(value) > 64:
+        raise ValueError("Question answer must have at most 64 fields")
+    remaining = PROMPT_ANSWER_CONTENT_LIMIT - 2
+    members = 0
+
+    def charge(size: int) -> None:
+        nonlocal remaining
+        remaining -= size
+        if remaining < 0:
+            raise ValueError("Question answer is too large")
+
+    def text(item: str) -> None:
+        if len(item) > remaining:
+            raise ValueError("Question answer is too large")
+        charge(2)
+        for char in item:
+            point = ord(char)
+            charge(
+                2
+                if char in '"\\\b\f\n\r\t'
+                else 12
+                if point > 0xFFFF
+                else 6
+                if point < 32 or point > 126
+                else 1
+            )
+
+    for index, (key, item) in enumerate(value.items()):
+        if not isinstance(key, str):
+            raise ValueError("Question answer field names must be strings")
+        charge((2 if index else 0) + 2)
+        text(key)
+        if isinstance(item, str):
+            text(item)
+        elif isinstance(item, list):
+            members += len(item)
+            if members > PROMPT_ANSWER_LIST_LIMIT:
+                raise ValueError("Question answer has too many list entries")
+            charge(2 + max(0, len(item) - 1) * 2)
+            for member in item:
+                if not isinstance(member, str):
+                    raise ValueError("Question answer lists must contain strings")
+                text(member)
+        elif item is None or isinstance(item, bool):
+            charge(5 if item is False else 4)
+        elif isinstance(item, int):
+            if item.bit_length() > 1024:
+                raise ValueError("Question answer number is too large")
+            charge(len(str(item)))
+        elif isinstance(item, float) and math.isfinite(item):
+            charge(len(str(item)))
+        else:
+            raise ValueError("Question answer contains an unsupported value")
+    return value
+
 
 PLANE_API_VERSION = "1.2"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
@@ -13,6 +78,64 @@ PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
 ROLE_SESSION_PATH = "/internal/v1/role-sessions"
 DELEGATED_ROLE_SESSION_PATH = ROLE_SESSION_PATH + "/delegated"
 ROLE_DELEGATION_HEADER = "X-Omnigent-Role-Delegation"
+TICKET_WRITE_PATH = "/internal/v1/ticket-writes"
+# Older receivers ignore unknown request fields, so they would drop priority and still
+# report success. A write that sets priority goes to these operations instead, which
+# older receivers answer with an unmarked 404 before writing, so the sender falls back.
+# No proxy may retry ticket writes: a retry that reached an older receiver after the first
+# attempt ran would get that 404, and the fallback would apply the write a second time.
+PRIORITY_CREATE_OPERATION = "create-with-priority"
+PRIORITY_UPDATE_OPERATION = "update-with-priority"
+TICKET_WRITE_HEADER = "X-Omnigent-Ticket-Write"
+SESSION_PROMPT_ANSWER_PATH = "/internal/v1/session-prompts/answer"
+
+
+class SessionPromptAnswer(BaseModel):
+    """A bounded Factory answer, with no permission-persistence controls."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    session_id: str = Field(min_length=1, max_length=64)
+    elicitation_id: str = Field(min_length=1, max_length=256, pattern=r"^[a-zA-Z0-9_.:-]+$")
+    generation: str = Field(min_length=1, max_length=128)
+    action: Literal["accept", "decline", "cancel"]
+    content: dict[str, str | int | float | bool | list[str] | None] | None = Field(
+        default=None, max_length=64
+    )
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def bounded_content(cls, value: Any) -> Any:
+        return bounded_prompt_answer_content(value)
+
+
+class SessionPromptAnswerRequest(BaseModel):
+    """Verified source authority rechecked by the server holding the target waiter."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    workspace_id: int
+    project_id: str
+    source_session_id: str
+    source_runner_id: str
+    principal_id: str | None
+    user_id: str | None
+    level_cap: int | None
+    host_id: str | None
+    answer: SessionPromptAnswer
+    deadline_epoch: float | None = Field(default=None, allow_inf_nan=False)
+
+
+class SessionPromptAnswerReply(BaseModel):
+    """Only a positive waiter acknowledgement reports acceptance."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    outcome: Literal[
+        "accepted",
+        "stale",
+        "expired",
+        "unsupported",
+        "not_delivered",
+        "delivery_unknown",
+    ]
 
 
 class PlaneError(BaseModel):
@@ -47,6 +170,24 @@ class TurnDeliveryReply(BaseModel):
     result: Literal["delivering", "saved"]
 
 
+class SessionInterruptRequest(BaseModel):
+    """Request the ordinary Stop for a session in this project."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    project_id: str
+    session_id: str
+
+
+class SessionInterruptReply(BaseModel):
+    """Whether Stop reached the runner or the plane predates this operation."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    result: Literal["stopped", "unsupported"]
+
+
 class WithdrawForwardsRequest(BaseModel):
     """Drop a session's queued forwards that came through one removed Slack link."""
 
@@ -72,6 +213,7 @@ class TurnDelivery(Protocol):
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         """Return True for saved, False to drop, or None to retry.
 
+        A delivery must refuse a closed or archived session and save no input to it.
         Receipt capacity raises FactoryDeliveryDeferred with the admission wait.
         """
         ...
@@ -84,6 +226,33 @@ class TurnDelivery(Protocol):
         A session plane that predates this request drops nothing, which is logged.
         """
         ...
+
+
+class CrossReplicaInterrupt(Protocol):
+    """A delivery that can reach the replica holding the session's runner implements this.
+
+    A delivery advertising this capability must authenticate the router,
+    because the receiver acts as the session owner.
+    """
+
+    interrupt_reaches_other_replicas: bool
+
+    async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
+        """Return stopped when Stop reached the runner, or unsupported for an older plane.
+
+        Refused or unreachable local Stops raise; receivers never forward another hop.
+        """
+        ...
+
+
+class CrossReplicaPromptAnswers(Protocol):
+    """An authenticated delivery to the replica owning the prompt; never a local fallback."""
+
+    prompt_answers_reach_other_replicas: bool
+
+    async def answer_prompt(
+        self, request: SessionPromptAnswerRequest
+    ) -> SessionPromptAnswerReply: ...
 
 
 class TurnEndedEvent(BaseModel):
@@ -145,6 +314,36 @@ class SessionEvents(Protocol):
 
 class SessionEventsUnsupported(RuntimeError):
     """The receiver definitively cannot apply this batch; local dispatch is safe."""
+
+
+MAX_TICKET_ACTIVITY_IDS = 100
+
+
+class TicketActivityRequest(BaseModel):
+    """One post-commit ticket activity hint for a project; ``None`` names every ticket."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    ticket_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] | None = Field(
+        default=None, max_length=MAX_TICKET_ACTIVITY_IDS
+    )
+
+
+class TicketActivityPeer(Protocol):
+    """Deliver a hint to the server holding a project's open board sockets."""
+
+    def send(self, project_id: str, request: TicketActivityRequest) -> None:
+        """Accept the hint, or raise if it was lost."""
+        ...
+
+
+class TicketActivityUnsupported(RuntimeError):
+    """The peer has no ticket activity route; stop sending to it for a while."""
+
+
+class TicketActivityProjectUnavailable(RuntimeError):
+    """The peer does not serve this project now; drop its hints, other projects still send."""
 
 
 class RoleSessionAuthority(BaseModel):
@@ -224,6 +423,7 @@ class TicketWriteRequest(BaseModel):
     workspace_id: int
     project_id: str
     actor: TicketWriteActor
+    opener_item_id: str | None = None
 
 
 class TicketCreateRequest(TicketWriteRequest):
@@ -232,8 +432,11 @@ class TicketCreateRequest(TicketWriteRequest):
     title: str
     description: str = ""
     stage_id: str | None = None
+    priority: int = Field(default=0, ge=0, le=4)
     labels: list[dict[str, JsonValue]] = Field(default_factory=list)
     related_ids: list[str] = Field(default_factory=list)
+    source_ticket_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    follow_up_for: Literal["source_owner", "caller"] | None = None
     external_ref: str | None = None
 
 
@@ -244,10 +447,12 @@ class TicketUpdateRequest(TicketWriteRequest):
     title: str | None = None
     description: str | None = None
     stage_id: str | None = None
+    priority: int | None = Field(default=None, ge=0, le=4)
     add_labels: list[dict[str, JsonValue]] = Field(default_factory=list)
     remove_labels: list[str] = Field(default_factory=list)
     related_ids: list[str] | None = None
     comment: str | None = None
+    ask_options: list[str] | None = None
     audience: str | None = None
     final: bool = False
     outputs: list[dict[str, JsonValue]] = Field(default_factory=list)
@@ -267,6 +472,7 @@ class TicketIntakeRequest(TicketWriteRequest):
     """File an attributed request from the source board to the destination."""
 
     source_project_id: str
+    ingress: Literal["mcp", "route"] = "route"
     title: str
     description: str = ""
 
@@ -282,6 +488,21 @@ class TicketReceipt(BaseModel):
     stage_id: str
     labels: list[dict[str, JsonValue]]
     last_position: int
+
+
+class TicketAskReceipt(BaseModel):
+    """An open ask's reason and the people it routes to."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    reason: str
+    responders: list[str]
+
+
+class TicketUpdateReceipt(TicketReceipt):
+    """A ticket receipt for an update, with the open ask or null."""
+
+    ask: TicketAskReceipt | None = None
 
 
 class CommentEventReceipt(BaseModel):
@@ -351,7 +572,9 @@ class TicketWrites(Protocol):
 
     async def create(self, request: TicketCreateRequest) -> TicketReceipt | TicketWriteError: ...
 
-    async def update(self, request: TicketUpdateRequest) -> TicketReceipt | TicketWriteError: ...
+    async def update(
+        self, request: TicketUpdateRequest
+    ) -> TicketUpdateReceipt | TicketWriteError: ...
 
     async def comment(
         self, request: TicketCommentRequest

@@ -403,7 +403,7 @@ class HostSessionRecoverer:
             or not _restorable(conv)
             or conv.pending_elicitation_count
             or conv.live_status == "waiting"
-            or is_session_closed(conv.labels, conv.title)
+            or is_session_closed(conv.labels, conv.title, conversation_id=conv.id)
         ):
             return
         owner = await asyncio.to_thread(self.store.get_session_owner, session_id, owner_only=True)

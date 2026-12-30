@@ -4,6 +4,9 @@ Omnigent extensions are operator-installed Python distributions that contribute
 validated application metadata. V1 supports namespaced browser pages and links
 in the primary sidebar.
 
+Components built into the web app itself use a separate interface. See
+[UI slots](ui_slots.md).
+
 ## Trust model
 
 Installing a Python distribution is a full-code-trust operation: Python entry
@@ -41,9 +44,17 @@ Python environment, and restart the server. Installation implies enablement for
 V1; there is no separate enable switch.
 
 ```bash
+omni extensions check path/to/project   # before installing: source tree only
 omni extensions list
 omni extensions doctor publisher.extension
 ```
+
+`check` loads the entry points a project's `pyproject.toml` declares from its
+own source files, as the server loads installed ones, and runs the server's
+per-extension manifest, metadata and bundle checks, so an author can validate
+a change without installing it or restarting. It reads the source tree, not a
+built distribution: a bundle left out by `package-data`, or a collision with
+another installed extension, shows up only in `doctor` after installing.
 
 A broken extension does not stop healthy extensions or the server. Public
 catalog entries omit rejected extensions. Administrators can inspect concise
@@ -51,6 +62,18 @@ load and asset errors through `doctor` or `/v1/extensions/diagnostics`.
 
 ![Hello Page reference extension](../demo/extensions-hello-page.png)
 
+## Building with an agent
+
+The agent skill at
+[`.claude/skills/omnigent-extension/SKILL.md`](../../.claude/skills/omnigent-extension/SKILL.md)
+covers the whole loop: starting from the reference extension, where the rules
+and SDK are documented, building, `check`, and installing. Claude Code loads
+it in a checkout of this repository. For another coding agent, copy that
+folder into the agent's skills folder.
+
 See [Extension manifest](extension_manifest.md),
 [Browser extensions](browser_extensions.md), and the
 [Hello Page example](../../examples/extensions/hello-page/README.md).
+
+Host-local background services use a separate interface. See
+[Host process extensions](host_extensions.md).

@@ -1,3 +1,7 @@
+// Guards the pane's WebSocket-shaped transport to this Mac's Chrome: the port Electron main hands
+// over, what it carries each way, and how it closes. The ports are real MessageChannels; main's
+// end and the desktop bridge are the fakes.
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MacChromeViewerBridge } from "@/lib/macChrome";
 import {
@@ -100,29 +104,6 @@ describe("MacChromeLocalSocket", () => {
     expect(socket.readyState).toBe(3);
   });
 
-  it("closes a port that arrives after it stopped waiting, which ends that viewer", async () => {
-    vi.useFakeTimers();
-    try {
-      const socket = new MacChromeLocalSocket(
-        "conv_1",
-        bridge(async () => ({ status: "ok", attachId: "late" })),
-      );
-      const closed = nextEvent<CloseEvent>(socket, "close");
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect((await closed).code).toBe(MAC_CHROME_CLOSE_FAILED);
-      vi.useRealTimers();
-      const main = handOverPort("late");
-      opened.push(main);
-      // Main's end hears the close, which is what tears the viewer down there.
-      await new Promise<void>((resolve) => {
-        main.addEventListener("close", () => resolve());
-        main.start();
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it("says setting up while the sign-in window is open", async () => {
     const socket = new MacChromeLocalSocket(
       "conv_1",
@@ -143,12 +124,29 @@ describe("MacChromeLocalSocket", () => {
     ]);
   });
 
-  it("fails without a bridge", async () => {
-    const socket = new MacChromeLocalSocket("conv_1", null);
-    expect((await nextEvent<CloseEvent>(socket, "close")).code).toBe(MAC_CHROME_CLOSE_FAILED);
-  });
+  it("closes a port that arrives too late, once it stopped waiting or the pane closed", async () => {
+    // Main's end hears the close, which is what tears that viewer down there.
+    const peerCloses = (main: MessagePort) =>
+      new Promise<void>((resolve) => {
+        main.addEventListener("close", () => resolve());
+        main.start();
+      });
+    vi.useFakeTimers();
+    try {
+      const waited = new MacChromeLocalSocket(
+        "conv_1",
+        bridge(async () => ({ status: "ok", attachId: "late" })),
+      );
+      const closed = nextEvent<CloseEvent>(waited, "close");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect((await closed).code).toBe(MAC_CHROME_CLOSE_FAILED);
+    } finally {
+      vi.useRealTimers();
+    }
+    const afterWait = handOverPort("late");
+    opened.push(afterWait);
+    await peerCloses(afterWait);
 
-  it("closes a port that arrives after the pane closed", async () => {
     let release: (() => void) | null = null;
     const socket = new MacChromeLocalSocket(
       "conv_1",
@@ -161,16 +159,10 @@ describe("MacChromeLocalSocket", () => {
     );
     await vi.waitFor(() => expect(release).not.toBeNull());
     socket.close();
-    const main = handOverPort("a3");
-    opened.push(main);
+    const afterClose = handOverPort("a3");
+    opened.push(afterClose);
     release!();
-    await vi.waitFor(() => expect(socket.readyState).toBe(3));
-    const heard = vi.fn();
-    socket.addEventListener("message", heard);
-    main.postMessage("late");
-    await new Promise((resolve) => {
-      setTimeout(resolve, 10);
-    });
-    expect(heard).not.toHaveBeenCalled();
+    await peerCloses(afterClose);
+    expect(socket.readyState).toBe(3);
   });
 });

@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { describe, expect, it } from "vitest";
 
-import { SHORTCUT_GROUPS, shortcutBinding } from "./registry";
+import { activeShortcutChords, SHORTCUT_GROUPS, shortcutBinding } from "./registry";
 import {
   type ShortcutPageContext,
   type ShortcutPageGroup,
@@ -207,6 +207,20 @@ describe("shortcutPageGroups", () => {
     expect(touch).not.toContain("Pick a question option by number");
     expect(touch).toContain("Stop response");
     expect(labelsIn(BROWSER_TAB, "In chats").slice(0, 1)).toEqual(["Send message"]);
+  });
+
+  it("lists the archive chord wherever a browser tab with quick_pick_palette on acts on it", () => {
+    for (const mac of [true, false]) {
+      const bound = activeShortcutChords("session.archive", {
+        mac,
+        native: false,
+        desktopMenu: false,
+      });
+      const listed = shortcutPageGroups({ ...BROWSER_TAB, quickPick: true }, mac)
+        .flatMap((group) => group.items)
+        .filter((row) => row.shortcutId === "session.archive");
+      expect({ mac, listed: listed.length > 0 }).toEqual({ mac, listed: bound.length > 0 });
+    }
   });
 
   it("widens the workspace tab digits when content search adds a tab", () => {

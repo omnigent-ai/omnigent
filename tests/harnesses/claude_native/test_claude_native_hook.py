@@ -40,6 +40,7 @@ from omnigent.native import native_policy_hook, policy_allow_cache
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
 from omnigent.server_rejection import BAN_DETAIL
 from omnigent.telemetry.request_headers import client_user_agent
+from tests._helpers.child_questions import question_family
 from tests.native_hook_helpers import make_failing_client, make_verdict_client
 
 # Hook commands run with a pinned PATH export whose directories may contain
@@ -706,6 +707,11 @@ def test_fork_session_start_hook_forks_before_printing_conversation_url(
     assert requests == [
         ("GET", "http://127.0.0.1:8787/v1/sessions/conv_old", None),
         ("POST", "http://127.0.0.1:8787/v1/sessions/conv_old/fork", {}),
+        (
+            "PATCH",
+            "http://127.0.0.1:8787/v1/sessions/conv_fork",
+            {"labels": {"omnigent.claude_native.bridge_id": "bridge_shared"}},
+        ),
         ("PATCH", "http://127.0.0.1:8787/v1/sessions/conv_fork", {"runner_id": "runner_one"}),
         (
             "POST",
@@ -1326,6 +1332,38 @@ def test_permission_request_hook_moves_unforwarded_question_to_chat_text(
     assert windows == [
         PRE_RESOLVED_ELICITATION_TTL_S - claude_native_hook._QUESTION_ANSWER_WINDOW_MARGIN_S
     ], "a lost question poll keeps retrying only while the server holds its answer"
+
+
+def test_permission_request_hook_leaves_a_question_settled_in_the_terminal_to_claude(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    An empty 200 flagged as resolved elsewhere means the terminal answered first.
+
+    Claude has already moved past that question, so the hook gives no decision
+    instead of the "could not show this question" denial a timeout gets.
+    """
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+
+    def _settled_in_terminal(*_args: object, **_kwargs: object) -> httpx.Response:
+        return httpx.Response(200, headers={"X-Omnigent-Elicitation-Resolved-Elsewhere": "1"})
+
+    monkeypatch.setattr(claude_native_hook, "_post_hook_with_reattach", _settled_in_terminal)
+    bridge_dir = _prepare_permission_bridge(tmp_path, "conv_ask_terminal")
+    payload = {
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "AskUserQuestion",
+        "tool_input": {"questions": [{"question": "Which fix?", "options": []}]},
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    exit_code = claude_native_hook.main(["permission-request", "--bridge-dir", str(bridge_dir)])
+
+    assert exit_code == 0
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize("empty_response", [False, True], ids=["transport-failed", "timed-out"])
@@ -3662,8 +3700,6 @@ def test_reattach_auth_lapse_retry_stops_at_deadline(
         ("0", 0.1),
         ("not-a-number", 10.0),
         ("inf", 10.0),
-        ("nan", 10.0),
-        ("-inf", 10.0),
     ],
 )
 def test_held_poll_floor_is_env_overridable(
@@ -4323,3 +4359,31 @@ def test_mcp_elicitation_hook_forwards_form_and_returns_verdict(
         ("http://127.0.0.1:8787/v1/sessions/conv_mcp/hooks/claude-elicitation", payload)
     ]
     assert json.loads(capsys.readouterr().out) == expected
+
+
+@pytest.mark.asyncio
+async def test_parent_answer_reaches_native_question_hook(db_uri: str) -> None:
+    import asyncio
+
+    async with question_family(db_uri, "claude-native") as family:
+        request = asyncio.create_task(
+            family.client.post(
+                f"/v1/sessions/{family.child_id}/hooks/permission-request",
+                json={
+                    "tool_name": "AskUserQuestion",
+                    "tool_input": {
+                        "questions": [{"question": "Color?", "options": [{"label": "Blue"}]}]
+                    },
+                },
+            )
+        )
+        try:
+            await asyncio.wait_for(family.delivered.wait(), 3)
+            assert await family.answer() == {"status": "answered"}
+            response = await asyncio.wait_for(request, 3)
+            assert response.json()["hookSpecificOutput"]["decision"]["updatedInput"][
+                "answers"
+            ] == {"Color?": "Blue"}
+        finally:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)

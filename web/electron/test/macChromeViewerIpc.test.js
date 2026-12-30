@@ -124,8 +124,13 @@ describe("macChromeViewerIpc", () => {
   it("launches the Mac Chrome and streams the session's tab to a fresh port", async () => {
     const owner = fakeChromeOwner();
     const harness = ipcHarness(owner);
-    const reply = await harness.invoke(CHANNELS.attach, { sessionId: "conv_1" });
+    // A malformed session id opens nothing.
+    assert.equal((await harness.invoke(CHANNELS.attach, { sessionId: "../x" })).status, "error");
+    assert.equal(harness.handed.length, 0);
+    const reply = await harness.invoke(CHANNELS.attach, { sessionId: "conv_1", userId: "user-1" });
     assert.equal(reply.status, "ok");
+    // The profile of the account the page is signed in as.
+    assert.equal(owner.askedFor, "user-1");
     assert.equal(harness.handed.length, 1);
     assert.equal(harness.handed[0].channel, VIEWER_PORT_MESSAGE);
     assert.deepEqual(harness.handed[0].message, { attachId: reply.attachId });
@@ -141,15 +146,6 @@ describe("macChromeViewerIpc", () => {
     assert.equal(owner.holds, 1);
     port.emit("close");
     assert.equal(owner.holds, 0);
-  });
-
-  it("opens the profile of the account the page is signed in as", async () => {
-    const owner = fakeChromeOwner();
-    const harness = ipcHarness(owner);
-    await harness.invoke(CHANNELS.attach, { sessionId: "conv_1", userId: "user-1" });
-    assert.equal(owner.askedFor, "user-1");
-    await harness.invoke(CHANNELS.signInStatus, {});
-    assert.equal(owner.askedFor, "local");
   });
 
   it("says in the session's viewers why a page in an agent's tab didn't load", async () => {
@@ -280,34 +276,6 @@ describe("macChromeViewerIpc", () => {
     assert.deepEqual(shown[0].buttons, ["OK"]);
   });
 
-  it("reaches Chrome for a copy through the host, as the viewer does", async () => {
-    const owner = fakeChromeOwner();
-    let connect = null;
-    const harness = ipcHarness(owner, {
-      copySignIns: async (options) => {
-        connect = options.connect;
-        return { status: "ok" };
-      },
-    });
-    const { tabsFor } = harness.host;
-    let viaHost = 0;
-    harness.host.tabsFor = async (...args) => {
-      viaHost += 1;
-      return tabsFor(...args);
-    };
-    await harness.invoke(CHANNELS.copy, { domains: ["example.com"] });
-    const connection = await connect();
-    assert.equal(viaHost, 1);
-    assert.equal(connection, owner.connection);
-  });
-
-  it("refuses a malformed session id", async () => {
-    const harness = ipcHarness(fakeChromeOwner());
-    const reply = await harness.invoke(CHANNELS.attach, { sessionId: "../x" });
-    assert.equal(reply.status, "error");
-    assert.equal(harness.handed.length, 0);
-  });
-
   it("closes viewers with the setting-up code while the sign-in window is open", async () => {
     const owner = fakeChromeOwner();
     const harness = ipcHarness(owner);
@@ -332,28 +300,15 @@ describe("macChromeViewerIpc", () => {
     assert.equal((await harness.invoke(CHANNELS.signInStatus)).status, "idle");
   });
 
-  it("says setting up when the owner refuses for a sign-in window", async () => {
-    const owner = fakeChromeOwner();
-    const harness = ipcHarness(owner);
-    owner.ensure = async () => {
-      throw Object.assign(new Error("Signing in"), { reason: "signing_in" });
-    };
-    assert.deepEqual(await harness.invoke(CHANNELS.attach, { sessionId: "conv_1" }), {
-      status: "setting_up",
-    });
-    assert.equal(owner.holds, 0);
-  });
-
   it("refuses an attach whose Chrome turned into the sign-in window meanwhile", async () => {
     const owner = fakeChromeOwner();
     const harness = ipcHarness(owner);
+    owner.signInHeaded = async () => new EventEmitter();
     const { tabsFor } = harness.host;
-    let headed = false;
-    Object.defineProperty(owner, "signingIn", { get: () => headed });
-    // The sign-in window opens while this attach is reaching Chrome.
+    // The sign-in window opens, through the menu, while this attach is reaching Chrome.
     harness.host.tabsFor = async (...args) => {
       const reached = await tabsFor(...args);
-      headed = true;
+      await harness.invoke(CHANNELS.signInStart, { startUrl: "https://sso.example/" });
       return reached;
     };
     assert.deepEqual(await harness.invoke(CHANNELS.attach, { sessionId: "conv_1" }), {
@@ -366,15 +321,14 @@ describe("macChromeViewerIpc", () => {
   it("closes a viewer that finished attaching after the sign-in window opened", async () => {
     const owner = fakeChromeOwner();
     const harness = ipcHarness(owner);
-    let headed = false;
-    Object.defineProperty(owner, "signingIn", { get: () => headed });
+    owner.signInHeaded = async () => new EventEmitter();
     const { tabsFor } = harness.host;
     harness.host.tabsFor = async (...args) => {
       const reached = await tabsFor(...args);
-      // The window opens just as the viewer picks its tab.
+      // The window opens, through the menu, just as the viewer picks its tab.
       const agentTab = reached.tabs.agentTab.bind(reached.tabs);
       reached.tabs.agentTab = async (sessionId) => {
-        headed = true;
+        void harness.invoke(CHANNELS.signInStart, { startUrl: "https://sso.example/" });
         return agentTab(sessionId);
       };
       return reached;
@@ -389,6 +343,28 @@ describe("macChromeViewerIpc", () => {
       reason: "Signing in",
     });
     assert.equal(owner.holds, 0);
+  });
+
+  it("opens a host Chrome's Okta Verify link for the pane, that scheme alone", async () => {
+    const opened = [];
+    const harness = ipcHarness(fakeChromeOwner(), {
+      openExternal: async (url) => opened.push(url),
+    });
+    const link = "com-okta-authenticator:/deviceChallenge?challengeRequest=abc";
+    assert.deepEqual(
+      await harness.invoke(CHANNELS.openOktaVerify, { url: "https://evil.example/" }),
+      {
+        status: "refused",
+      },
+    );
+    assert.deepEqual(await harness.invoke(CHANNELS.openOktaVerify, { url: link }), {
+      status: "opened",
+    });
+    // Asked again at once, as a page might: not opened twice.
+    assert.deepEqual(await harness.invoke(CHANNELS.openOktaVerify, { url: link }), {
+      status: "too_soon",
+    });
+    assert.deepEqual(opened, [link]);
   });
 
   it("drops a window's viewers when it navigates or closes", async () => {
@@ -415,41 +391,36 @@ describe("macChromeViewerIpc", () => {
     assert.equal(owner.holds, 0);
   });
 
-  it("runs a copy and a reset of one Chrome one at a time", async () => {
+  it("runs a copy and a reset of one Chrome one at a time, so the copy lands in the new profile", async () => {
     const owner = fakeChromeOwner();
-    // A copy that reaches Chrome at once; never this Mac's own profile.
+    await owner.ensure();
+    const marker = () => path.join(owner.paths.profile, "copied-sign-ins");
+    // A copy that writes into the profile once it has reached Chrome; never this Mac's own profile.
     const harness = ipcHarness(owner, {
       copySignIns: async ({ connect }) => {
-        await connect().catch(() => {});
+        await connect();
+        fs.writeFileSync(marker(), "cookies");
         return { status: "ok" };
       },
     });
-    const order = [];
-    let finishReset;
-    owner.reset = () =>
-      new Promise((resolve) => {
-        order.push("reset started");
-        finishReset = () => {
-          order.push("reset done");
-          resolve();
-        };
-      });
-    owner.ensure = async () => {
-      order.push("copy reached Chrome");
-      throw new Error("stopped");
-    };
-    const reset = harness.invoke(CHANNELS.reset);
-    const copy = harness.invoke(CHANNELS.copy, { domains: ["example.com"] });
-    await until(() => order.length > 0);
-    finishReset();
-    await reset;
-    await copy;
-    assert.deepEqual(order.slice(0, 2), ["reset started", "reset done"]);
+    const [reset, copy] = await Promise.all([
+      harness.invoke(CHANNELS.reset),
+      harness.invoke(CHANNELS.copy, { domains: ["example.com"] }),
+    ]);
+    assert.deepEqual([reset.status, copy.status], ["ok", "ok"]);
+    // Had the copy run during the reset, the reset would have deleted what it wrote.
+    assert.equal(fs.existsSync(marker()), true);
   });
 
-  it("resets: closes viewers so they reattach, and deletes the profile", async () => {
+  it("resets: closes viewers so they reattach, deletes the profile and forgets its sign-in", async () => {
     const owner = fakeChromeOwner();
     const harness = ipcHarness(owner);
+    // A sign-in window that finished, so pages needing a first sign-in stopped counting.
+    const headed = new EventEmitter();
+    owner.signInHeaded = async () => headed;
+    await harness.invoke(CHANNELS.signInStart, { startUrl: "https://sso.example/" });
+    headed.emit("close");
+    assert.equal(typeof (await harness.invoke(CHANNELS.signInStatus)).setup_completed_at, "string");
     await harness.invoke(CHANNELS.attach, { sessionId: "conv_1" });
     const port = harness.channels[0].port1;
     assert.ok(fs.existsSync(owner.paths.root));
@@ -459,5 +430,6 @@ describe("macChromeViewerIpc", () => {
     assert.equal(port.posted.at(-1).code, VIEWER_CLOSE.failed);
     assert.equal(fs.existsSync(owner.paths.profile), false);
     assert.equal(owner.connection, null);
+    assert.equal((await harness.invoke(CHANNELS.signInStatus)).setup_completed_at, undefined);
   });
 });

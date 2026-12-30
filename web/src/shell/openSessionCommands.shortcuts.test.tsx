@@ -11,6 +11,7 @@ import { type OpenSessionFacts, useOpenSessionPaletteCommands } from "./openSess
 const FACTS: OpenSessionFacts = {
   canAddAgent: true,
   pinnable: true,
+  factoryRoleCurrent: false,
   pinned: false,
   pinSaving: false,
   canShare: true,
@@ -41,17 +42,15 @@ afterEach(() => {
 });
 
 describe("the open session's ⌘K rows", () => {
-  it("show the browser's Pin, Fork and Archive keys with QuickPick on", () => {
+  it("show the browser's Pin and Fork keys with QuickPick on", () => {
     expect(rowShortcuts(true, FACTS)).toEqual({
       pin: "session.pin",
       fork: "session.fork",
-      archive: "session.archive",
     });
     cleanup();
     expect(rowShortcuts(true, { ...FACTS, pinned: true, archived: true })).toEqual({
       unpin: "session.pin",
       fork: "session.fork",
-      unarchive: "session.archive",
     });
   });
 

@@ -30,11 +30,14 @@ class _RecordingHTTPServer(ThreadingHTTPServer):
 
 def _handler_factory(
     requests: queue.Queue[dict[str, Any]],
+    post_status: Callable[[dict[str, Any]], int] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """
     Create a request handler that records POST JSON.
 
     :param requests: Queue receiving decoded request records.
+    :param post_status: Picks the HTTP status for a decoded POST body, e.g. 503
+        to fail one event type. ``None`` answers every POST with 202.
     :returns: A concrete :class:`BaseHTTPRequestHandler` subclass.
     """
 
@@ -53,21 +56,22 @@ def _handler_factory(
 
         def do_POST(self) -> None:
             """
-            Record a JSON POST body and return HTTP 202.
+            Record a JSON POST body and return HTTP 202 unless ``post_status`` decides.
 
             :returns: None.
             """
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8"))
             requests.put(
                 {
                     "method": "POST",
                     "path": self.path,
-                    "body": json.loads(raw.decode("utf-8")),
+                    "body": body,
                     "authorization": self.headers.get("Authorization"),
                 }
             )
-            self.send_response(202)
+            self.send_response(202 if post_status is None else post_status(body))
             self.end_headers()
             self.wfile.write(b"{}")
 
@@ -94,14 +98,17 @@ def _handler_factory(
     return _Handler
 
 
-def _start_recording_server() -> tuple[_RecordingHTTPServer, threading.Thread, str]:
+def _start_recording_server(
+    post_status: Callable[[dict[str, Any]], int] | None = None,
+) -> tuple[_RecordingHTTPServer, threading.Thread, str]:
     """
     Start a local HTTP server that records POST bodies.
 
+    :param post_status: Optional POST status picker; see :func:`_handler_factory`.
     :returns: ``(server, thread, base_url)``.
     """
     requests: queue.Queue[dict[str, Any]] = queue.Queue()
-    server = _RecordingHTTPServer(("127.0.0.1", 0), _handler_factory(requests))
+    server = _RecordingHTTPServer(("127.0.0.1", 0), _handler_factory(requests, post_status))
     server.requests = requests
     thread = threading.Thread(
         target=server.serve_forever,

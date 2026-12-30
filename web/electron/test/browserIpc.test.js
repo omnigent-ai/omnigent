@@ -2176,6 +2176,36 @@ describe("browserIpc — typed actions", () => {
     assert.equal(commands.filter(([m]) => m === "Input.insertText").length, 0);
   });
 
+  it("snapshots a page's visible text, as every agent browser does", async () => {
+    const { JSDOM } = require("jsdom");
+    const dom = new JSDOM(
+      "<main><h1>Echo</h1><p>You typed: hello</p><input aria-label='Message'></main>",
+      { url: "https://example.com", runScripts: "outside-only" },
+    );
+    for (const el of dom.window.document.querySelectorAll("*")) {
+      el.getBoundingClientRect = () => ({
+        width: 100,
+        height: 20,
+        top: 0,
+        bottom: 20,
+        left: 0,
+        right: 100,
+      });
+    }
+    const wc = makeWebContents();
+    // The page runs the script the in-app browser sends it.
+    wc.executeJavaScript = async (js) => dom.window.eval(js);
+    const { ipcMain, event } = setup({ webContents: wc });
+    const result = await ipcMain.invoke("omnigent:browser-perform-action", event, {
+      conversationId: "conv_1",
+      action: "snapshot",
+      params: {},
+    });
+    assert.equal(result.ok, true, result.error);
+    assert.match(JSON.parse(result.result).tree, /- text "You typed: hello"/);
+    dom.window.close();
+  });
+
   it("types with real input only when the request says the session expects it", async () => {
     const wc = makeWebContents();
     const commands = withFakeDebugger(wc);

@@ -320,11 +320,21 @@ function signedInProfileDirectory(userDataDir) {
   return chosen ?? DEFAULT_PROFILE_DIRECTORY;
 }
 
+/** The end of Chrome's log, read from its end: a long-running Chrome's log can be large. */
 function readLogTail(logPath) {
+  let fd;
   try {
-    return fs.readFileSync(logPath, "utf8").trim().slice(-LOG_TAIL_CHARS);
+    fd = fs.openSync(logPath, "r");
+    const { size } = fs.fstatSync(fd);
+    // Room for the characters wanted in UTF-8, whatever their width.
+    const length = Math.min(size, LOG_TAIL_CHARS * 4);
+    const buffer = Buffer.alloc(length);
+    fs.readSync(fd, buffer, 0, length, size - length);
+    return buffer.toString("utf8").trim().slice(-LOG_TAIL_CHARS);
   } catch {
     return "";
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 
@@ -561,7 +571,7 @@ class MacChrome {
   }
 
   /**
-   * Relaunch Chrome in a window on the shared profile at `startUrl` (https), so the
+   * Relaunch Chrome in a window on the shared profile at `startUrl` (http or https), so the
    * user can sign in, including with passkeys a headless Chrome can't show. When
    * the window's last page closes, Chrome stops; the next `ensure()` is headless.
    */
@@ -572,8 +582,8 @@ class MacChrome {
     } catch {
       url = null;
     }
-    if (url?.protocol !== "https:") {
-      throw new MacChromeError("invalid_url", "A sign-in window opens an https page");
+    if (url?.protocol !== "https:" && url?.protocol !== "http:") {
+      throw new MacChromeError("invalid_url", "A sign-in window opens an http(s) page");
     }
     // Set before the stop, so an ensure() queued behind it is refused rather than given the window.
     const signIn = { url: url.href };
@@ -1018,6 +1028,7 @@ module.exports = {
   macChromePaths,
   profilePathPart,
   readJson,
+  readLogTail,
   signedInProfileDirectory,
   writeJson,
 };

@@ -29,9 +29,11 @@ export async function sharedProjectName(
  * request: with Factory off, or in any other session, `projectId` is `null`, nothing is
  * read, and a card shows its block as code.
  */
-export function useFenceCardProject() {
+export function useFenceCardProject(chatSessionId?: string | null) {
   const featureOn = useFactoryFeature();
-  const sessionId = useScopedConversationId();
+  const scopedId = useScopedConversationId();
+  // A caller outside the chat's scope, such as its transcript, names the session instead.
+  const sessionId = chatSessionId === undefined ? scopedId : chatSessionId;
   const { session, isLoading: sessionLoading } = useSession(featureOn ? sessionId : null);
   const projectId =
     featureOn && session?.labels?.["omnigent.project_identity_id"]
@@ -58,6 +60,8 @@ export function useFenceCardProject() {
   });
   return {
     projectId,
+    /** The shown project role's session, or `null` outside one. */
+    sessionId: projectId === null ? null : sessionId,
     settings,
     projectName: ownName ?? (shared.isError ? null : (shared.data ?? null)),
     owner: ownName !== undefined,

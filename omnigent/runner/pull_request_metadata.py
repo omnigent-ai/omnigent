@@ -28,6 +28,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 CAPABILITY = "pull_request_metadata.v1"
+# This host answers a list-stats call's ``revalidate`` mode; one that only stamps ignores it.
+REVALIDATE_CAPABILITY = "pull_request_metadata.revalidate.v1"
+# This host answers a marked list read as the cold fill, with ``fields`` and a login per row;
+# one that only stamps answers it once for the whole batch and ignores ``fields``.
+COLD_FILL_CAPABILITY = "pull_request_metadata.cold_fill.v1"
+# Every feature this module lists, together, with the pull request methods.
+CAPABILITIES: tuple[str, ...] = (CAPABILITY, REVALIDATE_CAPABILITY, COLD_FILL_CAPABILITY)
 STAMP_KEY = "pull_request_metadata"
 
 # The methods that change a pull request: their answer says what GitHub holds once the change
@@ -100,7 +107,7 @@ def marked(name: str, request: Any) -> bool:
 
 
 def capability_features() -> tuple[str, ...]:
-    """The capability, where this host can name the login each answer was read as.
+    """This host's metadata capabilities, where it can name the login each answer was read as.
 
     Not in a sandbox, whose single broker identity isn't a gh login, nor before the host
     knows its id, nor until a check has found that ``gh auth token --user`` works. Listing
@@ -113,7 +120,7 @@ def capability_features() -> tuple[str, ...]:
     if _token_user_flag is None:
         start_capability_check()
         return ()
-    return (CAPABILITY,) if _token_user_flag else ()
+    return CAPABILITIES if _token_user_flag else ()
 
 
 def start_capability_check() -> threading.Thread | None:
@@ -172,7 +179,19 @@ def run_marked(
             return _stamped(answer, read_at, unresolved="chosen_account_invalid")
         return _stamped(answer, read_at, login=chosen, account="chosen")
     if name == "GetPullRequestListStats":
-        return _list_stats(request, operation)
+        if getattr(request, "revalidate", False) is True:
+            from omnigent.runner import pull_request_revalidate
+
+            return pull_request_revalidate.revalidate(root, request)
+        from omnigent.runner import github_resource as github
+
+        if github._in_sandbox():
+            # The sandbox's broker identity isn't a gh login: today's read, named by no one.
+            answer, read_at = _timed(operation, change=False)
+            return _stamped(answer, read_at, unresolved="sandbox")
+        from omnigent.runner import pull_request_cold_fill
+
+        return pull_request_cold_fill.cold_fill(root, request)
     return _one_pull_request(root, getattr(request, "pr_url", "") or "", operation, change=change)
 
 
@@ -183,35 +202,6 @@ def _timed(operation: Callable[[], dict[str, Any]], *, change: bool) -> tuple[di
         return answer, next_read_at()
     read_at = next_read_at()
     return operation(), read_at
-
-
-def _list_stats(request: Any, operation: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    from omnigent.runner import github_resource as github
-    from omnigent.runner.session_prs import PullRequestRef
-
-    references = []
-    for url in getattr(request, "pr_urls", []):
-        try:
-            references.append(PullRequestRef.from_url(url))
-        except ValueError:
-            continue
-    answer, read_at = _timed(operation, change=False)
-    if github._in_sandbox():
-        return _stamped(answer, read_at, unresolved="sandbox")
-    # The batch reads as gh's default account, which isn't the one a saved account's
-    # repository is read as elsewhere: no single login names it.
-    if any(
-        github._config.github_account_preference(github._repo_argument(reference))
-        for reference in references
-        if reference.provider == "github"
-    ):
-        return _stamped(answer, read_at, unresolved="saved_account_repository")
-    # The batch's own ``viewer { login }`` names who read it.
-    viewer = answer.get("reader")
-    if not isinstance(viewer, str) or not _LOGIN.fullmatch(viewer):
-        return _stamped(answer, read_at, unresolved="viewer_unknown")
-    host = references[0].host if references else "github.com"
-    return _stamped(answer, read_at, login=viewer, account=_default_account(host))
 
 
 def _one_pull_request(
@@ -230,8 +220,8 @@ def _one_pull_request(
         return _unresolved(operation, "not_github", change=change)
     if not github._known_github_host(reference.host):
         return _unresolved(operation, "unknown_host", change=change)
-    with _resolve_deadline():
-        resolved = _account_for(root, reference)
+    with resolve_deadline():
+        resolved = account_for(root, reference)
     if isinstance(resolved, str):
         return _unresolved(operation, resolved, change=change)
     login, account, token = resolved
@@ -240,7 +230,7 @@ def _one_pull_request(
     return _stamped(answer, read_at, login=login, account=account)
 
 
-def _account_for(root: str, reference: Any) -> tuple[str, Account, str] | str:
+def account_for(root: str, reference: Any) -> tuple[str, Account, str] | str:
     """The login, its kind and its token for one PR, or why none can be named."""
     from omnigent.runner import github_resource as github
 
@@ -319,7 +309,7 @@ def _stamped(
     account: Account | None = None,
     unresolved: str | None = None,
 ) -> dict[str, Any]:
-    stamp: dict[str, Any] = {"read_at": read_at, "host_id": _host_id, "boot_id": _BOOT_ID}
+    stamp = host_stamp(read_at)
     if login is not None and account is not None:
         stamp |= {"login": login, "account": account}
     else:
@@ -327,8 +317,13 @@ def _stamped(
     return {**answer, STAMP_KEY: stamp}
 
 
+def host_stamp(read_at: int) -> dict[str, Any]:
+    """The part of a stamp that says when, and by which host and process, GitHub was read."""
+    return {"read_at": read_at, "host_id": _host_id, "boot_id": _BOOT_ID}
+
+
 @contextmanager
-def _resolve_deadline() -> Iterator[None]:
+def resolve_deadline() -> Iterator[None]:
     from omnigent.runner import github_resource as github
 
     deadline = time.monotonic() + _RESOLVE_SECONDS

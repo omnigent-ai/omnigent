@@ -4,33 +4,44 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
+from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
+    CLAUDE_PREAPPROVED_MODES,
     PERMISSION_LAUNCH_ARGS,
     PERMISSION_MODE_CONCEPTS,
     SPEC_PERMISSION_MODE_KEYS,
     created_session_launch_args,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import worker_task_chain_review_enabled
 from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 )
 from omnigent.spec import ExecutorSpec
+from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+    SCHEDULED_TASK_SOURCE_LABEL_KEY,
 )
+from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -41,8 +52,26 @@ _REPORTED_PERMISSION_MODE_LABEL_KEYS: dict[str, str] = {
     "claude-native": _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     "codex-native": _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 }
+SCHEDULED_PERMISSION_LABEL_KEYS = (
+    *_REPORTED_PERMISSION_MODE_LABEL_KEYS.values(),
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+)
 
-# Native harnesses with no tool approval of their own: they never ask a person.
+_CONTINUATION_LABEL_KEYS = (
+    *_REPORTED_PERMISSION_MODE_LABEL_KEYS.values(),
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+)
+
+# Every label scheduled_task_review and session_asks_before_pi_changes read.
+REVIEW_SELECTION_LABEL_KEYS: tuple[str, ...] = (
+    *_CONTINUATION_LABEL_KEYS,
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+)
+
+# Native harnesses with no tool approval of their own: they ask a person only in a
+# mode Omnigent enforces, such as Pi's ``ask``, and never without one.
 _HARNESSES_WITHOUT_APPROVAL: frozenset[str] = frozenset({"pi-native"})
 
 INHERITED_APPROVAL_SKIPPING_MESSAGE = (
@@ -218,19 +247,24 @@ def launch_args_contain(args: Sequence[str], needle: Sequence[str]) -> bool:
 
 # Harnesses whose launch settings are read with the CLI's own parsing, so a session
 # they start can take their creator's mode.
-_INHERITED_MODE_HARNESSES = frozenset({"claude-native", "codex-native"})
+_INHERITED_MODE_HARNESSES = frozenset({"claude-native", "codex-native", "genie"})
 
 
 # Codex's built-in permission profiles, as the sandbox each one selects.
 _CODEX_PROFILE_SANDBOXES = {":danger-full-access": "danger-full-access", ":read-only": "read-only"}
+# Codex reports Ask for approval and Approve for me under its workspace profile.
+_CODEX_REPORTED_PROFILE_SANDBOXES = {**_CODEX_PROFILE_SANDBOXES, ":workspace": "workspace-write"}
 
 
-def _codex_permission_settings(launch_args: Sequence[str]) -> dict[str, Any] | None:
+def _codex_permission_settings(
+    launch_args: Sequence[str], profile_sandboxes: Mapping[str, str] = _CODEX_PROFILE_SANDBOXES
+) -> dict[str, Any] | None:
     """The approval and sandbox settings Codex resumes with for *launch_args*.
 
     :param launch_args: Codex launch args, e.g. ``["-a", "never", "-s", "danger-full-access"]``.
+    :param profile_sandboxes: The permission profiles to read, as the sandbox each selects.
     :returns: The settings, e.g. ``{"approvalPolicy": "never", "sandbox": "danger-full-access"}``,
-        or ``None`` when a custom permission profile or config value takes part.
+        or ``None`` when another permission profile or a config value takes part.
     """
     from omnigent.harnesses.codex_native.app_server import _codex_resume_permission_params
 
@@ -242,9 +276,9 @@ def _codex_permission_settings(launch_args: Sequence[str]) -> dict[str, Any] | N
         return None
     profile = settings.pop("permissions", None)
     if profile is not None:
-        if profile not in _CODEX_PROFILE_SANDBOXES:
+        if profile not in profile_sandboxes:
             return None
-        settings.setdefault("sandbox", _CODEX_PROFILE_SANDBOXES[profile])
+        settings.setdefault("sandbox", profile_sandboxes[profile])
     if settings.get("approvalPolicy") == "never":
         # Nothing asks for approval, so no reviewer takes part.
         settings.pop("approvalsReviewer", None)
@@ -260,10 +294,12 @@ def _launch_permission_mode(session: Conversation, harness: str) -> str | None:
         when the settings select none of them exactly. Harnesses other than
         Claude Code and Codex match a preset's args among the options.
     """
-    launch_args = list(session.terminal_launch_args or [])
-    # Everything after ``--`` is prompt text, not an option.
-    options = launch_args[: launch_args.index("--")] if "--" in launch_args else launch_args
+    options = _launch_options(session)
     modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
+    if harness == "genie":
+        from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
+
+        return genie_permission_mode_from_launch_args(options)
     if harness == "claude-native":
         from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -297,6 +333,46 @@ def _launch_permission_mode(session: Conversation, harness: str) -> str | None:
     )
 
 
+def _launch_options(session: Conversation) -> list[str]:
+    """*session*'s launch args up to ``--``, after which everything is prompt text."""
+    launch_args = list(session.terminal_launch_args or [])
+    return launch_args[: launch_args.index("--")] if "--" in launch_args else launch_args
+
+
+def codex_confirmed_permission_mode(session: Conversation) -> str | None:
+    """The Codex preset *session* runs in, when its launch settings don't contradict it.
+
+    The reported preset keeps its last value when Codex switches to settings that match
+    none, such as a custom profile, while the launch args follow the switch. So it counts
+    only when every setting the args name agrees with it, and a mode that skips approval
+    comes only from the launch settings, as :func:`session_permission_mode` reads it.
+
+    :param session: A Codex session, e.g. a sub-agent's parent.
+    :returns: A mode of :data:`PERMISSION_LAUNCH_ARGS` for Codex, e.g. ``"approve-for-me"``,
+        or ``None`` when it cannot be confirmed.
+    """
+    from omnigent.harnesses.codex_native.launch_args import codex_config_profile
+
+    presets = PERMISSION_LAUNCH_ARGS["codex-native"]
+    reported = session.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY)
+    launched = _launch_permission_mode(session, "codex-native")
+    if reported is None or not presets.get(reported):
+        return launched
+    if launched is not None or reported in APPROVAL_SKIPPING_PERMISSION_MODES:
+        return reported if launched == reported else None
+    options = _launch_options(session)
+    try:
+        if codex_config_profile(options) is not None:
+            return None
+    except ValueError:
+        return None
+    named = _codex_permission_settings(options, _CODEX_REPORTED_PROFILE_SANDBOXES)
+    expected = _codex_permission_settings(presets[reported]) or {}
+    if named is None or any(expected.get(key, value) != value for key, value in named.items()):
+        return None
+    return reported
+
+
 def session_permission_mode(session: Conversation, harness: str) -> str | None:
     """The permission mode *session* runs in, in *harness*'s vocabulary, or ``None``.
 
@@ -310,6 +386,9 @@ def session_permission_mode(session: Conversation, harness: str) -> str | None:
         ``"full-access"``, or ``None`` when it cannot be told.
     """
     reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
+    # An unreadable Claude Code pane reports no mode, since its saved args may not be what runs.
+    if harness == "claude-native" and reported == "unknown":
+        return None
     if (
         reported in PERMISSION_LAUNCH_ARGS.get(harness, {})
         and reported not in APPROVAL_SKIPPING_PERMISSION_MODES
@@ -342,24 +421,27 @@ def source_permission_mode(source: Conversation) -> str | None:
     return "custom" if _codex_permission_settings(source.terminal_launch_args) != {} else None
 
 
-def session_skips_scheduled_task_review(session: Conversation, harness: str | None) -> bool:
-    """Whether *session* may change scheduled tasks without Omnigent's review.
+def session_asks_before_pi_changes(session: Conversation | None, harness: str | None) -> bool:
+    """Whether *session* is a Pi session its owner or runner launched in ``ask`` mode.
 
-    A session a person started may when its harness doesn't ask a person either: in a
-    mode that skips approval, in an automatic mode, where the harness's own reviewer
-    decides (Claude Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or
-    in a harness with no tool approval of its own, such as Pi. A session that another
-    session or an automation started keeps the review, since the agent that started it
-    picked its mode. The mode comes from the launch settings, which only the owner or
-    runner set, and where a confirmed switch is pinned. A reported mode, which editors
-    can write too, can only keep the review: one that keeps approval wins over stale
-    launch flags, as :func:`session_permission_mode` reads it.
-
-    :param session: The calling session, freshly read.
-    :param harness: The harness it runs, e.g. ``"claude-native"``.
-    :returns: Whether the scheduled-task review gives way to its check.
+    :param session: The session, freshly read, or ``None`` when there is none.
+    :param harness: The harness it runs, e.g. ``"pi-native"``.
+    :returns: Whether the server must ask before its Pi tools that aren't reads.
     """
-    started_by_an_agent = session.parent_conversation_id is not None or any(
+    return (
+        session is not None
+        and canonicalize_harness(harness) == "pi-native"
+        and _launch_permission_mode(session, "pi-native") == "ask"
+    )
+
+
+def started_by_an_agent(session: Conversation) -> bool:
+    """Whether an agent or an automation, not a person, started *session*.
+
+    :param session: A session, with its review-selection labels loaded.
+    :returns: ``True`` for a child, or a session an automation or agent created.
+    """
+    return session.parent_conversation_id is not None or any(
         key in session.labels
         for key in (
             CREATED_BY_SESSION_LABEL_KEY,
@@ -367,18 +449,370 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
             SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         )
     )
+
+
+# Labels that mark an automation's run, or a session it runs in, anywhere in a chain.
+_AUTOMATION_MARKER_LABEL_KEYS: tuple[str, ...] = (
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+    SCHEDULED_TASK_SOURCE_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
+)
+
+# Every label the watcher check reads from a session in the chain.
+WATCH_CHAIN_LABEL_KEYS: tuple[str, ...] = (
+    WRAPPER_LABEL_KEY,
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    *REVIEW_SELECTION_LABEL_KEYS,
+    *_AUTOMATION_MARKER_LABEL_KEYS,
+)
+
+# Sessions a watcher's chain may hold, the worker included, before the check asks.
+MAX_WATCH_APPROVAL_CHAIN_SESSIONS = 8
+
+
+def _chain_member_harness(session: Conversation) -> str | None:
+    """The harness a chain session runs, from its labels or override, without its agent."""
+    wrapper = native_coding_agent_for_wrapper_label(session.labels.get(WRAPPER_LABEL_KEY))
+    harness = wrapper.harness if wrapper is not None else session.harness_override
+    return canonicalize_harness(harness)
+
+
+def _confirmed_chain_mode(session: Conversation, harness: str) -> str | None:
+    """*session*'s launch mode, or ``None`` when its editor-writable reported mode disagrees.
+
+    A reported mode alone never confirms one, even for Codex, whose args may name none.
+    """
+    launched = _launch_permission_mode(session, harness)
+    if harness == "cursor-native":
+        from omnigent.harnesses.cursor_native.permissions import cursor_launch_args_enable_yolo
+
+        # The runner auto-accepts whenever a yolo flag is present, even beside a preset.
+        if cursor_launch_args_enable_yolo(_launch_options(session)):
+            launched = "yolo"
+    reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
+    if launched is None or (reported is not None and reported != launched):
+        return None
+    return launched
+
+
+def _chain_mode_concept(session: Conversation, harness: str) -> str | None:
+    """The mode concept *session* runs, or ``None`` when it cannot be confirmed or denies.
+
+    Only harnesses with named mode concepts qualify, so SDK and ACP sessions always ask.
+    """
+    concepts = PERMISSION_MODE_CONCEPTS.get(harness)
+    if not concepts:
+        return None
+    mode = _confirmed_chain_mode(session, harness)
+    if mode is None:
+        return None
+    concept = concepts.get(mode)
+    # dontAsk is an approval-skipping mode that denies, so a chain holding it asks.
+    return None if concept in (None, "deny") else concept
+
+
+def _session_creator(session: Conversation) -> str | None:
+    """The session that started *session*: its parent, or the session its label names.
+
+    A workflow's worker is often a top-level session with only the label. Returns
+    ``None`` for a session no session started, and ``""`` when the two records
+    disagree or the label names no session id, so the chain cannot be traced.
+    """
+    parent = session.parent_conversation_id
+    label = session.labels.get(CREATED_BY_SESSION_LABEL_KEY)
+    if parent is None and label is None:
+        return None
+    if label is None:
+        return parent
+    created_by = parse_uuid(label)
+    if created_by is None or (parent is not None and parse_uuid(parent) != created_by):
+        return ""
+    return parent or created_by
+
+
+def _qualifying_chain(
+    worker_id: str,
+    worker_harness: str | None,
+    conversation_store: ConversationStore,
+    loaded_rows: Mapping[str, Conversation] | None = None,
+) -> list[tuple[Conversation, str]] | None:
+    """Walk up the worker's creators; return the chain, worker first, if it may skip the card.
+
+    A session in *loaded_rows*, which the policy build read for this request with the watch
+    labels, is used as loaded. Any other session is read by primary key here.
+    """
+
+    def chain_row(conversation_id: str) -> Conversation | None:
+        if loaded_rows is not None and conversation_id in loaded_rows:
+            return loaded_rows[conversation_id]
+        return conversation_store.get_conversation(
+            conversation_id, label_keys=WATCH_CHAIN_LABEL_KEYS
+        )
+
+    worker = chain_row(worker_id)
+    if worker is None:
+        return None
+    chain: list[tuple[Conversation, str | None]] = [(worker, canonicalize_harness(worker_harness))]
+    while (creator := _session_creator(chain[-1][0])) is not None:
+        # The cap also stops a cycle of creator links.
+        if not creator or len(chain) >= MAX_WATCH_APPROVAL_CHAIN_SESSIONS:
+            return None
+        parent = chain_row(creator)
+        if parent is None:
+            return None
+        chain.append((parent, _chain_member_harness(parent)))
+    root, root_harness = chain[-1]
+    if started_by_an_agent(root) or root_harness is None:
+        return None
+    if scheduled_task_review(root, root_harness) == "ask":
+        return None
+    root_concept = _chain_mode_concept(root, root_harness)
+    if root_concept is None:
+        return None
+    owners: set[str] = set()
+    for member, harness in chain:
+        if harness is None or any(key in member.labels for key in _AUTOMATION_MARKER_LABEL_KEYS):
+            return None
+        # A bounded scan that is cut short cannot prove who owns the session.
+        bounded = conversation_store.get_session_owner_bounded(member.id)
+        if not bounded.complete or bounded.user_id is None:
+            return None
+        owners.add(bounded.user_id)
+        concept = _chain_mode_concept(member, harness)
+        # Approval-skipping modes are full-access, so they pass only under a full-access root.
+        if concept not in ("read-only", "manual", root_concept):
+            return None
+        # Genie's automatic reviewer never sees Omnigent's tools, so only its full-access
+        # sessions can run in a chain.
+        if harness == "genie" and concept != "full-access":
+            return None
+    if len(owners) != 1:
+        return None
+    return [(member, harness) for member, harness in chain if harness is not None]
+
+
+def watcher_approval_skip_allowed(
+    worker_id: str,
+    worker_harness: str | None,
+    conversation_store: ConversationStore,
+    loaded_rows: Mapping[str, Conversation] | None = None,
+) -> bool:
+    """Whether a worker's ``sys_watch_set`` or ``sys_reminder_set`` may run without its card.
+
+    Only a chain a person started, whose one owner runs every session in the root's own
+    mode concept, ``manual`` or ``read-only``, qualifies. Any gap or read error answers
+    ``False``, so the card stays.
+
+    :param worker_id: The worker session, started by an agent.
+    :param worker_harness: The harness the worker runs, from its spec, or ``None``.
+    :param conversation_store: The store the chain is read from.
+    :param loaded_rows: Sessions the policy build already read for this request, by id.
+    :returns: Whether the watch or reminder skips the card.
+    """
+    try:
+        chain = _qualifying_chain(worker_id, worker_harness, conversation_store, loaded_rows)
+    except Exception:
+        _logger.warning("Could not check the session chain for a watcher; asking", exc_info=True)
+        return False
+    return chain is not None
+
+
+def worker_scheduled_task_review(
+    worker_id: str,
+    worker_harness: str | None,
+    conversation_store: ConversationStore,
+    loaded_rows: Mapping[str, Conversation] | None = None,
+) -> Literal["ask", "check", "check_updates"]:
+    """The review of a worker's scheduled-task creates and updates: the strictest in its chain.
+
+    Each session's own launch settings choose its review, as for a session a person
+    started. The worker gets ``"ask"`` unless its chain lets its watches skip the card and
+    no session in it asks or runs Claude SDK, whose mode the server cannot confirm. While
+    ``worker_task_chain_review`` is off it always gets ``"ask"``, without reading the chain.
+
+    :param worker_id: The worker session, started by an agent.
+    :param worker_harness: The harness the worker runs, from its spec, or ``None``.
+    :param conversation_store: The store the chain is read from.
+    :param loaded_rows: Sessions the policy build already read for this request, by id.
+    :returns: The review to apply, as :func:`scheduled_task_review` names them.
+    """
+    if not worker_task_chain_review_enabled():
+        return "ask"
+    try:
+        chain = _qualifying_chain(worker_id, worker_harness, conversation_store, loaded_rows)
+    except Exception:
+        _logger.warning(
+            "Could not check the session chain for a task change; asking", exc_info=True
+        )
+        return "ask"
+    if chain is None:
+        return "ask"
+    reviews = {_launch_review(member, harness) for member, harness in chain}
+    if not reviews <= {"check", "check_updates"}:
+        return "ask"
+    return "check" if "check" in reviews else "check_updates"
+
+
+def scheduled_task_review(
+    session: Conversation, harness: str | None
+) -> Literal["ask", "check", "check_updates", "check_sdk_mode"]:
+    """Select the built-in review from the launch settings of a session a person started.
+
+    Editor-writable labels may restore review after a mode switch, never waive it.
+    A harness with no reviewer or a mode that denies requests without asking keeps
+    the existing create and reminder exceptions, but still reviews updates. Pi in its
+    ``ask`` mode asks a person, so it keeps the full review.
+    """
     harness = canonicalize_harness(harness)
-    if started_by_an_agent or harness is None:
-        return False
-    if harness in _HARNESSES_WITHOUT_APPROVAL:
-        return True
+    if started_by_an_agent(session) or harness is None:
+        return "ask"
+    return _launch_review(session, harness)
+
+
+def _launch_review(
+    session: Conversation, harness: str
+) -> Literal["ask", "check", "check_updates", "check_sdk_mode"]:
+    """The review *session*'s own launch settings choose, whoever started it."""
+    if harness == "claude-sdk":
+        return "check_sdk_mode"
     mode = _launch_permission_mode(session, harness)
-    if mode is None or session_permission_mode(session, harness) != mode:
+    if harness in _HARNESSES_WITHOUT_APPROVAL and mode is None:
+        return "check"
+    reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
+    if mode is None or (reported is not None and reported != mode):
+        return "ask"
+    if harness == "claude-native":
+        from omnigent.harnesses.claude_native.bridge import (  # noqa: FlagLocalImports
+            claude_effective_permission_mode,
+        )
+
+        # The runner relaunches a saved mode that the owner's memory does not back at
+        # default, so only the mode it actually runs in can waive review.
+        relaunch_mode = claude_effective_permission_mode(
+            session.terminal_launch_args,
+            session.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY),
+        )
+        if relaunch_mode != mode:
+            return "ask"
+    if harness == "claude-native" and mode in CLAUDE_PREAPPROVED_MODES:
+        return "check_updates"
+    # Genie's reviewer never sees Omnigent's tools, so its automatic mode keeps the review.
+    automatic = PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
+    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and (not automatic or harness == "genie"):
+        return "ask"
+    # Other adapters recognize flags by presence, without parsing conflicts or option values.
+    if mode == "dontAsk" or (
+        harness not in _INHERITED_MODE_HARNESSES
+        and session.terminal_launch_args != PERMISSION_LAUNCH_ARGS[harness][mode]
+    ):
+        return "check"
+    return "check_updates"
+
+
+def owned_project_continuation(
+    caller_id: str,
+    target_id: object,
+    *,
+    owner: str | None,
+    project_id: object,
+    agent_id: object,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+    loaded_caller: Conversation | None = None,
+) -> bool:
+    """Check a peer continuation using stored ownership, filing and launch settings.
+
+    A task with no permission override runs with the target's own permissions.
+    A writable mode label can veto this path, but cannot establish a safe launch.
+    """
+    from omnigent.server.routes._sessions.helpers import _resolve_harness
+    from omnigent.server.scheduled.fire import session_approval_skipping_mode
+    from omnigent.server.session_orchestration import require_owned_session
+
+    if not isinstance(target_id, str) or not owner or permissions is None:
         return False
+    try:
+        # Only MCP eligibility supplies a caller. Each write check starts with a fresh cache.
+        cache: dict[str, Conversation | None] = {}
+        if loaded_caller is not None:
+            cache[loaded_caller.id] = loaded_caller
+        source = require_owned_session(
+            caller_id,
+            owner,
+            conversations,
+            permissions,
+            label_keys=_CONTINUATION_LABEL_KEYS,
+            conversation_cache=cache,
+        )
+        target = require_owned_session(
+            target_id,
+            owner,
+            conversations,
+            permissions,
+            label_keys=_CONTINUATION_LABEL_KEYS,
+            conversation_cache=cache,
+        )
+    except OmnigentError:
+        return False
+    if (
+        source.parent_conversation_id is not None
+        or target.parent_conversation_id is not None
+        or not source.project_id
+        or target.project_id != source.project_id
+        or project_id not in (None, source.project_id)
+        or target.agent_id != agent_id
+    ):
+        return False
+    harness = canonicalize_harness(_resolve_harness(target))
+    # The exemption trusts the target to ask on its own; Pi asks only through this server.
+    if (
+        harness is None
+        or harness in _HARNESSES_WITHOUT_APPROVAL
+        or session_approval_skipping_mode(target, harness=harness) is not None
+    ):
+        return False
+    mode = _launch_permission_mode(target, harness)
+    reported = target.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
     return (
-        mode in APPROVAL_SKIPPING_PERMISSION_MODES
-        or PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
+        mode is not None
+        and (reported is None or reported == mode)
+        and mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+        and (
+            harness in _INHERITED_MODE_HARNESSES
+            or target.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][mode]
+        )
     )
+
+
+def owned_task_update_allowed(
+    task: ScheduledTask,
+    fields: dict[str, Any],
+    caller: str,
+    *,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+    loaded_caller: Conversation | None = None,
+) -> bool:
+    """Use the task's saved continuation when the client sends only the changed fields."""
+    from omnigent.policies.builtins.safety import routine_task_update
+
+    mode = fields.get("session_mode") or task.session_mode
+    target = fields.get("session_id", task.session_id) if mode == "continue" else None
+    peer = target is not None and target != caller
+    if peer and not owned_project_continuation(
+        caller,
+        target,
+        owner=task.user_id,
+        project_id=task.project_id,
+        agent_id=task.agent_id,
+        conversations=conversations,
+        permissions=permissions,
+        loaded_caller=loaded_caller,
+    ):
+        return False
+    return routine_task_update(task, fields, caller, verified_peer=peer)
 
 
 def creator_session_launch_options(
@@ -391,10 +825,10 @@ def creator_session_launch_options(
     """The creator's permission mode for a session that *creator* starts.
 
     A session another session starts can do without asking what its creator can.
-    ``None`` keeps the new session's agent default: the harness isn't Claude Code or
-    Codex, the two run different harnesses, the creator's mode cannot be told, or it
-    skips approval and the new session runs off the creator's host, where the user
-    never chose that mode.
+    ``None`` keeps the new session's agent default: the harness isn't Claude Code,
+    Codex or Genie, the two run different harnesses, the creator's mode cannot be told,
+    or it skips approval and the new session runs Genie or runs off the creator's host,
+    where the user never chose that mode.
 
     :param creator: The session that starts the new one.
     :param harness: The new session's harness, e.g. ``"codex-native"``.
@@ -410,7 +844,18 @@ def creator_session_launch_options(
     ):
         return None
     mode = session_permission_mode(creator, harness)
+    if (
+        mode is None
+        and harness == "claude-native"
+        and creator.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) == "unknown"
+    ):
+        # An unreadable Claude Code pane inherits the approval-asking default, not the
+        # agent default that could be more permissive.
+        mode = "default"
     if mode is None or (mode in APPROVAL_SKIPPING_PERMISSION_MODES and not on_creator_host):
+        return None
+    if harness == "genie" and mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        # An agent-created Genie session asks instead (see genie_agent_created_launch_args).
         return None
     return permission_mode_launch_options(harness, mode)
 

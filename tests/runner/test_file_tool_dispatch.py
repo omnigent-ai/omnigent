@@ -601,6 +601,9 @@ async def test_async_upload_keeps_the_session_workspace(tmp_path: Path) -> None:
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/policies/evaluate"):
             return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
+        if request.method == "GET":
+            # The background task reads the session's turn actor for its result wake.
+            return httpx.Response(404)
         posted.append(request)
         return httpx.Response(201, json={"id": "file_async"})
 

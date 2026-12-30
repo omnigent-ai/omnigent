@@ -15,12 +15,16 @@ import { canCreateAutomationFromSession } from "@/lib/automationFromSession";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
-import { PIN_WRITE_MUTATION_KEY, PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
+import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import { isInMutedProject, isSessionMuted, useMutedProjects } from "@/lib/sessionMute";
 import { isOwnSessionWindow } from "@/lib/sessionWindow";
 import { isSessionStoppable } from "@/lib/sessionStop";
 import { PinCapacityContext } from "@/lib/sidebarConfig";
-import { useFactorySessionProjectFixed } from "@/projectHome/useFactorySessionRole";
+import {
+  useFactoryRoleSessionActionsHidden,
+  useFactorySessionProjectFixed,
+  useFactorySessionProjectSharePath,
+} from "@/projectHome/useFactorySessionRole";
 
 import { useCommandContext } from "../commandContext";
 import { type SessionCommandFacts, sessionOwnership } from "./model";
@@ -30,6 +34,8 @@ export function useSessionCommandFacts(
   conversation: Conversation | null,
 ): SessionCommandFacts | null {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const projectSharePath = useFactorySessionProjectSharePath(conversation);
+  const factoryRoleCurrent = useFactoryRoleSessionActionsHidden(conversation);
   const sessionId = conversation?.id ?? null;
   const viewerId = useSidebarViewerId();
   const serverInfo = useServerInfo();
@@ -57,9 +63,7 @@ export function useSessionCommandFacts(
     const currentProject =
       (conversation.project_id != null
         ? projects?.find((project) => project.id === conversation.project_id)?.name
-        : undefined) ??
-      conversation.labels?.[PROJECT_LABEL_KEY] ??
-      null;
+        : undefined) ?? null;
     // The open session's dot shows only once it's explicitly marked unread, as on its row.
     const active = routedRoot === conversation.id;
     return {
@@ -71,6 +75,8 @@ export function useSessionCommandFacts(
       pinned: isSessionPinned(conversation, new Set(pinnedRows?.map((row) => row.id))),
       indentedSibling: isIndentedSibling(conversation),
       factoryRole: hasFixedFactoryProject(conversation),
+      projectAclOnly: projectSharePath !== null,
+      factoryRoleCurrent,
       atPinCapacity,
       pinSaving,
       unread: readState.unseen && (!active || readState.explicitlyUnread),
@@ -101,6 +107,7 @@ export function useSessionCommandFacts(
       server: {
         singleUser: isSingleUserMode(serverInfo),
         sharingOff: serverInfo !== "loading" && serverInfo.sharing_mode === "off",
+        leaveOff: serverInfo === "loading" || serverInfo.session_leave_enabled !== true,
         siblingSessions: serverInfo !== "loading" && serverInfo.sibling_sessions === true,
         sessionMute: serverInfo !== "loading" && serverInfo.session_mute === true,
       },
@@ -108,6 +115,8 @@ export function useSessionCommandFacts(
   }, [
     conversation,
     hasFixedFactoryProject,
+    projectSharePath,
+    factoryRoleCurrent,
     viewerId,
     projects,
     routedRoot,
