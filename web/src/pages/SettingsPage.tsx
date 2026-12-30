@@ -167,6 +167,7 @@ import {
   GITHUB_CONNECTION_ENTRY,
 } from "@/pages/settings/search/catalog/integrations";
 import { SessionTitleInstructionsControl } from "@/components/SessionTitleInstructionsControl";
+import { CodexAutoApproveHooksControl } from "@/components/CodexAutoApproveHooksControl";
 import { McpRegistryConnections } from "@/components/McpRegistry";
 import { ThemeColorPicker } from "@/components/theme/ThemeColorPicker";
 import { CardRadioGroup } from "@/components/theme/CardRadioGroup";
@@ -2601,6 +2602,7 @@ function ProactiveAgentGroup() {
 function GeneralSection() {
   const info = useServerInfo();
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
+  const codexAutoApproveHooks = info !== "loading" && info.codex_auto_approve_hooks === true;
   const chromeBrowserOffered = isFeatureEnabled(info, "chrome_browser");
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
@@ -2628,6 +2630,11 @@ function GeneralSection() {
           {titleInstructions && (
             <div className="mt-4 border-t border-border pt-4">
               <SessionTitleInstructionsControl />
+            </div>
+          )}
+          {codexAutoApproveHooks && (
+            <div className="mt-4 border-t border-border pt-4">
+              <CodexAutoApproveHooksControl />
             </div>
           )}
           <div className="mt-4 border-t border-border pt-4">

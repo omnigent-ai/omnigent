@@ -1984,6 +1984,10 @@ def _load_agent_spec_bundle(
         without_space_tools,
         without_user_inbox_tools,
     )
+    from omnigent.harnesses.codex_native.permissions import (
+        CODEX_HOOK_PREFERENCE_HEADER,
+        with_codex_hook_preference,
+    )
     from omnigent.mcp_selection import MCP_SELECTION_HEADER, selected_mcp_spec
     from omnigent.memory_availability import (
         MEMORY_HEADER,
@@ -2040,6 +2044,8 @@ def _load_agent_spec_bundle(
             spec = without_memory_search(spec)
         if resp.headers.get(MEMORY_PREFERENCE_HEADER) == "1":
             spec = with_memory_preference(spec)
+        if resp.headers.get(CODEX_HOOK_PREFERENCE_HEADER) == "1":
+            spec = with_codex_hook_preference(spec)
         _apply_host_interactive_shells(spec)
         # After the shells hook so replaced native-wrapper terminals get the grants too.
         _apply_host_sandbox_grants(spec)

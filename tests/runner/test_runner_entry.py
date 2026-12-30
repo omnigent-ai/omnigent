@@ -5381,3 +5381,21 @@ async def test_runner_rejects_malformed_policy_modules_header(tmp_path: Path, ra
             "example_org.policies.configured_gate",
             {POLICY_MODULES_HEADER: raw},
         )
+
+
+@pytest.mark.parametrize(("header", "expected"), [(None, False), ("0", False), ("1", True)])
+def test_codex_hook_preference_header_applies_to_subagents(
+    tmp_path: Path, header: str | None, expected: bool
+) -> None:
+    """Only an explicit "1" turns the preference on, so an older server leaves it off."""
+    from omnigent.harnesses.codex_native.permissions import CODEX_HOOK_PREFERENCE_HEADER
+    from omnigent.runner._entry import _load_agent_spec_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    headers = {} if header is None else {CODEX_HOOK_PREFERENCE_HEADER: header}
+    response = httpx.Response(
+        200, content=build_agent_bundle("parent", sub_agents=[{"name": "child"}]), headers=headers
+    )
+    spec = _load_agent_spec_bundle(tmp_path / "cache", response, "agent").spec
+    assert spec.codex_auto_approve_hooks_available is expected
+    assert spec.sub_agents[0].codex_auto_approve_hooks_available is expected

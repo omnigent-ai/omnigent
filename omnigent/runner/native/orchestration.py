@@ -7069,6 +7069,10 @@ async def _auto_create_codex_terminal(
             relaunch_terminal=relaunch_terminal,
         )
     )
+    codex_spec = _unwrap_resolved_spec(agent_spec)
+    codex_hook_pref_available = (
+        codex_spec is not None and codex_spec.codex_auto_approve_hooks_available
+    )
     _forwarder_task = asyncio.create_task(
         _run_codex_forwarder_with_hook_review(
             forwarder,
@@ -7076,6 +7080,7 @@ async def _auto_create_codex_terminal(
             server_client=server_client,
             terminal_instance=terminal_instance,
             retrust=app_server.retrust_plugin_hooks,
+            auto_approve_hooks_available=codex_hook_pref_available,
         ),
         name=f"codex-forwarder-{session_id}",
     )
@@ -7364,6 +7369,7 @@ async def _run_codex_forwarder_with_hook_review(
     server_client: httpx.AsyncClient | None,
     terminal_instance: TerminalInstance | None,
     retrust: Callable[[int | None], Awaitable[list[str] | None]] | None = None,
+    auto_approve_hooks_available: bool = False,
 ) -> None:
     """Keep startup hook approval mirrored for as long as the Codex forwarder runs."""
     review_task: asyncio.Task[None] | None = None
@@ -7376,6 +7382,7 @@ async def _run_codex_forwarder_with_hook_review(
                 session_id=session_id,
                 terminal=terminal_instance,
                 retrust=retrust,
+                auto_approve_hooks_available=auto_approve_hooks_available,
             ),
             name=f"codex-hook-review-{session_id}",
         )

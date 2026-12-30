@@ -14,7 +14,7 @@ import posixpath
 import re
 import tarfile
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import cache, partial
@@ -600,6 +600,7 @@ class ServerInfoResponse(BaseModel):
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
+    codex_auto_approve_hooks: bool = False
     # Smart Routing creates start in automatic review, and the create field
     # ``automatic_approval`` opts one out; absent on older servers, which ignore it.
     smart_routing_automatic_approval: bool = True
@@ -2776,6 +2777,7 @@ def create_app(
     import_save_concurrency: int | Callable[[], int] | None = None,
     activity_observer: ServerActivityObserver | None = None,
     session_leave: DeploymentGate = True,
+    codex_auto_approve_hooks_enabled: Callable[[], Awaitable[bool]] | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2867,6 +2869,9 @@ def create_app(
         connected hosts retain their connection's setting until
         reconnecting; after a flip, the reported deployment setting and save restriction
         can differ from what a host applies.
+    :param codex_auto_approve_hooks_enabled: Optional async gate for the per-user Codex
+        hook-review setting, read on each request so an embedding server can turn it
+        off live. ``None`` offers the setting wherever user settings are stored.
     :param import_save_concurrency: Saves one local-session import runs at once, a value or
         a callable read per request (clamped to 1..32). Takes effect only while the
         ``import_concurrent_saves`` release feature is on; otherwise imports save one at a
@@ -4356,6 +4361,20 @@ def create_app(
     app.state.memory_search_available = lambda: (
         app.state.memory_available() and memory_store is not None and memory_store.supports_search
     )
+
+    async def codex_auto_approve_hooks_available() -> bool:
+        """Whether the current request may use the per-user Codex hook-review setting."""
+        if user_settings_store is None:
+            return False
+        if codex_auto_approve_hooks_enabled is None:
+            return True
+        try:
+            return bool(await codex_auto_approve_hooks_enabled())
+        except Exception:  # deployment gates fail closed
+            _logger.warning("codex_auto_approve_hooks gate failed; disabling it", exc_info=True)
+            return False
+
+    app.state.codex_auto_approve_hooks_available = codex_auto_approve_hooks_available
     app.state.scheduled_task_dispatch_enabled = automations_v2_enabled
     app.state.scheduled_task_session_triggers_enabled = session_triggers_enabled
     # Agent timers are scheduled tasks only the database scheduler fires. Creating them
@@ -5849,6 +5868,7 @@ def create_app(
                     )
                 ),
                 "session_title_instructions": user_settings_store is not None,
+                "codex_auto_approve_hooks": await codex_auto_approve_hooks_available(),
                 "admin_view": admin_view_supported,
                 "filesystem_attachments": {
                     "extensions": sorted(filesystem_attachment_policy.extensions),
@@ -6463,6 +6483,7 @@ def create_app(
                 auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                codex_auto_approve_hooks_available=codex_auto_approve_hooks_available,
             ),
             prefix="/v1",
             tags=["settings"],

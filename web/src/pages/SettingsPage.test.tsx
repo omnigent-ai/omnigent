@@ -76,6 +76,7 @@ const mocks = vi.hoisted(() => ({
   adminViewSupported: true as boolean | undefined,
   bootFallback: false,
   sessionTitleInstructions: false,
+  codexAutoApproveHooks: false as boolean | undefined,
   projectKanban: false,
   floatingComposer: false,
   workspaceSidebarV2: false,
@@ -131,6 +132,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
           enabled_connections: mocks.enabledConnections,
           archive_worktree_cleanup: mocks.archiveWorktreeCleanup,
           session_title_instructions: mocks.sessionTitleInstructions,
+          codex_auto_approve_hooks: mocks.codexAutoApproveHooks,
           proactive_agent_available: mocks.advisorAvailable,
           features: {
             project_kanban: mocks.projectKanban,
@@ -158,6 +160,9 @@ vi.mock("@/lib/databricksIntegration", () => ({
 }));
 vi.mock("@/components/SessionTitleInstructionsControl", () => ({
   SessionTitleInstructionsControl: () => <div data-testid="mock-session-title-instructions" />,
+}));
+vi.mock("@/components/CodexAutoApproveHooksControl", () => ({
+  CodexAutoApproveHooksControl: () => <div data-testid="mock-codex-auto-approve-hooks" />,
 }));
 vi.mock("@/shell/ImportSessionsPanel", () => ({
   ImportSessionsPanel: mocks.importSessionsPanel,
@@ -387,6 +392,7 @@ beforeEach(() => {
   mocks.adminViewSupported = true;
   mocks.bootFallback = false;
   mocks.sessionTitleInstructions = false;
+  mocks.codexAutoApproveHooks = false;
   mocks.projectKanban = false;
   mocks.chromeBrowser = false;
   mocks.githubReadBudget = false;
@@ -800,6 +806,18 @@ describe("SettingsPage", () => {
 
     expect(within(sessions).queryByTestId("mock-session-title-instructions") !== null).toBe(shown);
   });
+
+  it.each([undefined, false, true])(
+    "shows Codex hook review settings in Sessions only with explicit support (%s)",
+    async (supported) => {
+      mocks.codexAutoApproveHooks = supported;
+      renderPage("/settings/general");
+      const sessions = await screen.findByTestId("settings-group-sessions");
+      expect(within(sessions).queryByTestId("mock-codex-auto-approve-hooks") !== null).toBe(
+        supported === true,
+      );
+    },
+  );
 
   it("persists session auto-rename changes", async () => {
     renderPage("/settings/general");

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -17,6 +18,7 @@ from omnigent.harnesses.codex_native.permissions import (
     _request_hook_review,
     parse_codex_hook_review_prompt,
 )
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from tests._helpers.polling import poll_until_async
 from tests.harnesses.codex_native._hook_review_support import (
     HOOK_REVIEW_SCREEN,
@@ -700,3 +702,338 @@ async def test_after_an_unfinished_trust_write_later_cards_keep_the_warning(
     assert "about 1 new or changed hook." in second["message"]
     for card in (first, second):
         assert "may end up trusted whatever you choose" in card["message"]
+
+
+async def test_half_drawn_frame_does_not_end_the_card() -> None:
+    """A redraw caught midway still shows part of the menu, so its card stays up."""
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    posts: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        posts.append(request.url.path.rsplit("/", 1)[-1])
+        if posts[-1] == "events":
+            return httpx.Response(200)
+        terminal.screens = ["Hooks need review", "  2. Trust all and continue", HOOK_REVIEW_SCREEN]
+        await poll_until_async(lambda: len(terminal.screens) == 1)
+        return httpx.Response(200, json={"action": "accept"})
+
+    async with httpx.AsyncClient(
+        base_url="https://example.test", transport=httpx.MockTransport(respond)
+    ) as client:
+        await run_hook_review_mirror_until(
+            lambda: "events" in posts,
+            client=client,
+            session_id="conv_test",
+            terminal=terminal,  # type: ignore[arg-type]
+            poll_interval_s=0.01,
+        )
+    assert posts == ["native-permission-request", "events"]
+    assert terminal.sent == ["Down", "Enter"]
+
+
+class _HookSettingServer:
+    """
+    Answers the mirror's read of the owner's hook-review setting, and its cards.
+
+    :param setting: Builds the answer to each read of the setting.
+    :param verdict: The action every card gets.
+    """
+
+    def __init__(self, setting: Callable[[], httpx.Response], verdict: str = "accept") -> None:
+        self.setting = setting
+        self.verdict = verdict
+        self.reads: list[httpx.Request] = []
+        self.cards: list[dict[str, Any]] = []
+        self.released = 0
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            self.reads.append(request)
+            return self.setting()
+        if request.url.path.endswith("/events"):
+            self.released += 1
+            return httpx.Response(200)
+        self.cards.append(json.loads(request.content))
+        return httpx.Response(200, json={"action": self.verdict})
+
+    async def run_mirror_until(
+        self, done: Callable[[], object], terminal: HookReviewTerminal, **kwargs: Any
+    ) -> None:
+        """Run the mirror as a runner whose server offers the setting."""
+        async with httpx.AsyncClient(
+            base_url="https://example.test", transport=httpx.MockTransport(self.respond)
+        ) as client:
+            await run_hook_review_mirror_until(
+                done,
+                client=client,
+                session_id="conv_test",
+                terminal=terminal,
+                **{"poll_interval_s": 0.001, "auto_approve_hooks_available": True, **kwargs},
+            )
+
+
+def _opted_in() -> httpx.Response:
+    return httpx.Response(200, json={"enabled": True})
+
+
+class _FirstEnterTerminal(HookReviewTerminal):
+    """
+    Shows *screens* after the first Enter instead of closing the review.
+
+    :param send_error: Report that Enter failed, as tmux can after delivering it.
+    """
+
+    def __init__(self, *screens: str, send_error: bool = False) -> None:
+        super().__init__(HOOK_REVIEW_SCREEN)
+        self.after_enter = list(screens)
+        self.send_error = send_error
+
+    async def send(self, *, keys: str) -> dict[str, str]:
+        if keys != "Enter" or not self.after_enter:
+            return await super().send(keys=keys)
+        self.sent.append(keys)
+        self.screens, self.after_enter = self.after_enter, []
+        return {"error": "key may be lost"} if self.send_error else {"status": "sent"}
+
+
+@pytest.mark.parametrize("send_error", [False, True], ids=["enter-sent", "enter-unsure"])
+async def test_opted_in_reviews_are_trusted_without_a_card(send_error: bool) -> None:
+    """
+    Each review is answered, including a later one that looks the same.
+
+    The review closing is what counts, even when sending Enter reported an error.
+    """
+    server = _HookSettingServer(_opted_in)
+    terminal = _FirstEnterTerminal(
+        *["Codex is ready"] * 3, HOOK_REVIEW_SCREEN, send_error=send_error
+    )
+    # Well past the reads that confirm each one closed, a card would have been posted.
+    await server.run_mirror_until(lambda: terminal.reads >= 30, terminal)
+
+    assert terminal.sent == ["Down", "Enter", "Enter"]
+    assert (server.cards, server.released) == ([], 0)
+    assert len(server.reads) == 2
+    for read in server.reads:
+        assert read.url.path == "/v1/settings/codex-auto-approve-hooks"
+        assert read.headers[ORCHESTRATION_SOURCE_HEADER] == "conv_test"
+        assert read.extensions["timeout"]["read"] == 5.0
+
+
+def _unreachable() -> httpx.Response:
+    raise httpx.ConnectError("server unreachable")
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        pytest.param(lambda: httpx.Response(200, json={"enabled": False}), id="off"),
+        pytest.param(lambda: httpx.Response(404), id="older-server"),
+        pytest.param(lambda: httpx.Response(429), id="rate-limited"),
+        pytest.param(lambda: httpx.Response(500), id="server-error"),
+        pytest.param(_unreachable, id="unreachable"),
+        pytest.param(lambda: httpx.Response(200, content=b"{"), id="not-json"),
+        pytest.param(lambda: httpx.Response(200, json=[True]), id="not-an-object"),
+        pytest.param(lambda: httpx.Response(200, json={"enabled": "true"}), id="string"),
+        pytest.param(lambda: httpx.Response(200, json={"enabled": 1}), id="number"),
+        pytest.param(None, id="not-offered"),
+    ],
+)
+async def test_anything_but_a_clear_opt_in_posts_the_usual_card(
+    setting: Callable[[], httpx.Response] | None,
+) -> None:
+    server = _HookSettingServer(setting or _opted_in)
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    await server.run_mirror_until(
+        lambda: server.released, terminal, auto_approve_hooks_available=setting is not None
+    )
+    assert len(server.reads) == (setting is not None)
+    (card,) = server.cards
+    assert card["content_preview"].endswith("continue without trusting the hooks.")
+    assert terminal.sent == ["Down", "Enter"]
+
+
+@pytest.mark.parametrize(
+    ("make_terminal", "warns", "sent"),
+    [
+        pytest.param(
+            lambda: _FirstKeyRefusedTerminal(HOOK_REVIEW_SCREEN),
+            False,
+            ["Down", "Down", "Enter"],
+            id="key-refused",
+        ),
+        pytest.param(
+            lambda: _FirstEnterTerminal(HOOK_REVIEW_SCREEN),
+            True,
+            ["Down", "Enter", "Enter"],
+            id="enter-swallowed",
+        ),
+        pytest.param(
+            lambda: _FirstEnterTerminal(HOOK_REVIEW_SCREEN, send_error=True),
+            True,
+            ["Down", "Enter", "Enter"],
+            id="enter-unsure",
+        ),
+        pytest.param(
+            lambda: _FirstEnterTerminal(
+                "Hooks need review", "Hooks need review", HOOK_REVIEW_SCREEN
+            ),
+            True,
+            ["Down", "Enter", "Enter"],
+            id="half-drawn",
+        ),
+        pytest.param(
+            lambda: _FirstEnterTerminal("Codex is ready", "Codex is ready", HOOK_REVIEW_SCREEN),
+            True,
+            ["Down", "Enter", "Enter"],
+            id="review-returns",
+        ),
+    ],
+)
+async def test_unconfirmed_auto_approval_falls_back_to_one_card(
+    monkeypatch: pytest.MonkeyPatch,
+    make_terminal: Callable[[], HookReviewTerminal],
+    warns: bool,
+    sent: list[str],
+) -> None:
+    """
+    The review is tried once, then asked about.
+
+    Once Enter was sent the hooks may end up trusted, so the card must not promise
+    that declining prevents it.
+    """
+    monkeypatch.setattr(permissions, "_AUTO_APPROVE_CLEAR_TIMEOUT_S", 0.1)
+    server, terminal = _HookSettingServer(_opted_in), make_terminal()
+    await server.run_mirror_until(lambda: server.released, terminal)
+
+    assert len(server.reads) == 1
+    (card,) = server.cards
+    assert ("may end up trusted whatever you choose" in card["message"]) is warns
+    assert ("continues without trusting them" in card["message"]) is not warns
+    assert terminal.sent == sent
+
+
+@pytest.mark.parametrize(
+    ("answered", "opted_in", "sent"),
+    [
+        ("while-reading-setting", True, []),
+        ("while-reading-setting", False, []),
+        ("while-selecting", True, ["Down"]),
+        ("on-the-card", False, ["Down", "Down", "Enter"]),
+    ],
+)
+async def test_a_persons_answer_stops_auto_approval_for_the_session(
+    monkeypatch: pytest.MonkeyPatch, answered: str, opted_in: bool, sent: list[str]
+) -> None:
+    """
+    A later review gets a card, even if the owner's setting would now say yes.
+
+    Codex keeps no record of a decline, so trusting the next review automatically
+    could undo it. An answer in the terminal gets no card of its own.
+    """
+    monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
+
+    class Terminal(HookReviewTerminal):
+        async def send(self, *, keys: str) -> dict[str, str]:
+            result = await super().send(keys=keys)
+            if answered == "while-selecting" and len(self.sent) == 1:
+                self.screens = ["Codex is ready"]
+            return result
+
+    terminal = Terminal(HOOK_REVIEW_SCREEN)
+    retrusts: list[int | None] = []
+
+    def setting() -> httpx.Response:
+        if answered == "while-reading-setting":
+            terminal.screens = ["Codex is ready"]
+        return httpx.Response(200, json={"enabled": opted_in or len(server.reads) > 1})
+
+    async def retrust(hook_count: int | None) -> list[str]:
+        retrusts.append(hook_count)
+        return ["project:hook"]
+
+    server = _HookSettingServer(setting, verdict="decline")
+    cards_before = int(answered == "on-the-card")
+
+    async def later_review() -> None:
+        await poll_until_async(
+            lambda: terminal.screens == ["Codex is ready"] and server.released == cards_before
+        )
+        terminal.selected_option = 1
+        terminal.screens = [HOOK_REVIEW_SCREEN.replace("3 hooks", "4 hooks")]
+        terminal.pane_went_quiet()
+
+    reviewer = asyncio.create_task(later_review())
+    await server.run_mirror_until(
+        lambda: reviewer.done() and server.released > cards_before, terminal, retrust=retrust
+    )
+    await reviewer
+
+    # One more would be a stale card for the review that was already answered.
+    assert len(server.cards) == cards_before + 1
+    assert "4 new or changed hooks" in server.cards[-1]["message"]
+    assert (len(server.reads), retrusts) == (1, [3])
+    assert terminal.sent == [*sent, "Down", "Down", "Enter"]
+
+
+@pytest.mark.parametrize(
+    ("untrusted", "make_terminal", "reads", "sent"),
+    [
+        pytest.param(
+            [],
+            lambda: HookReviewTerminal(HOOK_REVIEW_SCREEN),
+            0,
+            ["Down", "Down", "Enter"],
+            id="settled",
+        ),
+        pytest.param(
+            ["project:hook"],
+            lambda: HookReviewTerminal(HOOK_REVIEW_SCREEN),
+            1,
+            ["Down", "Enter"],
+            id="hook-left",
+        ),
+        pytest.param(
+            [],
+            lambda: _FirstEnterTerminal(HOOK_REVIEW_SCREEN),
+            1,
+            ["Down", "Down", "Enter", "Up", "Enter"],
+            id="continue-swallowed",
+        ),
+    ],
+)
+async def test_setting_is_consulted_only_if_retrust_leaves_a_card_to_post(
+    untrusted: list[str],
+    make_terminal: Callable[[], HookReviewTerminal],
+    reads: int,
+    sent: list[str],
+) -> None:
+    async def retrust(_hook_count: int | None) -> list[str]:
+        return untrusted
+
+    server, terminal = _HookSettingServer(_opted_in), make_terminal()
+    await server.run_mirror_until(terminal.answered.is_set, terminal, retrust=retrust)
+
+    assert len(server.reads) == reads
+    assert server.cards == []
+    assert terminal.sent == sent
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [RuntimeError("tmux busy"), "Hooks need review", HOOK_REVIEW_SCREEN],
+    ids=["failed-read", "half-drawn", "still-up"],
+)
+async def test_review_is_closed_only_after_two_clear_reads_in_a_row(
+    interruption: str | Exception,
+) -> None:
+    """Ordinary output that mentions the menu's wording mid-line counts as clear."""
+    prompt = parse_codex_hook_review_prompt(HOOK_REVIEW_SCREEN)
+    assert prompt is not None
+    mentions_menu = "I chose trust all and continue for the new hook."
+    terminal = HookReviewTerminal("Codex is ready", interruption, mentions_menu, "Codex is ready")
+    assert await permissions._wait_for_review_cleared(
+        terminal,  # type: ignore[arg-type]
+        prompt,
+        poll_interval_s=0,
+    )
+    assert terminal.reads == 4
