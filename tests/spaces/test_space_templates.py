@@ -960,6 +960,40 @@ def test_listing_templates_repairs_one_whose_settings_name_someone_else(spaces: 
     assert named() == person(1)
 
 
+@pytest.mark.parametrize("failure", ["write fails", "lock busy"])
+def test_a_template_list_whose_owner_repair_fails_is_retried_not_short(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    import contextlib
+
+    from omnigent.stores.space_store import Busy
+    from tests.spaces.conftest import HookedFiles
+
+    app = publish_template(spaces)
+    named = _name_another_owner(spaces, app)
+    with monkeypatch.context() as broken:
+        if failure == "write fails":
+
+            def failing(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+                raise OSError(5, "Input/output error")
+
+            broken.setattr(SpaceService, "_save_settings", failing)
+        else:
+
+            @contextlib.contextmanager
+            def busy(self, name):  # type: ignore[no-untyped-def]
+                yield False
+
+            broken.setattr(HookedFiles, "exclusive", busy)
+        # A failed page to retry, not one that leaves the owner's template out.
+        with pytest.raises(Busy):
+            spaces.service(1).templates()
+    assert named() == person(3)
+    items = spaces.service(1).templates()["items"]
+    assert [item["template_id"] for item in items] == [app["template_id"]]
+    assert named() == person(1)
+
+
 def test_where_usernames_ignore_case_the_owner_under_another_case_repairs_and_uses_it(
     spaces: Fixture,
 ) -> None:

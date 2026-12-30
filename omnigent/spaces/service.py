@@ -97,6 +97,7 @@ from omnigent.stores.space_store import (
     MAX_OWNED_PAGE_SIZE,
     MAX_SPACE_NAME_CHARS,
     AccessWithheld,
+    Busy,
     PrefixedFiles,
     Space,
     SpaceFiles,
@@ -149,7 +150,9 @@ SHARE_MODES = ("space", "template")
 # Spaces one listing reads at once: enough to flatten a page, few enough for a store's limits.
 _LIST_CONCURRENCY = 8
 MAX_PINNED_SPACES = 50
-# Pins kept in all, with those withheld from the viewer for now, which don't count above.
+# Pins kept in all, with those withheld from the viewer for now, which don't count above. A
+# storage bound, not a limit a request meets: past it the oldest withheld pins make room, and no
+# pin is refused because of it.
 MAX_STORED_PINS = 2 * MAX_PINNED_SPACES
 # Other people's spaces the viewer opened, newest first: "Shared with you" where the store
 # can't list shares. Reopening one within the interval doesn't rewrite the list.
@@ -1202,27 +1205,29 @@ class SpaceService:
             "owner_registration": space.owner_registration,
         }
 
-    def _reconciled_settings(self, space: Space) -> dict:
+    def _reconciled_settings(self, space: Space, *, required: bool = False) -> dict:
         """The settings, first bringing their name in line with the metadata's (the one a
         rename writes first) when a rename stopped between the two, and, when the owner reads
-        them, the owner they name with the space's own. Best effort."""
+        them, the owner they name with the space's own. Best effort, unless *required*: then an
+        owner repair that is due but can't be made now (its lock is busy, or the write failed)
+        raises :class:`Busy`, retryable, rather than answer with settings naming someone else.
+        Under a fence admitted for another space the repair is never made, and none is raised."""
         # One read of the head serves the settings and both checks.
         stored = self._state(space).get("settings", "current")
         settings = self._settings_from(space, stored)
-        if stored is not None and (
-            stored.value.get("name") != space.name
-            # The space's owner comes from the store, never from its settings, which others who
-            # may publish can write. Only the owner's own read repairs it.
-            or (
-                stored.value.get("owner_id") != space.owner_id
-                and self._is_viewer(space.owner_id, space.owner_registration)
-            )
-        ):
+        # The space's owner comes from the store, never from its settings, which others who may
+        # publish can write. Only the owner's own read repairs it.
+        owner_due = (
+            stored is not None
+            and stored.value.get("owner_id") != space.owner_id
+            and self._is_viewer(space.owner_id, space.owner_registration)
+        )
+        if stored is not None and (stored.value.get("name") != space.name or owner_due):
             if fences_another_space(space.id):
                 # Read under a fence admitted for another space: the repair is a write to this
                 # one, its own owner's to make. Answer with the name the metadata holds.
                 return {**settings, "name": space.name}
-            repaired = False
+            repaired, held, failure = False, False, None
             try:
                 with self._files(space).exclusive("lifecycle") as held:
                     # Read again under the lock: a rename that finished since this request
@@ -1231,11 +1236,14 @@ class SpaceService:
                     if current is not None:
                         settings = self._save_settings(current, name=current.name)
                         repaired = True
-            except (StoreError, OSError):
+            except (StoreError, OSError) as error:
                 _log.warning("could not repair a space's settings", exc_info=True)
+                failure = error
             if repaired and self._on_repair is not None:
                 # Outside the file lock: the cache's own lock is never held across a store call.
                 self._on_repair(space.id)
+            if required and owner_due and not repaired and (failure is not None or not held):
+                raise Busy("A template's owner couldn't be corrected just now; retry") from failure
         return settings
 
     def _save_settings(self, space: Space, **changes: Any) -> dict:
@@ -2097,8 +2105,8 @@ class SpaceService:
         for space in spaces:
             # Reconciled: a template whose settings still name its previous owner (it moved, or
             # a publisher wrote them) is repaired here, as listing the spaces repairs it, not
-            # left out of its owner's list.
-            if self._reconciled_settings(space)["mode"] != "template":
+            # left out of its owner's list. A repair that fails fails the page, retryably.
+            if self._reconciled_settings(space, required=True)["mode"] != "template":
                 continue
             try:
                 found = self._template(self.store.template_id(space.id))
