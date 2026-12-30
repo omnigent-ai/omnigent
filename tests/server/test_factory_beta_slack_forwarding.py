@@ -601,6 +601,35 @@ async def test_a_slack_thread_has_at_most_one_open_ticket(manager: Any) -> None:
     alone = {**thread, "value": "https://slack.com/archives/C0FORWARD/p1700000000000150"}
     filed = await env.client.post(tickets, json={"title": "From a reply", "labels": [alone]})
     assert filed.is_success, filed.text
+    # Removing a ticket's thread label frees its thread.
+    dropped = await env.client.patch(
+        f"{tickets}/{filed.json()['id']}", json={"remove_labels": ["slack-thread"]}
+    )
+    assert dropped.status_code == 200, dropped.text
+    refiled = await env.client.post(tickets, json={"title": "Refiled", "labels": [alone]})
+    assert refiled.is_success, refiled.text
+
+
+async def test_a_thread_labelled_update_runs_a_fixed_number_of_statements(manager: Any) -> None:
+    """Checking and noting a ticket's Slack thread adds a bounded set of reads and one write."""
+    env = manager
+    tickets = f"/v1/projects/{env.project}/tickets"
+    plain = await env.client.post(tickets, json={"title": "Plain"})
+    assert plain.is_success, plain.text
+    thread = {
+        "key": "slack-thread",
+        "value": "https://slack.com/archives/C0FORWARD/p1700000000000100",
+    }
+    with recorded_statements(
+        env.db_uri, engines=[env.beta._engine], own_work_only=True
+    ) as statements:
+        written = await env.client.patch(
+            f"{tickets}/{plain.json()['id']}", json={"add_labels": [thread]}
+        )
+    assert written.status_code == 200, written.text
+    # Project and identity reads, the thread's claim, link and entry, the ticket's edit and
+    # Lead notice, then one entry write; each session opens with SQLite's two pragmas.
+    assert len(statements) == 54, statements
 
 
 async def test_a_failed_thread_note_after_the_commit_keeps_the_ticket(
