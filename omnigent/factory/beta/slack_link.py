@@ -246,7 +246,7 @@ def new_link_allowed(state: Any, project: Project) -> bool:
     except OmnigentError:
         return False
     except Exception:
-        _logger.warning("Couldn't read the project's Factory team", exc_info=True)
+        _logger.warning("Couldn't read project %s's Factory team", project.id, exc_info=True)
         return False
     return True
 

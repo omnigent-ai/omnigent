@@ -61,8 +61,15 @@ async def test_the_team_host_places_the_manager(db_uri: str, from_lead: bool) ->
         (uuid.uuid4().hex, "other-principal@example.test", TEAM),
         (TEAM_HOST, PRINCIPAL, None),
         (TEAM_HOST, "erin@example.test", TEAM),
+        (uuid.uuid4().hex, PRINCIPAL, TEAM),
     ],
-    ids=["non_team_host", "another_teams_host", "personal_project", "team_id_wrong_user"],
+    ids=[
+        "non_team_host",
+        "another_teams_host",
+        "personal_project",
+        "team_id_wrong_user",
+        "team_user_wrong_id",
+    ],
 )
 async def test_other_hosts_do_not_place_the_manager(
     db_uri: str, host_id: str, host_user: str, team: FactoryTeam | None
