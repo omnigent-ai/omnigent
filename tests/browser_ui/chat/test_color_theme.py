@@ -1,9 +1,9 @@
 """Browser contract: the Appearance color-palette picker skins the app and persists.
 
 Alongside the light/dark **mode** tiles, ``AppearanceSection``
-(``pages/SettingsPage.tsx``) renders a "Color theme" dropdown (a shadcn
-``Select``) — one option per palette (Omnigent, Dracula, GitHub, Catppuccin,
-Gruvbox, Solarized, Nord). Choosing one calls ``applyThemePalette``
+(``pages/SettingsPage.tsx``) renders a "Color theme" native ``<select>`` — one
+option per palette (Omnigent, Dracula, GitHub, Catppuccin, Gruvbox, Solarized,
+Nord). Choosing one calls ``applyThemePalette``
 (``lib/themePalette.ts``), which sets ``data-theme`` on ``<html>`` and persists the id to
 ``localStorage["omnigent:ui-theme-palette"]``. The default "Omnigent" palette
 carries no override, so choosing it removes the attribute and clears the key.
@@ -214,23 +214,27 @@ def _theme_radiogroup(page: Page) -> Locator:
 
 
 def _color_theme_select(page: Page) -> Locator:
-    """The color-theme dropdown trigger."""
+    """The color-theme native select."""
     return page.get_by_test_id("color-theme-select")
 
 
+def _selected_palette(page: Page) -> Locator:
+    """The color-theme select's chosen option. The select's own text holds every
+    option's name, so assertions on the choice read this option instead."""
+    return _color_theme_select(page).locator("option:checked")
+
+
 def _pick_palette(page: Page, name: str) -> None:
-    """Open the color-theme dropdown and choose the option with the given name."""
-    _color_theme_select(page).click()
-    page.get_by_role("option", name=name).click()
+    """Choose the color-theme option with the given name."""
+    _color_theme_select(page).select_option(label=name)
 
 
 def _preset_palette_names(page: Page) -> list[str]:
-    _color_theme_select(page).click()
-    options = page.locator('[data-testid^="palette-"]:not([data-testid="palette-custom"])')
-    expect(options.first).to_be_visible()
-    names = [name.strip() for name in options.all_inner_texts()]
-    page.keyboard.press("Escape")
-    return names
+    options = _color_theme_select(page).locator(
+        'option[data-testid^="palette-"]:not([data-testid="palette-custom"])'
+    )
+    expect(options.first).to_be_attached()
+    return [name.strip() for name in options.all_text_contents()]
 
 
 def _open_appearance(page: Page, base_url: str) -> None:
@@ -254,13 +258,13 @@ def test_color_palette_applies_persists_and_resets(
 
     # Fresh context → default "Omnigent": the trigger shows it, no override, and
     # nothing persisted.
-    expect(_color_theme_select(page)).to_contain_text("Omnigent")
+    expect(_selected_palette(page)).to_have_text("Omnigent")
     assert _data_theme(page) is None, "expected no data-theme override on a fresh load"
     assert _stored_palette(page) is None, "expected no persisted palette on a fresh load"
 
     # → GitHub: the data-theme attribute lands on <html> and the choice persists.
     _pick_palette(page, "GitHub")
-    expect(_color_theme_select(page)).to_contain_text("GitHub")
+    expect(_selected_palette(page)).to_have_text("GitHub")
     assert _data_theme(page) == "github", "data-theme=github not set after selecting GitHub"
     assert _stored_palette(page) == '"github"'
 
@@ -269,12 +273,12 @@ def test_color_palette_applies_persists_and_resets(
     page.reload()
     expect(_color_theme_select(page)).to_be_visible(timeout=30_000)
     assert _data_theme(page) == "github", "saved palette not re-applied after reload"
-    expect(_color_theme_select(page)).to_contain_text("GitHub")
+    expect(_selected_palette(page)).to_have_text("GitHub")
 
     # → back to Omnigent (the default): the override is removed and the stored
     # key cleared, since the default reverts to the base brand tokens.
     _pick_palette(page, "Omnigent")
-    expect(_color_theme_select(page)).to_contain_text("Omnigent")
+    expect(_selected_palette(page)).to_have_text("Omnigent")
     assert _data_theme(page) is None, "<html> kept data-theme after returning to Omnigent"
     assert _stored_palette(page) is None, "the palette key was not cleared for the default"
 
@@ -358,7 +362,7 @@ def test_solarized_dark_uses_canonical_canvas(
     }
 
     page.reload()
-    expect(_color_theme_select(page)).to_contain_text("Solarized")
+    expect(_selected_palette(page)).to_have_text("Solarized")
     assert _data_theme(page) == "solarized"
     assert _html_has_dark(page)
 
@@ -377,7 +381,7 @@ def test_guided_custom_theme_applies_to_both_modes_and_persists(
     expect(accent).to_have_value("#0969DA")
     accent.fill("#2563eb")
 
-    expect(_color_theme_select(page)).to_contain_text("Custom")
+    expect(_selected_palette(page)).to_have_text("Custom")
     assert _data_theme(page) == "custom"
     assert _stored_palette(page) == '"custom"'
     stored = _stored_custom_theme(page)
@@ -411,7 +415,7 @@ def test_guided_custom_theme_applies_to_both_modes_and_persists(
     assert _data_theme(page) == "custom", "custom palette was lost when switching modes"
 
     page.reload()
-    expect(_color_theme_select(page)).to_contain_text("Custom")
+    expect(_selected_palette(page)).to_have_text("Custom")
     expect(page.get_by_test_id("custom-theme-accent-trigger")).to_contain_text("#58A6FF")
     assert _data_theme(page) == "custom"
 
@@ -448,7 +452,7 @@ def test_contrast_round_trip_restores_preset_tokens(
             _set_contrast(page, 53)
             _set_contrast(page, 50)
 
-            expect(_color_theme_select(page)).to_contain_text("Custom")
+            expect(_selected_palette(page)).to_have_text("Custom")
             assert _computed_theme_tokens(page) == before, f"{mode} {palette} did not round-trip"
 
 
@@ -466,7 +470,7 @@ def test_text_selection_stands_out_in_every_palette(
             for custom in [False, True]:
                 if custom:
                     _set_contrast(page, 100)
-                    expect(_color_theme_select(page)).to_contain_text("Custom")
+                    expect(_selected_palette(page)).to_have_text("Custom")
                 for result in _text_selection_contrast(page):
                     context = f"{mode} {palette} custom={custom} {result['surface']}: {result}"
                     assert result["textContrast"] >= 4.5, context
@@ -499,7 +503,7 @@ def test_custom_theme_colors_can_be_randomized(
         expect(page.get_by_test_id(f"{test_id}-input")).to_have_value("#3AD2D2")
         page.keyboard.press("Escape")
 
-    expect(_color_theme_select(page)).to_contain_text("Custom")
+    expect(_selected_palette(page)).to_have_text("Custom")
     assert _data_theme(page) == "custom"
     assert _stored_palette(page) == '"custom"'
     stored = _stored_custom_theme(page)

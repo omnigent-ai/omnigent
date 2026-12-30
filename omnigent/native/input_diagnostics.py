@@ -44,6 +44,9 @@ _DETAIL_LABELS = frozenset(
         "harness",
         "cause_class",
         "reason_code",
+        "trigger",
+        "missing_confirmation",
+        "state_at_submit",
     }
 )
 _DETAIL_ID_PATTERN = re.compile(r"[A-Za-z0-9_.:-]{1,256}")
@@ -83,9 +86,9 @@ def _diagnostic_attributes(source: Mapping[str, object]) -> dict[str, object]:
             value = source[key]
             if value is None or (isinstance(value, str) and pattern.fullmatch(value)):
                 attrs[key] = value
-    for key in ("pending_age_ms", "rpc_error_code"):
+    for key in ("pending_age_ms", "rpc_error_code", "predecessor_gap_ms", "queued_behind"):
         value = source.get(key)
-        minimum = 0 if key == "pending_age_ms" else -(2**31)
+        minimum = -(2**31) if key == "rpc_error_code" else 0
         if isinstance(value, int) and not isinstance(value, bool) and minimum <= value < 10**15:
             attrs[key] = value
     return attrs

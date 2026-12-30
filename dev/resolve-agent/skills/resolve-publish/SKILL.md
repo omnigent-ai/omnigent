@@ -259,10 +259,11 @@ Once the set is genuinely green:
    reported reason — the exact failing command and its error output, or that
    the checked helper was not supplied — never a generic claim that this
    environment cannot upload. For internal/API-only results with no visible
-   user interaction, put the written before/after evidence in **Demo**. If
-   recording was blocked, explain why and include the available evidence. When
-   the bug is a Linear ticket and a Linear key is available, also attach both
-   recordings to the ticket (GraphQL `fileUpload` + `attachmentCreate`).
+   user interaction (as Step 2B.5 judges it), put the written before/after
+   evidence in **Demo**. If recording was blocked, explain why and include the
+   available evidence. When the bug is a Linear ticket and a Linear key is
+   available, also attach both recordings to the ticket (GraphQL `fileUpload` +
+   `attachmentCreate`).
 
    If the target checkout has `.github/scripts/pr-template/hygiene.py`, run it
    on the committed diff and finished body before publication:

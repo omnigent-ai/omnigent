@@ -922,15 +922,41 @@ def _reminder_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
     }
 
 
-def _watch_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
-    """Validate a ``sys_watch_set`` call and ask for one-time approval of its command."""
+# Watches a session may run before another one needs a person's approval again.
+MAX_UNREVIEWED_WATCHES = 5
+
+
+def _watch_review(
+    args: dict[str, object],
+    *,
+    ask: bool,
+    active_watches: int | None = None,
+    require_count: bool = False,
+) -> PolicyResponse:
+    """Validate a ``sys_watch_set`` call and ask for one-time approval of its command.
+
+    With *ask* false a valid watch is allowed, until the session already runs
+    :data:`MAX_UNREVIEWED_WATCHES` of them by its runner's count. With
+    *require_count* a missing count asks too; otherwise the runner's hard limit applies.
+    """
     from omnigent.tools.builtins.watch import validate_watch_set_args
 
     validated = validate_watch_set_args(args)
     if isinstance(validated, str):
         return {"result": "DENY", "reason": f"Cannot set a session watcher. {validated}"}
-    if not ask:
+    over_cap = (
+        require_count if active_watches is None else active_watches >= MAX_UNREVIEWED_WATCHES
+    )
+    if not ask and not over_cap:
         return _ALLOW
+    if not over_cap:
+        cap_line = ""
+    elif active_watches is None:
+        cap_line = "The runner did not report how many watchers this session runs.\n"
+    else:
+        cap_line = (
+            f"This session already runs {active_watches} watchers, so another needs approval.\n"
+        )
     quoted_cmd = "\n".join(f"> {line}" for line in validated.command.splitlines())
     note_line = f"Note: {_clip(validated.note)}\n" if validated.note else ""
     return {
@@ -939,6 +965,7 @@ def _watch_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
             f"Agent wants to attach a background watcher to this session "
             f"(mode={validated.mode}, interval={validated.interval_seconds:g}s, "
             f"ttl={validated.ttl_seconds:g}s, repeat={validated.repeat}).\n"
+            f"{cap_line}"
             f"{note_line}"
             "The runner will execute this command on the unsandboxed host (including an "
             "immediate baseline run when mode='on_change' and no baseline is given) "
@@ -981,9 +1008,10 @@ def check_scheduled_task_change(
         in a mode no person picked, ALLOW otherwise.
     """
     if (config or {}).get("require_sdk_preapproval") == "true":
+        # The bound runner reports the count with the mode; a call without it came another way.
         relaxed = bool((event.get("context") or {}).get("claude_sdk_preapproved"))
         return _scheduled_task_change_verdict(
-            event, ask=not relaxed, allow_routine_changes=relaxed
+            event, ask=not relaxed, allow_routine_changes=relaxed, require_watch_count=True
         )
     return _scheduled_task_change_verdict(
         event,
@@ -1091,6 +1119,7 @@ def _scheduled_task_change_verdict(
     *,
     ask: bool,
     ask_reminders: bool = True,
+    require_watch_count: bool = False,
     allow_routine_changes: bool = False,
 ) -> PolicyResponse:
     """The verdict on a scheduled-task change or reminder.
@@ -1100,6 +1129,7 @@ def _scheduled_task_change_verdict(
         runs could skip approval in a mode no person picked (``False``).
     :param allow_routine_changes: Allow routine edits with a known or guarded target.
     :param ask_reminders: ``False`` allows a valid reminder even when *ask* is ``True``.
+    :param require_watch_count: Ask for a watch whose runner reported no running count.
     :returns: DENY for a malformed change, ASK or ALLOW for a valid one, ALLOW otherwise.
     """
     if event.get("type") != "tool_call":
@@ -1116,7 +1146,12 @@ def _scheduled_task_change_verdict(
     if tool == "sys_reminder_set":
         return _reminder_review(args, ask=ask and ask_reminders)
     if tool == "sys_watch_set":
-        return _watch_review(args, ask=ask)
+        return _watch_review(
+            args,
+            ask=ask,
+            active_watches=_reported_watch_count(event),
+            require_count=require_watch_count,
+        )
     action = "create" if tool == "sys_scheduled_task_create" else "update"
     # Older runners expose optional review fields. The runner requires complete
     # review values unless the write will check the effective settings itself.
@@ -1164,6 +1199,54 @@ def _scheduled_task_change_verdict(
         "result": "ASK",
         "reason": review,
     }
+
+
+def _reported_watch_count(event: PolicyEvent) -> int | None:
+    """How many watchers the session's runner reported it already runs, if it did."""
+    reported = (event.get("context") or {}).get("active_watch_count")
+    return reported if isinstance(reported, int) else None
+
+
+def watcher_approval_skip(
+    fallback: Callable[[PolicyEvent], PolicyResponse],
+    wakeups_skip: Callable[[], bool],
+    task_review: Callable[[], str] | None = None,
+) -> Callable[[PolicyEvent], PolicyResponse]:
+    """Let a call *fallback* would ask about run under a worker's chain checks.
+
+    A watch or reminder runs once *wakeups_skip* says so. A watch still asks once the
+    session runs :data:`MAX_UNREVIEWED_WATCHES` by its runner's count. A scheduled-task
+    create or update gets the review *task_review* names, as
+    :func:`check_scheduled_task_change` applies it. Each check is called only for its
+    calls, so other calls read nothing.
+
+    :param fallback: The ordinary consent rule for the session.
+    :param wakeups_skip: Zero-argument check that the session's chain qualifies.
+    :param task_review: Zero-argument check naming the review of the session's task
+        changes: ``"ask"``, ``"check"`` or ``"check_updates"``. ``None`` keeps *fallback*.
+    :returns: A policy callable for :class:`FunctionPolicy`.
+    """
+
+    def review(event: PolicyEvent) -> PolicyResponse:
+        verdict = fallback(event)
+        target = event.get("target")
+        if verdict.get("result") != "ASK" or event.get("type") != "tool_call":
+            return verdict
+        if target in ("sys_scheduled_task_create", "sys_scheduled_task_update"):
+            chosen = task_review() if task_review is not None else "ask"
+            if chosen == "check_updates":
+                return check_scheduled_task_change(event, {"allow_routine_changes": "true"})
+            return check_scheduled_task_change(event) if chosen == "check" else verdict
+        if target not in ("sys_watch_set", "sys_reminder_set") or not wakeups_skip():
+            return verdict
+        data = event.get("data")
+        args = data.get("arguments") if isinstance(data, dict) else None
+        args = args if isinstance(args, dict) else {}
+        if target == "sys_reminder_set":
+            return _reminder_review(args, ask=False)
+        return _watch_review(args, ask=False, active_watches=_reported_watch_count(event))
+
+    return review
 
 
 def role_automation_review(
