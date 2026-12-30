@@ -472,31 +472,6 @@ def role_session_event(
     )
 
 
-def _log_factory_cost(
-    conversation: Conversation, delta_usd: float, tokens: TurnTokens | None
-) -> None:
-    """Log a ``factory_cost`` debug event for a priced Factory turn: ids, model and counts."""
-    if not math.isfinite(delta_usd):
-        return
-    _logger.info(
-        "factory turn priced",
-        # The sink drops None attributes, such as counts a cost-only native report lacks.
-        extra=debug_event(
-            "factory_cost",
-            session_id=conversation.id,
-            project_id=conversation.project_id,
-            root_session_id=conversation.root_conversation_id,
-            identity_id=identity_key((conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)),
-            cost_usd=delta_usd,
-            model=tokens.model if tokens is not None and tokens.model else None,
-            input_tokens=tokens.input_tokens if tokens is not None else None,
-            output_tokens=tokens.output_tokens if tokens is not None else None,
-            cache_read_input_tokens=tokens.cache_read_input_tokens if tokens else None,
-            cache_creation_input_tokens=tokens.cache_creation_input_tokens if tokens else None,
-        ),
-    )
-
-
 class FactoryRuntime:
     """Factory's gates and stores for one server.
 
@@ -1299,18 +1274,13 @@ class FactoryRuntime:
         return remove
 
     def cost_delta(
-        self,
-        conversation: Conversation,
-        owner_id: str | None,
-        delta_usd: float,
-        tokens: TurnTokens | None = None,
+        self, conversation: Conversation, owner_id: str | None, delta_usd: float
     ) -> None:
         """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
         sender = self._session_event_sender
         if (
             sender is not None or self._has_eligible_hooks(self._cost_callbacks)
         ) and self.session_active(conversation, owner_id):
-            _log_factory_cost(conversation, delta_usd, tokens)
             if sender is not None and sender.remote_ready(conversation.project_id):
                 if not math.isfinite(delta_usd):
                     return
@@ -1387,6 +1357,30 @@ class FactoryRuntime:
             owner.user_id if owner else None, owner.generation if owner else None
         ):
             self.turn_end(conversation, owner.user_id if owner else None, status)
+
+    def token_usage(self, conversation: Conversation, tokens: TurnTokens) -> None:
+        """:class:`~omnigent.server.session_hooks.SessionHooks`: log a Factory turn's tokens."""
+        # The cached project gate: at most one project read per BETA_GATE_TTL_SECONDS.
+        scope_id = parse_id(conversation.project_id) if conversation.project_id else None
+        if scope_id is None or not self.may_be_enabled() or not self.beta_open(scope_id):
+            return
+        _logger.info(
+            "factory turn token usage",
+            extra=debug_event(
+                "factory_token_usage",
+                session_id=conversation.id,
+                project_id=conversation.project_id,
+                root_session_id=conversation.root_conversation_id,
+                identity_id=identity_key(
+                    (conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
+                ),
+                model=tokens.model,
+                input_tokens=tokens.input_tokens,
+                output_tokens=tokens.output_tokens,
+                cache_read_input_tokens=tokens.cache_read_input_tokens,
+                cache_creation_input_tokens=tokens.cache_creation_input_tokens,
+            ),
+        )
 
     def turn_end(self, conversation: Conversation, owner_id: str | None, status: str) -> None:
         """Check the project gate under the event owner's authority on the hook worker."""

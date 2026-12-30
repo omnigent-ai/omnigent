@@ -180,9 +180,7 @@ def test_invalid_computed_cost_never_reaches_daily_rollup(
     # The daily rollup only skips deltas <= 0, so NaN would pass it; the relay must not send one.
     recorded: list[float] = []
     monkeypatch.setattr(
-        orchestration,
-        "_record_daily_cost",
-        lambda conv, delta, store, tokens=None: recorded.append(delta),
+        orchestration, "_record_daily_cost", lambda conv, delta, store: recorded.append(delta)
     )
     monkeypatch.setattr(
         context_window,

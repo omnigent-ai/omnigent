@@ -1,4 +1,4 @@
-"""Hand a session's cost deltas and turn ends to registered feature hooks, off the request path.
+"""Hand a session's cost deltas, token usage and turn ends to feature hooks, off the request path.
 
 A feature that reacts to these events registers :class:`SessionHooks`. Until one
 does, the ``notify_*`` call sites return at once and nothing else runs. Once one
@@ -40,7 +40,7 @@ DROP_LOG_INTERVAL_SECONDS = 60.0
 
 @dataclass(frozen=True)
 class TurnTokens:
-    """The tokens a priced turn used, as its pricing counted them."""
+    """The tokens a turn's usage report added to the session."""
 
     model: str | None
     input_tokens: int
@@ -53,13 +53,13 @@ class SessionHooks(Protocol):
     """A feature's reactions to session events. Called on the worker thread, one at a time."""
 
     def cost_delta(
-        self,
-        conversation: Conversation,
-        owner_id: str | None,
-        delta_usd: float,
-        tokens: TurnTokens | None = None,
+        self, conversation: Conversation, owner_id: str | None, delta_usd: float
     ) -> None:
         """A priced turn added *delta_usd* to the session's cost; *owner_id* pays for it."""
+        ...
+
+    def token_usage(self, conversation: Conversation, tokens: TurnTokens) -> None:
+        """A turn's stored usage report added *tokens*, at least one count positive."""
         ...
 
     def turn_end(self, conversation: Conversation, owner_id: str | None, status: str) -> None:
@@ -133,15 +133,22 @@ def register_session_hooks(hooks: SessionHooks) -> Callable[[], None]:
     return unregister
 
 
-def notify_cost_delta(
-    conversation: Conversation,
-    owner_id: str | None,
-    delta_usd: float,
-    tokens: TurnTokens | None = None,
-) -> None:
+def notify_cost_delta(conversation: Conversation, owner_id: str | None, delta_usd: float) -> None:
     """Queue a session's cost delta for the hooks; a no-op when none are registered."""
     if _hooks:
-        _submit(lambda hooks: hooks.cost_delta(conversation, owner_id, delta_usd, tokens))
+        _submit(lambda hooks: hooks.cost_delta(conversation, owner_id, delta_usd))
+
+
+def notify_token_usage(conversation: Conversation, tokens: TurnTokens) -> None:
+    """Queue a stored report's token growth for the hooks; a no-op without hooks or tokens."""
+    counts = (
+        tokens.input_tokens,
+        tokens.output_tokens,
+        tokens.cache_read_input_tokens,
+        tokens.cache_creation_input_tokens,
+    )
+    if _hooks and any(count > 0 for count in counts):
+        _submit(lambda hooks: hooks.token_usage(conversation, tokens))
 
 
 def notify_turn_end(conversation: Conversation, owner_id: str | None, status: str) -> None:

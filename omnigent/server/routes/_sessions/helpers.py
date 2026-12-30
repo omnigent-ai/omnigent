@@ -461,7 +461,6 @@ if TYPE_CHECKING:
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.server.host_session_recovery import HostSessionRecoverer
     from omnigent.server.runner_session_init import RunnerSessionInitializer
-    from omnigent.server.session_hooks import TurnTokens
     from omnigent.session_recovery import SessionRecovery
 
 
@@ -2778,7 +2777,6 @@ def _record_daily_cost(
     conv: Conversation | None,
     delta_usd: float,
     conversation_store: ConversationStore,
-    tokens: TurnTokens | None = None,
 ) -> None:
     """
     Add a turn's LLM cost to the session owner's daily rollup.
@@ -2797,7 +2795,6 @@ def _record_daily_cost(
     :param delta_usd: The turn's cost in USD; ``<= 0`` is a no-op.
     :param conversation_store: Store for the owner lookup and the
         daily-cost UPSERT.
-    :param tokens: The tokens the turn was priced from, for the cost hooks.
     """
     if conv is None or delta_usd <= 0:
         return
@@ -2805,7 +2802,7 @@ def _record_daily_cost(
     from omnigent.server.session_hooks import notify_cost_delta
 
     # Also for sessions without an owner grant, such as a single-user server's.
-    notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd, tokens)
+    notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd)
     if owner is None:
         return
     from omnigent.db.account_authority import target_account_scope
@@ -2834,7 +2831,6 @@ def _set_usage_and_record_daily_cost(
     usage: dict[str, Any],
     delta_usd: float,
     conversation_store: ConversationStore,
-    tokens: TurnTokens | None = None,
 ) -> None:
     """
     Persist a session's usage and add its cost growth to the owner's daily rollup.
@@ -2852,7 +2848,6 @@ def _set_usage_and_record_daily_cost(
     :param delta_usd: The report's cost growth in USD; ``<= 0`` records no
         daily cost (the usage is still written).
     :param conversation_store: Store for the owner lookup and the write.
-    :param tokens: This report's token growth, for the cost hooks.
     """
     priced = conv is not None and delta_usd > 0
     owner = _daily_cost_owner(conv, conversation_store) if priced else None
@@ -2875,7 +2870,7 @@ def _set_usage_and_record_daily_cost(
         # Only after the write: a report that rolled back is sent again from the same baseline,
         # so notifying it too would count its growth twice. Also for sessions without an owner
         # grant, such as a single-user server's.
-        notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd, tokens)
+        notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd)
 
 
 HIDE_COST_ENV_VAR = "OMNIGENT_HIDE_COST"
