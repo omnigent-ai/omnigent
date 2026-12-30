@@ -685,11 +685,29 @@ async def test_slack_reply_instructions_in_forward_and_slot(
 
         env.factory.slack_reply_instructions = reply_instructions
     if team and not instructions:
+        from omnigent.factory.beta.store import day_of
+
+        def actions() -> list[str]:
+            today = day_of(time.time())
+            events = env.beta.read_events(
+                env.project, slack_link.AUDIT_STREAM, first_day=today, last_day=today
+            )
+            return [event.payload["action"] for event in events.items]
+
+        # A watcher session without its label yet takes it on its first forward.
+        env.conversations.delete_label(env.source, TARGET_LABEL)
         source = env.conversations.get_conversation(env.source)
+        before = actions()
         with pytest.raises(OmnigentError, match="only as @omni") as refused:
             session_messaging.forwarding_context(env.factory, env.tasks, source, env.router)
-        assert refused.value.message == TEAM_REPLIES_NEED_BOT
+        assert (refused.value.code, refused.value.message) == (
+            ErrorCode.FORBIDDEN,
+            TEAM_REPLIES_NEED_BOT,
+        )
         assert reads == once
+        # The refusal is recorded, and the watcher's session never took its label.
+        assert actions()[len(before) :] == ["forwarding_refused"]
+        assert TARGET_LABEL not in env.conversations.get_conversation(env.source).labels
         call = BetaToolCall(
             env.factory,
             lead,

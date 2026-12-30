@@ -150,7 +150,8 @@ def forwarding_destination(
     from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
     from omnigent.server.session_orchestration import require_owned_session
 
-    canonical = manager_configuration(project.id, binding_id, binding["channel_id"])
+    channel_id = binding["channel_id"]
+    canonical = manager_configuration(project.id, binding_id, channel_id)
     watcher = WatcherTarget(project.id, binding_id, "slack_binding")
     if not watcher_owned(SLACK, binding, task) or not watcher_matches(
         task, watcher, canonical=canonical
@@ -176,17 +177,28 @@ def forwarding_destination(
         refuse()
     identity = project_router(factory, project)
     router = factory.live_identity_session(project, identity) if identity is not None else None
-    if router is None or not input_available:
-        record(
-            factory.beta,
-            project.id,
-            "forwarding_refused",
-            code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
-        )
-        raise OmnigentError(
-            "The project router cannot take input now; retry on a later poll",
-            code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
-        )
+    try:
+        if router is None or not input_available:
+            raise OmnigentError(
+                "The project router cannot take input now; retry on a later poll",
+                code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
+            )
+        try:
+            team = factory_team(factory, project)
+        except Exception:
+            # The watcher retries a refusal on later polls, but drops an unconfirmed send.
+            _logger.exception("Couldn't read project %s's team for a Slack forward", project.id)
+            raise OmnigentError(
+                TEAM_UNREADABLE, code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE
+            ) from None
+        reply = reply_settings(SLACK, binding, team=team)
+        # Quick answers skip the slot, so a team project without @omni refuses the forward.
+        instructions: str | None = REPLIES_OFF
+        if reply.allow_lead_reply:
+            instructions = bot_reply_instructions(factory, team, router, channel_id, reply)
+    except OmnigentError as refusal:
+        record(factory.beta, project.id, "forwarding_refused", code=refusal.code)
+        raise
     if marked is None:
         # The claimed binding above created this task, so its session may take the label.
         conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: f"{project_id}:{binding_id}"})
@@ -199,20 +211,8 @@ def forwarding_destination(
             manager_task_id=task.id,
         )
     # Only validated ids from the binding belong outside the untrusted fence.
-    context = link_context(project.id, binding_id, binding["channel_id"])
-    try:
-        team = factory_team(factory, project)
-    except Exception:
-        # The watcher retries a refusal on later polls, but drops an unconfirmed send.
-        _logger.exception("Couldn't read project %s's team for a Slack forward", project.id)
-        raise OmnigentError(TEAM_UNREADABLE, code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE) from None
-    reply = reply_settings(SLACK, binding, team=team)
-    if not reply.allow_lead_reply:
-        context += "\n" + REPLIES_OFF
-    # Quick answers skip the slot, so a team project without @omni refuses the forward.
-    elif instructions := bot_reply_instructions(
-        factory, team, router, binding["channel_id"], reply
-    ):
+    context = link_context(project.id, binding_id, channel_id)
+    if instructions:
         context += "\n" + instructions
     delivery = ConnectionDelivery(
         SLACK.source, str(binding.get("team_id") or ""), binding_id, project.id, uuid.uuid4().hex
