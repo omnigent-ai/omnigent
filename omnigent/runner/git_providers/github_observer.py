@@ -626,6 +626,8 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
     )
     ops: list[ShellPrOp] = []
     for (tokens, field, projection), was_captured in zip(commands, captured, strict=True):
+        if was_captured and not _tracks_pr(tokens):
+            continue
         parse_result = None
         if field:
             expected_count = (

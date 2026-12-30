@@ -465,7 +465,8 @@ def _shell_segments(command: str) -> list[ShellSegment]:
 def _substitution_bodies(command: str) -> list[str]:
     """Return the commands in *command*'s top-level ``$(...)`` and backtick substitutions.
 
-    Single-quoted text and here-document bodies are data. A command with an unquoted
+    Substitutions inside single quotes or here-document bodies are not returned,
+    so those inside an unquoted here-document are missed. A command with an unquoted
     ``||``, or a substitution or here-document too complex to bound, has none.
     """
     bodies: list[str] = []
@@ -489,7 +490,7 @@ def _substitution_bodies(command: str) -> list[str]:
             if end is None:
                 return []
             if body is not None:
-                bodies.append(body.replace("\\`", "`") if char == "`" else body)
+                bodies.append(re.sub(r"\\([\\$`])", r"\1", body) if char == "`" else body)
             index = end
         elif char == '"':
             quote = None if quote == '"' else '"'

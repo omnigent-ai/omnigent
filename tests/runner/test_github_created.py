@@ -303,6 +303,15 @@ def _observe_without_metadata(monkeypatch: pytest.MonkeyPatch, command: str, std
     return {entry.url: entry.relationship for entry in SessionPrRegistry("conv_captured").list()}
 
 
+def test_a_captured_read_keeps_the_outer_commands_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gh: list[list[str]]
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    command = 'PR=$(gh pr view --json url -q .url); gh pr edit "$PR" --add-label x'
+    assert _observe_without_metadata(monkeypatch, command, f"{NEW}\n") == {NEW: "worked_on"}
+    assert _pr_lookups(gh) == []
+
+
 @pytest.mark.parametrize(
     "command,stdout",
     [
