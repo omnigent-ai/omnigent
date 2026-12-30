@@ -2555,10 +2555,15 @@ describe("chatStore — stop", () => {
       onTestFinished(() => shown.mockRestore());
       runningTurn();
       answerInterrupts(() => mockResponse({}, { ok: false, status: 500 }));
+      const first = vi.fn();
+      const again = vi.fn();
 
-      useChatStore.getState().stop();
+      useChatStore.getState().stop({ onNotStopped: first });
+      useChatStore.getState().stop({ onNotStopped: again });
 
       await vi.waitFor(() => expect(useChatStore.getState().stopRequested).toBe(false));
+      expect(first).toHaveBeenCalledTimes(1);
+      expect(again).toHaveBeenCalledTimes(1);
       expect(useChatStore.getState()).toMatchObject({
         status: "streaming",
         sessionStatus: "running",
@@ -2601,14 +2606,16 @@ describe("chatStore — stop", () => {
           }),
       );
 
-      useChatStore.getState().stop();
+      const notStopped = vi.fn();
+      useChatStore.getState().stop({ onNotStopped: notStopped });
       await vi.waitFor(() => expect(seen.posts).toBe(1));
-      useChatStore.getState().stop();
+      useChatStore.getState().stop({ onNotStopped: notStopped });
       await tick();
 
       expect(seen.posts).toBe(1);
       accept();
       await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
+      expect(notStopped).not.toHaveBeenCalled();
     });
 
     it("resends a rate-limited stop on its own and stops once it lands", async () => {
@@ -2842,8 +2849,9 @@ describe("chatStore — stop", () => {
         sessionStatus: "running",
       });
       const seen = refuseInterrupts();
+      const notStopped = vi.fn();
 
-      useChatStore.getState().stop();
+      useChatStore.getState().stop({ onNotStopped: notStopped });
       await vi.waitFor(() => expect(seen.interrupts).toBe(1));
       handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "waiting" });
       expect(useChatStore.getState().stopRequested).toBe(true);
@@ -2853,6 +2861,7 @@ describe("chatStore — stop", () => {
 
       expect(seen.interrupts).toBe(1);
       expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(notStopped).toHaveBeenCalledTimes(1);
       expect(noticed).toHaveBeenCalledWith(
         "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.",
       );

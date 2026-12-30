@@ -1,9 +1,10 @@
+// Guards which keys cancel a sent prompt and which prompts Ctrl+C may put back in the composer.
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AnyBlock, UserMessageBlock } from "@/lib/blocks";
 import * as identity from "@/lib/identity";
 
-import { hasSelectedText, isCancelSentPromptKey, unansweredPromptText } from "./cancelSentPrompt";
+import { isCancelSentPromptKey, unansweredPromptText } from "./cancelSentPrompt";
 
 const CTX = { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "", itemId: null };
 
@@ -41,13 +42,6 @@ describe("isCancelSentPromptKey", () => {
     { key: "j", code: "KeyC" },
   ])("ignores %j", (change) => {
     expect(isCancelSentPromptKey({ ...KEY, ...change })).toBe(false);
-  });
-});
-
-describe("hasSelectedText", () => {
-  it("is true only for a non-empty selection", () => {
-    expect(hasSelectedText({ selectionStart: 2, selectionEnd: 2 })).toBe(false);
-    expect(hasSelectedText({ selectionStart: 0, selectionEnd: 3 })).toBe(true);
   });
 });
 
@@ -89,8 +83,25 @@ describe("unansweredPromptText", () => {
       unansweredPromptText([prompt("unsaved", { ctx: { ...CTX, itemId: null } })], []),
     ).toBeNull();
     expect(unansweredPromptText([prompt("every hour", { origin: "loop" })], [])).toBeNull();
+    const fromSession = "[Message from session 9b8b26c8edfd40d781c0d13a04fa5c0b]\nrun the tests";
+    expect(unansweredPromptText([prompt(fromSession)], [])).toBeNull();
+    expect(
+      unansweredPromptText(
+        [prompt(fromSession, { ctx: { ...CTX, itemId: "i", createdBy: "user-a" } })],
+        [],
+      ),
+    ).toBeNull();
     expect(unansweredPromptText([prompt("[System: session resumed]")], [])).toBeNull();
     expect(unansweredPromptText([prompt("   ")], [])).toBeNull();
     expect(unansweredPromptText([], [])).toBeNull();
   });
+
+  it.each(["input_image", "input_file"] as const)(
+    "returns null for a prompt with an %s attachment, which only its text could restore",
+    (type) => {
+      const attached = prompt("look at this");
+      attached.content.push({ type, file_id: "file_1" });
+      expect(unansweredPromptText([attached], [])).toBeNull();
+    },
+  );
 });

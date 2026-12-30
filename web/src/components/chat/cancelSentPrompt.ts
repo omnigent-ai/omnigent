@@ -10,7 +10,7 @@ import type { PendingUserMessage } from "@/store/chatStore";
 import { getCurrentUserId } from "@/lib/identity";
 import { isSystemUserContent } from "@/lib/systemMessage";
 
-import { userMessageBody } from "./chatBubbleParts";
+import { userMessageBody, userMessageOrigin } from "./chatBubbleParts";
 
 /** Blocks a turn shows before the agent answers: thinking, and the turn's own bookkeeping. */
 const BEFORE_ANSWER: ReadonlySet<AnyBlock["type"]> = new Set<AnyBlock["type"]>([
@@ -22,7 +22,7 @@ const BEFORE_ANSWER: ReadonlySet<AnyBlock["type"]> = new Set<AnyBlock["type"]>([
   "reasoning_block",
 ]);
 
-/** Literal Control on macOS too, where ⌘C copies; elsewhere only with nothing selected to copy. */
+/** Ctrl+C, with literal Control on macOS too, where ⌘C copies. Callers skip it over a selection. */
 export function isCancelSentPromptKey(
   e: Pick<ComposerKeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">,
 ): boolean {
@@ -51,8 +51,13 @@ export function unansweredPromptText(
     if (BEFORE_ANSWER.has(block.type)) continue;
     if (block.type !== "user_message" || block.ctx.itemId === null) return null;
     if (block.origin !== undefined || isSystemUserContent(block.content)) return null;
+    // Another session's message would come back without saying who sent it.
+    if (userMessageOrigin(block.content) !== null) return null;
     const author = block.ctx.createdBy;
     if (author !== undefined && author !== getCurrentUserId()) return null;
+    // Only the text could come back, so a prompt with attachments stays where it is.
+    if (block.content.some((part) => part.type === "input_image" || part.type === "input_file"))
+      return null;
     const text = userMessageBody(block.content);
     return text.trim() === "" ? null : text;
   }

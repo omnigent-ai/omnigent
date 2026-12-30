@@ -804,9 +804,23 @@ describe("Composer Ctrl+C cancels the prompt just sent", () => {
 
   afterEach(() => {
     cleanup();
-    useChatStore.setState({ blocks: [], queuedMessages: [] });
+    useChatStore.setState({
+      conversationId: null,
+      blocks: [],
+      pendingUserMessages: [],
+      queuedMessages: [],
+    });
     clearSessionDrafts();
   });
+
+  /** Ctrl+C once the prompt is back, returning the stop's not-stopped callback. */
+  async function cancelAndRestore(props: ReturnType<typeof composerProps>) {
+    fireEvent.keyDown(textarea(), CTRL_C);
+    await act(async () => {});
+    expect(textarea()).toHaveValue("refactor the parser");
+    const notStopped = vi.mocked(props.onStop).mock.calls[0]![0]!.onNotStopped!;
+    return () => act(() => notStopped());
+  }
 
   it("stops the turn and puts an unanswered prompt back in the composer", () => {
     const props = composerProps({ status: "streaming", isWorking: true });
@@ -818,6 +832,23 @@ describe("Composer Ctrl+C cancels the prompt just sent", () => {
     expect(props.onSend).not.toHaveBeenCalled();
   });
 
+  it("takes the prompt back out if the stop doesn't reach the agent", async () => {
+    const props = composerProps({ status: "streaming", isWorking: true });
+    render(<Composer {...props} />);
+    const stopRefused = await cancelAndRestore(props);
+    stopRefused();
+    expect(textarea()).toHaveValue("");
+  });
+
+  it("keeps a restored prompt the user edited when the stop doesn't reach the agent", async () => {
+    const props = composerProps({ status: "streaming", isWorking: true });
+    render(<Composer {...props} />);
+    const stopRefused = await cancelAndRestore(props);
+    fireEvent.change(textarea(), { target: { value: "refactor the lexer" } });
+    stopRefused();
+    expect(textarea()).toHaveValue("refactor the lexer");
+  });
+
   it("stops without touching a draft the user is typing", () => {
     const props = composerProps({ status: "streaming", isWorking: true });
     render(<Composer {...props} />);
@@ -826,20 +857,6 @@ describe("Composer Ctrl+C cancels the prompt just sent", () => {
     fireEvent.keyDown(textarea(), CTRL_C);
     expect(props.onStop).toHaveBeenCalledTimes(1);
     expect(textarea()).toHaveValue("half a follow-up");
-  });
-
-  it("stops but does not restore a prompt the agent already answered", () => {
-    useChatStore.setState({
-      blocks: [
-        sent,
-        { type: "text_chunk", ctx: { ...sent.ctx, itemId: null }, text: "Working on it" },
-      ],
-    });
-    const props = composerProps({ status: "streaming", isWorking: true });
-    render(<Composer {...props} />);
-    fireEvent.keyDown(textarea(), CTRL_C);
-    expect(props.onStop).toHaveBeenCalledTimes(1);
-    expect(textarea()).toHaveValue("");
   });
 
   it("leaves Ctrl+C to copy selected text", () => {
@@ -874,7 +891,14 @@ describe("Composer Ctrl+C cancels the prompt just sent", () => {
     fireEvent.keyDown(textarea(), CTRL_C);
     expect(textarea()).toHaveValue("also add tests");
     expect(useChatStore.getState().queuedMessages).toHaveLength(0);
+    // Keys still held repeat; only a fresh press acts on what's in the composer now.
+    textarea().setSelectionRange(14, 14);
+    const repeatNotPrevented = fireEvent.keyDown(textarea(), { ...CTRL_C, repeat: true });
+    expect(repeatNotPrevented).toBe(false);
     expect(props.onStop).not.toHaveBeenCalled();
+    fireEvent.keyDown(textarea(), CTRL_C);
+    expect(props.onStop).toHaveBeenCalledTimes(1);
+    expect(textarea()).toHaveValue("also add tests");
   });
 
   it("leaves the queue and the turn alone while a draft is in the composer", () => {

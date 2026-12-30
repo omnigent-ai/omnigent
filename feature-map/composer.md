@@ -489,7 +489,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   viewer's own latest prompt, that prompt's text comes back into the composer
   for editing. A prompt still waiting in the queue is taken back out instead and
   the turn keeps running. With text selected, or a draft beside a queued prompt,
-  Ctrl+C does nothing new, so copy still works. Attachments are not restored
+  Ctrl+C does nothing new, so copy still works. A queued prompt comes back with
+  its attachments; a sent prompt with attachments, or one delivered from another
+  session, stops the turn without coming back. If the stop doesn't reach the
+  agent, an unedited restored prompt leaves the composer so it isn't sent twice
   (`web/src/pages/ChatPage.composer.test.tsx`,
   `web/src/components/chat/cancelSentPrompt.test.ts`).
 - `new-session-hotkey`: ⌘+Shift+O on macOS or Ctrl+Shift+O on Windows/Linux
