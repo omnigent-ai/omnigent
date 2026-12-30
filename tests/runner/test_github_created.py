@@ -309,7 +309,11 @@ def test_a_captured_command_keeps_the_outer_commands_link(
     "command,stdout",
     [
         ('pr=$(gh pr create --fill); echo "$pr"', f"{NEW}\n"),
-        ('pr=$(gh pr create --fill); echo "${pr}"', f"{NEW}\n"),
+        (
+            "pr=$(gh pr create -R owner/repo --head me:branch --title example "
+            '--body-file body.md); echo "$pr"',
+            f"{NEW}\n",
+        ),
         ('export PR=$(gh pr create --fill) && echo "$PR"', f"{NEW}\n"),
         ("pr=`gh pr create --fill`; echo $pr", f"{NEW}\n"),
     ],
@@ -349,6 +353,9 @@ def test_creates_inside_substitutions_record_the_printed_pr(
         "PR=$(gh pr create --help=true); echo " + NEW,
         "PR=$(gh pr create -fw); echo " + NEW,
         "PR=$(gh pr create --title x --editor); echo " + NEW,
+        "PR=$(gh pr create --title $x); echo " + NEW,
+        "PR=$(gh pr create --title *); echo " + NEW,
+        "PR=$(gh pr create --title {--help,x}); echo " + NEW,
     ],
 )
 def test_substitutions_without_a_create_record_nothing(

@@ -528,7 +528,7 @@ def _captured_segments(command: str) -> list[ShellSegment]:
     if end is None or re.match(r"[ \t]*(?:$|;|\n|&&)", command[end:]) is None:
         return []
     body = command[start + (1 if command[start] == "`" else 2) : end - 1]
-    if any(marker in body for marker in ("$(", "${", "`", "\\", "\n", "<", ">")):
+    if any(marker in body for marker in ("$", "`", "\\", "\n", "<", ">", "*", "?", "[", "{")):
         return []
     items = _shell_items(body)
     if items is None or len(items) != 1 or not isinstance(items[0], list):
