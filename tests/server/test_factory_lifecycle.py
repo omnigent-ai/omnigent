@@ -879,36 +879,38 @@ async def test_a_manager_deletes_a_factory_project_only_while_factory_is_on(
             assert app.state.factory.project(project_id).config["factory"]["enabled"] is (
                 disabled not in ("deployment", "project")
             )
-            if not disabled:
-                deleted = await client.delete(path, headers=manager)
-                assert deleted.status_code == 200, deleted.text
-                assert (await client.get(path, headers=owner)).status_code == 404
-                rows = _factory_rows(db_uri, project_id)
-                rows.pop("beta_factory_docs")
-                assert not any(rows.values())
-                return
-            with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
-                refused = await client.delete(path, headers=manager)
-            assert refused.status_code == 404
-            assert (await client.get(path, headers=owner)).status_code == 200
-            assert not any(table in sql for sql in statements for table in FACTORY_TABLES)
+            if disabled:
+                with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+                    refused = await client.delete(path, headers=manager)
+                assert refused.status_code == 404
+                assert (await client.get(path, headers=owner)).status_code == 200
+                assert not any(table in sql for sql in statements for table in FACTORY_TABLES)
             from omnigent.factory import share_provider
 
             monkeypatch.setattr(share_provider, "DELETE_BATCH", 2)
-            partial = await client.delete(f"/v1/projects/{project_id}", headers=owner)
-            assert partial.status_code == 409
-            assert _factory_rows(db_uri, project_id)["project_identities"] == 0
-            with pytest.raises(OmnigentError) as ordinary_settings:
-                app.state.factory.settings.update(
-                    project_id, actor_user_id=OWNER, changes={"enabled": False}
+            if not disabled:
+                SqlProjectShareProvider(db_uri).grant(
+                    project, "another@example.com", LEVEL_EDIT, actor=OWNER
                 )
-            assert ordinary_settings.value.code == ErrorCode.CONFLICT
-            retry = await client.post(cleanup_path, headers=owner)
-            assert retry.status_code == 200 and retry.json()["remaining"] == 0
-            assert app.state.factory.project(project_id).config["factory"]["enabled"] is False
+            deleting_user = owner if disabled else manager
+            partial = await client.delete(path, headers=deleting_user)
+            assert partial.status_code == 409, partial.text
+            if not disabled:
+                assert _factory_rows(db_uri, project_id)["project_shares"] == 1
             assert _factory_rows(db_uri, project_id)["project_identities"] == 0
-            deleted = await client.delete(f"/v1/projects/{project_id}", headers=owner)
-            assert deleted.status_code == 200
+            if disabled:
+                with pytest.raises(OmnigentError) as ordinary_settings:
+                    app.state.factory.settings.update(
+                        project_id, actor_user_id=OWNER, changes={"enabled": False}
+                    )
+                assert ordinary_settings.value.code == ErrorCode.CONFLICT
+                retry = await client.post(cleanup_path, headers=owner)
+                assert retry.status_code == 200 and retry.json()["remaining"] == 0
+                assert app.state.factory.project(project_id).config["factory"]["enabled"] is False
+                assert _factory_rows(db_uri, project_id)["project_identities"] == 0
+            deleted = await client.delete(path, headers=deleting_user)
+            assert deleted.status_code == 200, deleted.text
+            assert (await client.get(path, headers=owner)).status_code == 404
             assert all(
                 count == 0
                 for table, count in _factory_rows(db_uri, project_id).items()
