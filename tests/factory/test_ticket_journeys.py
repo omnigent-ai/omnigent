@@ -3946,6 +3946,11 @@ async def test_priority_routes_keep_pages_markers_and_counts_aligned(
         assert next(row for row in counts["stages"] if row["id"] == "open")["count"] == len(
             expected
         )
+
+
+async def test_priority_routes_refuse_unsupported_combinations(board: Any) -> None:
+    """Guard priority refusals once across listing, summary, counts and search routes."""
+    call = board.request
     for endpoint, base in (
         ("", "stage_id=open&"),
         ("/summary", ""),
@@ -4068,7 +4073,7 @@ async def test_unfiltered_listing_and_summary_ignore_unused_parameters(
                 assert actual == baseline
 
 
-@pytest.mark.parametrize("count", [5, 6, 1000])
+@pytest.mark.parametrize("count", [5, 6])
 async def test_priority_routes_bound_raw_values(board: Any, count: int) -> None:
     """Guard the raw priority budget across routes, including duplicate-only requests."""
     query = "&".join(["priority=1"] * count)

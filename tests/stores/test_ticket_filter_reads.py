@@ -1,5 +1,4 @@
-"""Owner-filtered Factory ticket reads on every supported database: one index range per
-board cell, stage pages merged newest first, lane skip scans and capped cell counts.
+"""Guard indexed Factory pages, keyset cursors and transaction budgets across databases.
 
 These live with the store tests so the MySQL, PostgreSQL and CockroachDB lanes run them.
 """
@@ -22,6 +21,7 @@ from omnigent.db.db_models import (
     workspace_scope,
 )
 from omnigent.factory import ticket_store
+from omnigent.factory.stages import STAGES_MAX
 from omnigent.factory.ticket_store import (
     EventActor,
     Page,
@@ -31,6 +31,7 @@ from omnigent.factory.ticket_store import (
     TicketStoreError,
     ticket_filter,
 )
+from omnigent.factory.tickets import FILTER_COUNT_MAX, SUMMARY_STAGE_COUNT_MAX
 from omnigent.factory.work_rules import software_template
 from omnigent.stores.project_store.sqlalchemy_store import encode_config
 from tests._helpers.statements import recorded_statements
@@ -838,17 +839,14 @@ def test_priority_filter_ranges_counts_and_cursors(
         expressions.clear()
         counts = store.stage_counts(project, ["open", "done", "empty"], cap=2, priority=levels)
         assert counts == {"open": min(3, len(expected)), "done": 1, "empty": 0}
-        assert len(expressions) == 3 * n
+        assert 2 * n + 1 <= len(expressions) <= 3 * n
         for expression in expressions:
-            sql = str(
-                expression.compile(
-                    dialect=mysql.dialect(),
-                )
-            )
+            compiled = expression.compile(dialect=mysql.dialect())
+            sql = str(compiled)
             assert "FORCE INDEX (ix_project_tickets_stage_priority)" in sql
             assert "project_tickets.priority =" in sql and "project_tickets.stage_id =" in sql
             assert "LIMIT" in sql and "count(" in sql
-            assert 3 in expression.compile(dialect=mysql.dialect()).params.values()
+            assert 1 <= compiled.params["param_1"] <= 3
         assert store.stage_counts(project, ["open"], cap=100, priority=levels) == {
             "open": len(expected)
         }
@@ -863,6 +861,88 @@ def test_priority_filter_ranges_counts_and_cursors(
                 order=order,
                 after=f"p:4:1000:{expected[0].id}",
             )
+
+
+@pytest.mark.parametrize(
+    "cap,expected_transactions", [(SUMMARY_STAGE_COUNT_MAX, 2), (FILTER_COUNT_MAX, 1)]
+)
+def test_priority_counts_bound_rows_per_transaction(
+    store: SqlAlchemyProjectTicketStore, cap: int, expected_transactions: int
+) -> None:
+    """Guard production count batches against shared transactions and per-level overreads."""
+    project = uuid.uuid4().hex
+    _ensure_project(store, project)
+    ticket = store.create_ticket(
+        project, title="Counted work", description="", stage_id="open", actor=ACTOR
+    )
+    table = SqlProjectTicket.__table__
+    with store._engine.begin() as connection:
+        template = dict(
+            connection.execute(
+                sa.select(table).where(
+                    table.c.workspace_id == 0,
+                    table.c.project_id == project,
+                    table.c.id == ticket.id,
+                )
+            )
+            .mappings()
+            .one()
+        )
+    stages = [f"stage-{index}" for index in range(STAGES_MAX)]
+    for stage in stages:
+        rows = [
+            {
+                **template,
+                "id": uuid.uuid4().hex,
+                "stage_id": stage,
+                "priority": index % 5,
+                "number": None,
+            }
+            for index in range(cap + 2)
+        ]
+        for offset in range(0, len(rows), 200):
+            with store._engine.begin() as connection:
+                connection.execute(table.insert(), rows[offset : offset + 200])
+    transactions: dict[Any, list[Any]] = {}
+
+    def capture(
+        connection: Any, _cursor: Any, sql: str, _parameters: Any, context: Any, _many: Any
+    ) -> None:
+        if "project_tickets" in sql and sql.lstrip().upper().startswith("SELECT"):
+            transactions.setdefault(connection.get_transaction(), []).append(
+                context.invoked_statement.get_final_froms()[0].element
+            )
+
+    for priority in (range(5), None):
+        transactions.clear()
+        sa.event.listen(store._engine, "before_cursor_execute", capture)
+        try:
+            counts = store.stage_counts(project, stages, cap=cap, priority=priority)
+        finally:
+            sa.event.remove(store._engine, "before_cursor_execute", capture)
+        assert counts == dict.fromkeys(stages, cap + 1)
+        # Replay after recording, so measurement adds no reads to the counted transactions.
+        with store._engine.connect() as connection:
+            work = [
+                sum(len(connection.execute(source).all()) for source in sources)
+                for sources in transactions.values()
+            ]
+        if priority is None:
+            assert work == [STAGES_MAX * (cap + 1)], work
+        else:
+            assert max(work) <= 10_001, work
+            assert sum(work) == STAGES_MAX * (cap + 1), work
+            assert len(work) == expected_transactions, work
+
+
+def test_stage_counts_refuses_too_many_distinct_stages(
+    store: SqlAlchemyProjectTicketStore,
+) -> None:
+    """Guard the stage fan-out bound before a count opens any read transactions."""
+    with pytest.raises(TicketStoreError, match="stages"):
+        store.stage_counts(
+            uuid.uuid4().hex, [f"stage-{i}" for i in range(STAGES_MAX + 1)], cap=100
+        )
 
 
 @pytest.mark.parametrize(

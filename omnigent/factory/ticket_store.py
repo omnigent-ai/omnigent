@@ -184,6 +184,8 @@ FILTER_NULL = ""
 FILTER_LANES_MAX = 50
 #: Most lanes one count call reads, each across the project's stages.
 FILTER_COUNT_LANES_MAX = 8
+#: Most source rows each count transaction examines.
+COUNT_TRANSACTION_MAX_ROWS = 10_001
 #: MySQL collations that compare owner ids exactly: by code point, without padding.
 EXACT_MYSQL_COLLATIONS = frozenset({"utf8mb4_0900_bin"})
 #: How long a store trusts its last look at the owner column's collation, so a change to
@@ -2056,56 +2058,52 @@ class SqlAlchemyProjectTicketStore:
         """How many of a project's tickets are in each of *stage_ids*, counting at most
         ``cap + 1`` in each, so a count above *cap* means "more than *cap*".
 
-        Each count is one bounded range of ``ix_project_tickets_stage``. With priority
-        levels, sum bounded ranges of ``ix_project_tickets_stage_priority``, capped again.
+        SQL counts capped ranges of ``ix_project_tickets_stage`` or
+        ``ix_project_tickets_stage_priority``. Priority counts share a ``cap + 1``
+        source-row budget across levels in each stage and batch stages by transaction
+        budget. Unfiltered counts use one session for all stages.
         """
         project_id = _require_id(project_id, "project")
         levels = priority_levels(priority)
+        stages = list(dict.fromkeys(stage_ids))
+        if len(stages) > STAGES_MAX:
+            raise TicketStoreError(f"count at most {STAGES_MAX} stages")
+        if not 0 <= cap < COUNT_TRANSACTION_MAX_ROWS:
+            raise TicketStoreError(
+                f"count cap must be between 0 and {COUNT_TRANSACTION_MAX_ROWS - 1}"
+            )
+        stages_per_session = (
+            len(stages) or 1 if levels is None else COUNT_TRANSACTION_MAX_ROWS // (cap + 1)
+        )
+        index = (
+            "ix_project_tickets_stage_priority"
+            if levels is not None
+            else "ix_project_tickets_stage"
+        )
         counts: dict[str, int] = {}
-        with self._session("count_tickets_by_stage") as session:
-            for stage_id in dict.fromkeys(stage_ids):
-                if levels is not None:
-                    counts[stage_id] = min(
-                        cap + 1,
-                        sum(
-                            session.scalar(
-                                select(func.count()).select_from(
-                                    select(SqlProjectTicket.id)
-                                    .with_hint(
-                                        SqlProjectTicket,
-                                        "FORCE INDEX (ix_project_tickets_stage_priority)",
-                                        dialect_name="mysql",
-                                    )
-                                    .where(
-                                        *_project_scope(project_id),
-                                        SqlProjectTicket.stage_id == stage_id,
-                                        SqlProjectTicket.priority == level,
-                                    )
-                                    .limit(cap + 1)
-                                    .subquery()
-                                )
+        for offset in range(0, len(stages), stages_per_session):
+            with self._session("count_tickets_by_stage") as session:
+                for stage_id in stages[offset : offset + stages_per_session]:
+                    count = 0
+                    for level in levels if levels is not None else (None,):
+                        query = (
+                            select(SqlProjectTicket.id)
+                            .with_hint(
+                                SqlProjectTicket, f"FORCE INDEX ({index})", dialect_name="mysql"
                             )
-                            or 0
-                            for level in levels
-                        ),
-                    )
-                    continue
-                in_stage = (
-                    select(SqlProjectTicket.id)
-                    .with_hint(
-                        SqlProjectTicket,
-                        "FORCE INDEX (ix_project_tickets_stage)",
-                        dialect_name="mysql",
-                    )
-                    .where(
-                        SqlProjectTicket.workspace_id == current_workspace_id(),
-                        SqlProjectTicket.project_id == project_id,
-                        SqlProjectTicket.stage_id == stage_id,
-                    )
-                    .limit(cap + 1)
-                    .subquery()
-                )
-                counts[stage_id] = session.scalar(select(func.count()).select_from(in_stage)) or 0
+                            .where(
+                                *_project_scope(project_id), SqlProjectTicket.stage_id == stage_id
+                            )
+                            .limit(cap + 1 - count)
+                        )
+                        if level is not None:
+                            query = query.where(SqlProjectTicket.priority == level)
+                        count += (
+                            session.scalar(select(func.count()).select_from(query.subquery())) or 0
+                        )
+                        if count > cap:
+                            break
+                    counts[stage_id] = count
         return counts
 
     def update_ticket(
