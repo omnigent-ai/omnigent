@@ -917,6 +917,20 @@ async def test_hardened_forward_saves_its_cap_before_delivery(
         await runner.aclose()
 
 
+async def _forward_titled(env: Any, message_ts: str, text: str) -> httpx.Response:
+    """Forward *text* as the watcher does, titled with the link's channel and *message_ts*."""
+    message = f"Slack C0FORWARD {message_ts}\nroot 1700000000.000100\n{text}"
+    event = {"type": "session_message", "data": {"message": message}}
+    return await env.client.post("/v1/sessions/lead/events", headers=env.headers, json=event)
+
+
+def _saved(env: Any, text: str) -> int:
+    """How many of the Lead's saved items and pending inputs hold *text*."""
+    items = [*env.conversations.list_items(env.router).data]
+    items += env.conversations.list_pending_inputs(env.router)
+    return len({item.id for item in items if text in json.dumps(item.model_dump(), default=str)})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caps_enabled", [True, False], ids=["saved-input", "dispatched"])
 async def test_a_replay_is_answered_as_delivered_and_the_next_message_in_its_thread_is_saved(
@@ -927,31 +941,57 @@ async def test_a_replay_is_answered_as_delivered_and_the_next_message_in_its_thr
     env, sent = manager, []
     env.app.state.factory_forwarded_caps_enabled = lambda: caps_enabled
     runner = _fake_runner(monkeypatch, sent)
-
-    async def forward(message_ts: str, text: str) -> httpx.Response:
-        message = f"Slack C0FORWARD {message_ts}\nroot 1700000000.000100\n{text}"
-        event = {"type": "session_message", "data": {"message": message}}
-        return await env.client.post("/v1/sessions/lead/events", headers=env.headers, json=event)
-
-    def saved(text: str) -> int:
-        conversations = env.conversations
-        items = [*conversations.list_items(env.router).data]
-        items += conversations.list_pending_inputs(env.router)
-        return len(
-            {item.id for item in items if text in json.dumps(item.model_dump(), default=str)}
-        )
-
     try:
-        first = await forward("1700000000.000100", "Login fails")
+        first = await _forward_titled(env, "1700000000.000100", "Login fails")
         assert first.is_success, first.text
-        assert saved("Login fails") == 1
-        replayed = await forward("1700000000.000100", "Login fails")
+        assert _saved(env, "Login fails") == 1
+        replayed = await _forward_titled(env, "1700000000.000100", "Login fails")
         assert replayed.status_code == first.status_code, replayed.text
         assert replayed.json() == {"queued": False, "duplicate": True}
-        assert saved("Login fails") == 1
-        later = await forward("1700000000.000200", "Billing is wrong too")
+        assert _saved(env, "Login fails") == 1
+        later = await _forward_titled(env, "1700000000.000200", "Billing is wrong too")
         assert later.is_success, later.text
-        assert saved("Billing is wrong too") == 1
+        assert _saved(env, "Billing is wrong too") == 1
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caps_enabled", [True, False], ids=["saved-input", "dispatched"])
+async def test_a_forward_whose_save_fails_is_not_noted_and_its_retry_is_saved_once(
+    manager: Any, monkeypatch: pytest.MonkeyPatch, caps_enabled: bool
+) -> None:
+    """A forward is noted only after the Lead's input is saved, so when that save fails the
+    watcher's retry of the same message is accepted rather than answered as a duplicate."""
+    from sqlalchemy.exc import OperationalError
+
+    env, sent = manager, []
+    env.app.state.factory_forwarded_caps_enabled = lambda: caps_enabled
+    runner = _fake_runner(monkeypatch, sent)
+    append = env.conversations.append
+    failures = [OperationalError("INSERT", {}, Exception("database is locked"))]
+
+    def append_or_fail(session_id: str, items: Any, **options: Any) -> Any:
+        holds_forward = any(
+            "Login fails" in json.dumps(item.model_dump(), default=str) for item in items
+        )
+        if session_id == env.router and holds_forward and failures:
+            raise failures.pop()
+        return append(session_id, items, **options)
+
+    monkeypatch.setattr(env.conversations, "append", append_or_fail)
+    replay = f"{env.binding}:1700000000.000100"
+    try:
+        failed = await _forward_titled(env, "1700000000.000100", "Login fails")
+        assert failed.is_error, failed.text
+        assert not failures, "the forward never reached the save"
+        assert env.beta.get_doc_after_gate(env.project, forwarding.FORWARD_KIND, replay) is None
+        assert _saved(env, "Login fails") == 0
+        retried = await _forward_titled(env, "1700000000.000100", "Login fails")
+        assert retried.is_success, retried.text
+        assert retried.json()["queued"] is True
+        assert _saved(env, "Login fails") == 1
+        assert env.beta.get_doc_after_gate(env.project, forwarding.FORWARD_KIND, replay)
     finally:
         await runner.aclose()
 
