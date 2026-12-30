@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, NoReturn, TextIO
 
 from omnigent.harnesses.claude_native.bridge import (
     _CLAUDE_POLICY_HOOK_TIMEOUT_S,
+    AUTO_MODE_BLOCKS_FILE,
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
@@ -1148,6 +1149,32 @@ def _main_mcp_elicitation(argv: list[str]) -> int:
 _UNENCODABLE_TOOL_INPUT_MESSAGE = (
     "Omnigent denied this tool call: its input holds characters that cannot be sent for approval."
 )
+# Parking a card for auto mode's own fallback would hand the user the decision auto mode is
+# there to take. The wording opens with the text the web UI recognizes as a tool denial.
+_AUTO_MODE_UNAPPROVED_MESSAGE = (
+    "Permission for this tool use was denied. Auto mode did not approve it, and Omnigent does "
+    "not ask the user while auto mode is on. The action was not performed. Do not retry it or "
+    "look for a way around the block unless the user approves it. Continue with the work that "
+    "does not need it, then tell the user what was blocked and why you need it. They can "
+    "approve it in chat, or switch to a permission mode that asks."
+)
+# Tools whose whole point is to ask the user keep their card in every mode.
+_USER_INTERACTION_TOOLS = frozenset({"AskUserQuestion", "ExitPlanMode"})
+
+
+def _write_permission_denial(message: str) -> None:
+    """
+    Answer a ``PermissionRequest`` hook with a denial Claude shows the model.
+
+    :param message: Why the call was denied, e.g. ``"Not run."``.
+    :returns: None.
+    """
+    decision = {"behavior": "deny", "message": message}
+    sys.stdout.write(
+        json.dumps(
+            {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}
+        )
+    )
 
 
 def _payload_is_unencodable(payload: object) -> bool:
@@ -1165,6 +1192,23 @@ def _payload_is_unencodable(payload: object) -> bool:
     return json_value_is_unencodable(payload)
 
 
+def _auto_mode_blocks_this_turn(bridge_dir: Path, prompt_id: object) -> int:
+    """
+    Count the auto mode blocks Claude reported for one user turn.
+
+    :param bridge_dir: Bridge directory holding the ``PermissionDenied`` payload lines.
+    :param prompt_id: The turn's ``prompt_id``, e.g. ``"a11b1b39-a096-47fe"``.
+    :returns: The number of recorded blocks; ``0`` when the id or the file is missing.
+    """
+    if not isinstance(prompt_id, str) or not prompt_id:
+        return 0
+    try:
+        with (bridge_dir / AUTO_MODE_BLOCKS_FILE).open(encoding="utf-8", errors="replace") as f:
+            return sum(prompt_id in line for line in f)
+    except OSError:
+        return 0
+
+
 def _main_permission_request(argv: list[str]) -> int:
     """
     Forward one Claude ``PermissionRequest`` hook to the active Omnigent session.
@@ -1176,7 +1220,8 @@ def _main_permission_request(argv: list[str]) -> int:
         web verdict arrives (Omnigent rejected the request, was unreachable
         past the retry budget, or its wait expired), so Claude Code falls back
         to its terminal prompt; an ``AskUserQuestion`` is denied instead so
-        Claude asks it in chat text.
+        Claude asks it in chat text. In auto mode a fallback prompt is denied
+        here without reaching the server.
     """
     args = _parse_permission_args(argv)
     raw = sys.stdin.read()
@@ -1197,6 +1242,22 @@ def _main_permission_request(argv: list[str]) -> int:
     ap_server_url = args.omnigent_server_url or config.get("ap_server_url")
     if not isinstance(ap_server_url, str) or not ap_server_url:
         print("omnigent claude permission hook: Omnigent server URL missing", file=sys.stderr)
+        return 0
+    tool_name = payload.get("tool_name")
+    # In auto mode Claude asks for two reasons. An explicit ask (an ask rule, a hook's "ask", an
+    # interactive MCP tool) is meant for the user. Auto mode's own fallback, from the third block
+    # in a row, is not. It shows as (a) suggestions on a Bash request, which Claude leaves out
+    # when a rule or hook asked, or (b) two blocks already recorded this turn. (b) is for other
+    # tools and for commands such as `cd repo && git push`, which carry no suggestions.
+    if (
+        payload.get("permission_mode") == "auto"
+        and tool_name not in _USER_INTERACTION_TOOLS
+        and (
+            (tool_name == "Bash" and "permission_suggestions" in payload)
+            or _auto_mode_blocks_this_turn(bridge_dir, payload.get("prompt_id")) >= 2
+        )
+    ):
+        _write_permission_denial(_AUTO_MODE_UNAPPROVED_MESSAGE)
         return 0
     headers = _parse_headers(args.omnigent_auth_headers_json)
     started_from: object = None
@@ -1219,19 +1280,9 @@ def _main_permission_request(argv: list[str]) -> int:
             "omnigent claude permission hook: tool input cannot be encoded; denying",
             file=sys.stderr,
         )
-        decision = {"behavior": "deny", "message": _UNENCODABLE_TOOL_INPUT_MESSAGE}
-        sys.stdout.write(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PermissionRequest",
-                        "decision": decision,
-                    }
-                }
-            )
-        )
+        _write_permission_denial(_UNENCODABLE_TOOL_INPUT_MESSAGE)
         return 0
-    is_question = payload.get("tool_name") == "AskUserQuestion"
+    is_question = tool_name == "AskUserQuestion"
     resp = _post_hook_with_reattach(
         url,
         headers,
@@ -1251,17 +1302,7 @@ def _main_permission_request(argv: list[str]) -> int:
     # The server returns an empty 200 when the question wait expires.
     if resp is None or not resp.content:
         if is_question:
-            decision = {"behavior": "deny", "message": _ASK_USER_QUESTION_UNAVAILABLE_MESSAGE}
-            sys.stdout.write(
-                json.dumps(
-                    {
-                        "hookSpecificOutput": {
-                            "hookEventName": "PermissionRequest",
-                            "decision": decision,
-                        }
-                    }
-                )
-            )
+            _write_permission_denial(_ASK_USER_QUESTION_UNAVAILABLE_MESSAGE)
         return 0
     sys.stdout.write(resp.text)
     return 0

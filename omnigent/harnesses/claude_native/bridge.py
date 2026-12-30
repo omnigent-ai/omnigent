@@ -299,6 +299,9 @@ _MCP_SOCKET_PREFIX = "mcp-"
 _MCP_SOCKET_SUFFIX = ".sock"
 _STATE_FILE = "state.json"
 _HOOKS_FILE = "hooks.jsonl"
+# One raw ``PermissionDenied`` payload per line; the permission hook counts a turn's auto mode
+# blocks from it. Kept out of ``hooks.jsonl``, which the forwarder reads.
+AUTO_MODE_BLOCKS_FILE = "auto_mode_blocks.jsonl"
 OBSERVER_HOOK_STDERR_FILE = "observer_hook.stderr"
 _RECENT_LOCAL_COMMAND_LINE_LIMIT = 200
 # Bytes before a JSONL read's end offset kept to detect a rewrite on resume.
@@ -2174,6 +2177,7 @@ def prepare_bridge_dir(
             _SERVER_FILE,
             _STATE_FILE,
             _HOOKS_FILE,
+            AUTO_MODE_BLOCKS_FILE,
             OBSERVER_HOOK_STDERR_FILE,
             _TOOL_RELAY_FILE,
             _TMUX_FILE,
@@ -2949,6 +2953,20 @@ _WORKTREE_MOVE_REFUSAL_COMMAND = (
 )
 
 
+def _append_payload_command(path: Path) -> str:
+    """
+    Return a shell command that appends a hook's stdin to *path* as one line.
+
+    :param path: File to append to, e.g. ``bridge_dir / "message_deltas.jsonl"``.
+    :returns: A ``/bin/sh`` snippet that prints nothing and always exits 0, so the hook
+        never alters the outcome it observes.
+    """
+    return (
+        "p=$(cat | tr -d '\\r\\n'); "
+        f'[ -n "$p" ] && printf \'%s\\n\' "$p" >> {shlex.quote(str(path))}; :'
+    )
+
+
 def build_hook_settings(
     bridge_dir: Path,
     *,
@@ -3093,13 +3111,9 @@ def build_hook_settings(
     # (flattened to one line — JSON strings never carry literal newlines)
     # to ``message_deltas.jsonl``. The reader parses records by key and
     # skips non-delta lines, so raw envelopes need no Python-side shaping.
-    deltas_quoted = shlex.quote(str(bridge_dir / MESSAGE_DELTAS_FILE))
     message_display_hook = {
         "type": "command",
-        "command": (
-            "p=$(cat | tr -d '\\r\\n'); "
-            f'[ -n "$p" ] && printf \'%s\\n\' "$p" >> {deltas_quoted}; :'
-        ),
+        "command": _append_payload_command(bridge_dir / MESSAGE_DELTAS_FILE),
     }
     hooks: dict[str, list[_JsonObject]] = {
         "SessionStart": [{"hooks": [session_start_hook, context_hooks["startup-context"]]}],
@@ -3210,6 +3224,18 @@ def build_hook_settings(
             "timeout": 86400,
         }
         hooks["PermissionRequest"] = [{"hooks": [permission_hook]}]
+        # Claude prompts after its auto mode check blocked two calls; the permission hook
+        # tells that prompt from an explicit ask by counting these blocks.
+        hooks["PermissionDenied"] = [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": _append_payload_command(bridge_dir / AUTO_MODE_BLOCKS_FILE),
+                    }
+                ]
+            }
+        ]
 
         elicitation_command = _python_hook_command(
             [

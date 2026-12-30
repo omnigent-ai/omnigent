@@ -82,6 +82,7 @@ from omnigent.harnesses.claude_native.bridge import (
     stop_hook_seen_since,
     write_tmux_target,
 )
+from omnigent.harnesses.claude_native.hook import _auto_mode_blocks_this_turn
 from omnigent.inner.native_attachments import materialize_attachment
 from omnigent.native import native_cost_popup, policy_allow_cache
 from omnigent.runtime.tool_call_deadline import cover_tool_call_deadline
@@ -5830,6 +5831,32 @@ def test_augment_claude_args_registers_policy_hook_for_failed_tool_calls(
 
     ungoverned = _load_invocation_settings(augment_claude_args((), bridge_dir=tmp_path))
     assert "PostToolUseFailure" not in ungoverned["hooks"]
+
+
+def test_augment_claude_args_records_auto_mode_blocks_for_the_permission_hook(
+    tmp_path: Path,
+) -> None:
+    """
+    Claude's PermissionDenied payloads are appended where the permission hook counts them.
+
+    The hook is gated on a server URL like the permission hook it feeds, and the command
+    prints nothing so the denial it observes is unaffected.
+    """
+    settings = _load_invocation_settings(
+        augment_claude_args((), bridge_dir=tmp_path, ap_server_url="http://127.0.0.1:8787")
+    )
+    command = settings["hooks"]["PermissionDenied"][0]["hooks"][0]["command"]
+    payload = json.dumps({"hook_event_name": "PermissionDenied", "prompt_id": "turn-1"})
+    for _ in range(2):
+        done = subprocess.run(
+            ["/bin/sh", "-c", command], input=payload, capture_output=True, text=True, check=True
+        )
+        assert done.stdout == ""
+    assert _auto_mode_blocks_this_turn(tmp_path, "turn-1") == 2
+    assert _auto_mode_blocks_this_turn(tmp_path, "turn-2") == 0
+
+    ungoverned = _load_invocation_settings(augment_claude_args((), bridge_dir=tmp_path))
+    assert "PermissionDenied" not in ungoverned["hooks"]
 
 
 def test_augment_claude_args_omits_user_prompt_submit_policy_hook_without_server(

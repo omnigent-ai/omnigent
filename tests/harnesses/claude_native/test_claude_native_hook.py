@@ -23,6 +23,7 @@ import pytest
 from omnigent._platform import stable_user_id
 from omnigent.harnesses.claude_native import hook as claude_native_hook
 from omnigent.harnesses.claude_native.bridge import (
+    AUTO_MODE_BLOCKS_FILE,
     OBSERVER_HOOK_STDERR_FILE,
     ClaudeNativeHookInterpreterMismatchError,
     approval_wait_is_fresh,
@@ -1397,6 +1398,79 @@ def test_permission_request_hook_leaves_other_unforwarded_tools_to_the_terminal(
     assert exit_code == 0
     assert capsys.readouterr().out == ""
     assert windows == [None], "other tools keep the bounded retry and terminal fallback"
+
+
+_FALLBACK_SUGGESTIONS = [
+    {
+        "type": "addRules",
+        "rules": [{"toolName": "Bash", "ruleContent": "make build"}],
+        "behavior": "allow",
+        "destination": "localSettings",
+    }
+]
+
+
+@pytest.mark.parametrize(
+    ("mode", "tool", "suggestions", "blocked_turns", "card"),
+    [
+        ("auto", "Bash", _FALLBACK_SUGGESTIONS, [], False),
+        ("auto", "Bash", [], [], False),
+        ("auto", "Bash", None, [], True),  # an ask rule or a hook's "ask" suggests nothing
+        ("auto", "Bash", None, ["t1", "t1"], False),  # a `cd` chain after two blocks
+        ("auto", "Bash", None, ["t1"], True),
+        ("auto", "Bash", None, ["t2", "t2"], True),  # blocks of another turn
+        ("auto", "Edit", _FALLBACK_SUGGESTIONS, [], True),  # only Bash suggestions are a signal
+        ("auto", "Edit", _FALLBACK_SUGGESTIONS, ["t1", "t1"], False),
+        ("auto", "AskUserQuestion", _FALLBACK_SUGGESTIONS, ["t1", "t1"], True),
+        ("auto", "ExitPlanMode", _FALLBACK_SUGGESTIONS, ["t1", "t1"], True),
+        ("default", "Bash", _FALLBACK_SUGGESTIONS, ["t1", "t1"], True),
+        ("acceptEdits", "Bash", _FALLBACK_SUGGESTIONS, [], True),
+        ("plan", "Bash", _FALLBACK_SUGGESTIONS, [], True),
+        (None, "Bash", _FALLBACK_SUGGESTIONS, [], True),
+    ],
+)
+def test_auto_mode_fallback_prompt_is_denied_without_a_card(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str | None,
+    tool: str,
+    suggestions: list[dict[str, object]] | None,
+    blocked_turns: list[str],
+    card: bool,
+) -> None:
+    """Auto mode's own fallback prompt is refused; every other prompt still gets a card."""
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+    posts: list[object] = []
+    monkeypatch.setattr(
+        claude_native_hook, "_post_hook_with_reattach", lambda *a, **k: posts.append(a)
+    )
+    bridge_dir = _prepare_permission_bridge(tmp_path, "conv_auto")
+    (bridge_dir / AUTO_MODE_BLOCKS_FILE).write_text(
+        "".join(json.dumps({"prompt_id": turn}) + "\n" for turn in blocked_turns)
+    )
+    payload: dict[str, object] = {
+        "hook_event_name": "PermissionRequest",
+        "tool_name": tool,
+        "tool_input": {"command": "make build"},
+        "prompt_id": "t1",
+        **({"permission_mode": mode} if mode else {}),
+        **({"permission_suggestions": suggestions} if suggestions is not None else {}),
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    assert claude_native_hook.main(["permission-request", "--bridge-dir", str(bridge_dir)]) == 0
+
+    assert bool(posts) is card
+    if not card:
+        decision = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["decision"]
+        assert decision == {
+            "behavior": "deny",
+            "message": claude_native_hook._AUTO_MODE_UNAPPROVED_MESSAGE,
+        }
+        # The web UI shows a tool call as denied only when its result opens with this text.
+        assert decision["message"].startswith("Permission for this tool use was denied.")
 
 
 def test_question_answered_during_silently_dead_poll_reaches_claude(
