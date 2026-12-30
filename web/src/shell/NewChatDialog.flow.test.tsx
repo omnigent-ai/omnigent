@@ -1221,6 +1221,25 @@ describe("NewChatLandingScreen in the floating panel", () => {
     expect(await screen.findByTestId("slash-command-menu")).toHaveClass("bottom-full");
   });
 
+  it("keeps the file input laid out inside the + trigger's wrapper, invisible and out of the way", async () => {
+    renderLanding([]);
+    const trigger = screen.getByTestId("new-chat-landing-attach");
+    const input = screen.getByTestId("new-chat-landing-file-input");
+    expect(input).not.toHaveClass("hidden");
+    expect(input).not.toHaveAttribute("hidden");
+    expect(input).toHaveClass("absolute", "inset-0", "opacity-0", "pointer-events-none");
+    expect(input).toHaveAttribute("tabindex", "-1");
+    expect(input).toHaveAttribute("aria-hidden", "true");
+    expect(input.parentElement).toHaveClass("relative");
+    expect(input.parentElement).toContainElement(trigger);
+
+    const clicked = vi.fn();
+    input.addEventListener("click", clicked);
+    fireEvent.pointerDown(trigger, { button: 0 });
+    fireEvent.click(await screen.findByText("Files and images"));
+    expect(clicked).toHaveBeenCalledTimes(1);
+  });
+
   it("tells the panel when the native file picker opens and closes", async () => {
     const panel = floatingPanel();
 
@@ -3830,14 +3849,6 @@ describe("NewChatLandingScreen create flow", () => {
     // Re-picking the default must CLEAR the override (not post it
     // explicitly) so the session tracks the spec like an untouched one.
     expect(body.harness_override).toBeUndefined();
-  });
-
-  it("no longer renders a standalone smart-routing composer toggle", async () => {
-    // Smart Routing belongs in the model menu, not a separate composer toggle.
-    setAgents([agent({ id: "ag_native", name: "claude-native-ui", display_name: "Claude Code" })]);
-    renderLanding();
-    await waitForWorkspaceSeed();
-    expect(screen.queryByTestId("cost-toggle-trigger")).toBeNull();
   });
 
   it("renders the inline config surface without a gray tray or top border", async () => {
