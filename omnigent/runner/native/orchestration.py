@@ -493,7 +493,10 @@ async def _refresh_claude_permission_hook_auth(
     :param refresh_interval_s: Delay between snapshot refreshes.
     """
     from omnigent.cli_auth import databricks_request_headers
-    from omnigent.harnesses.claude_native.bridge import update_permission_hook_auth_headers
+    from omnigent.harnesses.claude_native.bridge import (
+        permission_hook_generation,
+        update_permission_hook_auth_headers,
+    )
 
     last_token: str | None = None
     while True:
@@ -502,7 +505,15 @@ async def _refresh_claude_permission_hook_auth(
             token = await asyncio.to_thread(auth_token_factory)
             if token and token != last_token:
                 headers = databricks_request_headers(server_url, bearer_token=token)
-                if update_permission_hook_auth_headers(bridge_dir, headers):
+                # Read on the loop before the worker starts: if this refresh is cancelled
+                # and its worker resumes after a relaunch, the newer write wins.
+                generation = permission_hook_generation(bridge_dir)
+                if await asyncio.to_thread(
+                    update_permission_hook_auth_headers,
+                    bridge_dir,
+                    headers,
+                    expected_generation=generation,
+                ):
                     last_token = token
         except asyncio.CancelledError:
             raise
@@ -529,6 +540,9 @@ _TERMINAL_INTERACTIVE_POLL_INTERVAL_S = 0.15
 _CODEX_LOGIN_EXIT_POLL_INTERVAL_S = 1.0
 # How often a starting pane is read for a launcher sign-in prompt.
 _CODEX_SIGN_IN_POLL_INTERVAL_S = 2.0
+# A starting pane whose liveness probes the host refuses (EAGAIN) this long fails
+# with the host's process limit rather than waiting on a pane it can't check.
+_CODEX_STARTUP_LIVENESS_REFUSED_LIMIT_S = 30.0
 
 # Background Codex app-server instances for host-spawned codex-native
 # runners, kept referenced so they aren't garbage-collected mid-run.
@@ -7126,6 +7140,18 @@ class _CodexTerminalExited(RuntimeError):
         super().__init__(_terminal_exit_summary(instance, "Codex", before_thread=True))
 
 
+class _CodexLivenessRefused(RuntimeError):
+    """The host kept refusing the processes that check the starting TUI's pane."""
+
+    def __init__(self, instance: TerminalInstance, refused_seconds: float) -> None:
+        self.instance = instance
+        self.refused_seconds = refused_seconds
+        super().__init__(
+            "Codex never started a thread, and the host refused the runner new "
+            f"processes for {refused_seconds:.0f}s, so it couldn't check on Codex's terminal."
+        )
+
+
 class _CodexSignInPromptSeen(RuntimeError):
     """The live pane shows a stable launcher sign-in prompt before any thread started."""
 
@@ -7168,6 +7194,9 @@ async def _wait_for_codex_thread_or_terminal_exit(
 
     async def wait_for_exit() -> None:
         while await instance.is_alive():
+            refused_seconds = instance.liveness_refused_seconds()
+            if refused_seconds >= _CODEX_STARTUP_LIVENESS_REFUSED_LIMIT_S:
+                raise _CodexLivenessRefused(instance, refused_seconds)
             await asyncio.sleep(poll_interval_s)
 
     async def wait_for_sign_in_prompt() -> None:
@@ -7582,7 +7611,13 @@ async def _codex_discover_thread_and_forward(
                 # exit itself rather than the generic TimeoutError.
                 exit_attribution: dict[str, object] = {}
                 exit_diagnosis = None
-                if isinstance(exc, _CodexTerminalExited) or diagnostics.get(
+                if isinstance(exc, _CodexLivenessRefused):
+                    from omnigent.runner.launch_failure import HOST_PROCESS_LIMIT
+
+                    exit_diagnosis = HOST_PROCESS_LIMIT
+                    exit_attribution["error_category"] = HOST_PROCESS_LIMIT.category.value
+                    exit_attribution["error_code"] = HOST_PROCESS_LIMIT.error_code
+                elif isinstance(exc, _CodexTerminalExited) or diagnostics.get(
                     "terminal_exited_undetected"
                 ):
                     from omnigent.inner.terminal import process_start_refused_recently
@@ -7609,7 +7644,9 @@ async def _codex_discover_thread_and_forward(
                     "harness": "codex-native",
                     "phase": "thread_discovery",
                     "reason": (
-                        "terminal_exited"
+                        "liveness_refused"
+                        if isinstance(exc, _CodexLivenessRefused)
+                        else "terminal_exited"
                         if isinstance(exc, _CodexTerminalExited)
                         else "timeout"
                         if isinstance(exc, TimeoutError)
@@ -7651,6 +7688,8 @@ async def _codex_discover_thread_and_forward(
                     # The app-server stayed healthy; lead with the TUI's actual
                     # failure instead of the generic thread-discovery wrapper.
                     summary = _terminal_exit_summary(exc.instance, "Codex", before_thread=True)
+                elif isinstance(exc, _CodexLivenessRefused):
+                    summary = str(exc)
                 else:
                     if isinstance(exc, TimeoutError):
                         timeout_seconds = (
@@ -9904,7 +9943,7 @@ def _publish_terminal_pending(
     )
 
 
-def _measured_prefix_bytes(transcript_path: Path) -> int | None:
+def _measured_prefix_bytes(transcript_path: Path, transcript_root: Path | None) -> int | None:
     """
     Measure a just-written resume transcript so the forwarder can skip exactly it.
 
@@ -9914,10 +9953,13 @@ def _measured_prefix_bytes(transcript_path: Path) -> int | None:
 
     :param transcript_path: Resume transcript this launch wrote, e.g.
         ``Path("~/.claude/projects/-Users-me-repo/<sid>.jsonl")``.
+    :param transcript_root: A sandboxed session's pinned transcript root, or ``None``.
     :returns: File size in bytes, or ``None`` when it cannot be measured.
     """
+    from omnigent.harnesses.claude_native.bridge import stat_transcript
+
     try:
-        return transcript_path.stat().st_size
+        return stat_transcript(transcript_path, transcript_root).st_size
     except OSError:
         _logger.warning(
             "Could not measure synthesized Claude resume transcript; "
@@ -11122,6 +11164,10 @@ async def _auto_create_claude_terminal(
     ) -> None:
         """Prepare history using a sandboxed launch's pinned folder when supplied."""
         nonlocal resume_external_session_id, resume_prefix_bytes
+        from omnigent.harnesses.claude_native.bridge import sandboxed_transcript_root
+
+        # A sandboxed launch pinned its root before this; measures stay under it.
+        transcript_root = sandboxed_transcript_root(bridge_dir)
         if server_client is not None and session_external_id is not None:
             from omnigent.harnesses.claude_native.main import (
                 _claude_resume_session_id,
@@ -11153,7 +11199,7 @@ async def _auto_create_claude_terminal(
                 )
                 if _transcript is not None:
                     resume_external_session_id = resume_session_id
-                    resume_prefix_bytes = _measured_prefix_bytes(_transcript)
+                    resume_prefix_bytes = _measured_prefix_bytes(_transcript, transcript_root)
             except Exception:  # best-effort; launch fresh on failure
                 _logger.warning(
                     "Could not synthesize Claude resume transcript for %s; "
@@ -11223,7 +11269,7 @@ async def _auto_create_claude_terminal(
                 resume_external_session_id = our_uuid
                 # Measured with the boundary already inside the clone, so the
                 # forwarder starts past it and never posts it back as a new item.
-                resume_prefix_bytes = _measured_prefix_bytes(_cloned)
+                resume_prefix_bytes = _measured_prefix_bytes(_cloned, transcript_root)
                 # Record the assigned id now so Omnigent reflects the clone's own
                 # Claude session immediately, and a later relaunch resumes it
                 # via the normal cold-resume path (this branch is gated on
@@ -11296,7 +11342,7 @@ async def _auto_create_claude_terminal(
             )
             if _built is not None:
                 resume_external_session_id = our_uuid
-                resume_prefix_bytes = _measured_prefix_bytes(_built)
+                resume_prefix_bytes = _measured_prefix_bytes(_built, transcript_root)
                 # Record the assigned id so Omnigent reflects the clone's own Claude
                 # session and a later relaunch resumes it via the cold-resume
                 # path above. Best-effort, mirroring the clone branch.

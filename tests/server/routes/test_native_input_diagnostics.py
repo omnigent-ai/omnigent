@@ -651,3 +651,80 @@ def test_running_turn_heartbeats_keep_queued_input_alive_until_they_stop(
     clock[0] += 1
     _record_native_input_lifecycle("conv", heartbeat)
     assert live_ids() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "gap_s", "stage", "trigger", "missing_confirmation"),
+    [
+        ("back_to_back", 0.4, "forward_accepted", "back_to_back", "turn_start_and_record"),
+        ("spaced_out_then_accepted", 120.0, "native_turn_accepted", "other", "transcript_record"),
+    ],
+)
+async def test_skipped_message_attributes_explain_what_exposed_the_miss(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    scenario: str,
+    gap_s: float,
+    stage: str,
+    trigger: str,
+    missing_confirmation: str,
+) -> None:
+    """A skipped web message's log says how soon it followed another and what is missing."""
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": "claude-native-ui"})
+    clock = {"now": 1_800_000_000.0}
+    monkeypatch.setattr(pending_inputs.time, "time", lambda: clock["now"])
+    previous = pending_inputs.record(conv.id, [{"type": "input_text", "text": "earlier"}])
+    pending_inputs.resolve(conv.id, previous)
+    clock["now"] += gap_s
+    private = f"private text for {scenario}"
+    first = pending_inputs.record(
+        conv.id, [{"type": "input_text", "text": private}], stable_id="a" * 32
+    )
+    if stage == "native_turn_accepted":
+        pending_inputs.mark_lifecycle(conv.id, "a" * 32, stage="native_turn_accepted")
+    else:
+        pending_inputs.mark_delivery_stage(conv.id, first, stage)  # type: ignore[arg-type]
+    clock["now"] += 0.2
+    second = pending_inputs.record(
+        conv.id, [{"type": "input_text", "text": "later message"}], stable_id="b" * 32
+    )
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "later message"}],
+            },
+            "response_id": "resp_native",
+            "source_id": "native:later-record:0",
+        },
+    )
+    monkeypatch.setattr(session_stream, "publish", Mock())
+    caplog.set_level(logging.INFO)
+
+    await _persist_external_conversation_item(conv.id, conv, body, store)
+
+    rows = [
+        record_to_row(r, "server")
+        for r in caplog.records
+        if getattr(r, "event_name", None) == "native_input_settled"
+    ]
+    [lost] = [
+        row["attributes"]
+        for row in rows
+        if row["attributes"]["outcome"] == "skipped_without_native_record"
+    ]
+    assert lost["pending_id"] == first
+    assert lost["matched_pending_id"] == second
+    assert lost["match_method"] == "normalized_text"
+    assert lost["trigger"] == trigger
+    assert lost["missing_confirmation"] == missing_confirmation
+    assert int(lost["predecessor_gap_ms"]) == round(gap_s * 1000)
+    assert lost["queued_behind"] == "0"
+    assert lost["state_at_submit"] == "unknown"
+    assert private not in json.dumps(rows)
+    pending_inputs.reset_for_tests()

@@ -442,7 +442,7 @@ export function SharingPage() {
                           {PEER_SESSION_MESSAGING_ENTRY.description}
                           {!state.peer_session_messaging_editable && (
                             <span className="mt-1 block">
-                              Disabled by this deployment and can&apos;t be changed here.
+                              Managed by this deployment and can&apos;t be changed here.
                             </span>
                           )}
                         </>

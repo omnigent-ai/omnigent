@@ -1,10 +1,14 @@
 """Provider-neutral confirmation without launch, transport or grant writers."""
 
+import asyncio
+import time
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from typing import Literal
 
 import pytest
 
+from omnigent.host.local_network_control import LocalNetworkControlProvider
 from omnigent.host.network_control import (
     HttpNetworkDestination,
     NetworkControlCapabilities,
@@ -16,7 +20,10 @@ from omnigent.host.network_control import (
     change_confirmed,
 )
 from omnigent.inner.datamodel import TcpEgressRoute
+from omnigent.inner.egress.ca import ensure_ca
 from omnigent.inner.egress.grants import GrantSnapshot, SandboxNetworkGrants
+from omnigent.inner.egress.proxy import EgressProxy
+from omnigent.inner.egress.rules import parse_rules
 
 LAUNCH = NetworkControlLaunch("host", "session", "runner")
 HTTP = HttpNetworkDestination("api.example.test", 443)
@@ -78,11 +85,13 @@ class FakeProvider:
         return self.inspect(change.launch, destination)
 
 
-def grant_change(provider: NetworkControlProvider) -> NetworkGrantChange:
+def grant_change(
+    provider: NetworkControlProvider, *, expires_at: float = 110.0
+) -> NetworkGrantChange:
     observed = provider.inspect(LAUNCH, HTTP)
     assert observed is not None
     return NetworkGrantChange(
-        LAUNCH, HTTP, observed.grant.generation, observed.grant.version, 110.0
+        LAUNCH, HTTP, observed.grant.generation, observed.grant.version, expires_at
     )
 
 
@@ -269,3 +278,453 @@ def test_newer_operation_supersedes_matching_access_and_revoke_evidence() -> Non
     assert not change_confirmed(revoke, observed)
     delayed_grant = replace(first, expected_version=2)
     assert not change_confirmed(delayed_grant, provider.change(delayed_grant))
+
+
+@pytest.fixture
+async def local_http_enforcement(tmp_path):
+    ca_paths = ensure_ca(cache_dir=tmp_path)
+    async with AsyncExitStack() as stack:
+
+        async def create(*, owned=True, start=True, clock=time.monotonic):
+            grants = (
+                SandboxNetworkGrants({(HTTP.host, HTTP.port)}, max_duration=60, clock=clock)
+                if owned
+                else None
+            )
+            proxy = EgressProxy(
+                [],
+                *ca_paths,
+                network_grants=grants,
+                optional_rules=parse_rules([f"GET {HTTP.host}:{HTTP.port}/optional/**"])
+                if owned
+                else None,
+            )
+            stack.push_async_callback(proxy.stop)
+            if start:
+                await proxy.start_tcp()
+            return proxy, grants
+
+        yield create
+
+
+def test_local_provider_is_inert_without_a_binding() -> None:
+    provider = LocalNetworkControlProvider(
+        clock=lambda: pytest.fail("disabled path sampled clock")
+    )
+    assert provider.capabilities(LAUNCH) == NetworkControlCapabilities()
+    assert provider.inspect(LAUNCH, HTTP) is None
+    assert provider.inspect(LAUNCH, TCP) is None
+    command = NetworkGrantChange(LAUNCH, HTTP, object(), 0, 110)
+    assert provider.change(command) is None
+    provider.close()
+
+
+async def test_local_binding_requires_exclusive_live_owned_enforcement(local_http_enforcement):
+    provider = LocalNetworkControlProvider()
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        provider.bind(LAUNCH)
+    proxy, _ = await local_http_enforcement()
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        provider.bind(LAUNCH, http=proxy, named_tcp=proxy)
+    for options, error in [({"owned": False}, "no owned"), ({"start": False}, "not serving")]:
+        unsupported, _ = await local_http_enforcement(**options)
+        with pytest.raises(ValueError, match=error):
+            provider.bind(LAUNCH, http=unsupported)
+    assert provider.capabilities(LAUNCH) == NetworkControlCapabilities()
+    provider.bind(LAUNCH, http=proxy)
+    with pytest.raises(ValueError, match="fresh grant generation"):
+        provider.bind(replace(LAUNCH, runner_id="replacement"), http=proxy)
+    with pytest.raises(ValueError, match="already controlled"):
+        LocalNetworkControlProvider().bind(replace(LAUNCH, host_id="other"), http=proxy)
+    assert provider.capabilities(LAUNCH) == NetworkControlCapabilities(http=True)
+
+
+@pytest.mark.parametrize("replacement", ["generation", "host_id", "session_id", "runner_id"])
+async def test_local_replacement_closes_old_generation(local_http_enforcement, replacement):
+    provider = LocalNetworkControlProvider()
+    original, old_grants = await local_http_enforcement()
+    provider.bind(LAUNCH, http=original)
+    command = grant_change(provider, expires_at=time.monotonic() + 20)
+    assert change_confirmed(command, provider.change(command))
+    launch = (
+        LAUNCH if replacement == "generation" else replace(LAUNCH, **{replacement: "replacement"})
+    )
+    current, new_grants = await local_http_enforcement()
+    provider.bind(launch, http=current)
+    assert old_grants.inspect(HTTP.host, HTTP.port).closed
+    assert not old_grants.allows(HTTP.host, HTTP.port)
+    assert not change_confirmed(command, provider.change(command))
+    observed = provider.inspect(launch, HTTP)
+    assert observed.grant.generation is not command.generation
+    assert observed.grant.version == 0
+    assert observed.remaining_access == "none"
+    assert not change_confirmed(command, observed)
+    assert provider.inspect(launch, TcpEgressRoute("service", HTTP.host, HTTP.port)) is None
+    assert new_grants.inspect(HTTP.host, HTTP.port).version == 0
+    provider.close()
+    assert new_grants.inspect(HTTP.host, HTTP.port).closed
+    assert provider.inspect(launch, HTTP) is None
+
+
+@pytest.mark.parametrize("stage", ["before", "after"])
+@pytest.mark.parametrize("fault", ["exception", "lost"])
+async def test_local_ambiguous_response_needs_fresh_inspection(
+    local_http_enforcement, monkeypatch, stage, fault
+):
+    proxy, grants = await local_http_enforcement()
+    provider = LocalNetworkControlProvider()
+    provider.bind(LAUNCH, http=proxy)
+    command = grant_change(provider, expires_at=time.monotonic() + 20)
+    original = proxy.network_grant_status
+    calls = 0
+
+    def status(*args):
+        nonlocal calls
+        calls += 1
+        if calls == (1 if stage == "before" else 2):
+            if fault == "exception":
+                raise TimeoutError("enforcement observation unavailable")
+            return None
+        return original(*args)
+
+    monkeypatch.setattr(proxy, "network_grant_status", status)
+    assert provider.change(command) is None
+    assert grants.inspect(HTTP.host, HTTP.port).version == int(stage == "after")
+    monkeypatch.setattr(proxy, "network_grant_status", original)
+    assert change_confirmed(command, provider.inspect(LAUNCH, HTTP)) is (stage == "after")
+    inspected = []
+    inspect_once = provider._inspect
+
+    def counted(*args):
+        inspected.append(args)
+        return inspect_once(*args)
+
+    monkeypatch.setattr(provider, "_inspect", counted)
+    assert change_confirmed(command, provider.change(command))
+    assert len(inspected) == 1
+    inspected.clear()
+    assert change_confirmed(command, provider.change(command))
+    assert len(inspected) == 1
+    assert not change_confirmed(
+        replace(command, expires_at=command.expires_at + 1), provider.change(command)
+    )
+    assert grants.inspect(HTTP.host, HTTP.port).expires_at == command.expires_at
+    revoke = replace(command, expected_version=1, expires_at=None)
+    assert change_confirmed(revoke, provider.change(revoke))
+    assert not change_confirmed(command, provider.change(command))
+
+
+@pytest.mark.parametrize("after_mutation", [False, True])
+async def test_local_writer_exception_never_becomes_a_receipt(
+    local_http_enforcement, monkeypatch, after_mutation
+):
+    proxy, grants = await local_http_enforcement()
+    provider = LocalNetworkControlProvider()
+    provider.bind(LAUNCH, http=proxy)
+    command = grant_change(provider, expires_at=time.monotonic() + 20)
+    original = grants.grant
+
+    def fail(*args, **kwargs):
+        if after_mutation:
+            original(*args, **kwargs)
+        raise RuntimeError("writer outcome unavailable")
+
+    monkeypatch.setattr(grants, "grant", fail)
+    assert provider.change(command) is None
+    observed = provider.inspect(LAUNCH, HTTP)
+    assert observed.last_change is None
+    assert observed.grant.version == int(after_mutation)
+    assert not change_confirmed(command, observed)
+    monkeypatch.setattr(grants, "grant", original)
+    if after_mutation:
+        assert not change_confirmed(command, provider.change(command))
+        command = replace(command, expected_version=1)
+    assert change_confirmed(command, provider.change(command))
+
+
+@pytest.mark.parametrize("operation", ["grant", "revoke"])
+@pytest.mark.parametrize("delivered", [False, True])
+async def test_local_exact_retry_recovers_only_failed_notification(
+    local_http_enforcement, monkeypatch, operation, delivered
+):
+    proxy, grants = await local_http_enforcement()
+    provider = LocalNetworkControlProvider()
+    provider.bind(LAUNCH, http=proxy)
+    command = grant_change(provider, expires_at=time.monotonic() + 20)
+    if operation == "revoke":
+        assert change_confirmed(command, provider.change(command))
+        command = replace(command, expected_version=1, expires_at=None)
+    notify = grants._on_change
+    notifications = []
+
+    def fail():
+        notifications.append(True)
+        if delivered:
+            notify()
+        raise RuntimeError("notification response lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(grants, "_on_change", fail)
+        assert provider.change(command) is None
+        applied = grants.inspect(HTTP.host, HTTP.port)
+        assert applied.version == command.expected_version + 1
+        assert applied.expires_at == command.expires_at
+        assert not change_confirmed(command, provider.inspect(LAUNCH, HTTP))
+        patch.setattr(
+            grants, operation, lambda *args, **kwargs: pytest.fail("retry mutated grant")
+        )
+        assert provider.change(command) is None
+        assert len(notifications) == 2
+        patch.setattr(grants, "_on_change", None)
+        assert provider.change(command) is None
+        assert grants.inspect(HTTP.host, HTTP.port) == applied
+        patch.setattr(grants, "_on_change", notify)
+        inspected = []
+        original_inspect = provider._inspect
+
+        def counted(*args):
+            inspected.append(args)
+            return original_inspect(*args)
+
+        patch.setattr(provider, "_inspect", counted)
+        assert change_confirmed(command, provider.change(command))
+        assert len(inspected) == 1
+        assert grants.inspect(HTTP.host, HTTP.port) == applied
+
+
+async def test_local_unrelated_mutation_notification_is_not_an_exact_receipt(
+    local_http_enforcement, monkeypatch
+):
+    proxy, grants = await local_http_enforcement()
+    provider = LocalNetworkControlProvider()
+    provider.bind(LAUNCH, http=proxy)
+    command = grant_change(provider, expires_at=time.monotonic() + 20)
+    original_grant = grants.grant
+
+    def fail():
+        raise RuntimeError("notification unavailable")
+
+    def unrelated(*args, **kwargs):
+        return original_grant(*args, **kwargs, approval_id="review")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(grants, "_on_change", fail)
+        patch.setattr(grants, "grant", unrelated)
+        assert provider.change(command) is None
+    observed = provider.inspect(LAUNCH, HTTP)
+    assert observed.grant.version == 1
+    assert observed.grant.expires_at == command.expires_at
+    assert observed.last_change is None
+    assert not change_confirmed(command, observed)
+    assert not change_confirmed(command, provider.change(command))
+    assert grants.inspect(HTTP.host, HTTP.port).version == 1
+
+
+@pytest.mark.parametrize("intervening", ["expiry", "independent"])
+async def test_local_notification_retry_preserves_stale_operation(
+    local_http_enforcement, monkeypatch, intervening
+):
+    now = [100.0]
+    proxy, grants = await local_http_enforcement(clock=lambda: now[0])
+    provider = LocalNetworkControlProvider(clock=lambda: now[0])
+    provider.bind(LAUNCH, http=proxy)
+    command = grant_change(provider)
+
+    def fail():
+        raise RuntimeError("notification response lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(grants, "_on_change", fail)
+        assert provider.change(command) is None
+    if intervening == "expiry":
+        now[0] = command.expires_at
+    else:
+        assert grants.grant(
+            HTTP.host,
+            HTTP.port,
+            generation=command.generation,
+            expected_version=1,
+            expires_at=120,
+            approval_id="review",
+        )
+    before = grants.inspect(HTTP.host, HTTP.port)
+    monkeypatch.setattr(
+        grants, "grant", lambda *args, **kwargs: pytest.fail("retry mutated grant")
+    )
+    observed = provider.change(command)
+    assert observed.last_change == command
+    assert observed.grant == before
+    assert observed.grant.version == 2
+    assert observed.grant.expires_at == (None if intervening == "expiry" else 120)
+    assert not change_confirmed(command, observed)
+
+
+@pytest.mark.parametrize("other_deadline", [108.0, 120.0])
+async def test_local_overlapping_approval_keeps_its_own_deadline(
+    local_http_enforcement, other_deadline
+):
+    now = [100.0]
+    proxy, grants = await local_http_enforcement(clock=lambda: now[0])
+    provider = LocalNetworkControlProvider(clock=lambda: now[0])
+    provider.bind(LAUNCH, http=proxy)
+    command = grant_change(provider)
+    assert change_confirmed(command, provider.change(command))
+    assert grants.grant(
+        HTTP.host,
+        HTTP.port,
+        generation=command.generation,
+        expected_version=1,
+        expires_at=other_deadline,
+        approval_id="review",
+    )
+    revoke = replace(command, expected_version=2, expires_at=None)
+    observed = provider.change(revoke)
+    assert observed.remaining_access == "grant"
+    assert observed.effective_expires_at == observed.grant.expires_at == other_deadline
+    assert not change_confirmed(revoke, observed)
+    now[0] = other_deadline
+    observed = provider.inspect(LAUNCH, HTTP)
+    assert observed.grant.version == 4
+    assert observed.remaining_access == "none"
+    assert not change_confirmed(revoke, observed)
+    fresh = replace(revoke, expected_version=4)
+    assert change_confirmed(fresh, provider.change(fresh))
+
+
+async def test_local_shutdown_and_wrong_loop_cannot_confirm_grant(local_http_enforcement):
+    proxy, grants = await local_http_enforcement()
+    provider = LocalNetworkControlProvider()
+    provider.bind(LAUNCH, http=proxy)
+    command = grant_change(provider, expires_at=time.monotonic() + 20)
+    assert change_confirmed(command, provider.change(command))
+    wrong_session = replace(
+        command,
+        launch=replace(LAUNCH, session_id="replacement"),
+        expected_version=1,
+        expires_at=None,
+    )
+    assert provider.change(wrong_session) is None
+    assert grants.inspect(HTTP.host, HTTP.port).version == 1
+    assert await asyncio.to_thread(provider.inspect, LAUNCH, HTTP) is None
+    assert await asyncio.to_thread(provider.capabilities, LAUNCH) == NetworkControlCapabilities()
+    assert await asyncio.to_thread(provider.change, replace(command, expected_version=1)) is None
+    await asyncio.wait_for(proxy.stop(), 3)
+    assert grants.inspect(HTTP.host, HTTP.port).closed
+    observed = provider.inspect(LAUNCH, HTTP)
+    assert observed.remaining_access == "none"
+    assert observed.affected_traffic_stopped
+    assert not change_confirmed(command, observed)
+    assert provider.capabilities(LAUNCH) == NetworkControlCapabilities()
+    assert provider.change(replace(command, expected_version=1)) is None
+
+
+@pytest.mark.parametrize("operation", ["close", "replace"])
+def test_closed_loop_notification_failure_detaches_binding(tmp_path, operation):
+    provider = LocalNetworkControlProvider()
+    ca_paths = ensure_ca(cache_dir=tmp_path)
+
+    async def create_proxy():
+        grants = SandboxNetworkGrants({(HTTP.host, HTTP.port)}, max_duration=60)
+        proxy = EgressProxy(
+            parse_rules([f"GET {HTTP.host}:{HTTP.port}/baseline/**"]),
+            *ca_paths,
+            network_grants=grants,
+            optional_rules=parse_rules([f"GET {HTTP.host}:{HTTP.port}/optional/**"]),
+        )
+        await proxy.start_tcp()
+        return proxy, grants
+
+    async def lose_loop():
+        proxy, grants = await create_proxy()
+        provider.bind(LAUNCH, http=proxy)
+        command = grant_change(provider, expires_at=time.monotonic() + 20)
+        assert change_confirmed(command, provider.change(command))
+        # Drain real listeners before deliberately losing the lifecycle's loop.
+        for listener in proxy._servers:
+            listener.close()
+            await listener.wait_closed()
+        proxy._servers.clear()
+        return grants, command
+
+    with asyncio.Runner() as owner:
+        old_grants, command = owner.run(lose_loop())
+
+    def assert_detached():
+        assert old_grants.inspect(HTTP.host, HTTP.port).closed
+        assert provider._binding is None
+        assert provider.capabilities(LAUNCH) == NetworkControlCapabilities()
+        assert provider.inspect(LAUNCH, HTTP) is None
+        assert provider.change(command) is None
+        provider.close()
+
+    if operation == "close":
+        with pytest.raises(RuntimeError, match="Event loop is closed"):
+            provider.close()
+        assert_detached()
+        return
+
+    async def replace_after_loss():
+        candidate, candidate_grants = await create_proxy()
+        try:
+            snapshot = candidate_grants.inspect(HTTP.host, HTTP.port)
+            assert candidate_grants.grant(
+                HTTP.host,
+                HTTP.port,
+                generation=snapshot.generation,
+                expected_version=0,
+                expires_at=time.monotonic() + 20,
+                approval_id="review",
+            )
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                provider.bind(LAUNCH, http=candidate)
+            assert_detached()
+            closed = candidate_grants.inspect(HTTP.host, HTTP.port)
+            assert closed.closed
+            assert candidate.network_grant_status(HTTP.host, HTTP.port, closed).baseline
+            with pytest.raises(ValueError, match="live grant generation"):
+                provider.bind(LAUNCH, http=candidate)
+            fresh, fresh_grants = await create_proxy()
+            try:
+                provider.bind(LAUNCH, http=fresh)
+                observed = provider.inspect(LAUNCH, HTTP)
+                assert observed.last_change is None
+                assert not fresh_grants.allows(HTTP.host, HTTP.port)
+                assert not change_confirmed(command, provider.change(command))
+            finally:
+                await asyncio.wait_for(fresh.stop(), 3)
+        finally:
+            await asyncio.wait_for(candidate.stop(), 3)
+
+    with asyncio.Runner() as replacement_owner:
+        replacement_owner.run(replace_after_loss())
+
+
+async def test_local_observation_detects_expiry_during_evidence_collection(
+    local_http_enforcement, monkeypatch
+):
+    now = [100.0]
+    proxy, grants = await local_http_enforcement(clock=lambda: now[0])
+    provider = LocalNetworkControlProvider(clock=lambda: now[0])
+    provider.bind(LAUNCH, http=proxy)
+    command = grant_change(provider)
+    assert change_confirmed(command, provider.change(command))
+    now[0] = 105
+    monkeypatch.setattr(
+        grants, "grant", lambda *args, **kwargs: pytest.fail("retry renewed grant")
+    )
+    assert change_confirmed(command, provider.change(command))
+    original = proxy.network_grant_status
+
+    def cross_deadline(*args):
+        result = original(*args)
+        now[0] = 110
+        return result
+
+    monkeypatch.setattr(proxy, "network_grant_status", cross_deadline)
+    assert provider.inspect(LAUNCH, HTTP) is None
+    monkeypatch.setattr(proxy, "network_grant_status", original)
+    observed = provider.inspect(LAUNCH, HTTP)
+    assert observed.observed_at == 110
+    assert observed.grant.version == 2
+    assert observed.grant.expires_at is None
+    assert not change_confirmed(command, observed)

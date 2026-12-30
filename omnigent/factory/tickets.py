@@ -1123,6 +1123,7 @@ def create_ticket(
         project_id=caller.project.id,
         user_id=None if caller.source_session_id else caller.user_id,
         session_id=caller.source_session_id,
+        author=caller.author_kind,
         subject_id=ticket.id,
     )
     for event in recorded:
@@ -1137,10 +1138,27 @@ def create_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
             props=properties,
         )
     return _with_ask(factory, current, ticket)
+
+
+def _outcome_change(events: Sequence[TicketEvent]) -> str | None:
+    """The outcome a stage move gave the ticket, ``reopened`` if it left its end stage, or
+    ``None`` if its outcome didn't change, as when it moves between two done stages."""
+    move = next((e.payload for e in events if e.kind == "updated" and "stage" in e.payload), None)
+    if move is None:
+        return None
+    before = move.get("previous_stage", {}).get("outcome")
+    after = move["stage"].get("outcome")
+    return None if after == before else after or "reopened"
+
+
+def _check_position(ticket: Ticket, expected: int | None) -> None:
+    if expected is not None and ticket.next_event_position - 1 != expected:
+        raise OmnigentError("Ticket changed; reload before writing", code=ErrorCode.CONFLICT)
 
 
 def update_ticket(
@@ -1152,6 +1170,7 @@ def update_ticket(
     description: str | None = None,
     stage_id: str | None = None,
     priority: int | None = None,
+    expected_last_position: int | None = None,
     add_labels: Sequence[Mapping[str, Any]] = (),
     remove_labels: Sequence[str] = (),
     related_ids: Sequence[str] | None = None,
@@ -1212,7 +1231,10 @@ def update_ticket(
     comment = _text(comment, "comment", COMMENT_MAX_CHARS) if comment is not None else None
     posted = _comment(caller, comment, audience or default, final) if comment is not None else None
     requested = (new_title, new_description, stage_id, priority, related, posted)
-    if all(value is None for value in requested) and not (added or removed or linked or options):
+    no_changes = all(value is None for value in requested) and not (
+        added or removed or linked or options
+    )
+    if no_changes and expected_last_position is None:
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     current, current_reads = caller, reads
@@ -1235,6 +1257,9 @@ def update_ticket(
     )
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
+        _check_position(ticket, expected_last_position)
+        if no_changes:
+            return TicketChange()
         stages = _stages(project) if project is not None else None
         previous = stages.get(ticket.stage_id) if stages is not None else None
         target = _stage(stages, stage_id) if stages is not None and stage_id is not None else None
@@ -1330,6 +1355,8 @@ def update_ticket(
     if written is None:
         raise _ticket_not_found()
     ticket, events = written
+    if no_changes:
+        return _with_ask(factory, caller, ticket)
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket, events)
     if any(event.kind == "updated" for event in events):
@@ -1344,8 +1371,9 @@ def update_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
-            props={"changes": sorted(changes)},
+            props={"changes": sorted(changes), "outcome": _outcome_change(events)},
         )
     commented = next((event for event in events if event.kind == "comment"), None)
     if commented is not None:
@@ -1354,6 +1382,7 @@ def update_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
             props={"audience": commented.payload["audience"]},
         )
@@ -1363,6 +1392,7 @@ def update_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
             props={"reason": asked.payload["reason"]},
         )
@@ -1386,6 +1416,7 @@ def comment_on_ticket(
     audience: str | None = None,
     final: bool = False,
     outputs: Sequence[Mapping[str, Any]] = (),
+    expected_last_position: int | None = None,
 ) -> dict[str, Any]:
     """Comment on a ticket (Editor), adding any *outputs* it reports; *final* posts its
     final update for the human.
@@ -1400,6 +1431,7 @@ def comment_on_ticket(
     posted = _comment(caller, text, audience or default, final)
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
+        _check_position(ticket, expected_last_position)
         if final:
             _require_complete(_stages(project).get(ticket.stage_id))
         settled = _settle(
@@ -1451,6 +1483,7 @@ def comment_on_ticket(
         project_id=caller.project.id,
         user_id=None if caller.source_session_id else caller.user_id,
         session_id=caller.source_session_id,
+        author=caller.author_kind,
         subject_id=ticket.id,
         props={"audience": event.payload["audience"]},
     )

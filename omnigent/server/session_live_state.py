@@ -51,9 +51,11 @@ from cachetools import LRUCache
 
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.entities.scheduled_task import agent_reported_failure
 from omnigent.runtime import pending_elicitations
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+    SCHEDULED_TASK_OUTCOME_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
 )
 
@@ -427,15 +429,30 @@ def persist_scheduled_run_completion(
         ):
             # The agent hasn't started on the run's prompt, so this idle isn't its end.
             return
+        status, code, detail = run_status, error_code, error
+        if status == "succeeded":
+            # A turn that ended normally still failed when its agent reported so.
+            reported = _agent_reported_failure(conversation_id, run.id)
+            if reported is not None:
+                status, (code, detail) = "failed", reported
         store.update_run(
             run.id,
-            status=run_status,
+            status=status,
             finished_at=int(time.time()),
-            error=error,
-            error_code=error_code,
+            error=detail,
+            error_code=code,
         )
 
     submit("scheduled_run_completion", _transition)
+
+
+def _agent_reported_failure(conversation_id: str, run_id: str) -> tuple[str, str] | None:
+    """The ``(error_code, reason)`` the run's agent reported with ``sys_scheduled_run_report``."""
+    conversations = _store
+    if conversations is None:
+        return None
+    labels = conversations.get_labels(conversation_id, (SCHEDULED_TASK_OUTCOME_LABEL_KEY,))
+    return agent_reported_failure(labels.get(SCHEDULED_TASK_OUTCOME_LABEL_KEY), run_id)
 
 
 def _agent_worked_on_run(conversation_id: str, run_id: str) -> bool:

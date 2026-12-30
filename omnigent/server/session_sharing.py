@@ -79,6 +79,8 @@ class FactorySessionPolicy(Protocol):
 @dataclass
 class ProjectPolicyReads:
     projects: dict[tuple[str, int, str], Project | None] = field(default_factory=dict)
+    # Whether each project has its Lead, which can't usefully change within one check.
+    leads: dict[tuple[str, int, str], bool] = field(default_factory=dict)
     lock: Any = field(default_factory=threading.RLock)
 
 
@@ -160,6 +162,33 @@ def session_policy_projects(
                     key = (projects.storage_location, current_workspace_id(), project_id)
                     reads.projects[key] = found.get(project_id)
         return known
+
+
+def session_policy_leads(
+    storage_location: str, project_ids: Sequence[str], read: Callable[[list[str]], set[str]]
+) -> set[str]:
+    """The projects among *project_ids* with a Lead; *read* asks once per project in a scope."""
+    reads = _project_policy_reads.get()
+    if reads is None:
+        return read(list(project_ids))
+    with reads.lock:
+        keys = {
+            project_id: (storage_location, current_workspace_id(), project_id)
+            for project_id in project_ids
+        }
+        if unknown := [project_id for project_id, key in keys.items() if key not in reads.leads]:
+            found = read(unknown)
+            reads.leads.update((keys[project_id], project_id in found) for project_id in unknown)
+        return {project_id for project_id, key in keys.items() if reads.leads[key]}
+
+
+def read_session_policy_project(storage_location: str, project_id: str) -> Project | None:
+    """The project row this access check already read, without a store read."""
+    reads = _project_policy_reads.get()
+    if reads is None:
+        return None
+    with reads.lock:
+        return reads.projects.get((storage_location, current_workspace_id(), project_id))
 
 
 def factory_projects(storage_location: str, project_ids: list[str]) -> dict[str, Project]:

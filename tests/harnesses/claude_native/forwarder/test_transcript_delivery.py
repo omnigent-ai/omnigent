@@ -139,6 +139,8 @@ async def test_forwarder_posts_visible_transcript_items(
     monkeypatch.setattr(bridge, "_SANDBOXED_TRANSCRIPT_ROOTS", {})
     monkeypatch.setattr(bridge, "_TRANSCRIPT_ROOT_RECORDS", {})
     root_record = bridge._transcript_root_record(bridge_dir)
+    # An absent store is resolved at its folder; an existing pin at its file.
+    root_lookup_path = root_record if sandboxed else root_record.parent
     root_lookups = 0
     lookups_per_pass: list[int] = []
     two_passes = asyncio.Event()
@@ -147,7 +149,7 @@ async def test_forwarder_posts_visible_transcript_items(
 
     def count_root_lookup(path, *args, **kwargs):
         nonlocal root_lookups
-        if path == root_record:
+        if path == root_lookup_path:
             root_lookups += 1
         return original_lstat(path, *args, **kwargs)
 

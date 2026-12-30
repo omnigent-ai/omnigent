@@ -583,6 +583,10 @@ a Space where the owner can visualize the project's progress, only after the own
 agrees to a plan that includes it. Follow that section to reuse an existing Home.
 After that agreement and setup, keep its page and progress data current as work advances,
 without waiting for the owner to ask again.
+
+When the agreed plan moves work from another queue, run its import yourself and file
+each open item only once. While a sync automation runs, keep the tickets it files current
+with their source and hand out that work yourself, as you do any other ticket.
 """,
         ROUTING_SECTION,
         COORDINATION_SECTION,
