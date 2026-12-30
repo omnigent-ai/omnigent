@@ -24,7 +24,9 @@ import { type Conversation, useProjects } from "@/hooks/useConversations";
 import { rowSessionState } from "@/hooks/useSessionState";
 import { joinTitle } from "@/lib/documentTitle";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
+import { findCachedListRow } from "@/lib/sessionListCache";
 import type { Session } from "@/lib/types";
+import { projectHomePath } from "./projectHomeNavigation";
 import {
   factoryKeys,
   LEAD_IDENTITY_ID,
@@ -106,6 +108,35 @@ export function useIsFactoryLeadSession(
   const featureOn = useFactoryFeature();
   const identityId = session?.labels?.["omnigent.project_identity_id"]?.trim();
   return featureOn && !!identityId && apiRoleId(identityId) === LEAD_IDENTITY_ID;
+}
+
+/** Use the existing project catalog; rendering session actions starts no request. */
+export function useFactorySessionProjectSharePath(
+  session:
+    | { id?: string; project_id?: string | null; parent_session_id?: string | null }
+    | null
+    | undefined,
+): string | null {
+  const queryClient = useQueryClient();
+  const { data: projects } = useProjects({ enabled: false });
+  let governing = session;
+  const visited = new Set<string>();
+  while (governing?.parent_session_id) {
+    const parentId = governing.parent_session_id;
+    if (visited.has(parentId)) return null;
+    visited.add(parentId);
+    const loaded = queryClient.getQueryData<Session>(["session", parentId]);
+    governing = loaded
+      ? { id: loaded.id, project_id: loaded.projectId, parent_session_id: loaded.parentSessionId }
+      : (findCachedListRow(queryClient, parentId) ??
+        queryClient.getQueryData<Conversation>(["conversation-backfill", parentId]));
+    if (!governing) return null;
+  }
+  const projectId = governing?.project_id;
+  if (!projectId) return null;
+  const project = projects?.find((candidate) => candidate.id === projectId);
+  if (project?.sessions_follow_project_acl !== true) return null;
+  return `${projectHomePath(project.name, projectId)}&share=open`;
 }
 
 function roleSettings(projectId: string) {
@@ -311,9 +342,11 @@ function sidebarTeamProjects(rows: Conversation[], folderProjectId: string | nul
   const loaded = new Map(rows.map((row) => [row.id, row]));
   const labelled = new Set<string>();
   const missingHeads = new Set<string>();
+  const roleCreated = new Set<string>();
   for (const row of rows) {
     if (!row.project_id) continue;
     if (isFactoryRoleSession(row)) labelled.add(row.project_id);
+    if (row.family?.role_created) roleCreated.add(row.project_id);
     if (
       (row.parent_session_id && !loaded.has(row.parent_session_id)) ||
       (row.family?.representative_id && !loaded.has(row.family.representative_id))
@@ -323,10 +356,16 @@ function sidebarTeamProjects(rows: Conversation[], folderProjectId: string | nul
   }
   return {
     projects: [
-      ...new Set([...labelled, ...missingHeads, ...(folderProjectId ? [folderProjectId] : [])]),
+      ...new Set([
+        ...labelled,
+        ...missingHeads,
+        ...roleCreated,
+        ...(folderProjectId ? [folderProjectId] : []),
+      ]),
     ],
     labelled,
     missingHeads,
+    roleCreated,
     loaded,
   };
 }
@@ -342,7 +381,7 @@ export function useSidebarTeamSessions(
   const info = useServerInfo();
   const available = useFactoryFeature();
   const enabled = available && isFeatureEnabled(info, "factory");
-  const { projects, labelled, missingHeads, loaded } = useMemo(
+  const { projects, labelled, missingHeads, roleCreated, loaded } = useMemo(
     () => sidebarTeamProjects(enabled ? rows : [], enabled ? folderProjectId : null),
     [enabled, rows, folderProjectId],
   );
@@ -351,8 +390,9 @@ export function useSidebarTeamSessions(
     queries: projects.map((id) => ({
       ...roleSettings(id),
       ...sidebarObserver,
-      // Only keep the avatar's existing settings read active after its row disappears.
-      enabled: (query: Pick<Query, "state">) => labelled.has(id) && query.state.data !== undefined,
+      // Read settings for a role-created family; otherwise only keep the avatar's existing read.
+      enabled: (query: Pick<Query, "state">) =>
+        roleCreated.has(id) || (labelled.has(id) && query.state.data !== undefined),
     })),
     combine: (results) => results.map((result) => result.data?.enabled),
   });
@@ -391,6 +431,11 @@ export function useSidebarTeamSessions(
     const summaries = new Map<string, Conversation>();
     projects.forEach((id, index) => {
       if (settings[index] === false || refused.has(id)) return;
+      // A worker left heading its role's family, as when a restart didn't seat the new role.
+      for (const row of settings[index] === true ? rows : []) {
+        const head = row.family?.role_created ? row.family.representative_id : null;
+        if (head && row.project_id === id) hidden.add(head);
+      }
       for (const role of rosters[index] ?? []) {
         const sessionId = role.active_session_id;
         if (!sessionId) continue;

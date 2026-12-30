@@ -20,14 +20,7 @@ PROJECT_INSTRUCTIONS_REMOVED_NOTICE = (
     "no longer applies. The rest of your system prompt and launch context still applies. "
     + _SAVED_OUTPUT_PREVIEW_SUFFIX
 )
-PROJECT_INSTRUCTIONS_SESSION_START_NOTICE = (
-    "Omnigent: this session's project instructions changed after it launched. The current "
-    "versions below replace the matching mandate, role charter or persona, and related "
-    "guidance "
-    + _PRESERVED_CONTEXT_NOTICE
-    + "Follow them from now on. "
-    + _SAVED_OUTPUT_PREVIEW_SUFFIX
-)
+PROJECT_INSTRUCTIONS_SESSION_START_NOTICE = PROJECT_INSTRUCTIONS_UPDATED_NOTICE
 
 
 def compose_project_instructions_update(text: str | None) -> str:

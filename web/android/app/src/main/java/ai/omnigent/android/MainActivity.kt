@@ -68,6 +68,20 @@ internal fun isServerChange(
     }
 
 /**
+ * Whether the floating server pill stays up once the page's sidebar picker loads: for a
+ * workspace whose picker lacks Reload, and in debug builds for the native menu's sign-in
+ * faults (workspace, or an OIDC sign-in the shell owns).
+ */
+internal fun keepsServerPill(
+    workspace: Boolean,
+    shellOwnsOidcSignIn: Boolean,
+    pickerRendersReload: Boolean,
+    debugBuild: Boolean = BuildConfig.DEBUG,
+): Boolean =
+    (workspace && (debugBuild || !pickerRendersReload)) ||
+        (OidcAuthDebugMenu.IS_AVAILABLE && shellOwnsOidcSignIn)
+
+/**
  * The single WebView host. Mirrors the iOS `WebShellView` + `OmnigentWebView`:
  * loads the server-served SPA, installs the `window.omnigentNative` bridge, and
  * wires the native capabilities the web layer expects.
@@ -809,15 +823,15 @@ class MainActivity : AppCompatActivity() {
      * The web asked for the picker payload — proof the page hosts the
      * in-sidebar server picker, so selection lives there for this document.
      */
-    private fun onServerPickerRequested() {
+    private fun onServerPickerRequested(rendersReload: Boolean) {
         switchButton.removeCallbacks(revealSwitcherFallback)
-        // Workspace recovery and local sign-out stay natively reachable even
-        // when the current SPA also renders its sidebar server picker, as do the
-        // OIDC debug faults in debug builds.
-        val nativeMenu =
-            workspaceSession != null ||
-                (OidcAuthDebugMenu.IS_AVAILABLE && oidcSession?.canSignOut == true)
-        switchButton.visibility = if (nativeMenu) View.VISIBLE else View.GONE
+        val keepsPill =
+            keepsServerPill(
+                workspace = workspaceSession != null,
+                shellOwnsOidcSignIn = oidcSession?.canSignOut == true,
+                pickerRendersReload = rendersReload,
+            )
+        switchButton.visibility = if (keepsPill) View.VISIBLE else View.GONE
         emitServerPicker()
     }
 
@@ -833,11 +847,15 @@ class MainActivity : AppCompatActivity() {
         val payload =
             JSONObject()
                 .put("currentOrigin", origin)
+                // The server the user picked: its workspace (`?o=`), and its host if sign-in moved.
+                .put("currentServer", store.currentServerUrl())
                 .put("managedServers", JSONArray(store.managed.serverUrls))
                 .put(
                     "recentServers",
                     JSONArray(store.recentServers().filterNot(store.managed::includes)),
                 ).put("canSignOut", canSignOut())
+                // No browser chrome to reload from, so the picker offers it.
+                .put("offersReload", true)
         webView.evaluateJavascript(
             "window.__omnigentNativeEmitServerPicker && " +
                 "window.__omnigentNativeEmitServerPicker($payload);",
