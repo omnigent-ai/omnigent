@@ -2820,6 +2820,16 @@ async def _post_external_conversation_items(
             batch_capability.supported = True
 
 
+def _contained_transcript_size(path: Path, transcript_root: Path | None) -> int | None:
+    """Size of a sub-agent transcript, or ``None`` when it's missing or outside its root."""
+    if transcript_root is not None and contained_transcript_path(path, transcript_root) is None:
+        return None
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
 async def _forward_one_subagent(
     *,
     client: httpx.AsyncClient,
@@ -2847,14 +2857,9 @@ async def _forward_one_subagent(
     if transcript_root is not None and not _SANDBOXED_PLAIN_ID_RE.fullmatch(entry.subagent_id):
         return
     jsonl_path = subagents_dir / f"agent-{entry.subagent_id}.jsonl"
-    if (
-        transcript_root is not None
-        and contained_transcript_path(jsonl_path, transcript_root) is None
-    ):
-        return
-    try:
-        size = jsonl_path.stat().st_size
-    except OSError:
+    # A slow or hung filesystem must not stall the runner's event loop.
+    size = await asyncio.to_thread(_contained_transcript_size, jsonl_path, transcript_root)
+    if size is None:
         return
     if (
         size == entry.byte_offset

@@ -385,22 +385,27 @@ def test_line_number_gutter_grows_per_snippet_and_aligns_wrapped_lines(
     page.set_viewport_size({"width": 390, "height": 844})
     page.goto(chat_session_contract.url)
 
-    bodies = page.locator(_CODE_BODY)
     starts = []
     for index, count in enumerate((99, 100)):
-        rows = bodies.nth(index).locator("pre > code > span")
-        expect(rows).to_have_count(count)
-        offsets = rows.evaluate_all("""rows => {
+        # Highlighting replaces every row, so find and measure them in one step.
+        measured = page.wait_for_function(
+            """([selector, index, count]) => {
+            const body = document.querySelectorAll(selector)[index];
+            const rows = [...(body?.querySelectorAll("pre > code > span") ?? [])];
+            if (rows.length !== count) return null;
             const left = rows[0].getBoundingClientRect().left;
             const textOffsets = row => {
                 const range = document.createRange();
                 range.selectNodeContents(row.querySelector("span"));
                 return [...range.getClientRects()].filter(r => r.width).map(r => r.left - left);
             };
-            return [...textOffsets(rows[0]), ...textOffsets(rows.at(-1))];
-        }""")
-        # At least two fragments of the long first line, then the last numbered line.
-        assert len(offsets) >= 3
+            const offsets = [...textOffsets(rows[0]), ...textOffsets(rows.at(-1))];
+            // At least two fragments of the long first line, then the last numbered line.
+            return offsets.length >= 3 ? offsets : null;
+        }""",
+            arg=[_CODE_BODY, index, count],
+        )
+        offsets = measured.json_value()
         assert offsets == pytest.approx([offsets[0]] * len(offsets), abs=1)
         starts.append(offsets[0])
     assert starts[1] > starts[0] + 1

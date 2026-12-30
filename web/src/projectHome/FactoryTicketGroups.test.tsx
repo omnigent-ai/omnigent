@@ -1,5 +1,5 @@
 // Grouping journeys guard action intersections, cache refresh and mixed-version refusals.
-import { memo, Profiler, useState } from "react";
+import { useState } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -14,7 +14,7 @@ import {
   type Ticket,
 } from "@/lib/factoryApi";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
-import { TicketCards } from "./FactoryTicketCards";
+import { FactoryTicketBoard } from "./FactoryTicketBoard";
 import { serveFactoryHttp } from "@/test/factoryHttp";
 
 const PROJECT = "0123456789abcdef0123456789abcdef";
@@ -86,10 +86,12 @@ afterEach(() => vi.unstubAllGlobals());
 
 it("keeps a grouped card list out of unrelated layout commits", async () => {
   const requests: string[] = [];
-  const commits = vi.fn();
-  const unread: string[] = [];
+  const rendered = vi.fn();
   const groupedTicket: Ticket = {
-    id: "one",
+    get id() {
+      rendered();
+      return "one";
+    },
     title: "Synthetic grouped ticket",
     description: "",
     stage_id: "open",
@@ -104,6 +106,8 @@ it("keeps a grouped card list out of unrelated layout commits", async () => {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
     requests.push(url.pathname + url.search);
+    if (url.pathname.endsWith("/summary"))
+      return Response.json({ stages: [{ id: "open", count: 1, more: false }] });
     if (url.pathname.endsWith("/lanes"))
       return Response.json({
         group: "owner",
@@ -116,26 +120,10 @@ it("keeps a grouped card list out of unrelated layout commits", async () => {
         group: "owner",
         lanes: [{ value: "owner@example.com", stages: [{ id: "open", count: 1, more: false }] }],
       });
-    return Response.json({ data: [groupedTicket], next_cursor: null });
-  });
-  // The adapter profiles the real list and receives the cell's actual ticket array.
-  const Cards = memo(function Cards({
-    tickets,
-    emptyLabel,
-  }: {
-    tickets: Ticket[];
-    emptyLabel: string;
-  }) {
-    return (
-      <Profiler id="grouped cards" onRender={commits}>
-        <TicketCards
-          tickets={tickets}
-          unread={unread}
-          selectedTicketId={null}
-          emptyLabel={emptyLabel}
-        />
-      </Profiler>
-    );
+    const response = Response.json({ data: [groupedTicket], next_cursor: null });
+    // Keep the id getter so mapping the real list records renders before card memoization.
+    response.json = async () => ({ data: [groupedTicket], next_cursor: null });
+    return response;
   });
   function Layout() {
     const [clearance, setClearance] = useState(false);
@@ -144,16 +132,22 @@ it("keeps a grouped card list out of unrelated layout commits", async () => {
         <button type="button" onClick={() => setClearance(!clearance)}>
           Change clearance
         </button>
-        <FactoryTicketGroups
+        <FactoryTicketBoard
           projectId={PROJECT}
           projectName="Synthetic"
-          actions={{}}
-          viewerId={null}
           stages={stages}
-          group="owner"
-          stageCounts={new Map()}
+          initialStageId="open"
+          canEdit={false}
+          groupings={["owner"]}
+          groupingsReported
+          betaViews={null}
+          viewNavigation={null}
+          rulesOpen={false}
+          rulesView={null}
+          searchQuery=""
+          selectedTicketId={null}
+          scrollPaused={false}
           overlayClearance={clearance ? "1rem" : undefined}
-          renderCards={(tickets, emptyLabel) => <Cards tickets={tickets} emptyLabel={emptyLabel} />}
         />
       </>
     );
@@ -168,12 +162,19 @@ it("keeps a grouped card list out of unrelated layout commits", async () => {
       </TooltipProvider>
     </QueryClientProvider>,
   );
-  await screen.findByRole("link", { name: "Synthetic grouped ticket" });
+  fireEvent.keyDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+    key: "ArrowDown",
+  });
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "Owner" }));
+  await within(await screen.findByTestId("factory-ticket-groups")).findByRole("link", {
+    name: "Synthetic grouped ticket",
+  });
   await waitFor(() => expect(client.isFetching()).toBe(0));
-  const before = commits.mock.calls.length;
+  expect(rendered).toHaveBeenCalled();
+  rendered.mockClear();
   const reads = requests.length;
   fireEvent.click(screen.getByRole("button", { name: "Change clearance" }));
-  expect(commits).toHaveBeenCalledTimes(before);
+  expect(rendered).not.toHaveBeenCalled();
   expect(requests).toHaveLength(reads);
   view.unmount();
   client.clear();

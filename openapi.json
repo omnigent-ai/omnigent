@@ -9694,6 +9694,10 @@
             "title": "Sharing Mode",
             "type": "string"
           },
+          "sharing_settings_editable": {
+            "title": "Sharing Settings Editable",
+            "type": "boolean"
+          },
           "sibling_other_project_standalone": {
             "default": false,
             "title": "Sibling Other Project Standalone",
@@ -9808,6 +9812,7 @@
           "databricks_features",
           "managed_sandboxes_enabled",
           "user_directory_available",
+          "sharing_settings_editable",
           "sandbox_provider",
           "sandbox_providers",
           "enabled_connections",
