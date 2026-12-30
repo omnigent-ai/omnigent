@@ -5,7 +5,11 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
-import { isExplicitlyUnread, resetReadStateForTests } from "@/hooks/useUnseenConversations";
+import {
+  isExplicitlyUnread,
+  resetReadStateForTests,
+  seedReadState,
+} from "@/hooks/useUnseenConversations";
 import type * as LastAssistantText from "@/lib/lastAssistantText";
 import {
   readProjectKanbanPlacements,
@@ -137,5 +141,27 @@ describe("ProjectKanbanBoard", () => {
     await moveRunningCardTo("Done");
     expect(titlesIn("Done")).toEqual(["Review open PRs", "Review PR 102"]);
     expect(isExplicitlyUnread("running")).toBe(false);
+  });
+
+  it("returns a card moved out of Unread to its live lane when it is marked read", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("{}", { status: 200 })),
+    );
+    const user = userEvent.setup();
+    writeProjectKanbanNestedCards(true);
+    seedReadState([{ id: "head", viewer_last_seen: 0 }]);
+    renderBoard();
+    expect(titlesIn("Unread")).toEqual(["Review open PRs"]);
+
+    await user.click(screen.getByRole("button", { name: "Actions for Review open PRs" }));
+    await user.click(await screen.findByTestId("kanban-card-move-to"));
+    fireEvent.click(await screen.findByTestId("kanban-card-move-to-Working"));
+    expect(titlesIn("Working")).toEqual(["Review open PRs", "Review PR 102"]);
+
+    await user.click(screen.getByRole("button", { name: "Actions for Review open PRs" }));
+    await user.click(await screen.findByTestId("mark-read-conversation"));
+    expect(titlesIn("Done")).toEqual(["Review open PRs"]);
+    expect(readProjectKanbanPlacements()).toEqual({});
   });
 });

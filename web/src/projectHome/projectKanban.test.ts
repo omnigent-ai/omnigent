@@ -235,10 +235,11 @@ describe("project kanban", () => {
     expect(nestedAttentionLabel(card)).toBeNull();
   });
 
-  it("accepts a card on any other lane, marking it read on Done and unread on Unread", () => {
-    const card = (column: StatusBucket) => ({
-      conversation: row("a", 1),
-      members: [],
+  it("accepts a card on any other lane, but never a muted session in Unread", () => {
+    const muted = { ...row("m", 1), labels: { [MUTED_LABEL_KEY]: "1" } } as Conversation;
+    const card = (column: StatusBucket, conversation = row("a", 1)) => ({
+      conversation,
+      members: [conversation],
       column,
       attentionMembers: [],
     });
@@ -249,20 +250,10 @@ describe("project kanban", () => {
     expect(kanbanDrop(card("Done"), "Draft")).toEqual({ readChange: null });
     expect(kanbanDrop(card("Working"), "Needs attention")).toEqual({ readChange: null });
     for (const column of KANBAN_COLUMNS) expect(kanbanDrop(card(column), column)).toBeNull();
-  });
-
-  it("never drops a muted session into Unread", () => {
-    const muted = { ...row("a", 1), labels: { [MUTED_LABEL_KEY]: "1" } } as Conversation;
-    const card = (column: StatusBucket) => ({
-      conversation: muted,
-      members: [muted],
-      column,
-      attentionMembers: [],
-    });
-    expect(kanbanDrop(card("Done"), "Unread")).toBeNull();
-    expect(kanbanDrop(card("Needs attention"), "Unread")).toBeNull();
+    expect(kanbanDrop(card("Done", muted), "Unread")).toBeNull();
+    expect(kanbanDrop(card("Needs attention", muted), "Unread")).toBeNull();
     // Clearing unread output stays available.
-    expect(kanbanDrop(card("Unread"), "Done")).toEqual({ readChange: "mark_read" });
+    expect(kanbanDrop(card("Unread", muted), "Done")).toEqual({ readChange: "mark_read" });
   });
 
   describe("placements", () => {
@@ -292,7 +283,7 @@ describe("project kanban", () => {
           lane: "Done",
           key: kanbanPlacementKey(session),
           readStateOf: "failed",
-          flaggedUnread: false,
+          unread: false,
           placedAt: 5,
         },
       });
@@ -307,6 +298,11 @@ describe("project kanban", () => {
         { background_work_running: true },
         { labels: { "omnigent.last_task_error_at": "12" } },
       ];
+      // Without pending approvals the per-process revision is ignored, so a reset keeps it.
+      for (const revision of [0, undefined]) {
+        const reset = { ...session, pending_elicitations_revision: revision } as Conversation;
+        expect(placedKanbanColumn(reset, "Needs attention", placements, notFlagged)).toBe("Done");
+      }
       for (const change of changes) {
         const changed = { ...session, ...change } as Conversation;
         expect(placedKanbanColumn(changed, "Needs attention", placements, notFlagged)).toBe(
@@ -324,9 +320,20 @@ describe("project kanban", () => {
         6,
       );
       expect(Object.keys(withoutKanbanPlacements(both, ["failed"]))).toEqual(["other"]);
+      // Moving it back to its live lane drops the placement.
+      expect(
+        placeKanbanCard(
+          placements,
+          cardOf(session),
+          "Needs attention",
+          liveColumnOf,
+          notFlagged,
+          7,
+        ),
+      ).toEqual({});
     });
 
-    it("releases the whole card when its head is marked read or unread", () => {
+    it("releases the whole card when its head is read or marked unread", () => {
       const flagged = new Set<string>();
       const isFlaggedUnread = (id: string) => flagged.has(id);
       const head = { ...row("parent", 1, true), status: "idle", updated_at: 10 } as Conversation;
@@ -392,20 +399,6 @@ describe("project kanban", () => {
           notFlagged,
         ),
       ).toBe("Needs attention");
-    });
-
-    it("drops the placement of a card moved back to its live lane", () => {
-      const session = failed();
-      const placed = placeKanbanCard({}, cardOf(session), "Done", liveColumnOf, notFlagged, 5);
-      const back = placeKanbanCard(
-        placed,
-        cardOf(session),
-        "Needs attention",
-        liveColumnOf,
-        notFlagged,
-        6,
-      );
-      expect(back).toEqual({});
     });
 
     it("places every member of a family card, so the whole card moves", () => {

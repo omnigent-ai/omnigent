@@ -16,28 +16,26 @@ const placement = (placedAt: number): ProjectKanbanPlacement => ({
   lane: "Done",
   key: "[]",
   readStateOf: "session",
-  flaggedUnread: false,
+  unread: false,
   placedAt,
 });
 
 describe("project kanban placements", () => {
-  it("ignores unreadable storage and malformed entries", () => {
+  it("reads back the newest valid placements and clears storage when none remain", () => {
     expect(parseProjectKanbanPlacements("")).toEqual({});
     expect(parseProjectKanbanPlacements("not json")).toEqual({});
     expect(parseProjectKanbanPlacements("[]")).toEqual({});
-    expect(
-      parseProjectKanbanPlacements(
-        JSON.stringify({
-          kept: placement(1),
-          unknownLane: { ...placement(1), lane: "Archived" },
-          noKey: { lane: "Done", readStateOf: "session", flaggedUnread: false, placedAt: 1 },
-          noReadState: { lane: "Done", key: "[]", placedAt: 1 },
-        }),
-      ),
-    ).toEqual({ kept: placement(1) });
-  });
+    localStorage.setItem(
+      PROJECT_KANBAN_PLACEMENTS_STORAGE_KEY,
+      JSON.stringify({
+        kept: placement(1),
+        unknownLane: { ...placement(1), lane: "Archived" },
+        noKey: { lane: "Done", readStateOf: "session", unread: false, placedAt: 1 },
+        noReadState: { lane: "Done", key: "[]", placedAt: 1 },
+      }),
+    );
+    expect(readProjectKanbanPlacements()).toEqual({ kept: placement(1) });
 
-  it("keeps only the newest placements and clears storage when none remain", () => {
     const many = Object.fromEntries(
       Array.from({ length: PROJECT_KANBAN_PLACEMENT_LIMIT + 2 }, (_, index) => [
         `s${index}`,

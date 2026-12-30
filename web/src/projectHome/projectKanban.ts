@@ -207,10 +207,13 @@ export function kanbanDrop(card: KanbanCard, target: StatusBucket): KanbanDrop |
  */
 export function kanbanPlacementKey(row: Conversation): string {
   const running = row.status === "running" || Boolean(row.background_work_running);
+  const pending = row.pending_elicitations_count ?? 0;
   return JSON.stringify([
     row.status ?? null,
-    row.pending_elicitations_count ?? 0,
-    row.pending_elicitations_revision ?? null,
+    pending,
+    // The revision catches a same-count approval swap. It is per server process,
+    // so a reset can only send a card with pending approvals back to Needs attention.
+    pending > 0 ? (row.pending_elicitations_revision ?? null) : null,
     row.blocked_on ?? null,
     Boolean(row.background_work_running),
     row.labels?.["omnigent.last_task_error_at"] ?? null,
@@ -218,21 +221,21 @@ export function kanbanPlacementKey(row: Conversation): string {
   ]);
 }
 
-/** Whether the viewer has flagged a session unread by hand. */
-export type IsFlaggedUnread = (sessionId: string) => boolean;
+/** Whether the viewer has the session unread: unseen output, or flagged unread by hand. */
+export type IsUnread = (sessionId: string) => boolean;
 
 /**
  * Whether the placement still applies: the session's state is unchanged and its
- * card head is still flagged unread, or still not. A session that can't be
- * flagged unread never holds its own Unread placement.
+ * card head is still unread, or still read. A session that can't be flagged
+ * unread never holds its own Unread placement.
  */
 function placementHolds(
   row: Conversation,
   placement: ProjectKanbanPlacement,
-  isFlaggedUnread: IsFlaggedUnread,
+  isUnread: IsUnread,
 ): boolean {
   if (placement.key !== kanbanPlacementKey(row)) return false;
-  if (isFlaggedUnread(placement.readStateOf) !== placement.flaggedUnread) return false;
+  if (isUnread(placement.readStateOf) !== placement.unread) return false;
   return !(placement.lane === "Unread" && placement.readStateOf === row.id && !canFlagUnread(row));
 }
 
@@ -241,10 +244,10 @@ export function placedKanbanColumn(
   row: Conversation,
   liveColumn: StatusBucket,
   placements: ProjectKanbanPlacements,
-  isFlaggedUnread: IsFlaggedUnread,
+  isUnread: IsUnread,
 ): StatusBucket {
   const placement = placements[row.id];
-  if (placement === undefined || !placementHolds(row, placement, isFlaggedUnread)) {
+  if (placement === undefined || !placementHolds(row, placement, isUnread)) {
     return liveColumn;
   }
   return placement.lane;
@@ -257,13 +260,11 @@ export function placedKanbanColumn(
 export function releasedKanbanPlacements(
   rows: readonly Conversation[],
   placements: ProjectKanbanPlacements,
-  isFlaggedUnread: IsFlaggedUnread,
+  isUnread: IsUnread,
 ): string[] {
   return rows.flatMap((row) => {
     const placement = placements[row.id];
-    return placement !== undefined && !placementHolds(row, placement, isFlaggedUnread)
-      ? [row.id]
-      : [];
+    return placement !== undefined && !placementHolds(row, placement, isUnread) ? [row.id] : [];
   });
 }
 
@@ -278,7 +279,7 @@ export function placeKanbanCard(
   card: KanbanCard,
   target: StatusBucket,
   liveColumnOf: (row: Conversation) => StatusBucket,
-  isFlaggedUnread: IsFlaggedUnread,
+  isUnread: IsUnread,
   placedAt: number,
 ): ProjectKanbanPlacements {
   const next: Record<string, ProjectKanbanPlacement> = withoutKanbanPlacements(
@@ -286,14 +287,14 @@ export function placeKanbanCard(
     card.members.map((member) => member.id),
   );
   const readStateOf = card.conversation.id;
-  const flaggedUnread = isFlaggedUnread(readStateOf);
+  const unread = isUnread(readStateOf);
   for (const member of card.members) {
     if (liveColumnOf(member) === target) continue;
     next[member.id] = {
       lane: target,
       key: kanbanPlacementKey(member),
       readStateOf,
-      flaggedUnread,
+      unread,
       placedAt,
     };
   }

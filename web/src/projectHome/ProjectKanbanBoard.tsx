@@ -192,6 +192,15 @@ function markCardUnread(card: KanbanCard) {
   markConversationUnread(card.conversation.id, card.conversation.updated_at);
 }
 
+/** Whether each of `rows` is unread for the viewer; sessions not among them count only a hand flag. */
+function unreadAmong(rows: readonly Conversation[]): (sessionId: string) => boolean {
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return (sessionId) => {
+    const row = byId.get(sessionId);
+    return isExplicitlyUnread(sessionId) || (row !== undefined && isUnseen(row));
+  };
+}
+
 function liveColumnOf(row: Conversation): StatusBucket {
   return statusBucket(row, showsUnreadFor(row, isUnseen(row)), hasSessionDraft(row.id));
 }
@@ -209,7 +218,7 @@ function moveCardToLane(card: KanbanCard, target: StatusBucket) {
       card,
       target,
       liveColumnOf,
-      isExplicitlyUnread,
+      unreadAmong(card.members),
       Date.now(),
     ),
   );
@@ -257,14 +266,15 @@ export function ProjectKanbanBoard({
   );
   const nestedCards = useProjectKanbanNestedCardsPreference();
   const placements = useProjectKanbanPlacements();
+  const isUnread = useMemo(() => unreadAmong(rows), [rows]);
   useEffect(() => {
-    const released = releasedKanbanPlacements(rows, placements, isExplicitlyUnread);
+    const released = releasedKanbanPlacements(rows, placements, isUnread);
     if (released.length === 0) return;
     writeProjectKanbanPlacements(withoutKanbanPlacements(readProjectKanbanPlacements(), released));
-  }, [rows, placements, readStateVersion]);
+  }, [rows, placements, isUnread, readStateVersion]);
   const columns = kanbanColumns(
     rows,
-    (row) => placedKanbanColumn(row, liveColumnOf(row), placements, isExplicitlyUnread),
+    (row) => placedKanbanColumn(row, liveColumnOf(row), placements, isUnread),
     { nestedCards },
   );
   const arrivedIds = useArrivedIds(rows, query.isSuccess);
