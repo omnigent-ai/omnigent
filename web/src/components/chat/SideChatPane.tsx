@@ -49,6 +49,7 @@ import {
 import {
   BubbleView,
   WorkingIndicatorRow,
+  replyHandoff,
   bubbleKey,
   computeIsWorking,
   computeIsTurnActive,
@@ -854,7 +855,11 @@ export function SideChatPane({
                   </FactoryCardPinsProvider>
                 </FactoryTicketLinksProvider>
               </EditSentMessageContext.Provider>
-              <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
+              <WorkingIndicatorRow
+                key={childId}
+                show={showsWorkingRow}
+                handoff={replyHandoff(bubbles)}
+              />
               {!showsWorkingRow && launch !== null && (
                 <RunnerStartingIndicator variant="row" status={launch} />
               )}

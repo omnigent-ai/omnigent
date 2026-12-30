@@ -19,7 +19,10 @@ export function FactoryAccessRow({
     <div className="flex min-w-0 items-center gap-2 text-sm">
       <FactoryAvatar name={name || id} colorKey={id} />
       <div className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate" title={showIdTitle ? id : undefined}>
+        <span
+          className={showIdTitle ? "truncate" : "break-words whitespace-normal"}
+          title={showIdTitle ? id : undefined}
+        >
           {name || id}
         </span>
         {description && <div className="text-xs text-muted-foreground">{description}</div>}
