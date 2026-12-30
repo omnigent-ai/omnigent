@@ -2624,7 +2624,8 @@ def _accumulate_session_usage(
     new_current = conversation_store.increment_session_usage(session_id, delta)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
-    if conv is not None:
+    # Empty when the session was deleted first: its tokens weren't stored.
+    if conv is not None and new_current:
         notify_token_usage(
             conv,
             TurnTokens(

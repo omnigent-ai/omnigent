@@ -71,6 +71,7 @@ def test_usage_growth_is_measured_against_the_stored_row(
         "output_tokens": 20,
     }
     # A session deleted before the write stores nothing, so nothing grew.
+    assert conversation_store.increment_session_usage(uuid4().hex, {"input_tokens": 1}) == {}
     assert conversation_store.set_session_usage(
         uuid4().hex, {"input_tokens": 500}, growth_keys=keys
     ) == {"input_tokens": 0, "output_tokens": 0}

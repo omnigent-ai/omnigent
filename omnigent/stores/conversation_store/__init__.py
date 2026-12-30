@@ -2592,7 +2592,8 @@ class ConversationStore(ABC):
             ``{"input_tokens": 1000, "total_cost_usd": 0.05,
             "by_model": {"claude-sonnet-4-6": {"input_tokens": 1000,
             "total_cost_usd": 0.05}}}``.
-        :returns: The updated ``session_usage`` dict after the increment.
+        :returns: The updated ``session_usage`` dict after the increment, or
+            ``{}`` (nothing written) if the session no longer exists.
         """
         ...
 

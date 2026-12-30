@@ -429,6 +429,14 @@ async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
     assert _token_usage_events(caplog) == [
         (session_id, {**ids, "model": "example-model", **counts})
     ]
+    # Deleted before its usage was stored: the retained snapshot logs no tokens.
+    caplog.clear()
+    assert await conversations.delete_conversation(session_id, run_delete_hooks=False)
+    _accumulate_session_usage(
+        {"usage": usage}, session_id, conversations, conversation=conversation
+    )
+    assert session_hooks.flush_session_hooks(timeout=budget(5.0))
+    assert _token_usage_events(caplog) == []
 
 
 @pytest.mark.asyncio

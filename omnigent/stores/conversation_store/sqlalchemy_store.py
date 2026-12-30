@@ -4771,7 +4771,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_id: The conversation to update.
         :param delta: Usage increments (see
             :meth:`ConversationStore.increment_session_usage`).
-        :returns: The updated ``session_usage`` dict.
+        :returns: The updated ``session_usage`` dict, or ``{}`` if the session is gone.
         """
         import json
 
@@ -4789,7 +4789,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             raw_usage = session.scalars(q).first()
             current: dict[str, Any] = dict(json.loads(raw_usage)) if raw_usage else {}
             apply_session_usage_delta(current, delta)
-            session.execute(
+            result = session.execute(
                 update(SqlConversationMetadata)
                 .where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
@@ -4797,7 +4797,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .values(session_usage=json.dumps(current))
             )
-            return current
+            # The session is gone, so nothing was stored.
+            return current if cast(_RowCountResult, result).rowcount else {}
 
         return run_write_transaction(
             self._session_immediate,
