@@ -10,10 +10,12 @@ public ``PolicyEngine.apply_state_updates`` against a real store.
 
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 
 from omnigent.db.utils import now_epoch, utc_day
-from omnigent.policies.builtins.cost import user_daily_cost_budget
+from omnigent.policies.builtins.cost import user_daily_cost_budget, user_period_cost_budget
 from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.schema import USER_DAILY_ASK_APPROVED_STATE_KEY
 from omnigent.policies.types import EvaluationContext
@@ -31,6 +33,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.cost_days import earlier_day_in_period
 
 
 def _engine_with_owner(
@@ -156,4 +159,122 @@ async def test_approval_updates_in_memory_so_same_engine_does_not_reask(
     second = await engine.evaluate(ctx)
     # WITHOUT the in-memory refresh this would ASK again (stale snapshot);
     # WITH it, the $2 checkpoint is approved → ALLOW.
+    assert second.action == PolicyAction.ALLOW
+
+
+def _tool_call_policy(name: str, path: str, evaluate: object) -> FunctionPolicy:
+    return FunctionPolicy(
+        FunctionPolicySpec(
+            name=name,
+            on=[PhaseSelector(phase=Phase.TOOL_CALL, tool_name=None)],
+            function=FunctionRef(path=path),
+        ),
+        evaluate,
+    )
+
+
+def _engine_over_two_days(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    owner: str,
+    policies: list[FunctionPolicy],
+    daily_costs: dict[date, float],
+) -> PolicyEngine:
+    """Build an engine seeded, as the builder does, with the owner's days since the earliest."""
+    conv = conversation_store.create_conversation()
+    perms = SqlAlchemyPermissionStore(db_uri)
+    perms.ensure_user(owner)
+    perms.grant(owner, conv.id, 4)  # LEVEL_OWNER
+    for day, cost in daily_costs.items():
+        conversation_store.add_daily_cost(owner, day.isoformat(), cost)
+    return PolicyEngine(
+        policies=policies,
+        label_defs={},
+        ask_timeout=30,
+        conversation_id=conv.id,
+        initial_labels={},
+        initial_user_daily_cost=conversation_store.list_daily_cost_states(
+            owner, min(daily_costs).isoformat()
+        ),
+        conversation_store=conversation_store,
+    )
+
+
+_TOOL_CALL = EvaluationContext(
+    phase=Phase.TOOL_CALL,
+    content={"name": "sys_os_shell", "arguments": {}},
+    tool_name="sys_os_shell",
+)
+
+
+@pytest.mark.asyncio
+async def test_daily_approval_refreshes_todays_record_beside_earlier_day(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+) -> None:
+    today = date.fromisoformat(utc_day(now_epoch()))
+    period, earlier = earlier_day_in_period(today)
+    injected: list[list[dict]] = []
+
+    def record_injected_days(event: dict) -> dict:
+        injected.append(event["context"]["user_daily_cost"])
+        return {"result": "ALLOW"}
+
+    engine = _engine_over_two_days(
+        conversation_store,
+        db_uri,
+        "dave@example.com",
+        [
+            _tool_call_policy(
+                "daily",
+                "omnigent.policies.builtins.cost.user_daily_cost_budget",
+                user_daily_cost_budget(max_cost_usd=5.0, ask_thresholds_usd=[2.0]),
+            ),
+            _tool_call_policy(
+                "period",
+                "omnigent.policies.builtins.cost.user_period_cost_budget",
+                user_period_cost_budget(period=period, max_cost_usd=100.0),
+            ),
+            _tool_call_policy("injected_days", "tests.record_injected_days", record_injected_days),
+        ],
+        {earlier: 3.0, today: 3.0},
+    )
+
+    first = await engine.evaluate(_TOOL_CALL)
+    assert first.action == PolicyAction.ASK
+    engine.apply_state_updates(first.state_updates, approved=True)
+    await engine.evaluate(_TOOL_CALL)
+
+    approved_by_day = {day["day_utc"]: day["ask_approved_usd"] for day in injected[-1]}
+    assert approved_by_day == {earlier.isoformat(): 0.0, today.isoformat(): 2.0}
+
+
+@pytest.mark.asyncio
+async def test_period_approval_before_spend_today_does_not_reask_on_same_engine(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+) -> None:
+    today = date.fromisoformat(utc_day(now_epoch()))
+    period, earlier = earlier_day_in_period(today)
+    engine = _engine_over_two_days(
+        conversation_store,
+        db_uri,
+        "erin@example.com",
+        [
+            _tool_call_policy(
+                "period",
+                "omnigent.policies.builtins.cost.user_period_cost_budget",
+                user_period_cost_budget(
+                    period=period, max_cost_usd=100.0, ask_thresholds_usd=[50.0]
+                ),
+            )
+        ],
+        {earlier: 60.0},
+    )
+
+    first = await engine.evaluate(_TOOL_CALL)
+    assert first.action == PolicyAction.ASK
+    engine.apply_state_updates(first.state_updates, approved=True)
+
+    second = await engine.evaluate(_TOOL_CALL)
     assert second.action == PolicyAction.ALLOW

@@ -992,14 +992,10 @@ class PolicyEngine:
         from omnigent.db.account_authority import target_account_scope
         from omnigent.db.utils import now_epoch, utc_day
 
+        today = utc_day(now_epoch())
         with target_account_scope(owner.user_id, owner.generation):
-            self._store.set_daily_ask_approved(owner.user_id, utc_day(now_epoch()), approved)
-        # Keep the in-memory snapshot current so any later evaluate() on
-        # this engine sees the approval and doesn't re-ASK the checkpoint
-        # the user just approved — mirroring how the session policy's
-        # approval stays current via _apply_one(self._session_state, ...).
-        if self._user_daily_cost and len(self._user_daily_cost) > 0:
-            self._user_daily_cost[0]["ask_approved_usd"] = approved
+            self._store.set_daily_ask_approved(owner.user_id, today, approved)
+        self._mirror_todays_ask_approved(owner.user_id, today, approved)
 
     def _record_user_period_ask_approved(self, value: Any) -> None:
         """
@@ -1036,13 +1032,33 @@ class PolicyEngine:
 
         today = _utc_day(now_epoch())
         self._store.set_daily_ask_approved(owner, today, approved)
-        # Keep the in-memory snapshot current so any later evaluate() on
-        # this engine sees the approval and doesn't re-ASK the checkpoint
-        # the user just approved. Find today's record in the list.
-        for record in self._user_daily_cost:
+        self._mirror_todays_ask_approved(owner, today, approved)
+
+    def _mirror_todays_ask_approved(self, owner: str, today: str, approved: float) -> None:
+        """
+        Mirror an approval just stored for *today* into the seeded daily records.
+
+        Keeps a later evaluate() on this engine from re-asking the checkpoint the
+        user just approved. Like the store's upsert, adds a zero-cost record for
+        today when the seed has none; a seed without ``day_utc`` holds only today.
+
+        :param owner: The session owner's user id, e.g. ``"alice@example.com"``.
+        :param today: The UTC day the approval was stored for, e.g. ``"2026-08-25"``.
+        :param approved: The approved checkpoint (USD), e.g. ``2.0``.
+        """
+        records = self._user_daily_cost
+        if records is None:
+            return
+        if records and not any(record.get("day_utc") for record in records):
+            records[0]["ask_approved_usd"] = approved
+            return
+        for record in records:
             if record.get("day_utc") == today:
                 record["ask_approved_usd"] = approved
-                break
+                return
+        records.append(
+            {"cost_usd": 0.0, "ask_approved_usd": approved, "day_utc": today, "user_id": owner}
+        )
 
     def record_usage(
         self,
