@@ -10,6 +10,7 @@ import uuid
 from collections.abc import AsyncIterator, Sequence
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -37,6 +38,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.seen import seen_key
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -996,6 +998,58 @@ async def test_custom_grant_cleanup_refuses_manager_delete_before_any_cleanup(
     assert deleted.status_code == 200, deleted.text
     assert cleaned == [1, 0]
     assert (await client.get(path, headers=owner)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_wrapped_grant_cleanup_refuses_manager_delete_before_any_cleanup(
+    client_for: Any, db_uri: str, beta_doc_kind: str
+) -> None:
+    from omnigent.server.auth import SharingMode
+
+    engine = get_or_create_engine(db_uri)
+    cleaned: list[int] = []
+
+    class Provider(SharingPolicyProvider):
+        def cleanup_project_grants(self, project: Project, *, session: sa.orm.Session) -> bool:
+            removed = session.execute(
+                sa.delete(SqlProjectShare).where(
+                    SqlProjectShare.workspace_id == current_workspace_id(),
+                    SqlProjectShare.project_id == project.id,
+                    SqlProjectShare.user_id == MANAGER,
+                )
+            ).rowcount
+            cleaned.append(removed)
+            return False
+
+    shares = SqlProjectShareProvider(db_uri)
+    provider = Provider(
+        shares,
+        state=SimpleNamespace(sharing_mode=lambda: SharingMode.ON),
+        conversations=None,
+    )
+    app, client = client_for(
+        "factory",
+        auth_provider=UnifiedAuthProvider(source="header"),
+        project_access_provider=provider,
+    )
+    owner, manager = {"X-Forwarded-Email": OWNER}, {"X-Forwarded-Email": MANAGER}
+    project_id = await _create_project(client, headers=owner)
+    _seed(db_uri, project_id, namespace="on", owner=OWNER)
+    project = app.state.factory.project(project_id)
+    shares.grant(project, MANAGER, LEVEL_MANAGE, actor=OWNER)
+    path = f"/v1/projects/{project_id}"
+    assert (await client.post(f"{path}/tickets:delete-all", headers=manager)).status_code == 200
+    assert provider.level(project, MANAGER) == LEVEL_MANAGE
+    before = _factory_rows(db_uri, project_id)
+    grants = shares.grants(project, after=None, limit=10)
+    with recorded_statements(engines=[engine]) as statements:
+        refused = await client.delete(path, headers=manager)
+    assert refused.status_code == 404, refused.text
+    assert cleaned == []
+    assert not any(is_write_statement(sql) for sql in statements)
+    assert _factory_rows(db_uri, project_id) == before
+    assert shares.grants(project, after=None, limit=10) == grants
+    assert provider.level(project, MANAGER) == LEVEL_MANAGE
 
 
 @pytest.mark.asyncio

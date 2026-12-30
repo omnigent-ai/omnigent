@@ -2642,6 +2642,11 @@ class FactoryRuntime:
 
         provider = self._access_provider
         while isinstance(provider, SharingPolicyProvider):
+            if (
+                type(provider).cleanup_project_grants
+                is not SharingPolicyProvider.cleanup_project_grants
+            ):
+                return False
             provider = provider.inner
         cleanup = getattr(provider, "cleanup_project_grants", None)
         return (
