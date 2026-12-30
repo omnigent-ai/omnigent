@@ -56,8 +56,13 @@ def test_drag_project_order_persists_and_resets(
         stored = saved.value.json()["ordered_project_ids"]
         assert [id for id in stored if id in ids] == [ids[2], ids[0], ids[1]]
         expect(header).to_have_attribute("aria-expanded", "true")
-        page.reload()
-        expect(header).to_have_attribute("aria-expanded", "true")
+        # Projects can't be dragged until the reloaded page has read their saved order.
+        page.reload(wait_until="commit")
+        with page.expect_response(
+            lambda r: r.url.endswith("/v1/projects/order") and r.request.method == "GET"
+        ) as order_read:
+            expect(header).to_have_attribute("aria-expanded", "true")
+        order_read.value.finished()
         headers = page.locator(f'button[data-project-order-name^="{prefix}"]')
         expect(headers).to_have_count(3)
         for index, name in enumerate((names[2], names[0], names[1])):
