@@ -5728,7 +5728,7 @@ def test_materialize_inherited_gateway_name_preserves_explicit_values(
     provider = tomllib.loads(config_path.read_text())["model_providers"]["Managed"]
     expected_name = (
         "Managed Gateway"
-        if existing_name is None or (isinstance(existing_name, str) and not existing_name.strip())
+        if not isinstance(existing_name, str) or not existing_name.strip()
         else existing_name
     )
     assert provider["name"] == expected_name
@@ -5785,8 +5785,7 @@ def test_materialize_local_gateway_name_without_a_successful_probe(
     written = tomllib.loads(private_path.read_text())
     expected_name = (
         "inactive_gateway"
-        if configured_name is None
-        or (isinstance(configured_name, str) and not configured_name.strip())
+        if not isinstance(configured_name, str) or not configured_name.strip()
         else configured_name
     )
     repaired = written["model_providers"]["inactive_gateway"]
@@ -5795,11 +5794,49 @@ def test_materialize_local_gateway_name_without_a_successful_probe(
     assert repaired["auth"] == gateway["auth"]
     assert written["model_provider"] == "selected"
     assert written["model_providers"]["amazon-bedrock"] == providers["amazon-bedrock"]
-    assert "name" not in written["model_providers"]["non_gateway"]
+    assert written["model_providers"]["non_gateway"]["name"] == "non_gateway"
     assert source_path.read_text() == original
     first_write = private_path.read_text()
     assert materialize_codex_provider_config(private_home, overrides) == overrides
     assert private_path.read_text() == first_write
+
+
+@pytest.mark.parametrize(
+    ("inherited_name", "expected_name"),
+    [("Inherited", "Inherited"), (" ", "custom")],
+    ids=["inherited", "blank_inherited"],
+)
+def test_materialize_names_every_custom_provider_table(
+    tmp_path: Path, inherited_name: str, expected_name: str
+) -> None:
+    """Codex rejects a provider table without a name, so every custom table keeps one."""
+    import tomllib
+
+    from omnigent.inner.codex_executor import materialize_codex_provider_config
+
+    private_home = tmp_path / "codex-home"
+    private_home.mkdir()
+    config_path = private_home / "config.toml"
+    config_path.write_text(
+        '[model_providers.custom]\nbase_url = "https://other.example.test/v1"\n'
+        '[model_providers.amazon-bedrock.aws]\nregion = "us-east-1"\n'
+    )
+    effective_providers = {
+        "custom": {"name": inherited_name, "base_url": "https://other.example.test/v1"}
+    }
+
+    assert (
+        materialize_codex_provider_config(
+            private_home, [], effective_providers=effective_providers
+        )
+        == []
+    )
+
+    providers = tomllib.loads(config_path.read_text())["model_providers"]
+    assert providers["custom"]["name"] == expected_name
+    assert providers["custom"]["base_url"] == "https://other.example.test/v1"
+    # Built-in tables stay as written: Codex rejects unsupported fields there.
+    assert providers["amazon-bedrock"] == {"aws": {"region": "us-east-1"}}
 
 
 def test_materialize_ignores_non_gateway_effective_providers(

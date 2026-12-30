@@ -1642,12 +1642,23 @@ def materialize_codex_provider_config(
                 inline_provider[key] = value
             providers[provider_name] = inline_provider
             provider_config = inline_provider
+        resolved = (effective_providers or {}).get(provider_name)
+        effective = resolved if isinstance(resolved, Mapping) else provider_config
+        display_name = provider_config.get("name")
+        if not isinstance(display_name, str) or not display_name.strip():
+            # Codex validates this file on its own when persisting hook trust, and a
+            # --remote TUI loads it without the launcher's layers, so every table
+            # needs a name. Fall back to the id once no layer names the provider.
+            inherited_name = effective.get("name")
+            provider_config["name"] = (
+                inherited_name
+                if isinstance(inherited_name, str) and inherited_name.strip()
+                else provider_name
+            )
         provider_config["request_max_retries"] = policy.max_retries
         provider_config["stream_max_retries"] = policy.max_retries
         if policy.timeout_per_request_s is not None:
             provider_config["stream_idle_timeout_ms"] = int(policy.timeout_per_request_s * 1000)
-        resolved = (effective_providers or {}).get(provider_name)
-        effective = resolved if isinstance(resolved, Mapping) else provider_config
         base_url = effective.get("base_url")
         if isinstance(base_url, str) and is_databricks_ai_gateway_url(base_url):
             configured_name = provider_config.get("name")
