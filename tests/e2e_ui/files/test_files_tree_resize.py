@@ -134,8 +134,10 @@ def test_the_tree_keeps_its_share_in_full_screen(
     docked_share = _box_width(tree) / docked_page
 
     sidebar.get_by_role("button", name="Full screen", exact=True).click()
-    # The conversations sidebar slides away too; wait until the page fills the 1920px window.
-    poll_until(lambda: _box_width(place) > 1900, timeout_s=10, interval_s=0.1)
+    # The conversations sidebar slides away too; wait until the page starts at the window's edge.
+    poll_until(
+        lambda: (place.bounding_box() or {"x": 1920})["x"] < 5, timeout_s=10, interval_s=0.1
+    )
     poll_until(
         lambda: abs(_box_width(tree) / _box_width(place) - docked_share) < 0.01,
         timeout_s=10,

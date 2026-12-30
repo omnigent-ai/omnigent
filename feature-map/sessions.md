@@ -701,8 +701,8 @@ the header menu), and each place is a separate entry point.
   Pi's own tools but reads, before `sys_terminal_launch`, `sys_terminal_send`
   and `sys_session_create`, and before `project_ticket_file` files on another
   board. Other Factory tools follow Omnigent policy only. The skill asks one
-  question per turn (goal, scope, review, then the plan), skipping what the brief
-  answers, and ends each on a question block.
+  question per turn (goal, scope, review, workflow stages, then the plan),
+  skipping what the brief answers, and ends each on a question block.
   Factory Lead and role chats have a **View board** header link that opens the project's board.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
@@ -1162,6 +1162,9 @@ browser.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or rejected.
+  Agents can read open proposal ids and times through `project_get`, with `yours`
+  marking their own; accepting a session's proposal, with or without edits, or
+  rejecting it sends that session an automatic outcome notice.
   They also see a board notice to **Review** waiting proposals.
   When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
   (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a

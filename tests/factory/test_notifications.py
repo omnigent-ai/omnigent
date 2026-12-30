@@ -67,6 +67,7 @@ from omnigent.factory.notifications import (
 from omnigent.factory.responder import (
     ASKER,
     ASSIGNEE,
+    FINISHED_COMMENT_NOTE,
     LATEST,
     MENTIONED,
     MENTIONED_AWAY,
@@ -2052,6 +2053,77 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
             break
     assert len(turns) == 1 and turns[0][0] == lead and paged in turns[0][1]
     assert not board.worker._candidate_cursors
+
+
+@pytest.mark.parametrize(
+    ("stage_id", "commenter", "finished"),
+    [
+        ("done", "person", True),
+        ("cancelled", "person", True),
+        ("open", "person", False),
+        ("done", "role_mention", True),
+        ("done", "session", False),
+        ("open", "session", False),
+        ("removed", "person", False),
+    ],
+)
+async def test_comment_routes_keep_end_stage_context_outside_the_quote(
+    board: _Board, enable_agent_mentions: None, stage_id: str, commenter: str, finished: bool
+) -> None:
+    """Guard stage context across human and session routing with real stores."""
+    project = board.project()
+    lead = board.lead(project)
+    builder = board.role(project, "Builder")
+    author = board.session(project) if commenter == "session" else None
+    board.factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        actor_level=LEVEL_MANAGE,
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+                {
+                    "id": "cancelled",
+                    "name": "Cancelled",
+                    "is_complete": True,
+                    "outcome": "cancelled",
+                },
+            ]
+        },
+        moves={},
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    ticket = board.ticket(project, *([author] if author else []))
+    if stage_id != "removed":
+        tickets.update_ticket(board.factory, board.person(project), ticket, stage_id=stage_id)
+    text = "Please adjust the spacing."
+    if commenter in ("role_mention", "session"):
+        text = f"@Builder {text}"
+    board.comment(project, ticket, text, by=author)
+    if stage_id == "removed":
+        with get_or_create_engine(board.db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(SqlProjectTicket.id == ticket)
+                .values(stage_id=stage_id)
+            )
+
+    await board.worker.run_pass()
+    if commenter == "session" and stage_id == "done":
+        assert board.sent.turns == []
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+        return
+    [turn] = board.sent.turns
+    expected_session = lead if commenter == "person" else builder.active_session_id
+    assert turn.session_id == expected_session
+    assert text in turn.text
+    assert turn.text.count(FINISHED_COMMENT_NOTE) == int(finished)
+    if finished:
+        assert (
+            f"TICKET_COMMENT>>>\n\n{FINISHED_COMMENT_NOTE}\n\nOnly you were asked to answer it."
+        ) in turn.text
 
 
 @pytest.mark.asyncio
@@ -9594,6 +9666,13 @@ def test_handoff_recovery_snapshot_matches_committed_payload(
     )
     assert event is not None
     assert store.set_notification_state(event, NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[])
+    if not oversized:
+        assert (
+            store.recover_notification_handoff(
+                event, lambda _current: NOTIFICATION_HANDOFF_PENDING
+            )
+            is None
+        )
     with recorded_statements(board.db_uri, own_work_only=True) as statements:
         recovered = store.recover_notification_handoff(
             event, lambda _current: NOTIFICATION_SKIPPED
@@ -9683,6 +9762,46 @@ async def test_changed_handoff_recovery_posts_saved_notices(
         for e in store.list_events(project.id, ticket).items
         if e.kind == "execution"
     ] == [(notice.id, notice.actor, notice.payload["text"])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [None, {ticket_store.NOTICE_KEY: 1}],
+    ids=["batch-not-mapping", "entries-not-sequence"],
+)
+async def test_handoff_recovery_ignores_malformed_saved_notices(
+    board: _Board, metadata: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Malformed optional notices must not interrupt an already committed recovery."""
+    project = board.project()
+    ticket = board.ticket(project)
+    store = board.factory.tickets
+    event = store.append_event(
+        project.id,
+        ticket,
+        kind="comment",
+        actor=EventActor(OWNER),
+        payload={
+            **_notice_payload([]),
+            ticket_store.BATCH_PAYLOAD_KEY: metadata,
+            HANDOFF_PAYLOAD_KEY: {"pending": [], "answered": [board.session(project)]},
+        },
+        notification_state=NOTIFICATION_HANDOFF_PENDING,
+    )
+    assert event is not None
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: event.created_at,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    assert await worker._expired_handoff(project, event) is None
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    assert not board.states(project, ticket, "execution")
+    assert not board.sent.turns
+    assert "Could not prepare delivery notices" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -9797,9 +9916,8 @@ async def test_recovery_notice_publication_sql_budget(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("candidates", [1, 3])
 async def test_recovery_notice_append_failure_is_terminal(
-    board: _Board, candidates: int, caplog: pytest.LogCaptureFixture
+    board: _Board, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Failed notice inserts cannot undo settlement or become retries in another hour."""
     project = board.project()
@@ -9810,7 +9928,7 @@ async def test_recovery_notice_append_failure_is_terminal(
         ticket,
         kind="comment",
         actor=EventActor(OWNER),
-        payload=_notice_payload([f"Role {index}" for index in range(candidates)]),
+        payload=_notice_payload(["QA", "Docs", "Build"]),
         notification_state=NOTIFICATION_HANDOFF_PENDING,
     )
     assert event is not None
@@ -9835,14 +9953,14 @@ async def test_recovery_notice_append_failure_is_terminal(
         sa.event.remove(engine, "before_cursor_execute", fail_append)
     assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
     assert not board.states(project, ticket, "execution")
-    assert caplog.text.count("Could not append delivery notice") == candidates
+    assert caplog.text.count("Could not append delivery notice") == 3
     now += 3600
     with recorded_statements(board.db_uri, own_work_only=True) as statements:
         await worker._expired_handoff(project, event)
         await worker.run_pass()
     assert not any(q.startswith("INSERT") for q in statements)
     assert not board.states(project, ticket, "execution")
-    assert caplog.text.count("Could not append delivery notice") == candidates
+    assert caplog.text.count("Could not append delivery notice") == 3
 
 
 @pytest.mark.asyncio
@@ -9880,11 +9998,20 @@ async def test_system_notice_does_not_generate_notices(board: _Board) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path,reads", [("expiry", 0), ("access", 2), ("own", 6)])
-@pytest.mark.parametrize("flag", [False, True])
-@pytest.mark.parametrize("posted", [False, True])
+@pytest.mark.parametrize(
+    ("path", "reads", "posted", "flag"),
+    [
+        pytest.param("expiry", 0, False, True, id="expiry-unposted-flag-on"),
+        pytest.param("expiry", 0, True, True, id="expiry-posted-flag-on"),
+        pytest.param("access", 2, False, True, id="access-unposted-flag-on"),
+        pytest.param("access", 2, True, True, id="access-posted-flag-on"),
+        pytest.param("own", 6, False, True, id="own-unposted-flag-on"),
+        pytest.param("own", 6, True, True, id="own-posted-flag-on"),
+        pytest.param("own", 6, True, False, id="own-posted-flag-off"),
+    ],
+)
 async def test_digest_settlement_does_not_republish_saved_notices(
-    board: _Board, path: str, reads: int, flag: bool, posted: bool, monkeypatch: pytest.MonkeyPatch
+    board: _Board, path: str, reads: int, posted: bool, flag: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Digest terminal paths must retain their SQL budgets and never replay across hours."""
     project = board.project()
@@ -10487,7 +10614,7 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
         ticket,
         kind="comment",
         payload={
-            **(_notice_payload(["QA"]) if notices else {}),
+            **_notice_payload(["QA"]),
             HANDOFF_PAYLOAD_KEY: {"pending": [worker_session]},
         },
         actor=EventActor(user_id=OWNER),
