@@ -34,11 +34,13 @@ from typing import cast
 import httpx
 
 from omnigent.debug_logging import debug_event
-from omnigent.mcp_selection import mcp_service_path
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE, mcp_service_path
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
 from omnigent.runner import pending_approvals
 from omnigent.runner.identity import (
+    ACTIVE_WATCHES_HEADER,
+    CLAUDE_SDK_PREAPPROVED_HEADER,
     GUARDED_TASK_CHANGE_HEADER,
     GUARDED_TASK_CHANGE_SDK_V1,
     GUARDED_TASK_CHANGE_V1,
@@ -429,7 +431,14 @@ class ProxyMcpManager:
                 else None,
             )
         try:
-            return await self._call_tool_with_operation(tool_name, arguments, operation_id)
+            if tool_name != "sys_watch_set":
+                return await self._call_tool_with_operation(tool_name, arguments, operation_id)
+            from omnigent.runner.watch import watch_admission
+
+            with watch_admission(self._session_id, operation_id) as watches_before:
+                return await self._call_tool_with_operation(
+                    tool_name, arguments, operation_id, watches_before=watches_before
+                )
         finally:
             if registry is not None:
                 registry.release_operation(self._session_id, operation_id)
@@ -439,8 +448,14 @@ class ProxyMcpManager:
         tool_name: str,
         arguments: _JsonObject,
         operation_id: str,
+        *,
+        watches_before: Callable[[], int] | None = None,
     ) -> str:
-        """Run one proxy call under an already-retained operation id."""
+        """Run one proxy call under an already-retained operation id.
+
+        :param watches_before: For ``sys_watch_set``, counts the watches the server
+            should treat as running ahead of this one.
+        """
         request_id = 1
         service, separator, upstream_name = tool_name.partition("__")
         managed = bool(separator and service in self._registry_services)
@@ -466,6 +481,14 @@ class ProxyMcpManager:
                     if sdk and sdk()
                     else GUARDED_TASK_CHANGE_V1,
                 }
+            if not managed and tool_name in ("sys_watch_set", "sys_reminder_set"):
+                sdk = self._claude_sdk_preapproved
+                wakeup_headers = dict(headers)
+                if sdk and sdk():
+                    wakeup_headers[CLAUDE_SDK_PREAPPROVED_HEADER] = "1"
+                if watches_before is not None:
+                    wakeup_headers[ACTIVE_WATCHES_HEADER] = str(watches_before())
+                return wakeup_headers
             return headers
 
         def _record_failure(
@@ -765,6 +788,15 @@ class ProxyMcpManager:
                 text = "\n".join(p for p in parts if p)
                 if is_error:
                     return json.dumps({"error": text})
+                if managed and service == FACTORY_MCP_SERVICE and wire_name == "ticket_get_url":
+                    from omnigent.runner.factory_ticket_links import complete_ticket_url
+
+                    return complete_ticket_url(
+                        self._omnigent_client,
+                        self._session_id,
+                        text,
+                        generation=request_generation,
+                    )
                 return text if text else json.dumps(result)
             return json.dumps(result)
 

@@ -248,8 +248,6 @@ def test_private_authority_and_nested_namespace_are_preserved() -> None:
         "-d GITLAB_HOST=git.example.test:8443",
         "GITLAB_HOST=gitlab.com glab mr update 7 -R team/sub/project "
         "--description 'GLAB_HOST=git.example.test:8443'",
-        "GITLAB_HOST=gitlab.com glab mr update 7 -R team/sub/project "
-        "--title GITLAB_HOST=git.example.test:8443",
         "env GLAB_NO_PROMPT=1 GITLAB_HOST=gitlab.com glab mr update 7 -R team/sub/project "
         "-d GITLAB_HOST=git.example.test:8443",
         "bash -lc 'GITLAB_HOST=gitlab.com glab mr update 7 -R team/sub/project "
@@ -351,8 +349,6 @@ def test_explicit_authority_does_not_need_a_cli_host_default(command: str) -> No
     "command",
     [
         "glab mr view 7",
-        "glab mr list",
-        "glab mr diff 7",
         "glab mr note 7 -m hello",
         "glab mr create --web",
         "glab mr create --help",

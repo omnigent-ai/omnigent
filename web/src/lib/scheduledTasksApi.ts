@@ -83,7 +83,7 @@ export type ScheduledTaskViewerRole = "owner" | "viewer";
 export type ScheduledTaskRunStatus =
   "scheduled" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "incomplete";
 
-export interface ScheduledTaskManagedBy {
+export interface VerifiedScheduledTaskManagedBy {
   kind: "slack_binding" | "connection_rule";
   project_id: string;
   connection_id: string;
@@ -92,6 +92,8 @@ export interface ScheduledTaskManagedBy {
   slack_channel_id: string | null;
   run_blocked_reason: string | null;
 }
+
+export type ScheduledTaskManagedBy = VerifiedScheduledTaskManagedBy | { kind: "unverified" };
 
 /**
  * A scheduled task, camelCased from the server's `_to_response` shape. The
@@ -174,6 +176,8 @@ export interface ScheduledTask {
    * completion badge without a per-row `/runs` fetch.
    */
   lastRunStatus: ScheduledTaskRunStatus | null;
+  /** The most recent run's error code, e.g. `"host_offline"`; `null` when it has none. */
+  lastRunErrorCode?: string | null;
   lastRunConversationId: string | null;
   /**
    * ISO-8601 timestamp of the next scheduled fire, computed by the SERVER's
@@ -408,6 +412,8 @@ interface ScheduledTaskWire {
   state: ScheduledTaskState;
   last_run_at: number | null;
   last_run_status: ScheduledTaskRunStatus | null;
+  // Absent on servers that predate it.
+  last_run_error_code?: string | null;
   last_run_conversation_id: string | null;
   next_run_at: string | null;
   // Absent on servers that predate sharing automations.
@@ -478,6 +484,18 @@ async function readJsonOrThrow<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
+// The codes a repeating automation's run is skipped with while its host is offline.
+const HOST_OFFLINE_ERROR_CODES: ReadonlySet<string> = new Set(["host_offline", "no_online_host"]);
+
+/** Whether the task's last run was skipped because its host was offline. */
+export function lastRunSkippedForOfflineHost(
+  task: Pick<ScheduledTask, "lastRunStatus" | "lastRunErrorCode">,
+): boolean {
+  return (
+    task.lastRunStatus === "skipped" && HOST_OFFLINE_ERROR_CODES.has(task.lastRunErrorCode ?? "")
+  );
+}
+
 function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
   return {
     id: wire.id,
@@ -486,7 +504,12 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     rrule: wire.rrule,
     triggerConfig: omnigentEventTriggerFromWire(wire.trigger_config),
     ownerUserId: wire.owner_user_id,
-    managedBy: wire.managed_by,
+    managedBy:
+      wire.managed_by != null &&
+      wire.managed_by.kind !== "slack_binding" &&
+      wire.managed_by.kind !== "connection_rule"
+        ? { kind: "unverified" }
+        : wire.managed_by,
     agentId: wire.agent_id,
     timezone: wire.timezone,
     createdAt: wire.created_at,
@@ -513,6 +536,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     state: wire.state,
     lastRunAt: wire.last_run_at,
     lastRunStatus: wire.last_run_status,
+    lastRunErrorCode: wire.last_run_error_code ?? null,
     lastRunConversationId: wire.last_run_conversation_id,
     nextRunAt: wire.next_run_at,
     viewerRole: wire.viewer_role ?? "owner",
@@ -865,27 +889,6 @@ export async function reportLocalTimezone(): Promise<void> {
   }
 }
 
-/** Read the stored Factory marker even if the editable template body has changed. */
-export function factoryWatcherTarget(
-  prompt: string | undefined,
-): { projectId: string; bindingId: string } | null {
-  const header = /^<!-- omnigent-trigger v1 ([^\n]*) -->\n/.exec(prompt ?? "");
-  if (!header) return null;
-  try {
-    const config = JSON.parse(header[1]);
-    const target = config?.factoryTarget;
-    return config?.source === "slack" &&
-      typeof target?.projectId === "string" &&
-      /^[0-9a-f]{32}$/.test(target.projectId) &&
-      typeof target?.bindingId === "string" &&
-      /^[0-9a-f]{32}$/.test(target.bindingId)
-      ? { projectId: target.projectId, bindingId: target.bindingId }
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Update mutable fields of a task (pause/reactivate/rename/reschedule). Only
  * the keys present in `input` are sent, matching the server's
@@ -1005,6 +1008,8 @@ interface AutomationFailureWire {
   scheduled_at: number;
   finished_at: number | null;
   error_code: string | null;
+  /** The agent's one-line reason, for a failure it reported. Absent from older servers. */
+  reason?: string | null;
 }
 
 export interface AutomationFailure {
@@ -1014,6 +1019,8 @@ export interface AutomationFailure {
   scheduledAt: number;
   finishedAt: number | null;
   errorCode: string | null;
+  /** The agent's one-line reason, for a failure it reported. */
+  reason?: string | null;
 }
 
 export interface AutomationFailurePage {
@@ -1029,6 +1036,7 @@ function failureFromWire(wire: AutomationFailureWire): AutomationFailure {
     scheduledAt: wire.scheduled_at,
     finishedAt: wire.finished_at,
     errorCode: wire.error_code,
+    reason: wire.reason ?? null,
   };
 }
 

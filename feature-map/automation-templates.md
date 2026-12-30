@@ -28,8 +28,11 @@ to customize.
   events this client doesn't offer. Its list row, its page and a workflow's
   automations list read "Runs on <events>" with no next run. On a sandbox, Save
   needs Continue one session.
-- `factory-intake`: a Factory project's Connections menu offers Jira, Linear,
-  GitHub and PagerDuty intake presets with the project and initial stage filled in.
+- `factory-intake`: open a Factory project's **Connections**, choose **Open**
+  for Jira, Linear, GitHub or PagerDuty, then **Set up automation** on its provider
+  page. Owners with source capabilities get the project and initial stage filled in;
+  without a stage the button is disabled with a reason. **Account settings** opens
+  the provider's available personal settings. Readers get no setup controls.
   A generated title follows the provider; a custom title carries into new provider
   drafts, and a revisited provider restores its draft's title. Instructions
   ask for a bounded, best-effort search by source key/title and matching output
@@ -53,6 +56,13 @@ to customize.
   help text, and hide the Assignee condition; review requests start with link-back off.
   Pull request opened gains an optional Reviewer filter with a hint that it only sees
   reviewers requested before the first check after opening.
+- `pr-comments`: GitHub **New pull request comment** fires on new conversation
+  comments, line comments and reviews with a comment on matching pull requests. The
+  new comments one check finds on a pull request go to one session titled
+  `GitHub owner/repo#12 comments <newest comment time>`. It skips comments from before
+  the automation existed and comments ending with "Sent with Omnigent". It adds a
+  **Commenter** condition (equals or doesn't equal; `me` is the owner) and starts
+  with link-back off.
 - `google-calendar`: Google Calendar reads "Invite received on calendar primary", with no
   operator and the first condition row opening "where". **Meeting ended** fires once per
   occurrence and skips all-day, declined and earlier meetings. Calendars are typed by name
