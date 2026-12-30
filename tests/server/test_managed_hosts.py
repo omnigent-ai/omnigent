@@ -5130,7 +5130,7 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
 
     from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.host.frames import HostHelloFrame
-    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.host_registry import HostConnection, HostRegistry
     from omnigent.server.routes import sessions as sessions_module
     from omnigent.server.routes._sessions import orchestration
     from omnigent.stores.conversation_store import (
@@ -5145,9 +5145,11 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     conv_store = SqlAlchemyConversationStore(db_uri)
     host = _register_sleeping_host(host_store, "6d8f0a2c4e1b4d3f5a7c9e1b3d5f7a9c", online=True)
     registry = HostRegistry()
+    connected_tunnel: HostConnection | None = None
 
     def _connect_tunnel() -> None:
-        registry.register(
+        nonlocal connected_tunnel
+        connected_tunnel = registry.register(
             host.host_id,
             SimpleNamespace(),  # type: ignore[arg-type]
             HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=host.name),
@@ -5245,23 +5247,32 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
         # The request reads the host in its stale-tunnel check, then again as it joins the wake.
         await poll_until_async(lambda: len(host_reads) >= 2, timeout_s=5)
         release.set()
-    with pytest.raises(OmnigentError) as exc:
-        await asyncio.wait_for(recovery, 10)
+    if caller == "timer-after-host-reconnects":
+        # A host reconnecting here during the check keeps its tunnel, so the caller is served here.
+        runner_client, recovered = await asyncio.wait_for(recovery, 10)
+        assert runner_client is None
+        assert recovered.id == source.id
+    else:
+        # Without a local tunnel, the caller is sent elsewhere with the flag on or off.
+        with pytest.raises(OmnigentError) as exc:
+            await asyncio.wait_for(recovery, 10)
+        assert exc.value.code == ErrorCode.WRONG_REPLICA
     if requestless is not None:
         await asyncio.gather(requestless, return_exceptions=True)
     await asyncio.gather(*list(orchestration._managed_launch_tasks))
 
-    # Flag on or off, the host is then live on no tunnel here: the caller is sent elsewhere.
-    assert exc.value.code == ErrorCode.WRONG_REPLICA
     assert host_store.is_online(host.host_id) is True
-    # Each wake, the joined one too, ran in a task the conversation store started.
-    assert {task.get_coro().__name__ for task in started} == {"_run_managed_wake"}
     original = "tok-" + host.host_id[:6]
     if caller == "timer-after-host-reconnects":
-        # The wake no request started leaves the running, live host alone.
+        assert started == []
+        assert connected_tunnel is not None
+        assert registry.get(host.host_id) is connected_tunnel
         assert fake.resumed == []
+        assert fake.host_starts == []
         assert host_store.resolve_launch_token(host.host_id, original) is not None
     else:
+        # Each wake, the joined one too, ran in a task the conversation store started.
+        assert {task.get_coro().__name__ for task in started} == {"_run_managed_wake"}
         assert fake.resumed == [host.sandbox_id]
         (started,) = fake.host_starts
         assert host_store.resolve_launch_token(host.host_id, original) is None
