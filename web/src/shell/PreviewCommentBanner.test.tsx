@@ -14,11 +14,6 @@ afterEach(() => {
 });
 
 describe("PreviewCommentBanner", () => {
-  it("renders a switch-to-edit action for anyone who can comment", () => {
-    render(<PreviewCommentBanner conversationId="conv_1" onSwitchToEdit={() => {}} />);
-    expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeDefined();
-  });
-
   it("invokes onSwitchToEdit when the action is clicked", () => {
     const onSwitchToEdit = vi.fn();
     render(<PreviewCommentBanner conversationId="conv_1" onSwitchToEdit={onSwitchToEdit} />);

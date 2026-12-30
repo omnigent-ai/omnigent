@@ -15,17 +15,12 @@ from omnigent.factory.beta.reply_settings import REPLIES_OFF, reply_settings
 from omnigent.factory.connection_deliveries import ConnectionDelivery
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, ProjectIdentity
-from omnigent.factory.managed_tasks import SLACK
+from omnigent.factory.managed_tasks import SLACK, watcher_target
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.session_messaging import (
     MANAGER_TARGET_LABEL,
     ForwardingDestination,
     link_context,
-)
-from omnigent.factory.slack_trigger import factory_target
-from omnigent.server.routes.scheduled_task_permissions import (
-    owns_scheduled_task,
-    scheduled_task_owner_id,
 )
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
@@ -102,7 +97,7 @@ def forwarding_destination(
     # Read only the core task while the deployment gate is closed. Generic
     # scheduled sessions still use ordinary messaging in that case.
     task = tasks.get(task_id) if tasks is not None else None
-    target = factory_target(task.prompt) if task is not None else None
+    target = watcher_target(task.prompt) if task is not None else None
     if target is None and not marked:
         return None
 
@@ -121,15 +116,15 @@ def forwarding_destination(
         or task.project_id is not None
         or source.project_id is not None
         or task.session_id != source.id
-        or (marked is not None and marked != ":".join(target))
+        or target.kind != "slack_binding"
+        or (marked is not None and marked != f"{target.project_id}:{target.connection_id}")
     ):
         refuse()
     assert task is not None and target is not None
-    project_id, binding_id = target
+    project_id, binding_id = target.project_id, target.connection_id
     project = factory.project(project_id, refresh_gate=False)
     if (
         project is None
-        or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
         or not factory.enabled_for(project.user_id)
         or not factory_enabled(project.config)
     ):
@@ -142,6 +137,7 @@ def forwarding_destination(
     assert binding is not None
     from omnigent.factory.beta.slack_manager import manager_configuration
     from omnigent.factory.beta.watcher_health import watcher_matches
+    from omnigent.factory.beta.watcher_ownership import watcher_owned
     from omnigent.factory.managed_tasks import WatcherTarget
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
@@ -149,7 +145,9 @@ def forwarding_destination(
 
     canonical = manager_configuration(project.id, binding_id, binding["channel_id"])
     watcher = WatcherTarget(project.id, binding_id, "slack_binding")
-    if not watcher_matches(task, watcher, canonical=canonical):
+    if not watcher_owned(SLACK, binding, task) or not watcher_matches(
+        task, watcher, canonical=canonical
+    ):
         refuse()
     conversations = factory.conversation_store
     if conversations is None:
@@ -184,7 +182,7 @@ def forwarding_destination(
         )
     if marked is None:
         # The claimed binding above created this task, so its session may take the label.
-        conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: ":".join(target)})
+        conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: f"{project_id}:{binding_id}"})
         record(
             factory.beta,
             project.id,

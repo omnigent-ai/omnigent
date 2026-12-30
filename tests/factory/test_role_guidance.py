@@ -67,6 +67,24 @@ def _parts(text: str) -> list[str]:
     return [name for name, part in PARTS.items() if part in text]
 
 
+@ROLE_TEXTS
+def test_roles_reopen_finished_work_only_for_a_persons_request(text: str) -> None:
+    """Guard shared request authority, stage choice and completion instructions."""
+    flat = _flat(text)
+    for required in (
+        "If a person's comment, rather than another agent's, asks for more work or changes",
+        "ticket in an end stage, move it back before starting",
+        "Use the stage the person names, else the stage the work needs, "
+        "else the first active stage",
+        "as the ticket panel's Reopen button does",
+        "Say in your reply that you moved it",
+        "Reopen a cancelled ticket only when the person asks to resume the work",
+        "Thanks, questions and comments asking for nothing new don't reopen it",
+        "Post a final update again when it is finished",
+    ):
+        assert required in flat
+
+
 def test_lead_handles_explicit_requests_before_setup_only_for_a_new_project() -> None:
     """Guard request priority, brief eligibility and established-project protection."""
     setup = _flat(LEAD_SKILL.split("### Project setup\n", 1)[1].split(ROUTING_SECTION, 1)[0])
@@ -146,6 +164,33 @@ def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreemen
         "Don't try another identity or settings write",
     ):
         assert required in home
+
+
+def test_setup_asks_about_moving_work_and_plans_an_import_and_new_item_intake() -> None:
+    """Guard the move-from-another-queue question, its plan options and the Lead's part."""
+    skill = (FRAMEWORK_SKILLS_DIR / "setup-project" / "SKILL.md").read_text()
+    ask = _flat(skill.split("## 2. Ask the owner\n", 1)[1].split("## 3.", 1)[0])
+    assert ask.index("**Scope:**") < ask.index("**Moving work:**") < ask.index("**Review:**")
+    assert "which items come over and which side is the source of truth" in ask
+    plan = _flat(skill.split("## 4. Suggest the team\n", 1)[1].split("## 5.", 1)[0])
+    for required in (
+        "**Open items, from any source:** a one-time import",
+        "a watcher the owner adds in the board's **Connections** menu",
+        "When Connections doesn't support the source or isn't available, offer an automation",
+        "files only new items, after searching the board for each item's source link",
+        "so it doesn't replace the import",
+        "moves or closes tickets as their source items change",
+        "ask the owner how often each automation runs",
+        "the old dispatcher stops",
+        "the sync runs one way",
+    ):
+        assert required in plan
+    setup = _flat(skill.split("## 5. Set up the stages and team\n", 1)[1].split("## 6.", 1)[0])
+    assert "with its source link in the ticket description" in setup
+    assert "at the interval the owner chose" in setup
+    lead = _flat(LEAD_SKILL)
+    assert "run its import yourself and file each open item only once" in lead
+    assert "hand out that work yourself" in lead
 
 
 @ROLE_TEXTS
@@ -615,3 +660,18 @@ def test_the_router_gets_no_home_space_guidance() -> None:
     router = SimpleNamespace(id="router-id", is_lead=False)
     text = for_session(router, router_id="router-id", spaces_on=True)
     assert HOME_SPACE_HEADING not in text
+
+
+@ROLE_TEXTS
+def test_roles_follow_human_ticket_priorities(text: str) -> None:
+    """Guard queue precedence and human authority in Lead, router and worker instructions."""
+    flat = _flat(text)
+    for required in (
+        "Urgent, High, Medium, Low, then none",
+        "keeping today's order within a level",
+        "unless the project mandate, the role's instructions or a person says otherwise",
+        '`ticket_list` with `order: "priority"` for a stage',
+        "Don't change a ticket's priority on your own; only when a person asks",
+        "Filing at a requester's stated priority counts as that request",
+    ):
+        assert required in flat

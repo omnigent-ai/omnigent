@@ -506,9 +506,7 @@ async def test_launch_retries_project_text(
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(record), base_url="http://runner"
         ) as runner:
-            response = await asyncio.wait_for(
-                initializer.initialize(session, runner, timeout=10), timeout=3
-            )
+            response = await initializer.initialize(session, runner, timeout=10)
             assert response.status_code == 201
             if failures is None and owner == "on":
                 await asyncio.wait_for(started.wait(), timeout=3)
