@@ -15,17 +15,15 @@ import {
 } from "./projectHomeNavigation";
 import { useFactoryLead, useFactoryLeadStart } from "./useFactoryLead";
 
-/** Whether the URL names a current team session as the project's open side panel. */
+/** Whether the URL names a current team session as the side panel beside the project's view. */
 export function isProjectSessionPanelOpen(search: URLSearchParams, sessionId: string): boolean {
   return (
-    search.get(PROJECT_PANEL_SESSION_PARAM) === sessionId &&
-    !search.has(PROJECT_PANEL_TICKET_PARAM) &&
-    !search.has("tab")
+    search.get(PROJECT_PANEL_SESSION_PARAM) === sessionId && !search.has(PROJECT_PANEL_TICKET_PARAM)
   );
 }
 
 /**
- * Toggles the current Lead's session beside the board. Opening re-reads the roster first,
+ * Toggles the current Lead's session beside the project's view. Opening re-reads the roster first,
  * so a replaced Lead session never leaves a dead panel link.
  */
 export function useProjectLeadToggle(

@@ -67,7 +67,7 @@ const failedAssistantBubble: Extract<Bubble, { kind: "assistant" }> = {
   ],
 };
 
-it("omits hidden sub-agent wakes from visible row geometry", () => {
+it("omits empty assistant rows and hidden sub-agent wakes from visible row geometry", () => {
   const wake: Bubble = {
     kind: "user",
     itemId: "wake",
@@ -83,7 +83,13 @@ it("omits hidden sub-agent wakes from visible row geometry", () => {
     itemId: "timer",
     content: [{ type: "input_text", text: "[System: timer reminder fired]" }],
   };
-  const bubbles = [assistantBubble, wake, timer, bubble];
+  const empty: Bubble = { ...assistantBubble, items: [] };
+  const whitespace: Bubble = {
+    ...assistantBubble,
+    lifecycle: "streaming",
+    items: [{ kind: "text", itemId: null, text: " ", final: false }],
+  };
+  const bubbles = [assistantBubble, wake, timer, bubble, empty, whitespace];
   const visible = visibleTranscriptBubbles(bubbles);
 
   expect(visible).toEqual([assistantBubble, timer, bubble]);

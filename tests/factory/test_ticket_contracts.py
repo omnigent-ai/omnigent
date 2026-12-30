@@ -70,6 +70,42 @@ def service(store: Any, db_uri: str, project: str) -> Any:
         factory.close()
 
 
+def test_ticket_link_coordinates_are_authorized_and_workspace_bound(
+    service: Any, db_uri: str
+) -> None:
+    """Link coordinates require current project access and the request's workspace."""
+    factory, _ = service
+    with workspace_scope(123):
+        project_id = str(uuid.uuid4())
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Links", ALICE)
+        project = factory.settings.update(
+            project_id, actor_user_id=ALICE, changes={"enabled": True}
+        )
+        caller = FactoryCaller(ALICE, project, LEVEL_MANAGE)
+        ticket = tickets.create_ticket(factory, caller, title="Link")
+        expected = {
+            "ticket_url": None,
+            "workspace_id": 123,
+            "project_id": project.id,
+            "number": ticket["number"],
+        }
+        assert tickets.get_ticket_url(factory, caller, ticket["id"]) == expected
+        assert "ticket_url" not in ticket
+        assert "ticket_url" not in tickets.get_ticket(factory, caller, ticket["id"])
+        with pytest.raises(OmnigentError):
+            tickets.get_ticket_url(factory, replace(caller, level=0), ticket["id"])
+        with pytest.raises(OmnigentError):
+            tickets.get_ticket_url(factory, caller, str(uuid.uuid4()))
+        other_id = str(uuid.uuid4())
+        SqlAlchemyProjectStore(db_uri).create(other_id, "Other board", ALICE)
+        other = factory.settings.update(other_id, actor_user_id=ALICE, changes={"enabled": True})
+        with pytest.raises(OmnigentError):
+            tickets.get_ticket_url(factory, replace(caller, project=other), ticket["id"])
+    with workspace_scope(124):
+        with pytest.raises(OmnigentError):
+            tickets.get_ticket_url(factory, caller, ticket["id"])
+
+
 @contextlib.contextmanager
 def queries(store: Any) -> Any:
     captured = []

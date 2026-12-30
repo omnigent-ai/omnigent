@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import secrets
 import threading
+from collections import Counter
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import TracebackType
 from typing import Any
 
 import httpx
+import pytest
 
 from tests._helpers.live_server import find_free_port
 from tests._helpers.polling import poll_until
@@ -163,3 +167,42 @@ class OtlpTraceCollector:
         traceback: TracebackType | None,
     ) -> None:
         self.close()
+
+
+@contextlib.contextmanager
+def capture_otel_counters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[[str], dict[tuple[tuple[str, str], ...], int]]]:
+    """Capture real OTel SDK counter points without a global provider or exporter."""
+    from opentelemetry import metrics
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
+    monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
+
+    def read(metric_name: str) -> dict[tuple[tuple[str, str], ...], int]:
+        data = reader.get_metrics_data()
+        if data is None:
+            return {}
+        totals: Counter[tuple[tuple[str, str], ...]] = Counter()
+        for resource in data.resource_metrics:
+            for scope in resource.scope_metrics:
+                for metric in scope.metrics:
+                    if metric.name != metric_name:
+                        continue
+                    for point in metric.data.data_points:
+                        if not isinstance(point, NumberDataPoint):
+                            continue
+                        key = tuple(
+                            sorted((str(k), str(v)) for k, v in (point.attributes or {}).items())
+                        )
+                        totals[key] += int(point.value)
+        return dict(totals)
+
+    try:
+        yield read
+    finally:
+        provider.shutdown()

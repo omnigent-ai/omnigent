@@ -12861,6 +12861,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
+        TIMER_WAKE_FAILURE_LABEL_PREFIX,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -12892,12 +12893,14 @@ def _reject_server_reserved_label_seed(
         # Clients copy a snapshot's labels on /clear; the server sets the window itself.
         del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
     for key in list(labels):
-        if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+        if key.startswith(LOOP_TIMER_LABEL_PREFIX) or key.casefold().startswith(
+            TIMER_WAKE_FAILURE_LABEL_PREFIX
+        ):
             if not at_creation:
                 raise OmnigentError(
-                    "Loop labels are server-internal", code=ErrorCode.INVALID_INPUT
+                    "Timer labels are server-internal", code=ErrorCode.INVALID_INPUT
                 )
-            # Native /clear may copy loop labels exposed by an older server.
+            # Native /clear may copy timer labels exposed by an older server.
             del labels[key]
     if any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels):
         raise OmnigentError(
@@ -13295,17 +13298,27 @@ _MAX_OWNER_LINEAGE_DEPTH = 32
 
 
 def _lineage_session_owner(
-    conversation_store: ConversationStore, conv: Conversation
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    *,
+    ancestry: Mapping[str, Conversation | None] | None = None,
 ) -> str | None:
-    """Return the nearest owner grant in the session lineage, if known."""
+    """Return the nearest owner grant in the session lineage, if known.
+
+    :param ancestry: Ancestor rows the caller already read, by id; only the others are read.
+    """
     current = conv
     for _ in range(_MAX_OWNER_LINEAGE_DEPTH):
         owner = conversation_store.get_session_owner(current.id, owner_only=True)
         if owner is not None:
             return owner
-        if current.parent_conversation_id is None:
+        parent_id = current.parent_conversation_id
+        if parent_id is None:
             return None
-        parent = conversation_store.get_conversation(current.parent_conversation_id)
+        if ancestry is not None and parent_id in ancestry:
+            parent = ancestry[parent_id]
+        else:
+            parent = conversation_store.get_conversation(parent_id, label_keys=())
         if parent is None:
             return None
         current = parent
