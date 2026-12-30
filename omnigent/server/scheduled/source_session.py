@@ -19,7 +19,8 @@ from contextvars import ContextVar
 from typing import Any
 
 from omnigent.entities import NON_CONTENT_ITEM_TYPES, Conversation, ScheduledTask
-from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE, factory_target
+from omnigent.factory.managed_tasks import WatcherTarget, watcher_target
+from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE
 from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
@@ -56,7 +57,7 @@ class SourceCopyIncompleteError(RuntimeError):
 # The replaced-manager checkpoint a manager run's prompt names; set per run by the fire path.
 MANAGER_CHECKPOINT: ContextVar[str | None] = ContextVar("manager_checkpoint", default=None)
 # The (target, task id) whose checkpoint this run named; cleared once its prompt is accepted.
-MANAGER_CHECKPOINT_CLAIM: ContextVar[tuple[tuple[str, str], str] | None] = ContextVar(
+MANAGER_CHECKPOINT_CLAIM: ContextVar[tuple[WatcherTarget, str] | None] = ContextVar(
     "manager_checkpoint_claim", default=None
 )
 # A replaced sandbox manager's saved record, already fenced; set per run by the fire path.
@@ -75,7 +76,8 @@ def run_prompt_text(task: ScheduledTask) -> str:
     text = task.prompt
     if task.source_session_id is not None:
         text = task.prompt.strip() or SOURCE_RUN_OPENER
-    if factory_target(task.prompt) is None:
+    target = watcher_target(task.prompt)
+    if target is None:
         return text
     checkpoint = MANAGER_CHECKPOINT.get()
     if checkpoint is not None:
@@ -83,6 +85,8 @@ def run_prompt_text(task: ScheduledTask) -> str:
     recovery = MANAGER_RECOVERY.get()
     if recovery is not None:
         text = f"{text.rstrip()}\n\n{recovery}"
+    if target.kind != "slack_binding":
+        return text
     return f"{text.rstrip()}\n\n{MANAGER_SENDER_FACTS_NOTE}"
 
 

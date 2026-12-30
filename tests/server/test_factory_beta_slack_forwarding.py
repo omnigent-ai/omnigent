@@ -806,7 +806,10 @@ async def test_only_the_current_private_watcher_polls(
     assert env.tasks.get(previous.id) is None
     # A scheduler can retain an old row after its binding has moved to a replacement.
     assert env.factory.slack_manager_preflight(
-        env.tasks, previous, (env.project, env.binding), binding=_binding(env).payload
+        env.tasks,
+        previous,
+        WatcherTarget(env.project, env.binding, "slack_binding"),
+        binding=_binding(env).payload,
     )
     current = env.tasks.get(repaired.json()["manager_task_id"])
     await _private(env, current.session_id)

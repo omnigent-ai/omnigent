@@ -6653,6 +6653,11 @@ function NewChatLandingContent({
     }
     if (floating && panel.pending)
       return { field: "other", message: "Finding where this can run…" };
+    // The previous host stays selected until this machine connects and is
+    // selected, so sending now would start the session on the host the user left.
+    if (connectingThisMachine) {
+      return { field: "other", message: "Connecting to this machine…" };
+    }
     if (sandboxSelected) {
       if (sandboxRepoOverCap) {
         return {
