@@ -1220,10 +1220,6 @@ function lanesFiltered<T>(page: T, group: LaneFilterGroup, value: string | undef
   return page;
 }
 
-function kindFiltered<T>(page: T, kind: string | undefined): T {
-  return lanesFiltered(page, "kind", kind);
-}
-
 /** One page of a stage's tickets, newest first. */
 export function listTickets(
   projectId: string,
@@ -1239,7 +1235,9 @@ export function listTickets(
     ),
     signal,
     actions,
-  ).then((page) => lanesFiltered(kindFiltered(page, actions.kind), "assignee", actions.assignee));
+  ).then((page) =>
+    lanesFiltered(lanesFiltered(page, "kind", actions.kind), "assignee", actions.assignee),
+  );
 }
 
 /** One page of the project's tickets, newest first, in one stage or, without `stageId`, all of them. */
@@ -1287,7 +1285,7 @@ export async function listCellTickets(
     ...actions,
     owner: params.owner,
   });
-  return kindFiltered(page, filter.group === "kind" ? filter.value : undefined);
+  return filter.group === "owner" ? page : lanesFiltered(page, filter.group, filter.value);
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */
