@@ -1,6 +1,7 @@
 // Where a file lives on its code host, so a diff review's header menu, ⌘K and
 // the file viewer can open it there. Plain facts in, no React. A working-copy
-// file links through its workspace's repository context, where its branch is pushed.
+// file links through its workspace's repository context, where its branch is pushed,
+// on its code host or on a Sourcegraph instance that mirrors it.
 
 import type { SelectedLineRange } from "@pierre/diffs";
 
@@ -279,8 +280,6 @@ export interface WorkspaceFileLinkFacts {
   githubHosts?: Iterable<string>;
 }
 
-const PUSH_BRANCH_FIRST = "Push this branch to open the file in GitHub.";
-
 /** `path` below the repository's root, or null for a path outside the workspace. */
 function repositoryPathOf(workspacePrefix: string, path: string): string | null {
   if (path.startsWith("/") || path.startsWith("~") || /^[A-Za-z]:[\\/]/.test(path)) return null;
@@ -291,30 +290,48 @@ function repositoryPathOf(workspacePrefix: string, path: string): string | null 
   return `${workspacePrefix}${path}`;
 }
 
+/** Where a workspace file opens: a code host, or a code search such as Sourcegraph. */
+interface WorkspaceLinkDestination {
+  /** The name its item and reasons use, such as "GitHub". */
+  name: string;
+  /** What the branch must push to, as a reason names it. */
+  repository: string;
+  /** Whether it can open a file from a repository on `host`. */
+  serves: (host: string) => boolean;
+  url: (location: BlobLocation) => string;
+}
+
 /**
- * "Open in GitHub" for a workspace file, in the repository its branch pushes to: at HEAD
- * when the push remote has it, so line anchors match, otherwise at the pushed branch without
- * them. Null
- * when the workspace isn't a GitHub repository, the path is outside it, or the host is too
- * old to say where the workspace sits in its repository.
+ * Opens a workspace file in the repository its branch pushes to: at HEAD when the push
+ * remote has it, so line anchors match, otherwise at the pushed branch without them. Null
+ * when the destination serves none of the remotes, the path is outside the workspace, or
+ * the host is too old to say where the workspace sits in its repository.
  */
-export function workspaceFileLink(facts: WorkspaceFileLinkFacts): CodeHostFileLink | null {
+function workspaceDestinationLink(
+  facts: Omit<WorkspaceFileLinkFacts, "githubHosts">,
+  destination: WorkspaceLinkDestination,
+): CodeHostFileLink | null {
   const { context } = facts;
   if (!context || context.problem !== RepositoryContextProblem.UNSPECIFIED) return null;
   if (context.workspacePrefix === undefined) return null;
   const path = repositoryPathOf(context.workspacePrefix, facts.path);
   if (path === null) return null;
-  const onGitHub = (host: string) => codeHostProvider(host, facts.githubHosts) === "github";
-  const label = `Open in ${providerLabel("github")}`;
+  const label = `Open in ${destination.name}`;
+  const unavailable = (unavailableReason: string): CodeHostFileLink => ({
+    label,
+    url: null,
+    unavailableReason,
+  });
+  const pushFirst = `Push this branch to open the file in ${destination.name}.`;
   const { push } = context;
   if (push) {
-    if (!onGitHub(push.host)) return null;
+    if (!destination.serves(push.host)) return null;
     // No tracking commit: the push remote may not have the branch yet.
-    if (!push.trackingSha) return { label, url: null, unavailableReason: PUSH_BRANCH_FIRST };
+    if (!push.trackingSha) return unavailable(pushFirst);
     const atHead = push.trackingSha === context.headSha;
     return {
       label,
-      url: codeHostBlobUrl({
+      url: destination.url({
         host: push.host,
         owner: push.owner,
         repo: push.repo,
@@ -325,20 +342,59 @@ export function workspaceFileLink(facts: WorkspaceFileLinkFacts): CodeHostFileLi
       }),
     };
   }
-  if (!context.remotes.some((remote) => onGitHub(remote.host))) return null;
+  if (!context.remotes.some((remote) => destination.serves(remote.host))) return null;
   if (!context.branch) {
-    return {
-      label,
-      url: null,
-      unavailableReason: "Check out a branch to open the file in GitHub.",
-    };
+    return unavailable(`Check out a branch to open the file in ${destination.name}.`);
   }
   if (context.pushUnresolved !== PushUnresolved.UNSPECIFIED) {
-    return {
-      label,
-      url: null,
-      unavailableReason: "This branch doesn't push to one GitHub repository.",
-    };
+    return unavailable(`This branch doesn't push to one ${destination.repository}.`);
   }
-  return { label, url: null, unavailableReason: PUSH_BRANCH_FIRST };
+  return unavailable(pushFirst);
+}
+
+/** "Open in GitHub" for a workspace file; null outside a GitHub repository. */
+export function workspaceFileLink(facts: WorkspaceFileLinkFacts): CodeHostFileLink | null {
+  const name = providerLabel("github");
+  return workspaceDestinationLink(facts, {
+    name,
+    repository: `${name} repository`,
+    serves: (host) => codeHostProvider(host, facts.githubHosts) === "github",
+    url: codeHostBlobUrl,
+  });
+}
+
+/**
+ * `<instance>/<host>/<owner>/<repo>@<revision>/-/blob/<path>?L<a>-<b>`, as Sourcegraph names
+ * a file in a repository it mirrors under its default `{host}/{owner}/{repo}` name.
+ */
+export function sourcegraphBlobUrl(
+  instanceUrl: string,
+  { host, owner, repo, revision, path, lines }: BlobLocation,
+): string {
+  const repository = [host, owner, repo].map(encodeURIComponent).join("/");
+  const base = `${instanceUrl}/${repository}@${encodeSegments(revision)}/-/blob/${encodeSegments(path)}`;
+  if (!lines) return base;
+  const start = Math.min(lines.start, lines.end);
+  const end = Math.max(lines.start, lines.end);
+  return start === end ? `${base}?L${start}` : `${base}?L${start}-${end}`;
+}
+
+export interface WorkspaceSourcegraphLinkFacts extends Omit<WorkspaceFileLinkFacts, "githubHosts"> {
+  /** The instance's base URL, as `normalizeSourcegraphUrl` gives it. */
+  sourcegraphUrl: string;
+}
+
+/**
+ * "Open in Sourcegraph" for a workspace file, at the revision "Open in GitHub" would use.
+ * Sourcegraph mirrors repositories from any code host, so any remote it can name serves.
+ */
+export function workspaceSourcegraphLink(
+  facts: WorkspaceSourcegraphLinkFacts,
+): CodeHostFileLink | null {
+  return workspaceDestinationLink(facts, {
+    name: "Sourcegraph",
+    repository: "repository",
+    serves: () => true,
+    url: (location) => sourcegraphBlobUrl(facts.sourcegraphUrl, location),
+  });
 }

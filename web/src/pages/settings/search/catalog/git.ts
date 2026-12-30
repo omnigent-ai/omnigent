@@ -27,8 +27,18 @@ export const DEFAULT_BASE_BRANCH_ENTRY = settingsEntry({
   keywords: ["branch", "main", "base", "worktree", "git"],
 });
 
+export const SOURCEGRAPH_URL_ENTRY = settingsEntry({
+  id: "sourcegraph-url",
+  section: "git",
+  label: "Sourcegraph URL",
+  description:
+    "Add Open in Sourcegraph to the file viewer's menu for files in a pushed repository. Leave blank to hide it.",
+  keywords: ["sourcegraph", "code search", "open in", "link", "repository", "git"],
+});
+
 export const GIT_SETTINGS = [
   ALWAYS_USE_WORKTREE_ENTRY,
   DEFAULT_BASE_BRANCH_ENTRY,
   DELETE_WORKTREES_ON_ARCHIVE_ENTRY,
+  SOURCEGRAPH_URL_ENTRY,
 ] as const;

@@ -160,6 +160,7 @@ import {
 import {
   ALWAYS_USE_WORKTREE_ENTRY,
   DEFAULT_BASE_BRANCH_ENTRY,
+  SOURCEGRAPH_URL_ENTRY,
   DELETE_WORKTREES_ON_ARCHIVE_ENTRY,
 } from "@/pages/settings/search/catalog/git";
 import {
@@ -350,6 +351,11 @@ import {
   type DefaultWorkspaceTab,
 } from "@/lib/workspaceTabPreferences";
 import { readDefaultBaseBranch, writeDefaultBaseBranch } from "@/lib/baseBranchPreferences";
+import {
+  normalizeSourcegraphUrl,
+  readSourcegraphUrlSetting,
+  writeSourcegraphUrlSetting,
+} from "@/lib/sourcegraphPreferences";
 import { useAlwaysSteer, writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import {
   THEME_MODE_OPTIONS,
@@ -1758,6 +1764,9 @@ function GitSection() {
           </div>
         )}
       </SettingsGroup>
+      <SettingsGroup title="Code search" testId="settings-group-code-search">
+        <SourcegraphUrlControl />
+      </SettingsGroup>
     </Section>
   );
 }
@@ -2719,6 +2728,44 @@ function DefaultBaseBranchControl() {
         onChange={(e) => update(e.target.value)}
         componentId="settings.git.default_branch"
       />
+    </SettingsItem>
+  );
+}
+
+/** The Sourcegraph instance the file viewer's Open in Sourcegraph links to; blank hides it. */
+function SourcegraphUrlControl() {
+  const [value, setValue] = useState(readSourcegraphUrlSetting);
+  const invalid = value.trim() !== "" && normalizeSourcegraphUrl(value) === null;
+
+  const update = useCallback((next: string) => {
+    setValue(next);
+    writeSourcegraphUrlSetting(next);
+  }, []);
+
+  return (
+    <SettingsItem entry={SOURCEGRAPH_URL_ENTRY} className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+        <SettingsEntryLabel entry={SOURCEGRAPH_URL_ENTRY} className="flex-1" />
+        <Input
+          {...settingsControlProps(SOURCEGRAPH_URL_ENTRY)}
+          type="url"
+          data-testid="settings-sourcegraph-url-input"
+          placeholder="https://sourcegraph.example.com"
+          spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
+          aria-invalid={invalid || undefined}
+          className="h-9 w-72 shrink-0"
+          value={value}
+          onChange={(event) => update(event.target.value)}
+          componentId="settings.git.sourcegraph_url"
+        />
+      </div>
+      {invalid && (
+        <p className="text-xs text-destructive" data-testid="settings-sourcegraph-url-error">
+          Enter an http or https URL without a query, such as https://sourcegraph.example.com.
+        </p>
+      )}
     </SettingsItem>
   );
 }

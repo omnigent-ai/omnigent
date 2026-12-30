@@ -6,9 +6,11 @@ import {
   codeHostBlobUrl,
   pullRequestFileLink,
   sourceRepository,
+  sourcegraphBlobUrl,
   stackComparisonFileLink,
   type WorkspaceRepositoryContext,
   workspaceFileLink,
+  workspaceSourcegraphLink,
 } from "./codeHostFileLink";
 
 const HEAD = "a".repeat(40);
@@ -365,5 +367,98 @@ describe("workspaceFileLink", () => {
     "src//a.ts",
   ])("offers nothing for %s, which isn't a path in the workspace", (path) => {
     expect(link(pushedContext, path)).toBeNull();
+  });
+});
+
+describe("sourcegraphBlobUrl", () => {
+  const location = {
+    host: "github.com",
+    owner: "acme",
+    repo: "app",
+    revision: "me/feature",
+    path: "src/a b#.ts",
+  };
+
+  it("names the repository by host, owner and repo, and the revision before /-/blob/", () => {
+    expect(sourcegraphBlobUrl("https://sourcegraph.example.com", location)).toBe(
+      "https://sourcegraph.example.com/github.com/acme/app@me/feature/-/blob/src/a%20b%23.ts",
+    );
+  });
+
+  it("selects one line or an ordered range", () => {
+    const base = "https://sourcegraph.example.com/github.com/acme/app@me/feature/-/blob/src/a.ts";
+    const at = (lines: { start: number; end: number }) =>
+      sourcegraphBlobUrl("https://sourcegraph.example.com", {
+        ...location,
+        path: "src/a.ts",
+        lines,
+      });
+    expect(at({ start: 7, end: 7 })).toBe(`${base}?L7`);
+    expect(at({ start: 9, end: 4 })).toBe(`${base}?L4-9`);
+  });
+});
+
+describe("workspaceSourcegraphLink", () => {
+  const PUSHED = "c".repeat(40);
+  const INSTANCE = "https://sourcegraph.example.com";
+  // Sourcegraph mirrors any code host, not only GitHub.
+  const gitlabContext: WorkspaceRepositoryContext = {
+    problem: RepositoryContextProblem.UNSPECIFIED,
+    branch: "me/feature",
+    headSha: PUSHED,
+    push: {
+      remoteName: "origin",
+      branch: "me/feature",
+      host: "gitlab.com",
+      owner: "acme",
+      repo: "app",
+      trackingSha: PUSHED,
+    },
+    pushUnresolved: PushUnresolved.UNSPECIFIED,
+    remotes: [{ name: "origin", host: "gitlab.com", owner: "acme", repo: "app" }],
+    workspacePrefix: "packages/web/",
+  };
+  const link = (
+    context: WorkspaceRepositoryContext | undefined,
+    lines?: { start: number; end: number },
+  ) => workspaceSourcegraphLink({ context, path: "src/a.ts", lines, sourcegraphUrl: INSTANCE });
+
+  it("opens a pushed HEAD at its commit on any code host, with its lines", () => {
+    expect(workspaceFileLink({ context: gitlabContext, path: "src/a.ts" })).toBeNull();
+    expect(link(gitlabContext, { start: 3, end: 5 })).toEqual({
+      label: "Open in Sourcegraph",
+      url: `${INSTANCE}/gitlab.com/acme/app@${PUSHED}/-/blob/packages/web/src/a.ts?L3-5`,
+    });
+  });
+
+  it("opens the pushed branch, without lines, when HEAD is ahead of the push remote", () => {
+    expect(link({ ...gitlabContext, headSha: HEAD }, { start: 3, end: 5 })?.url).toBe(
+      `${INSTANCE}/gitlab.com/acme/app@me/feature/-/blob/packages/web/src/a.ts`,
+    );
+  });
+
+  it("says why when the branch can't be opened yet", () => {
+    const notPushed = { ...gitlabContext, push: { ...gitlabContext.push!, trackingSha: "" } };
+    expect(link(notPushed)).toEqual({
+      label: "Open in Sourcegraph",
+      url: null,
+      unavailableReason: "Push this branch to open the file in Sourcegraph.",
+    });
+    expect(link({ ...gitlabContext, branch: "", push: undefined })?.unavailableReason).toBe(
+      "Check out a branch to open the file in Sourcegraph.",
+    );
+    expect(
+      link({ ...gitlabContext, push: undefined, pushUnresolved: PushUnresolved.REFSPEC })
+        ?.unavailableReason,
+    ).toBe("This branch doesn't push to one repository.");
+  });
+
+  it("offers nothing without a repository and remote it can name", () => {
+    expect(link(undefined)).toBeNull();
+    expect(
+      link({ ...gitlabContext, problem: RepositoryContextProblem.NOT_A_REPOSITORY }),
+    ).toBeNull();
+    expect(link({ ...gitlabContext, push: undefined, remotes: [] })).toBeNull();
+    expect(link({ ...gitlabContext, workspacePrefix: undefined })).toBeNull();
   });
 });

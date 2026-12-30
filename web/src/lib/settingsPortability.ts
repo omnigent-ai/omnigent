@@ -43,6 +43,7 @@ import {
   unpinSessionWorkspaceTabs,
 } from "./sessionWorkspaceState";
 import { notifyTerminalThemeChanged } from "./terminalThemePreferences";
+import { notifySourcegraphUrlChanged, SOURCEGRAPH_URL_STORAGE_KEY } from "./sourcegraphPreferences";
 import {
   notifyWorkspaceTabPreferencesChanged,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
@@ -77,6 +78,7 @@ const EXPORTABLE_KEYS = [
   FULL_WIDTH_CHAT_STORAGE_KEY,
   "omnigent:default-base-branch",
   "omnigent:always-use-worktree",
+  SOURCEGRAPH_URL_STORAGE_KEY,
   DELETE_WORKTREES_ON_ARCHIVE_STORAGE_KEY,
   COMPOSER_SEND_SHORTCUT_STORAGE_KEY,
   "web-theme",
@@ -208,6 +210,7 @@ export function applyImportedSettings(
   notifySessionRowQuickActionsChanged();
   notifyNestedAgentsPlacementChanged();
   notifyTerminalThemeChanged();
+  notifySourcegraphUrlChanged();
   const nextPins = readPinnedWorkspaceTabs(layout);
   const removedPins = previousPins.filter((tab) => !nextPins.includes(tab));
   unpinSessionWorkspaceTabs(removedPins);

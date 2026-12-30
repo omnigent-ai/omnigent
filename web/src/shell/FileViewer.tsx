@@ -126,8 +126,13 @@ import { useHostSshTarget } from "@/hooks/useHostSshTarget";
 import { useRepositoryContext } from "@/hooks/useRepositoryContext";
 import { useSessionPullRequests } from "@/hooks/useSessionPullRequests";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { useSourcegraphUrl } from "@/lib/sourcegraphPreferences";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
-import { workspaceFileLink } from "./fileCommands/codeHostFileLink";
+import {
+  type CodeHostFileLink,
+  workspaceFileLink,
+  workspaceSourcegraphLink,
+} from "./fileCommands/codeHostFileLink";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { workspaceSocketBridge } from "@/lib/nativeBridge";
@@ -1626,6 +1631,14 @@ function FileViewerBody({
       }),
     [repositoryContext.data, path, sessionPullRequests.data],
   );
+  const sourcegraphUrl = useSourcegraphUrl();
+  const sourcegraphLink = useMemo(
+    () =>
+      sourcegraphUrl
+        ? workspaceSourcegraphLink({ context: repositoryContext.data, path, sourcegraphUrl })
+        : null,
+    [repositoryContext.data, path, sourcegraphUrl],
+  );
 
   // Diff is a global toggle — turning it on/off on any file carries over as you
   // navigate to the next file. Source ↔ preview is also shared across previewable
@@ -2341,11 +2354,16 @@ function FileViewerBody({
     if (editor.key === "reveal") continue;
     settingsMenu.push({ ...editor, label: `Open in ${editor.label}`, active: false });
   }
-  if (codeHostLink && !isDeletedFile) {
-    const { url, unavailableReason } = codeHostLink;
+  const externalLinks: [string, CodeHostFileLink | null][] = [
+    ["open-on-code-host", codeHostLink],
+    ["open-in-sourcegraph", sourcegraphLink],
+  ];
+  for (const [key, externalLink] of externalLinks) {
+    if (!externalLink || isDeletedFile) continue;
+    const { url, unavailableReason } = externalLink;
     settingsMenu.push({
-      key: "open-on-code-host",
-      label: codeHostLink.label,
+      key,
+      label: externalLink.label,
       icon: <ExternalLinkIcon className="size-4" />,
       active: false,
       disabledReason: unavailableReason,
