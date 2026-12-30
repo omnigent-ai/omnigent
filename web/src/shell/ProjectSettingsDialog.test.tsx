@@ -1,11 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import type * as FactoryOptInModule from "@/projectHome/FactoryOptInField";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import type { Project, ProjectConfig } from "@/lib/projectsApi";
+import { sandboxModelOptionsKey } from "@/hooks/useSandboxModelOptions";
+import * as identity from "@/lib/identity";
 import { MAX_SANDBOX_WORKSPACE_LENGTH } from "@/lib/sandboxRepositories";
 import {
   clearProjectLaunchDefaults,
@@ -219,6 +222,7 @@ afterEach(() => {
   cleanup();
   localStorage.clear();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("ProjectSettingsDialog", () => {
@@ -1065,6 +1069,31 @@ describe("ProjectSettingsDialog", () => {
     await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", { agent_id: "ag_1" }));
   });
 
+  it.each(["ag_1", "ag_deleted"])(
+    "allows changing hosts with a hidden model for %s",
+    async (agent_id) => {
+      projectGet.mockResolvedValue({
+        id: "p_1",
+        name: "Work",
+        config: { agent_id, host_id: "h1", model: "old-model" },
+      });
+      renderDialog();
+      const clear = await screen.findByRole("button", { name: "Clear" });
+      expect(screen.queryByTestId("project-settings-model")).toBeNull();
+      chooseHost("Desktop");
+      const save = screen.getByTestId("project-settings-save");
+      expect(save).toBeEnabled();
+      if (agent_id === "ag_deleted") fireEvent.click(clear);
+      fireEvent.click(save);
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith(
+          "p_1",
+          agent_id === "ag_deleted" ? { host_id: "h2" } : { agent_id, host_id: "h2" },
+        ),
+      );
+    },
+  );
+
   // Cursor has no static vocabulary: its model default comes from the host's catalog.
   const cursorAgent = () =>
     pickerAgent({
@@ -1073,6 +1102,82 @@ describe("ProjectSettingsDialog", () => {
       display_name: "Cursor",
       harness: "cursor-native",
     });
+
+  it("keeps a missing saved model on its sandbox and requires a valid choice after changing host", async () => {
+    vi.spyOn(identity, "getCurrentUserId").mockReturnValue("viewer-example");
+    serverInfoMock.value = {
+      ...serverInfoMock.value,
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "first",
+      sandbox_providers: ["first", "second"],
+      sandbox_provider_capabilities: { second: { inference_models: true } },
+    };
+    availableAgentsMock.mockReturnValue({ data: [cursorAgent()] });
+    hostModelOptionsMock.mockReturnValue({ data: [{ id: "host", displayName: "Host only" }] });
+    const fallback = globalThis.fetch;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input) ===
+      "/v1/sandbox-providers/second/harnesses/cursor-native/model-options?agent_id=ag_cursor"
+        ? Response.json({
+            configured: true,
+            status: "ready",
+            models: [{ id: "scoped", displayName: "Sandbox only" }],
+          })
+        : fallback(input, init),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const config = {
+      host_id: "__sandbox__",
+      sandbox_provider: "second",
+      agent_id: "ag_cursor",
+      model: "older",
+    };
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+    const { client, onOpenChange } = renderDialog();
+    const trigger = () => screen.getByTestId("project-settings-model");
+    expect(await screen.findByTestId("project-settings-model")).toHaveTextContent("older");
+    fireEvent.click(trigger());
+    const list = within(screen.getByRole("dialog")).getByRole("listbox");
+    await within(list).findByRole("option", { name: "Sandbox only" });
+    expect(within(list).queryByRole("option", { name: /host only|older/i })).toBeNull();
+    expect(hostModelOptionsMock.mock.calls.some(([, , enabled]) => enabled)).toBe(false);
+    const input = screen.getByRole("combobox", { name: "Search models" });
+    expect(
+      client.getQueryData(
+        sandboxModelOptionsKey("second", "cursor-native", "ag_cursor", "viewer-example"),
+      ),
+    ).toMatchObject({ status: "ready" });
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: "unmatched" } });
+    expect(screen.getByText(/No matching models for Cursor on Second Sandbox/)).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(projectPatch).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(trigger()).toHaveFocus();
+    const save = screen.getByTestId("project-settings-save");
+    fireEvent.click(save);
+    await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", config));
+    chooseHost("First Sandbox");
+    expect(save).toBeDisabled();
+    chooseHost("Second Sandbox");
+    expect(save).toBeEnabled();
+    chooseHost("Desktop");
+    expect(save).toBeDisabled();
+    fireEvent.submit(save.closest("form")!);
+    expect(projectPatch).toHaveBeenCalledTimes(1);
+    fireEvent.click(trigger());
+    const search = screen.getByRole("combobox", { name: "Search models" });
+    fireEvent.change(search, { target: { value: "host" } });
+    expect(within(screen.getByRole("listbox")).getAllByRole("option")).toHaveLength(1);
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(trigger()).toHaveFocus();
+    expect(trigger()).toHaveTextContent("Host only");
+    expect(projectPatch).toHaveBeenCalledTimes(1);
+    expect(save).toBeEnabled();
+    fireEvent.keyDown(trigger(), { key: "Escape" });
+    expect(onOpenChange).toHaveBeenLastCalledWith(false);
+  });
 
   it("offers the host's Cursor catalog as the model default and saves a pick from it", async () => {
     availableAgentsMock.mockReturnValue({ data: [pickerAgent(), cursorAgent()] });
@@ -1137,7 +1242,8 @@ describe("ProjectSettingsDialog", () => {
   // Effort default: offered beside the model for harnesses with an effort
   // ladder, stored as `effort`, and dropped when it no longer applies.
   async function pickSelectOption(testId: string, option: string | RegExp): Promise<void> {
-    fireEvent.pointerDown(screen.getByTestId(testId), { button: 0, pointerType: "mouse" });
+    if (testId === "project-settings-model") fireEvent.click(screen.getByTestId(testId));
+    else fireEvent.pointerDown(screen.getByTestId(testId), { button: 0, pointerType: "mouse" });
     fireEvent.click(await screen.findByRole("option", { name: option }));
   }
 
@@ -1609,6 +1715,68 @@ describe("ProjectSettingsDialog", () => {
       "Choose a working directory on the selected host.",
     );
     expect(projectPatch).not.toHaveBeenCalled();
+  });
+
+  it("preserves an unlisted stored model after the remembered agent disappears", async () => {
+    availableAgentsMock.mockReturnValue({ data: [codexAgent()] });
+    const config = { agent_id: "ag_codex", model: "archived", effort: "high" };
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+    writeProjectLaunchDefaults(
+      "p_1",
+      { agentId: "ag_gone", harnessOptions: { model: "other" } },
+      config,
+    );
+    renderDialog();
+    expect(await screen.findByTestId("project-settings-model")).toHaveTextContent("archived");
+    const save = screen.getByTestId("project-settings-save");
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", config));
+  });
+
+  it("resolves equivalent Codex model IDs after changing hosts and prefers exact matches", async () => {
+    availableAgentsMock.mockReturnValue({ data: [codexAgent()] });
+    const config = { agent_id: "ag_codex", host_id: "h1", model: "example-1.2" };
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+    const alias = { id: "example-1-2", displayName: "Equivalent" };
+    hostModelOptionsMock.mockImplementation((host) => ({
+      data: host === "h1" ? [alias, { id: config.model, displayName: "Exact" }] : [alias],
+    }));
+    renderDialog();
+    expect(await screen.findByTestId("project-settings-model")).toHaveTextContent("Exact");
+    chooseHost("Desktop");
+    const save = screen.getByTestId("project-settings-save");
+    expect(save).toBeEnabled();
+    expect(screen.getByTestId("project-settings-model")).toHaveTextContent("Equivalent");
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { ...config, host_id: "h2" }),
+    );
+  });
+
+  it("announces the current model and returns focus after a pointer selection", async () => {
+    availableAgentsMock.mockReturnValue({ data: [cursorAgent()] });
+    hostModelOptionsMock.mockReturnValue({ data: [{ id: "sample", displayName: "Sample" }] });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { agent_id: "ag_cursor" } });
+    renderDialog();
+    const trigger = await screen.findByTestId("project-settings-model");
+    await userEvent.click(trigger);
+    await userEvent.click(screen.getByRole("option", { name: "Sample" }));
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAccessibleName(/Model.*Sample/);
+  });
+
+  it("collapses the chooser when Tab leaves search without stealing focus", async () => {
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { agent_id: "ag_claude" } });
+    const { onOpenChange } = renderDialog();
+    const trigger = await screen.findByTestId("project-settings-model");
+    await userEvent.click(trigger);
+    expect(screen.getByRole("combobox", { name: "Search models" })).toHaveFocus();
+    await userEvent.tab();
+    expect(screen.getByTestId("project-settings-effort")).toHaveFocus();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(onOpenChange).not.toHaveBeenCalled();
   });
 
   it("keeps the stored agent when the last start's agent no longer exists", async () => {

@@ -1004,6 +1004,11 @@ whether new loops are enabled. Cancellation remains available when creation is o
   no one can answer, skips that firing (`timer_policy_denied`). A runner that can't
   be reached or declines the wake fails the firing (`launch_failed`), which is not
   retried, except when the session's host is connected to another replica (below).
+- **Repeated failures.** With the default-off `timer_wake_failure_pause` release feature,
+  a repeating timer is paused once five of its wakes in a row, spanning at least an hour,
+  reach no runner. Its last run fails `timer_wake_paused` and says why. A delivered wake
+  clears the count, a server-owned session label per timer
+  (`omnigent.timer_wake_failures.<timer id>`); a skipped firing leaves it unchanged.
 - **Hosts.** The replica that owns a timer's saved route claims its firings. The route
   is the session's host, or `None` (the workspace's default route) when the session's
   host is a managed sandbox that doesn't route by its own ID on a host-sharded

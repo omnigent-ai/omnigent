@@ -42,6 +42,7 @@ from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.debug_log_helpers import capture_debug_rows
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta import make as _beta_make
 
@@ -140,6 +141,23 @@ def _connect_manager_host(
 
 def _links(project: str) -> str:
     return f"/v1/projects/{project}/slack/links"
+
+
+def _connection_usage(app: FastAPI, project: str) -> list[tuple[str, dict[str, Any]]]:
+    """The project's stored connection usage events by name, once queued ones land.
+
+    The stream orders a day's events by random id, so the order of writes isn't kept."""
+    from tests.factory.test_beta_usage import _events
+
+    events = _events(app.state.factory, project)
+    return sorted(
+        (
+            (event["name"], event["props"])
+            for event in events
+            if event["name"].startswith("connection.")
+        ),
+        key=lambda name_and_props: name_and_props[0],
+    )
 
 
 async def _project(client: httpx.AsyncClient, db_uri: str) -> str:
@@ -1290,9 +1308,15 @@ async def test_slack_link_conflict_names_the_owners_project_without_sign_in(make
 
 @pytest.mark.asyncio
 async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
-    _, client, project, _ = await make("factory", opted_in=True, people=True)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()["id"]
+    # A retried link changes nothing, so it counts nothing.
+    assert (await _link(client, project)).json()["id"] == binding
     await client.delete(f"{_links(project)}/{binding}")
+    assert _connection_usage(app, project) == [
+        ("connection.added", {"provider": "slack"}),
+        ("connection.removed", {"provider": "slack"}),
+    ]
     url = f"/v1/projects/{project}/slack/audit"
     pages = [(await client.get(url, params={"limit": 1})).json()]
     pages.append((await client.get(url, params={"after": pages[0]["next_cursor"]})).json())
@@ -1664,9 +1688,21 @@ async def test_a_rule_watchers_fire_is_judged_against_its_rule(
     assert ConnectionRuleStore(factory.beta).put(rule)
     header = {"source": provider, "factoryTarget": {"projectId": project, "ruleId": rule.id}}
     prompt = f"<!-- omnigent-trigger v1 {json.dumps(header, separators=(',', ':'))} -->\nWatch"
-    delivered, run = await _fire(app, tasks.update(task.id, prompt=prompt))
+    with capture_debug_rows("server") as rows:
+        delivered, run = await _fire(app, tasks.update(task.id, prompt=prompt))
     assert delivered == [] and (run.status, run.error) == ("skipped", reason)
     assert tasks.get(task.id).state == "paused"
+    # The skip names its Factory and watcher by ids and enums only.
+    expected = {
+        "project_id": project,
+        "connection_kind": "connection_rule",
+        "connection_id": rule.id,
+        "provider": provider,
+        "task_id": task.id,
+        "error_code": "factory_slack_binding_unavailable",
+    }
+    skips = [row for row in rows if row.get("event_name") == "factory_watcher_fire_skipped"]
+    assert [{key: row["attributes"].get(key) for key in expected} for row in skips] == [expected]
 
 
 def _saved_rule(

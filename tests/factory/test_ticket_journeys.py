@@ -26,7 +26,7 @@ from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.stores.project_store.access import Grant, Page
 
 # Reuse the existing ASGI server fixtures.
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests._helpers.websocket import receive_json_before
 from tests.server.conftest import _first_party_origin_on_asgi as _first_party_origin_on_asgi
 from tests.server.conftest import mock_llm as mock_llm
@@ -1793,6 +1793,10 @@ async def test_list_card_stall_clock_follows_the_scanner(
         )
     listed = (await board.request("GET"))["data"][0]
     stall = listed["card_status"]["stall"]
+    stalled = (await board.request("GET", "/stalled"))["data"]
+    assert [row["id"] for row in stalled] == (
+        [ticket.id] if scenario in ("quiet", "reminded") else []
+    )
     if scenario == "overflow":
         assert listed["card_status"]["agents_total"] == 4 and stall is None
         # With the running session unlinked, every link is in view and idle.
@@ -1807,6 +1811,62 @@ async def test_list_card_stall_clock_follows_the_scanner(
         assert stall == {"idle_since": long_ago, "after_s": 1800}
     else:
         assert stall["after_s"] == 1800 and stall["idle_since"] > long_ago
+
+
+async def test_stalled_tickets_continue_after_empty_pages(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new or held ticket must not hide older stalled work on a later page."""
+    import httpx
+    from omnigent_client import OmnigentClient
+
+    from omnigent.factory import ticket_card_status
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.ticket_store import EventActor
+
+    role = board.factory.identities.create_identity(
+        board.project, actor_user_id=ALICE, name="Builder"
+    )
+    now = ticket_store.now_epoch()
+    monkeypatch.setattr(ticket_card_status, "now_epoch", lambda: now)
+
+    def file(age: int, *, waiting: bool = False) -> str:
+        labels = [{"key": "assignee", "value": identity_assignee(role.id)}]
+        if waiting:
+            labels.append({"key": "waiting", "value": "Upstream release"})
+        with monkeypatch.context() as clock:
+            clock.setattr(ticket_store, "now_epoch", lambda: now - age)
+            return board.factory.tickets.create_ticket(
+                board.project,
+                title="Check build",
+                description="",
+                stage_id="in_progress",
+                actor=EventActor(user_id=ALICE),
+                labels=labels,
+            ).id
+
+    file(2 * 86400, waiting=True)
+    due = file(1800)
+    file(1799)
+    first = await board.request("GET", "/stalled?limit=1")
+    assert first["data"] == [] and first["next_cursor"]
+    await board.request("GET", "/stalled", user=AS_BOB, status=404)
+    async with OmnigentClient(
+        "http://test", headers=AS_ALICE, transport=httpx.ASGITransport(app=board.app)
+    ) as client:
+        roles = [r async for r in client.factory.iter_roles(board.project, page_size=1)]
+        assert any(r["id"] == role.id and "active_session" in r for r in roles)
+        tickets = [
+            row
+            async for row in client.factory.iter_stalled_tickets(
+                board.project, stage_id="in_progress", page_size=1
+            )
+        ]
+        assert [row["id"] for row in tickets] == [due]
+        assert tickets[0]["last_position"] == 0
+        assert tickets[0]["card_status"]["stall"] == {"idle_since": now - 1800, "after_s": 1800}
+        other_stage = client.factory.iter_stalled_tickets(board.project, stage_id="open")
+        assert not [row async for row in other_stage]
 
 
 @pytest.mark.parametrize(
@@ -2323,6 +2383,11 @@ async def test_list_card_stall_reads_stay_flat_as_the_page_grows(board: Any, db_
     file_stalled_cards(99)
     hundred_cards = await selects()
     assert len(hundred_cards) == len(one_card), hundred_cards
+    with recorded_statements(db_uri) as filtered:
+        await board.request("GET", "/stalled?limit=100")
+    assert len([sql for sql in filtered if sql.lstrip().upper().startswith("SELECT")]) == len(
+        hundred_cards
+    )
     # One Lead check and one role lookup. The stall check reuses the roles.
     assert sum("project_identities" in sql for sql in one_card) == 2, one_card
     # The stall clock's whole cost is its one batched activity read, as the PR promises.
@@ -2551,6 +2616,8 @@ async def test_list_card_session_facts_follow_live_read_access(
         sa.event.listen(engine, "before_cursor_execute", fail_session_read)
         try:
             failed_read = (await board.request("GET"))["data"][0]
+            error = await board.request("GET", "/stalled", status=503)
+            assert diagnostic not in str(error)
         finally:
             sa.event.remove(engine, "before_cursor_execute", fail_session_read)
         status = failed_read["card_status"]
@@ -3690,3 +3757,59 @@ async def test_priority_listing_pages_and_filter_refusals(board: Any) -> None:
         f"&stage_id={stage}&completed_since=0",
     ):
         await call("GET", "?order=priority" + filters, status=400)
+
+
+async def test_expected_position_guards_ticket_writes(board: Any, db_uri: str) -> None:
+    """Guards an intervening ask and assignee change from stale HTTP writes."""
+    call = board.request
+    _share(db_uri, board.project, LEVEL_EDIT)
+    created = await call("POST", title="Guarded work")
+    path = "/" + created["id"]
+    position = created["last_position"]
+    current = await call("PATCH", path, title="Current", expected_last_position=position)
+    posted = await call(
+        "POST",
+        path + "/comments",
+        text="Current comment",
+        expected_last_position=current["last_position"],
+    )
+    before_ask = posted["ticket"]["last_position"]
+    asked = await call(
+        "PATCH",
+        path,
+        add_labels=[{"key": "needs-human", "value": "Choose"}],
+        comment=f"@{BOB} Which option?",
+    )
+    assigned = await call("PATCH", path, add_labels=[{"key": "assignee", "value": BOB}])
+    assert asked["ask"] is not None
+    before = await call("GET", path)
+    events = (await call("GET", path + "/events"))["data"]
+    for method, suffix, body in (
+        ("POST", path + "/comments", {"text": "Old answer", "expected_last_position": before_ask}),
+        ("PATCH", path, {"comment": "Old answer", "expected_last_position": before_ask}),
+        ("PATCH", path, {"expected_last_position": before_ask}),
+        ("PATCH", path, {"expected_last_position": 0}),
+        ("POST", path + "/comments", {"text": "Old", "expected_last_position": 0}),
+    ):
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            await call(method, suffix, user=AS_BOB, status=409, **body)
+        assert not [sql for sql in statements if is_write_statement(sql)]
+    assert await call("GET", path) == before
+    assert (await call("GET", path + "/events"))["data"] == events
+    for invalid in (-1, 2**31, True, 1.0, "1"):
+        await call("PATCH", path, title="Invalid", expected_last_position=invalid, status=422)
+        await call(
+            "POST", path + "/comments", text="Invalid", expected_last_position=invalid, status=422
+        )
+    notifications = []
+    remove_listener = board.factory.on_ticket_events(notifications.append)
+    try:
+        unchanged = await call("PATCH", path, expected_last_position=assigned["last_position"])
+    finally:
+        remove_listener()
+    assert unchanged == before
+    assert notifications == []
+    assert (await call("GET", path + "/events"))["data"] == events
+    await call("POST", path + "/comments", text="Legacy comment")
+    legacy = await call("PATCH", path, title="Legacy edit")
+    assert legacy["title"] == "Legacy edit"

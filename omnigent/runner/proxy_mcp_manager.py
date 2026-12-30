@@ -34,7 +34,7 @@ from typing import cast
 import httpx
 
 from omnigent.debug_logging import debug_event
-from omnigent.mcp_selection import mcp_service_path
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE, mcp_service_path
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
 from omnigent.runner import pending_approvals
@@ -788,6 +788,15 @@ class ProxyMcpManager:
                 text = "\n".join(p for p in parts if p)
                 if is_error:
                     return json.dumps({"error": text})
+                if managed and service == FACTORY_MCP_SERVICE and wire_name == "ticket_get_url":
+                    from omnigent.runner.factory_ticket_links import complete_ticket_url
+
+                    return complete_ticket_url(
+                        self._omnigent_client,
+                        self._session_id,
+                        text,
+                        generation=request_generation,
+                    )
                 return text if text else json.dumps(result)
             return json.dumps(result)
 

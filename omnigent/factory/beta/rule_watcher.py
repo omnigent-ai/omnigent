@@ -69,6 +69,13 @@ def save_rule(
             raise BetaRevisionConflictError(RULE_CHANGED)
         if not rules.put(rule):
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        factory.queue_usage(
+            "connection.added",
+            project_id=rule.project_id,
+            user_id=rule.created_by,
+            author="person",
+            props={"provider": rule.provider},
+        )
     except BetaRevisionConflictError:
         stored = rules.get(rule.project_id, rule.id)
         if stored is None:

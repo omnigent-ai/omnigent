@@ -62,6 +62,17 @@ _FINAL = (
     "in an end stage, or that this edit moves to one; needs Editor."
 )
 
+ExpectedPosition = Annotated[
+    int | None,
+    Field(
+        default=None,
+        strict=True,
+        ge=0,
+        le=2**31 - 1,
+        description="Only write if last_position still matches; otherwise return 409.",
+    ),
+]
+
 Audience = Literal["human", "agents"]
 Key = Annotated[str, Field(min_length=1, max_length=tickets.LABEL_KEY_MAX_CHARS)]
 Id = Annotated[str, Field(min_length=1, max_length=_ID_MAX_CHARS)]
@@ -129,10 +140,17 @@ class TicketCreate(BaseModel):
 
 
 class TicketEdit(BaseModel):
-    """Changes to a ticket, made at once; a field left out is kept."""
+    """Changes to a ticket, made at once; a field left out is kept.
+
+    To guard a write, read the ticket's ``last_position`` and pass it, for example
+    ``{"title": "Ready", "expected_last_position": 3}``. A mismatch returns 409.
+    This compares ticket activity, not all state: linked session state and project
+    settings may change without advancing the ticket's position.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
+    expected_last_position: ExpectedPosition = None
     title: str | None = Field(default=None, min_length=1, max_length=tickets.TITLE_MAX_CHARS)
     description: str | None = Field(default=None, max_length=tickets.DESCRIPTION_MAX_CHARS)
     stage_id: Id | None = None
@@ -205,10 +223,11 @@ class TicketSignOff(BaseModel):
 
 
 class CommentCreate(BaseModel):
-    """A comment on a ticket."""
+    """A comment on a ticket; expected_last_position has the same limits as TicketEdit."""
 
     model_config = ConfigDict(extra="forbid")
 
+    expected_last_position: ExpectedPosition = None
     text: str = Field(min_length=1, max_length=tickets.COMMENT_MAX_CHARS)
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)
@@ -484,6 +503,30 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         return await run_write(background, request, caller, tickets.create_ticket, **fields)
 
     # Before the ticket routes, so these sub-paths aren't read as ticket ids.
+    @router.get(tickets_path + "/stalled")
+    async def list_stalled_tickets(
+        request: Request,
+        caller: reader,
+        stage_id: StageFilter = None,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """List unheld tickets whose board stall clock has elapsed, newest filed first.
+
+        A match is a snapshot, not a claim. Recheck ownership and live work before
+        dispatching. The limit bounds tickets examined, so follow next_cursor even
+        on an empty page. Unavailable activity or session reads return 503.
+        """
+        page = await run(
+            request, caller, tickets.list_tickets, stage_id=stage_id, after=after, limit=limit
+        )
+        factory = factory_for(request, caller.project.user_id)
+        return _listing(
+            await asyncio.to_thread(
+                enrich_ticket_page, factory, caller, access, page, stalled_only=True
+            )
+        )
+
     @router.get(tickets_path + "/search")
     async def search_tickets(
         request: Request,

@@ -22,6 +22,7 @@ from omnigent.db import utils as db_utils
 from omnigent.debug_logging import debug_event
 from omnigent.factory.beta.kinds import EVENT_STREAMS
 from omnigent.factory.beta.store import DAY_RANGE_MAX, PAGE_MAX, BetaStoreError, day_of
+from omnigent.factory.managed_tasks import PROVIDERS
 from omnigent.factory.runtime import factory_background_context
 
 if TYPE_CHECKING:
@@ -41,6 +42,8 @@ EVENT_PROPERTIES: dict[str, frozenset[str]] = {
     "role.updated": frozenset({"fields"}),
     "role.deleted": frozenset(),
     "turn.ended": frozenset({"status"}),
+    "connection.added": frozenset({"provider"}),
+    "connection.removed": frozenset({"provider"}),
 }
 ROLE_FIELDS = frozenset({"name", "instructions", "agent_id", "model", "effort", "scope"})
 TICKET_CHANGES = frozenset({"stage", "labels", "title", "description", "related", "priority"})
@@ -50,6 +53,7 @@ PROPERTY_VALUES = {
     "action": frozenset({"approve", "withdraw"}),
     "kind": frozenset({"builtin", "custom"}),
     "outcome": frozenset({"done", "cancelled", "reopened"}),
+    "provider": frozenset(PROVIDERS),
 }
 #: Who caused an event, in the debug mirror only.
 AUTHOR_KINDS = frozenset({"person", "lead", "role", "agent"})
