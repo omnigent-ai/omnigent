@@ -320,8 +320,8 @@ jobs:
         # through a tmux pane, so `tmux` must be on PATH.
         # ripgrep: the runner's content search, which Go to File's Text tab journeys use.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap ripgrep tmux
+          sudo apt-get install -y --no-upgrade bubblewrap ripgrep tmux \
+            || { sudo apt-get update && sudo apt-get install -y bubblewrap ripgrep tmux; }
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       # Fetch the prebuilt Codex-parity sidecar from the build-sidecar job
