@@ -105,9 +105,13 @@ deadline minus the full applicable host plus project uncertainty. A future
 portable verifier supplies the authenticated earliest/latest UTC window directly.
 The earliest expiry rounds down to microseconds. The latest expiry must never
 exceed the approved deadline, including fractional microseconds. The earliest
-must still be live and at most `min(2_000_000, 2*(host_bound_us+project_bound_us))`
-microseconds shorter than approval. Two seconds is a provisional cap for this
-inactive draft. Invalid, missing or out-of-window inputs refuse local grant
+must still be live and at most `min(2_000_000, 2*(host_bound_us+project_bound_us)+1)`
+microseconds shorter than approval. The shared `_clock_tolerance` takes and returns
+integer microseconds, or returns `None` for unavailable or invalid guarantees.
+It includes one total microsecond for representation error, not one per conversion;
+that allowance does not change either clock bound or the latest-expiry check.
+Two seconds is a provisional cap for this inactive draft. Invalid, missing or
+out-of-window inputs refuse local grant
 dispatch. No host monotonic-to-UTC mapping or clock measurement is invented here.
 
 Both local and portable replies feed `confirm`'s conditional receipt path. The

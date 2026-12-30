@@ -62,8 +62,10 @@ approved access. The conservative earliest UTC expiry is floored to microseconds
 even submicrosecond shortening cannot become an equal longer attestation.
 
 Local admission permits shortening only within
-`min(2_000_000, 2 * (host_clock_bound_us + project_clock_bound_us))` microseconds.
-Two seconds is the provisional cap for this unregistered draft. Beyond that bound,
+`min(2_000_000, 2 * (host_clock_bound_us + project_clock_bound_us) + 1)` microseconds.
+The shared `grant_operations._clock_tolerance` supplies one total microsecond for
+representation error, inside the provisional two-second cap. It does not increase
+either trusted clock bound or permit an expiry later than approval. Beyond that bound,
 local binding refuses with `deadline_outside_tolerance` before dispatch. The expiry
 must still be live conservatively and inside the guaranteed window. Retried or
 delayed deliveries retain the first deadline and provider cap; no duration resets.
@@ -190,6 +192,12 @@ approvals remain inspectable; their observation cannot confirm expired access.
 Project retries use `apply_pending(..., retry=True)` so superseded operations are
 filtered before host work. Callers read `GrantInspection.confirmation` and
 `pending_operation`, not receipts as evidence of access or completed closure.
+
+A retired adapter raises `GrantBindingError("retired_binding")` before dispatch.
+An untimed withdrawal may already have a project-owned pending receipt reserved
+before that local refusal propagates. Its exact replay returns that receipt;
+neither outcome proves closure or permits reapproval. The launch owner must still
+close provider enforcement independently.
 
 `export_revoke_evidence` is a pure removal-only export of the retained, actual
 original-approval observation with the current revision and pending operation.

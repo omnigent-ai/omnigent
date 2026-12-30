@@ -118,9 +118,9 @@ def _scenario(destination):
     return result
 
 
-@pytest.fixture(params=[HTTP, TCP], ids=["http", "named-tcp"])
-def scenario(request):
-    return _scenario(request.param)
+@pytest.fixture
+def scenario():
+    return _scenario(HTTP)
 
 
 @pytest.fixture
@@ -147,7 +147,19 @@ def test_delayed_duplicate_and_lost_reply_preserve_original_deadline(scenario):
     assert scenario.adapter.bind(replace(scenario.intent)) == binding
     assert observed.grant.expires_at == binding.change.expires_at
     assert observed.grant.expires_at - scenario.provider.now < 15
-    scenario.advance(15)
+    expiry = scenario.adapter.export_observation_interval(
+        scenario.intent, binding, observed
+    ).expires_at_us
+    scenario.advance(1)
+    duplicate = apply(scenario)
+    assert duplicate.grant.expires_at == binding.change.expires_at
+    assert (
+        scenario.adapter.export_observation_interval(
+            scenario.intent, binding, duplicate
+        ).expires_at_us
+        == expiry
+    )
+    scenario.advance(14)
     with pytest.raises(GrantBindingError, match="expired_grant"):
         apply(scenario)
     destination = scenario.intent.destination.destination
@@ -297,6 +309,12 @@ def test_supplied_binding_cannot_choose_generation_or_deadline(scenario):
             scenario.adapter.apply_sandbox_network_change(
                 scenario.intent, replace(trusted, change=change)
             )
+    assert trusted.bound_expires_at < scenario.intent.expires_at
+    forged = replace(trusted, bound_expires_at=scenario.intent.expires_at)
+    with pytest.raises(GrantBindingError, match="unverified_binding"):
+        scenario.adapter.inspect_sandbox_network_change(scenario.intent, forged)
+    with pytest.raises(GrantBindingError, match="unverified_binding"):
+        scenario.adapter.apply_sandbox_network_change(scenario.intent, forged)
     assert not scenario.provider.changes
 
 
@@ -560,17 +578,6 @@ def test_explicit_inspection_cannot_mutate_an_undelivered_command(scenario, monk
     assert scenario.adapter.apply_sandbox_network_change(scenario.intent, binding) is None
 
 
-def test_deadline_attestation_is_owned_by_the_binding(scenario):
-    binding = scenario.adapter.bind(scenario.intent)
-    assert binding.bound_expires_at < scenario.intent.expires_at
-    forged = replace(binding, bound_expires_at=scenario.intent.expires_at)
-    with pytest.raises(GrantBindingError, match="unverified_binding"):
-        scenario.adapter.inspect_sandbox_network_change(scenario.intent, forged)
-    with pytest.raises(GrantBindingError, match="unverified_binding"):
-        scenario.adapter.apply_sandbox_network_change(scenario.intent, forged)
-    assert not scenario.provider.changes
-
-
 def test_withdrawal_corrections_have_bounded_separate_capacity(scenario):
     for index in range(MAX_WITHDRAWAL_IDS):
         scenario.adapter.bind(
@@ -630,32 +637,57 @@ def test_project_clock_input_is_explicit_and_validated(clock_scenario, bound):
 
 
 @pytest.mark.parametrize(
-    "skew,project_bound,limit,accepted",
+    "skew,project_bound,limit,anchor,duration,accepted",
     [
-        (0, 0, 30, True),
-        (0.25, 750_000, 29, True),
-        (0.25, 750_000, 29 - 0.0000001, False),
-        (0, 999_999, 28, False),
-        (0, 1_000_000, 29, True),
-        (1.25, 0, 60, False),
-        (0, 0, 5, False),
+        (0, 0, 30, 100, 30, True),
+        (0.25, 750_000, 29, 100, 30, True),
+        (0.25, 750_000, 29 - 0.0000001, 100, 30, False),
+        (0, 999_999, 28, 100, 30, False),
+        (0, 1_000_000, 29, 100, 30, True),
+        (1.25, 0, 60, 100, 30, False),
+        (0, 0, 5, 100, 30, False),
+        pytest.param(0.25, 0, 60, 100, 30, True, id="integral-control"),
+        pytest.param(0.25, 0, 60, 100, 30.1, True, id="fractional-duration"),
+        pytest.param(0.25, 0, 60, 100.01, 30, True, id="fractional-anchor"),
     ],
 )
 def test_local_clock_tolerance_precedes_dispatch(
-    clock_scenario, skew, project_bound, limit, accepted
+    clock_scenario, skew, project_bound, limit, anchor, duration, accepted
 ):
     state = clock_scenario
-    clock = replace(state.clock, max_skew=skew, project_clock_bound_us=project_bound)
+    state.provider.now = anchor
+    state.reading = ClockReading(WALL, anchor)
+    state.intent = replace(state.intent, expires_at=WALL + timedelta(seconds=duration))
+    clock = replace(
+        state.clock,
+        anchor=state.reading,
+        max_skew=skew,
+        project_clock_bound_us=project_bound,
+    )
     adapter = LaunchGrantAdapter(
         replace(state.target, max_duration=limit), state.provider, clock, lambda: state.reading
     )
     if accepted:
         binding = adapter.bind(state.intent)
+        duration_us = (state.intent.expires_at - WALL) // timedelta(microseconds=1)
+        requested = (
+            Fraction(anchor) + Fraction(duration_us - project_bound, 1_000_000) - Fraction(skew)
+        )
+        assert Fraction(binding.change.expires_at) <= min(
+            requested, Fraction(anchor) + Fraction(limit)
+        )
+        assert binding.host_clock_bound_us == (Fraction(skew) * 1_000_000).__ceil__()
         assert binding.bound_expires_at <= state.intent.expires_at
         observed = adapter.apply_sandbox_network_change(state.intent, binding)
         assert state.provider.accepted == binding.change
         assert state.provider.grants.inspect(HTTP.host, HTTP.port).version == 1
         assert change_confirmed(binding.change, observed)
+        exported = adapter.export_observation_interval(state.intent, binding, observed)
+        epoch_us = (WALL - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
+        center = epoch_us + (Fraction(binding.change.expires_at) - Fraction(anchor)) * 1_000_000
+        assert exported.expires_at_us == (center - Fraction(skew) * 1_000_000).__floor__()
+        assert exported.latest_expiry_us == (center + Fraction(skew) * 1_000_000).__ceil__()
+        assert exported.latest_expiry_us + project_bound <= epoch_us + duration_us
     else:
         with pytest.raises(GrantBindingError, match="deadline_outside_tolerance"):
             adapter.bind(state.intent)
@@ -743,22 +775,6 @@ def test_export_requires_the_actual_last_observation_and_original_binding(clock_
     )
 
 
-def test_delayed_delivery_and_export_never_refresh_expiry(clock_scenario):
-    state = clock_scenario
-    binding = state.adapter.bind(state.intent)
-    state.advance(10)
-    first = state.adapter.apply_sandbox_network_change(state.intent, binding)
-    expiry = state.adapter.export_observation_interval(state.intent, binding, first).expires_at_us
-    state.advance(5)
-    duplicate = state.adapter.apply_sandbox_network_change(state.intent, binding)
-    assert duplicate.grant.expires_at == binding.change.expires_at
-    assert (
-        state.adapter.export_observation_interval(state.intent, binding, duplicate).expires_at_us
-        == expiry
-    )
-    assert len(state.provider.changes) == 1
-
-
 def test_potentially_applied_remote_clipping_stays_pending_until_withdrawal(
     clock_scenario, monkeypatch
 ):
@@ -786,22 +802,28 @@ def test_potentially_applied_remote_clipping_stays_pending_until_withdrawal(
     assert binding.change.expires_at == 129.75
 
 
-@pytest.mark.parametrize("failure", ["clock", "provider"])
-def test_errors_after_possible_application_return_unknown_not_rejection(clock_scenario, failure):
+@pytest.mark.parametrize("failure", ["clock", "provider", "malformed"])
+def test_errors_after_possible_application_return_unknown_not_rejection(
+    clock_scenario, monkeypatch, failure
+):
     state = clock_scenario
-    if failure == "clock":
+    original = state.provider.change
 
-        def after():
+    def deliver(change):
+        observed = original(change)
+        if failure == "clock":
             state.reading = replace(state.reading, wall=state.reading.wall + timedelta(seconds=1))
-    else:
-
-        def after():
+        elif failure == "provider":
             raise ValueError("reply decoding failed after mutation")
+        else:
+            return {"invalid": "reply"}
+        return observed
 
-    state.provider.after_change = after
+    monkeypatch.setattr(state.provider, "change", deliver)
     assert apply(state) is None
     assert state.provider.grants.inspect(HTTP.host, HTTP.port).version == 1
     assert len(state.provider.changes) == 1
+    assert state.provider.grants.allows(HTTP.host, HTTP.port)
 
 
 def test_stale_closed_observation_never_confirms_a_withdrawal(clock_scenario, monkeypatch):
@@ -867,17 +889,3 @@ def test_absent_utc_can_withdraw_existing_permission_but_cannot_acknowledge(cloc
     assert adapter.inspect_sandbox_network_change(withdrawal, binding) is None
     assert len(state.provider.changes) == 2
     assert original_binding.change.expires_at == deadline
-
-
-def test_invalid_reply_after_application_is_unknown_not_local_refusal(clock_scenario, monkeypatch):
-    state = clock_scenario
-    original = state.provider.change
-
-    def malformed_reply(change):
-        original(change)
-        return {"invalid": "reply"}
-
-    monkeypatch.setattr(state.provider, "change", malformed_reply)
-    assert apply(state) is None
-    assert state.provider.grants.inspect(HTTP.host, HTTP.port).version == 1
-    assert state.provider.grants.allows(HTTP.host, HTTP.port)

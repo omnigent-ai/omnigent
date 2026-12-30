@@ -5,7 +5,7 @@ import math
 import threading
 from contextlib import AsyncExitStack
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -74,6 +74,16 @@ def project_bound(provider_limit):
     return 125_000 if provider_limit < 30 else 0
 
 
+@pytest.fixture
+def monotonic_anchor():
+    return 100.0
+
+
+@pytest.fixture
+def grant_duration():
+    return 30
+
+
 @pytest.fixture(params=["http", "named-tcp"])
 async def real_launch(
     request,
@@ -85,9 +95,11 @@ async def real_launch(
     provider_limit,
     host_skew,
     project_bound,
+    monotonic_anchor,
+    grant_duration,
 ):
     mode = request.param
-    reading = [ClockReading(current.now, 100.0)]
+    reading = [ClockReading(current.now, monotonic_anchor)]
     async with AsyncExitStack() as stack:
         origin = None
         if mode == "http":
@@ -156,7 +168,11 @@ async def real_launch(
             ),
         )
         grant_request = replace(
-            grant_request, launch=target.launch, capability=capability, expected_version=0
+            grant_request,
+            launch=target.launch,
+            capability=capability,
+            expected_version=0,
+            expires_at=current.now + timedelta(seconds=grant_duration),
         )
 
         class ProjectClockGrantStore(MemoryGrantStore):
@@ -287,6 +303,7 @@ async def test_notification_retry_requires_the_entire_provider_command(
         return revoke(*args, **kwargs)
 
     def failed_notification():
+        notify()
         notifications.append("failed")
         raise RuntimeError("notification response lost")
 
@@ -305,6 +322,7 @@ async def test_notification_retry_requires_the_entire_provider_command(
         applied = grants.inspect(state.target.destination.host, state.target.destination.port)
         assert applied.version == 1 and applied.expires_at == original.expires_at
         assert state.store.record.last_acknowledged_version == 0
+        assert await state.allowed()
         candidate = replace(
             original, expires_at=original.expires_at - 1 if difference == "expiration" else None
         )
@@ -557,11 +575,20 @@ async def test_lost_application_reply_requires_one_authorized_explicit_inspectio
     receipt = state.apply(retry=True)
     assert receipt.status == "approved" and receipt.confirmation == "confirmed"
     assert receipt.actual_expires_at <= state.intent.expires_at
+    if state.binding.host_clock_bound_us:
+        assert receipt.actual_expires_at < state.intent.expires_at
+    assert state.store.record.actual_expires_at == receipt.actual_expires_at
+    assert state.store.record.last_acknowledged_version == 1
+    assert state.store.current.provider.version == 0
     assert state.binding.change.expires_at == deadline
     assert len(inspections) == 1 and len(changes) == 1
     assert len(explicit_reads) == 1
     assert state.store.record.pending_operation is None
     assert len(state.store.audit) == 3
+    state.advance(25)
+    assert not await state.allowed()
+    with pytest.raises(GrantBindingError, match="expired_grant"):
+        state.adapter.apply_sandbox_network_change(state.intent, state.binding)
 
 
 async def test_misdirection_isolation_and_replacement_use_real_generations(
@@ -616,24 +643,6 @@ async def test_misdirection_isolation_and_replacement_use_real_generations(
     finally:
         other_adapter.retire()
         other_provider.close()
-
-
-@pytest.mark.parametrize("provider_limit", [29.75])
-async def test_bounded_shorter_permission_reports_actual_acknowledged_expiry(real_launch):
-    state = real_launch
-    assert state.binding.change.expires_at <= 129.75
-    receipt = state.apply()
-    assert receipt.confirmation == "confirmed"
-    assert receipt.actual_expires_at < state.intent.expires_at
-    assert state.store.record.actual_expires_at == receipt.actual_expires_at
-    assert state.store.record.last_acknowledged_version == 1
-    assert state.store.current.provider.version == 0
-    assert state.store.record.pending_operation is None
-    assert await state.allowed()
-    state.advance(30)
-    assert not await state.allowed()
-    with pytest.raises(GrantBindingError, match="expired_grant"):
-        state.adapter.apply_sandbox_network_change(state.intent, state.binding)
 
 
 async def test_real_traffic_must_retire_before_project_revocation_ack(real_launch, monkeypatch):
@@ -942,8 +951,57 @@ async def test_lost_utc_trust_withdraws_once_but_never_acknowledges(real_launch,
         state.adapter.export_observation_interval(withdrawal, binding, closed)
 
 
+async def test_retired_untimed_withdrawal_preserves_reserved_pending_receipt(
+    real_launch, monkeypatch
+):
+    state = real_launch
+    assert state.apply().confirmation == "confirmed"
+    deadline = state.binding.change.expires_at
+    state.reading[0] = replace(state.reading[0], wall=state.reading[0].wall + timedelta(seconds=1))
+    withdrawal = _commit_withdrawal(state, "retired-withdrawal")
+    binding = state.adapter.bind(withdrawal)
+    assert binding.host_clock_bound_us is None
+    state.adapter.retire()
+    monkeypatch.setattr(state.provider, "change", lambda *_: pytest.fail("retired mutation"))
+    monkeypatch.setattr(state.provider, "inspect", lambda *_: pytest.fail("retired inspection"))
+
+    def deliver(*, retry=False):
+        return state.operations.apply_pending(
+            authenticated(state.store.current.requester),
+            state.intent.key,
+            withdrawal.operation_id,
+            "retired-ack",
+            binding,
+            state.adapter,
+            retry=retry,
+        )
+
+    with pytest.raises(GrantBindingError, match="retired_binding"):
+        deliver()
+    receipt = state.store.receipts["retired-ack"]
+    assert receipt.confirmation == "pending" and receipt.may_have_applied
+    assert receipt.refusal == "host_clock_bound_unavailable"
+    assert deliver() == deliver(retry=True) == receipt
+    assert state.store.record.last_acknowledged_version == 1
+    status = state.operations.inspect(authenticated(state.reviewer), state.intent.key)
+    assert not status.effective and not status.revocation_complete
+    assert status.pending_operation == withdrawal.operation_id
+    observed = state.owned.grants.inspect(
+        state.target.destination.host, state.target.destination.port
+    )
+    assert observed.version == 1 and observed.expires_at == deadline
+    assert await state.allowed()
+
+
 @pytest.mark.parametrize(
-    "host_skew,project_bound", [(0, 0), (0.125, 125_000)], ids=["aligned", "nonzero"]
+    "host_skew,project_bound,monotonic_anchor,grant_duration",
+    [
+        pytest.param(0, 0, 100, 30, id="aligned"),
+        pytest.param(0.125, 125_000, 100, 30, id="nonzero"),
+        pytest.param(0.25, 0, 100, 30, id="integral-control"),
+        pytest.param(0.25, 0, 100, 29.1, id="fractional-duration"),
+        pytest.param(0.25, 0, 100.01, 30, id="fractional-anchor"),
+    ],
 )
 async def test_actual_authenticated_reply_uses_stored_version_without_provider_lookup(
     real_launch, monkeypatch
@@ -977,6 +1035,9 @@ async def test_actual_authenticated_reply_uses_stored_version_without_provider_l
         )
     assert (len(state.store.lookups), state.store.commit_calls) == (before[0] + 1, before[1] + 1)
     assert receipt.confirmation == "confirmed"
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    assert receipt.actual_expires_at == epoch + timedelta(microseconds=reply.earliest_expiry_us)
+    assert reply.latest_expiry_us <= (state.intent.expires_at - epoch) // timedelta(microseconds=1)
     assert receipt.actual_expires_at <= state.intent.expires_at
     if exported.host_clock_bound_us:
         assert receipt.actual_expires_at < state.intent.expires_at

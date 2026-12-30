@@ -451,7 +451,11 @@ class LaunchGrantAdapter:
     def apply_sandbox_network_change(
         self, intent: NetworkIntent, binding: TrustedHostBinding
     ) -> NetworkGrantObservation | None:
-        """Use fresh provider evidence; lost replies never become a success cache."""
+        """Use fresh evidence; local binding refusals propagate before dispatch.
+
+        A project caller may already have reserved a pending withdrawal receipt.
+        Retirement neither cancels that receipt nor proves earlier access closed.
+        """
         with self._lock:
             trusted = self.bind(intent)
             if binding != trusted or binding.change.generation is not self._target.generation:
@@ -478,7 +482,7 @@ class LaunchGrantAdapter:
     def inspect_sandbox_network_change(
         self, intent: NetworkIntent, binding: TrustedHostBinding
     ) -> NetworkGrantObservation | None:
-        """Inspect the saved target once, including an approval being withdrawn."""
+        """Inspect once; retired or unverified local bindings raise GrantBindingError."""
         with self._lock:
             if self._retired:
                 raise GrantBindingError("retired_binding")
