@@ -87,6 +87,10 @@ the header menu), and each place is a separate entry point.
   sessions you own. The server adds it after any operator
   `session_title_instructions`; Clear removes only the personal guidance, so
   titles fall back to the operator setting or, without one, the default prompt.
+- `default-system-prompt`: Settings saves a default system prompt (up to 8,000
+  characters) for all your sessions. It is added to a session's instructions
+  each time the session starts on a runner, behind `default_system_prompt`.
+  Only a person can change it; an agent's request gets 403.
 - `search`: the sidebar's Search or ⌘K / Ctrl+K opens the command palette.
   With the tabs sidebar (`workspace_sidebar_v2`) in a desktop app that can hand
   keys over, ⌘K and the tab chords also work while a browser tab's page has
