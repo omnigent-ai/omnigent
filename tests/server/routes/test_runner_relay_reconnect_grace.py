@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 
@@ -10,6 +12,8 @@ import httpx
 import pytest
 
 from omnigent.runtime import session_stream
+from omnigent.server import disconnect_evidence
+from omnigent.server.disconnect_evidence import DisconnectEvidence
 from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.helpers import start_session_stream_collector
@@ -340,3 +344,103 @@ async def test_an_unrecovered_stream_still_exhausts_its_grace(
         orchestration._session_status_cache.pop(session_id, None)
         orchestration._session_active_response_cache.pop(session_id, None)
         session_stream.close(session_id)
+
+
+def _abnormal_drop(at: float) -> DisconnectEvidence:
+    return DisconnectEvidence(
+        disconnected_at=at,
+        close_code=1006,
+        close_reason_category="abnormal",
+        connection_age_s=42.5,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_age", ["during_stream", "before_stream"])
+async def test_relay_give_up_names_the_drop_that_cut_its_stream(
+    db_uri: str, relay_clock: _RelayClock, caplog: pytest.LogCaptureFixture, drop_age: str
+) -> None:
+    """The mid-turn failure row carries the close code of the drop that ended its stream."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    orchestration._session_status_cache[session_id] = "running"
+    if drop_age == "before_stream":
+        # A drop older than the stream cannot be the one that cut it.
+        disconnect_evidence.remember_runner_drop("runner-relay", _abnormal_drop(time.time() - 60))
+    attempts = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        del request
+        nonlocal attempts
+        attempts += 1
+        relay_clock.now += 4.0
+        if attempts == 1 and drop_age == "during_stream":
+            disconnect_evidence.remember_runner_drop("runner-relay", _abnormal_drop(time.time()))
+        return httpx.Response(
+            200,
+            stream=_NaturalEofStream(b'data: {"type":"session.status","status":"running"}\n\n'),
+        )
+
+    try:
+        with caplog.at_level(logging.INFO):
+            async with httpx.AsyncClient(
+                base_url="http://runner", transport=httpx.MockTransport(respond)
+            ) as client:
+                await asyncio.wait_for(
+                    orchestration._relay_runner_stream(
+                        session_id, client, store, runner_id="runner-relay"
+                    ),
+                    timeout=10,
+                )
+    finally:
+        orchestration._session_status_cache.pop(session_id, None)
+        orchestration._session_active_response_cache.pop(session_id, None)
+        session_stream.close(session_id)
+
+    def rows(event: str) -> list[logging.LogRecord]:
+        return [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == event
+            and getattr(record, "session_id", None) == session_id
+        ]
+
+    [failure] = rows("session_turn_failed")
+    [outcome] = rows("runner_stream_disconnected")
+    assert failure.attributes["origin"] == "runner_disconnected_mid_turn"
+    assert outcome.attributes["decision"] == "failed_mid_turn"
+    for record in (failure, outcome):
+        if drop_age == "during_stream":
+            assert record.attributes["drop_close_code"] == "1006"
+            assert record.attributes["drop_close_reason_category"] == "abnormal"
+            assert record.attributes["drop_connection_age_s"] == "42.5"
+            # The relay knows nothing of a host hold, so it does not claim one.
+            assert "hold_outcome" not in record.attributes
+        else:
+            assert not any(key.startswith("drop_") for key in record.attributes)
+    # The user-visible failure text is unchanged.
+    assert failure.getMessage().endswith(": Runner disconnected unexpectedly.")
+
+
+def test_disconnect_grace_defaults_to_the_liveness_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
+
+    monkeypatch.delenv("OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S", raising=False)
+    assert orchestration.resolve_runner_disconnect_grace_s() == float(RUNNER_LIVENESS_TTL_S)
+
+
+def test_disconnect_grace_reads_the_test_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S", "8")
+    assert orchestration.resolve_runner_disconnect_grace_s() == 8.0
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-2", "", "nan", "inf", "-inf"])
+def test_disconnect_grace_ignores_an_unusable_override(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
+
+    monkeypatch.setenv("OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S", bad)
+    assert orchestration.resolve_runner_disconnect_grace_s() == float(RUNNER_LIVENESS_TTL_S)

@@ -13,13 +13,33 @@ shared here. See ``designs/CREDENTIAL_STORE.md``.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import ClassVar, Generic, TypeVar
+from typing import Any, ClassVar, Generic, Literal, TypeVar
 
+from omnigent.db.utils import now_epoch
 from omnigent.entities import ProviderConnection
 from omnigent.stores.credential_store.secret_cipher import SecretCipher
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 
 EntityT = TypeVar("EntityT")
+
+
+def usable_token(
+    connection: Any, *, user_id: str, provider: str, account_id: object
+) -> tuple[str, str] | Literal["missing", "expired"]:
+    """The read scope and access token of *user_id*'s connected *provider* account.
+
+    The token is used as stored, never refreshed. The scope names the account, so
+    reconnecting another account never reuses the last one's reads or rate limit.
+
+    :returns: ``(scope, token)``, or why the token can't be used now.
+    """
+    token = connection.access_token
+    if not token:
+        return "missing"
+    expires_at = connection.token_expires_at
+    if expires_at is not None and expires_at <= now_epoch():
+        return "expired"
+    return f"user:{user_id}:{provider}:{account_id}", token
 
 
 class ConnectionStore(ABC, Generic[EntityT]):

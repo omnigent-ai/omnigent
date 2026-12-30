@@ -34,6 +34,10 @@ ROUTER = "No agent on the ticket could take it, so it comes to you as the projec
 MENTIONED_AWAY = (
     "The roles they @mentioned aren't running, so it comes to you as the project's router."
 )
+FINISHED_COMMENT_NOTE = (
+    "This ticket is in an end stage; if the comment asks for more work, "
+    "move it back to an active stage first."
+)
 #: Longest text a turn quotes; the ticket holds all of it.
 QUOTE_MAX_CHARS = 3_000
 _REPLY = (
@@ -83,13 +87,16 @@ def _ticket_text(ticket: Ticket, text: str) -> str:
 
 
 # web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
-def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str:
+def comment_turn(
+    ticket: Ticket, author: str | None, text: str, why: str, *, finished: bool = False
+) -> str:
     """The turn a session gets for a person's comment."""
     person = author or "The project owner"
+    finished_note = f"{FINISHED_COMMENT_NOTE}\n\n" if finished else ""
     return (
         f"{person} commented on ticket `{ticket.id}`. {why}\n\n"
         f"{fenced('TICKET_COMMENT', f'Ticket comment from {person}', _ticket_text(ticket, text))}"
-        f"\n\nOnly you were asked to answer it. {_REPLY}"
+        f"\n\n{finished_note}Only you were asked to answer it. {_REPLY}"
     )
 
 
@@ -200,7 +207,21 @@ def _event_line(event: TicketEvent, limit: int) -> str:
     title = changes.get("title", payload.get("title"))
     if isinstance(title, str):
         parts.append(f"title: {_field(title, limit)}")
-    others = sorted(key for key in changes if key not in ("labels", "stage_id", "title"))
+    # A change this line can't name still reads as "priority changed" below.
+    shown = {"labels", "stage_id", "title"}
+    priority = changes.get("priority")
+    if isinstance(priority, dict):
+        names = {0: "none", 1: "Urgent", 2: "High", 3: "Medium", 4: "Low"}
+        before, after = priority.get("before"), priority.get("after")
+        if (
+            isinstance(before, int)
+            and isinstance(after, int)
+            and before in names
+            and after in names
+        ):
+            parts.append(f"priority: {names[before]} → {names[after]}")
+            shown.add("priority")
+    others = sorted(key for key in changes if key not in shown)
     if others:
         parts.append(f"{', '.join(key.replace('_', ' ') for key in others)} changed")
     return "- " + ("; ".join(parts) if parts else event.kind)
@@ -399,4 +420,19 @@ def relay_turn(
         f"Session `{author_session_id}`, {RELAY_AUTHORS[author]}, commented on ticket "
         f"`{ticket.id}`, which is in review.\n\n"
         f"{fenced('TICKET_COMMENT', source, _ticket_text(ticket, text))}\n\n{_RELAY_THEN[ask]}"
+    )
+
+
+def relay_notice_turn(ticket: Ticket, event: TicketEvent, *, author: RelayAuthor) -> str:
+    """The router's notice that no session linked to a ticket in review took *event*."""
+    session = event.actor.session_id
+    name = f"T-{ticket.number}" if ticket.number is not None else "ticket"
+    excerpt = _quoted(str(event.payload.get("text") or ""), DIGEST_TEXT_MAX_CHARS)
+    source = f"Ticket comment from session {session}"
+    return (
+        f"Session `{session}`, {RELAY_AUTHORS[author]}, commented on {name} `{ticket.id}`, "
+        "which is in review, but no session linked to the ticket could take it. It's the "
+        f"comment at position {event.position}.\n\n"
+        f"{fenced('TICKET_COMMENT', source, _ticket_text(ticket, excerpt))}\n\n"
+        "Read it with omnigent_factory__ticket_events and get it to a session that can act on it."
     )
