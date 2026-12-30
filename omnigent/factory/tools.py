@@ -927,7 +927,8 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "stages_set",
-        "Replace this project's ordered stages when a Manager or the owner asks (Editor). "
+        "Replace this project's ordered stages when a Manager or the owner asks, or the "
+        "owner agrees to your proposal (Editor). "
         "Read project_get first and "
         "send the full list, keeping existing ids where possible. For each removed stage "
         "that holds tickets, pass moves from its id to a remaining stage's id. "

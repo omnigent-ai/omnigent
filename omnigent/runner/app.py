@@ -9453,6 +9453,8 @@ def create_runner_app(
                                             in (
                                                 "sys_scheduled_task_create",
                                                 "sys_scheduled_task_update",
+                                                "sys_watch_set",
+                                                "sys_reminder_set",
                                             )
                                             else None,
                                             factory_role_automation=_factory_role_automation(
@@ -10904,6 +10906,7 @@ def create_runner_app(
                 return await _handle_claude_native_permission_mode_change(
                     conversation_id,
                     mode,
+                    body.get("extended_tui_timeout") is True,
                 )
             return Response(status_code=204)
 

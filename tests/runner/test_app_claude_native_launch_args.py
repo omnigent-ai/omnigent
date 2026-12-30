@@ -2638,7 +2638,10 @@ async def test_sandboxed_launch_authorizes_a_symlinked_transcript_folder(
         assert root.resolved == str(host_project)
 
 
-@pytest.mark.parametrize("hazard", ["opaque-wrapper", "grant-over-records"])
+@pytest.mark.parametrize(
+    "hazard",
+    ["opaque-wrapper", "grant-over-records", "grant-over-marker", "grant-over-marker-alias"],
+)
 async def test_sandboxed_launch_refuses_when_its_transcript_folder_cannot_be_trusted(
     bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hazard: str
 ) -> None:
@@ -2672,6 +2675,16 @@ async def test_sandboxed_launch_refuses_when_its_transcript_folder_cannot_be_tru
             ],
         )
         write_paths = None
+    elif hazard in {"grant-over-marker", "grant-over-marker-alias"}:
+        session_bridge = claude_native_bridge.bridge_dir_for_bridge_id("conv_sandboxed_refused")
+        marker_dir = claude_native_bridge._sandboxed_transcript_marker(session_bridge).parent
+        if hazard == "grant-over-marker-alias":
+            marker_dir.mkdir(parents=True)
+            alias = workspace / "marker-alias"
+            alias.symlink_to(marker_dir, target_is_directory=True)
+            write_paths = [str(alias)]
+        else:
+            write_paths = [str(marker_dir)]
     else:
         # The bridge root is the test's temp dir, so this grant covers the records.
         write_paths = [str(tmp_path)]

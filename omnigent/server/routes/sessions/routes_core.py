@@ -375,6 +375,7 @@ from omnigent.server.session_sharing import (
     factory_session_policy_enabled,
     factory_session_policy_enabled_for,
     project_policy_read_scope,
+    project_uses_factory,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -3891,6 +3892,7 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
                             factory_enabled=factory_config_enabled(proj.config),
+                            sessions_follow_project_acl=project_uses_factory(proj),
                         )
                     )
             from omnigent.stores.project_store import apply_project_order
@@ -7006,13 +7008,21 @@ def register_core_routes(
             )
         if requested_permission_mode is not None and live_forward:
             if await _session_change_runner_resolvable(session_id, runner_router):
+                mode_event: dict[str, object] = {
+                    "type": "permission_mode_change",
+                    "permission_mode": requested_permission_mode,
+                }
+                mode_forward_options: dict[str, float] = {}
+                if (
+                    updated.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+                    == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE
+                ):
+                    # Claude's paste hint can hide the mode for longer than the
+                    # default forward timeout. Tell the runner it has time to wait.
+                    mode_event["extended_tui_timeout"] = True
+                    mode_forward_options["timeout_s"] = _TUI_INJECT_FORWARD_TIMEOUT_S
                 _mode_result = await _forward_session_change_to_runner(
-                    session_id,
-                    runner_router,
-                    {
-                        "type": "permission_mode_change",
-                        "permission_mode": requested_permission_mode,
-                    },
+                    session_id, runner_router, mode_event, **mode_forward_options
                 )
                 # Raises unless the runner confirms the switch, so the label can
                 # never claim a mode Claude isn't in. Stores the mode it reached.

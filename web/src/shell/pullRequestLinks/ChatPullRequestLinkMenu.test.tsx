@@ -299,6 +299,22 @@ describe("a chat PR link's menu", () => {
     expect(screen.queryByRole("menuitem", { name: "Copy path" })).toBeNull();
   });
 
+  it("does not observe the session's PR info for ordinary web links", () => {
+    const client = new QueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <FileViewerContext.Provider value={VIEWERS.conv_1}>
+          <FilePathAwareMessageResponse>
+            {"[Docs](https://example.com/docs)"}
+          </FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("link", { name: "Docs" })).toBeVisible();
+    const info = client.getQueryCache().find({ queryKey: pullRequestInfoQueryKey("conv_1") });
+    expect(info?.getObserversCount() ?? 0).toBe(0);
+  });
+
   it("leaves other links with the platform's own menu", () => {
     renderChat();
     // Nothing claims the event, so the browser or desktop shell shows its menu.

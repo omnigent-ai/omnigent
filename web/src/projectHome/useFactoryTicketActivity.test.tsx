@@ -6,7 +6,11 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import * as api from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
-import { useFactoryTicketActivity, useLoadedTicketEvents } from "./useFactoryTicketActivity";
+import {
+  getTrustedTicketActivityEvents,
+  useFactoryTicketActivity,
+  useLoadedTicketEvents,
+} from "./useFactoryTicketActivity";
 
 const push = vi.hoisted(() => ({ live: true, position: 100, removed: false }));
 vi.mock("./useTicketActivityPush", () => ({ useTicketActivityPush: () => push }));
@@ -46,6 +50,22 @@ function setup(newestFirst = true) {
   );
   return { client, wrapper };
 }
+
+it("reads ordinary activity pages and trusted windows without including untrusted events", () => {
+  const data = {
+    pages: [
+      { data: [event(2)], next_cursor: null },
+      { data: [event(1)], next_cursor: null, trusted: true },
+      { data: [event(3)], next_cursor: null, trusted: false },
+    ],
+  };
+  expect(getTrustedTicketActivityEvents(data)).toEqual([event(2), event(1)]);
+  expect(getTrustedTicketActivityEvents(undefined)).toEqual([]);
+  const { client, wrapper } = setup();
+  client.setQueryData([...api.factoryKeys.ticket("project", "ticket"), "events", true], data);
+  const { result } = renderHook(() => useLoadedTicketEvents("project", "ticket"), { wrapper });
+  expect(result.current).toEqual([event(1), event(2)]);
+});
 
 it("only reads loaded event caches when the ticket's event prefix changes", () => {
   const { client, wrapper } = setup();
