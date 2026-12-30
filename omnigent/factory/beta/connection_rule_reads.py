@@ -1,45 +1,78 @@
-"""Read connection rules with batched, side-effect-free health, and save reply settings."""
+"""Read connection rules with batched, side-effect-free health; save, change and retire them."""
 
 from __future__ import annotations
 
 import asyncio
 import itertools
-from dataclasses import replace
+import logging
 from typing import Any, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.connection_rules import (
+    NUMERIC_SOURCE_IDS,
+    SOURCE_ID_FIELDS,
+    ConnectionAccountRef,
     ConnectionRule,
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
+    connection_owner,
+    source_scope_key,
 )
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
 from omnigent.factory.beta.reply_settings import (
+    ALLOW_LEAD_REPLY_DEFAULT,
     ReplySettingsBody,
     read_reply_settings_body,
     reply_view,
     stored_reply_settings,
 )
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
-from omnigent.factory.beta.slack_manager import manager_lead_started, watcher_configuration
+from omnigent.factory.beta.rule_watcher import (
+    retire_rule,
+    rule_id,
+    rule_payload,
+    rule_target,
+    save_rule,
+    saved_watcher,
+)
+from omnigent.factory.beta.slack_link import (
+    check_manager_host,
+    manager_agent,
+    manager_agent_resolver,
+    sync_manager,
+)
+from omnigent.factory.beta.slack_manager import (
+    ensure_manager,
+    manager_lead_started,
+    set_desired_state,
+    watcher_configuration,
+)
+from omnigent.factory.beta.source_access import supported_instance
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.beta.watcher_health import (
     WatcherHealth,
     observed_watcher_health,
+    unsupported_watcher,
     watcher_session_label_keys,
 )
 from omnigent.factory.connectors.types import RuleProvider
-from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
+from omnigent.factory.managed_tasks import LIVE_RULE_PROVIDERS, PROVIDERS, ConnectionProvider
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
+from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
 from omnigent.server.scheduled.fire import check_continued_session
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.util.uuid import InvalidUuidError
+
+_logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 50
 
@@ -148,18 +181,13 @@ def _views(
     host_store = getattr(request.app.state, "host_store", None)
     host_ids = {session.host_id for session in sessions.values() if session.host_id}
     hosts = host_store.get_hosts(host_ids) if host_store is not None and host_ids else {}
-    configured = caller.project.config.get("agent_id")
-    # None would skip the agent check; "" matches no agent when none is configured.
-    project_agent = (parse_id(configured) if isinstance(configured, str) else None) or ""
     lead_started = manager_lead_started(factory, caller.project)
     # Only the project's owner manages rules; a Manager has the owner's level but not this view.
     can_manage = caller.is_owner
     result = []
     for rule in rules:
         task = tasks.get(rule.manager_task_id) if rule.manager_task_id else None
-        # Shallow: an unknown key may nest deeper than asdict can recurse.
-        payload = {**rule.extra, **vars(rule), "account_ref": vars(rule.account_ref)}
-        target = WatcherTarget(rule.project_id, rule.id, "connection_rule", rule.provider)
+        payload, target = rule_payload(rule), rule_target(rule)
         built = watcher_configuration(target, payload)
         health = observed_watcher_health(
             PROVIDERS[rule.provider],
@@ -186,11 +214,84 @@ def _views(
             task_has_grants=shared_tasks.__contains__,
             lead_started=lambda: lead_started,
             configuration=built and built[1],
-            expected_agent=project_agent,
             can_manage=can_manage,
         )
         result.append(rule_view(rule, health, can_manage=can_manage, factory=factory))
     return result
+
+
+class RuleBody(ReplySettingsBody):
+    """A new rule. The Owner fields come from the caller, so any in the body are ignored."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    allow_lead_reply: StrictBool = ALLOW_LEAD_REPLY_DEFAULT
+    ask_ticket_link: StrictBool = False
+    request_key: str = Field(min_length=1, max_length=64)
+    provider: RuleProvider
+    provider_instance: str = Field(min_length=1, max_length=255)
+    source_scope: dict[str, StrictStr | StrictInt] = Field(max_length=8)
+    #: The Owner's provider account for this source; the watcher verifies its access.
+    connection_ref: str = Field(min_length=1, max_length=255)
+    events: list[str] = Field(min_length=1, max_length=8)
+
+
+def _new_rule(caller: BetaCaller, body: RuleBody, now: int) -> ConnectionRule:
+    """The rule *body* asks for on one source, keyed by that source's stable id alone."""
+    provider = PROVIDERS[body.provider]
+    id_field = SOURCE_ID_FIELDS[body.provider]
+    names = (id_field, provider.source_name)
+    scope = {name: body.source_scope[name] for name in names if name in body.source_scope}
+    scope_key = source_scope_key(body.provider, scope)
+    if (
+        scope_key is None
+        or (body.provider in NUMERIC_SOURCE_IDS and type(scope[id_field]) is not int)
+        or not supported_instance(body.provider, body.provider_instance)
+    ):
+        raise OmnigentError(
+            "Give the source's instance and stable id", code=ErrorCode.INVALID_INPUT
+        )
+    settings = {"allow_lead_reply": body.allow_lead_reply, "ask_ticket_link": body.ask_ticket_link}
+    # The owner disclosure checks the rule's principal against.
+    owner = connection_owner(caller.project)
+    if owner is None:
+        # An ownerless project on a multi-user server, which the owner gate already refuses.
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+    return ConnectionRule(
+        id=rule_id(caller.project.id, body.provider_instance, scope_key),
+        project_id=caller.project.id,
+        provider=body.provider,
+        provider_instance=body.provider_instance,
+        source_scope=scope,
+        scope_key=scope_key,
+        account_ref=ConnectionAccountRef(body.connection_ref, owner),
+        events=list(dict.fromkeys(body.events)),
+        filters={},
+        desired_state="active",
+        revision=1,
+        created_by=owner,
+        created_at=now,
+        request_key=body.request_key,
+        extra=stored_reply_settings(provider, settings),
+    )
+
+
+async def _placement(
+    request: Request,
+    caller: BetaCaller,
+    payload: dict[str, Any] | None,
+    provider: ConnectionProvider,
+) -> ManagerPlacement:
+    """Beside the Lead, as a Slack link's manager runs; refused before anything is written."""
+    placement = await check_manager_host(request, caller, payload)
+    if placement is None:
+        raise OmnigentError("Start the Lead, then try again", code=ErrorCode.CONFLICT)
+    if placement.execution_target == "managed_sandbox":
+        raise OmnigentError(
+            f"A {provider.name} watcher can't run beside a sandbox Lead yet",
+            code=ErrorCode.CONFLICT,
+        )
+    return placement
 
 
 def _missing() -> OmnigentError:
@@ -210,7 +311,7 @@ def _read_rule(rules: ConnectionRuleStore, project_id: str, rule_id: str) -> Con
 
 
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
-    """Register the rule routes; they never provision, repair or change a watcher."""
+    """Register the rule routes; a rule's watcher changes only through Slack's own steps."""
     reader = Depends(gate.project())
     owner = Depends(gate.project(owner_only=True))
     base = "/v1/projects/{project_id}/connections/rules"
@@ -242,6 +343,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             "object": "list",
             "data": await views(request, caller, page.items),
             "next_cursor": page.next_cursor,
+            # The providers whose rules this server saves and starts.
+            "live_providers": list(LIVE_RULE_PROVIDERS),
         }
 
     @router.get(base + "/{rule_id}")
@@ -252,6 +355,125 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         rules = ConnectionRuleStore(request.app.state.factory.beta)
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
         return (await views(request, caller, [rule]))[0]
+
+    async def rule_view_after(
+        request: Request, caller: BetaCaller, rule_id: str
+    ) -> dict[str, Any]:
+        rules = ConnectionRuleStore(request.app.state.factory.beta)
+        rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
+        if rule.manager_task_id:
+            await sync_manager(request, rule.manager_task_id)
+        return (await views(request, caller, [rule]))[0]
+
+    @router.post(base)
+    async def save_connection_rule(request: Request, caller: BetaCaller = owner) -> dict[str, Any]:
+        """Save a rule once per source and start its watcher beside the Lead."""
+        body = await read_reply_settings_body(
+            request, RuleBody, limit=CONNECTION_RULE_MAX_BYTES, action="Connection rule"
+        )
+        factory = request.app.state.factory
+        rule = _new_rule(caller, body, int(factory.beta.now()))
+        provider = PROVIDERS[rule.provider]
+        if watcher_configuration(rule_target(rule), rule_payload(rule)) is None:
+            raise OmnigentError(unsupported_watcher(provider), code=ErrorCode.CONFLICT)
+        placement: ManagerPlacement | None = None
+        agent: tuple[str, tuple[str, ...]] | None = None
+        # As Slack's link save does, a retry whose watcher's task still exists checks no host.
+        if not await asyncio.to_thread(saved_watcher, factory, rule):
+            placement = await _placement(request, caller, None, provider)
+            # The agent check Slack's watcher makes, before the rule or its task is stored.
+            agent = await manager_agent(request, caller, placement, provider)
+
+        handler = asyncio.current_task()
+
+        async def save_and_register() -> dict[str, Any]:
+            try:
+                await factory.slack_manager_executor.run(
+                    save_rule, factory, caller.project, rule, agent, placement
+                )
+                return await rule_view_after(request, caller, rule.id)
+            except Exception:
+                # The join waits for a cancelled request's save but drops its error.
+                if handler is not None and handler.cancelling():
+                    _logger.warning(
+                        "A rule save failed after its request was cancelled", exc_info=True
+                    )
+                raise
+
+        # A request cancelled during the save waits for it, so its watcher is still registered.
+        return await await_joined(save_and_register())
+
+    @router.post(base + "/{rule_id}/repair")
+    async def repair_connection_rule(
+        request: Request, rule_id: str, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Rebuild the rule's watcher beside the Lead, as a Slack link's Repair does."""
+        factory = request.app.state.factory
+        rules = ConnectionRuleStore(factory.beta)
+        rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
+        provider = PROVIDERS[rule.provider]
+        placement = await _placement(request, caller, rule_payload(rule), provider)
+
+        async def repair_and_register() -> dict[str, Any]:
+            await factory.slack_manager_executor.run(
+                ensure_manager,
+                factory,
+                caller.project,
+                rule_target(rule),
+                manager_agent_resolver(request, caller, placement, provider),
+                placement=placement,
+            )
+            return await rule_view_after(request, caller, rule.id)
+
+        # A request cancelled during the Repair waits for it, so its watcher is still registered.
+        return await await_joined(repair_and_register())
+
+    async def change_desired_state(
+        request: Request, rule_id: str, caller: BetaCaller, desired_state: str
+    ) -> dict[str, Any]:
+        factory = request.app.state.factory
+        rules = ConnectionRuleStore(factory.beta)
+        rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
+
+        async def change_and_register() -> dict[str, Any]:
+            await asyncio.to_thread(
+                set_desired_state, factory, rule_target(rule), desired_state, actor=caller.user_id
+            )
+            return await rule_view_after(request, caller, rule.id)
+
+        return await await_joined(change_and_register())
+
+    @router.post(base + "/{rule_id}/pause")
+    async def pause_connection_rule(
+        request: Request, rule_id: str, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Pause the rule's watcher, including a replacement being prepared."""
+        return await change_desired_state(request, rule_id, caller, "paused")
+
+    @router.post(base + "/{rule_id}/resume")
+    async def resume_connection_rule(
+        request: Request, rule_id: str, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Resume a usable current watcher without rebuilding it."""
+        return await change_desired_state(request, rule_id, caller, "active")
+
+    @router.delete(base + "/{rule_id}")
+    async def delete_connection_rule(
+        request: Request, rule_id: str, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Retire the rule's watcher, then delete the rule."""
+        factory = request.app.state.factory
+        rules = ConnectionRuleStore(factory.beta)
+        rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
+
+        async def retire_and_unregister() -> None:
+            removed = await asyncio.to_thread(retire_rule, factory, rule, actor=caller.user_id)
+            if removed:
+                await sync_manager(request, removed, removed=True)
+
+        # A request cancelled during the Delete waits for it, so its timer is still removed.
+        await await_joined(retire_and_unregister())
+        return {"object": "connection_rule", "id": rule.id, "deleted": True}
 
     @router.put(base + "/{rule_id}/reply-settings")
     async def put_connection_rule_reply_settings(
@@ -264,8 +486,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         def save() -> ConnectionRule:
             rule = _read_rule(rules, caller.project.id, rule_id)
             settings = stored_reply_settings(PROVIDERS[rule.provider], body.model_dump())
-            saved = replace(rule, revision=rule.revision + 1, extra={**rule.extra, **settings})
-            if not rules.put(saved, expected_revision=rule.revision):
+            saved = rules.put_reply_settings(rule, settings)
+            if saved is None:
                 raise _missing()
             return saved
 
