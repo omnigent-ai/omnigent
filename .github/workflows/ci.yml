@@ -143,10 +143,15 @@ jobs:
         # that bwrap needs; scope is the ephemeral runner.
         run: |
           apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${apt_options[@]}" update
-          sudo apt-get "${apt_options[@]}" install -y ripgrep bubblewrap tmux
+          packages=(ripgrep bubblewrap tmux dbus-daemon)
+          sudo apt-get "${apt_options[@]}" install -y --no-upgrade "${packages[@]}" \
+            || { sudo apt-get "${apt_options[@]}" update; sudo apt-get "${apt_options[@]}" install -y "${packages[@]}"; }
           if [ "${{ matrix.group }}" = "inner-rest" ]; then
-            sudo apt-get "${apt_options[@]}" install -y --no-install-recommends dbus-daemon gnome-keyring
+            cd "$(mktemp -d)"
+            keyring=(gnome-keyring libgcr-base-3-1 libgck-1-0)
+            apt-get "${apt_options[@]}" download "${keyring[@]}" \
+              || { sudo apt-get "${apt_options[@]}" update; apt-get "${apt_options[@]}" download "${keyring[@]}"; }
+            sudo dpkg --install --force-depends ./*.deb
           fi
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
