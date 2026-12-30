@@ -225,7 +225,7 @@ from omnigent.server.routes.sessions import (
     set_server_host_registry,
     set_server_runner_router,
 )
-from omnigent.server.routes.sharing import create_sharing_router
+from omnigent.server.routes.sharing import create_sharing_router, sharing_settings_editable
 from omnigent.server.routes.space_permissions import stores_space_grants
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.server.routes.usage import create_usage_router
@@ -394,6 +394,9 @@ class ServerInfoResponse(BaseModel):
     # Whether this server mounts its built-in user directory (``GET /auth/users``
     # and the routes beside it), which the web app's Members page reads.
     user_directory_available: bool
+    # Whether an admin can change any setting on the web app's Sharing page:
+    # false when the deployment sets every one of them itself.
+    sharing_settings_editable: bool
     ticket_activity_push: bool = False
     factory_project_updates: bool = False
     # Whether the per-project updates socket pushes ``settings_changed`` for ``changes``.
@@ -5756,6 +5759,7 @@ def create_app(
                 and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
                 "user_directory_available": app.state.user_directory_available,
+                "sharing_settings_editable": sharing_settings_editable(app.state),
                 "ticket_activity_push": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
