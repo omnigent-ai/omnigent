@@ -316,6 +316,7 @@ _UNMODELED_WORDS = frozenset(
         "!",
     }
 )
+_TERMINATING_WORDS = frozenset({"exit", "return", "exec"})
 # Operators, longest first. Quoted and backslash-escaped characters are never operators.
 _SHELL_OPERATORS = ("&&", "||", "(", ")", ";", "&", "|", "\n")
 
@@ -463,7 +464,7 @@ def _shell_segments(command: str) -> list[ShellSegment]:
 
 
 def _substitution_bodies(command: str) -> list[str] | None:
-    """Return substitution bodies before unquoted ``&&``; callers require one simple command.
+    """Return bodies before unquoted ``&&`` or terminating words; require one simple command.
 
     Single-quoted and here-document text is skipped, so substitutions in an unquoted
     here-document are missed. Returns None for ``||``, ``$'...'``, control flow or
@@ -510,19 +511,21 @@ def _substitution_bodies(command: str) -> list[str] | None:
         elif char == "'":
             quote = char
             index += 1
-        elif (
-            command.startswith("$'", index)
-            or (
-                (index == 0 or command[index - 1] in " \t\r\n;&|()")
-                and (word := re.match(r"[^\s;&|()<>]+", command[index:]))
-                and word.group() in _UNMODELED_WORDS
-            )
-            or (char == "(" and re.match(r"\(\s*\)", command[index:]))
+        elif command.startswith("$'", index) or (
+            char == "(" and re.match(r"\(\s*\)", command[index:])
         ):
             return None
         elif char == "#" and (index == 0 or command[index - 1] in " \t\r\n;&|()"):
             end = command.find("\n", index)
             index = len(command) if end == -1 else end
+        elif (index == 0 or command[index - 1] in " \t\r\n;&|()") and (
+            word := re.match(r"[^\s;&|()<>]+", command[index:])
+        ):
+            if word.group() in _UNMODELED_WORDS:
+                return None
+            if word.group() in _TERMINATING_WORDS:
+                return bodies
+            index += 1
         elif command.startswith("||", index):
             return None
         elif command.startswith("&&", index):
