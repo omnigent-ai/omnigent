@@ -97,12 +97,12 @@ if os.environ.get("OMNIGENT_E2E_CURSOR_RACE_SHIM") == "1" and os.environ.get(
     _final_reply_hidden_once = False
     _completion_visible = False
 
-    def _controlled_count_turn_ends(bridge_dir):
+    def _controlled_count_turn_ends(bridge_dir, *args):
         global _bridge_dir
         _bridge_dir = bridge_dir
         if not _completion_visible:
             return 0
-        return _real_count_turn_ends(bridge_dir)
+        return _real_count_turn_ends(bridge_dir, *args)
 
     def _controlled_read_new_items(store_path, last_rowid, agent_name):
         global _completion_visible, _final_reply_hidden_once

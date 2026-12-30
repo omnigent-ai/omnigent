@@ -129,6 +129,7 @@ interface ChatOptions {
   chatViewer?: typeof viewer;
   /** The reply is still streaming in. */
   streaming?: boolean;
+  text?: string;
 }
 
 /**
@@ -141,10 +142,11 @@ function chatElement({
   chatText = false,
   chatViewer = viewer,
   streaming = false,
+  text = MESSAGE,
 }: ChatOptions = {}) {
   const message = (
     <FilePathAwareMessageResponse linkPullRequestRefs={chatText} isStreaming={streaming}>
-      {MESSAGE}
+      {text}
     </FilePathAwareMessageResponse>
   );
   const chat = sideChat ? (
@@ -515,6 +517,24 @@ describe("a chat PR link's hover card", () => {
     expect(screen.getByRole("link", { name: "the docs" })).toBeInTheDocument();
     expect(host.behaviorReads).toBe(0);
     expect(host.lookups).toEqual([]);
+  });
+
+  it("reads nothing for a PR address written as code, on mount, focus or hover", async () => {
+    const user = userEvent.setup();
+    renderChat({ text: `See \`${PR_URL}\`.` });
+    const link = screen.getByRole("link", { name: PR_URL });
+    expect(link).toHaveAttribute("href", PR_URL);
+    expect(within(link).getByText(PR_URL).tagName).toBe("CODE");
+
+    await user.tab();
+    expect(link).toHaveFocus();
+    await user.hover(link);
+    await settle();
+    expect(screen.queryByTestId("pull-request-reference-card")).toBeNull();
+    expect(link).not.toHaveAttribute("data-pull-request-state");
+    expect(host.lookups).toEqual([]);
+    expect(overviewReads.count).toBe(0);
+    expect(queryClient.isFetching()).toBe(0);
   });
 });
 

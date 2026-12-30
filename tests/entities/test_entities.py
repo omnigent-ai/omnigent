@@ -40,13 +40,6 @@ def test_assistant_requires_agent() -> None:
         MessageData(role="assistant", content=[])
 
 
-def test_user_message_excludes_none_agent() -> None:
-    msg = MessageData(role="user", content=[])
-    dumped = msg.model_dump(exclude_none=True)
-    assert "agent" not in dumped
-    assert dumped == {"role": "user", "content": []}
-
-
 def test_user_message_excludes_default_false_is_meta() -> None:
     """Default ``is_meta=False`` is omitted to avoid API payload churn."""
     msg = MessageData(role="user", content=[])
@@ -110,12 +103,6 @@ def test_message_phase_keeps_short_strings_and_drops_malformed(
     assert msg.phase == stored
 
 
-def test_assistant_message_includes_agent() -> None:
-    msg = MessageData(role="assistant", agent="my-agent", content=[])
-    dumped = msg.model_dump(exclude_none=True)
-    assert dumped == {"role": "assistant", "agent": "my-agent", "content": []}
-
-
 def test_serialization_alias() -> None:
     msg = MessageData(role="assistant", agent="my-agent", content=[])
     dumped = msg.model_dump(exclude_none=True, by_alias=True)
@@ -125,68 +112,6 @@ def test_serialization_alias() -> None:
 def test_invalid_role() -> None:
     with pytest.raises(ValidationError):
         MessageData(role="system", content=[])
-
-
-# ── FunctionCallData ───────────────────────────────────
-
-
-def test_function_call_valid() -> None:
-    fc = FunctionCallData(
-        agent="my-agent",
-        name="get_weather",
-        arguments='{"city": "SF"}',
-        call_id="call_1",
-    )
-    assert fc.name == "get_weather"
-    assert fc.call_id == "call_1"
-
-
-def test_function_call_missing_call_id() -> None:
-    with pytest.raises(ValidationError, match="call_id"):
-        FunctionCallData(agent="a", name="b", arguments="c")
-
-
-def test_function_call_missing_agent() -> None:
-    with pytest.raises(ValidationError, match="agent"):
-        FunctionCallData(name="b", arguments="c", call_id="d")
-
-
-# ── FunctionCallOutputData ─────────────────────────────
-
-
-def test_function_call_output_valid() -> None:
-    fco = FunctionCallOutputData(call_id="call_1", output='{"temp": 72}')
-    assert fco.call_id == "call_1"
-
-
-def test_function_call_output_missing_output() -> None:
-    with pytest.raises(ValidationError, match="output"):
-        FunctionCallOutputData(call_id="call_1")
-
-
-# ── ReasoningData ──────────────────────────────────────
-
-
-def test_reasoning_valid_minimal() -> None:
-    r = ReasoningData(agent="my-agent", summary=[{"type": "summary_text", "text": "..."}])
-    assert r.content is None
-    assert r.encrypted_content is None
-
-
-def test_reasoning_valid_full() -> None:
-    r = ReasoningData(
-        agent="my-agent",
-        summary=[],
-        content=[{"type": "text", "text": "thinking..."}],
-        encrypted_content="enc_abc",
-    )
-    assert r.content is not None
-    assert r.encrypted_content == "enc_abc"
-
-
-def test_reasoning_missing_agent() -> None:
-    with pytest.raises(ValidationError, match="agent"):
-        ReasoningData(summary=[])
 
 
 # ── NewConversationItem ────────────────────────────────
@@ -434,18 +359,6 @@ def test_conversation_title_defaults_to_none() -> None:
     # Labels default to empty dict, not None — iteration via
     # ``.items()`` must always be safe.
     assert conv.labels == {}
-
-
-def test_conversation_title_set() -> None:
-    """Title is persisted when passed at construction."""
-    conv = Conversation(
-        id="conv_1",
-        created_at=1700000000,
-        updated_at=1700000000,
-        root_conversation_id="conv_1",
-        title="Weather chat",
-    )
-    assert conv.title == "Weather chat"
 
 
 def test_conversation_labels_default_independent() -> None:

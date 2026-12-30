@@ -23,6 +23,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import functools
 import io
 import json
 import logging
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     from omnigent.inner.os_env import OSEnvironment
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.resource_registry import SessionResourceRegistry, ToolEnvironmentLease
+    from omnigent.runner.subagent_work import MessageSendHold
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
     from omnigent.spec.types import AgentSpec, SkillSpec
     from omnigent.terminals.registry import TerminalRegistry
@@ -59,9 +61,11 @@ import httpx
 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.entities.scheduled_task import (
+    AGENT_REPORTED_REASON_MAX_CHARS,
     DEFAULT_AUTOMATION_PROJECT_NAME,
     create_uses_default_automation_project,
 )
+from omnigent.errors import ErrorCode
 from omnigent.harness_aliases import (
     canonicalize_harness,
     is_native_harness,
@@ -82,6 +86,7 @@ from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import AGENT_DOWNLOAD_TOOL_HEADER, ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
+    _is_unrouted,
     execute_journal_tool,
     read_server_info_response,
     server_session_triggers_enabled,
@@ -91,6 +96,7 @@ from omnigent.runner.session_instructions import latest_session_skills
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
+from omnigent.session_host import normalize_session_id
 from omnigent.spec.types import MEMORY_TOOL_NAMES
 from omnigent.tools import ToolManager
 from omnigent.tools.base import Tool, ToolContext
@@ -113,6 +119,7 @@ from omnigent.tools.builtins.os_env import (
     SysOsShellTool,
     SysOsWriteTool,
 )
+from omnigent.tools.builtins.scheduled_run_report import SysScheduledRunReportTool
 from omnigent.tools.builtins.scheduled_tasks import (
     canonical_scheduled_task_id,
     reminder_name,
@@ -159,7 +166,7 @@ from omnigent.tools.builtins.sys_terminal import (
 from omnigent.tools.builtins.timer import (
     # Shared with the in-process tool and the server's timer route, so every
     # surface rejects the same arguments and honors one delay ceiling.
-    DURABLE_TIMER_MIN_SECONDS,
+    resolve_durable_timer_min_seconds,
     validate_timer_set_args,
 )
 from omnigent.tools.builtins.ui import OpenFileRequest, UiOpenFileTool
@@ -178,6 +185,7 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.util.session_list_cursor import is_private_session_list_cursor
 
 _logger = logging.getLogger(__name__)
 
@@ -408,7 +416,9 @@ _SESSION_QUERY_TOOLS = frozenset(
     }
 )
 
-_SESSION_SELF_WRITE_TOOLS = frozenset({SysSessionRenameTool.name(), SysSessionCompactTool.name()})
+_SESSION_SELF_WRITE_TOOLS = frozenset(
+    {SysSessionRenameTool.name(), SysSessionCompactTool.name(), SysScheduledRunReportTool.name()}
+)
 # Project and session organizing proxy the sidebar's owner-gated REST endpoints.
 _PROJECT_TOOLS = frozenset(
     {
@@ -799,6 +809,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionGetInfoTool,
             SysSessionCompactTool,
             SysSessionRenameTool,
+            SysScheduledRunReportTool,
             SysSessionMessageTool,
             SysProjectListTool,
             SysSessionLinkPrTool,
@@ -955,6 +966,7 @@ class _DiscoveryPage:
     row_cursors: bool = False
     # Per-row positions to resume after, used instead of the row id when set.
     row_positions: tuple[str, ...] | None = None
+    cursor_expired: bool = False
 
 
 def _parse_discovery_page(body: object) -> _DiscoveryPage:
@@ -983,6 +995,27 @@ def _parse_discovery_page(body: object) -> _DiscoveryPage:
     return _DiscoveryPage(rows, has_more, cast(str | None, last_id))
 
 
+def _discovery_response_page(
+    response: httpx.Response, *, sent_cursor: str | None
+) -> _DiscoveryPage:
+    """Distinguish expired positions from retryable discovery read failures."""
+    try:
+        body = response.json()
+    except ValueError:
+        return _DiscoveryPage([], False, failed=True)
+    if response.status_code == 400 and isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict) and error.get("code") == ErrorCode.STALE_CURSOR:
+            details = error.get("details")
+            if (isinstance(details, dict) and details.get("private_cursor") is True) or (
+                sent_cursor is not None and is_private_session_list_cursor(sent_cursor)
+            ):
+                return _DiscoveryPage([], False, cursor_expired=True)
+    if response.status_code != 200:
+        return _DiscoveryPage([], False, failed=True)
+    return _parse_discovery_page(body)
+
+
 def _bounded_discovery_result(
     sections: dict[str, list[_JsonObject]],
     *,
@@ -999,6 +1032,15 @@ def _bounded_discovery_result(
 
     ``default_limit`` caps paged rows when the caller passes no ``limit``.
     """
+    if any(page.cursor_expired for page in source_pages.values()):
+        return json.dumps(
+            {
+                "error": (
+                    f"{tool_name}: this listing's position expired; list again without a cursor."
+                ),
+                "code": ErrorCode.STALE_CURSOR,
+            }
+        )
     paged = page_sections or tuple(sections)
     complete = json.dumps(sections)
     if (
@@ -1953,7 +1995,12 @@ async def _deferred_wake_actor(
 
 
 async def _patch_subagent_label(
-    server_client: httpx.AsyncClient, child_session_id: str, key: str, value: str
+    server_client: httpx.AsyncClient,
+    child_session_id: str,
+    key: str,
+    value: str,
+    *,
+    skip_usage: bool = False,
 ) -> str | None:
     """
     Write one runner-owned sub-agent label on a child session.
@@ -1962,14 +2009,23 @@ async def _patch_subagent_label(
     :param child_session_id: Child session id, e.g. ``"conv_abc123"``.
     :param key: Label key, e.g. ``"omnigent.subagent.dispatch_id"``.
     :param value: Label value, e.g. ``"subagent_a1b2c3d4e5f6"``.
+    :param skip_usage: Ask the server to skip the snapshot's spawn-tree usage read.
     :returns: A short failure description, or ``None`` on success.
     """
     try:
-        resp = await server_client.patch(
-            f"{_session_url(child_session_id)}",
-            json={"labels": {key: value}},
-            timeout=30.0,
-        )
+        if skip_usage:
+            resp = await server_client.patch(
+                f"{_session_url(child_session_id)}",
+                params={"include_usage": "false"},
+                json={"labels": {key: value}},
+                timeout=30.0,
+            )
+        else:
+            resp = await server_client.patch(
+                f"{_session_url(child_session_id)}",
+                json={"labels": {key: value}},
+                timeout=30.0,
+            )
     except (httpx.HTTPError, ValueError) as exc:
         return f"{type(exc).__name__}: {exc}"
     if resp.status_code >= 400:
@@ -2198,6 +2254,135 @@ async def _send_to_in_flight_child(
             ),
         }
     )
+
+
+def _own_child_message_target(raw_target: object, conversation_id: str | None) -> str | None:
+    """Return a ``sys_session_message`` target when it is the caller's registered child."""
+    from omnigent.runner import subagent_work as _subagent_work
+
+    try:
+        child_id = normalize_session_id(raw_target)
+    except ValueError:
+        return None
+    parent = _subagent_work._child_session_parents.get(child_id)
+    return child_id if parent is not None and parent.parent_id == conversation_id else None
+
+
+async def _execute_session_message(
+    args: _JsonObject,
+    *,
+    server_client: httpx.AsyncClient | None,
+    conversation_id: str | None,
+) -> str:
+    """
+    Send ``sys_session_message``; a turn it starts in the caller's own child reports back.
+
+    A message to any other session takes the peer path unchanged. For an own child, a
+    report the registry would drop for a turn that began while the send is in flight is
+    held, so the accepted message can deliver it as its reply. Any other answer changes
+    nothing.
+    """
+    from omnigent.runner import subagent_work as _subagent_work
+    from omnigent.runner.session_message import execute_message_tool
+
+    child_id = _own_child_message_target(args.get("session_id"), conversation_id)
+    if child_id is None or server_client is None or conversation_id is None:
+        return await execute_message_tool(args, server_client, conversation_id)
+    hold = _subagent_work.begin_message_send_hold(child_id)
+    try:
+        output = await execute_message_tool(args, server_client, conversation_id)
+        try:
+            result = json.loads(output)
+        except ValueError:
+            result = None
+        # Only an acknowledged message tracks a turn: an unconfirmed one may start none, and
+        # a rejected one was taken by a launch that failed.
+        if isinstance(result, dict) and "delivery" not in result and not result.get("rejected"):
+            await _track_message_turn(
+                child_id, hold, server_client=server_client, conversation_id=conversation_id
+            )
+    finally:
+        # A report still held here stays dropped, as on the peer path.
+        _subagent_work.end_message_send_hold(child_id, hold)
+    return output
+
+
+async def _track_message_turn(
+    child_id: str,
+    hold: MessageSendHold,
+    *,
+    server_client: httpx.AsyncClient,
+    conversation_id: str,
+) -> None:
+    """
+    Track the turn an accepted message to an own child joined or started.
+
+    Reports land on the hold through the reads and the lock wait; nothing awaits
+    from the hold's end to the registration, so no report falls between them.
+    """
+    from omnigent.runner import subagent_work as _subagent_work
+
+    created_by = await _session_turn_actor(
+        server_client=server_client, conversation_id=conversation_id
+    )
+    entry = _subagent_work.get_subagent_work(child_id)
+    wrapper_label = entry.wrapper_label if entry is not None else None
+    if entry is None:
+        # A drained result leaves no entry; read the wrapper a hard stop needs.
+        with contextlib.suppress(httpx.HTTPError, ValueError):
+            snap = await _get_session_metadata(server_client, child_id, timeout=10.0)
+            payload = _string_object_dict(snap.json()) if snap.is_success else None
+            wrapper_label = _session_wrapper_label(payload) if payload is not None else None
+    async with _subagent_work.in_flight_send_lock(child_id):
+        _subagent_work.end_message_send_hold(child_id, hold)
+        current = _subagent_work.get_subagent_work(child_id)
+        parent = _subagent_work._child_session_parents.get(child_id)
+        if (
+            parent is None
+            or (hold.replay is None and hold.unkept_report)
+            or (
+                current is not None
+                and (
+                    not current.delivered
+                    or (hold.replay is None and current.work_id != hold.start_work_id)
+                )
+            )
+        ):
+            # A live dispatch takes the message, a finished one keeps its undelivered
+            # result, one that began during the send already reported, or a report the
+            # send didn't keep may have been this message's turn, or one it joined.
+            return
+        fresh = _subagent_work.register_subagent_work(
+            parent_session_id=conversation_id,
+            child_session_id=child_id,
+            agent=parent.tool,
+            title=parent.session_name,
+            wrapper_label=current.wrapper_label if current is not None else wrapper_label,
+            created_by=created_by,
+        )
+        if hold.replay is not None:
+            # The message's turn ended during the send: deliver its report as the reply,
+            # and let that turn's later reports reach this dispatch.
+            hold.replay()
+            _subagent_work.note_message_turn_ended(child_id, hold.kept_turn, fresh.work_id)
+        else:
+            # Running, as an in-flight send registers, so the launch reaper leaves it.
+            fresh.status = "running"
+            _subagent_work.apply_child_start_evidence(fresh)
+        stamp_error = await _patch_subagent_label(
+            server_client,
+            child_id,
+            _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY,
+            fresh.work_id,
+            skip_usage=True,
+        )
+    if stamp_error is not None:
+        _logger.warning(
+            "messaged sub-agent %s: dispatch-id stamp failed (%s); restart recovery "
+            "for this turn is degraded",
+            child_id,
+            stamp_error,
+        )
 
 
 def _subagent_model_from_args(args: _JsonObject) -> str | None:
@@ -2829,8 +3014,9 @@ def _normalize_subagent_model(
     from omnigent.inference_config import binding_for_harness, load_runtime_inference_config
     from omnigent.models.model_catalog import resolve_model_provider
 
-    # ACP commands own their model namespace, even when provider credentials are shared.
-    if canonicalize_harness(harness) == "acp" or (
+    # ACP commands and the native agy CLI own their model namespaces (agy never
+    # takes a Databricks spelling), even when provider credentials are shared.
+    if canonicalize_harness(harness) in ("acp", "antigravity-native") or (
         harness is not None
         and binding_for_harness(load_runtime_inference_config(), harness) is not None
     ):
@@ -5285,9 +5471,15 @@ async def _execute_timer_set(
             extra={"session_id": conversation_id},
         )
         return json.dumps({"error": f"The timer was not set: {exc}."})
-    if seconds < DURABLE_TIMER_MIN_SECONDS:
-        minutes = DURABLE_TIMER_MIN_SECONDS // 60
-        reason = f"timers under {minutes} minutes aren't saved on the server"
+    durable_min_seconds = resolve_durable_timer_min_seconds()
+    if seconds < durable_min_seconds:
+        # Whole-minute minima keep the production wording. A shortened test
+        # minimum such as 30 s would otherwise say "under 0 minutes".
+        if durable_min_seconds % 60 == 0:
+            minutes = int(durable_min_seconds) // 60
+            reason = f"timers under {minutes} minutes aren't saved on the server"
+        else:
+            reason = f"timers under {durable_min_seconds:g} seconds aren't saved on the server"
     elif not await _server_saves_timers(server_client):
         reason = "this server doesn't save timers, or couldn't be reached to save it"
     else:
@@ -6571,6 +6763,45 @@ _USER_INBOX_LIST_PAGE = 100
 _USER_INBOX_LIST_MAX_PAGES = 3
 
 
+# Told to the agent when an older server could not take ``target`` on actions.
+_USER_INBOX_TARGET_UNSUPPORTED_NOTE = (
+    "This server does not support action targets, so the item was posted without them: "
+    "every action button opens a new session prefilled with its prompt instead of replying "
+    "to this session."
+)
+
+
+def _rejects_action_target_only(resp: httpx.Response) -> bool:
+    """
+    Return whether every 422 validation error rejects only an action's ``target`` field.
+
+    :param resp: The server's response to the post.
+    :returns: ``True`` when every validation error is the ``target`` extra field.
+    """
+    if resp.status_code != 422:
+        return False
+    try:
+        detail = resp.json().get("detail")
+    except (ValueError, AttributeError):
+        return False
+    if not isinstance(detail, list) or not detail:
+        return False
+    for error in detail:
+        loc = error.get("loc") if isinstance(error, dict) else None
+        if not (
+            isinstance(error, dict)
+            and error.get("type") == "extra_forbidden"
+            and isinstance(loc, list)
+            and len(loc) == 4
+            and loc[0] == "body"
+            and loc[1] == "actions"
+            and isinstance(loc[2], int)
+            and loc[3] == "target"
+        ):
+            return False
+    return True
+
+
 async def _execute_user_inbox_tool(
     tool_name: str,
     arguments: str,
@@ -6619,15 +6850,40 @@ async def _execute_user_inbox_tool(
         if tool_name == "sys_user_inbox_post":
             if conversation_id is None:
                 return json.dumps({"error": f"{tool_name} requires a session"})
-            resp = await server_client.post(
-                "/v1/inbox/items",
-                json=args,
-                headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
-                timeout=30.0,
+            post_headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id}
+            resp = await wait_out_rate_limits(
+                lambda: server_client.post(
+                    "/v1/inbox/items", json=args, headers=post_headers, timeout=30.0
+                )
             )
+            note: str | None = None
+            actions = args.get("actions")
+            if (
+                resp.status_code == 422
+                and isinstance(actions, list)
+                and any(isinstance(a, dict) and "target" in a for a in actions)
+                and _rejects_action_target_only(resp)
+            ):
+                # An older server: retry once with plain new-session buttons.
+                stripped = {
+                    **args,
+                    "actions": [
+                        {k: v for k, v in a.items() if k != "target"} if isinstance(a, dict) else a
+                        for a in actions
+                    ],
+                }
+                resp = await wait_out_rate_limits(
+                    lambda: server_client.post(
+                        "/v1/inbox/items", json=stripped, headers=post_headers, timeout=30.0
+                    )
+                )
+                note = _USER_INBOX_TARGET_UNSUPPORTED_NOTE
             if resp.status_code >= 400:
                 return _server_error(resp)
-            return json.dumps(resp.json())
+            reply = resp.json()
+            if note is not None and isinstance(reply, dict):
+                reply = {**reply, "note": note}
+            return json.dumps(reply)
         created_after = int(time.time()) - USER_INBOX_LIST_WINDOW_DAYS * 86_400
         items: list[_JsonObject] = []
         cursor: str | None = None
@@ -6638,7 +6894,11 @@ async def _execute_user_inbox_tool(
             }
             if cursor is not None:
                 params["after"] = cursor
-            resp = await server_client.get("/v1/inbox/items", params=params, timeout=30.0)
+            resp = await wait_out_rate_limits(
+                functools.partial(
+                    server_client.get, "/v1/inbox/items", params=params, timeout=30.0
+                )
+            )
             if resp.status_code >= 400:
                 return _server_error(resp)
             page = resp.json()
@@ -7208,6 +7468,72 @@ def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
     }
 
 
+def _session_lifecycle_projection(
+    snap: _JsonObject,
+    pending: list[object],
+    runner_online: bool | None,
+) -> _JsonObject:
+    """
+    Project a session snapshot into ``sys_session_get_info``'s ``lifecycle``.
+
+    An orchestrator can branch on two coarse states instead of deriving them
+    from ``status``, ``waiting`` and the outstanding prompts:
+
+    - ``turn_state``: ``idle`` (no turn), ``running`` (a turn is executing),
+      ``waiting_on_input`` (a prompt is unanswered), ``waiting_on_background``
+      (the turn ended, but sub-agents or workers it started are still running),
+      ``failed`` (the last turn failed), or ``unknown`` (no recognizable
+      status, which is never read as ``idle``). ``failed`` outranks an
+      unanswered prompt, which outranks background work.
+    - ``runner_state``: ``connected``, ``disconnected``, ``unbound`` (no runner
+      is bound), or ``unknown`` (the connectivity lookup was inconclusive).
+
+    Queued inputs don't change ``turn_state``: they are messages to the
+    session, not questions from it, and ``pending_input_ids`` lists them.
+
+    This is a point-in-time observation, not a lease: another orchestrator can
+    act on the session at the same moment, and ``runner_state`` can lag a
+    cross-replica disconnect by up to the runner heartbeat TTL.
+
+    :param snap: ``GET /v1/sessions/{id}`` snapshot body.
+    :param pending: The snapshot's ``pending_elicitations``.
+    :param runner_online: The resolved runner connectivity.
+    :returns: ``{"turn_state", "runner_state", "observed_at"}``.
+    """
+    if not _optional_string(snap.get("runner_id")):
+        # An empty id can't be looked up, so it counts as unbound too.
+        runner_state = "unbound"
+    elif runner_online is True:
+        runner_state = "connected"
+    elif runner_online is False:
+        runner_state = "disconnected"
+    else:
+        runner_state = "unknown"
+    status = snap.get("status")
+    if status == "failed":
+        turn_state = "failed"
+    elif status == "running":
+        if pending:
+            turn_state = "waiting_on_input"
+        elif snap.get("waiting") is True:
+            turn_state = "waiting_on_background"
+        else:
+            turn_state = "running"
+    elif status == "waiting":
+        # A server may forward the raw status instead of collapsing it to
+        # ``running`` plus the ``waiting`` flag.
+        turn_state = "waiting_on_input" if pending else "waiting_on_background"
+    elif status == "idle":
+        turn_state = "waiting_on_input" if pending else "idle"
+    else:
+        turn_state = "unknown"
+    return {
+        "turn_state": turn_state,
+        "runner_state": runner_state,
+        "observed_at": int(time.time()),
+    }
+
+
 def _session_input_ids(value: object) -> tuple[list[str] | None, bool]:
     """Project receipt IDs without content; missing or malformed evidence stays unknown."""
     if not isinstance(value, list):
@@ -7252,6 +7578,9 @@ async def _session_get_info_via_rest(
     With ``include_usage`` the snapshot also carries the spawn-tree usage
     aggregate, projected as ``usage``; it is opt-in because the aggregate
     reads every descendant session.
+
+    ``lifecycle`` sums up the turn and runner state for orchestrators; see
+    :func:`_session_lifecycle_projection`.
 
     :param args: Parsed tool arguments; optional ``session_id`` and
         ``include_usage``.
@@ -7349,6 +7678,7 @@ async def _session_get_info_via_rest(
             # waiting on.
             "pending_elicitations": pending,
             "pending_elicitation_count": len(pending),
+            "lifecycle": _session_lifecycle_projection(snap, pending, runner_online),
             **usage,
         }
     )
@@ -7800,13 +8130,7 @@ async def _agent_list_fetch(
         resp = await server_client.get(path, params=params, timeout=30.0)
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    if resp.status_code != 200:
-        return _DiscoveryPage([], False, failed=True)
-    try:
-        body = resp.json()
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return _DiscoveryPage([], False, failed=True)
-    return _parse_discovery_page(body)
+    return _discovery_response_page(resp, sent_cursor=after)
 
 
 def _scan_local_agent_configs(configs_dir: Path) -> list[_JsonObject]:
@@ -8359,6 +8683,8 @@ async def _collect_created_sessions(
             after=server_after,
             limit=_AGENT_LIST_PAGE_LIMIT,
         )
+        if page.cursor_expired:
+            return page
         if page.failed:
             # A failed read can't prove a worker is absent, so never report "none".
             return _DiscoveryPage(
@@ -8573,6 +8899,45 @@ async def _rename_current_session_via_rest(
     return json.dumps({"renamed": True, "title": updated_title, "reason": None})
 
 
+async def _report_scheduled_run_via_rest(
+    args: _JsonObject,
+    conversation_id: str | None,
+    server_client: httpx.AsyncClient | None,
+) -> str:
+    """Record the calling session's scheduled-run outcome through the server API."""
+    tool = SysScheduledRunReportTool.name()
+    if server_client is None or conversation_id is None:
+        return json.dumps({"error": f"{tool} requires server access and a session id"})
+    outcome, reason = args.get("outcome"), args.get("reason")
+    if outcome not in ("blocked", "failed"):
+        return json.dumps({"error": f"{tool} outcome must be 'blocked' or 'failed'"})
+    max_chars = AGENT_REPORTED_REASON_MAX_CHARS
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > max_chars:
+        return json.dumps({"error": f"{tool} requires a 'reason' of 1-{max_chars} characters"})
+    if "\n" in reason or "\r" in reason:
+        return json.dumps({"error": f"{tool} reason must be a single line"})
+    try:
+        response = await server_client.post(
+            f"{_session_url(conversation_id)}/scheduled-run-outcome",
+            json={"outcome": outcome, "reason": reason},
+            timeout=30.0,
+        )
+    except httpx.HTTPError as exc:
+        return json.dumps({"error": f"{tool} failed: {exc}"})
+    # A server older than the route answers as it does for any unknown path.
+    if _is_unrouted(response):
+        return json.dumps({"recorded": False, "reason": "server_unsupported"})
+    if response.status_code >= 400:
+        return json.dumps(
+            {"error": f"{tool} returned {response.status_code}", "detail": response.text[:200]}
+        )
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        return json.dumps({"error": f"{tool} returned invalid JSON: {exc}"})
+    return json.dumps(payload)
+
+
 async def _collect_sub_agents(
     conversation_id: str,
     server_client: httpx.AsyncClient,
@@ -8747,14 +9112,8 @@ async def _collect_global_sessions(
         )
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    if resp.status_code != 200:
-        return _DiscoveryPage([], False, failed=True)
-    try:
-        body = resp.json()
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return _DiscoveryPage([], False, failed=True)
-    page = _parse_discovery_page(body)
-    if page.failed:
+    page = _discovery_response_page(resp, sent_cursor=after)
+    if page.failed or page.cursor_expired:
         return page
     rows = page.rows
     if scope_locally:
@@ -9434,9 +9793,9 @@ async def execute_tool(
         elif tool_name in _LIST_MODELS_TOOLS:
             output = await _execute_list_models_tool(agent_spec=agent_spec)
         elif tool_name == SysSessionMessageTool.name():
-            from omnigent.runner.session_message import execute_message_tool
-
-            output = await execute_message_tool(args, server_client, conversation_id)
+            output = await _execute_session_message(
+                args, server_client=server_client, conversation_id=conversation_id
+            )
         elif tool_name == SysSessionLinkPrTool.name():
             from omnigent.runner.session_link_pr import execute_link_pr_tool
 
@@ -9480,6 +9839,8 @@ async def execute_tool(
                 conversation_id,
                 server_client,
             )
+        elif tool_name == SysScheduledRunReportTool.name():
+            output = await _report_scheduled_run_via_rest(args, conversation_id, server_client)
         elif tool_name in _SESSION_QUERY_TOOLS:
             output = await _execute_session_query_tool(
                 tool_name,

@@ -529,6 +529,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
       workspace: activeSession.workspace ?? null,
       agent_id: activeSession.agentId,
       agent_name: activeSession.agentName,
+      project_id: activeSession.projectId ?? null,
       family: activeSession.family,
       git_branch: activeSession.gitBranch ?? null,
       // `useArchivePrompt` applies `isSessionWorking` to these.
@@ -4057,6 +4058,8 @@ function AppShellImpl() {
                         showTasksTab={railTabsAvailable.tasks}
                         showContentSearch={railTabsAvailable["content-search"]}
                         showBrowserTab={railTabsAvailable.browser}
+                        showChromeBrowser={railTabsAvailable["chrome-browser"]}
+                        chromeBrowserPending={serverInfo === "loading"}
                         onReveal={revealRightPanel}
                         // The drawer's own Close puts it away.
                         onHide={!tabsInDrawer && rightPanelOpen ? toggleRightPanel : undefined}

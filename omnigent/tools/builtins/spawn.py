@@ -718,6 +718,11 @@ class SysSessionGetInfoTool(Tool):
     totals the session's cost badge shows. For the conversation transcript, use
     ``sys_session_get_history`` instead.
 
+    Every response also carries a ``lifecycle`` object that sums up the turn
+    and runner state for orchestrators. It is a point-in-time observation, not
+    a lease, so coordinate separately before driving a session that another
+    orchestrator may also be driving.
+
     ``session_id`` is optional — when omitted, the caller's own
     session is described.
 
@@ -758,6 +763,14 @@ class SysSessionGetInfoTool(Tool):
             "model. Usage counts the session and the sub-agents it started; "
             "total_cost_usd is null when the session is unpriced or the "
             "server hides cost, and for some harnesses it is an estimate. "
+            "Every response includes a lifecycle object: turn_state "
+            "(idle, running, waiting_on_input, waiting_on_background, failed, "
+            "or unknown), runner_state (connected, disconnected, unbound, or "
+            "unknown), and observed_at (Unix seconds). It is a point-in-time "
+            "observation, not a lease or an exclusion guarantee — another "
+            "orchestrator can act on the same session at the same moment, and "
+            "runner_state can lag a cross-replica disconnect by up to the "
+            "runner heartbeat TTL. "
             "Global read — any "
             "session you can access. Pass session_id to target another "
             "session; omit it to describe your own. Metadata only — "
@@ -1007,8 +1020,8 @@ class SysSessionCreateTool(Tool):
             "Managed creation requires a "
             "configured sandbox provider; use same_host for an existing connected host. "
             "These placements require orchestration enabled "
-            "and a sending session that is private or shared read-only, including its "
-            "side-chat source chain. "
+            "and a sending session you own, including its side-chat source chain; "
+            "sharing it does not block them. "
             "project_name files an independent session in your project with that name, "
             "or in a new one; the project's agent, workspace and git defaults don't apply. "
             "A project_name other than this session's project makes a standalone "

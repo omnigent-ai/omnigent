@@ -194,6 +194,10 @@ describe("a workspace sidebar without a session", () => {
     expect(screen.getByText("Pull request 2")).toBeVisible();
     fireEvent.mouseDown(stripTab(1), { button: 0 });
     expect(stripTab(1)).toHaveAttribute("aria-selected", "true");
+    const panelOf = (number: number) =>
+      screen.getByText(`Pull request ${number}`).closest("[data-workspace-tab-panel]");
+    expect(panelOf(1)).not.toHaveAttribute("data-tab-hidden");
+    expect(panelOf(2)).toHaveAttribute("data-tab-hidden");
   });
 
   it("closes the selected tab from ⌘K and keeps keyboard focus on the tab selected next", async () => {

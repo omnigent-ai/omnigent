@@ -10190,6 +10190,25 @@ describe("Composer file-attachment focus", () => {
     return el;
   }
 
+  it("keeps the file input laid out inside the + trigger's wrapper, invisible and out of the way", async () => {
+    render(<Composer {...composerProps()} />);
+    const trigger = screen.getByRole("button", { name: "Add" });
+    const input = fileInput();
+    expect(input).not.toHaveClass("hidden");
+    expect(input).not.toHaveAttribute("hidden");
+    expect(input).toHaveClass("absolute", "inset-0", "opacity-0", "pointer-events-none");
+    expect(input).toHaveAttribute("tabindex", "-1");
+    expect(input).toHaveAttribute("aria-hidden", "true");
+    expect(input.parentElement).toHaveClass("relative");
+    expect(input.parentElement).toContainElement(trigger);
+
+    const clicked = vi.fn();
+    input.addEventListener("click", clicked);
+    fireEvent.pointerDown(trigger, { button: 0 });
+    fireEvent.click(await screen.findByText("Files and images"));
+    expect(clicked).toHaveBeenCalledTimes(1);
+  });
+
   it("offers and accepts any file when the server delivers all types as files", () => {
     render(
       <CapabilitiesProvider
