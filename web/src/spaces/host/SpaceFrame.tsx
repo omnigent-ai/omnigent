@@ -148,6 +148,9 @@ export const SPACE_CONTENT_SECURITY_POLICY = [
   "form-action 'none'",
   "manifest-src 'none'",
   "base-uri 'none'",
+  // For browsers that add this directive. As of December 2026 Chromium, Firefox and WebKit ignore
+  // it, so WebRTC in a nested document stays a way out (`designs/SPACES.md`).
+  "webrtc 'block'",
 ].join("; ");
 
 /** Scripts only: an opaque origin, no forms, pop-ups, top navigation, or same-origin access. */
@@ -498,6 +501,8 @@ function elicitationKey(raw: Record<string, unknown>): string {
 const PENDING_INPUT_KINDS_WAIT_MS = 5_000;
 // How long the space gets to re-render the control that opened an answer sheet before focus returns.
 const PENDING_INPUT_FOCUS_RETURN_MS = 100;
+// Extra time after that for the frame to get the focus event and take focus.
+const PENDING_INPUT_FOCUS_IGNORE_MS = 400;
 
 interface FrameMount {
   frameId: string;
@@ -870,6 +875,7 @@ export function SpaceFrame({
         ...(kind === "tickets" ? { projectId } : {}),
         revisionId: latest.content.revision_id,
         ownsSpace: latest.app.owner_id === latest.app.viewer_id,
+        capabilities: latest.content.capabilities,
       };
     },
     [preview],
@@ -1156,6 +1162,13 @@ export function SpaceFrame({
       if (!shown) return;
       shownPendingInputRef.current = null;
       setShownPendingInput(null);
+      // Focus returning to the space's frame here (the popover's, and the space's own after the
+      // event below) is not a gesture, so an old click must not let the next call through.
+      if (returnFocus) {
+        gateRef.current?.ignoreFrameFocusFor(
+          PENDING_INPUT_FOCUS_RETURN_MS + PENDING_INPUT_FOCUS_IGNORE_MS,
+        );
+      }
       // Answered only once the server's count says so: a failed answer still waits, and a session
       // no longer loaded may still wait.
       const answered = sessionState(shown.sessionId, { confirmed: true }) === "answered";

@@ -2183,6 +2183,8 @@ def register_events_routes(
         peer_source: Any = None
         factory_source_session_id: str | None = None
         forwarding_cap: int | None = None
+        # A Slack forward whose message is noted once it's saved, so a replay isn't saved again.
+        noted_forward: Any = None
         # Set only by the server, on a validated forward or the saved input it delivers.
         connection_delivery = (
             request.factory_connection_delivery
@@ -2240,11 +2242,21 @@ def register_events_routes(
             )
 
             destination = await asyncio.to_thread(
-                peer_message_context, request.app.state, source, session_id
+                peer_message_context,
+                request.app.state,
+                source,
+                session_id,
+                message=body.data.get("message"),
             )
+            if destination is not None and destination.duplicate:
+                from omnigent.factory.session_messaging import DUPLICATE_FORWARD_ANSWER
+
+                # The sender counts a success as delivered, so it stops resending the replay.
+                return dict(DUPLICATE_FORWARD_ANSWER)
             context = destination.context if destination is not None else None
             if destination is not None:
                 forwarding_source_id = source.id
+                noted_forward = destination if destination.replay is not None else None
                 if destination.delivery is not None:
                     connection_delivery = destination.delivery.saved()
             from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
@@ -5475,6 +5487,10 @@ def register_events_routes(
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
             )
+            if noted_forward is not None:
+                from omnigent.factory.session_messaging import note_forward
+
+                await asyncio.to_thread(note_forward, request.app.state.factory, noted_forward)
             await startup.deliver_pending(request.app, session_id, conv)
             return {
                 "queued": True,
@@ -5530,6 +5546,10 @@ def register_events_routes(
             sender_context=bool(factory_live),
             connection_delivery=connection_delivery,
         )
+        if noted_forward is not None:
+            from omnigent.factory.session_messaging import note_forward
+
+            await asyncio.to_thread(note_forward, request.app.state.factory, noted_forward)
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
         response: dict[str, Any] = {"queued": True}
