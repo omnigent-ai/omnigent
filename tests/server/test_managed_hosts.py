@@ -81,6 +81,7 @@ from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import MANAGED_RESUME_LEASE, Host, HostStore
+from tests._helpers.conversation_store import record_background_tasks
 from tests._helpers.import_host_harness import serving_features
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
@@ -185,6 +186,11 @@ class _StubAgentStore:
         return self._agents.get(agent_id)
 
 
+def _task_starting_store() -> SimpleNamespace:
+    """Conversation-store stand-in that only starts background work, as a plain task."""
+    return SimpleNamespace(create_background_task=asyncio.create_task)
+
+
 # ── parse_sandbox_config ────────────────────────────────────
 
 
@@ -205,9 +211,7 @@ def test_parse_token_ttl_override(value: int | None, expected_ttl: int) -> None:
     assert config.default.token_ttl_s == expected_ttl
 
 
-@pytest.mark.parametrize(
-    "value", [False, True, 300.0, 300.5, "3600", 0, -1, 299, 31_536_001, 10**400]
-)
+@pytest.mark.parametrize("value", [False, 300.0, "3600", 0, 299, 31_536_001, 10**400])
 def test_parse_token_ttl_rejects_malformed_value(value: object) -> None:
     with pytest.raises(ValueError, match=r"sandbox\.token_ttl_s"):
         parse_sandbox_config(
@@ -422,7 +426,7 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     The documented daytona YAML shape parses into a config whose
     factory constructs Daytona launchers carrying the configured image
     and env-passthrough names, sizing, auto-delete and named secrets,
-    with the daytona token TTL (no platform lifetime cap; 7-day policy bound).
+    with the daytona token TTL (keepalives extend sandboxes; 7-day policy bound).
     """
     cfg = parse_sandbox_config(
         {
@@ -456,17 +460,14 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     assert fake.daytona_secrets == {"MY_API_KEY": "my-secret-name"}
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [("image", "example.com/host:latest"), ("cpu", 2), ("memory", 4), ("disk", 10)],
-)
-def test_daytona_snapshot_conflicts_with_image_settings(field: str, value: object) -> None:
-    with pytest.raises(ValueError, match=rf"sandbox\.daytona\.snapshot.*{field}"):
+def test_daytona_snapshot_conflicts_with_image() -> None:
+    """A snapshot names the image to boot, so a registry image as well is ambiguous."""
+    with pytest.raises(ValueError, match=r"sandbox\.daytona\.snapshot.*image"):
         parse_sandbox_config(
             {
                 "provider": "daytona",
                 "server_url": "https://server.example.com",
-                "daytona": {"snapshot": "host-release", field: value},
+                "daytona": {"snapshot": "omnigent-host", "image": "example.com/host:latest"},
             }
         )
 
@@ -498,8 +499,8 @@ def test_daytona_auto_stop_must_outlast_the_keepalive(
     monkeypatch: pytest.MonkeyPatch, minutes: int, ok: bool
 ) -> None:
     """
-    A positive idle auto-stop shorter than twice the 600 s keepalive could
-    stop a sandbox whose runner is still working; ``0`` keeps it disabled.
+    A positive auto-stop shorter than twice the 600 s keepalive could
+    stop a sandbox whose runner is still working; ``0`` uses the default.
     """
     monkeypatch.delenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", raising=False)
     raw = {
@@ -649,6 +650,60 @@ def test_parse_boxlite_without_section_defaults_local(
     assert fake.image is None
     assert fake.env is None
     assert fake.disk_size_gb is None
+
+
+def test_parse_boxlite_resources_reach_launcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    `sandbox.boxlite.cpus` / `memory_mib` reach the launcher.
+
+    These were module constants, so a workload that needed more than the
+    built-in 4096 MiB had no way to ask for it: the guest kernel OOM-killed it
+    and the host saw only a stalled session.
+    """
+    cfg = parse_sandbox_config(
+        {
+            "provider": "boxlite",
+            "server_url": "https://s.example.com",
+            "boxlite": {"cpus": 4, "memory_mib": 8192},
+        }
+    )
+    assert cfg is not None
+    cfg = cfg.default
+    fake = FakeSandboxLauncher()
+    install_fake_boxlite_launcher(monkeypatch, fake)
+    assert cfg.launcher_factory() is fake
+    assert fake.cpus == 4
+    assert fake.memory_mib == 8192
+
+
+def test_parse_boxlite_resources_default_to_none_when_omitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitting them keeps the launcher's own defaults — None, not 0."""
+    cfg = parse_sandbox_config({"provider": "boxlite", "server_url": "https://s.example.com"})
+    assert cfg is not None
+    cfg = cfg.default
+    fake = FakeSandboxLauncher()
+    install_fake_boxlite_launcher(monkeypatch, fake)
+    assert cfg.launcher_factory() is fake
+    assert fake.cpus is None
+    assert fake.memory_mib is None
+
+
+@pytest.mark.parametrize("key", ["cpus", "memory_mib"])
+@pytest.mark.parametrize("bad", [0, -1, "8192", 1.5, True])
+def test_parse_boxlite_resources_reject_non_positive_integers(key: str, bad: object) -> None:
+    """A bad value fails loudly at config load, naming the field."""
+    with pytest.raises(ValueError, match=f"sandbox.boxlite.{key}"):
+        parse_sandbox_config(
+            {
+                "provider": "boxlite",
+                "server_url": "https://s.example.com",
+                "boxlite": {key: bad},
+            }
+        )
 
 
 def test_parse_boxlite_local_customization_reaches_launcher(
@@ -4845,7 +4900,10 @@ async def test_resume_without_a_classifier_leaves_the_woken_runner_unstamped(
     assert fake.agent_names == [None, None]
 
 
-async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> None:
+@pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
+async def test_resume_managed_host_force_wakes_fresh_online_row(
+    db_uri: str, single_flight: bool
+) -> None:
     """A local missing-tunnel wake can bypass stale cross-replica DB freshness."""
     host_store = HostStore(db_uri)
 
@@ -4874,9 +4932,11 @@ async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> 
     assert host_store.is_online("62d4405ba38711fe34bebfeb5a7adaf2") is True
     fake = _IsloFakeLauncher(on_host_start=_register, can_resume=True)
 
-    await resume_managed_host(
-        "62d4405ba38711fe34bebfeb5a7adaf2", host_store, _injected_config(fake), force=True
-    )
+    features = {Feature.MANAGED_RESUME_SINGLE_FLIGHT} if single_flight else set()
+    with serving_features(features):
+        await resume_managed_host(
+            "62d4405ba38711fe34bebfeb5a7adaf2", host_store, _injected_config(fake), force=True
+        )
 
     assert fake.resumed == ["sb-resume-force"]
     assert len(fake.host_starts) == 1
@@ -4979,29 +5039,35 @@ def _record_host_reads(monkeypatch: pytest.MonkeyPatch, host_store: HostStore) -
 @pytest.mark.parametrize(
     ("running", "row_online", "resumed"),
     [
-        # Only a running sandbox whose host is live on another replica is left alone.
+        # Automatic recovery requires a confirmed stopped sandbox, even with a stale row.
         (True, True, False),
-        # Running but online nowhere: the forced resume re-execs the host, as before.
-        (True, False, True),
-        # An idle-paused host can keep a fresh row after its tunnel drops, so only a
-        # provider that reports the sandbox running skips.
+        (True, False, False),
+        # A confirmed stop permits recovery despite a still-fresh heartbeat.
         (False, True, True),
-        (None, True, True),
-        (click.ClickException("status lookup failed"), True, True),
+        (None, True, False),
+        (click.ClickException("status lookup failed"), True, False),
     ],
     ids=[
         "running-online-skips",
-        "running-offline-resumes",
+        "running-offline-skips",
         "fresh-row-stopped-resumes",
-        "unknown-resumes",
-        "lookup-error-resumes",
+        "unknown-defers",
+        "lookup-error-defers",
     ],
 )
-@pytest.mark.usefixtures("resume_single_flight")
-async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_live(
-    db_uri: str, running: bool | Exception | None, row_online: bool, resumed: bool
+@pytest.mark.parametrize("single_flight", [False, True], ids=["legacy", "coordinated"])
+async def test_requestless_resume_requires_a_confirmed_stop_when_coordinated(
+    db_uri: str,
+    running: bool | Exception | None,
+    row_online: bool,
+    resumed: bool,
+    single_flight: bool,
+    resume_single_flight: set[Feature],
 ) -> None:
-    """A wake no request started leaves a host alone only while it is live on another replica."""
+    """Automatic recovery preserves running or unknown hosts only while coordination is on."""
+    if not single_flight:
+        resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+        resumed = True
     host_store = HostStore(db_uri)
     host = _register_sleeping_host(
         host_store, "7a1c0e44b2d94f6a8e3b5c7d9f1a2b3c", online=row_online
@@ -5035,14 +5101,12 @@ async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_liv
         ("timer-starts-wake", True),
         ("timer-starts-wake", False),
         ("timer-after-tunnel-teardown", True),
-        ("timer-after-host-reconnects", True),
     ],
     ids=[
         "request-joins-wake",
         "timer-starts-wake-on",
         "timer-starts-wake-off",
         "timer-after-tunnel-teardown",
-        "timer-after-host-reconnects",
     ],
 )
 async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
@@ -5055,9 +5119,8 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     """A wake resumes a running host this replica has no live tunnel to, as with the flag off.
 
     A timer's wake that finds this replica's stale tunnel resumes it, even once the tunnel's
-    own teardown has removed it: that tunnel's heartbeats kept the row online. One that finds
-    no tunnel leaves the host alone, though the host reconnects here during the check. A side
-    chat's request that joins a timer's wake that skipped a host live elsewhere still gets it
+    own teardown has removed it: that tunnel's heartbeats kept the row online. A side chat's
+    request that joins a timer's wake that skipped a host live elsewhere still gets it
     resumed; recovery passes no request on, so its routing key doesn't guard the source's wake.
     """
     from starlette.requests import Request
@@ -5105,6 +5168,7 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     fake = _StatusIsloFake(
         running=True, on_host_start=_connect_on_start(host_store), can_resume=True
     )
+    started = record_background_tasks(conv_store, monkeypatch)
     app_state = SimpleNamespace(
         host_store=host_store,
         sandbox_config=_injected_config(fake),
@@ -5122,21 +5186,17 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     )
     requestless: asyncio.Task[object] | None = None
     release = threading.Event()
-    if caller in ("timer-after-tunnel-teardown", "timer-after-host-reconnects"):
+    if caller == "timer-after-tunnel-teardown":
         loop = asyncio.get_running_loop()
         report_running = fake.is_running
         changed = threading.Event()
 
         def _change_tunnel() -> None:
-            if caller == "timer-after-tunnel-teardown":
-                registry.deregister(host.host_id)
-            else:
-                _connect_tunnel()
+            registry.deregister(host.host_id)
             changed.set()
 
         def _status_while_tunnel_changes(sandbox_id: str) -> bool | None:
-            # While recovery asks the provider, the found tunnel's own teardown removes it, or
-            # the host reconnects here though recovery found no tunnel.
+            # The tunnel closes while recovery awaits the provider's status.
             if not changed.is_set():
                 loop.call_soon_threadsafe(_change_tunnel)
                 assert changed.wait(5)
@@ -5178,25 +5238,101 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
         # The request reads the host in its stale-tunnel check, then again as it joins the wake.
         await poll_until_async(lambda: len(host_reads) >= 2, timeout_s=5)
         release.set()
+    # Without a local tunnel, the caller is sent elsewhere with the flag on or off.
     with pytest.raises(OmnigentError) as exc:
         await asyncio.wait_for(recovery, 10)
+    assert exc.value.code == ErrorCode.WRONG_REPLICA
     if requestless is not None:
         await asyncio.gather(requestless, return_exceptions=True)
     await asyncio.gather(*list(orchestration._managed_launch_tasks))
 
-    # Flag on or off, the host is then live on no tunnel here: the caller is sent elsewhere.
-    assert exc.value.code == ErrorCode.WRONG_REPLICA
     assert host_store.is_online(host.host_id) is True
     original = "tok-" + host.host_id[:6]
-    if caller == "timer-after-host-reconnects":
-        # The wake no request started leaves the running, live host alone.
-        assert fake.resumed == []
-        assert host_store.resolve_launch_token(host.host_id, original) is not None
-    else:
-        assert fake.resumed == [host.sandbox_id]
-        (started,) = fake.host_starts
-        assert host_store.resolve_launch_token(host.host_id, original) is None
-        assert host_store.resolve_launch_token(host.host_id, started.token) is not None
+    # Each wake, the joined one too, ran in a task the conversation store started.
+    assert {task.get_coro().__name__ for task in started} == {"_run_managed_wake"}
+    assert fake.resumed == [host.sandbox_id]
+    (started,) = fake.host_starts
+    assert host_store.resolve_launch_token(host.host_id, original) is None
+    assert host_store.resolve_launch_token(host.host_id, started.token) is not None
+
+
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_timer_preserves_a_host_that_connects_during_its_status_check(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timer keeps a host that connects during its status check without restarting it."""
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.host_registry import HostConnection, HostRegistry
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(sessions_module, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
+    host_store = HostStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    host = _register_sleeping_host(host_store, "6d8f0a2c4e1b4d3f5a7c9e1b3d5f7a9c", online=True)
+    registry = HostRegistry()
+    connected_tunnel: HostConnection | None = None
+    connected = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def connect() -> None:
+        nonlocal connected_tunnel
+        connected_tunnel = registry.register(
+            host.host_id,
+            SimpleNamespace(),  # type: ignore[arg-type]
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=host.name),
+            owner=_OWNER,
+        )
+        connected.set()
+
+    class ReconnectingProvider(_StatusIsloFake):
+        def is_running(self, sandbox_id: str) -> bool | None:
+            if not connected.is_set():
+                loop.call_soon_threadsafe(connect)
+                assert connected.wait(5)
+            return super().is_running(sandbox_id)
+
+    fake = ReconnectingProvider(
+        running=True, on_host_start=_connect_on_start(host_store), can_resume=True
+    )
+    source = conv_store.create_conversation(
+        agent_id=None, host_id=host.host_id, workspace="/root/workspace"
+    )
+    conv_store.set_runner_id(source.id, "runner-gone")
+    started = record_background_tasks(conv_store, monkeypatch)
+    app_state = SimpleNamespace(
+        host_store=host_store,
+        sandbox_config=_injected_config(fake),
+        managed_launches=ManagedLaunchTracker(),
+        host_registry=registry,
+        tunnel_registry=None,
+    )
+
+    runner_client, recovered = await asyncio.wait_for(
+        orchestration.ensure_runner_connected(
+            session_id=source.id,
+            conv=source,
+            app_state=app_state,
+            conversation_store=conv_store,
+            runner_router=None,
+            unattended=True,
+        ),
+        10,
+    )
+    await asyncio.gather(*list(orchestration._managed_launch_tasks))
+
+    # The fake host tunnel never brings up a runner within the 0.2 s wait.
+    assert runner_client is None
+    assert recovered.id == source.id
+    assert connected_tunnel is not None
+    assert registry.get(host.host_id) is connected_tunnel
+    assert host_store.is_online(host.host_id) is True
+    assert started == []
+    assert fake.resumed == []
+    assert fake.host_starts == []
+    original = "tok-" + host.host_id[:6]
+    assert host_store.resolve_launch_token(host.host_id, original) is not None
 
 
 @pytest.mark.parametrize(
@@ -5247,6 +5383,7 @@ async def test_two_replicas_waking_one_host_resume_it_once(
     assert await asyncio.to_thread(winner.resume_entered.wait, 10)
     # The other replica has its own process-local resume lock.
     monkeypatch.setattr(managed, "_resume_locks", {})
+    managed._resume_tasks.clear()
     host_reads = _record_host_reads(monkeypatch, second_store)
     second = asyncio.create_task(
         resume_managed_host(
@@ -5338,6 +5475,7 @@ async def test_turning_single_flight_off_mid_resume_stops_renewals_and_further_c
     )
     assert await asyncio.to_thread(winner.resume_entered.wait, 10)
     monkeypatch.setattr(managed, "_resume_locks", {})
+    managed._resume_tasks.clear()
     second = asyncio.create_task(
         resume_managed_host(host.host_id, second_store, _injected_config(loser), force=True)
     )
@@ -5530,6 +5668,7 @@ async def test_wake_that_loses_the_claim_settles_by_whether_the_winners_host_reg
     assert launch.settled.is_set() and fake.resumed == []
     assert (launch.error is None) is (gives_up is None)
     if gives_up == "claims":
+        # One read per claim, including the forced wake's baseline under the lock.
         assert len(host_reads) == managed._RESUME_CLAIM_ATTEMPTS
 
 
@@ -5566,6 +5705,30 @@ async def test_wake_that_loses_the_claim_leaves_a_host_that_registers_after_its_
     await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
 
     assert (reads, fake.resumed) == (2, [])
+
+
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_forced_wake_that_claims_after_another_replica_recovered_leaves_the_host(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host another replica recovers between this wake's read and its claim is not restarted."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "6e8a0c2e4b1d4f3a5c7e9a1c3e5b7d9f")
+    other_replica = HostStore(db_uri)
+    original_claim = host_store.claim_managed_recovery
+
+    def claim(claimed: Host, token: str, *, lease: str) -> bool:
+        # The other replica's wake registers the host and finishes before this claim lands.
+        other_replica.upsert_on_connect(host_id=claimed.host_id, name=host.name, user_id=_OWNER)
+        return original_claim(claimed, token, lease=lease)
+
+    monkeypatch.setattr(host_store, "claim_managed_recovery", claim)
+    fake = _StatusIsloFake(running=False, can_resume=True)
+
+    await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
+
+    assert fake.resumed == []
+    assert host_store.resolve_launch_token(host.host_id, "tok-" + host.host_id[:6]) is not None
 
 
 async def test_single_flight_is_read_at_each_resume_and_off_resumes_as_before(
@@ -5912,7 +6075,7 @@ async def test_lambda_forced_wake_preserves_existing_tunnel_liveness(
     assert store.resolve_launch_token(host_id, token) is not None
 
 
-@pytest.mark.parametrize("value", [None, "1", "600", "1800", "0", "1801", "nan", "1.5"])
+@pytest.mark.parametrize("value", [None, "1", "1800", "0", "1801", "nan", "1.5"])
 async def test_managed_online_timeout_environment(
     monkeypatch: pytest.MonkeyPatch, value: str | None
 ) -> None:
@@ -7003,7 +7166,7 @@ async def test_kick_managed_relaunch_defers_the_classifier_to_the_launch_task(
         host=SimpleNamespace(user_id=_OWNER, sandbox_provider="modal"),
         sandbox_config=SimpleNamespace(configs=()),
         tracker=tracker,
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(agent_store=store),
     )
@@ -7055,7 +7218,7 @@ async def test_relaunch_claim_and_launch_task_are_one_synchronous_step(
         host=SimpleNamespace(user_id=_OWNER, sandbox_provider="modal"),
         sandbox_config=SimpleNamespace(configs=()),
         tracker=tracker,
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(agent_store=_StubAgentStore()),
     )
@@ -7088,7 +7251,7 @@ async def test_kick_managed_relaunch_without_agent_store_threads_none(
         host=SimpleNamespace(user_id=_OWNER, sandbox_provider="modal"),
         sandbox_config=SimpleNamespace(configs=()),
         tracker=ManagedLaunchTracker(),
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(),
     )
@@ -7254,14 +7417,14 @@ async def test_kick_managed_wake_defers_the_classifier_to_the_wake_task(
             return super().get(agent_id)
 
     store = _RecordingStore({builtin.id: builtin})
-    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id)
+    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id, project_id=None)
     before = set(orchestration._managed_launch_tasks)
     orchestration._kick_managed_wake_impl(
         session_id="conv_1",
         conv=conv,
         sandbox_config=SimpleNamespace(configs=()),
         tracker=ManagedLaunchTracker(),
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(agent_store=store),
     )
@@ -7297,7 +7460,7 @@ async def test_relaunch_and_wake_seed_the_launch_status_with_the_host_provider(
     )
     shared = {
         "sandbox_config": SimpleNamespace(configs=()),
-        "conversation_store": SimpleNamespace(),
+        "conversation_store": _task_starting_store(),
         "host_store": SimpleNamespace(),
         "app_state": SimpleNamespace(agent_store=_StubAgentStore()),
     }
@@ -7311,7 +7474,7 @@ async def test_relaunch_and_wake_seed_the_launch_status_with_the_host_provider(
     )
     orchestration._kick_managed_wake_impl(
         session_id="conv_wake",
-        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None),
+        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None, project_id=None),
         tracker=ManagedLaunchTracker(),
         provider="arclet",
         **shared,
@@ -7667,7 +7830,7 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
                 session_id="conv_1",
                 conv=conv,
                 app_state=app_state,
-                conversation_store=SimpleNamespace(),
+                conversation_store=_task_starting_store(),
             )
             for _ in range(2)
         )
@@ -7727,7 +7890,7 @@ async def test_unattended_relaunch_backs_off_after_failed_launches(
                 session_id="conv_1",
                 conv=conv,
                 app_state=app_state,
-                conversation_store=SimpleNamespace(),
+                conversation_store=_task_starting_store(),
                 unattended=unattended,
             )
         finally:

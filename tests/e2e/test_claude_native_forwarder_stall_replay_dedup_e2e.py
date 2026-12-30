@@ -151,7 +151,12 @@ async def _drive_forwarder_through_a_stall(
     stalled_once = {"done": False}
 
     async def _post_with_one_stall(
-        client: Any, *, session_id: str, item: Any, input_boundaries: Any = None
+        client: Any,
+        *,
+        session_id: str,
+        item: Any,
+        input_boundaries: Any = None,
+        transcript_root: Path | None = None,
     ) -> None:
         text = json.dumps(item.data)
         # First attempt at BRAVO: never return, so the iteration deadline
@@ -161,7 +166,11 @@ async def _drive_forwarder_through_a_stall(
             stalled_once["done"] = True
             await asyncio.Event().wait()
         await real_post(
-            client, session_id=session_id, item=item, input_boundaries=input_boundaries
+            client,
+            session_id=session_id,
+            item=item,
+            input_boundaries=input_boundaries,
+            transcript_root=transcript_root,
         )
 
     fwd._post_external_conversation_item = _post_with_one_stall

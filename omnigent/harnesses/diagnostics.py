@@ -284,11 +284,13 @@ _SIGN_IN_CUE = re.compile(
 )
 _SIGN_IN_CODE_LINE = re.compile(r"\bcode\b", re.IGNORECASE)
 # Lines a prompt prints below its address: the code, "waiting for sign-in",
-# "press Enter". Any other output below the address means the launcher has
-# moved on (the launcher's success lines, the agent's own banner) and the address
-# still on screen is stale.
+# "press Enter", or a retry's "Open this URL manually:" ahead of a fresh address.
+# Any other output below the address means the launcher has moved on (the
+# launcher's success lines, the agent's own banner) and the address still on
+# screen is stale.
 _SIGN_IN_TRAILER = re.compile(
-    r"\bcode\b|waiting|wait for|press |browser|expire|sign[ -]?in|log[ -]?in|authenticat",
+    r"\bcode\b|waiting|wait for|press |browser|expire|sign[ -]?in|log[ -]?in|authenticat"
+    r"|open (?:the following|this) (?:url|link|address)",
     re.IGNORECASE,
 )
 # Keys echoed into a waiting launcher's pane (Escape shows as ``^[``, arrows as

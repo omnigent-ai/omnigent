@@ -30,7 +30,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
 )
 from omnigent.server.routes.sessions import create_sessions_router
-from omnigent.stores.conversation_store import DeliveryClaim
+from omnigent.stores.conversation_store import ConversationStore, DeliveryClaim
 from tests.server.helpers import observe_activity
 
 _SESSION_ID = "conv_test"
@@ -85,6 +85,8 @@ def _make_persisted(
 class _RecordingStore:
     """Conversation-store stand-in recording get_conversation/append calls,
     with optional dedupe and an optional Nth-call append failure."""
+
+    create_background_task = ConversationStore.create_background_task
 
     def __init__(
         self,

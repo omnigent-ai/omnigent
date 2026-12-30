@@ -7,7 +7,7 @@ import json
 import math
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
@@ -289,6 +289,21 @@ def parse_retry_after(value: str | None) -> float | None:
     if not math.isfinite(delay) or delay <= 0:
         return None
     return delay
+
+
+def is_rate_limited(status: int, headers: Mapping[str, str], *, message: str = "") -> bool:
+    """Whether a 429, or a 403 with rate-limit headers or *message*, is a provider's throttle.
+
+    A 403 without those signs is a refusal, not a rate limit.
+    """
+    if status != 403:
+        return status == 429
+    lowered = {key.lower(): value for key, value in headers.items()}
+    return (
+        lowered.get("x-ratelimit-remaining") == "0"
+        or "retry-after" in lowered
+        or "rate limit" in message.lower()
+    )
 
 
 def rate_limit_close_hint(reason: str | None) -> tuple[bool, float | None]:
