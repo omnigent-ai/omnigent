@@ -212,8 +212,8 @@ from omnigent.runner.session_instructions import (
     claude_sdk_session_instructions,
     deliver_in_claim_order,
     forget_session_instructions,
-    latest_session_instructions,
     latest_session_skills,
+    latest_session_update_instructions,
     mark_delivery_unresolved,
     remember_given_instructions,
     remember_pending_instructions,
@@ -256,6 +256,7 @@ from omnigent.runner.subagent_work import (
     _SubagentWorkEntry,
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
+    deliver_refused_retry,
     get_subagent_work,
     hold_turn_report,
     latest_wake_eligible_subagent_work,
@@ -263,12 +264,18 @@ from omnigent.runner.subagent_work import (
     mark_subagent_work_started,
     mark_subagent_work_terminal,
     native_turn_response_id,
+    note_message_report_refused,
     note_message_turn_ended,
     note_message_turn_started,
+    note_report_taken,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
+    refused_retry_needs_own_entry,
+    report_taken_by,
+    settle_refused_retry,
     stale_message_turn_ack,
     subagent_needs_inbox_wake,
+    undrained_refused_retries,
     unregister_child_session,
     unregister_subagent_work_for_session,
     wrapper_label_from_labels,
@@ -3681,7 +3688,9 @@ def create_runner_app(
         _session_init_envelopes[session_id] = (time.monotonic(), envelope)
         # Save the session's instructions so that every launch after this one adds them.
         # An empty string clears the saved text; a message without the field keeps it.
-        remember_session_instructions(session_id, envelope.session_instructions)
+        remember_session_instructions(
+            session_id, envelope.session_instructions, envelope.session_update_instructions
+        )
         remember_sdk_session_instructions(
             session_id,
             envelope.sdk_session_instructions,
@@ -5025,7 +5034,9 @@ def create_runner_app(
             # The shared init saved only the first request's instructions. Save this
             # request's value as well, so that its newer text or clear is not lost, but
             # only when its envelope names the same session, as init itself requires.
-            remember_session_instructions(session_id, envelope.session_instructions)
+            remember_session_instructions(
+                session_id, envelope.session_instructions, envelope.session_update_instructions
+            )
             remember_sdk_session_instructions(
                 session_id,
                 envelope.sdk_session_instructions,
@@ -7081,7 +7092,10 @@ def create_runner_app(
         latest_work = latest_wake_eligible_subagent_work(
             [
                 entry
-                for entry in list_subagent_work(session_id)
+                for entry in [
+                    *list_subagent_work(session_id),
+                    *undrained_refused_retries(session_id),
+                ]
                 if entry.delivered
                 and entry.child_session_id in unread
                 and entry.created_by not in not_run_actors
@@ -7220,23 +7234,34 @@ def create_runner_app(
         confirmed_completion: bool = False,
         confirmed_cancellation: bool = False,
         turn: int | str | None = None,
+        own_entry: bool = False,
+        taken_by: str | None = None,
+        report_id: str | None = None,
     ) -> _SubagentDeliveryAck:
-        # A retried report of a turn that ended on an earlier dispatch must not settle this one.
-        if (stale := stale_message_turn_ack(child_session_id, turn)) is not None:
+        # A retried report an earlier dispatch already took must not settle this one.
+        if (stale := stale_message_turn_ack(child_session_id, turn, taken_by)) is not None:
             return stale
-        ack = mark_subagent_work_terminal(
-            child_session_id,
-            status=status,
-            output=output,
-            only_if_work_id=only_if_work_id,
-            confirmed_completion=confirmed_completion,
-            confirmed_cancellation=confirmed_cancellation,
-        )
-        if ack.entry is not None or ack.delivered:
-            # A report no dispatch took is refused for a retry, which may still find one.
+        if own_entry:
+            # A refused turn's retry settles none of the child's later dispatches: see the route.
+            ack = deliver_refused_retry(child_session_id, status, output)
+        else:
+            ack = mark_subagent_work_terminal(
+                child_session_id,
+                status=status,
+                output=output,
+                only_if_work_id=only_if_work_id,
+                confirmed_completion=confirmed_completion,
+                confirmed_cancellation=confirmed_cancellation,
+            )
+        # An own entry that didn't reach the parent keeps its refusal, for the next retry.
+        if ack.delivered or (ack.entry is not None and not own_entry):
             note_message_turn_ended(
                 child_session_id, turn, ack.entry.work_id if ack.entry is not None else None
             )
+        # A dispatch that took the report, delivered yet or not, or its own entry that
+        # delivered it, answers the report's repeat.
+        if report_id is not None and ack.entry is not None and (ack.delivered or not own_entry):
+            note_report_taken(child_session_id, ("report", report_id), ack.entry.work_id)
         if ack.entry is not None and ack.delivered_now:
             _schedule_subagent_wake(ack.entry)
         if child_session_id in _message_send_holds:
@@ -7254,6 +7279,7 @@ def create_runner_app(
                     output=output,
                     confirmed_completion=confirmed_completion,
                     confirmed_cancellation=confirmed_cancellation,
+                    report_id=report_id,
                 ),
             )
         return ack
@@ -8888,7 +8914,7 @@ def create_runner_app(
             instructions_update = None
             given_instructions = None
             if harness_name == "claude-native" and body.get("role", "user") == "user":
-                given_instructions = latest_session_instructions(conv_id)
+                given_instructions = latest_session_update_instructions(conv_id)
                 instructions_update = session_instructions_update(conv_id)
                 if instructions_update and not (
                     publication := claim_instructions_publication(conv_id)
@@ -10507,20 +10533,68 @@ def create_runner_app(
                 if isinstance(data, dict)
                 else None
             )
+            # The forwarder's id for this report, reused on its retries. A report with none,
+            # from an older forwarder, keeps the legacy settlement behaviour.
+            raw_report_id = data.get("report_id") if isinstance(data, dict) else None
+            report_id = raw_report_id if isinstance(raw_report_id, str) and raw_report_id else None
+            report_response_id = data.get("response_id") if isinstance(data, dict) else None
+            # A report a dispatch took, by any path, is a repeat it answers.
+            taken_by = (
+                report_taken_by(conversation_id, report_id, report_response_id)
+                if report_id is not None
+                else None
+            )
+
+            def needs_own_entry() -> bool:
+                return (
+                    status in ("idle", "failed")
+                    and report_id is not None
+                    and taken_by is None
+                    and refused_retry_needs_own_entry(
+                        conversation_id, report_id, report_response_id
+                    )
+                )
+
+            def owns_entry_after_await() -> bool:
+                # Recovery may have taken this report during the await.
+                nonlocal taken_by
+                if report_id is not None:
+                    taken_by = taken_by or report_taken_by(
+                        conversation_id, report_id, report_response_id
+                    )
+                # A dispatch registered during recovery's read came after this report.
+                late = recovered_entry is None and needs_own_entry()
+                return taken_by is None and (own_entry or late)
+
+            # Decided before recovery, which would give the retry an entry it can settle.
+            own_entry = needs_own_entry()
             if status in ("idle", "failed"):
                 recovered_entry = get_subagent_work(conversation_id)
                 turn_outcome = data.get("turn_outcome") if isinstance(data, dict) else None
                 if turn_outcome in ("completed", "cancelled", "failed"):
-                    recovered_entry = await _ensure_subagent_work_entry(conversation_id)
+                    taken_before_recovery = taken_by
+                    recovered_entry = await _ensure_subagent_work_entry(
+                        conversation_id, keep_newer=report_id is not None
+                    )
+                    own_entry = owns_entry_after_await()
+                    if (
+                        report_id is not None
+                        and taken_before_recovery is None
+                        and taken_by is not None
+                        and stale_message_turn_ack(conversation_id, edge_turn, taken_by)
+                        is not None
+                    ):
+                        return Response(status_code=204)
                     terminal_status = turn_outcome
                 elif (
                     status == "idle"
+                    and not own_entry
                     and recovered_entry is not None
                     and recovered_entry.status == "cancelled"
                     and recovered_entry.cancellation_confirmed
                 ):
-                    # A bare idle retry cannot overwrite a confirmed abort
-                    # while its parent inbox is still unavailable.
+                    # A bare idle retry cannot overwrite a confirmed abort while its parent
+                    # inbox is still unavailable; one on its own entry isn't that dispatch's.
                     terminal_status = "cancelled"
                     output = recovered_entry.output
             if status in ("idle", "failed"):
@@ -10578,10 +10652,46 @@ def create_runner_app(
                     latest_assistant_text=output,
                     allow_history_preview_fallback=False,
                 )
+            settled = terminal_status or ("completed" if status == "idle" else "failed")
+            # A report an entry of its own took, still unread, ranks on that entry, as on a
+            # dispatch's: a failure replaces its completion. The child's dispatch is left.
+            retry_ack = (
+                settle_refused_retry(
+                    conversation_id,
+                    taken_by,
+                    status=settled,
+                    output=output or "Error: native sub-agent turn failed"
+                    if settled == "failed"
+                    else output,
+                )
+                if status in ("idle", "failed") and report_id is not None
+                else None
+            )
+            if retry_ack is not None:
+                if retry_ack.entry is not None and retry_ack.delivered_now:
+                    _schedule_subagent_wake(retry_ack.entry)
+                return _subagent_delivery_not_confirmed_response(
+                    retry_ack, is_runner_known_subagent=True
+                ) or Response(status_code=204)
+            if (
+                status in ("idle", "failed")
+                and report_id is not None
+                and stale_message_turn_ack(conversation_id, edge_turn, taken_by) is not None
+            ):
+                # A repeat of a report or turn a since-replaced dispatch answered settles
+                # nothing and leaves the current dispatch's pending interrupt alone.
+                return Response(status_code=204)
             turn_completed = data.get("turn_completed") if isinstance(data, dict) else None
             interrupt_pending = False
             interrupt_work_id: str | None = None
-            if status == "idle" and terminal_status is None and turn_completed is not True:
+            # A report on its own entry isn't the current dispatch's, so it leaves that
+            # dispatch's pending interrupt and cancellation fallback alone.
+            if (
+                status == "idle"
+                and terminal_status is None
+                and turn_completed is not True
+                and not own_entry
+            ):
                 # An unconfirmed idle following an interrupt settles the
                 # dispatch: the turn stopped early, so report ``cancelled``
                 # with whatever output the edge carried instead of guessing
@@ -10605,7 +10715,8 @@ def create_runner_app(
                 and _native_turn_outcome_is_forwarder_confirmed(conversation_id)
             )
             if terminal_status is not None:
-                _native_interrupt_runner.clear_pending_interrupt(conversation_id)
+                if not own_entry:
+                    _native_interrupt_runner.clear_pending_interrupt(conversation_id)
                 if terminal_status == "cancelled":
                     output = output or "[System: sub-agent interrupted]"
                 elif terminal_status == "failed":
@@ -10617,6 +10728,9 @@ def create_runner_app(
                     confirmed_completion=terminal_status == "completed",
                     confirmed_cancellation=terminal_status == "cancelled",
                     turn=edge_turn,
+                    own_entry=own_entry,
+                    taken_by=taken_by,
+                    report_id=report_id,
                 )
             elif ambiguous_idle:
                 # This harness's forwarder marks genuine turn completions
@@ -10637,7 +10751,19 @@ def create_runner_app(
                     _schedule_subagent_wake(entry)
             else:
                 if status in ("idle", "failed"):
-                    recovered_entry = await _ensure_subagent_work_entry(conversation_id)
+                    taken_before_recovery = taken_by
+                    recovered_entry = await _ensure_subagent_work_entry(
+                        conversation_id, keep_newer=report_id is not None
+                    )
+                    own_entry = owns_entry_after_await()
+                    if (
+                        report_id is not None
+                        and taken_before_recovery is None
+                        and taken_by is not None
+                        and stale_message_turn_ack(conversation_id, edge_turn, taken_by)
+                        is not None
+                    ):
+                        return Response(status_code=204)
                 if status == "idle" and interrupt_pending:
                     # Interrupt with no confirming edge, resolved to the CURRENT
                     # dispatch (``resolve_pending_interrupt`` only reports pending
@@ -10648,9 +10774,12 @@ def create_runner_app(
                         status="cancelled",
                         output=output,
                         only_if_work_id=interrupt_work_id,
+                        taken_by=taken_by,
+                        report_id=report_id,
                     )
                 elif status == "idle":
-                    _native_interrupt_runner.clear_pending_interrupt(conversation_id)
+                    if not own_entry:
+                        _native_interrupt_runner.clear_pending_interrupt(conversation_id)
                     # Only a confirmed turn-end (``turn_completed``) may correct an
                     # optimistic grace-timer cancellation; a legacy harness's bare
                     # idle is unconfirmed and must not overturn it.
@@ -10660,18 +10789,28 @@ def create_runner_app(
                         output=output if output is not None else "",
                         confirmed_completion=turn_completed is True,
                         turn=edge_turn,
+                        own_entry=own_entry,
+                        taken_by=taken_by,
+                        report_id=report_id,
                     )
                 elif status == "failed":
-                    _native_interrupt_runner.clear_pending_interrupt(conversation_id)
+                    if not own_entry:
+                        _native_interrupt_runner.clear_pending_interrupt(conversation_id)
                     delivery_ack = _mark_subagent_terminal_and_wake(
                         conversation_id,
                         status="failed",
                         output=output or "Error: native sub-agent turn failed",
                         turn=edge_turn,
+                        own_entry=own_entry,
+                        taken_by=taken_by,
+                        report_id=report_id,
                     )
             if delivery_ack is not None:
+                # An own entry is kept nowhere, so one not delivered is refused as entry-less.
+                own_undelivered = own_entry and not delivery_ack.delivered
                 if (
-                    delivery_ack.entry is not None
+                    not own_undelivered
+                    and delivery_ack.entry is not None
                     and delivery_ack.reason == _SUBAGENT_DELIVERY_MISSING_PARENT_INBOX
                     and await _parent_is_nested_subagent(delivery_ack.entry)
                 ):
@@ -10680,13 +10819,20 @@ def create_runner_app(
                     # only if this runner ever creates the parent's inbox.
                     return Response(status_code=204)
                 is_known = (
-                    conversation_id in _session_sub_agent_names or recovered_entry is not None
+                    own_undelivered
+                    or conversation_id in _session_sub_agent_names
+                    or recovered_entry is not None
                 )
                 not_confirmed = _subagent_delivery_not_confirmed_response(
-                    delivery_ack,
+                    dataclasses.replace(delivery_ack, entry=None)
+                    if own_undelivered
+                    else delivery_ack,
                     is_runner_known_subagent=is_known,
                 )
                 if not_confirmed is not None:
+                    if delivery_ack.entry is None and report_id is not None:
+                        # Only a refused report is retried, and its retry may find a dispatch.
+                        note_message_report_refused(conversation_id, report_id, edge_turn)
                     return not_confirmed
             return Response(status_code=204)
 

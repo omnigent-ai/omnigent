@@ -261,8 +261,9 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     expect(question_answer).to_be_focused(timeout=10_000)
     assert _pending(base, question_id), "Escape should not answer the question"
 
-    # Reopening after the 1 s rate limit: Answer shows the session's own form beside the card.
-    page.wait_for_timeout(1_100)
+    # Returned focus counts as a gesture only once the first click's activation (about 5 s) has
+    # ended; a click before that is refused. Then Answer shows the session's own form again.
+    page.wait_for_timeout(5_500)
     question_answer.click()
     form = popover.locator(_FORM)
     expect(form.get_by_text(_FORMAT_QUESTION)).to_be_visible(timeout=_UI_MS)

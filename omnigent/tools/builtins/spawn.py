@@ -1203,8 +1203,9 @@ class SysSessionCreateTool(Tool):
                                 "session's current mode, if the agent sets none; another "
                                 "session starts in your current mode when both run Claude "
                                 "Code or Codex and its agent sets none (a mode that skips "
-                                "approval only on your own host), else in the agent's "
-                                "default."
+                                "approval only on your host or another host your user "
+                                "connected, never a sandbox you don't run in), else in "
+                                "the agent's default."
                             ),
                         },
                         "workflow_id": {

@@ -1003,7 +1003,10 @@ the header menu), and each place is a separate entry point.
   breakpoint the comments stack under the space, with a **Close comments** control
   that returns focus to **Comments**), **Share** (only where
   the server offers space sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
-  **Space details**, **Create automation** (for viewers who can edit it: New automation
+  **Space details** (for a space made from a template, a **Made from** row names the template
+  and who published it, or "A template" where the space was made before those were recorded; a
+  copy keeps its original's row, and beside a session the row appears once the space has been
+  read), **Create automation** (for viewers who can edit it: New automation
   opens over the space, filled in from the revision's `automation`, or a generic refresh,
   with the space's name and ID added to the prompt), **Make a copy** (for a published
   space: a copy the viewer owns, with its data if they check **Copy its data too**) and
@@ -1162,6 +1165,9 @@ browser.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or rejected.
+  Agents can read open proposal ids and times through `project_get`, with `yours`
+  marking their own; accepting a session's proposal, with or without edits, or
+  rejecting it sends that session an automatic outcome notice.
   They also see a board notice to **Review** waiting proposals.
   When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
   (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a

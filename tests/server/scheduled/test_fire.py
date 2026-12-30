@@ -6065,6 +6065,43 @@ def test_unattended_run_note_opens_with_the_run_time_in_utc(scheduled: bool, lab
     )
 
 
+def test_trigger_note_is_the_note_the_web_hides() -> None:
+    """The chat hides the trigger check's note only by this exact text."""
+    web_note = Path(__file__).resolve().parents[3] / "web/src/lib/systemMessage.ts"
+    if not web_note.exists():
+        pytest.skip("web/src is not in this checkout")
+    source = web_note.read_text()
+    earlier = re.search(
+        r"EARLIER_AUTOMATION_CONTEXT_NOTES: readonly string\[\] = \[\n  \"(.*)\",\n\];",
+        source,
+    ).group(1)
+    earlier = earlier.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+    assert earlier == fire_mod.TRIGGER_UNATTENDED_RUN_NOTE
+
+    current = re.search(r"export const AUTOMATION_CONTEXT_NOTE =\n  \"(.*)\";\n", source).group(1)
+    current = current.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+    assert current == fire_mod.UNATTENDED_RUN_NOTE
+
+
+@pytest.mark.parametrize("trigger", [False, True])
+def test_task_event_note_by_automation_kind(
+    monkeypatch: pytest.MonkeyPatch, trigger: bool
+) -> None:
+    """A trigger check's message carries the note without the journal steps."""
+    monkeypatch.setattr(fire_mod.time, "time", lambda: 1_794_895_414.9)
+    trigger_body = "This automation watches Jira and starts one Omnigent session"
+    task = _task(
+        prompt=(TRIGGER_HEADER + trigger_body) if trigger else "do the thing",
+        session_mode="continue",
+    )
+
+    [block] = fire_mod._task_event(task).data["content"]
+
+    expected_note = fire_mod.unattended_run_note(1_794_895_414, trigger_check=trigger)
+    assert block["text"] == f"{trigger_body if trigger else 'do the thing'}\n\n{expected_note}"
+    assert ("sys_journal_read" in block["text"]) is not trigger
+
+
 def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6088,15 +6125,17 @@ def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
 
 
 def test_a_factory_slack_manager_run_sends_the_sender_note_with_its_saved_prompt() -> None:
-    """Sender facts reach a Slack manager at run time, so its saved prompt never changes."""
+    """Sender facts and the forward rules reach a Slack manager at run time, so its saved
+    prompt never changes."""
     from omnigent.factory.beta.slack_manager import manager_configuration
-    from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE
+    from omnigent.factory.slack_trigger import MANAGER_FORWARD_NOTE, MANAGER_SENDER_FACTS_NOTE
 
     saved = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
     text = fire_mod._task_event(_task(prompt=saved)).data["content"][0]["text"]
     assert "omnigent-trigger" not in text
     assert text.startswith("This automation watches Slack")
     assert text.index(MANAGER_SENDER_FACTS_NOTE) < text.index("<omnigent-automation-context>")
+    assert text.index(MANAGER_FORWARD_NOTE) < text.index("<omnigent-automation-context>")
 
 
 @pytest.mark.parametrize("enabled", [False, True])
