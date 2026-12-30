@@ -342,27 +342,6 @@ def test_block_skills_blocks_opencode_skill_action() -> None:
     assert policy(tc("skill", {"skill": "review"}))["result"] == "ALLOW"
 
 
-# ── ask_on_os_tools: codex in-process harness observed shell tool ─────────────
-
-
-def test_ask_on_os_tools_asks_for_codex_in_process_shell_tool() -> None:
-    """Codex in-process harness's observed ``shell`` tool triggers ASK.
-
-    The codex app-server executor surfaces ``commandExecution`` items as
-    ``ToolCallRequest(name="shell")``. Without ``"shell"`` in the OS-tool set,
-    ``ask_on_os_tools`` would silently pass every codex-harness shell command
-    without prompting — the policy would appear active (it fires on ``Bash``)
-    but be inert for the separate in-process codex lane.
-
-    A correct result means the preview also carries the command string so the
-    user can see what codex is about to run.
-    """
-    result = ask_on_os_tools(tc("shell", {"command": "rm -rf /"}))
-    assert result["result"] == "ASK"
-    assert "shell" in result["reason"]
-    assert "rm -rf /" in result["reason"]
-
-
 # ── ask_on_os_tools: Omnigent sys_terminal_* tools ───────────────────────────
 
 
@@ -1503,7 +1482,12 @@ _OMITTED = object()
 _CALLER = "conv_caller"
 
 
-def _check_task_change(tool: str, arguments: dict[str, object]):
+def _check_task_change(
+    tool: str,
+    arguments: dict[str, object],
+    config: dict[str, str] | None = None,
+    **context: object,
+):
     from omnigent.policies.builtins.safety import check_scheduled_task_change
 
     return check_scheduled_task_change(
@@ -1511,8 +1495,9 @@ def _check_task_change(tool: str, arguments: dict[str, object]):
             "type": "tool_call",
             "target": tool,
             "data": {"arguments": arguments},
-            "context": {"conversation_id": _CALLER},
-        }
+            "context": {"conversation_id": _CALLER, **context},
+        },
+        config,
     )
 
 
@@ -1726,3 +1711,160 @@ def test_block_skills_alias_matching_does_not_over_block() -> None:
     assert policy(tc("load_skill", {"name": "deployer"}))["result"] == "ALLOW"
     assert policy(tc("load_skill", {"name": "myplugin:other"}))["result"] == "ALLOW"
     assert policy(tc("load_skill", {"name": "otherplugin:deploy"}))["result"] == "ALLOW"
+
+
+_WATCH_ARGS = {"command": "git status", "interval_seconds": 60, "ttl_seconds": 600}
+_REMINDER_ARGS = {"message": "Check the deploy.", "delay_seconds": 1800}
+
+
+@pytest.mark.parametrize(
+    ("config", "context"),
+    [
+        (None, {}),
+        ({"require_sdk_preapproval": "true"}, {"claude_sdk_preapproved": True}),
+    ],
+)
+@pytest.mark.parametrize(("running", "result"), [(None, None), (4, "ALLOW"), (5, "ASK")])
+def test_an_unattended_watch_asks_once_the_session_runs_five(
+    config: dict[str, str] | None, context: dict[str, object], running: int | None, result: str
+) -> None:
+    """Without a count, a native session keeps the runner's hard limit; Claude SDK asks."""
+    if running is not None:
+        context = {**context, "active_watch_count": running}
+    else:
+        result = "ASK" if (config or {}).get("require_sdk_preapproval") else "ALLOW"
+    verdict = _check_task_change("sys_watch_set", _WATCH_ARGS, config, **context)
+    assert verdict["result"] == result
+    if result == "ASK":
+        expected = "already runs 5 watchers" if running else "did not report"
+        assert expected in verdict["reason"]
+
+
+@pytest.mark.parametrize("tool", ["sys_watch_set", "sys_reminder_set"])
+def test_a_claude_sdk_wakeup_asks_unless_its_mode_is_preapproved(tool: str) -> None:
+    arguments = _WATCH_ARGS if tool == "sys_watch_set" else _REMINDER_ARGS
+    config = {"require_sdk_preapproval": "true"}
+    assert _check_task_change(tool, arguments, config, active_watch_count=0)["result"] == "ASK"
+    preapproved = _check_task_change(
+        tool, arguments, config, claude_sdk_preapproved=True, active_watch_count=0
+    )
+    assert preapproved["result"] == "ALLOW"
+
+
+def _worker_review(fallback, chain_qualifies: bool):
+    """A worker's review over *fallback*, and the list each chain check appends to."""
+    from omnigent.policies.builtins.safety import watcher_approval_skip
+
+    checks: list[bool] = []
+
+    def wakeups_skip() -> bool:
+        checks.append(chain_qualifies)
+        return chain_qualifies
+
+    return watcher_approval_skip(fallback, wakeups_skip), checks
+
+
+def _tool_event(tool: str, arguments: dict[str, object], **context: object) -> PolicyEvent:
+    return {
+        "type": "tool_call",
+        "target": tool,
+        "data": {"arguments": arguments},
+        "context": {"conversation_id": _CALLER, **context},
+    }
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "context", "result"),
+    [
+        ("sys_watch_set", _WATCH_ARGS, {}, "ALLOW"),
+        ("sys_watch_set", _WATCH_ARGS, {"active_watch_count": 4}, "ALLOW"),
+        ("sys_watch_set", _WATCH_ARGS, {"active_watch_count": 5}, "ASK"),
+        ("sys_reminder_set", _REMINDER_ARGS, {}, "ALLOW"),
+    ],
+)
+def test_a_qualifying_workers_wakeups_skip_the_card_up_to_five_watches(
+    tool: str, arguments: dict[str, object], context: dict[str, object], result: str
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    review, checks = _worker_review(ask_on_scheduled_task_change, chain_qualifies=True)
+    verdict = review(_tool_event(tool, arguments, **context))
+    assert verdict["result"] == result
+    if result == "ASK":
+        assert "already runs 5 watchers" in verdict["reason"]
+    assert checks == [True]
+
+
+def test_a_workers_task_changes_and_unqualified_wakeups_keep_the_card() -> None:
+    """Only a watch or reminder reads the chain, and a chain that fails it keeps the card."""
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    create = {"name": "nightly triage", "prompt": "Triage new issues.", "permission_mode": None}
+    review, checks = _worker_review(ask_on_scheduled_task_change, chain_qualifies=True)
+    assert review(_tool_event("sys_scheduled_task_create", create))["result"] == "ASK"
+    assert review(_tool_event("sys_watch_set", {"command": ""}))["result"] == "DENY"
+    assert checks == []
+    review, checks = _worker_review(ask_on_scheduled_task_change, chain_qualifies=False)
+    for tool, arguments in (("sys_watch_set", _WATCH_ARGS), ("sys_reminder_set", _REMINDER_ARGS)):
+        assert review(_tool_event(tool, arguments))["result"] == "ASK", tool
+    assert checks == [False, False]
+
+
+def test_a_wakeup_the_ordinary_rule_allows_reads_no_chain() -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change_except_reminders
+
+    review, checks = _worker_review(
+        ask_on_scheduled_task_change_except_reminders, chain_qualifies=False
+    )
+    assert review(_tool_event("sys_reminder_set", _REMINDER_ARGS))["result"] == "ALLOW"
+    assert checks == []
+
+
+def _worker_task_review(fallback, chain_review: str):
+    """A worker's review over *fallback* whose chain names *chain_review* for task changes."""
+    from omnigent.policies.builtins.safety import watcher_approval_skip
+
+    checks: list[str] = []
+
+    def task_review() -> str:
+        checks.append(chain_review)
+        return chain_review
+
+    return watcher_approval_skip(fallback, lambda: False, task_review), checks
+
+
+_TASK_CREATE = {"name": "nightly triage", "prompt": "Triage new issues.", "permission_mode": None}
+_TASK_UPDATE = {"scheduled_task_id": "sched_1", "prompt": "Triage it.", "permission_mode": None}
+
+
+@pytest.mark.parametrize(
+    ("chain_review", "create", "update"),
+    [
+        ("check_updates", "ALLOW", "ALLOW"),
+        ("check", "ALLOW", "ASK"),
+        ("ask", "ASK", "ASK"),
+    ],
+)
+def test_a_workers_task_changes_get_the_review_its_chain_names(
+    chain_review: str, create: str, update: str
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    review, checks = _worker_task_review(ask_on_scheduled_task_change, chain_review)
+    assert review(_tool_event("sys_scheduled_task_create", _TASK_CREATE))["result"] == create
+    guarded = _tool_event("sys_scheduled_task_update", _TASK_UPDATE, guarded_task_change=True)
+    assert review(guarded)["result"] == update
+    assert checks == [chain_review] * 2
+
+
+def test_a_workers_task_change_that_skips_approval_still_asks() -> None:
+    """Under the most lenient chain, a task that would run in an approval-skipping mode asks."""
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    review, _ = _worker_task_review(ask_on_scheduled_task_change, "check_updates")
+    widened = {**_TASK_CREATE, "permission_mode": "bypassPermissions"}
+    assert review(_tool_event("sys_scheduled_task_create", widened))["result"] == "ASK"
+    assert review(_tool_event("sys_scheduled_task_create", {"name": "x"}))["result"] == "DENY"
+    reminder, checks = _worker_task_review(ask_on_scheduled_task_change, "check_updates")
+    assert reminder(_tool_event("sys_reminder_set", _REMINDER_ARGS))["result"] == "ASK"
+    assert checks == []

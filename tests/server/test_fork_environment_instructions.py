@@ -211,6 +211,8 @@ async def test_the_server_sends_the_guidance_to_a_fork_s_native_launch(
 
     envelope = json.loads(moved_body)[SESSION_INIT_PAYLOAD_KEY]
     assert envelope["session_instructions"] == FORK_ENVIRONMENT_INSTRUCTIONS
+    # The note is for native launches; claude-sdk adds only the part sent for it.
+    assert "sdk_session_instructions" not in envelope
     assert json.loads(in_place_body)[SESSION_INIT_PAYLOAD_KEY]["session_instructions"] == ""
 
     # The runner adds the text it was sent to each native launch of the fork.
