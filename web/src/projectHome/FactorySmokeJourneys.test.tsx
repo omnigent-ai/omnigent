@@ -3150,6 +3150,133 @@ it("sorts activity newest first, loads earlier history below it and remembers th
   expect(localStorage.getItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY)).toBeNull();
 });
 
+it("opens a linked event newest first with later activity loading above it", async () => {
+  localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
+  const server = serve();
+  server.events = Array.from({ length: 241 }, (_, position) =>
+    comment(position, `Update ${position}`),
+  );
+  server.ticket.last_position = 240;
+  mount(
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={null}
+    />,
+    "?event=100",
+  );
+  const items = () => screen.getAllByTestId("factory-ticket-event");
+  const positions = () => items().map((item) => Number(item.dataset.ticketEventPosition));
+  const follows = (later: Element, earlier: Element) =>
+    (earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  await waitFor(() =>
+    expect(document.querySelector('[data-ticket-event-position="100"]')).toHaveAttribute(
+      "aria-current",
+      "true",
+    ),
+  );
+  const windowed = positions();
+  expect(windowed).toEqual([...windowed].sort((a, b) => b - a));
+  const later = screen.getByRole("button", { name: "Load more activity" });
+  expect(follows(items()[0], later)).toBe(true);
+  expect(
+    follows(screen.getByRole("button", { name: "Load earlier activity" }), items().at(-1)!),
+  ).toBe(true);
+  fireEvent.click(later);
+  await waitFor(() => expect(positions()[0]).toBeGreaterThan(windowed[0]));
+  const extended = positions();
+  expect(extended).toEqual([...extended].sort((a, b) => b - a));
+  expect(extended.slice(-windowed.length)).toEqual(windowed);
+
+  // Switching the order while a later page is pending moves its loader below the list.
+  let release!: () => void;
+  server.eventGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Load more activity" }));
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Sort activity: Newest first" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Oldest first" }));
+  expect(positions()).toEqual([...extended].reverse());
+  await act(async () => {
+    release();
+  });
+  await waitFor(() => expect(positions().length).toBeGreaterThan(extended.length));
+  const oldestFirst = positions();
+  expect(oldestFirst).toEqual([...oldestFirst].sort((a, b) => a - b));
+  expect(
+    follows(
+      screen.getByRole("button", { name: /^Load more activity$|^All activity loaded$/ }),
+      items().at(-1)!,
+    ),
+  ).toBe(true);
+});
+
+it("keeps a newest-first reader's place in earlier activity when new activity arrives", async () => {
+  localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
+  // jsdom has no layout: the list starts 50px into a 200px scroller and rows are 60px tall.
+  const box = (top: number, height: number) =>
+    ({ top, bottom: top + height, height, left: 0, right: 0, width: 0, x: 0, y: top }) as DOMRect;
+  const scrollerOf = () =>
+    document.querySelector<HTMLElement>('[data-testid="activity-scroller"]')!;
+  const boxes = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: Element,
+  ) {
+    const scrolled = scrollerOf().scrollTop;
+    if (this === scrollerOf()) return box(0, 200);
+    if (this.getAttribute("aria-label") === "Ticket activity") return box(-scrolled, 1000);
+    if (this.tagName === "OL") return box(50 - scrolled, 60 * this.children.length);
+    if (this.parentElement?.tagName === "OL") {
+      const index = [...this.parentElement.children].indexOf(this);
+      return box(50 + index * 60 - scrolled, 60);
+    }
+    return box(0, 0);
+  });
+  const heights = vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (
+    this: Element,
+  ) {
+    return this.getAttribute("data-testid") === "activity-scroller" ? 200 : 0;
+  });
+  try {
+    const server = serve();
+    server.events.push(
+      ...Array.from({ length: 6 }, (_, index) => comment(index + 1, `Update ${index + 1}`)),
+    );
+    server.ticket.last_position = 6;
+    await resolveIdentity();
+    const { client } = mount(
+      <div data-testid="activity-scroller" style={{ overflowY: "auto", height: 200 }}>
+        <FactoryTicketActivity
+          projectId={PROJECT_ID}
+          ticketId={TICKET_ID}
+          firstUnreadPosition={null}
+          viewerId={OWNER}
+        />
+      </div>,
+    );
+    await screen.findByText("Update 6");
+    const row = (position: string) =>
+      document.querySelector(`[data-ticket-event-position="${position}"]`)!;
+    // The reader has scrolled down to Update 4, the third row.
+    const scroller = scrollerOf();
+    scroller.scrollTop = 200;
+    fireEvent.scroll(scroller);
+    expect(row("4").getBoundingClientRect().top).toBe(-30);
+    server.events.push(comment(7, "Update 7"));
+    server.ticket.last_position = 7;
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
+    );
+    await screen.findByText("Update 7");
+    expect(row("7")).toBe(document.querySelector('[data-testid="factory-ticket-event"]'));
+    expect(scroller.scrollTop).toBe(260);
+    expect(row("4").getBoundingClientRect().top).toBe(-30);
+  } finally {
+    boxes.mockRestore();
+    heights.mockRestore();
+  }
+});
+
 it("keeps oldest-first activity without a sort when the server can't page newest first", async () => {
   localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
   const server = serve();
@@ -3878,32 +4005,43 @@ it("accepts a window bounding an unavailable event without seeking", async () =>
   expect(document.querySelector('[aria-current="true"]')).toBeNull();
 });
 
-it("caps automatic legacy seeking while keeping manual paging available", async () => {
-  const server = serve();
-  server.events = Array.from({ length: 34 }, (_, position) =>
-    comment(position, `Update ${position}`),
-  );
-  server.eventPageSize = 1;
-  server.ignoreBeforePosition = true;
-  mount(
-    <FactoryTicketActivity
-      projectId={PROJECT_ID}
-      ticketId={TICKET_ID}
-      firstUnreadPosition={null}
-    />,
-    "?event=0",
-  );
-  await screen.findByText(
-    "This activity item hasn’t loaded yet. Use Load earlier activity to continue.",
-  );
-  expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(30);
-  expect(server.eventQueries).toHaveLength(31);
-  const more = screen.getByRole("button", { name: "Load earlier activity" });
-  expect(more).toBeVisible();
-  fireEvent.click(more);
-  await waitFor(() => expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(31));
-  expect(server.eventQueries).toHaveLength(32);
-});
+it.each(["oldest", "newest"])(
+  "caps automatic legacy seeking while keeping manual paging available (%s first)",
+  async (order) => {
+    localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, order);
+    const server = serve();
+    server.events = Array.from({ length: 34 }, (_, position) =>
+      comment(position, `Update ${position}`),
+    );
+    server.eventPageSize = 1;
+    server.ignoreBeforePosition = true;
+    mount(
+      <FactoryTicketActivity
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        firstUnreadPosition={null}
+      />,
+      "?event=0",
+    );
+    const notice = await screen.findByText(
+      "This activity item hasn’t loaded yet. Use Load earlier activity to continue.",
+    );
+    expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(30);
+    expect(server.eventQueries).toHaveLength(31);
+    const more = screen.getByRole("button", { name: "Load earlier activity" });
+    expect(more).toBeVisible();
+    // The notice sits on the same side of the list as the button it names.
+    const list = screen.getAllByTestId("factory-ticket-event")[0].parentElement!;
+    const below = (element: Element) =>
+      (list.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    expect([below(notice), below(more)]).toEqual(
+      order === "newest" ? [true, true] : [false, false],
+    );
+    fireEvent.click(more);
+    await waitFor(() => expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(31));
+    expect(server.eventQueries).toHaveLength(32);
+  },
+);
 
 it("loads older entries on a forward-only server without reverse paging", async () => {
   const server = serve();

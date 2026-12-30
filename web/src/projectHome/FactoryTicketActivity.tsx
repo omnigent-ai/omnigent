@@ -293,6 +293,7 @@ export function FactoryTicketActivity({
     regionRef,
     recordAdjustment,
     query.isFetching,
+    newestFirst,
   );
   const { fetchNextPage } = query;
   const loadEarlier = useCallback(() => {
@@ -360,6 +361,7 @@ export function FactoryTicketActivity({
   // window's opposite edge pages the other way. The loader above the list keeps the reader's place.
   const mainLoader = (top: boolean) => (
     <ActivityPageLoader
+      key="main"
       query={query}
       loadMore={top ? loadEarlier : query.fetchNextPage}
       programmaticScroll={programmaticScroll}
@@ -369,6 +371,7 @@ export function FactoryTicketActivity({
   const oppositeLoader = (top: boolean) =>
     query.oppositePage && (
       <ActivityPageLoader
+        key="opposite"
         query={query.oppositePage}
         loadMore={() => {
           if (top) keepPlace();
@@ -377,6 +380,18 @@ export function FactoryTicketActivity({
         programmaticScroll={programmaticScroll}
         automatic={false}
       />
+    );
+  // Newest first, earlier history and its loader sit below the list, so this notice does too.
+  const missingTarget = target !== null &&
+    !seeking &&
+    !query.isPending &&
+    !query.isError &&
+    !entries.some((entry) => entry.position === target) && (
+      <p role="status" className="text-sm text-muted-foreground">
+        {seekLimitReached && query.hasNextPage
+          ? `This activity item hasn’t loaded yet. Use Load ${query.loadsOlder ? "earlier" : "more"} activity to continue.`
+          : "This activity item is unavailable."}
+      </p>
     );
   const olderOnTop = !newestFirst;
   const topLoader = query.loadsOlder === olderOnTop ? mainLoader(true) : oppositeLoader(true);
@@ -399,17 +414,7 @@ export function FactoryTicketActivity({
         </p>
       )}
       {topLoader}
-      {target !== null &&
-        !seeking &&
-        !query.isPending &&
-        !query.isError &&
-        !entries.some((entry) => entry.position === target) && (
-          <p role="status" className="text-sm text-muted-foreground">
-            {seekLimitReached && query.hasNextPage
-              ? `This activity item hasn’t loaded yet. Use Load ${query.loadsOlder ? "earlier" : "more"} activity to continue.`
-              : "This activity item is unavailable."}
-          </p>
-        )}
+      {!newestFirst && missingTarget}
       <ol
         ref={listRef}
         className="relative flex flex-col gap-3 text-sm before:absolute before:inset-y-3 before:left-3 before:border-l before:border-border"
@@ -506,6 +511,7 @@ export function FactoryTicketActivity({
           return rows;
         })}
       </ol>
+      {newestFirst && missingTarget}
       {bottomLoader}
     </section>
   );

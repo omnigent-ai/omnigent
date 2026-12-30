@@ -43,3 +43,5 @@ The order is per browser, not per account or per ticket. A link to an entry
 (`?event=`) still scrolls to and highlights it in either order. The comment box stays
 below the activity in both orders, so a comment posted newest first appears at the
 top of the list, away from the box.
+Newest first, new activity arriving while you read older entries keeps those
+entries in place; it shows up in view only while the top of the list is visible.
