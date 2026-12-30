@@ -69,6 +69,7 @@ class Feature(StrEnum):
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     AUTOMATION_FAILURE_BACKOFF = "automation_failure_backoff"
+    AUTOMATION_EARLIER_RUNS = "automation_earlier_runs"
     SESSION_TIMERS = "session_timers"
     TIMER_WAKE_FAILURE_PAUSE = "timer_wake_failure_pause"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
@@ -337,6 +338,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.32.0",
         frontend_visible=False,
         follows=Feature.SERVING_CAPACITY,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_EARLIER_RUNS,
+        description="Give new automation sessions a bounded summary of earlier runs and PRs",
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.AUTOMATION_FAILURE_BACKOFF,

@@ -633,7 +633,13 @@ UNATTENDED_RUN_NOTE = (
 _AUTOMATION_CONTEXT_OPEN = "<omnigent-automation-context>\n"
 
 
-def unattended_run_note(sent_at: float, *, scheduled: bool = False) -> str:
+_EARLIER_RUNS_HEADER = (
+    "Earlier runs of this automation, newest first. Check them before you start, so this run "
+    "doesn't repeat their work or open a second pull request for the same change.\n"
+)
+
+
+def unattended_run_note(sent_at: float, *, scheduled: bool = False, earlier_runs: str = "") -> str:
     """:data:`UNATTENDED_RUN_NOTE`, opening with the labeled occurrence or send time.
 
     The run time saves the agent a clock lookup; the chat hides this line with the note.
@@ -643,7 +649,7 @@ def unattended_run_note(sent_at: float, *, scheduled: bool = False) -> str:
     label = "Scheduled occurrence time" if scheduled else "Run time"
     return UNATTENDED_RUN_NOTE.replace(
         _AUTOMATION_CONTEXT_OPEN,
-        f"{_AUTOMATION_CONTEXT_OPEN}{label}: {run_time} (Unix time {seconds}).\n",
+        f"{_AUTOMATION_CONTEXT_OPEN}{label}: {run_time} (Unix time {seconds}).\n{earlier_runs}",
         1,
     )
 
@@ -657,11 +663,79 @@ def _scheduled_input_identity() -> dict[str, str]:
     return {"stable_id": uuid.uuid5(uuid.NAMESPACE_URL, key).hex}
 
 
-def _prompt_event(prompt: str) -> SessionEventInput:
+def _read_earlier_runs(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> str:
+    """Summarize recent sessions so a new run can avoid repeating their work."""
+    from omnigent.server import session_pull_requests
+
+    # Previous sessions may not be shared with this automation's grantees.
+    if deps.permission_store is not None:
+        grants, _ = deps.permission_store.list_for_scheduled_task(task.id, limit=1)
+        if grants:
+            return ""
+    run_id = conv.labels[SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY]
+    page, _ = deps.scheduled_task_store.list_runs(task.id, limit=20)
+    runs = [run for run in page if run.conversation_id and run.id != run_id]
+    if not runs:
+        return ""
+    store = session_pull_requests.open_store(deps.conversation_store)
+    stored = (
+        store.read_many(list(dict.fromkeys(run.conversation_id for run in runs))) if store else {}
+    )
+    lines: list[str] = []
+    for run in runs:
+        prs = stored.get(run.conversation_id)
+        picked = (
+            session_pull_requests.run_pull_requests(run.id, prs, created_session=True)
+            if prs
+            else []
+        )
+        if (
+            lines
+            and not picked
+            and run.status not in {"starting", "running"}
+            and store is not None
+        ):
+            continue
+        links = []
+        for pr in picked[:3]:
+            state = "draft" if pr.state == "OPEN" and pr.is_draft else (pr.state or "").lower()
+            links.append(pr.url + (f" ({state})" if state else ""))
+        when = datetime.fromtimestamp(run.scheduled_at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        line = f"- {when} {run.status}, session {run.conversation_id}"
+        lines.append(line + (": " + ", ".join(links) if links else ""))
+        if len(lines) == 5:
+            break
+    return _EARLIER_RUNS_HEADER + "\n".join(lines) + "\n" if lines else ""
+
+
+async def _task_event_with_history(
+    deps: FireDeps, conv: Conversation, task: ScheduledTask
+) -> SessionEventInput:
+    """Keep optional history failures from stopping an automation."""
+    earlier_runs = ""
+    try:
+        initial_run = conv.labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY)
+        flags = getattr(deps.app_state, "feature_flags", None)
+        if (
+            task.kind != "timer"
+            and initial_run
+            and initial_run == conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
+            and flags is not None
+            and flags.enabled(Feature.AUTOMATION_EARLIER_RUNS)
+        ):
+            earlier_runs = await asyncio.to_thread(_read_earlier_runs, deps, task, conv)
+    except Exception:
+        _logger.warning(
+            "scheduled fire: could not read earlier runs for task %s", task.id, exc_info=True
+        )
+    return _task_event(task, earlier_runs=earlier_runs)
+
+
+def _prompt_event(prompt: str, *, earlier_runs: str = "") -> SessionEventInput:
     """Build the user-message event that carries a task's prompt to the runner."""
     run = current_scheduled_run()
     at = run.scheduled_at if run is not None else time.time()
-    note = unattended_run_note(at, scheduled=run is not None)
+    note = unattended_run_note(at, scheduled=run is not None, earlier_runs=earlier_runs)
     text = f"{strip_trigger_header(prompt).rstrip()}\n\n{note}"
     return SessionEventInput(
         type="message",
@@ -673,10 +747,10 @@ def _prompt_event(prompt: str) -> SessionEventInput:
     )
 
 
-def _task_event(task: ScheduledTask) -> SessionEventInput:
+def _task_event(task: ScheduledTask, *, earlier_runs: str = "") -> SessionEventInput:
     """The message a firing sends: a loop's or task's prompt, or a timer's hidden wake."""
     if task.kind != "timer":
-        return _prompt_event(run_prompt_text(task))
+        return _prompt_event(run_prompt_text(task), earlier_runs=earlier_runs)
     if timer_origin(task.name) == "loop":
         # A /loop tick is the prompt itself, shown in the transcript and tagged so
         # the web can label it as the loop's rather than the user's.
@@ -4244,6 +4318,7 @@ async def _send_prompt(
         )
     with fire_stage("prompt_prepare", session_id=conv.id):
         agent_revision = await _agent_revision(deps, conv)
+        event = await _task_event_with_history(deps, conv, task)
     with fire_stage("prompt_send", session_id=conv.id):
         progress = _PROMPT_SEND_PROGRESS.get()
         if progress is not None:
@@ -4256,7 +4331,7 @@ async def _send_prompt(
         result = await _dispatch_session_event_to_runner(
             conv.id,
             conv,
-            _task_event(task),
+            event,
             deps.conversation_store,
             runner_client,
             agent_name=None,
@@ -4297,6 +4372,7 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
 
         if deps.startup_inputs is None:
             raise RuntimeError("managed sandboxes are not configured")
+        event = await _task_event_with_history(deps, conv, task)
         progress = _PROMPT_SEND_PROGRESS.get()
         if progress is not None:
             # Once saved, the prompt is delivered without this executor.
@@ -4305,7 +4381,7 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
             # No browser preference applies to a fire; keep the server default.
             await deps.startup_inputs.enqueue(
                 conv.id,
-                _prompt_event(run_prompt_text(task)),
+                event,
                 user_id=task.user_id or RESERVED_USER_LOCAL,
                 headers=Headers({BACKGROUND_SESSION_TITLES_HEADER: "on"}),
                 user_authored=False,
