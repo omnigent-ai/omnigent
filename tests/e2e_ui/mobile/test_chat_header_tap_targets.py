@@ -25,8 +25,12 @@ renders its header and drawer deterministically with no model output needed.
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
 
+import pytest
 from playwright.sync_api import Browser, BrowserContext, Page, expect
 
 # iPhone-12/13-class portrait viewport -- comfortably below the Tailwind
@@ -151,7 +155,31 @@ def test_sidebar_opens_from_header_toggle_on_mobile(
         context.close()
 
 
+_WATCH_KEBAB = """() => {
+  const log = (window.__kebab = []);
+  const started = performance.now();
+  const name = (node) => node instanceof Element
+    ? `${node.tagName}#${node.getAttribute("data-testid") || node.getAttribute("role") || ""}`
+    : String(node && node.nodeName);
+  const add = (...entry) => log.push([Math.round(performance.now() - started), ...entry]);
+  for (const kind of ["pointerdown", "pointerup", "click", "focusin", "focusout", "keydown"])
+    document.addEventListener(kind, (event) => add(kind, name(event.target)), true);
+  let last = "";
+  const sample = () => {
+    const kebab = document.querySelector('[data-testid="header-conversation-actions"]');
+    const menus = [...document.querySelectorAll('[role="menu"]')].map((m) => m.dataset.state);
+    const box = kebab && kebab.getBoundingClientRect();
+    const now = JSON.stringify([box && [box.x, box.y, box.width], menus]);
+    if (now !== last) add("state", (last = now));
+    requestAnimationFrame(sample);
+  };
+  sample();
+}"""
+
+
+@pytest.mark.parametrize("attempt", range(16))
 def test_header_kebab_meets_mobile_tap_target(
+    attempt: int,
     browser: Browser,
     seeded_session: tuple[str, str],
 ) -> None:
@@ -169,6 +197,11 @@ def test_header_kebab_meets_mobile_tap_target(
     try:
         _open_session(page, base_url, session_id)
 
+        page.evaluate(_WATCH_KEBAB)
+        burners = [
+            subprocess.Popen([sys.executable, "-c", "while True: pass"])
+            for _ in range(4 * (attempt % 4))
+        ]
         kebab = page.get_by_test_id("header-conversation-actions")
         expect(kebab).to_be_visible(timeout=10_000)
         box = kebab.bounding_box()
@@ -233,4 +266,9 @@ def test_header_kebab_meets_mobile_tap_target(
             f"{_MIN_TAP_PX:.0f}px mobile tap-target minimum: {offenders}"
         )
     finally:
+        for burner in burners:
+            burner.kill()
+            burner.wait()
+        for entry in page.evaluate("window.__kebab"):
+            print("KEBAB", attempt, json.dumps(entry))
         context.close()
