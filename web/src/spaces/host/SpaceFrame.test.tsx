@@ -1352,6 +1352,38 @@ describe("SpaceFrame", () => {
       expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
     });
 
+    it("asks again when a new revision of the viewer's own space wants more access", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const owned = { ...APP, owner_id: APP.viewer_id };
+      const first = connectWithSessions({
+        app: owned,
+        content: { capabilities: ["data.read", "sessions.read"] },
+      });
+      first.list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
+      first.view.unmount();
+
+      const second = connectWithSessions({
+        app: owned,
+        content: {
+          revision_id: "rev-2",
+          capabilities: ["data.read", "sessions.read", "tickets.read"],
+        },
+      });
+      second.list("r2");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+    });
+
     it("does not remember Don't allow or Not now: a fresh mount asks again", async () => {
       const fetchMock = vi.fn();
       vi.stubGlobal("fetch", fetchMock);
@@ -3267,6 +3299,7 @@ describe("ticket read consent", () => {
       projectId: "project-remembered",
       revisionId: CONTENT.revision_id,
       ownsSpace: false,
+      capabilities: [],
     });
     const { list, responseFor } = connectTickets({ project: null });
 
@@ -3383,6 +3416,7 @@ describe("ticket read consent", () => {
         projectId: "project-3",
         revisionId: CONTENT.revision_id,
         ownsSpace: false,
+        capabilities: [],
       }),
     ).toBe(false);
   });
@@ -3409,6 +3443,7 @@ describe("ticket read consent", () => {
       projectId: "project-2",
       revisionId: CONTENT.revision_id,
       ownsSpace: false,
+      capabilities: [],
     });
     ticketRead.mockRejectedValueOnce(new ApiError("Project not found", 404, null));
     const { list, responseFor } = connectTickets({ project: null });
@@ -3432,6 +3467,7 @@ describe("ticket read consent", () => {
       projectId: "project-3",
       revisionId: CONTENT.revision_id,
       ownsSpace: false,
+      capabilities: [],
     });
     // Its panel is closed: the space still runs, but is not on screen.
     const { list, responseFor } = connectTickets({ project: null, active: false });

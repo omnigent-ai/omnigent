@@ -875,6 +875,7 @@ export function SpaceFrame({
         ...(kind === "tickets" ? { projectId } : {}),
         revisionId: latest.content.revision_id,
         ownsSpace: latest.app.owner_id === latest.app.viewer_id,
+        capabilities: latest.content.capabilities,
       };
     },
     [preview],

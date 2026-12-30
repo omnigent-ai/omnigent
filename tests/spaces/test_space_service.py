@@ -5462,3 +5462,47 @@ def test_listing_reads_its_spaces_side_by_side_in_order(spaces: Fixture, monkeyp
     failing.update(expected[2:4])
     with pytest.raises(CorruptData, match=f"cannot read {expected[2]}"):
         spaces.service().list_owned()
+
+
+def test_a_capability_dropped_by_one_revision_needs_a_manager_to_come_back(
+    spaces: Fixture,
+) -> None:
+    # The manager approves session reads once. An editor may keep them in later revisions, but
+    # once a revision goes without them, adding them again is new and needs a manager.
+    owner = spaces.service()
+    app = publish_board(owner)
+    spaces.access.share(app, 2, EDIT)
+    editor = spaces.service(2)
+
+    def revision(capabilities: list[str], author: SpaceService = editor) -> str:
+        return author.create_revision(
+            app["id"],
+            {
+                "html": "<main>x</main>",
+                "sdk_version": 1,
+                "capabilities": capabilities,
+                "collections": CARDS,
+            },
+        )["id"]
+
+    kept = editor.publish(
+        app["id"],
+        {"revision_id": revision(["data.read", "sessions.read"]), "if_version": app["version"]},
+    )
+    assert "sessions.read" in editor.content(app["id"])["capabilities"]
+    dropped = editor.publish(
+        app["id"], {"revision_id": revision(["data.read"]), "if_version": kept["version"]}
+    )
+    assert "sessions.read" not in editor.content(app["id"])["capabilities"]
+    readded = revision(["data.read", "sessions.read"])
+    with pytest.raises(SpaceError) as refused:
+        editor.publish(app["id"], {"revision_id": readded, "if_version": dropped["version"]})
+    assert refused.value.status == 403
+    owner.publish(
+        app["id"],
+        {
+            "revision_id": revision(["data.read", "sessions.read"], owner),
+            "if_version": dropped["version"],
+        },
+    )
+    assert "sessions.read" in owner.content(app["id"])["capabilities"]
