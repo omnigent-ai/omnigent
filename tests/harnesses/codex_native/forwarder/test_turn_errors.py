@@ -278,6 +278,7 @@ async def test_handle_event_surfaces_non_retrying_error_notification(tmp_path: P
                 "data": {
                     "status": "failed",
                     "response_id": "codex_turn_123",
+                    "report_id": "codex_turn_123",
                     "output": "You've hit your usage limit.",
                 },
             },
@@ -858,8 +859,12 @@ async def test_first_item_reports_running_for_a_turn_whose_start_was_missed(
 
 
 @pytest.mark.asyncio
-async def test_handle_event_deduplicates_error_then_terminal_boundary(tmp_path: Path) -> None:
-    """A standalone error owns the terminal status for its turn."""
+@pytest.mark.parametrize("error_first", [True, False])
+async def test_handle_event_deduplicates_error_then_terminal_boundary(
+    tmp_path: Path, error_first: bool
+) -> None:
+    """A standalone error owns the terminal status for its turn. After the turn's completion
+    it is posted once more, under the completion's report id, so the runner corrects it."""
     write_bridge_state(
         tmp_path,
         CodexNativeBridgeState(
@@ -884,21 +889,19 @@ async def test_handle_event_deduplicates_error_then_terminal_boundary(tmp_path: 
         },
     }
 
-    for event in (
-        error_event,
-        error_event,
-        {
-            "method": "turn/completed",
-            "params": {
-                "threadId": "thread_123",
-                "turn": {
-                    "id": "turn_123",
-                    "status": "completed",
-                    "items": [{"type": "agentMessage", "text": ""}],
-                },
+    completed_event = {
+        "method": "turn/completed",
+        "params": {
+            "threadId": "thread_123",
+            "turn": {
+                "id": "turn_123",
+                "status": "completed",
+                "items": [{"type": "agentMessage", "text": ""}],
             },
         },
-    ):
+    }
+    events = [error_event, error_event, completed_event]
+    for event in events if error_first else events[::-1]:
         await fwd._handle_event(
             client,  # type: ignore[arg-type]
             session_id="conv_x",
@@ -910,18 +913,11 @@ async def test_handle_event_deduplicates_error_then_terminal_boundary(tmp_path: 
             forwarder_state=forwarder_state,
         )
 
+    turn = {"response_id": "codex_turn_123", "report_id": "codex_turn_123"}
+    failed = {"status": "failed", **turn, "output": "You've hit your usage limit."}
     assert client.posts == [
-        (
-            "/v1/sessions/conv_x/events",
-            {
-                "type": "external_session_status",
-                "data": {
-                    "status": "failed",
-                    "response_id": "codex_turn_123",
-                    "output": "You've hit your usage limit.",
-                },
-            },
-        )
+        ("/v1/sessions/conv_x/events", {"type": "external_session_status", "data": data})
+        for data in ([failed] if error_first else [{"status": "idle", **turn}, failed])
     ]
     state = read_bridge_state(tmp_path)
     assert state is not None
@@ -1452,7 +1448,11 @@ async def test_terminal_status_survives_flush_auth_failure(
             await _deliver_to_parent(client, tmp_path, state, event)
 
     expected = "idle" if turn_status == "completed" else "failed"
-    expected_data = {"status": expected, "response_id": "codex_turn_123"}
+    expected_data = {
+        "status": expected,
+        "response_id": "codex_turn_123",
+        "report_id": "codex_turn_123",
+    }
     if turn_status == "failed":
         expected_data["output"] = "native turn failed"
     assert posts[-1] == {"type": "external_session_status", "data": expected_data}
@@ -2138,7 +2138,12 @@ async def test_safety_blocked_turn_is_dropped_from_codex_history(
         body["data"] for _url, body in client.posts if body["type"] == "external_session_status"
     ]
     assert statuses == [
-        {"status": "failed", "response_id": "codex_turn_123", "output": _SAFETY_BLOCK_MESSAGE}
+        {
+            "status": "failed",
+            "response_id": "codex_turn_123",
+            "report_id": "codex_turn_123",
+            "output": _SAFETY_BLOCK_MESSAGE,
+        }
     ]
 
 
