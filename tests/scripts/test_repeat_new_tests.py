@@ -79,6 +79,10 @@ def test_warns_about_new_tests_that_fail_when_repeated(
         subprocess.run([*git, "add", "tests"], check=True)
         subprocess.run([*git, "commit", "-qm", "change"], check=True)
 
+    module.with_name("test_unimportable.py").write_text("import missing\n\ndef test_x(): pass\n")
+    subprocess.run([*git, "add", "tests"], check=True)
+    subprocess.run([*git, "commit", "-q", "--amend", "--no-edit"], check=True)
+
     script.main()
 
     assert sorted(path.name for path in tmp_path.glob("gw*")) == ["gw0", "gw1", "gw2"]
@@ -86,6 +90,7 @@ def test_warns_about_new_tests_that_fail_when_repeated(
     assert "Repeated 5 tests 1-3 times." in output
     path = "tests/unit/test_sample.py"
     assert [line for line in output if "::warning" in line] == [
+        "::warning title=Some new tests were not repeated::pytest could not collect them",
         "::warning title=Repeat stopped early::pytest exited with code 0",
         "::warning title=Repeat stopped early::pytest exited with code 0",
         f"::warning file={path},line=21,title=Possibly flaky test::"

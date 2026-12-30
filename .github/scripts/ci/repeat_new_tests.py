@@ -54,10 +54,11 @@ def changed_tests(base: str) -> dict[str, int]:
     if not tests:
         return {}
     command = [*PYTEST, "--collect-only", "-q", *{test.split("::")[0] for test in tests}]
-    output = subprocess.run(command, check=False, capture_output=True, text=True).stdout
-    collected = {line.split("[")[0] for line in output.splitlines()}
-    if not collected & tests.keys():
-        print(output[-3000:])
+    collection = subprocess.run(command, check=False, capture_output=True, text=True)
+    if collection.returncode not in (0, 5):
+        print((collection.stdout + collection.stderr)[-3000:])
+        print("::warning title=Some new tests were not repeated::pytest could not collect them")
+    collected = {line.split("[")[0] for line in collection.stdout.splitlines()}
     return {test: line for test, line in tests.items() if test in collected}
 
 
