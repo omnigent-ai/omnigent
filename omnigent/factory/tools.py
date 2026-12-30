@@ -969,6 +969,14 @@ TOOLS: tuple[_Tool, ...] = (
         _in_thread(tickets.ticket_summary),
     ),
     _Tool(
+        "ticket_get_url",
+        "Get a ticket's browser link on demand. ticket_url is null when this client "
+        "or deployment has no trusted browser base or stable ticket number. "
+        "Use the returned URL in connection replies; never construct a host yourself." + _SCOPE,
+        _TicketRef,
+        _in_thread(tickets.get_ticket_url, "ticket_id"),
+    ),
+    _Tool(
         "ticket_get",
         "Read one ticket, with its open ask and completed_at: when it entered the end "
         "stages it's in now, or null." + _SCOPE,
