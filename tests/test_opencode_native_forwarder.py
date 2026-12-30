@@ -2197,6 +2197,43 @@ async def test_form_cancelled_clears_card() -> None:
     assert _datas(server.posts, "external_elicitation_resolved") == [{"elicitation_id": "frm_9"}]
 
 
+@pytest.mark.parametrize("resolution", ["permission.replied", "form.replied", "form.cancelled"])
+async def test_tui_answer_in_a_left_root_withdraws_its_parked_card(resolution: str) -> None:
+    """A request parked in the root the TUI left is withdrawn when the TUI answers it there."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
+    record_post = server.post
+
+    async def park_hook(url: str, *, json: dict[str, Any]) -> httpx.Response:
+        if url.endswith("/hooks/native-permission-request"):
+            await asyncio.Event().wait()
+        return await record_post(url, json=json)
+
+    async def parked(_normalized: Any) -> dict[str, Any]:
+        await asyncio.Event().wait()
+        return {"decision": "allow"}
+
+    server.post = park_hook  # type: ignore[method-assign]
+    fwd = _forwarder(server, opencode, policy_evaluator=parked)
+    if resolution == "permission.replied":
+        await fwd.handle_event(_asked("per_a"))
+        task, card = fwd._permission_tasks["per_a"], evaluate_elicitation_id("per_a")
+        answer = _event(resolution, requestID="per_a", reply="once")
+    else:
+        await fwd.handle_event(_form_event("frm_a", _SINGLE))
+        task, card = fwd._form_tasks["frm_a"], "frm_a"
+        answer = _event(resolution, id="frm_a")
+    await asyncio.sleep(0)
+
+    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2")
+    await fwd.handle_event(answer)
+
+    assert task.cancelled()
+    assert _datas(server.posts, "external_elicitation_resolved") == [{"elicitation_id": card}]
+    assert opencode.permission_replies == []
+    assert opencode.form_replies == opencode.form_cancels == []
+
+
 async def test_form_replied_echo_of_our_own_reply_is_ignored() -> None:
     """Our own reply's echo must not cancel the parked task or post twice."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()

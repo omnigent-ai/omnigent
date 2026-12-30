@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 
 import omnigent.harnesses.opencode_native.forwarder as fwd_mod
-from omnigent.harnesses.opencode_native.client import OpenCodeEvent
+from omnigent.harnesses.opencode_native.client import OpenCodeEvent, OpenCodeSession
 from tests.opencode_v2_fixtures import load_messages
 
 _SESSION = "ses_reconnect"
@@ -43,10 +43,18 @@ class _FakeOpenCodeClient:
         self._batch_index = 0
         self.permission_replies: list[tuple[str, str, str]] = []
         self.pending_permissions: dict[str, list[dict[str, Any]]] = {}
+        # Session id -> how many upcoming history reads fail.
+        self.history_failures: dict[str, int] = {}
+
+    async def get_session(self, session_id: str) -> OpenCodeSession | None:
+        return OpenCodeSession(id=session_id)
 
     async def list_messages(
         self, session_id: str, *, after_id: str | None = None
     ) -> list[dict[str, Any]]:
+        if self.history_failures.get(session_id, 0) > 0:
+            self.history_failures[session_id] -= 1
+            raise httpx.ConnectError("history unavailable")
         self.after_ids.append(after_id)
         if self._message_snapshot_index < len(self.message_snapshots):
             messages = self.message_snapshots[self._message_snapshot_index]
@@ -122,26 +130,36 @@ def _text(text: str) -> dict[str, Any]:
     return {"type": "text", "text": text}
 
 
-def _live_text_turn(message_id: str, text: str) -> list[OpenCodeEvent]:
+def _live_text_turn(
+    message_id: str, text: str, *, session_id: str = _SESSION
+) -> list[OpenCodeEvent]:
     """The live frames for one assistant step that says *text*."""
     return [
-        _ev("session.execution.started"),
+        _ev("session.execution.started", sessionID=session_id),
         _ev(
             "session.step.started",
+            sessionID=session_id,
             assistantMessageID=message_id,
             agent="build",
             model={"id": "m", "providerID": "p"},
             started=1,
         ),
-        _ev("session.text.ended", assistantMessageID=message_id, ordinal=0, text=text),
+        _ev(
+            "session.text.ended",
+            sessionID=session_id,
+            assistantMessageID=message_id,
+            ordinal=0,
+            text=text,
+        ),
         _ev(
             "session.step.ended",
+            sessionID=session_id,
             assistantMessageID=message_id,
             finish="stop",
             cost=0.0,
             tokens={"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
         ),
-        _ev("session.execution.succeeded"),
+        _ev("session.execution.succeeded", sessionID=session_id),
     ]
 
 
@@ -489,3 +507,40 @@ async def test_permission_asked_during_an_outage_is_answered_once() -> None:
 
     # No evaluator is wired, so the reply fails closed.
     assert opencode.permission_replies == [(_SESSION, "per_1", "reject")]
+
+
+async def test_reconnect_after_an_unreadable_switch_keeps_the_joining_boundary() -> None:
+    """A root followed while its history failed replays only from the joining prompt."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    other = "ses_other"
+    opencode.message_snapshots = [[]]
+    opencode.messages = [
+        {"id": "msg_u0", "type": "user", "text": "earlier prompt", "time": {"created": 1}},
+        _assistant("msg_a0", _text("earlier reply")),
+        {"id": "msg_u1", "type": "user", "text": "live prompt", "time": {"created": 1}},
+        _assistant("msg_a1", _text("live reply")),
+        {"id": "msg_u2", "type": "user", "text": "outage prompt", "time": {"created": 1}},
+        _assistant("msg_a2", _text("outage reply")),
+    ]
+    opencode.history_failures[other] = 1
+    live = _live_text_turn("msg_a1", "live reply", session_id=other)
+    enqueued = _ev(
+        "session.inbox.enqueued",
+        sessionID=other,
+        inboxID="msg_u1",
+        item={"type": "user", "payload": {"text": "live prompt"}, "delivery": "steer"},
+    )
+    delivered = _ev("session.inbox.delivered", sessionID=other, inboxID="msg_u1")
+    opencode._event_batches = [[enqueued, live[0], delivered, *live[1:]], []]
+
+    await _run(fwd, max_reconnects=1)
+
+    items = [b["data"] for _u, b in server.posts if b["type"] == "external_conversation_item"]
+    assert [i["item_data"]["content"][0]["text"] for i in items] == [
+        "live prompt",
+        "live reply",
+        "outage prompt",
+        "outage reply",
+    ]
+    assert opencode.after_ids == [None, None, "msg_a0"]

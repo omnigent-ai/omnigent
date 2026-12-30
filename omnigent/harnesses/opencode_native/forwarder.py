@@ -634,6 +634,8 @@ class OpenCodeNativeForwarder:
         self._pending_children: dict[str, _PendingChild] = {}
         # Newest history message known settled; the reconnect catch-up cursor.
         self._last_seen_message_id: str | None = None
+        # Prompt a followed root joined at while its history was unreadable.
+        self._join_prompt_id: str | None = None
         # Set when any request or stream observes listener-ownership loss so an
         # open SSE stream and detached reply tasks terminate together.
         self._ownership_lost: asyncio.Event = asyncio.Event()
@@ -834,11 +836,16 @@ class OpenCodeNativeForwarder:
         Events carry ``data.sessionID`` (``form.created`` nests it under
         ``form``). The root session and known subagent children pass; a
         ``session.created`` whose ``parentID`` is mirrored passes so the child
-        can be registered. Events without a session id pass through.
+        can be registered. Events without a session id pass through, as do
+        answers to requests still parked from a root the TUI left.
         """
         session_id = _event_session_id(event)
         if session_id is None or session_id in self._turns:
             return True
+        if event.type == "permission.replied":
+            return _str_field(event.data, "requestID") in self._permission_tasks
+        if event.type in ("form.replied", "form.cancelled"):
+            return _str_field(event.data, "id") in self._form_tasks
         if event.type == "session.created":
             parent_id = _str_field(event.data, "parentID")
             return parent_id is not None and parent_id in self._turns
@@ -1943,9 +1950,11 @@ class OpenCodeNativeForwarder:
     async def _follow_prompted_root(self, event: OpenCodeEvent) -> None:
         """Follow the TUI to another root session (``/new`` or a picked session) it prompts."""
         session_id = _event_session_id(event)
+        prompt_id = _str_field(event.data, "inboxID")
         item = event.data.get("item")
         if (
             session_id is None
+            or prompt_id is None
             or session_id in self._turns
             or not isinstance(item, Mapping)
             or item.get("type") != "user"
@@ -1963,9 +1972,9 @@ class OpenCodeNativeForwarder:
             )
             return
         if session is not None and session.parent_id is None:
-            await self._switch_root(session_id, prompt_id=_str_field(event.data, "inboxID"))
+            await self._switch_root(session_id, prompt_id=prompt_id)
 
-    async def _switch_root(self, root_id: str, *, prompt_id: str | None) -> None:
+    async def _switch_root(self, root_id: str, *, prompt_id: str) -> None:
         """Mirror *root_id* into this conversation instead of the root the TUI left."""
         previous = self._turns[self._opencode_session_id]
         await self._finish_turn(previous)
@@ -1979,24 +1988,36 @@ class OpenCodeNativeForwarder:
         del self._turns[previous.session_id]
         self._opencode_session_id = root_id
         self._turns[root_id] = _SessionTurn(session_id=root_id, conversation_id=self._session_id)
-        self._last_seen_message_id = await self._settled_cursor_before(root_id, prompt_id)
+        self._last_seen_message_id = None
+        self._join_prompt_id = prompt_id
+        await self._resolve_join_cursor()
         if self._bridge_dir is not None:
             await asyncio.to_thread(update_opencode_session_id, self._bridge_dir, root_id)
         _logger.info(
             "OpenCode TUI switched session=%s to opencode session=%s", self._session_id, root_id
         )
 
-    async def _settled_cursor_before(self, session_id: str, prompt_id: str | None) -> str | None:
-        """Return the newest settled message before *prompt_id*; reconnects replay after it."""
+    async def _resolve_join_cursor(self) -> bool:
+        """
+        Point the reconnect cursor at the newest settled message before the joining prompt.
+
+        :returns: ``False`` while the root's history is unreadable; the prompt
+            is kept so a later catch-up can retry instead of replaying it all.
+        """
+        prompt_id = self._join_prompt_id
+        if prompt_id is None:
+            return True
         try:
-            messages = await self._opencode.list_messages(session_id)
+            messages = await self._opencode.list_messages(self._opencode_session_id)
         except OpenCodeListenerOwnershipError:
             raise
         except Exception:
             _logger.debug(
-                "OpenCode forwarder could not read session=%s", session_id, exc_info=True
+                "OpenCode forwarder could not read session=%s",
+                self._opencode_session_id,
+                exc_info=True,
             )
-            return None
+            return False
         cursor: str | None = None
         for message in messages:
             message_id = _str_field(message, "id")
@@ -2007,7 +2028,9 @@ class OpenCodeNativeForwarder:
             ):
                 break
             cursor = message_id
-        return cursor
+        self._last_seen_message_id = cursor
+        self._join_prompt_id = None
+        return True
 
     async def _on_session_created(self, event: OpenCodeEvent) -> None:
         """Handle ``session.created {parentID}`` — register a subagent child session."""
@@ -2136,6 +2159,8 @@ class OpenCodeNativeForwarder:
         and feeds unseen content through the normal post paths; dedupe keys
         suppress anything already posted.
         """
+        if not await self._resolve_join_cursor():
+            return
         try:
             messages = await self._opencode.list_messages(
                 self._opencode_session_id, after_id=self._last_seen_message_id

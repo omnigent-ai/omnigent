@@ -1559,7 +1559,13 @@ Cross-harness journeys:
   model server, so each test scripts its replies and checks the request the
   mock received: reply and routing (`launch-web`), shell approval allow with the
   tool output in the next request and deny (`approvals`), interrupt, model
-  switch (`model-and-effort`), fork, and `/compact`. For `cleanup`,
+  switch (`model-and-effort`), fork, and `/compact`. TUI-driven turns: a web
+  message during a busy TUI turn keeps the session running, a dying
+  `opencode serve` fails the turn with an error the web shows, and after `/new`
+  the web and a relaunched TUI follow the new OpenCode session. The web follows
+  `/new` or a picked session at the TUI's first prompt there, so a web message
+  sent before it, or a switch while the event stream is down, stays on the
+  previous session. For `cleanup`,
   `tests/e2e/test_opencode_native_startup_cancel_leak_e2e.py::test_opencode_native_startup_cancel_reaps_serve`
   (Linux only) cancels a session during startup and checks its `opencode serve`
   is reaped. CI runs these, the wire-contract test and the OpenCode import e2e in
