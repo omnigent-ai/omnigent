@@ -150,6 +150,17 @@ executor:
     api_key: ${GEMINI_API_KEY}     # or ANTIGRAVITY_API_KEY
 ```
 
+The native `antigravity-native` harness (aliases `agy-native`,
+`native-antigravity`) launches the signed-in `agy` CLI instead and passes a
+session or dispatch `model` straight to `agy --model`, so it accepts any id the
+CLI's `agy models` catalog lists — Gemini as well as the Claude / GPT ids the
+account's separate quota offers. For `sys_session_send` dispatch overrides,
+Omnigent rejects only Databricks-served ids (`system.ai.`, `databricks-` or
+`databricks/` prefixes) for it, and never rewrites an agy id to a Databricks
+spelling, even when a Databricks provider is the default. A Databricks profile
+configured for native agy (`native_gemini: true`) serves only Gemini models,
+under agy's names, not Claude / GPT ids.
+
 ### Codex tool switches
 
 With `harness: codex`, `web_search: false` turns off Codex's built-in web
@@ -390,6 +401,7 @@ OpenCode credential. See the [OpenCode harness guide](opencode-native.md).
 executor:
   harness: opencode-native     # aliases: opencode, native-opencode
   model: anthropic/<model-id>  # optional; OpenCode's provider/model form
+  variant: max                 # optional; same as a model#max suffix, and wins over one
 ```
 
 ### Goose
@@ -779,10 +791,18 @@ os_env:
 ```
 
 `auto` and an omitted `type` resolve identically. `type: null` and `type: none`
-both explicitly disable the sandbox. For the full set of sandbox options, how
-to share one policy across `sys_os_*` and terminals, and how to set up network
-egress rules, see the `sandbox:` examples below and the sandbox source under
-`omnigent/inner/`.
+both explicitly disable the sandbox. For a Databricks-provider `codex` agent,
+leaving `os_env` or `sandbox` unset still uses the platform sandbox and the
+signer's single model route. An explicit `none` or `null` runs without that
+Omnigent sandbox and connects directly using the configured gateway and
+auth command, or the Databricks profile fallback. The worker can access host
+credentials and network resources available to its user; any outer host sandbox
+still applies. `model_egress` and `executor.config.broker_gateway` require an
+active sandbox and cannot be combined with this direct route.
+
+For the full set of sandbox options, how to share one policy across `sys_os_*`
+and terminals, and how to set up network egress rules, see the `sandbox:`
+examples below and the sandbox source under `omnigent/inner/`.
 
 `sandbox.docker_build` is an experimental boolean request for Linux bwrap
 build support, and defaults to `false`. This release has no build engine:

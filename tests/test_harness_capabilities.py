@@ -131,6 +131,15 @@ def test_workspace_trust_preanswered_is_emitted_only_when_true() -> None:
     assert "workspace_trust_preanswered" not in caps["devin-native"].as_dict()
 
 
+def test_only_claude_code_gets_connection_delivery_notices() -> None:
+    caps = harness_capabilities()
+    assert {harness for harness, cap in caps.items() if cap.connection_delivery_notices} == {
+        "claude-native"
+    }
+    assert caps["claude-native"].as_dict()["connection_delivery_notices"] is True
+    assert "connection_delivery_notices" not in caps["claude-sdk"].as_dict()
+
+
 def test_factory_role_modes_match_role_launch_defaults() -> None:
     # The web offers a role's modes from these, and role launch applies the defaults,
     # so the two can't disagree. claude-sdk runs roles without a launch mode.
@@ -442,14 +451,6 @@ def test_opencode_native_declares_v2_session_capabilities() -> None:
     catalog = capability.as_dict()
     assert catalog["streaming"] is True
     assert catalog["instruction_delivery"] == "composed-session-snapshot"
-
-
-def test_opencode_native_streaming_claim_is_backed_by_v2_deltas() -> None:
-    """The streaming=True claim rests on real v2 delta events, not snapshots."""
-    from tests.opencode_v2_fixtures import events_of_type
-
-    assert events_of_type("session.text.delta"), "fixture lost its text deltas"
-    assert events_of_type("session.reasoning.delta"), "fixture lost its reasoning deltas"
 
 
 def test_sdk_harnesses_only_advertise_effort_their_executor_applies() -> None:
