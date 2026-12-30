@@ -547,7 +547,7 @@ function ActivityEntry({
     <li
       data-testid="factory-ticket-event"
       data-ticket-event-position={event.position}
-      className="relative flex scroll-mt-4 items-start gap-3 rounded-md aria-[current=true]:bg-brand-accent/[0.08] aria-[current=true]:ring-1 aria-[current=true]:ring-brand-accent/40"
+      className="relative flex scroll-mt-4 items-start gap-3 rounded-md aria-[current=true]:-mx-2 aria-[current=true]:-my-1.5 aria-[current=true]:bg-brand-accent/[0.08] aria-[current=true]:px-2 aria-[current=true]:py-1.5 aria-[current=true]:ring-1 aria-[current=true]:ring-brand-accent/40"
       aria-current={current ? "true" : undefined}
     >
       <span className="relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full bg-background [&>[data-slot=avatar]]:size-6">

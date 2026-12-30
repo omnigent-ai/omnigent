@@ -68,7 +68,9 @@ class Feature(StrEnum):
     AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
+    AUTOMATION_FAILURE_BACKOFF = "automation_failure_backoff"
     SESSION_TIMERS = "session_timers"
+    TIMER_WAKE_FAILURE_PAUSE = "timer_wake_failure_pause"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
     TIMER_HOST_RETRIES = "timer_host_retries"
     SESSION_LOOPS = "session_loops"
@@ -337,6 +339,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(
+        feature=Feature.AUTOMATION_FAILURE_BACKOFF,
+        description=(
+            "Put off an automation's next run, by up to 4 hours, once three scheduled runs in "
+            "a row fail to start, and pause it after five over at least an hour when only a "
+            "person can clear the cause, such as an archived session or a missing host. Off, "
+            "every run keeps its usual time"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.AUTOMATION_OVERLAP_MODE,
         description=(
             "Save an overlap_mode other than allow on automations, so a scheduled run is "
@@ -415,6 +429,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TIMER_WAKE_FAILURE_PAUSE,
+        description=(
+            "Pause a repeating timer once five of its wakes in a row, spanning at least an "
+            "hour, reach no runner, and record why on its run. Off, it keeps firing and "
+            "failing. Turn it on once every server sharing the database has it: an older one "
+            "doesn't clear the count after a delivered wake"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

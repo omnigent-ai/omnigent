@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from omnigent.factory.beta.kinds import (
     DOC_KINDS,
@@ -26,7 +26,11 @@ from omnigent.factory.connectors.types import (
     SourceOccurrence,
 )
 from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS
+from omnigent.server.auth import canonical_owner
 from omnigent.util.uuid import parse_uuid
+
+if TYPE_CHECKING:
+    from omnigent.entities import Project
 
 _logger = logging.getLogger(__name__)
 
@@ -34,6 +38,8 @@ _logger = logging.getLogger(__name__)
 RULE_MAX_DEPTH = 16
 #: Most rules a project holds; the store refuses a new rule past it.
 RULE_CAP = DOC_KINDS["connection_rule"].cap
+#: What a write says when the rule changed under it.
+RULE_CHANGED = "The connection rule changed; read it again"
 
 
 class ConnectionRuleUnreadableError(BetaUnreadableDocumentError):
@@ -86,6 +92,12 @@ class ConnectionRule:
         return rule
 
 
+def connection_owner(project: Project | None) -> str | None:
+    """The user *project*'s connection rules belong to: its owner, or the local user on a
+    single-user server, as each rule's ``account_ref.principal_user_id`` records it."""
+    return canonical_owner(project.user_id) if project is not None else None
+
+
 #: The ``source_scope`` field holding each provider's stable source id.
 SOURCE_ID_FIELDS = {
     "jira": "project_id",
@@ -93,6 +105,8 @@ SOURCE_ID_FIELDS = {
     "github": "repository_id",
     "pagerduty": "service_id",
 }
+#: Providers whose stable source id is a number, which a save never takes as a string.
+NUMERIC_SOURCE_IDS = frozenset({"github"})
 
 
 def source_scope_key(provider: str, source_scope: dict[str, Any]) -> str | None:
@@ -205,8 +219,8 @@ class ConnectionRuleStore:
             ) from error
         return read_connection_rule(doc.payload) if doc is not None else None
 
-    def put(self, rule: ConnectionRule, *, expected_revision: int | None) -> bool:
-        """Insert with no expected revision, or replace exactly the revision read.
+    def put(self, rule: ConnectionRule) -> bool:
+        """Insert *rule* as its first revision; :meth:`put_reply_settings` writes later ones.
 
         Returns False only when the project's gate is closed; any other refusal raises.
         """
@@ -215,27 +229,45 @@ class ConnectionRuleStore:
         payload["account_ref"] = payload_with_extensions(payload["account_ref"])
         stored = payload_with_extensions(payload, version=1)
         require_decoded_limit("connection_rule", stored, label="A connection rule")
-        if stored.get("revision") != (1 if expected_revision is None else expected_revision + 1):
-            raise BetaRevisionConflictError("The next rule revision must advance by one")
-        if expected_revision is None:
-            return self._store.put_doc(
-                rule.project_id,
-                "connection_rule",
-                rule.id,
-                stored,
-                insert_only=True,
-                conflict_message="The connection rule changed; read it again",
-            )
-        return self._store.update_doc(
+        if stored.get("revision") != 1:
+            raise BetaRevisionConflictError("A new rule starts at revision 1")
+        return self._store.put_doc(
             rule.project_id,
             "connection_rule",
             rule.id,
-            lambda _current: stored,
-            matches=lambda current: (
-                current.get("v") == 1 and current.get("revision") == expected_revision
-            ),
-            conflict_message="The connection rule changed; read it again",
+            stored,
+            insert_only=True,
+            conflict_message=RULE_CHANGED,
         )
+
+    def put_reply_settings(
+        self, rule: ConnectionRule, settings: dict[str, bool]
+    ) -> ConnectionRule | None:
+        """Write *settings* and the next revision onto the stored *rule*, exactly the revision
+        read, and return the rule as stored; None when the project's gate is closed.
+
+        The watcher's steps write their fields without a revision, so the rest stays as stored.
+        """
+        written: list[dict[str, Any]] = []
+
+        def change(current: dict[str, Any]) -> dict[str, Any]:
+            changed = {**current, **settings, "revision": rule.revision + 1}
+            require_decoded_limit("connection_rule", changed, label="A connection rule")
+            written[:] = [changed]
+            return changed
+
+        if not self._store.update_doc(
+            rule.project_id,
+            "connection_rule",
+            rule.id,
+            change,
+            matches=lambda current: (
+                current.get("v") == 1 and current.get("revision") == rule.revision
+            ),
+            conflict_message=RULE_CHANGED,
+        ):
+            return None
+        return read_connection_rule(written[0])
 
     def list_by_project(
         self,

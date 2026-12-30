@@ -18,13 +18,14 @@ import re
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
 from omnigent.factory.beta.store import (
     BetaCapError,
+    BetaRevisionConflictError,
     BetaStoreError,
     BetaValueTooLargeError,
     Doc,
@@ -93,7 +94,9 @@ def working_state_guidance(
         "## Saved role working state\n"
         "The following checkpoint was saved in project memory by an earlier session or "
         "a person with Editor access. Check it against the current ticket board before "
-        "resuming. Save updated progress with Factory's memory_write tool at "
+        "resuming. Keep working state under about 7 KB because launch shows only the first part; "
+        "put stable notes in other entries. Save progress with Factory's memory_edit for "
+        "small changes, or memory_write for a rewrite, at "
         f"{path}.\n\n"
     )
     label = "ROLE_WORKING_STATE"
@@ -202,9 +205,93 @@ class MemoryWrite(BaseModel):
         description=(
             "Replacement text, at most 16,384 UTF-8 bytes. The stored payload must also fit "
             "16,383 bytes, including encryption overhead. A write that exceeds either limit "
-            "is refused and keeps the previous entry. Never save secrets."
+            "is refused and keeps the previous entry. Prefer memory_edit for small changes. "
+            "Never save secrets."
         )
     )
+
+
+class MemoryNotFoundError(BetaRevisionConflictError):
+    """A missing or damaged entry cannot be edited into existence."""
+
+
+class MemoryMatchError(BetaRevisionConflictError):
+    """An exact replacement cannot safely identify its target."""
+
+
+def _edit_text_bytes(text: str) -> int:
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeError as exc:
+        raise BetaStoreError("Memory text must be valid UTF-8") from exc
+    if size > MAX_TEXT_BYTES:
+        raise MemorySizeError("edit text", MAX_TEXT_BYTES)
+    return size
+
+
+class MemoryReplacement(BaseModel):
+    """One exact replacement in the text left by the preceding edits."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
+    old_text: str = Field(
+        min_length=1,
+        max_length=MAX_TEXT_BYTES,
+        description=(
+            "Non-empty text to replace, at most 16,384 UTF-8 bytes. Must match the current "
+            "text exactly once when this edit is applied."
+        ),
+    )
+    new_text: str = Field(
+        max_length=MAX_TEXT_BYTES,
+        description="Replacement text, at most 16,384 UTF-8 bytes; empty deletes the match.",
+    )
+
+    @field_validator("old_text", "new_text")
+    @classmethod
+    def text_limit(cls, text: str) -> str:
+        _edit_text_bytes(text)
+        return text
+
+
+class MemoryEdit(BaseModel):
+    """Prefer memory_edit over memory_write for small changes; any failed edit refuses the call."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str = Field(description="Memory path under /project/ or /identities/<role>/")
+    edits: list[MemoryReplacement] = Field(
+        default_factory=list,
+        max_length=20,
+        description=(
+            "Up to 20 edits applied in order. Each old_text must match the current text "
+            "exactly once. The whole call is refused if any edit fails. Prefer memory_edit "
+            "over memory_write for small changes. All old_text, new_text and append_text "
+            "together must fit 32,768 UTF-8 bytes."
+        ),
+    )
+    append_text: str | None = Field(
+        default=None,
+        max_length=MAX_TEXT_BYTES,
+        description=(
+            "Text to append after all edits, at most 16,384 UTF-8 bytes. Supply at least "
+            "one edit or append_text. The resulting entry must fit 16,384 UTF-8 bytes "
+            "and the stored payload limit, including encryption overhead. Never save secrets."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def request_limits(self) -> Self:
+        if not self.edits and self.append_text is None:
+            raise BetaStoreError("Supply at least one edit or append_text")
+        size = sum(
+            _edit_text_bytes(text)
+            for edit in self.edits
+            for text in (edit.old_text, edit.new_text)
+        )
+        if self.append_text is not None:
+            size += _edit_text_bytes(self.append_text)
+        if size > 2 * MAX_TEXT_BYTES:
+            raise MemorySizeError("edit request", 2 * MAX_TEXT_BYTES)
+        return self
 
 
 class MemoryRead(BaseModel):
@@ -279,7 +366,10 @@ def memory_key(path: str) -> str:
 
 
 def _entry(doc: Doc) -> dict[str, str] | None:
-    payload = doc.payload
+    return _payload_entry(doc.key, doc.payload)
+
+
+def _payload_entry(key: str, payload: dict[str, Any]) -> dict[str, str] | None:
     if payload.get("v") != 1:
         return None
     path, text = payload.get("path"), payload.get("text")
@@ -287,7 +377,7 @@ def _entry(doc: Doc) -> dict[str, str] | None:
         return None
     try:
         validate_path(path)
-        if memory_key(path) != doc.key or len(text.encode("utf-8")) > MAX_TEXT_BYTES:
+        if memory_key(path) != key or len(text.encode("utf-8")) > MAX_TEXT_BYTES:
             return None
     except (BetaStoreError, UnicodeError):
         return None
@@ -347,6 +437,58 @@ class ProjectMemory:
         if not saved:
             raise BetaStoreError("Memory is unavailable for this project")
         return {"path": path, "text": text}
+
+    def edit(
+        self,
+        path: str,
+        edits: list[MemoryReplacement] | list[dict[str, str]],
+        append_text: str | None = None,
+    ) -> dict[str, str | int]:
+        validate_path(path)
+        options = MemoryEdit.model_validate(
+            {"path": path, "edits": edits, "append_text": append_text}
+        )
+        key = memory_key(path)
+
+        def change(current: dict[str, Any]) -> dict[str, Any] | None:
+            entry = _payload_entry(key, current)
+            if entry is None:
+                raise MemoryNotFoundError("Memory entry not found")
+            text = entry["text"]
+            for index, edit in enumerate(options.edits):
+                first = text.find(edit.old_text)
+                if first < 0:
+                    raise MemoryMatchError(f"Memory edit {index} matched nothing")
+                if text.find(edit.old_text, first + 1) >= 0:
+                    raise MemoryMatchError(f"Memory edit {index} matched more than one place")
+                text = text[:first] + edit.new_text + text[first + len(edit.old_text) :]
+            text += options.append_text or ""
+            if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
+                raise MemorySizeError("text", MAX_TEXT_BYTES)
+            if text == entry["text"]:
+                return None
+            return {"v": 1, "path": path, "text": text}
+
+        try:
+            saved = self.store.update_doc(
+                self.project_id,
+                "memory",
+                key,
+                change,
+                conflict_message="Memory entry not found",
+                return_payload=True,
+            )
+        except (MemoryNotFoundError, MemoryMatchError):
+            raise
+        except BetaRevisionConflictError as exc:
+            raise MemoryNotFoundError(str(exc)) from exc
+        except BetaValueTooLargeError as exc:
+            raise MemorySizeError(
+                "stored payload", BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
+            ) from exc
+        if saved is None:
+            raise BetaStoreError("Memory is unavailable for this project")
+        return {"path": path, "bytes": len(saved["text"].encode("utf-8"))}
 
     def read(self, path: str) -> dict[str, str] | None:
         validate_path(path)
