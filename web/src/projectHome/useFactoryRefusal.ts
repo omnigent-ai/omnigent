@@ -3,12 +3,15 @@ import { useQueryClient } from "@tanstack/react-query";
 import { factoryKeys, type TicketGroup } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
 
-/** Unsupported board responses require fresh capabilities from settings. */
+/**
+ * Unsupported board responses require fresh capabilities from settings. A server that predates
+ * a Kind or Assignee group refuses its name with a 422.
+ */
 export function useReportRefusal(error: Error | null, onRefused: () => void, group: TicketGroup) {
   useEffect(() => {
     if (
       error instanceof ApiError &&
-      (error.status === 409 || (group === "kind" && error.status === 422))
+      (error.status === 409 || (group !== "owner" && error.status === 422))
     )
       onRefused();
   }, [error, onRefused, group]);

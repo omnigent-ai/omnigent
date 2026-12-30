@@ -1,6 +1,6 @@
 import { forwardRef, useState, type ComponentPropsWithoutRef } from "react";
-import { useInfiniteQuery } from "@tanstack/react-query";
-import { ListFilterIcon, HandIcon, UserRoundIcon, ShapesIcon } from "lucide-react";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { BotIcon, ListFilterIcon, HandIcon, UserRoundIcon, ShapesIcon } from "lucide-react";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import {
   FilterMenu,
@@ -9,12 +9,14 @@ import {
 } from "@/components/ui/filter-menu";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
+  LEAD_IDENTITY_ID,
   factoryKeys,
   listTicketOwnerCandidates,
   writeErrorMessage,
   type TicketActions,
   type FactoryWorkRules,
 } from "@/lib/factoryApi";
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
 import {
@@ -27,6 +29,8 @@ import { ticketLaneLabel, ticketLanes } from "./factoryTicketLanes";
 import type { ticketFilterRestrictions } from "./factoryTicketFilters";
 
 type TicketNeeds = NonNullable<TicketActions["needs"]>;
+/** How a chosen role that no longer exists is listed, as the server names it on tickets. */
+const REMOVED_ROLE = "Removed role";
 
 /** The board's ticket filters in one menu; with nothing checked, the board shows every ticket. */
 export function TicketFilterMenu({
@@ -42,8 +46,16 @@ export function TicketFilterMenu({
   kinds,
   onKindChange,
   kindAvailable,
+  assignee,
+  onAssigneeChange,
+  assigneeAvailable = false,
   restrictions,
 }: {
+  /** A role's API id; empty is No role. */
+  assignee?: string;
+  onAssigneeChange?: (assignee: string | undefined) => void;
+  /** Whether the server filters by assigned role. */
+  assigneeAvailable?: boolean;
   kind?: string;
   kinds?: FactoryWorkRules["kinds"];
   onKindChange: (kind: string | undefined) => void;
@@ -69,6 +81,57 @@ export function TicketFilterMenu({
     enabled: false,
     retry: false,
   });
+  const identities = useQuery({
+    ...factoryIdentitiesOptions(projectId),
+    enabled: assigneeAvailable,
+  });
+  // As in the assignee picker, the Lead comes first; retired roles stay, since they keep tickets.
+  const roles = (identities.data?.data ?? []).toSorted(
+    (left, right) => Number(right.id === LEAD_IDENTITY_ID) - Number(left.id === LEAD_IDENTITY_ID),
+  );
+  const assigneeCategory: FilterMenuCategory = {
+    id: "assignee",
+    label: "Assignee",
+    icon: <BotIcon aria-hidden />,
+    disabledReason: restrictions.assignee,
+    options: [
+      ...roles.map((role) => ({
+        id: role.id,
+        label: role.retired ? `${role.name} (retired)` : role.name,
+        icon: <FactoryAvatar name={role.name} colorKey={role.id} />,
+        checked: assignee === role.id,
+      })),
+      // A role deleted since it was chosen stays listed, so it can be cleared.
+      ...(assignee && !roles.some((role) => role.id === assignee) && !identities.isPending
+        ? [{ id: assignee, label: REMOVED_ROLE, checked: true }]
+        : []),
+      {
+        id: "",
+        label: ticketLaneLabel("assignee", { value: "", no_value: true }),
+        icon: <UserRoundIcon aria-hidden />,
+        checked: assignee === "",
+      },
+    ],
+    note: (identities.isPending || identities.isError) && (
+      <>
+        {identities.isFetching && <span role="status">Loading roles…</span>}
+        {identities.isError && (
+          <>
+            <p role="alert">Couldn’t load roles: {writeErrorMessage(identities.error)}</p>
+            <DropdownMenuItem
+              disabled={identities.isFetching}
+              onSelect={(event) => {
+                event.preventDefault();
+                void identities.refetch();
+              }}
+            >
+              Retry roles
+            </DropdownMenuItem>
+          </>
+        )}
+      </>
+    ),
+  };
   const configuredKinds = kinds ?? (kind ? [{ id: kind, name: kind }] : []);
   const kindCategory: FilterMenuCategory = {
     id: "kind",
@@ -172,6 +235,7 @@ export function TicketFilterMenu({
         ownerIds.includes(option) ? ownerIds.filter((id) => id !== option) : [...ownerIds, option],
       );
     else if (category === "kind") onKindChange(kind === option ? undefined : option);
+    else if (category === "assignee") onAssigneeChange?.(assignee === option ? undefined : option);
     // The server takes one ask filter, so picking the other replaces it.
     else onNeedsChange(needs === option ? undefined : (option as TicketNeeds));
   };
@@ -195,6 +259,7 @@ export function TicketFilterMenu({
         ...(ownerAvailable ? [owner] : []),
         action,
         ...(kindAvailable ? [kindCategory] : []),
+        ...(assigneeAvailable ? [assigneeCategory] : []),
       ]}
       onToggle={toggle}
       // A phone has no room for a submenu beside the menu.
@@ -203,10 +268,16 @@ export function TicketFilterMenu({
         onNeedsChange(undefined);
         onOwnerChange([]);
         onKindChange(undefined);
+        onAssigneeChange?.(undefined);
       }}
       trigger={
         <TicketFilterButton
-          applied={(needs ? 1 : 0) + ownerIds.length + (kind !== undefined ? 1 : 0)}
+          applied={
+            (needs ? 1 : 0) +
+            ownerIds.length +
+            (kind !== undefined ? 1 : 0) +
+            (assignee !== undefined ? 1 : 0)
+          }
         />
       }
     />

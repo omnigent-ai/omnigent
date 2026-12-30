@@ -79,6 +79,7 @@ import {
   getTicketCounts,
   listTickets,
   setHomeSpace,
+  ticketAssigneeFilterSupported,
   ticketGroupings,
   updateTicket,
   writeErrorMessage,
@@ -1308,6 +1309,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
               canEdit={canEditBoard(level)}
               groupings={ticketGroupings(settings.data)}
               groupingsReported={settings.data.ticket_filter_groups !== undefined}
+              assigneeSupported={ticketAssigneeFilterSupported(settings.data)}
               searchQuery={searchQuery}
               selectedTicketId={ticketId}
               scrollPaused={boardHidden}
@@ -1616,6 +1618,7 @@ export function FactoryTicketBoard({
   canEdit,
   groupings,
   groupingsReported,
+  assigneeSupported = false,
   actionFiltersSupported = false,
   viewerId = null,
   ownerCandidatesAvailable = false,
@@ -1640,6 +1643,8 @@ export function FactoryTicketBoard({
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
   groupingsReported: boolean;
+  /** Whether the server filters by assigned role. */
+  assigneeSupported?: boolean;
   actionFiltersSupported?: boolean;
   viewerId?: string | null;
   ownerCandidatesAvailable?: boolean;
@@ -1747,6 +1752,11 @@ export function FactoryTicketBoard({
       (kind !== "" && kinds !== undefined && !kinds.some((configured) => configured.id === kind)));
   const kindLost = unavailableKind(requested.kind);
   const savedKindLost = unavailableKind(savedChoice.kind);
+  // A role deleted since is kept, listed as removed, so its filter can still be cleared.
+  const unavailableAssignee = (assignee: string | undefined) =>
+    assignee !== undefined && groupingsReported && !assigneeSupported;
+  const assigneeLost = unavailableAssignee(requested.assignee);
+  const savedAssigneeLost = unavailableAssignee(savedChoice.assignee);
   const ownerAllowed =
     requested.owners.every((id) => id === viewerId || id === "") || ownerCandidatesAvailable;
   const actionsAvailable = actionFiltersSupported && viewerId !== null;
@@ -1778,11 +1788,13 @@ export function FactoryTicketBoard({
           ? {
               needs: pendingFilters.needs,
               kind: kindSupported ? pendingFilters.kind : undefined,
+              assignee: assigneeSupported ? pendingFilters.assignee : undefined,
               owners: ownerSupported ? pendingFilters.owners : [],
             }
           : {
               needs: requested.needs,
               kind: kindSupported && !kindLost ? requested.kind : undefined,
+              assignee: assigneeSupported && !assigneeLost ? requested.assignee : undefined,
               owners: fallbackOwners ?? (ownerSupported && ownerAllowed ? requested.owners : []),
             },
     [
@@ -1794,6 +1806,8 @@ export function FactoryTicketBoard({
       fallbackOwners,
       kindSupported,
       kindLost,
+      assigneeSupported,
+      assigneeLost,
     ],
   );
   const appliedRef = useRef(applied);
@@ -1874,6 +1888,12 @@ export function FactoryTicketBoard({
       const kept = { ...savedFilters, kind: undefined };
       writeSavedTicketFilters(filterKey, kept);
       setSaved({ key: filterKey, filters: kept });
+    } else if (assigneeLost || (searchParams.has("assignee") && requested.assignee === undefined)) {
+      replaceSearchParams(withTicketFilters(searchParams, { ...requested, assignee: undefined }));
+    } else if (savedAssigneeLost) {
+      const kept = { ...savedFilters, assignee: undefined };
+      writeSavedTicketFilters(filterKey, kept);
+      setSaved({ key: filterKey, filters: kept });
     } else if (savedOwnersLost) {
       // An owner the viewer can no longer filter by also leaves the remembered choice, so it
       // doesn't return when eligibility does. Needs are kept as they were saved.
@@ -1932,6 +1952,8 @@ export function FactoryTicketBoard({
     savedOwnersLost,
     kindLost,
     savedKindLost,
+    assigneeLost,
+    savedAssigneeLost,
     requested,
     ownerCandidatesAvailable,
     ownerSupported,
@@ -1971,6 +1993,7 @@ export function FactoryTicketBoard({
         ? {
             needs: applied.needs,
             kind: searchTerm === "" ? applied.kind : undefined,
+            assignee: searchTerm === "" ? applied.assignee : undefined,
             owner: applied.owners.length ? applied.owners.slice().sort() : undefined,
             onUnsupportedOwnerFilter: () => {
               // A reply for a request made before any newer choice is out of date.
@@ -2005,25 +2028,43 @@ export function FactoryTicketBoard({
   const offered = chosenGroup !== null && groupings.includes(chosenGroup);
   if (chosenGroup !== null && !offered && groupingsReported) setChosenGroup(null);
   const conflicts = ticketFilterRestrictions(applied, null, false);
-  const group = offered && !(chosenGroup === "owner" && conflicts.groupOwner) ? chosenGroup : null;
+  const group =
+    offered &&
+    !(chosenGroup === "owner" && conflicts.groupOwner) &&
+    !(chosenGroup === "kind" && conflicts.groupKind)
+      ? chosenGroup
+      : null;
   const restrictions = ticketFilterRestrictions(applied, group, searchTerm !== "");
   const onKindRefused = useRefreshSettingsOnRefusal(projectId);
+  // A Kind or Assignee filter counts its one lane; the summary can't filter by either.
+  const laneFilter: { group: TicketGroup; value: string } | null =
+    actions.kind !== undefined
+      ? { group: "kind", value: actions.kind }
+      : actions.assignee !== undefined
+        ? { group: "assignee", value: actions.assignee }
+        : null;
   const kindCounts = useQuery({
     queryKey:
-      actions.kind === undefined
+      laneFilter === null
         ? [...viewKey, "kind-filter", "inactive-counts"]
-        : [...viewKey, "group", "kind", "counts", "shared", [actions.kind]],
+        : [...viewKey, "group", laneFilter.group, "counts", "shared", [laneFilter.value]],
     queryFn: ({ signal }) =>
-      getTicketCounts(projectId, "kind", [actions.kind ?? ""], signal, actions),
-    enabled: actions.kind !== undefined,
+      getTicketCounts(
+        projectId,
+        laneFilter?.group ?? "kind",
+        [laneFilter?.value ?? ""],
+        signal,
+        actions,
+      ),
+    enabled: laneFilter !== null,
     // Kept counts show at once when the board comes back, then refresh.
     staleTime: 0,
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
-  useReportRefusal(kindCounts.error, onKindRefused, "kind");
+  useReportRefusal(kindCounts.error, onKindRefused, laneFilter?.group ?? "kind");
   const summary = useQuery({
     queryKey: [...viewKey, "summary", actionFiltersSupported ? searchTerm : ""],
-    enabled: actions.kind === undefined,
+    enabled: laneFilter === null,
     queryFn: ({ signal }) =>
       getTicketSummary(
         projectId,
@@ -2034,9 +2075,9 @@ export function FactoryTicketBoard({
     staleTime: 0,
   });
   const stageCounts =
-    actions.kind === undefined
+    laneFilter === null
       ? summary.data?.stages
-      : kindCounts.data?.lanes.find((lane) => lane.value === actions.kind)?.stages;
+      : kindCounts.data?.lanes.find((lane) => lane.value === laneFilter.value)?.stages;
   const counts = new Map((stageCounts ?? []).map((stage) => [stage.id, stage]));
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
   const ends = endStages(stages);
@@ -2159,6 +2200,9 @@ export function FactoryTicketBoard({
               kinds={kinds}
               onKindChange={(kind) => applyFilters({ ...appliedRef.current, kind })}
               kindAvailable={kindSupported}
+              assignee={applied.assignee}
+              onAssigneeChange={(assignee) => applyFilters({ ...appliedRef.current, assignee })}
+              assigneeAvailable={assigneeSupported}
               restrictions={restrictions}
               ownerAvailable={ownerSupported}
               ownerCandidatesAvailable={ownerCandidatesAvailable}
@@ -2663,7 +2707,10 @@ const TicketLane = memo(function TicketLane({
       const cachedReads = queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey];
       const [tickets, reads] = await Promise.all([
         listTickets(projectId, stage.id, pageParam, actions, signal),
-        actions.needs || actions.owner !== undefined || actions.kind !== undefined
+        actions.needs ||
+        actions.owner !== undefined ||
+        actions.kind !== undefined ||
+        actions.assignee !== undefined
           ? Promise.resolve<PageMarkers>({ data: [], deferred: false })
           : readMarkers(pageParam, cachedReads),
       ]);
@@ -2691,14 +2738,18 @@ const TicketLane = memo(function TicketLane({
     getNextPageParam: (page) => page.next_cursor,
     // A strip shows only the stage's count, so its cards load once it opens.
     enabled: !collapsed,
-    // As in grouped cells, a Kind refusal such as a 409 isn't retried.
-    ...(actions.kind === undefined
+    // As in grouped cells, a Kind or Assignee refusal such as a 409 isn't retried.
+    ...(actions.kind === undefined && actions.assignee === undefined
       ? {}
       : {
           retry: (failures: number, error: Error) => failures < 3 && isRetryableRequestError(error),
         }),
   });
-  useReportRefusal(actions.kind !== undefined ? lane.error : null, onKindRefused, "kind");
+  useReportRefusal(
+    actions.kind !== undefined || actions.assignee !== undefined ? lane.error : null,
+    onKindRefused,
+    actions.kind !== undefined ? "kind" : "assignee",
+  );
   // Cards can sit in their old lanes until the first refresh after a restore lands.
   const refreshing = lane.isRefetching && lane.dataUpdatedAt === restored.current.updatedAt;
   const pages = lane.data?.pages;

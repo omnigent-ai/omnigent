@@ -275,7 +275,7 @@ def _owners(values: list[str] | None) -> str | tuple[str, ...] | None:
     return selected[0] if len(selected) == 1 else tuple(selected) if selected else None
 
 
-Group = Literal["owner", "kind"]
+Group = Literal["owner", "kind", "assignee"]
 LaneValues = Annotated[
     list[Annotated[str, Field(max_length=OWNER_ID_MAX_CHARS)]],
     Query(alias="value", min_length=1, max_length=FILTER_COUNT_LANES_MAX),
@@ -450,6 +450,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         kind: Annotated[
             str | None, Query(max_length=64, description="The indexed kind ID" + _EMPTY_HINT)
         ] = None,
+        assignee: Annotated[
+            str | None,
+            Query(max_length=64, description="The assigned role's id" + _EMPTY_HINT),
+        ] = None,
         needs: NeedsFilter | None = None,
         after: Cursor = None,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
@@ -471,6 +475,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         authenticated viewer, excluding their own questions. These combine with stage
         and owner, but not completed_since. ``kind`` selects a kind lane; empty selects
         No kind. Kind can combine with owner or needs through the same bounded scan.
+        ``assignee`` selects tickets assigned to a role by its id; empty selects tickets
+        assigned to no role. It combines with needs but not owner or kind (400).
         Reads examine at most 500 candidates; an empty page can still have a continuation
         cursor. Action cursors bind the viewer, filters and endpoint.
         """
@@ -482,6 +488,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             order=order,
             owner=_owners(owner),
             kind=kind,
+            assignee=assignee,
             after=after,
             limit=limit,
             completed_since=completed_since,
@@ -492,6 +499,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         listing = _listing(page, owner)
         if kind is not None:
             listing.update(group="kind", value=kind)
+        elif assignee is not None:
+            listing.update(group="assignee", value=assignee)
         return listing
 
     @router.post(tickets_path)

@@ -140,8 +140,8 @@ export interface FactorySettings {
   max_concurrent_helpers?: number;
 }
 
-/** What the board can split its stage columns into lanes by. */
-export type TicketGroup = "owner" | "kind";
+/** What the board can split its stage columns into lanes by, or filter one value of. */
+export type TicketGroup = "owner" | "kind" | "assignee";
 
 export interface FactorySessionDefaults {
   host_type: string | null;
@@ -255,6 +255,13 @@ export function ticketGroupings(settings: FactorySettings): TicketGroup[] {
   if (settings.ticket_filters !== true) return [];
   const exact = settings.ticket_filter_groups ?? [];
   return TICKET_GROUPS.filter((group) => exact.includes(group));
+}
+
+/** Whether the server filters the board by assigned role; older servers don't list it. */
+export function ticketAssigneeFilterSupported(settings: FactorySettings): boolean {
+  return (
+    settings.ticket_filters === true && (settings.ticket_filter_groups ?? []).includes("assignee")
+  );
 }
 
 /** Approximate project spend, in integer millionths of a US dollar, by UTC epoch day. */
@@ -445,6 +452,8 @@ export interface TicketActions {
   owner?: string | readonly string[];
   /** Stage lists only; kind counts use group=kind and value instead. */
   kind?: string;
+  /** A role's API id, or empty for no role. Stage lists only, as for kind. */
+  assignee?: string;
   onUnsupportedOwnerFilter?: () => void;
 }
 
@@ -561,6 +570,7 @@ export const factoryKeys = {
       actions.needs ?? null,
       actions.owner ?? null,
       ...(actions.kind === undefined ? [] : ["kind", actions.kind]),
+      ...(actions.assignee === undefined ? [] : ["assignee", actions.assignee]),
     ] as const,
   boardReadState: (projectId: string, viewer: string | null) =>
     [
@@ -1197,13 +1207,20 @@ async function ticketPage(
   };
 }
 
-function kindFiltered<T>(page: T, kind: string | undefined): T {
-  if (kind !== undefined) {
+const FILTER_NAMES: Partial<Record<TicketGroup, string>> = { kind: "Kind", assignee: "Assignee" };
+
+/** A server that ignores a filter it doesn't know echoes none, so its page isn't the filtered one. */
+function lanesFiltered<T>(page: T, group: TicketGroup, value: string | undefined): T {
+  if (value !== undefined) {
     const applied = page as { group?: unknown; value?: unknown };
-    if (applied.group !== "kind" || applied.value !== kind)
-      throw new ApiError("This server can't filter tickets by Kind.", 409, null);
+    if (applied.group !== group || applied.value !== value)
+      throw new ApiError(`This server can't filter tickets by ${FILTER_NAMES[group]}.`, 409, null);
   }
   return page;
+}
+
+function kindFiltered<T>(page: T, kind: string | undefined): T {
+  return lanesFiltered(page, "kind", kind);
 }
 
 /** One page of a stage's tickets, newest first. */
@@ -1217,11 +1234,11 @@ export function listTickets(
   return ticketPage(
     projectPath(
       projectId,
-      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind })}`,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind, assignee: actions.assignee })}`,
     ),
     signal,
     actions,
-  ).then((page) => kindFiltered(page, actions.kind));
+  ).then((page) => lanesFiltered(kindFiltered(page, actions.kind), "assignee", actions.assignee));
 }
 
 /** One page of the project's tickets, newest first, in one stage or, without `stageId`, all of them. */

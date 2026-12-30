@@ -284,7 +284,11 @@ the header menu), and each place is a separate entry point.
   labels. On servers with ticket filters, **Group** splits the stage columns into
   the lanes the server lists: Owner lanes, where the database compares owner ids
   exactly, or configured Kind lanes, with **No kind** for tickets without an indexed
-  kind. **None** returns to the stage board. Each cell pages on its own with
+  kind. **None** returns to the stage board. **Filter → Assignee** narrows the board
+  to one role, retired ones included, or **No role** for tickets assigned to a person,
+  to no one, or not yet indexed. It applies with Needs filters and is set aside during
+  search; Owner, Kind and Group stay off while it is on
+  (`web/src/projectHome/FactoryTicketAssigneeFilter.test.tsx`). Each cell pages on its own with
   **Load more**, and **Load more lanes** fetches the next lanes. Lanes past the
   eighth start collapsed and load when
   expanded; folded end stages show as one Finished column there too, reading none

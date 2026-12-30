@@ -62,6 +62,7 @@ export const OPEN_LANES = TICKET_COUNTS_MAX_LANES;
 const GROUP_LABELS: Record<TicketGroup, string> = {
   owner: "Owner",
   kind: "Kind",
+  assignee: "Assignee",
 };
 
 // Dropped once unobserved, with any read still out cancelled through its abort signal, so
@@ -133,7 +134,12 @@ export function TicketGroupMenu({
         >
           <DropdownMenuRadioItem value="none">None</DropdownMenuRadioItem>
           {groupings.map((option) => {
-            const reason = option === "owner" ? restrictions?.groupOwner : undefined;
+            const reason =
+              option === "owner"
+                ? restrictions?.groupOwner
+                : option === "kind"
+                  ? restrictions?.groupKind
+                  : undefined;
             return (
               <DropdownMenuRadioItem
                 key={option}
