@@ -67,6 +67,24 @@ def _parts(text: str) -> list[str]:
     return [name for name, part in PARTS.items() if part in text]
 
 
+@ROLE_TEXTS
+def test_roles_reopen_finished_work_only_for_a_persons_request(text: str) -> None:
+    """Guard shared request authority, stage choice and completion instructions."""
+    flat = _flat(text)
+    for required in (
+        "If a person's comment, rather than another agent's, asks for more work or changes",
+        "ticket in an end stage, move it back before starting",
+        "Use the stage the person names, else the stage the work needs, "
+        "else the first active stage",
+        "as the ticket panel's Reopen button does",
+        "Say in your reply that you moved it",
+        "Reopen a cancelled ticket only when the person asks to resume the work",
+        "Thanks, questions and comments asking for nothing new don't reopen it",
+        "Post a final update again when it is finished",
+    ):
+        assert required in flat
+
+
 def test_lead_handles_explicit_requests_before_setup_only_for_a_new_project() -> None:
     """Guard request priority, brief eligibility and established-project protection."""
     setup = _flat(LEAD_SKILL.split("### Project setup\n", 1)[1].split(ROUTING_SECTION, 1)[0])
