@@ -699,6 +699,38 @@ async def test_slack_reply_instructions_in_forward_and_slot(
         assert json.loads(slot_tool(retry))["reply_instructions"] == "Reply as the bot."
 
 
+async def test_a_tickets_update_can_go_to_its_channels_top_level(manager: Any) -> None:
+    """The one post outside the request's thread: the same slot, at the top level of the
+    link's channel. Its marker is the channel's top-level one under the project's hour, which
+    the ledger counts toward the project's hourly limit."""
+    from omnigent.factory.beta.slack_threads import slot_tool
+    from omnigent.factory.beta.tools import BetaToolCall
+
+    env = manager
+    held = time.time()
+    # One hour for the whole row, so its hourly markers can't change bucket.
+    env.beta._clock = lambda: held
+    ticket_id = await _thread_ticket(env)
+
+    def call(text: str, **options: Any) -> BetaToolCall:
+        return BetaToolCall(
+            env.factory,
+            env.conversations.get_conversation(env.router),
+            env.factory.project(env.project),
+            {"ticket_id": ticket_id, "text": text, **options},
+            {"run_as": ALICE},
+        )
+
+    top = json.loads(slot_tool(call("It shipped.", top_level=True)))
+    assert top["channel_id"] == "C0FORWARD" and "thread_ts" not in top
+    marker = f"h{int(held) // 3600:07d}:C0FORWARD:top-level:{top['reservation']}"
+    assert env.beta.get_doc(env.project, "slack_msg", marker) is not None
+    # The same text in the ticket's thread is its own reply.
+    threaded = json.loads(slot_tool(call("It shipped.")))
+    assert threaded["thread_ts"] == "1700000000.000100"
+    assert threaded["reservation"] != top["reservation"]
+
+
 async def test_a_failing_team_hook_never_reads_as_a_personal_project(manager: Any) -> None:
     """None from the team hook means personal, so its error must reach the sender decision:
     the forward and the slot raise it rather than post as the owner."""
@@ -1486,6 +1518,7 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
         "in the Slack thread:",
         "A thread has at most one open ticket",
         "Post its progress, blocker, exact\nquestion or outcome in that thread",
+        "pass `top_level=true`",
     ):
         assert rule in guidance
     posts = []

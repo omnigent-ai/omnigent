@@ -151,6 +151,8 @@ class ReplySlot(BaseModel):
 
     ticket_id: str = Field(min_length=1, max_length=64)
     text: str = Field(min_length=1, max_length=4000)
+    #: Post at the top level of the ticket's linked channel instead of in its thread.
+    top_level: StrictBool = False
 
 
 class ReplyRecord(BaseModel):
@@ -207,17 +209,14 @@ def slot_tool(call: BetaToolCall) -> str:
     instructions = bot_reply_instructions(
         call.runtime, call.project, call.conversation, destination.channel_id, destination.reply
     )
+    # The one post outside the request's thread: the link's own channel, at its top level.
+    thread_ts = None if body.top_level else destination.thread_ts
     digest = hashlib.sha256(body.text.encode()).hexdigest()
     reservation = hashlib.sha256(
-        json.dumps([destination.channel_id, destination.thread_ts, digest]).encode()
+        json.dumps([destination.channel_id, thread_ts, digest]).encode()
     ).hexdigest()
     result = reserve_reply(
-        call.runtime.beta,
-        call.project.id,
-        reservation,
-        digest,
-        destination.channel_id,
-        destination.thread_ts,
+        call.runtime.beta, call.project.id, reservation, digest, destination.channel_id, thread_ts
     )
     if result is None:
         raise BetaStoreError("Factory is off; do not post")
@@ -234,7 +233,7 @@ def slot_tool(call: BetaToolCall) -> str:
         raise BetaStoreError("Duplicate Slack reply or previously attempted post; do not post")
     output: dict[str, str | int] = {
         "channel_id": destination.channel_id,
-        "thread_ts": destination.thread_ts,
+        **({"thread_ts": thread_ts} if thread_ts is not None else {}),
         "reservation": reservation,
     }
     if result.attempt:
