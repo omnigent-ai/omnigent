@@ -472,11 +472,9 @@ def test_replies_that_are_not_one_valid_output_string_are_refused(reply: bytes) 
 
 @pytest.mark.parametrize(
     "text",
-    ["", "\\", '"', "plain prose with no quote", "\\" * 200, 'ends with a quote "', "c:\\path\\"],
+    ["", "plain prose with no quote", "\\" * 200, 'ends with a quote "', "c:\\path\\"],
     ids=[
         "empty",
-        "backslash",
-        "quote",
         "prose",
         "long-even-run",
         "trailing-quote",

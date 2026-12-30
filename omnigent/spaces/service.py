@@ -90,7 +90,7 @@ from omnigent.spaces.progress import (
     derive_ledger_progress,
     session_tree_status,
 )
-from omnigent.spaces.telemetry import html_size_bucket, note
+from omnigent.spaces.telemetry import html_size_bucket, note, record_space_link
 from omnigent.stores.space_store import (
     MAX_FILE_BYTES,
     MAX_OWNED_PAGE_SIZE,
@@ -2135,13 +2135,29 @@ class SpaceService:
         # Session IDs may hold capitals, which document IDs do not allow.
         return hashlib.sha256(session_id.encode()).hexdigest()[:32]
 
-    def _save_shelf(self, collection: str, doc_id: str, current: Any, value: dict) -> None:
+    def _save_shelf(
+        self,
+        collection: str,
+        doc_id: str,
+        current: Any,
+        value: dict,
+        *,
+        outcome: WriteOutcome | None = None,
+    ) -> None:
         operation_id = f"{collection}-" + _digest([current.version if current else None, value])
         if current is None:
-            self._shelf.create(collection, doc_id, value, operation_id, self.viewer.user_id)
+            self._shelf.create(
+                collection, doc_id, value, operation_id, self.viewer.user_id, outcome=outcome
+            )
         elif current.value != value:
             self._shelf.replace(
-                collection, doc_id, value, current.version, operation_id, self.viewer.user_id
+                collection,
+                doc_id,
+                value,
+                current.version,
+                operation_id,
+                self.viewer.user_id,
+                outcome=outcome,
             )
         else:
             return
@@ -2287,7 +2303,9 @@ class SpaceService:
         if self.sessions is not None and not self.sessions.available(session_id):
             raise NotFound("Session not found")
 
-    def link_session(self, app_id: str, session_id: str, body: dict) -> dict:
+    def link_session(
+        self, app_id: str, session_id: str, body: dict, *, caller: str = "viewer"
+    ) -> dict:
         """Shows a space beside one of the viewer's sessions, or stops showing it there.
 
         Showing it there also makes that session the viewer's space session when they
@@ -2304,11 +2322,14 @@ class SpaceService:
             raise InvalidInput("handles_actions must be true or false")
         key = self._session_key(session_id)
         current, shown, hidden = self._session_lists(session_id)
+        was_shown = app_id in shown
+        action = "link" if linked else "unlink"
+        changed = (not was_shown) if linked else was_shown
         if linked:
             space, permissions = self._resolve(app_id)
             self._require_session(session_id)
             # Showing it again keeps its place, so the session's tabs do not reorder.
-            if app_id not in shown:
+            if not was_shown:
                 shown.append(app_id)
             if len(shown) > MAX_SESSION_SPACES:
                 raise CapacityExceeded(f"A session can show at most {MAX_SESSION_SPACES} spaces")
@@ -2321,7 +2342,7 @@ class SpaceService:
                 and self._takes_space_actions(space, permissions, session_id)
             ):
                 self._register_space_session(space, session_id)
-        elif app_id in shown:
+        elif was_shown:
             shown = [value for value in shown if value != app_id]
             hidden = [app_id, *(value for value in hidden if value != app_id)][
                 :MAX_HIDDEN_SESSION_SPACES
@@ -2331,8 +2352,14 @@ class SpaceService:
         # create that first wrote the document, which the store answers without writing.
         # Nothing is stored for a session that never showed a space.
         if current is None and not shown and not hidden:
+            note(space_link_target="session", space_link_action=action, space_link_changed=False)
             return self.session_spaces(session_id)
-        self._save_shelf("sessions", key, current, value)
+        outcome = WriteOutcome()
+        self._save_shelf("sessions", key, current, value, outcome=outcome)
+        committed = changed and outcome.created
+        note(space_link_target="session", space_link_action=action, space_link_changed=committed)
+        if committed:
+            record_space_link(target="session", action=action, caller=caller)
         return self.session_spaces(session_id)
 
     # -- comments ---------------------------------------------------------------------

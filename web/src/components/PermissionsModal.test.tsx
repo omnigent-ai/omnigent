@@ -110,6 +110,17 @@ function sessionWith(overrides: Partial<Session>): Session {
     ...overrides,
   } as Session;
 }
+/** A project catalog in which the session's project gives its sessions' access by its Share. */
+function factoryProjectClient(): QueryClient {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  client.setQueryData(
+    ["projects"],
+    [{ id: "project", name: "Work", sessions_follow_project_acl: true }],
+  );
+  return client;
+}
 const userSearchMock = vi.mocked(host.getOmnigentUserSearch);
 const transformLinkMock = vi.mocked(host.getOmnigentTransformShareLink);
 
@@ -2036,40 +2047,61 @@ describe("PermissionsModal", () => {
       }
     });
 
-    it("rebases and transforms file links and preserves the file target in the app QR code", async () => {
-      listMock.mockResolvedValue(grantList([]));
-      const filePath = "artifacts/report #1.html";
-      const query = new URLSearchParams({ file: filePath, fullscreen: "1" }).toString();
-      const transform = vi.fn((path: string) => `https://host.example.com:8443/embed#${path}`);
-      transformLinkMock.mockReturnValue(transform);
-      const writeText = vi.fn().mockResolvedValue(undefined);
-      Object.assign(navigator, { clipboard: { writeText } });
+    it.each([false, true])(
+      "rebases and transforms file links and preserves the file target in the app QR code (Factory project: %s)",
+      async (factory) => {
+        listMock.mockResolvedValue(grantList([]));
+        if (factory) {
+          useSessionMock.mockReturnValue({
+            session: sessionWith({
+              workspace: "/repo",
+              shareWorkspaceFiles: true,
+              projectId: "project",
+            }),
+            isLoading: false,
+            error: null,
+          });
+        }
+        const filePath = "artifacts/report #1.html";
+        const query = new URLSearchParams({ file: filePath, fullscreen: "1" }).toString();
+        const transform = vi.fn((path: string) => `https://host.example.com:8443/embed#${path}`);
+        transformLinkMock.mockReturnValue(transform);
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.assign(navigator, { clipboard: { writeText } });
 
-      render(
-        <RoutingProvider value={basenamedRouting("/workspace/omni")}>
-          <PermissionsModal
-            sessionId="conv_abc"
-            filePath={filePath}
-            open={true}
-            onOpenChange={() => {}}
-          />
-        </RoutingProvider>,
-        { wrapper: createWrapper() },
-      );
-
-      fireEvent.click(screen.getByRole("button", { name: /copy file link/i }));
-      await waitFor(() => {
-        expect(writeText).toHaveBeenCalledWith(
-          `https://host.example.com:8443/embed#/workspace/omni/c/conv_abc?${query}`,
+        render(
+          <MemoryRouter>
+            <RoutingProvider value={basenamedRouting("/workspace/omni")}>
+              <PermissionsModal
+                sessionId="conv_abc"
+                filePath={filePath}
+                open={true}
+                onOpenChange={() => {}}
+              />
+            </RoutingProvider>
+          </MemoryRouter>,
+          { wrapper: createWrapper(factory ? factoryProjectClient() : undefined) },
         );
-      });
-      expect(transform).toHaveBeenCalledWith("/workspace/omni/c/conv_abc");
-      fireEvent.click(screen.getByRole("button", { name: /open in mobile app/i }));
-      expect(await screen.findByTestId("share-qr-code")).toHaveAttribute(
-        "data-value",
-        `omnigent://host.example.com:8443/c/conv_abc?${query}`,
-      );
-    });
+        // A Factory session's people come from its project, but its file link, notice and QR stay.
+        expect(screen.queryByRole("link", { name: "Project Share" }) !== null).toBe(factory);
+        expect(screen.getByRole("note")).toHaveTextContent(
+          "Shares the entire session and all its files",
+        );
+
+        fireEvent.click(screen.getByRole("button", { name: /copy file link/i }));
+        await waitFor(() => {
+          expect(writeText).toHaveBeenCalledWith(
+            `https://host.example.com:8443/embed#/workspace/omni/c/conv_abc?${query}`,
+          );
+        });
+        expect(transform).toHaveBeenCalledWith("/workspace/omni/c/conv_abc");
+        fireEvent.click(screen.getByRole("button", { name: /open in mobile app/i }));
+        expect(await screen.findByTestId("share-qr-code")).toHaveAttribute(
+          "data-value",
+          `omnigent://host.example.com:8443/c/conv_abc?${query}`,
+        );
+      },
+    );
   });
 
   describe("file sharing that can't turn workspace files on", () => {
@@ -2300,16 +2332,27 @@ describe("PermissionsModal", () => {
     const viewerGrant = { user_id: "bob@example.com", conversation_id: "conv_abc", level: 1 };
     const editorGrant = { user_id: "carol@example.com", conversation_id: "conv_abc", level: 2 };
 
-    function renderFilesSwitch(grants: api.Permission[], shareWorkspaceFiles: boolean) {
+    function renderFilesSwitch(
+      grants: api.Permission[],
+      shareWorkspaceFiles: boolean,
+      factory = false,
+    ) {
       listMock.mockResolvedValue(grantList(grants));
       useSessionMock.mockReturnValue({
-        session: sessionWith({ workspace: "/repo", shareWorkspaceFiles }),
+        session: sessionWith({
+          workspace: "/repo",
+          shareWorkspaceFiles,
+          ...(factory ? { projectId: "project" } : {}),
+        }),
         isLoading: false,
         error: null,
       });
-      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
-        wrapper: createInfoWrapper({}),
-      });
+      render(
+        <MemoryRouter>
+          <PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />
+        </MemoryRouter>,
+        { wrapper: factory ? createWrapper(factoryProjectClient()) : createInfoWrapper({}) },
+      );
     }
 
     it("says it has no effect while nobody is a Viewer, but can still be turned on", async () => {
@@ -2349,6 +2392,29 @@ describe("PermissionsModal", () => {
       expect(
         screen.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent),
       ).toEqual(["People with access", "General access", "Files in this session's folder"]);
+    });
+
+    it("stays in a Factory project's session, whose people come from Project Share", async () => {
+      renderFilesSwitch([viewerGrant], false, true);
+
+      expect(await screen.findByRole("link", { name: "Project Share" })).toHaveAttribute(
+        "href",
+        "/projects/Work?projectId=project&share=open",
+      );
+      expect(
+        screen.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent),
+      ).toEqual(["People with access", "Files in this session's folder"]);
+      // The project's Share decides who has access: no session grants are read or added here.
+      expect(listMock).not.toHaveBeenCalled();
+      expect(screen.queryByPlaceholderText("alice@example.com")).toBeNull();
+      const section = screen.getByTestId("share-workspace-files");
+      expect(within(section).getByTestId("share-files-hint")).toHaveTextContent(
+        "Viewers see the chat but not the files.",
+      );
+      fireEvent.click(within(section).getByRole("switch", { name: "Viewers can see files" }));
+      await waitFor(() =>
+        expect(updateSessionMock).toHaveBeenCalledWith("conv_abc", { shareWorkspaceFiles: true }),
+      );
     });
 
     it("names the switch after its setting", async () => {

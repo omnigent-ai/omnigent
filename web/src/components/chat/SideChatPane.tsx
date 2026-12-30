@@ -1,3 +1,4 @@
+import { TraceExpansionContext } from "@/components/ai-elements/TraceDisclosureTrigger";
 import { FactoryTicketLinksProvider } from "@/components/blocks/FactoryTicketLink";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
@@ -48,6 +49,7 @@ import {
 import {
   BubbleView,
   WorkingIndicatorRow,
+  replyHandoff,
   bubbleKey,
   computeIsWorking,
   computeIsTurnActive,
@@ -653,6 +655,9 @@ export function SideChatPane({
   const listRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
+  const pauseFollowTail = useCallback(() => {
+    followTail.current = false;
+  }, []);
   useEffect(() => {
     if (followTail.current) bottomRef.current?.scrollIntoView({ block: "end" });
   }, [bubbles.length, activeResponse]);
@@ -828,27 +833,33 @@ export function SideChatPane({
               )}
             </div>
           ) : (
-            <div ref={listRef} className="flex flex-col gap-4">
+            <div ref={listRef} className="flex flex-col gap-6">
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
                 <FactoryTicketLinksProvider sessionId={childId}>
                   <FactoryCardPinsProvider pins={factoryPins}>
-                    {bubbles.map((bubble, index) => (
-                      <BubbleView
-                        key={bubbleKey(bubble)}
-                        bubble={bubble}
-                        isLastAssistant={index === lastAssistantIndex}
-                        showsWorking={showsWorking}
-                        recoveryDisabled={readOnly}
-                      />
-                    ))}
+                    <TraceExpansionContext.Provider value={pauseFollowTail}>
+                      {bubbles.map((bubble, index) => (
+                        <BubbleView
+                          key={bubbleKey(bubble)}
+                          bubble={bubble}
+                          isLastAssistant={index === lastAssistantIndex}
+                          showsWorking={showsWorking}
+                          recoveryDisabled={readOnly}
+                        />
+                      ))}
+                    </TraceExpansionContext.Provider>
                     {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
                     <PinnedFactoryCards pins={factoryPins} />
                   </FactoryCardPinsProvider>
                 </FactoryTicketLinksProvider>
               </EditSentMessageContext.Provider>
-              <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
+              <WorkingIndicatorRow
+                key={childId}
+                show={showsWorkingRow}
+                handoff={replyHandoff(bubbles)}
+              />
               {!showsWorkingRow && launch !== null && (
                 <RunnerStartingIndicator variant="row" status={launch} />
               )}
