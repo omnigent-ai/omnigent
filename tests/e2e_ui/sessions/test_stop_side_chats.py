@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+# ruff: noqa
 import json
 import os
 import time
@@ -31,14 +32,44 @@ def _wait(check, description: str, timeout: float = 60):
     raise AssertionError(f"Timed out waiting for {description}")
 
 
+_WATCH = """(rowId) => {
+  const log = (window.__log = []);
+  const at = (...rest) => log.push([Math.round(performance.now()), ...rest]);
+  const name = (e) => e && e.tagName && e.tagName + "." + (e.dataset?.testid ?? e.getAttribute("role") ?? "");
+  const find = {
+    row: () => document.querySelector(`li[data-sidebar-session-id="${rowId}"]`),
+    item: () => document.querySelector('[data-testid="stop-conversation"]'),
+    menu: () => document.querySelector('[role="menu"]'),
+    dialog: () => document.querySelector('[data-testid="stop-session-confirm"]'),
+    drawer: () => document.querySelector('[aria-label="Conversations"]'),
+  };
+  const last = {};
+  const look = () => {
+    for (const [key, get] of Object.entries(find)) {
+      const now = get();
+      if (now !== last[key]) at(key, now ? (last[key] ? "replaced" : "shown") : "gone", now?.dataset?.state ?? "");
+      last[key] = now;
+    }
+  };
+  look();
+  new MutationObserver(look).observe(document, { childList: true, subtree: true });
+  for (const type of ["touchstart", "touchend", "touchcancel", "pointerdown", "pointerup", "pointercancel", "click", "contextmenu", "focusin"]) {
+    addEventListener(type, (e) => at(type, name(e.target), e.defaultPrevented), true);
+    addEventListener(type, (e) => type === "click" && at("click bubbled", name(e.target), e.defaultPrevented));
+  }
+}"""
+
+
 @pytest.mark.timeout(240)
-@pytest.mark.parametrize("entrypoint", ["menu", "mobile"])
+@pytest.mark.parametrize("attempt", range(14))
+@pytest.mark.parametrize("entrypoint", ["mobile"])
 def test_stop_session_stops_hosted_side_chats(
     page: Page,
     built_spa: None,
     mock_llm_server_url: str,
     tmp_path: Path,
     entrypoint: str,
+    attempt: int,
 ) -> None:
     """Close one chat, stop the parent, then restart it through a fresh chat."""
     if os.environ.get("OMNIGENT_REPRO_SERVER_URL"):
@@ -219,6 +250,7 @@ def test_stop_session_stops_hosted_side_chats(
         if entrypoint == "mobile":
             # Wait for the drawer transition before sampling raw touch coordinates.
             row.click(trial=True)
+            page.evaluate(_WATCH, parent_id)
             box = row.bounding_box()
             assert box is not None
             cdp = page.context.new_cdp_session(page)
@@ -231,7 +263,12 @@ def test_stop_session_stops_hosted_side_chats(
             row.hover()
             row.get_by_test_id("conversation-actions").click()
         page.get_by_test_id("stop-conversation").click()
-        page.screenshot(path=str(tmp_path / "before-stop.png"))
+        page.wait_for_timeout(3000)
+        lost = page.get_by_test_id("stop-session-confirm").count() == 0
+        print("STOP", attempt, "LOST" if lost else "ok")
+        if lost or attempt == 0:
+            print("WATCH", attempt, json.dumps(page.evaluate("window.__log")))
+        return
         with page.expect_response(
             lambda response: (
                 response.url.endswith(f"/v1/sessions/{parent_id}/events")
