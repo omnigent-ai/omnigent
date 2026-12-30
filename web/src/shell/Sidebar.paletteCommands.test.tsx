@@ -151,23 +151,17 @@ describe("the sidebar's destinations in ⌘K", () => {
       .getState()
       .groups["sidebar-nav"]?.commands.map((command) => command.label) ?? [];
 
-  it("offers optional destinations exactly when the sidebar links them", async () => {
-    renderSidebar({
-      features: { ...QUICK_PICK, canvas: true, usage_page: true, failures_page: true },
-    });
-    expect(await screen.findByTestId("failures-nav")).toBeInTheDocument();
+  it("offers Go to Canvas and Go to Usage exactly when the sidebar links them", async () => {
+    renderSidebar({ features: { ...QUICK_PICK, canvas: true, usage_page: true } });
     expect(await screen.findByTestId("canvas-nav")).toBeInTheDocument();
     expect(screen.getByTestId("usage-nav")).toBeInTheDocument();
-    await waitFor(() =>
-      expect(navLabels()).toEqual(["Go to Failures", "Go to Canvas", "Go to Usage"]),
-    );
+    await waitFor(() => expect(navLabels()).toEqual(["Go to Canvas", "Go to Usage"]));
   });
 
-  it("offers no destinations without their pages or with the palette flag off", async () => {
+  it("offers neither without their pages, nor with the palette flag off", async () => {
     const { unmount } = renderSidebar({ features: QUICK_PICK });
     await screen.findByText("Alpha");
     expect(screen.queryByTestId("canvas-nav")).toBeNull();
-    expect(screen.queryByTestId("failures-nav")).toBeNull();
     expect(navLabels()).toEqual([]);
     unmount();
     renderSidebar({ features: { canvas: true, usage_page: true } });

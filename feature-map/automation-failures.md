@@ -28,17 +28,17 @@ Kanban card instead.
   a new failed run can surface again. Reading does not clear the automation's warning.
 - `pagination`: Check more automations examines another page, including after an empty page.
 - `loading-error-empty`: loading and retry states distinguish unavailable data from no failures.
-- `failures-page`: a 24-hour or 7-day view of failed automation runs, failed or
-  waiting sessions, and current stuck Factory tickets, grouped by cause.
-  Unlike Inbox, it keeps automation failures after a later run succeeds and
-  does not use Inbox read state.
+- `failures-tabs`: what broke, grouped by cause. The Automations tab covers the last 24
+  hours or 7 days: failed runs, even after a later success, and the failed or waiting
+  sessions an automation started or continues. A ticket board's tab lists its tickets that
+  wait on the user or are stuck. Neither uses Inbox read state.
 - `failure-review`: Review opens a prefilled new-session draft asking for a
   read-only investigation. Nothing is sent until the user sends the draft.
 
 ## How to get to it (user POV)
 
-- **Failures:** with `failures_page` enabled, choose Failures after Inbox in the
-  sidebar, use Go to Failures in QuickPick, or open `/failures`.
+- **Failures:** with `failures_tabs` enabled, choose Failures on the Automations page or
+  beside Board on a project's ticket board.
 - **Automations:** open Automations from the sidebar. Failed active and paused
   cards show the warning. With the detail page enabled, open the card for run history.
 - **Inbox:** open Inbox from the sidebar or visit `/inbox`. Expand an Automation
@@ -134,4 +134,7 @@ no connected host so Run now fails naturally without touching a real host.
 - An occurrence skipped because the previous run was still going is the latest
   run. If that previous run fails afterwards, the list shows the skip, with no
   warning or Inbox item; the failure is in the run history.
+- The Failures tabs check the newest 500 failed runs, 300 sessions and 300 tickets, and say
+  so when they stop there. On a board the user doesn't own, a stopped agent's ticket keeps a
+  general reason.
 - Older servers without the failure-feed capability retain the existing Inbox.

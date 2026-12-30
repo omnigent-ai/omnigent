@@ -794,7 +794,6 @@ _WEB_UI_ROUTE_PREFIXES = frozenset(
         "c",
         "canvas",
         "extensions",
-        "failures",
         "inbox",
         "login",
         "members",

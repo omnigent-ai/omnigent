@@ -45,7 +45,6 @@ vi.mock("@/pages/InboxPage", () => ({
   },
 }));
 vi.mock("@/pages/NotFoundPage", () => ({ NotFoundPage: () => <div>not found</div> }));
-vi.mock("@/pages/FailuresPage", () => ({ FailuresPage: () => <div>failures page</div> }));
 vi.mock("@/pages/UsagePage", () => ({ UsagePage: () => <div>usage page</div> }));
 const floatingPage = vi.hoisted(() => ({ suspend: false }));
 vi.mock("@/shell/floatingComposer/FloatingComposerPage", () => ({
@@ -348,13 +347,6 @@ describe("Shell page loading", () => {
     expect(await screen.findByRole("status", { name: "Loading" })).toBeInTheDocument();
     expect(screen.queryByText("chat page")).toBeNull();
     expect(screen.getByText("app shell")).toBeInTheDocument();
-  });
-});
-
-describe("Failures route", () => {
-  it.each([false, true])("only opens /failures when enabled (%s)", async (enabled) => {
-    renderRoute("/failures", enabled ? { failures_page: true } : {});
-    expect(await screen.findByText(enabled ? "failures page" : "not found")).toBeInTheDocument();
   });
 });
 

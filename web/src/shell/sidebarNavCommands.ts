@@ -1,8 +1,8 @@
-// The sidebar's optional destinations, Failures, Canvas and Usage: one place decides
+// The sidebar's optional destinations, Canvas and Usage: one place decides
 // when each is offered and where it goes, for the sidebar's nav links and ⌘K alike.
 
 import { useMemo } from "react";
-import { LayoutDashboardIcon, TriangleAlertIcon, WalletIcon } from "lucide-react";
+import { LayoutDashboardIcon, WalletIcon } from "lucide-react";
 
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -14,7 +14,6 @@ import type { PaletteCommand } from "@/store/paletteCommands";
 import { useQuickPickPaletteCommands } from "./screenCommands/useQuickPickPaletteCommands";
 
 export interface SidebarNavDestinations {
-  failures: { enabled: boolean; to: string };
   canvas: { enabled: boolean; to: string };
   usage: { enabled: boolean; to: string };
 }
@@ -23,34 +22,23 @@ export function useSidebarNavDestinations(): SidebarNavDestinations {
   const serverInfo = useServerInfo();
   const [searchParams] = useSearchParams();
   const canvasId = searchParams.get(CANVAS_QUERY_PARAM) ?? MAIN_CANVAS_ID;
-  const failuresEnabled = isFeatureEnabled(serverInfo, "failures_page");
   const canvasEnabled = isFeatureEnabled(serverInfo, "canvas");
   const usageEnabled = isFeatureEnabled(serverInfo, "usage_page");
   return useMemo(() => {
     const canvas = canvasLocation(canvasId);
     return {
-      failures: { enabled: failuresEnabled, to: "/failures" },
       canvas: { enabled: canvasEnabled, to: canvas.pathname + canvas.search },
       usage: { enabled: usageEnabled, to: "/usage" },
     };
-  }, [canvasId, failuresEnabled, canvasEnabled, usageEnabled]);
+  }, [canvasId, canvasEnabled, usageEnabled]);
 }
 
-/** "Go to" commands for the destinations the sidebar offers. */
+/** "Go to Canvas" and "Go to Usage", while the sidebar offers them. */
 export function sidebarNavCommands(
   destinations: SidebarNavDestinations,
   navigate: (to: string) => void,
 ): PaletteCommand[] {
   const commands: PaletteCommand[] = [];
-  if (destinations.failures.enabled) {
-    commands.push({
-      id: "go-failures",
-      label: "Go to Failures",
-      icon: TriangleAlertIcon,
-      keywords: ["failures", "errors", "broken", "stuck", "review"],
-      run: () => navigate(destinations.failures.to),
-    });
-  }
   if (destinations.canvas.enabled) {
     commands.push({
       id: "go-canvas",

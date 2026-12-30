@@ -1078,7 +1078,10 @@ export function useProjectTicketSearchNavigation() {
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   return (query: string) => {
-    if (query.trim() !== "" && ["home", "rules"].includes(searchParams.get("tab") ?? "")) {
+    if (
+      query.trim() !== "" &&
+      ["home", "rules", "failures"].includes(searchParams.get("tab") ?? "")
+    ) {
       const next = new URLSearchParams(searchParams);
       next.delete("tab");
       replaceSearchParams(next);

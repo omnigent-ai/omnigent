@@ -146,7 +146,6 @@ import {
   SquareIcon,
   SquareCheckIcon,
   Trash2Icon,
-  TriangleAlertIcon,
   UserRoundIcon,
   UsersIcon,
   WalletIcon,
@@ -787,7 +786,6 @@ interface SidebarProps {
 function useActiveNavItem(): {
   isNewChatPage: boolean;
   isInboxPage: boolean;
-  isFailuresPage: boolean;
   isCanvasPage: boolean;
   isTasksPage: boolean;
   isWorkflowsPage: boolean;
@@ -809,7 +807,6 @@ function useActiveNavItem(): {
   const leaf = segments.at(-1);
   const isExtensionRoute = extensionPathParts(location.pathname) !== null;
   const isInboxPage = !isExtensionRoute && leaf === "inbox";
-  const isFailuresPage = location.pathname.replace(/\/$/, "") === rebasePath("/failures");
   const isCanvasPage =
     !isExtensionRoute && isCanvasPathname(location.pathname, rebasePath("/canvas"));
   // True for both /tasks (list) and /tasks/:taskId (detail). Basename-agnostic:
@@ -836,7 +833,6 @@ function useActiveNavItem(): {
     projectHomeName == null &&
     (gridId == null || !isFeatureEnabled(serverInfo, "grid_sessions_display_ui")) &&
     !isInboxPage &&
-    !isFailuresPage &&
     !isCanvasPage &&
     !isTasksPage &&
     !isWorkflowsPage &&
@@ -856,7 +852,6 @@ function useActiveNavItem(): {
   return {
     isNewChatPage,
     isInboxPage,
-    isFailuresPage,
     isCanvasPage,
     isTasksPage,
     isWorkflowsPage,
@@ -1064,13 +1059,12 @@ function SidebarImpl({
   const branding = useBranding();
   const mainSessionLink = useMainSessionLink();
   const serverInfo = useServerInfo();
-  // Failures, Canvas and Usage: the same gates and destinations for the nav links and ⌘K.
+  // Canvas and Usage: the same gates and destinations for the nav links and ⌘K.
   const navDestinations = useSidebarNavDestinations();
   useSidebarNavCommands(navDestinations);
   const usagePageEnabled = navDestinations.usage.enabled;
   const workflowsPageEnabled = isFeatureEnabled(serverInfo, "workflows");
   const canvasEnabled = navDestinations.canvas.enabled;
-  const failuresEnabled = navDestinations.failures.enabled;
   const [selectionMode, setSelectionMode] = useState(false);
   // Which rows the current selection targets: the flat "Sessions" list, or the
   // sessions nested inside project folders. Set when selection mode is entered
@@ -1322,7 +1316,6 @@ function SidebarImpl({
   const {
     isNewChatPage: isNewChatRoute,
     isInboxPage,
-    isFailuresPage,
     isCanvasPage,
     isTasksPage,
     isWorkflowsPage,
@@ -1450,16 +1443,6 @@ function SidebarImpl({
       to: "/inbox",
       badge: inboxBadge(false),
     },
-    ...(failuresEnabled
-      ? [
-          {
-            id: "failures",
-            label: "Failures",
-            icon: TriangleAlertIcon,
-            to: navDestinations.failures.to,
-          },
-        ]
-      : []),
     ...(spacesEnabled
       ? [{ id: "spaces", label: "Spaces", icon: SPACES_ICON, to: SPACES_PATH }]
       : []),
@@ -2191,18 +2174,6 @@ function SidebarImpl({
                       </Link>
                     </Button>
                   </PromotedNavItemMenu>
-                )}
-                {failuresEnabled && isNavItemShown("failures") && (
-                  <PrimaryNavLink
-                    navItemId="failures"
-                    to={navDestinations.failures.to}
-                    label="Failures"
-                    icon={TriangleAlertIcon}
-                    active={isFailuresPage}
-                    onClick={onNavClick}
-                    componentId="sidebar.failures"
-                    testId="failures-nav"
-                  />
                 )}
                 <SpaceSidebarNav
                   active={isSpacePage}

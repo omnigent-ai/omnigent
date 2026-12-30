@@ -39,6 +39,7 @@ import {
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
   CircleAlertIcon,
+  TriangleAlertIcon,
   HouseIcon,
   PanelsTopLeftIcon,
   ScrollTextIcon,
@@ -46,6 +47,9 @@ import {
 import { toast } from "sonner";
 import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Button } from "@/components/ui/button";
+import { TicketFailures } from "@/components/failures/TicketFailures";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
@@ -208,8 +212,8 @@ const SEARCH_DEBOUNCE_MS = 250;
 const pendingPanelClears = new Map<string, { ticket?: boolean; session?: boolean }>();
 
 /** The view a project URL's tab names; the Board has no tab. */
-function projectViewTab(tab: string | null): "home" | "rules" | "" {
-  return tab === "home" || tab === "rules" ? tab : "";
+function projectViewTab(tab: string | null): "home" | "rules" | "failures" | "" {
+  return tab === "home" || tab === "rules" || tab === "failures" ? tab : "";
 }
 
 /** The view and panels *viewerId* last left *projectId* on, kept in this browser. */
@@ -281,7 +285,12 @@ function FactoryBoardPlaceholder({
   );
 }
 /** A project page's views, as its tabs and the browser tab title name them. */
-const PROJECT_VIEW_LABELS = { home: "Home", board: "Board", rules: "Config" } as const;
+const PROJECT_VIEW_LABELS = {
+  home: "Home",
+  board: "Board",
+  failures: "Failures",
+  rules: "Config",
+} as const;
 
 /** The ticket board for a Factory project; any other project keeps its sessions board. */
 export function FactoryProjectGate({
@@ -401,6 +410,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
 }) {
   const viewerId = useViewerId();
   const spacesEnabled = useSpacesEnabled();
+  const failuresAvailable = isFeatureEnabled(useServerInfo(), "failures_tabs");
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
     queryFn: () => readFactorySettings(projectId),
@@ -555,10 +565,11 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
     owner && spacesEnabled && settings.data?.beta_available === true
       ? (settings.data.home_space_id ?? null)
       : null;
-  // A Home or Config no longer offered shows the Board, so it counts as the Board.
+  // A view no longer offered shows the Board, so it counts as the Board.
   const unavailableView =
     (tab === "home" && homeSpaceId === null) ||
-    (tab === "rules" && settings.data?.beta_available !== true);
+    (tab === "rules" && settings.data?.beta_available !== true) ||
+    (tab === "failures" && (settings.data?.beta_available !== true || !failuresAvailable));
   const restorePanels = useCallback(() => {
     if (panelRestore.current.preference !== sessionPreference) {
       panelRestore.current = {
@@ -729,7 +740,14 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "rules" &&
     !composerOpen;
-  const selectedView = homeOpen ? "home" : rulesOpen ? "rules" : "board";
+  const failuresOpen =
+    sessionPanelId === null &&
+    settings.data?.beta_available === true &&
+    failuresAvailable &&
+    tab === "failures" &&
+    !composerOpen;
+  const selectedView =
+    (homeOpen && "home") || (rulesOpen && "rules") || (failuresOpen && "failures") || "board";
   useDocumentTitle(joinTitle(projectName, PROJECT_VIEW_LABELS[selectedView]));
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
@@ -795,7 +813,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
     setRulesDialog(null);
   const mainAreaVisible =
     !expanded && !(phone && (ticketId !== null || panelTool !== null || sessionPanelId !== null));
-  const boardHidden = !mainAreaVisible || homeOpen || rulesOpen;
+  const boardHidden = !mainAreaVisible || homeOpen || rulesOpen || failuresOpen;
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
       const teamTab = toolTabs.current?.querySelector<HTMLElement>(
@@ -871,7 +889,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   useLayoutEffect(() => {
     chatReturnTakesFocus.current = false;
   }, [location.key]);
-  function viewHref(view: "home" | "board" | "rules") {
+  function viewHref(view: "home" | "board" | "failures" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
     else {
@@ -1323,6 +1341,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
                       [
                         ...(homeSpaceId !== null ? ([["home", HouseIcon]] as const) : []),
                         ["board", PanelsTopLeftIcon],
+                        ...(failuresAvailable ? ([["failures", TriangleAlertIcon]] as const) : []),
                         ["rules", ScrollTextIcon],
                       ] as const
                     ).map(([view, Icon]) => (
@@ -1353,6 +1372,18 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
                     unlinking={unlinkHomeSpace.isPending}
                     onChangeSpace={() => setHomeSpaceDialogOpen(true)}
                     onUnlink={() => setRemoveHomeSpaceFor(homeSpaceId)}
+                  />
+                ) : null
+              }
+              failuresView={
+                failuresOpen ? (
+                  <TicketFailures
+                    projectId={projectId}
+                    projectName={projectName}
+                    owner={owner}
+                    viewerId={viewerId}
+                    overlayClearance={overlayClearance}
+                    stages={stages}
                   />
                 ) : null
               }
@@ -1604,6 +1635,7 @@ export function FactoryTicketBoard({
   homeView = null,
   rulesOpen,
   rulesView,
+  failuresView = null,
   projectId,
   projectName,
   kinds,
@@ -1647,6 +1679,8 @@ export function FactoryTicketBoard({
   homeView?: ReactNode;
   rulesOpen: boolean;
   rulesView: ReactNode;
+  /** The Failures view while it's open, so nothing is read for it otherwise. */
+  failuresView?: ReactNode;
   /** Already debounced by the caller; raw input stays outside the board. */
   searchQuery: string;
   selectedTicketId: string | null;
@@ -2058,7 +2092,7 @@ export function FactoryTicketBoard({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticket.id) });
     },
   });
-  const tabOpen = homeOpen || rulesOpen;
+  const tabOpen = homeOpen || rulesOpen || failuresView !== null;
   // Phones show one stage at a time, so there's nowhere to drag a card to.
   const dragEnabled = canEdit && searchTerm === "" && !phone && !tabOpen;
   // A move in flight holds further drags, so its result or refusal is the one shown.
@@ -2215,6 +2249,7 @@ export function FactoryTicketBoard({
       <div hidden={!homeOpen} className={homeOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {homeView}
       </div>
+      {failuresView}
       <div hidden={!rulesOpen} className={rulesOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {rulesView}
       </div>

@@ -81,7 +81,7 @@ export function automationListActionLabel(id: AutomationListActionId, name: stri
 /** What the list page knows, as its tabs, rows and row menus read it. */
 export interface AutomationListState {
   /** The tab the page shows; only Your automations offers row actions. */
-  view: "yours" | "shared" | "templates";
+  view: "yours" | "shared" | "failures" | "templates";
   /** Your loaded automations, or undefined while they load. */
   tasks: readonly ScheduledTask[] | undefined;
   loadFailed: boolean;

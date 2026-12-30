@@ -1835,22 +1835,6 @@ describe("Sidebar session list", () => {
     expect(screen.queryByTestId("canvas-nav")).toBeNull();
   });
 
-  it("highlights Failures after Inbox instead of New session", () => {
-    mockConversations(THREE_TYPE_CONVERSATIONS);
-    renderSidebar(true, "/failures", undefined, {
-      ...FALLBACK_SERVER_INFO,
-      features: { failures_page: true },
-    });
-    const failures = screen.getByTestId("failures-nav");
-    expect(failures).toHaveAttribute("href", "/failures");
-    expect(failures).toHaveAttribute("aria-current", "page");
-    expect(
-      screen.getByTestId("inbox-button").compareDocumentPosition(failures) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(screen.getByTestId("new-chat-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
-  });
-
   it("renders and highlights the Canvas nav row without lighting New session", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
     renderSidebar(true, "/canvas", undefined, {

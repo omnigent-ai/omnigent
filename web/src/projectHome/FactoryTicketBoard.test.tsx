@@ -36,6 +36,7 @@ import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
 import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
 import { stripBasePath } from "@/lib/basePath";
+import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
 import {
   registerRateLimitRecovery,
   resetRateLimitWindowForTests,
@@ -16610,4 +16611,87 @@ it("guards filtered search outcomes and lane refresh timing", async () => {
   expect(screen.getByRole("link", { name: "Refreshed defect" })).toBeInTheDocument();
   expect(screen.queryByRole("link", { name: "Fix the login redirect" })).not.toBeInTheDocument();
   client.clear();
+});
+
+describe("Failures view", () => {
+  const boardTicketsPath = `/v1/projects/${PROJECT_ID}/tickets`;
+  const stopped = () =>
+    ticket({
+      card_status: {
+        observed_at: Math.floor(Date.now() / 1000),
+        agents: [{ session_id: "stopped", state: "error", last_update: 1_800_000_000 }],
+      },
+    });
+  const renderFailuresBoard = (owned: boolean, enabled: boolean) =>
+    renderHome(owned, undefined, {
+      factoryAvailable: true,
+      serverInfo: { features: { factory: true, failures_tabs: enabled } },
+    });
+
+  it.each([
+    ["its flag", false, true],
+    ["the board's other views", true, false],
+  ])("isn't offered without %s", async (_what, enabled, betaAvailable) => {
+    serve({ owned: true, level: LEVEL_MANAGE, betaAvailable });
+    renderFailuresBoard(true, enabled);
+    await screen.findByTestId("factory-ticket-board");
+    expect(screen.queryByRole("link", { name: "Failures" })).toBeNull();
+  });
+
+  it.each([
+    ["the cause their session recorded", true, "Sign-in expired"],
+    // The server finds a project's sessions only for its owner.
+    ["a general reason", false, "The agent on this ticket stopped with an error."],
+  ])(
+    "lists stuck tickets under %s and drafts a review (owner: %s)",
+    async (_what, owned, cause) => {
+      const recorded = serve({
+        owned,
+        level: owned ? LEVEL_MANAGE : LEVEL_READ,
+        betaAvailable: true,
+        override: (_method, path, _body, url) => {
+          if (path === boardTicketsPath && url.searchParams.get("limit") === "100") {
+            const after = Number(url.searchParams.get("after"));
+            return [200, { data: after ? [] : [stopped()], next_cursor: String(after + 1) }];
+          }
+          if (path !== "/v1/sessions") return undefined;
+          const labels = { "omnigent.last_task_error_title": "Sign-in expired" };
+          return [200, { data: [wireListRow("stopped", { status: "failed", labels })] }];
+        },
+      });
+      const reads = () =>
+        recorded
+          .map(({ path }) => new URL(path, "http://localhost"))
+          .filter(({ pathname }) => [boardTicketsPath, "/v1/sessions"].includes(pathname))
+          .filter(({ searchParams }) => searchParams.get("limit") === "100")
+          .map(({ pathname, searchParams }) => [pathname, searchParams.get("project")]);
+      renderFailuresBoard(owned, true);
+      await screen.findByTestId("factory-ticket-board");
+      expect(reads()).toEqual([]);
+
+      fireEvent.click(screen.getByRole("link", { name: "Failures" }));
+      expect(await screen.findByRole("heading", { name: cause })).toBeInTheDocument();
+      expect(screen.getByText("Checked the newest 300 tickets.")).toBeInTheDocument();
+      expect(reads()).toEqual([
+        ...Array(3).fill([boardTicketsPath, null]),
+        ...(owned ? [["/v1/sessions", "Payments"]] : []),
+      ]);
+
+      fireEvent.click(screen.getByRole("link", { name: "Fix the login redirect" }));
+      expect(await screen.findByTestId("factory-ticket-panel")).toBeVisible();
+      expect(screen.getByTestId("location")).toHaveTextContent("tab=failures");
+
+      fireEvent.click(screen.getByRole("button", { name: `Review: ${cause}` }));
+      const { searchParams } = new URL(
+        screen.getByTestId("location").textContent ?? "",
+        "http://localhost",
+      );
+      expect(peekNewSessionHandoff(searchParams.get(NEW_SESSION_HANDOFF_PARAM))?.text).toContain(
+        'Ticket "Fix the login redirect" on the board "Payments"',
+      );
+      expect(
+        recorded.some(({ method, path }) => method === "POST" && path === "/v1/sessions"),
+      ).toBe(false);
+    },
+  );
 });

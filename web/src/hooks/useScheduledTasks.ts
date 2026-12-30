@@ -70,14 +70,16 @@ export function scheduledTaskRunsKey(id: string): readonly unknown[] {
  * that just fired) without hammering the server.
  *
  * Inactive views can set `loadIfMissing` for the guide, which waits for the
- * first successful read but doesn't need subsequent refreshes.
+ * first successful read but doesn't need subsequent refreshes. Without `poll`,
+ * the list is read again only when the user returns after a minute.
  */
-export function useScheduledTasks({ active = true, loadIfMissing = false } = {}) {
+export function useScheduledTasks({ active = true, loadIfMissing = false, poll = true } = {}) {
   return useQuery<ScheduledTask[]>({
     queryKey: SCHEDULED_TASKS_KEY,
     queryFn: listScheduledTasks,
     enabled: (query) => active || (loadIfMissing && query.state.data === undefined),
-    staleTime: 30_000,
+    staleTime: poll ? 30_000 : 60_000,
+    refetchOnWindowFocus: poll ? undefined : true,
     // POLLING CONTRACT — read before reusing this hook.
     // The 60s interval only runs while a component that mounts this hook is
     // mounted; TanStack Query tears the interval down on unmount. Its consumers
@@ -87,7 +89,7 @@ export function useScheduledTasks({ active = true, loadIfMissing = false } = {})
     // page-scoped poll into app-wide 60s background traffic. If you need a
     // persistent scheduled-tasks indicator, add a SEPARATE lightweight query
     // (no short refetchInterval, or a much longer one) — don't reuse this one.
-    refetchInterval: 60_000,
+    refetchInterval: poll ? 60_000 : false,
   });
 }
 

@@ -8,7 +8,6 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { ApprovePage } from "@/pages/ApprovePage";
-import { FailuresPage } from "@/pages/FailuresPage";
 import { InboxPage } from "@/pages/InboxPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { MainSessionPage } from "@/pages/MainSessionPage";
@@ -30,7 +29,6 @@ vi.mock("@/lib/analytics", () => ({
 
 const PAGES: { path: string; route: string; Page: ComponentType; title: string }[] = [
   { path: "/inbox", route: "/inbox", Page: InboxPage, title: "Inbox" },
-  { path: "/failures", route: "/failures", Page: FailuresPage, title: "Failures" },
   { path: "/main", route: "/main", Page: MainSessionPage, title: "Main session" },
   { path: "/tasks", route: "/tasks", Page: TasksPage, title: "Automations" },
   { path: "/workflows", route: "/workflows", Page: WorkflowsPage, title: "Workflows" },
