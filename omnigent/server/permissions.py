@@ -11,10 +11,12 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable, Iterator, Sequence
 from contextvars import ContextVar
+from itertools import batched
 from typing import Protocol
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.server.auth import (
     LEVEL_COMMENT,
@@ -23,6 +25,12 @@ from omnigent.server.auth import (
     effective_admin,
     level_rank,
     level_satisfies,
+)
+from omnigent.server.session_sharing import (
+    FactorySessionPolicy,
+    factory_session_policy_enabled_for,
+    factory_session_policy_scope,
+    project_policy_read_scope,
 )
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
@@ -47,6 +55,28 @@ def session_memory_owner_id(
 ) -> BoundedSessionOwner:
     """Resolve the root owner for memory without an unbounded grant scan."""
     return conversation_store.get_session_owner_bounded(conversation.root_conversation_id)
+
+
+def session_access_roots(
+    conversation_store: ConversationStore,
+    sessions: Sequence[Conversation],
+    loaded: dict[str, Conversation | None],
+) -> dict[str, Conversation | None]:
+    """Each session's governing root; missing roots are read in bounded batches into *loaded*."""
+    from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
+
+    loaded.update((session.id, session) for session in sessions)
+    roots = {
+        session.id: (session.root_conversation_id or session.parent_conversation_id)
+        if session.parent_conversation_id is not None
+        else session.id
+        for session in sessions
+    }
+    missing = list(dict.fromkeys(root_id for root_id in roots.values() if root_id not in loaded))
+    for chunk in batched(missing, MAX_LEVELS_BATCH):
+        found = conversation_store.get_conversations(list(chunk), label_keys=())
+        loaded.update((root_id, found.get(root_id)) for root_id in chunk)
+    return {session_id: loaded.get(root_id) for session_id, root_id in roots.items()}
 
 
 class ProjectSessionAccess(Protocol):
@@ -82,11 +112,17 @@ class ProjectSessionAccessMiddleware:
 
 
 @contextlib.contextmanager
-def project_session_access_scope(access: ProjectSessionAccess) -> Iterator[None]:
-    """Let the checks in this scope add the session access *access*'s projects confer."""
+def project_session_access_scope(access: ProjectSessionAccess | None) -> Iterator[None]:
+    """Let the checks in this scope add the session access *access*'s projects confer.
+
+    An *access* that carries the live Factory gate also turns on the Factory session policy;
+    ``None`` confers nothing.
+    """
     token = _project_session_access.set(access)
     try:
-        yield
+        policy = access if isinstance(access, FactorySessionPolicy) else None
+        with factory_session_policy_scope(policy):
+            yield
     finally:
         _project_session_access.reset(token)
 
@@ -159,6 +195,7 @@ def check_session_access(
     label_keys: tuple[str, ...] | None = None,
     ancestry: dict[str, Conversation | None] | None = None,
     max_ancestors: int | None = None,
+    root_levels: dict[str, tuple[int | None, int | None]] | None = None,
 ) -> bool:
     """Check whether *user_id* may perform an action on a session.
 
@@ -186,19 +223,29 @@ def check_session_access(
         delegation. Grants and admin status are still checked live.
     :param max_ancestors: Optional maximum sessions in a parent walk; cycles and
         incomplete walks deny access. None keeps unrestricted parent delegation.
+    :param root_levels: Gets a live project root's grant and project levels, by id.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
-    allowed = _check_session_access(
-        user_id,
-        conversation_id,
-        required_level,
-        permission_store,
-        conversation_store,
-        conversation,
-        label_keys=label_keys,
-        ancestry=ancestry,
-        max_ancestors=max_ancestors,
+    # Unless the caller's own Factory flag is on, each store call checks out its own
+    # connection, as before.
+    shared = (
+        shared_read_scope()
+        if factory_session_policy_enabled_for(user_id)
+        else contextlib.nullcontext()
     )
+    with shared, project_policy_read_scope():
+        allowed = _check_session_access(
+            user_id,
+            conversation_id,
+            required_level,
+            permission_store,
+            conversation_store,
+            conversation,
+            label_keys=label_keys,
+            ancestry=ancestry,
+            max_ancestors=max_ancestors,
+            root_levels=root_levels,
+        )
     if allowed:
         report_authorized(user_id, conversation_id, required_level)
     return allowed
@@ -215,6 +262,7 @@ def _check_session_access(
     label_keys: tuple[str, ...] | None,
     ancestry: dict[str, Conversation | None] | None,
     max_ancestors: int | None,
+    root_levels: dict[str, tuple[int | None, int | None]] | None = None,
 ) -> bool:
     if conversation is not None and not _same_session_id(conversation.id, conversation_id):
         return False
@@ -247,7 +295,33 @@ def _check_session_access(
         conversation_id = conv.parent_conversation_id
         conversation = None
 
-    if permission_store.check_access(user_id, conv.id, required_level):
+    if root_levels is not None:
+        # The caller shows a live project root's level too, so it keeps the reads that decided.
+        if user_id is not None and factory_session_policy_enabled_for(user_id):
+            access = permission_store.resolve_access(user_id, conv.id)
+            if conv.project_id:
+                access = permission_store.filter_session_access(
+                    user_id, conv.id, access, project_id=conv.project_id
+                )
+            allowed, snapshot = resolved_allows(access, required_level), lambda: access
+        else:
+            # Without the caller's own flag, main's uncached check decides.
+            allowed, snapshot = permission_store.check_access_with_snapshot(
+                user_id, conv.id, required_level, project_id=conv.project_id
+            )
+        via_project = None if allowed else project_level(user_id, conv, None)
+        allowed = allowed or level_satisfies(via_project, required_level)
+        if allowed and conv.project_id and permission_store.factory_projects([conv.project_id]):
+            own = None if via_project else resolved_level(snapshot())
+            root_levels[conv.id] = (own, via_project or project_level(user_id, conv, own))
+        return allowed
+    # A filed root's grants pass the store's Factory filter; stores without it get the old call.
+    if permission_store.check_access(
+        user_id,
+        conv.id,
+        required_level,
+        **({"project_id": conv.project_id} if conv.project_id else {}),
+    ):
         return True
     via_project = project_level(user_id, conv, None)
     return level_satisfies(via_project, required_level)
