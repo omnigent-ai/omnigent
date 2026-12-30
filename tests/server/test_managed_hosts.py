@@ -8516,7 +8516,8 @@ async def test_turning_saving_on_keeps_a_backoff_counted_while_it_was_off(
     db_uri: str,
 ) -> None:
     """Failures counted with saving off keep their backoff once it's turned on, over no
-    label or an older one, unless a later success was saved."""
+    label or an older one, and are saved with the next failure, unless a later success
+    was saved."""
     store = SqlAlchemyConversationStore(db_uri)
     wall = [1_700_000_000.0]
     tracker = ManagedLaunchTracker(wall_clock=lambda: wall[0], streak_store=store)
@@ -8527,15 +8528,26 @@ async def test_turning_saving_on_keeps_a_backoff_counted_while_it_was_off(
     assert _saved_failure_count(store, stale) == 1
     wall[0] += 10.0
     with serving_features(set()):
-        for session_id in (unlabelled, stale, stale, reset):
+        for session_id in (unlabelled, unlabelled, unlabelled, stale, stale, reset):
             _fail_launch(tracker, session_id)
 
-    unlabelled_backoff = await tracker.load_unattended_backoff(unlabelled)
-    assert unlabelled_backoff is not None
-    assert unlabelled_backoff[0].failures == 1
-    stale_backoff = await tracker.load_unattended_backoff(stale)
-    assert stale_backoff is not None
-    assert stale_backoff[0].failures == 3
+    for session_id in (unlabelled, stale):
+        backoff = await tracker.load_unattended_backoff(session_id)
+        assert backoff is not None
+        assert backoff[0].failures == 3
+
+    # The next failure is saved on top of them, here and for every replica.
+    wall[0] += 10.0
+    for session_id in (unlabelled, stale):
+        _fail_launch(tracker, session_id)
+    await poll_until_async(lambda: not tracker._streak_saves)
+    fresh = ManagedLaunchTracker(wall_clock=lambda: wall[0], streak_store=store)
+    for session_id in (unlabelled, stale):
+        assert tracker._failure_streaks[session_id].failures == 4
+        assert _saved_failure_count(store, session_id) == 4
+        backoff = await fresh.load_unattended_backoff(session_id)
+        assert backoff is not None
+        assert backoff[0].failures == 4
 
     # Another replica's launch succeeds after the failure counted here.
     wall[0] += 10.0

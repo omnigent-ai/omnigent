@@ -1084,9 +1084,9 @@ class ManagedLaunchTracker:
         self._streak_saves: dict[str, asyncio.Task[None]] = {}
         # Sessions being deleted: their outcomes aren't saved.
         self._deleting: dict[str, int] = {}
-        # Per session, when its latest failure here was counted with saving off; turning
-        # saving on keeps that streak unless a later success was saved.
-        self._failed_while_unsaved: dict[str, float] = {}
+        # Per session, its failures here counted with saving off since its last success;
+        # turning saving on saves them first unless a later success was saved.
+        self._failed_while_unsaved: dict[str, _UnsavedLaunchOutcomes] = {}
 
     def begin(self, session_id: str) -> None:
         """
@@ -1287,7 +1287,8 @@ class ManagedLaunchTracker:
                     keep_local = outcomes is not None and outcomes.failures > 0
                     failed_while_unsaved = self._failed_while_unsaved.get(session_id)
                     if failed_while_unsaved is not None:
-                        if failed_while_unsaved > max(saved.reset_at, host_seen_at or 0.0):
+                        last_failed_at = failed_while_unsaved.failed_at[-1]
+                        if last_failed_at > max(saved.reset_at, host_seen_at or 0.0):
                             keep_local = True
                         else:
                             del self._failed_while_unsaved[session_id]
@@ -1350,11 +1351,17 @@ class ManagedLaunchTracker:
             # Off: count in memory only, and leave nothing for a running save to write.
             self._forget_unsaved(session_id)
             if error is not None:
-                self._failed_while_unsaved[session_id] = self._wall_clock()
+                off = self._failed_while_unsaved.setdefault(session_id, _UnsavedLaunchOutcomes())
+                off.add_failure(self._wall_clock(), error)
             return
         outcomes = self._unsaved.get(session_id)
         if outcomes is None:
-            outcomes = self._unsaved[session_id] = _UnsavedLaunchOutcomes()
+            # The first save since saving came on also carries the failures counted while
+            # it was off; a success saved after them still drops them in the merge.
+            outcomes = self._failed_while_unsaved.pop(session_id, None)
+            if outcomes is None:
+                outcomes = _UnsavedLaunchOutcomes()
+            self._unsaved[session_id] = outcomes
         if error is None:
             outcomes.add_success(_LaunchSuccess(at_epoch=self._wall_clock()))
         else:
