@@ -233,10 +233,7 @@ class AgentCache:
         self, agent_id: str, bundle_location: str, *, expand_env: bool
     ) -> LoadedAgent:
         """Recheck and rebuild under a shared lock so late failures cannot evict repairs."""
-        lock_path = self._staging_root() / "repair.lock"
-        if lock_path.resolve(strict=False) != lock_path:
-            raise ValueError(f"unsafe cache repair lock: {lock_path}")
-        with FileLock(lock_path, timeout=30):
+        with self._repair_lock():
             workdir = self._cache_path(agent_id)
             try:
                 if _published_location(workdir) != bundle_location:
@@ -295,8 +292,8 @@ class AgentCache:
         replacing the disk directory and updating the in-memory spec.
         Restores the previous directory if publication fails; if rollback
         also fails, retains the backup path in the error's notes.
-        Callers must coordinate replacement with concurrent use of
-        this agent; the disk swap and memory update are not atomic.
+        A concurrent :meth:`load` waits for the disk swap, but callers must
+        coordinate replacement with other use of the working directory.
 
         :param agent_id: Unique agent identifier,
             e.g. ``"ag_abc123"``.
@@ -313,7 +310,7 @@ class AgentCache:
             directory.
         """
         workdir = self._cache_path(agent_id)
-        with self._staging_dir() as staging_dir:
+        with self._staging_dir() as staging_dir, self._repair_lock():
             spec = self._load_spec(
                 bundle_bytes,
                 dest=staging_dir,
@@ -377,6 +374,13 @@ class AgentCache:
         staging_root.mkdir(mode=0o700, exist_ok=True)
         return staging_root
 
+    def _repair_lock(self) -> FileLock:
+        """Return the lock held while an agent's published directory changes."""
+        lock_path = self._staging_root() / "repair.lock"
+        if lock_path.resolve(strict=False) != lock_path:
+            raise ValueError(f"unsafe cache repair lock: {lock_path}")
+        return FileLock(lock_path, timeout=30)
+
     @contextlib.contextmanager
     def _staging_dir(self) -> Iterator[Path]:
         """Stage on the cache filesystem in a reserved, symlink-checked namespace."""
@@ -417,8 +421,10 @@ class AgentCache:
             )
             (staging_dir / _LOCATION_MARKER).write_text(bundle_location, encoding="utf-8")
             workdir = self._cache_path(agent_id)
+            publish_lock = contextlib.nullcontext() if repairing else self._repair_lock()
             try:
-                staging_dir.rename(workdir)
+                with publish_lock:
+                    staging_dir.rename(workdir)
             except OSError as exc:
                 if exc.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
                     raise
