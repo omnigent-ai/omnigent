@@ -245,15 +245,19 @@ jobs:
           PR_INPUT: ${{ inputs.pr }}
           RESOLVED_SHA: ${{ needs.resolve-head.outputs.sha }}
         run: |
-          # Resolve the open PR from a head SHA -- fork-PR events leave the
-          # payload's pull_requests array empty (cross-repo). Use the search
-          # API, not GET /commits/{sha}/pulls: that endpoint does not associate
-          # a fork PR's head commit (it lives in the fork, not this repo), so it
-          # returns nothing for every fork PR and the gate silently skips them.
-          # The search index covers fork-PR head SHAs.
+          # Fork-PR events leave the payload's pull_requests array empty, and
+          # GET /commits/{sha}/pulls misses fork heads. Match the SHA against the
+          # pull refs, which cover forks and have no Search API rate limit.
           resolve_pr_from_sha() {
-            gh api "search/issues?q=repo:$REPO+type:pr+state:open+sha:$1" \
-              --jq '.items[0].number // empty' 2>/dev/null || true
+            local refs number pull
+            refs=$(git ls-remote "https://x-access-token:${GH_TOKEN}@github.com/$REPO.git" 'refs/pull/*/head') || return 1
+            for number in $(awk -F '[\t/]' -v sha="$1" '$1 == sha { print $4 }' <<<"$refs"); do
+              pull=$(gh api "repos/$REPO/pulls/$number") || return 1
+              if [[ $(jq -r '.state' <<<"$pull") == 'open' ]]; then
+                echo "$number"
+                return 0
+              fi
+            done
           }
           if [[ "${{ github.event_name }}" == "pull_request_target" ]]; then
             PR="${{ github.event.pull_request.number }}"
