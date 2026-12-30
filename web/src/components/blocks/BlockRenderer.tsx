@@ -865,6 +865,7 @@ function renderItem(
                   allowCharts
                   mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
                   isStreaming={isTextStreaming}
+                  flushFinalText={item.final && item.streamKey !== undefined}
                   linkPullRequestRefs
                   linkFactoryTicketRefs
                   // Harnesses like Claude Code emit terminal-style bullets (• lines)

@@ -31,14 +31,18 @@ describe("useThrottledValue", () => {
     expect(result.current).toBe("a");
   });
 
-  it("emits the first change immediately", () => {
-    const { result, rerender } = renderThrottle("a");
-    act(() => {
-      rerender({ value: "ab" });
-    });
-    // First token after an idle gap shows at once (snappy first-token paint);
-    // a failure here means the immediate-emit branch regressed to always-defer.
-    expect(result.current).toBe("ab");
+  it("shows the first change on the render that receives it", () => {
+    const seen: string[] = [];
+    const { rerender } = renderHook(
+      ({ value }) => {
+        const shown = useThrottledValue(value, INTERVAL);
+        seen.push(shown);
+      },
+      { initialProps: { value: "a" } },
+    );
+    const before = seen.length;
+    rerender({ value: "ab" });
+    expect(seen[before]).toBe("ab");
   });
 
   it("coalesces rapid changes within the interval into a single trailing update", () => {
@@ -109,6 +113,25 @@ describe("useThrottledValue", () => {
     // The trailing flush must land the final value; without it the bubble would
     // be stuck showing truncated mid-stream text after the agent finishes.
     expect(result.current).toBe("final");
+  });
+
+  it("returns the latest value on the first zero-interval render and cancels the timer", () => {
+    const seen: string[] = [];
+    const { rerender } = renderHook(
+      ({ value, interval }) => {
+        const shown = useThrottledValue(value, interval);
+        seen.push(shown);
+      },
+      { initialProps: { value: "a", interval: INTERVAL } },
+    );
+    rerender({ value: "ab", interval: INTERVAL });
+    const timers = vi.getTimerCount();
+    rerender({ value: "abc", interval: INTERVAL });
+    expect(vi.getTimerCount()).toBe(timers + 1);
+    const before = seen.length;
+    rerender({ value: "final", interval: 0 });
+    expect(seen[before]).toBe("final");
+    expect(vi.getTimerCount()).toBe(timers);
   });
 
   it("clears the pending flush timer on unmount", () => {

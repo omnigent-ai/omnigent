@@ -21,28 +21,28 @@ import { useEffect, useRef, useState } from "react";
  *
  * :param value: The latest value; may change on every render. In practice a
  *     markdown string, e.g. ``"## Heading\n\nbody…"``.
- * :param intervalMs: Minimum gap between emitted updates, e.g. ``100``.
+ * :param intervalMs: Minimum gap between updates; zero shows the current value synchronously.
  * :returns: The throttled value, lagging ``value`` by at most ``intervalMs``.
  */
 export function useThrottledValue<T>(value: T, intervalMs: number): T {
-  const [shown, setShown] = useState<T>(value);
-  // Date.now() of the last emit; 0 means "nothing emitted since mount" so the
-  // first change emits immediately even if the test clock starts at 0.
-  const lastEmitRef = useRef(0);
+  const [{ shown, lastEmit }, setEmission] = useState<{ shown: T; lastEmit: number | null }>({
+    shown: value,
+    lastEmit: null,
+  });
   const timerRef = useRef<number>(0);
   // Latest value, read lazily by the trailing flush so it emits the newest.
   const latestRef = useRef<T>(value);
   latestRef.current = value;
 
   useEffect(() => {
-    if (Object.is(shown, value)) return;
-    const elapsed = Date.now() - lastEmitRef.current;
-    if (lastEmitRef.current === 0 || elapsed >= intervalMs) {
+    if (Object.is(shown, value) && (intervalMs !== 0 || timerRef.current === 0)) return;
+    const now = Date.now();
+    const elapsed = now - (lastEmit ?? now);
+    if (intervalMs === 0 || lastEmit === null || elapsed >= intervalMs) {
       // Past the interval (or first emit): show the new value now.
       window.clearTimeout(timerRef.current);
       timerRef.current = 0;
-      lastEmitRef.current = Date.now();
-      setShown(value);
+      setEmission({ shown: value, lastEmit: now });
       return;
     }
     // Within the interval: schedule one trailing flush; don't reschedule if a
@@ -50,11 +50,10 @@ export function useThrottledValue<T>(value: T, intervalMs: number): T {
     if (timerRef.current === 0) {
       timerRef.current = window.setTimeout(() => {
         timerRef.current = 0;
-        lastEmitRef.current = Date.now();
-        setShown(latestRef.current);
+        setEmission({ shown: latestRef.current, lastEmit: Date.now() });
       }, intervalMs - elapsed);
     }
-  }, [value, intervalMs, shown]);
+  }, [value, intervalMs, shown, lastEmit]);
 
   // Drop any pending flush on unmount; never setState after teardown.
   useEffect(
@@ -64,5 +63,6 @@ export function useThrottledValue<T>(value: T, intervalMs: number): T {
     [],
   );
 
-  return shown;
+  // Let the first regular batch after an opening preview render on arrival.
+  return intervalMs === 0 || lastEmit === null ? value : shown;
 }
