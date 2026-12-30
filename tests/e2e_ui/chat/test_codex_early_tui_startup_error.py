@@ -316,6 +316,8 @@ def probe_refused_codex_session(
         capture_enabled=True,
         runner_pids=runner_pids,
     ) as (base_url, session_id):
+        global _DIAGNOSED_WORK
+        _DIAGNOSED_WORK = work
         [runner_pid] = runner_pids
         limits = resource.prlimit(runner_pid, resource.RLIMIT_NPROC)
 
@@ -434,8 +436,25 @@ def test_codex_tui_at_host_process_limit_reports_host_cause(
     expect(page.locator(_ERROR_PILL).first).to_contain_text("ran out of processes")
 
 
+_DIAGNOSED_WORK = Path()
+
+
+def _print_refusal(base_url: str, session_id: str, attempt: int) -> None:
+    """Print the recorded errors and only the code locations of the runner's failure."""
+    items = _client.get(f"{base_url}/v1/sessions/{session_id}/items?limit=50", timeout=10.0)
+    for item in items.json()["data"]:
+        if item.get("type") == "error":
+            print("DIAG", attempt, item.get("code"), str(item.get("message"))[:300])
+    keep = ("  File ", "turn setup failed", "Errno 11", "start new thread")
+    for line in (_DIAGNOSED_WORK / "runner.log").read_text(errors="replace").splitlines():
+        if any(mark in line for mark in keep) or line.startswith(("RuntimeError", "OSError")):
+            print("DIAG", attempt, "log", line[-170:])
+
+
+@pytest.mark.parametrize("attempt", range(8))
 @pytest.mark.timeout(300)
 def test_codex_startup_the_runner_cannot_check_fails_with_host_cause(
+    attempt: int,
     page: Page,
     probe_refused_codex_session: tuple[str, str, Callable[[], None]],
 ) -> None:
@@ -457,8 +476,10 @@ def test_codex_startup_the_runner_cannot_check_fails_with_host_cause(
         != "running"
     ):
         assert time.monotonic() < deadline, "the turn never started"
-        time.sleep(0.2)
+        time.sleep(0.2 if attempt % 2 else 0.01)
     refuse_runner_processes()
+    expect(page.locator(_ERROR_PILL).first).to_be_visible(timeout=60_000)
+    _print_refusal(base_url, session_id, attempt)
     expect(page.locator(_ERROR_PILL).first).to_contain_text(
         "ran out of processes", timeout=int(_REFUSED_PROBE_OUTCOME_TIMEOUT_S * 1000)
     )
