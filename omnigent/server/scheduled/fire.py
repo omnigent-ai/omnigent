@@ -88,10 +88,10 @@ from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.managed_tasks import START_RETRY_ADVICE, watcher_target
+from omnigent.factory.managed_tasks import start_failed_reason, target_provider, watcher_target
 from omnigent.factory.slack_manager_fire import (
-    MAX_FIRST_START_ATTEMPTS,
     clear_manager_checkpoint_after_send,
+    exhausted_first_start,
     initializing_first_start_retry,
     manager_factory,
     manager_fire_preflight,
@@ -100,6 +100,7 @@ from omnigent.factory.slack_manager_fire import (
     skip_disabled_manager_fire,
 )
 from omnigent.factory.slack_trigger import manager_marker_policy
+from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -246,6 +247,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     STARTUP_SETTLED_BY_LABEL,
+    TIMER_WAKE_FAILURE_LABEL_PREFIX,
     ConversationNotFoundError,
     failed_unbound_startup,
     muted_labels,
@@ -804,7 +806,7 @@ async def _continued_session_activity(deps: FireDeps, task: ScheduledTask) -> An
     return activity.get(session_id)
 
 
-def _session_is_busy(session_id: str, session: Any) -> bool:
+def session_is_busy(session_id: str, session: Any) -> bool:
     """Whether a session shows a turn in progress, or waits on an approval or a question."""
     from omnigent.server.routes._sessions.helpers import _session_status_from_cache
 
@@ -845,7 +847,7 @@ def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bo
 
     async def session_busy(task: ScheduledTask) -> bool:
         session = await _continued_session_activity(deps, task)
-        return session is not None and _session_is_busy(task.session_id or "", session)
+        return session is not None and session_is_busy(task.session_id or "", session)
 
     return session_busy
 
@@ -888,7 +890,7 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int, int], Awai
         latest = runs[0] if runs else None
         # The previous poll may still be on its way in, e.g. while a sandbox starts.
         delivering = latest is not None and latest.status in ("scheduled", "starting")
-        if _session_is_busy(task.session_id or "", session) or delivering:
+        if session_is_busy(task.session_id or "", session) or delivering:
             until = now + recheck_s
         else:
             until = session.updated_at + BUSY_QUIET_SECONDS
@@ -1328,6 +1330,24 @@ async def _run_fire_for_task(
             error_code="session_policies_failed",
         )
         return
+    try:
+        # Attach the cap before binding a session that later runs could continue.
+        if task.max_cost_usd is not None:
+            start_fire_stage("budget_validation", session_id=conv.id)
+            await _attach_cost_budget(deps, task, conv.id)
+    except _BudgetNotSet:
+        _logger.exception(
+            "scheduled fire: could not set task %s's cost budget on session %s",
+            task.id,
+            conv.id,
+        )
+        await _discard_session(deps, conv)
+        await recorder.finish(
+            "failed",
+            error="could not set the automation's cost budget on the session",
+            error_code="cost_budget_failed",
+        )
+        return
     # Recorded only once its owner can use it, so another run that finds it can continue it.
     # Compared as stored: ``effective`` carries this fire's resolved host.
     stored = replace(task, agent_id=effective.agent_id, updated_at=effective.updated_at)
@@ -1358,8 +1378,6 @@ async def _run_fire_for_task(
         return
     await recorder.session_created(conv.id)
 
-    start_fire_stage("budget_validation", session_id=conv.id)
-    await _attach_cost_budget(deps, task, conv.id)
     _announce_session_added(
         effective.user_id if effective.user_id is not None else deps.single_user_owner, conv.id
     )
@@ -1433,7 +1451,9 @@ async def _disable_for_deleted_owner(
     )
 
 
-async def _pause_for_revoked_identity(deps: FireDeps, task: ScheduledTask) -> bool:
+async def _pause_for_revoked_identity(
+    deps: FireDeps, task: ScheduledTask, *, why: str = "owner can no longer be acted for"
+) -> bool:
     """Pause an active task whose owner can no longer be acted for; return whether it paused.
 
     Unlike disabling a deleted owner's task, pausing keeps the task, its run history
@@ -1462,9 +1482,7 @@ async def _pause_for_revoked_identity(deps: FireDeps, task: ScheduledTask) -> bo
             _logger.warning("scheduled fire: could not pause task %s", task.id, exc_info=True)
         return False
     if paused is not None:
-        _logger.warning(
-            "scheduled fire: task %s owner can no longer be acted for; paused task", task.id
-        )
+        _logger.warning("scheduled fire: task %s %s; paused task", task.id, why)
     return paused is not None
 
 
@@ -1589,10 +1607,11 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
         and await initializing_first_start_retry(deps.app_state, task, preflight=True)
         and (conv.host_id is None or await asyncio.to_thread(_first_prompt_failed, deps, conv.id))
     )
-    if retry and await _give_up_first_start(deps, task, marked=True):
+    target = watcher_target(task.prompt) if retry else None
+    if target is not None and (reason := await _give_up_first_start(deps, task, marked=True)):
         # Attempts that ended in recovery or after binding count too; none launches past the cap.
         raise _CannotLaunchScheduledFire(
-            f"The Slack manager's sandbox did not start. {START_RETRY_ADVICE}",
+            start_failed_reason(target_provider(target), reason),
             error_code="first_start_attempts_exhausted",
         )
     if conv is not None and not retry and not await _sandbox_never_started(deps, task, conv):
@@ -3361,7 +3380,7 @@ class _BudgetConflict(Exception):
 
 
 class _BudgetNotSet(Exception):
-    """A continued session's cap could not be set; whatever cap it had stays."""
+    """A session's cap could not be set; a task with a budget must not run uncapped."""
 
 
 async def _attach_cost_budget(
@@ -3380,15 +3399,19 @@ async def _attach_cost_budget(
     updated in place, so a failed write leaves it in force; a budget since
     cleared deletes it.
 
-    For a new session a failure only logs a warning — an uncapped new session
-    is better than a dead run.
+    A configured budget must be attached before the run proceeds. A missing
+    policy store is only tolerated for an uncapped task or clearing a budget.
 
     :raises _BudgetConflict: With ``replace``, when the session already has a
         cap under another id: another automation's, or one set before caps had
         a fixed id. That cap would keep applying, so the run should not go on.
-    :raises _BudgetNotSet: With ``replace``, when the cap could not be set.
+    :raises _BudgetNotSet: When the cap could not be set.
     """
-    if deps.policy_store is None or (task.max_cost_usd is None and not replace):
+    if task.max_cost_usd is None and not replace:
+        return
+    if deps.policy_store is None:
+        if task.max_cost_usd is not None:
+            raise _BudgetNotSet("policy store is unavailable for the configured cost budget")
         return
     from omnigent.runtime.policies.builder import invalidate_session_policy_specs_cache
 
@@ -3433,14 +3456,7 @@ async def _attach_cost_budget(
     except _BudgetConflict:
         raise
     except Exception as exc:
-        if replace:
-            raise _BudgetNotSet from exc
-        _logger.warning(
-            "scheduled fire: failed to attach cost budget for task %s (session %s)",
-            task.id,
-            conversation_id,
-            exc_info=True,
-        )
+        raise _BudgetNotSet from exc
 
 
 async def _grant_owner(deps: FireDeps, task: ScheduledTask, conversation_id: str) -> None:
@@ -4437,25 +4453,20 @@ async def _end_failed_first_start(
 
 async def _give_up_first_start(
     deps: FireDeps, task: ScheduledTask, *, marked: bool | None = None
-) -> bool:
+) -> str | None:
     """Once a marked first start is out of attempts, pause it and keep why.
 
-    *marked* is the caller's own marker read, if it made one. Returns whether it gave up.
+    *marked* is the caller's own marker read, if it made one. Returns why it gave up, if it did.
     """
     if not (marked or await initializing_first_start_retry(deps.app_state, task)):
-        return False
-    failed = await asyncio.to_thread(
-        deps.scheduled_task_store.list_failed_runs,
-        task.id,
-        limit=MAX_FIRST_START_ATTEMPTS + 1,
-    )
-    if len(failed) < MAX_FIRST_START_ATTEMPTS:
-        return False
-    reason = failed[0].error or "the sandbox did not start"
+        return None
+    reason = await asyncio.to_thread(exhausted_first_start, deps.scheduled_task_store, task)
+    if reason is None:
+        return None
     # The last attempt has failed: the watcher waits for Repair instead of retrying.
     await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
     await record_first_start_failure(deps.app_state, task, reason)
-    return True
+    return reason
 
 
 def cleanup_deleted_watcher(deps: FireDeps, task: ScheduledTask) -> None:
@@ -4891,6 +4902,12 @@ def _timer_host_retries_enabled(deps: FireDeps) -> bool:
     return flags is not None and flags.enabled(Feature.TIMER_HOST_RETRIES)
 
 
+def _timer_wake_failure_pause_enabled(deps: FireDeps) -> bool:
+    """Whether a repeating timer whose wakes keep reaching no runner is paused."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.TIMER_WAKE_FAILURE_PAUSE)
+
+
 def _timer_identity_retries_enabled(deps: FireDeps) -> bool:
     """Whether a one-shot timer whose owner couldn't be acted for fires again later."""
     flags = getattr(deps.app_state, "feature_flags", None)
@@ -5131,6 +5148,65 @@ async def _check_timer_wake(deps: FireDeps, task: ScheduledTask, conv: Conversat
     raise TimerWakeRefused(reason)
 
 
+# Failed wakes in a row before a repeating timer is paused, and the least time they span.
+# One failed sandbox launch holds off unattended retries for 15 minutes or more, so a
+# frequent timer would otherwise reach the count on a single real failure.
+_TIMER_WAKE_FAILURE_LIMIT = 5
+_TIMER_WAKE_FAILURE_MIN_SPAN_S = 60 * 60
+
+
+async def _count_failed_timer_wake(
+    deps: FireDeps, task: ScheduledTask, conv: Conversation, now: float
+) -> str | None:
+    """Count a wake that reached no runner; return why to pause the timer, or ``None``.
+
+    The count is a label on the timer's session, since a timer keeps only its newest run.
+    If it can't be read or saved, the firing just fails as before.
+    """
+    key = TIMER_WAKE_FAILURE_LABEL_PREFIX + task.id
+    count, first_at = 0, int(now)
+    try:
+        # A deployment's gate may read a remote flag service, so it's read off the loop.
+        if not await asyncio.to_thread(_timer_wake_failure_pause_enabled, deps):
+            return None
+        with contextlib.suppress(ValueError):
+            count, first_at = map(int, conv.labels.get(key, "").split(":"))
+        count += 1
+        if count < _TIMER_WAKE_FAILURE_LIMIT or now - first_at < _TIMER_WAKE_FAILURE_MIN_SPAN_S:
+            await asyncio.to_thread(
+                deps.conversation_store.set_labels,
+                conv.id,
+                {key: f"{count}:{first_at}"},
+                require_conversation=True,
+            )
+            return None
+        # Cleared before the pause, so a timer made active again starts a new count.
+        await asyncio.to_thread(deps.conversation_store.delete_label, conv.id, key)
+    except Exception:
+        _logger.warning(
+            "scheduled fire: could not count a failed wake of timer %s", task.id, exc_info=True
+        )
+        return None
+    backoff = deps.managed_launches.unattended_backoff(conv.id) if deps.managed_launches else None
+    cause = f" Last error: {backoff[0].error.rstrip('.')}." if backoff else ""
+    return (
+        f"Paused: {count} wakes in a row reached no runner.{cause} "
+        "Once the session can run again, cancel this timer and set a new one."
+    )
+
+
+async def _pause_unreachable_timer(
+    deps: FireDeps, task: ScheduledTask, recorder: _ClaimedRunRecorder, session_id: str, why: str
+) -> bool:
+    """Pause the timer and record *why* on its run; return whether it paused."""
+    if not await _pause_for_revoked_identity(deps, task, why="kept reaching no runner"):
+        return False
+    await recorder.finish(
+        "failed", conversation_id=session_id, error=why, error_code="timer_wake_paused"
+    )
+    return True
+
+
 async def _fire_timer(
     deps: FireDeps,
     task: ScheduledTask,
@@ -5151,7 +5227,8 @@ async def _fire_timer(
     unless it may have reached the runner. The session's input policies check the wake as
     they would a message. A cancel stops later firings; one already on its way may still
     arrive. A wake that finds its host's tunnel on another replica's route, before its
-    prompt is sent, gets the firing back the same way.
+    prompt is sent, gets the firing back the same way. With ``timer_wake_failure_pause``
+    on, a repeating timer whose wakes keep reaching no runner is paused.
     """
     session_id = task.session_id
     assert session_id is not None  # a timer always names its session
@@ -5251,6 +5328,14 @@ async def _fire_timer(
         ):
             return
         _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
+        # A one-time timer has no later firing to stop.
+        if not is_one_time_rule(task.rrule) and _is_unreachable_session(exc):
+            why = await _count_failed_timer_wake(deps, task, conv, now())
+            # Joined, so a cancelled firing can't pause the timer without recording why.
+            if why is not None and await await_joined(
+                _pause_unreachable_timer(deps, task, recorder, conv.id, why)
+            ):
+                return
         await recorder.finish(
             "failed",
             conversation_id=conv.id,
@@ -5258,6 +5343,15 @@ async def _fire_timer(
             error_code="launch_failed",
         )
         return
+    failures_key = TIMER_WAKE_FAILURE_LABEL_PREFIX + task.id
+    # Cleared with the feature off too, so turning it on never resumes an old count.
+    if failures_key in conv.labels:
+        try:
+            await asyncio.to_thread(deps.conversation_store.delete_label, conv.id, failures_key)
+        except Exception:
+            _logger.warning(
+                "scheduled fire: could not clear timer %s's failed wakes", task.id, exc_info=True
+            )
     await recorder.finish("succeeded", conversation_id=conv.id)
 
 

@@ -142,7 +142,15 @@ from omnigent.server.background_session_titles import (
     install_coordinator as install_background_title_coordinator,
 )
 from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
-from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
+from omnigent.server.disconnect_evidence import (
+    DisconnectEvidence,
+    drop_attributes,
+    drop_fields,
+    note_runner_continued_elsewhere,
+    recent_runner_drop,
+    record_runner_connection,
+    remember_runner_drop,
+)
 from omnigent.server.feature_flags import (
     DeploymentGate,
     Feature,
@@ -217,7 +225,7 @@ from omnigent.server.routes.sessions import (
     set_server_host_registry,
     set_server_runner_router,
 )
-from omnigent.server.routes.sharing import create_sharing_router
+from omnigent.server.routes.sharing import create_sharing_router, sharing_settings_editable
 from omnigent.server.routes.space_permissions import stores_space_grants
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.server.routes.usage import create_usage_router
@@ -386,6 +394,9 @@ class ServerInfoResponse(BaseModel):
     # Whether this server mounts its built-in user directory (``GET /auth/users``
     # and the routes beside it), which the web app's Members page reads.
     user_directory_available: bool
+    # Whether an admin can change any setting on the web app's Sharing page:
+    # false when the deployment sets every one of them itself.
+    sharing_settings_editable: bool
     ticket_activity_push: bool = False
     factory_project_updates: bool = False
     # Whether the per-project updates socket pushes ``settings_changed`` for ``changes``.
@@ -1322,11 +1333,12 @@ class _HttpMetricsMiddleware:
         # session-scoped request inherit the session id (ambient, from the route
         # ``{session_id}`` param — set to None for non-session routes so no stale
         # value leaks and no non-session route is mis-attributed).
-        operation, audit_route, audit_session_id = _resolve_audit_route(request)
+        operation, audit_route, audit_session_id, audit_project_id = _resolve_audit_route(request)
         set_current_session_id(audit_session_id)
         reset_request_audit_attrs()
         client_audit = request_client_audit_attributes(request.headers)
         add_audit_attrs(**client_audit)
+        add_audit_attrs(project_id=audit_project_id)
         if operation == "create_session":
             _logger.info(
                 "Session creation requested",
@@ -1627,8 +1639,8 @@ def _bump_route_views_epoch(app: FastAPI) -> None:
     app.state._route_views_epoch = getattr(app.state, "_route_views_epoch", 0) + 1
 
 
-def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
-    """Resolve ``(operation, route_template, session_id)`` before routing.
+def _resolve_audit_route(request: Request) -> tuple[str, str, str | None, str | None]:
+    """Resolve ``(operation, route_template, session_id, project_id)`` before routing.
 
     ``request.scope["route"]`` is only populated *after* routing (inside
     ``call_next``), so to name the pre-call ``start`` audit event and bind the
@@ -1636,8 +1648,9 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     operation is the matched route's name (its handler function name, e.g.
     ``create_session``); the session id comes from the matched route's
     ``{session_id}`` path param — never the loose path regex — so a non-session
-    route (or ``/v1/sessions`` list) resolves to a null session id. Returns
-    ``("unmatched", "<unmatched>", None)`` when nothing matches.
+    route (or ``/v1/sessions`` list) resolves to a null session id. The project
+    id likewise comes from the matched route's ``{project_id}`` path param.
+    Returns ``("unmatched", "<unmatched>", None, None)`` when nothing matches.
     """
     route_path = get_route_path(request.scope)
     standard_route_types = (Route, APIRoute)
@@ -1658,9 +1671,9 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
         if match is Match.FULL:
             name = getattr(route, "name", None) or "unmatched"
             template = getattr(route, "path", _UNMATCHED_ROUTE_TEMPLATE)
-            session_id = child_scope.get("path_params", {}).get("session_id")
-            return name, template, session_id
-    return "unmatched", _UNMATCHED_ROUTE_TEMPLATE, None
+            path_params = child_scope.get("path_params", {})
+            return name, template, path_params.get("session_id"), path_params.get("project_id")
+    return "unmatched", _UNMATCHED_ROUTE_TEMPLATE, None, None
 
 
 def _emit_audit_event(
@@ -3735,6 +3748,9 @@ def create_app(
                     batch_size=dispatch_config.batch_size,
                     max_startups=dispatch_config.max_startups,
                     recovery_seconds=dispatch_config.recovery_seconds,
+                    failure_backoff=lambda: app_inst.state.feature_flags.enabled(
+                        Feature.AUTOMATION_FAILURE_BACKOFF
+                    ),
                 )
                 # Events recorded, or a continued session gone idle, start a poll at once.
                 session_triggers.install_scheduler_wake(
@@ -4339,6 +4355,8 @@ def create_app(
     app.state.space_sharing_available = lambda: (
         app.state.spaces_available() and app.state.feature_flags.enabled(Feature.SPACE_SHARING)
     )
+    # Optional async ``space_sharing_available`` for /v1/info, for a gate that blocks to read.
+    app.state.space_sharing_info = None
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
@@ -5602,6 +5620,13 @@ def create_app(
         if accounts_enabled and account_store is not None:
             users = await asyncio.to_thread(account_store.list_users)
             needs_setup = not any(u.has_password for u in users)
+        # A deployment whose gate reads over the network supplies an async reader for it.
+        space_sharing_info = app.state.space_sharing_info
+        space_sharing_available = (
+            await space_sharing_info()
+            if space_sharing_info is not None
+            else app.state.space_sharing_available()
+        )
         # databricks_features gates the Databricks-only UI hints (the
         # "Databricks Lakebox" connect tab). True only when the lakebox launcher
         # module is present; otherwise the SPA shows the provider-agnostic hints.
@@ -5745,6 +5770,7 @@ def create_app(
                 and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
                 "user_directory_available": app.state.user_directory_available,
+                "sharing_settings_editable": sharing_settings_editable(app.state),
                 "ticket_activity_push": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
@@ -5814,14 +5840,13 @@ def create_app(
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
                 "spaces": app.state.spaces_available(),
-                "space_sharing": app.state.space_sharing_available()
-                and stores_space_grants(permission_store),
+                "space_sharing": space_sharing_available and stores_space_grants(permission_store),
                 "space_copy": app.state.spaces_available(),
                 # Templates are the owner's without sharing, so they need only spaces.
                 "space_templates": app.state.spaces_available(),
                 # Template pages and their use (/v1/spaces/templates/{id}, .../use). Off with
                 # space sharing, so clients offer no template links.
-                "space_template_links": app.state.space_sharing_available(),
+                "space_template_links": space_sharing_available,
                 "space_template_sample_data": app.state.spaces_available(),
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
@@ -6618,6 +6643,7 @@ def create_app(
         if _runner_live_on_another_replica_from_conversations(
             affected, runner_id, reference_stamp
         ):
+            note_runner_continued_elsewhere(runner_id)
             for conv in affected:
                 _relinquish_session_live_state(conv.id)
             _logger.info(
@@ -6646,6 +6672,7 @@ def create_app(
             if _runner_live_on_another_replica_from_conversations(
                 affected, runner_id, reference_stamp
             ):
+                note_runner_continued_elsewhere(runner_id)
                 for conv in affected:
                     _relinquish_session_live_state(conv.id)
                 return
@@ -6664,6 +6691,7 @@ def create_app(
                     and conv.live_status in ("idle", "failed")
                 ):
                     # Another replica settled this turn while this replica kept its old cache.
+                    note_runner_continued_elsewhere(runner_id)
                     _relinquish_session_live_state(conv.id)
                     _clear_departed_runner_background_work(conv, int(time.time()))
                     continue
@@ -7030,6 +7058,14 @@ def create_app(
         from omnigent.server.routes.sessions import _note_runner_idle_shutdown
 
         idle_shutdown = connection.peer_close_reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+        evidence = DisconnectEvidence.from_session(connection)
+        # The runner is alive and re-tunnels elsewhere on our shutdown or a handoff.
+        handed_off = (
+            shutdown_state.server_shutting_down()
+            or shutdown_state.runner_handoff_reason(runner_id) is not None
+        )
+        # A relay or reconnect that fails the turn later reads this drop back.
+        remember_runner_drop(runner_id, evidence, handed_off=handed_off)
         _logger.info(
             "Runner disconnected",
             extra=debug_event(
@@ -7051,10 +7087,7 @@ def create_app(
         # Graceful disconnect: clear the persisted liveness stamp so other replicas
         # flip offline at once. Not on our own shutdown or a handoff: the runner is
         # alive and re-tunnels elsewhere, which must not settle its turns to idle.
-        if (
-            shutdown_state.server_shutting_down()
-            or shutdown_state.runner_handoff_reason(runner_id) is not None
-        ):
+        if handed_off:
             session_live_state.touch_runner_liveness([runner_id])
         else:
             session_live_state.clear_runner_liveness(runner_id)
@@ -7067,7 +7100,7 @@ def create_app(
                 runner_id,
                 reference_stamp,
                 idle_shutdown=idle_shutdown,
-                evidence=DisconnectEvidence.from_session(connection),
+                evidence=evidence,
             ),
             name=f"runner-disconnect-grace-{runner_id}",
         )
@@ -7169,6 +7202,7 @@ def create_app(
         )
         from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
         from omnigent.server.routes._sessions.orchestration import (
+            RUNNER_DISCONNECT_GRACE_S,
             _host_recovery_owns_turn,
             _publish_turn_lost_with_runner,
             _record_turn_lost_with_runner,
@@ -7184,6 +7218,21 @@ def create_app(
             return
         # Status edges applied after this point come from work on this connection.
         connect_intake = _next_status_intake()
+        # A turn this reconnect finds lost was ended by the previous connection's drop,
+        # however long a host hold kept it; fall back to the grace when that is unknown.
+        # Skip a drop the runner continued on another replica after; the turn may have run there.
+        previous_connected_at = record_runner_connection(runner_id, connection.connected_at)
+        lost_turn_drop = drop_fields(
+            recent_runner_drop(
+                runner_id,
+                since=(
+                    connection.connected_at - RUNNER_DISCONNECT_GRACE_S
+                    if previous_connected_at is None
+                    else previous_connected_at
+                ),
+                include_handoffs=False,
+            )
+        )
         _logger.info(
             "Runner connected",
             extra=debug_event("runner_connected", runner_id=runner_id),
@@ -7478,7 +7527,11 @@ def create_app(
                                 )
                         # No await from here to the publish.
                         failure = (
-                            _publish_turn_lost_with_runner(conv.id, status_intake=connect_intake)
+                            _publish_turn_lost_with_runner(
+                                conv.id,
+                                status_intake=connect_intake,
+                                disconnect_evidence=lost_turn_drop,
+                            )
                             if owner is not None
                             and owner.runner_id == runner_id
                             and owner.host_id == conv.host_id

@@ -158,6 +158,10 @@ _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
 _INJECTION_LOCKS_GUARD = threading.Lock()
 _INJECTION_LOCKS: dict[str, threading.Lock] = {}
 _INJECTION_LOCK_POLL_INTERVAL_S = 0.1
+# Each write of a bridge's permission-hook file starts a new generation, so a refresh
+# that began earlier cannot replace a newer launch's or refresh's credentials.
+_PERMISSION_HOOK_PUBLISH_LOCK = threading.Lock()
+_PERMISSION_HOOK_GENERATIONS: dict[str, int] = {}
 _InjectionFunction = TypeVar("_InjectionFunction", bound=Callable[..., Any])
 
 BRIDGE_DIR_ENV_VAR = "HARNESS_CLAUDE_NATIVE_BRIDGE_DIR"
@@ -166,8 +170,12 @@ BRIDGE_ID_LABEL_KEY = bridge_labels.CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY
 RESUME_COPY_MARKER_SUFFIX = ".omnigent-resume-copy"
 
 
+def _bridge_key(bridge_dir: Path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+
+
 def _bridge_injection_lock(bridge_dir: Path) -> threading.Lock:
-    key = os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+    key = _bridge_key(bridge_dir)
     with _INJECTION_LOCKS_GUARD:
         return _INJECTION_LOCKS.setdefault(key, threading.Lock())
 
@@ -460,8 +468,11 @@ _COMPOSER_CLEAR_MAX_ROUNDS = 3
 # Footer rows Claude Code draws under the input box (mode hints, status line).
 _SCROLLED_DRAFT_MAX_FOOTER_ROWS = 4
 # Label Claude Code 2.1.332 puts on the opening rule of a height-capped input box
-# whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───".
-_SCROLLED_BOX_LABEL_RE = re.compile(r"↑ \d+ more")
+# whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───", with a titled
+# session's title kept on the same rule: "─── ↑ 6 more ──── my session ─".
+_SCROLLED_BOX_LABEL_RE = re.compile(
+    rf"↑ \d+ more(?: [{_TITLED_RULE_EDGE_GLYPHS}]+ [^{_BOX_RULE_GLYPHS}]*[^\s{_BOX_RULE_GLYPHS}])?"
+)
 # How long to wait for the pasted draft to visibly land in Claude's
 # input box before sending the submit Enter. Claude Code coalesces
 # rapid stdin bursts into a paste, so an Enter sent while the TUI is
@@ -2662,24 +2673,54 @@ def read_permission_hook_config(bridge_dir: Path) -> _JsonObject:
     return payload if isinstance(payload, dict) else {}
 
 
+def permission_hook_generation(bridge_dir: Path) -> int:
+    """Current write generation of a bridge's permission-hook file.
+
+    Lock-free so the event loop never waits behind a write stuck on a hung filesystem.
+
+    :param bridge_dir: Native Claude bridge directory.
+    :returns: A counter that increases on every write of the hook file.
+    """
+    return _PERMISSION_HOOK_GENERATIONS.get(_bridge_key(bridge_dir), 0)
+
+
+def _publish_permission_hook_config(
+    bridge_dir: Path, payload: _JsonObject, *, expected_generation: int | None = None
+) -> bool:
+    """Write the hook file unless a newer write happened since *expected_generation*."""
+    key = _bridge_key(bridge_dir)
+    with _PERMISSION_HOOK_PUBLISH_LOCK:
+        generation = _PERMISSION_HOOK_GENERATIONS.get(key, 0)
+        if expected_generation is not None and generation != expected_generation:
+            return False
+        _write_json_file(bridge_dir / _PERMISSION_HOOK_FILE, payload)
+        _PERMISSION_HOOK_GENERATIONS[key] = generation + 1
+    return True
+
+
 def update_permission_hook_auth_headers(
     bridge_dir: Path,
     headers: dict[str, str],
+    *,
+    expected_generation: int | None = None,
 ) -> bool:
     """Atomically replace the permission hook's server auth headers.
 
     :param bridge_dir: Native Claude bridge directory.
     :param headers: Fresh server request headers.
+    :param expected_generation: :func:`permission_hook_generation` read when the
+        refresh began; a newer write since then wins and this update is dropped.
+        ``None`` always writes.
     :returns: ``True`` when the hook config existed and was updated.
     """
-    path = bridge_dir / _PERMISSION_HOOK_FILE
-    payload = _read_json_file(path)
+    payload = _read_json_file(bridge_dir / _PERMISSION_HOOK_FILE)
     if not payload:
         return False
     payload["ap_auth_headers"] = dict(headers)
     payload["updated_at"] = time.time()
-    _write_json_file(path, payload)
-    return True
+    return _publish_permission_hook_config(
+        bridge_dir, payload, expected_generation=expected_generation
+    )
 
 
 def build_mcp_config(bridge_dir: Path, *, python_executable: str | None = None) -> _JsonObject:
@@ -3131,8 +3172,8 @@ def build_hook_settings(
     if turn_routing:
         hooks["UserPromptSubmit"].append({"hooks": [_claude_route_turn_hook(bridge_dir, python)]})
     if ap_server_url:
-        _write_json_file(
-            bridge_dir / _PERMISSION_HOOK_FILE,
+        _publish_permission_hook_config(
+            bridge_dir,
             {
                 "ap_server_url": ap_server_url,
                 "ap_auth_headers": ap_auth_headers or {},
@@ -11142,9 +11183,13 @@ def _box_rule_start(line: str) -> int | None:
         if start != 1 or trail > _OVERFLOWED_LABEL_MAX_TRAIL:
             return None
         label, start = f" {label}", 0
+    # A scrolled box's count and the session title share one rule, split by a run of glyphs.
+    padded = label.startswith(" ") and label.endswith(" ")
+    if lead >= 1 and padded and _SCROLLED_BOX_LABEL_RE.fullmatch(label.strip()):
+        return start
     if any(ch in _BOX_RULE_CHARS for ch in label):
         return None
-    if label.startswith(" ") and label.endswith(" ") and label.strip():
+    if padded and label.strip():
         return start
     return None
 
