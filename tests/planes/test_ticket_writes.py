@@ -81,9 +81,6 @@ async def test_ticket_write_contract(
         ticket_numbers_ready=lambda: numbers_ready,
     )
     factory = board.factory
-    factory.ticket_url = lambda ticket: (
-        f"https://app.example.com/projects/{ticket.project_id}/T-{ticket.number}"
-    )
     app = FastAPI()
     app.state.factory = factory
     app.state.factory_forwarded_caps_enabled = lambda: True
@@ -106,15 +103,7 @@ async def test_ticket_write_contract(
             agent_identity_id=LEAD_IDENTITY_UUID,
         )
         scope = {"workspace_id": current_workspace_id(), "project_id": own.id, "actor": actor}
-        receipt_keys = {
-            "id",
-            "number",
-            "title",
-            "stage_id",
-            "labels",
-            "last_position",
-            "ticket_url",
-        }
+        receipt_keys = {"id", "number", "title", "stage_id", "labels", "last_position"}
 
         if turn_user is None and numbers_ready:
             for arguments, wire, sample in (
@@ -194,12 +183,6 @@ async def test_ticket_write_contract(
         assert set(updated.model_dump()) == {*receipt_keys, "ask"} and updated.ask is None
         assert updated.id == created.id and updated.title == "Investigated"
         assert updated.last_position == 1
-        expected_url = (
-            f"https://app.example.com/projects/{own.id}/T-{created.number}"
-            if numbers_ready
-            else None
-        )
-        assert created.ticket_url == updated.ticket_url == expected_url
         persisted = factory.tickets.get_ticket(own.id, created.id)
         assert persisted is not None and persisted.title == "Investigated"
         assert persisted.priority == 2

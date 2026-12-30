@@ -492,7 +492,6 @@ class TicketReceipt(BaseModel):
     stage_id: str
     labels: list[dict[str, JsonValue]]
     last_position: int
-    ticket_url: str | None = None
 
 
 class TicketAskReceipt(BaseModel):

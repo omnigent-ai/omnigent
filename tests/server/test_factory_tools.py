@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
@@ -735,22 +736,15 @@ async def test_ticket_events_pages_since_position(
     ],
     ids=["create", "update", "update-ask", "comment"],
 )
-@pytest.mark.parametrize("url_context", [False, True])
 async def test_write_tools_return_a_receipt_without_the_ticket_body(
     client_for: Any,  # noqa: F811
     db_uri: str,
     tool: str,
     arguments: dict[str, Any],
-    url_context: bool,
 ) -> None:
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
-    factory = client._transport.app.state.factory
-    if url_context:
-        factory.ticket_url = lambda ticket: (
-            f"https://app.example.com/projects/{ticket.project_id}/T-{ticket.number}"
-        )
     agent = _agent_in(db_uri, project_id)
     body = "Receipt body marker. " * 80
     failed, ticket = await _call(client, agent, "ticket_create", title="Receipt", description=body)
@@ -771,12 +765,18 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
         assert {"id", "position"} <= result["comment"].keys(), result
     failed, full = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
     assert not failed and full["description"] == body, full
-    expected_url = (
-        f"https://app.example.com/projects/{project_id}/T-{receipt['number']}"
-        if url_context
-        else None
+    assert "ticket_url" not in receipt and "ticket_url" not in full
+    failed, link = await _call(client, agent, "ticket_get_url", ticket_id=receipt["id"])
+    assert not failed and link == {
+        "ticket_url": None,
+        "workspace_id": 0,
+        "project_id": project_id,
+        "number": receipt["number"],
+    }
+    failed, injected = await _call(
+        client, agent, "ticket_get_url", ticket_id=receipt["id"], workspace_id=123
     )
-    assert receipt["ticket_url"] == full["ticket_url"] == expected_url
+    assert failed, injected
     # Update receipts expose routing from the write without returning the question text.
     if tool == "ticket_update":
         if "add_labels" in arguments:
@@ -784,6 +784,53 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
             assert receipt["ask"] == {key: full["ask"][key] for key in ("reason", "responders")}
         else:
             assert receipt["ask"] is None
+
+
+@pytest.mark.parametrize("workspace", [0, 123])
+async def test_runner_completes_authorized_factory_ticket_link(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    workspace: int,
+) -> None:
+    """The real MCP boundary supplies workspace coordinates; the runner builds the link."""
+    with workspace_scope(workspace):
+        client = client_for("factory")
+        _with_tools(client, db_uri)
+        project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+        agent = _agent_in(db_uri, project_id)
+        failed, ticket = await _call(client, agent, "ticket_create", title="Linked ticket")
+        assert not failed, ticket
+        session_id, token = _session_of(agent)
+        spec = AgentSpec(
+            spec_version=1,
+            name="links",
+            mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(
+                app=client._transport.app, root_path="/api/2.0/omnigent"
+            ),
+            base_url="https://accounts.cloud.databricks.com/api/2.0/omnigent",
+            headers={**HEADERS, RUNNER_TUNNEL_TOKEN_HEADER: token},
+        ) as runner:
+            for _ in range(2):
+                result = json.loads(
+                    await ProxyMcpManager(session_id, runner).call_tool(
+                        spec, f"{FACTORY_MCP_SERVICE}__ticket_get_url", {"ticket_id": ticket["id"]}
+                    )
+                )
+                expected = (
+                    f"https://accounts.cloud.databricks.com/omnigent/projects/{project_id}/T-{ticket['number']}?o={workspace}"
+                    if workspace
+                    else None
+                )
+                assert result == {"ticket_url": expected}
+            # A cached browser base cannot replace authentication on the next invocation.
+            runner.headers[RUNNER_TUNNEL_TOKEN_HEADER] = "invalid"
+            with pytest.raises(RuntimeError):
+                await ProxyMcpManager(session_id, runner).call_tool(
+                    spec, f"{FACTORY_MCP_SERVICE}__ticket_get_url", {"ticket_id": ticket["id"]}
+                )
 
 
 @pytest.mark.parametrize(
@@ -901,6 +948,7 @@ async def test_tools_use_session_authority_independently_of_the_askers_grant(
         "ticket_search": {"query": "Plan"},
         "ticket_summary": {},
         "ticket_get": {"ticket_id": ticket["id"]},
+        "ticket_get_url": {"ticket_id": ticket["id"]},
         "ticket_events": {"ticket_id": ticket["id"]},
         "ticket_sessions": {"ticket_id": ticket["id"]},
         "ticket_related": {"ticket_id": ticket["id"], "limit": 1},

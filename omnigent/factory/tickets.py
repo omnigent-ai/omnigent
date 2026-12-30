@@ -688,22 +688,7 @@ def _session_view(link: TicketSession) -> dict[str, Any]:
 
 
 def _shown(factory: FactoryRuntime, project: Project, ticket: Ticket) -> dict[str, Any]:
-    return {
-        **ticket_view(ticket, _roles_for(factory, project, [ticket.labels])),
-        "ticket_url": _ticket_url(factory, ticket),
-    }
-
-
-def _ticket_url(factory: FactoryRuntime, ticket: Ticket) -> str | None:
-    """Resolve a browser link only through the deployment's trusted UI context."""
-    if ticket.number is None or factory.ticket_url is None:
-        return None
-    try:
-        return factory.ticket_url(ticket)
-    except Exception:
-        # A missing link must not turn a published write into a retryable failure.
-        logger.warning("Could not resolve a Factory ticket link", exc_info=True)
-        return None
+    return ticket_view(ticket, _roles_for(factory, project, [ticket.labels]))
 
 
 def _with_ask(
@@ -1819,6 +1804,20 @@ def final_result(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str)
     return {**response, "state": "absent"}
 
 
+def get_ticket_url(
+    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str
+) -> dict[str, Any]:
+    """Return authorized coordinates; only the connected client can supply a browser base."""
+    require_level(caller, LEVEL_READ)
+    ticket = _found(factory, caller, ticket_id)
+    return {
+        "ticket_url": None,
+        "workspace_id": current_workspace_id(),
+        "project_id": caller.project.id,
+        "number": ticket.number,
+    }
+
+
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
     """A ticket, with its open ask and when it finished (see :func:`completed_at`)."""
     require_level(caller, LEVEL_READ)
@@ -1845,7 +1844,6 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
     )
     return {
         **ticket_view(ticket, _view_roles(caller.project, names, [ticket.labels])),
-        "ticket_url": _ticket_url(factory, ticket),
         "ask": ask.view(owner=caller.project.user_id) if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
