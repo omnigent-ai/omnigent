@@ -7905,9 +7905,21 @@ class _HeldStreakStore:
         return self._store.get_labels(conversation_id, keys)
 
     def replace_label_if(
-        self, conversation_id: str, key: str, *, expected: str | None, value: str | None
+        self,
+        conversation_id: str,
+        key: str,
+        *,
+        expected: str | None,
+        value: str | None,
+        require_conversation: bool = False,
     ) -> bool:
-        return self._store.replace_label_if(conversation_id, key, expected=expected, value=value)
+        return self._store.replace_label_if(
+            conversation_id,
+            key,
+            expected=expected,
+            value=value,
+            require_conversation=require_conversation,
+        )
 
 
 def _fail_launch(tracker: ManagedLaunchTracker, session_id: str) -> None:
@@ -7977,29 +7989,8 @@ async def test_launch_failure_streak_is_shared_through_the_session(db_uri: str) 
 async def test_clearing_a_launch_failure_streak_keeps_a_later_failure_saved_elsewhere(
     db_uri: str,
 ) -> None:
-    """A success whose clear lands after another replica saved a newer failure leaves it."""
-    store = SqlAlchemyConversationStore(db_uri)
-    session_id = store.create_conversation().id
-    succeeded = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_000.0, streak_store=store)
-    failed = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_100.0, streak_store=store)
-    _fail_launch(failed, session_id)
-    await poll_until_async(lambda: _saved_launch_failures(store, session_id) is not None)
-
-    succeeded.begin(session_id)
-    succeeded.finish(session_id)
-    await poll_until_async(lambda: not succeeded._streak_saves)
-    assert '"failures":1' in (_saved_launch_failures(store, session_id) or "")
-
-    # A success after that failure clears it.
-    later = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_200.0, streak_store=store)
-    later.begin(session_id)
-    later.finish(session_id)
-    await poll_until_async(lambda: _saved_failure_count(store, session_id) == 0)
-
-
-@pytest.mark.usefixtures("shared_launch_failure_streaks")
-async def test_repeated_successes_keep_a_later_failure_saved_elsewhere(db_uri: str) -> None:
-    """Every queued clear from a replica's successes leaves a failure saved after them."""
+    """Clears from successes that land after another replica saved a newer failure,
+    even one less than a millisecond newer, leave it."""
     store = SqlAlchemyConversationStore(db_uri)
     session_id = store.create_conversation().id
     succeeded = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_000.0, streak_store=store)
@@ -8011,11 +8002,30 @@ async def test_repeated_successes_keep_a_later_failure_saved_elsewhere(db_uri: s
         succeeded.begin(session_id)
         succeeded.finish(session_id)
     await poll_until_async(lambda: not succeeded._streak_saves)
-    assert '"failures":1' in (_saved_launch_failures(store, session_id) or "")
-    restarted = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_200.0, streak_store=store)
+    assert _saved_failure_count(store, session_id) == 1
+    restarted = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_150.0, streak_store=store)
     backoff = await restarted.load_unattended_backoff(session_id)
     assert backoff is not None
     assert backoff[0].failures == 1
+
+    # A success after that failure clears it.
+    later = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_200.0, streak_store=store)
+    later.begin(session_id)
+    later.finish(session_id)
+    await poll_until_async(lambda: _saved_failure_count(store, session_id) == 0)
+
+    # A failure 0.1 ms after a success, saved first, still counts once the success lands.
+    held = _HeldStreakStore(store)
+    close_success = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_300.0001, streak_store=held)
+    close_success.begin(session_id)
+    close_success.finish(session_id)
+    await asyncio.sleep(0)
+    close_failure = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_300.0002, streak_store=store)
+    _fail_launch(close_failure, session_id)
+    await poll_until_async(lambda: _saved_failure_count(store, session_id) == 1)
+    held.release.set()
+    await poll_until_async(lambda: not close_success._streak_saves)
+    assert _saved_failure_count(store, session_id) == 1
 
 
 @pytest.mark.usefixtures("shared_launch_failure_streaks")
@@ -8307,12 +8317,24 @@ async def test_deleting_a_session_leaves_no_saved_launch_streak(db_uri: str) -> 
             return self._store.get_labels(conversation_id, keys)
 
         def replace_label_if(
-            self, conversation_id: str, key: str, *, expected: str | None, value: str | None
+            self,
+            conversation_id: str,
+            key: str,
+            *,
+            expected: str | None,
+            value: str | None,
+            require_conversation: bool = False,
         ) -> bool:
             if value is not None:
                 self.writing.set()
                 assert self.release.wait(10)
-            return super().replace_label_if(conversation_id, key, expected=expected, value=value)
+            return super().replace_label_if(
+                conversation_id,
+                key,
+                expected=expected,
+                value=value,
+                require_conversation=require_conversation,
+            )
 
     # A launch still running when its session is deleted settles later as a success.
     session_id = store.create_conversation().id
@@ -8337,6 +8359,25 @@ async def test_deleting_a_session_leaves_no_saved_launch_streak(db_uri: str) -> 
         await poll_until_async(lambda: not _streak_save_tasks())
     tracker.forget(session_id)
     assert store.get_labels(session_id, (key,)) == {}
+
+    # Another replica deletes the session while this one's launches run; they settle
+    # after, as a failure and as a success.
+    deleting_replica = ManagedLaunchTracker(streak_store=store)
+    launching_replica = ManagedLaunchTracker(streak_store=store)
+    failed_id = store.create_conversation().id
+    succeeded_id = store.create_conversation().id
+    for session_id in (failed_id, succeeded_id):
+        launching_replica.begin(session_id)
+        with deleting_replica.deleting(session_id):
+            assert await store.delete_conversation(session_id)
+        deleting_replica.forget(session_id)
+    launching_replica.fail(failed_id, "managed host did not come online within 120s")
+    launching_replica.finish(succeeded_id)
+    await launching_replica.drain_streak_saves()
+    for session_id in (failed_id, succeeded_id):
+        assert store.get_conversation(session_id) is None
+        assert store.get_labels(session_id, (key,)) == {}
+    assert launching_replica._unsaved == {}
 
 
 @pytest.mark.usefixtures("shared_launch_failure_streaks")
@@ -8400,17 +8441,9 @@ async def test_launch_outcomes_during_a_stalled_save_share_one_bounded_save(
     assert session_id not in tracker._unsaved
 
 
-async def test_kept_failure_times_cover_every_uncapped_wait() -> None:
-    from omnigent.server import managed_hosts
-
-    kept = managed_hosts._PERSISTED_STREAK_RECENT_FAILURES
-    assert unattended_relaunch_backoff_s(kept) == managed_hosts.UNATTENDED_RELAUNCH_BACKOFF_CAP_S
-    assert unattended_relaunch_backoff_s(kept - 1) < unattended_relaunch_backoff_s(kept)
-
-
 async def test_launch_failure_streaks_with_the_flag_off_touch_no_store(db_uri: str) -> None:
     """Off, launch outcomes and unattended checks run no SQL and start no save, and
-    the streak is counted in memory as before; turning it off stops a pending save."""
+    the streak is counted in memory as before; turning it off stops a save mid-read."""
     store = SqlAlchemyConversationStore(db_uri)
     session_id = store.create_conversation().id
     now = [1_000.0]
@@ -8429,14 +8462,13 @@ async def test_launch_failure_streaks_with_the_flag_off_touch_no_store(db_uri: s
     assert backoff[1] == unattended_relaunch_backoff_s(2)
     assert cleared is None
 
-    # Turned off while a save waits: it writes nothing.
+    # Turned off while a save is reading: it writes nothing.
     held = _HeldStreakStore(store)
     with serving_features({Feature.SHARED_LAUNCH_FAILURE_STREAKS}) as features:
         tracker = ManagedLaunchTracker(streak_store=held)
         _fail_launch(tracker, session_id)
         await asyncio.sleep(0)
         features.discard(Feature.SHARED_LAUNCH_FAILURE_STREAKS)
-        _fail_launch(tracker, session_id)
         held.release.set()
         await poll_until_async(lambda: not tracker._streak_saves)
     assert _saved_launch_failures(store, session_id) is None

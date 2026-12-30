@@ -7182,6 +7182,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         expected: str | None,
         value: str | None,
+        require_conversation: bool = False,
     ) -> bool:
         """Change one label in a single conditional write. See base class for contract."""
         from sqlalchemy.exc import IntegrityError
@@ -7194,8 +7195,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             _prepare_label_updates({key: ""})
         if expected is None:
 
-            def insert_absent(session: Session) -> None:
-                if key == FORWARDED_INPUT_CAP_LABEL or key.startswith(LOOP_TIMER_LABEL_PREFIX):
+            def insert_absent(session: Session) -> bool:
+                if require_conversation:
+                    # Locked, so a delete either finds this label or commits before the check.
+                    conversation, _ = self._lock_and_load_conversation(session, conversation_id)
+                    if conversation is None:
+                        return False
+                elif key == FORWARDED_INPUT_CAP_LABEL or key.startswith(LOOP_TIMER_LABEL_PREFIX):
                     self._lock_conversation(session, conversation_id)
                 session.execute(
                     insert(SqlConversationLabel).values(
@@ -7206,15 +7212,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                         updated_at=now_epoch(),
                     )
                 )
+                return True
 
             try:
-                run_write_transaction(
+                return run_write_transaction(
                     self._conv_session_immediate, "replace_label_if", insert_absent
                 )
             except IntegrityError:
                 # Another writer set the label first.
                 return False
-            return True
         match = (
             SqlConversationLabel.workspace_id == current_workspace_id(),
             SqlConversationLabel.conversation_id == conversation_id,

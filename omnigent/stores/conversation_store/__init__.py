@@ -2336,6 +2336,7 @@ class ConversationStore(ABC):
         *,
         expected: str | None,
         value: str | None,
+        require_conversation: bool = False,
     ) -> bool:
         """
         Change one label only while it still holds *expected*.
@@ -2349,9 +2350,14 @@ class ConversationStore(ABC):
         :param expected: The value the label must still hold, or ``None`` for
             a label that must still be absent.
         :param value: The new value, or ``None`` to delete the label.
-        :returns: Whether the label held *expected* and was changed.
+        :param require_conversation: Refuse to create the label unless the
+            conversation exists, serialized with its deletion, so a write racing a
+            delete leaves no orphan label. This default always requires it.
+        :returns: Whether the label held *expected* and was changed; ``False``
+            for a missing conversation.
         :raises ValueError: If *expected* and *value* are both ``None``.
         """
+        del require_conversation  # A missing conversation is always refused below.
         if expected is None and value is None:
             raise ValueError("replace_label_if needs an expected value or a new value")
         conversation = self.get_conversation(conversation_id)

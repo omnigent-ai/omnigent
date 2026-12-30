@@ -28,6 +28,7 @@ import pytest
 import yaml
 
 from omnigent.server.feature_flags import Feature
+from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bundle_files, post_session_bundle
 from tests.e2e.conftest import set_fallback_mock_llm
@@ -190,15 +191,6 @@ def _run_now(client: httpx.Client, task_id: str) -> dict[str, object]:
     raise AssertionError(f"automation run {run_id} never finished")
 
 
-def _wait_for(check, description: str, timeout: float) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if check():
-            return
-        time.sleep(0.2)
-    raise AssertionError(f"Timed out waiting for {description}")
-
-
 def _drive_to_dead_sandbox(stack: ServerRunner, client: httpx.Client, mock_url: str) -> str:
     """Create a continued session on a managed sandbox, then kill that sandbox.
 
@@ -243,10 +235,10 @@ def _drive_to_dead_sandbox(stack: ServerRunner, client: httpx.Client, mock_url: 
 
     pid = int((_sandbox_root(stack) / "daemon-pid").read_text())
     os.kill(pid, signal.SIGTERM)
-    _wait_for(
+    poll_until(
         lambda: client.get(f"/v1/hosts/{host_id}").json().get("status") != "online",
-        "the sandbox host to go offline",
-        _HOST_OFFLINE_TIMEOUT_S,
+        timeout_s=_HOST_OFFLINE_TIMEOUT_S,
+        interval_s=0.2,
     )
     _set_launch_mode(stack, _NEVER_REGISTER)
     return task_id

@@ -843,6 +843,7 @@ class LaunchFailureStreakStore(Protocol):
         *,
         expected: str | None,
         value: str | None,
+        require_conversation: bool = False,
     ) -> bool: ...
 
 
@@ -974,9 +975,10 @@ def _merge_launch_state(
 def _encode_persisted_streak(streak: _PersistedStreak) -> str:
     error = streak.error[:_PERSISTED_STREAK_ERROR_MAX_LEN]
     while True:
-        data: dict[str, Any] = {"failures": streak.failures, "reset_at": round(streak.reset_at, 3)}
+        # Full precision: the merge orders these against unrounded local times.
+        data: dict[str, Any] = {"failures": streak.failures, "reset_at": streak.reset_at}
         if streak.failures:
-            data["recent"] = [round(t, 3) for t in streak.recent]
+            data["recent"] = list(streak.recent)
             data["error"] = error
         value = json.dumps(data, separators=(",", ":"))
         # Escaping can lengthen the error past what a label holds.
@@ -1375,6 +1377,7 @@ class ManagedLaunchTracker:
         :returns: Whether to go on to the session's next unsaved outcomes.
         """
         key = MANAGED_LAUNCH_FAILURES_LABEL_KEY
+        refused_insert = False
         for attempt in range(_PERSISTED_STREAK_WRITE_ATTEMPTS):
             if attempt:
                 # Another replica saved meanwhile; merge with what it wrote.
@@ -1392,9 +1395,13 @@ class ManagedLaunchTracker:
             labels = await to_thread_joined(store.get_labels, session_id, (key,))
             if outcomes.forgotten:
                 return True
+            raw = labels.get(key)
+            if refused_insert and raw is None:
+                # Only a missing session refuses an insert without leaving a label.
+                self._forget_unsaved(session_id)
+                return True
             if outcomes.version != version:
                 continue
-            raw = labels.get(key)
             merged = _merge_launch_state(
                 _decode_persisted_streak(raw),
                 success_at=success.at_epoch if success is not None else None,
@@ -1404,16 +1411,21 @@ class ManagedLaunchTracker:
             )
             value = _encode_persisted_streak(merged)
             if value != raw:
-                if not await to_thread_joined(
-                    partial(store.replace_label_if, session_id, key, expected=raw, value=value)
-                ):
+                if self._enabled_streak_store() is None:
+                    self._forget_unsaved(session_id)
+                    return False
+                write = partial(
+                    store.replace_label_if,
+                    session_id,
+                    key,
+                    expected=raw,
+                    value=value,
+                    require_conversation=True,
+                )
+                if not await to_thread_joined(write):
+                    refused_insert = raw is None
                     continue
                 if outcomes.forgotten:
-                    # The session was deleted while this wrote; don't leave its label behind.
-                    take_back = partial(
-                        store.replace_label_if, session_id, key, expected=value, value=None
-                    )
-                    await to_thread_joined(take_back)
                     return True
             self._settle_saved(session_id, outcomes, merged, success=success, failures=failures)
             return True
