@@ -6474,6 +6474,11 @@ def _restarted_processes_label(stopped: _StoppedLocalProcesses) -> str:
     return "the host daemon and background server" if stopped.daemon else "the background server"
 
 
+def _restart_hint(stopped: _StoppedLocalProcesses) -> str:
+    pronoun = "them" if stopped.daemon else "it"
+    return f"Run `{_manual_restart_command(stopped)}` to bring {pronoun} back."
+
+
 def _restart_local_processes_after_upgrade(stopped: _StoppedLocalProcesses) -> None:
     """Bring back the background server / host daemon an upgrade stopped.
 
@@ -6490,7 +6495,7 @@ def _restart_local_processes_after_upgrade(stopped: _StoppedLocalProcesses) -> N
     if not commands:
         return
     what = _restarted_processes_label(stopped)
-    hint = f"Start it again with `{_manual_restart_command(stopped)}`."
+    hint = _restart_hint(stopped)
     if not sys.executable:
         click.echo(f"Could not restart {what}. {hint}", err=True)
         return
@@ -6549,25 +6554,17 @@ def _local_server_stopped_for_upgrade(*, force: bool, restart: bool) -> Iterator
     finally:
         if interrupted:
             if stopped.server or stopped.daemon:
-                click.echo(
-                    "Upgrade interrupted. "
-                    f"Run `{_manual_restart_command(stopped)}` to bring it back.",
-                    err=True,
-                )
+                click.echo(f"Upgrade interrupted. {_restart_hint(stopped)}", err=True)
         elif restart:
             try:
                 _restart_local_processes_after_upgrade(stopped)
             except KeyboardInterrupt:
-                click.echo(
-                    "Restart interrupted. "
-                    f"Run `{_manual_restart_command(stopped)}` to bring it back.",
-                    err=True,
-                )
+                click.echo(f"Restart interrupted. {_restart_hint(stopped)}", err=True)
                 raise
         elif stopped.server or stopped.daemon:
             click.echo(
                 f"Left {_restarted_processes_label(stopped)} stopped (--no-restart). "
-                f"Run `{_manual_restart_command(stopped)}` to bring it back."
+                f"{_restart_hint(stopped)}"
             )
 
 

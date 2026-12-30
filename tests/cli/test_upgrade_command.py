@@ -256,7 +256,7 @@ def test_upgrade_restart_flag_controls_the_relaunch(
         assert restarted == []
         assert (
             "Left the host daemon and background server stopped (--no-restart). "
-            f'Run `{cli_invocation()} start --server ""` to bring it back.'
+            f'Run `{cli_invocation()} start --server ""` to bring them back.'
         ) in result.output
 
 
@@ -444,18 +444,18 @@ def test_restart_after_upgrade_is_a_no_op_when_nothing_was_running(
         (
             _StoppedLocalProcesses(server=True, daemon=True),
             "Could not restart the host daemon and background server (exit status 1). "
-            'Start it again with `{cli} start --server ""`.',
+            'Run `{cli} start --server ""` to bring them back.',
         ),
         (
             _StoppedLocalProcesses(server=True, daemon=False),
             "Could not restart the background server (exit status 1). "
-            "Start it again with `{cli} server --background`.",
+            "Run `{cli} server --background` to bring it back.",
         ),
         (
             _StoppedLocalProcesses(server=True, daemon=True, two_process=True),
             "Could not restart the host daemon and background server (exit status 1). "
-            "Start it again with `{cli} server --background --two-process && "
-            '{cli} start --server ""`.',
+            "Run `{cli} server --background --two-process && "
+            '{cli} start --server ""` to bring them back.',
         ),
     ],
 )
@@ -642,7 +642,7 @@ def test_interrupted_install_prints_the_manual_command_instead_of_restarting(
         raise KeyboardInterrupt
 
     assert (
-        f'Upgrade interrupted. Run `{cli_invocation()} start --server ""` to bring it back.'
+        f'Upgrade interrupted. Run `{cli_invocation()} start --server ""` to bring them back.'
         in capsys.readouterr().err
     )
 
