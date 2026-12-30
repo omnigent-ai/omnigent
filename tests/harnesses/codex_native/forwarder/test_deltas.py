@@ -602,3 +602,46 @@ async def test_default_delta_flush_waits_for_the_200ms_batch_window() -> None:
             assert elapsed[0] >= 0.18, elapsed
         finally:
             await coalescer.close()
+
+
+@pytest.mark.asyncio
+async def test_delta_coalescer_batches_queued_newline_deltas_before_flushing() -> None:
+    """Queued newline deltas stay buffered until the queue drains instead of posting per line."""
+    client = _RecordingClient()
+    coalescer = fwd._OutputTextDeltaCoalescer(
+        client,
+        "conv_lines",
+        flush_interval_seconds=60.0,
+        flush_char_threshold=1000,
+    )
+    try:
+        for idx in range(5):
+            await coalescer.append(f"line-{idx}\n", message_id="message-1")
+        await coalescer.append("tail", message_id="message-1")
+        await coalescer.flush()
+    finally:
+        await coalescer.close()
+
+    assert len(client.posts) == 1
+    assert client.posts[0][1]["data"]["delta"] == "line-0\nline-1\nline-2\nline-3\nline-4\ntail"
+
+
+@pytest.mark.asyncio
+async def test_delta_coalescer_flushes_newline_once_queue_drains() -> None:
+    """A newline followed by plain text queued behind it flushes together when drained."""
+    client = _RecordingClient()
+    coalescer = fwd._OutputTextDeltaCoalescer(
+        client,
+        "conv_drain",
+        flush_interval_seconds=60.0,
+        flush_char_threshold=1000,
+    )
+    try:
+        await coalescer.append("first\n", message_id="message-1")
+        await coalescer.append("second", message_id="message-1")
+        await asyncio.sleep(0.05)
+    finally:
+        await coalescer.close()
+
+    assert len(client.posts) == 1
+    assert client.posts[0][1]["data"]["delta"] == "first\nsecond"

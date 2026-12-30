@@ -2191,6 +2191,7 @@ class _OutputTextDeltaCoalescer:
         buffer: list[str] = []
         buffer_chunk: _DeltaChunk | None = None
         buffered_chars = 0
+        buffer_has_newline = False
         flush_deadline: float | None = None
         loop = asyncio.get_running_loop()
         while True:
@@ -2205,6 +2206,7 @@ class _OutputTextDeltaCoalescer:
                 buffer = []
                 buffer_chunk = None
                 buffered_chars = 0
+                buffer_has_newline = False
                 flush_deadline = None
                 continue
             if isinstance(item, _DeltaChunk):
@@ -2213,6 +2215,7 @@ class _OutputTextDeltaCoalescer:
                     buffer = []
                     buffer_chunk = None
                     buffered_chars = 0
+                    buffer_has_newline = False
                     flush_deadline = None
                     continue
                 if (
@@ -2233,22 +2236,26 @@ class _OutputTextDeltaCoalescer:
                     buffer = []
                     buffer_chunk = None
                     buffered_chars = 0
+                    buffer_has_newline = False
                     flush_deadline = None
                 if not buffer:
                     flush_deadline = loop.time() + self._flush_interval_seconds
                     buffer_chunk = item
                 buffer.append(item.delta)
                 buffered_chars += len(item.delta)
+                buffer_has_newline = buffer_has_newline or "\n" in item.delta
                 flush_text_line = (
                     item.tool_call_id is None
                     and item.reasoning_started is None
-                    and "\n" in item.delta
+                    and self._queue.empty()
+                    and buffer_has_newline
                 )
                 if flush_text_line or buffered_chars >= self._flush_char_threshold:
                     await self._flush_buffer(buffer, chunk=buffer_chunk)
                     buffer = []
                     buffer_chunk = None
                     buffered_chars = 0
+                    buffer_has_newline = False
                     flush_deadline = None
                 continue
             if isinstance(item, _DeltaFlushBarrier):
@@ -2257,6 +2264,7 @@ class _OutputTextDeltaCoalescer:
                 buffer = []
                 buffer_chunk = None
                 buffered_chars = 0
+                buffer_has_newline = False
                 flush_deadline = None
                 self._dropping_until_barrier = False
                 _resolve_marker(item.done)
