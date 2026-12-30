@@ -496,6 +496,7 @@ New Chat then marks other harnesses "Not installed" and blocks submit, and
 `harness_not_configured` (HTTP 412) before any sandbox launches. A sandbox
 profile that declares its own `harnesses` takes precedence. Sub-agents, forks,
 moves and scheduled-task fires aren't checked. Leave the key unset to gate nothing.
+An empty list blocks every harness.
 
 **LLM credentials for managed sessions.** A fresh sandbox has no API keys.
 Park your provider credentials in a [Modal secret](https://modal.com/secrets)
