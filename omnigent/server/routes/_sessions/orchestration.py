@@ -12321,7 +12321,7 @@ async def _dispatch_session_event_to_runner_impl(
         ):
             from omnigent.server.smart_routing import route_turn_or_decline
 
-            _harness = _native_pane_harness(conv)
+            _harness = await asyncio.to_thread(_native_pane_harness, conv)
             _user_text = _extract_user_text_for_routing(body)
             # Cross-family spawns belong to auto-harness sessions: a pinned
             # session's children stay in its family (the rule the in-harness
