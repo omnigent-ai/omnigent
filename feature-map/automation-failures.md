@@ -28,9 +28,17 @@ Kanban card instead.
   a new failed run can surface again. Reading does not clear the automation's warning.
 - `pagination`: Check more automations examines another page, including after an empty page.
 - `loading-error-empty`: loading and retry states distinguish unavailable data from no failures.
+- `failures-page`: a 24-hour or 7-day view of failed automation runs, failed or
+  waiting sessions, and current stuck Factory tickets, grouped by cause.
+  Unlike Inbox, it keeps automation failures after a later run succeeds and
+  does not use Inbox read state.
+- `failure-review`: Review opens a prefilled new-session draft asking for a
+  read-only investigation. Nothing is sent until the user sends the draft.
 
 ## How to get to it (user POV)
 
+- **Failures:** with `failures_page` enabled, choose Failures after Inbox in the
+  sidebar, use Go to Failures in QuickPick, or open `/failures`.
 - **Automations:** open Automations from the sidebar. Failed active and paused
   cards show the warning. With the detail page enabled, open the card for run history.
 - **Inbox:** open Inbox from the sidebar or visit `/inbox`. Expand an Automation

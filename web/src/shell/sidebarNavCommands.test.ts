@@ -9,20 +9,24 @@ describe("sidebarNavCommands", () => {
       {
         canvas: { enabled: true, to: "/canvas?c=main" },
         usage: { enabled: true, to: "/usage" },
+        failures: { enabled: true, to: "/failures" },
       },
       navigate,
     );
-    expect(all.map((command) => command.label)).toEqual(["Go to Canvas", "Go to Usage"]);
-    all[0]!.run();
-    expect(navigate).toHaveBeenLastCalledWith("/canvas?c=main");
-    all[1]!.run();
-    expect(navigate).toHaveBeenLastCalledWith("/usage");
+    expect(all.map((command) => command.label)).toEqual([
+      "Go to Failures",
+      "Go to Canvas",
+      "Go to Usage",
+    ]);
+    all.forEach((command) => command.run());
+    expect(navigate.mock.calls).toEqual([["/failures"], ["/canvas?c=main"], ["/usage"]]);
 
     expect(
       sidebarNavCommands(
         {
           canvas: { enabled: false, to: "/canvas" },
           usage: { enabled: false, to: "/usage" },
+          failures: { enabled: false, to: "/failures" },
         },
         navigate,
       ),

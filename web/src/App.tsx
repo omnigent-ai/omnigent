@@ -95,6 +95,12 @@ const InboxPage = withPageView(
   "inbox",
   withPaneLoading(lazy(() => import("@/pages/InboxPage").then((m) => ({ default: m.InboxPage })))),
 );
+const FailuresPage = withPageView(
+  "failures",
+  withPaneLoading(
+    lazy(() => import("@/pages/FailuresPage").then((m) => ({ default: m.FailuresPage }))),
+  ),
+);
 // The shell owns the board so selecting a conversation never unmounts it.
 const CanvasLandingPage = withPageView("canvas", () => null);
 const GridPage = withPageView("grid", () => null);
@@ -327,6 +333,14 @@ function AppRoutes({ basename }: AppProps) {
             }
           />
           <Route path={`${prefix}/inbox`} element={<InboxPage />} />
+          <Route
+            path={`${prefix}/failures`}
+            element={
+              <FeatureGatedPage feature="failures_page">
+                <FailuresPage />
+              </FeatureGatedPage>
+            }
+          />
           <Route
             path={`${prefix}/main`}
             element={

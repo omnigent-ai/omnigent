@@ -46,6 +46,7 @@ class Feature(StrEnum):
     PEER_SESSION_MESSAGING = "peer_session_messaging"
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
+    FAILURES_PAGE = "failures_page"
     HARNESS_INSTALL = "harness_install"
     MCP_DISABLED_SERVERS = "mcp_disabled_servers"
     MCP_DISABLED_SERVERS_CLAUDE = "mcp_disabled_servers_claude"
@@ -506,6 +507,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Web Usage page with cost timeline and breakdowns",
         owner="web",
         review_by_release="0.11.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.FAILURES_PAGE,
+        description="Web Failures page for automations, sessions, and ticket boards",
+        owner="web",
+        review_by_release="0.34.0",
     ),
     FeatureDefinition(
         feature=Feature.HARNESS_INSTALL,

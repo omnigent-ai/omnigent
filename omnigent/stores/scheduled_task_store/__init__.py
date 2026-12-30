@@ -756,6 +756,18 @@ class ScheduledTaskStore(ABC):
         """
         raise NotImplementedError
 
+    def list_failed_runs_for_tasks(
+        self, scheduled_task_ids: builtins.list[str], *, since: int, limit: int
+    ) -> builtins.list[ScheduledTaskRun]:
+        """Return up to *limit* ``failed`` runs of these tasks, newest first.
+
+        :param scheduled_task_ids: The tasks whose runs to read in this workspace.
+        :param since: Earliest ``scheduled_at`` to include, in epoch seconds.
+        :param limit: The most runs to return across all tasks.
+        :raises NotImplementedError: If this store does not serve the read.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def clear_project_id(self, scheduled_task_id: str, project_id: str) -> bool:
         """

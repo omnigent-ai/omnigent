@@ -34,6 +34,12 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     description: "Split the main terminal view into several shell panes.",
   },
   {
+    feature: "failures_page",
+    label: "Failures page",
+    description:
+      "A page with what broke in your automations, sessions and ticket boards. An older server may not support it.",
+  },
+  {
     feature: "canvas",
     label: "Canvas",
     description: "A Canvas page with sessions as draggable cards, grouped by project.",

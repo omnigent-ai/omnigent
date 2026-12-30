@@ -2334,6 +2334,7 @@ async def test_automations_gate_is_checked_per_request(
             for method, url in (
                 ("GET", "/v1/scheduled-tasks"),
                 ("GET", "/v1/scheduled-tasks/inbox"),
+                ("GET", "/v1/scheduled-tasks/failed-runs"),
                 ("POST", "/v1/scheduled-tasks"),
                 ("GET", task_url),
                 ("PATCH", task_url),
@@ -2391,6 +2392,7 @@ async def test_automations_feature_disables_access_and_scheduling(
         for method, url in (
             ("GET", "/v1/scheduled-tasks"),
             ("GET", "/v1/scheduled-tasks/inbox"),
+            ("GET", "/v1/scheduled-tasks/failed-runs"),
             ("POST", "/v1/scheduled-tasks"),
             ("GET", task_url),
             ("PATCH", task_url),
@@ -8594,6 +8596,77 @@ async def test_automation_inbox_owner_scope_and_cursor(auth_client, db_uri):
             "/v1/scheduled-tasks/inbox", headers=_headers(), params=params
         )
         assert invalid.status_code == 422
+
+
+async def test_failed_run_history_shows_owned_automation_failures_after_recovery(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    now = int(time.time())
+    body = _create_body(user_id="alice@example.com", host_id=None, state="paused")
+    task = store.create(uuid.uuid4().hex, **body)
+    older = store.create_run(uuid.uuid4().hex, task.id, "failed", now - 2 * 86_400)
+    # Due before the last day but failed within it.
+    late = store.create_run(
+        uuid.uuid4().hex, task.id, "failed", now - 90_000, finished_at=now - 80_000
+    )
+    recent = store.create_run(
+        uuid.uuid4().hex, task.id, "failed", now - 60, error="private launch details"
+    )
+    store.create_run(uuid.uuid4().hex, task.id, "succeeded", now - 30)
+    stale = store.create_run(uuid.uuid4().hex, task.id, "running", now - 12 * 3600)
+    for overrides in (
+        {"user_id": "bob@example.com"},
+        {
+            "kind": "reminder",
+            "rrule": "FREQ=DAILY;COUNT=1",
+            "session_mode": "continue",
+            "session_id": uuid.uuid4().hex,
+        },
+        {"agent_id": sorted(scheduled_tasks_routes.PROACTIVE_AGENT_IDS)[0]},
+        {"state": "deleted"},
+    ):
+        excluded = store.create(uuid.uuid4().hex, **{**body, **overrides})
+        store.create_run(uuid.uuid4().hex, excluded.id, "failed", now - 10)
+
+    url = "/v1/scheduled-tasks/failed-runs"
+    response = await auth_client.get(url, headers=_headers())
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "runs": [scheduled_tasks_routes._run_to_response(run) for run in (recent, late)],
+        "truncated": False,
+    }
+    assert response.json()["runs"][0]["error_detail"] == "private launch details"
+    assert store.get_run(stale.id).status == "running"
+
+    week = await auth_client.get(url, headers=_headers(), params={"days": 7})
+    assert week.status_code == 200, week.text
+    assert [run["id"] for run in week.json()["runs"]] == [recent.id, late.id, older.id]
+    assert week.json()["truncated"] is False
+    # An agent's session may not read the sessions these runs belong to.
+    refused = await auth_client.get(url, headers=_agent_headers(db_uri))
+    assert refused.status_code == 403, refused.text
+    monkeypatch.setattr(scheduled_tasks_routes, "_MAX_FAILED_RUNS", 1)
+    capped = await auth_client.get(url, headers=_headers())
+    assert [run["id"] for run in capped.json()["runs"]] == [recent.id]
+    assert capped.json()["truncated"] is True
+    for days in (0, 31):
+        assert (
+            await auth_client.get(url, headers=_headers(), params={"days": days})
+        ).status_code == 422
+
+
+async def test_failed_run_history_reports_a_store_that_does_not_serve_it(
+    auth_client: httpx.AsyncClient, auth_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        auth_app.state.scheduled_task_store,
+        "list_failed_runs_for_tasks",
+        Mock(side_effect=NotImplementedError),
+    )
+    response = await auth_client.get("/v1/scheduled-tasks/failed-runs", headers=_headers())
+    assert response.status_code == 501, response.text
+    assert response.json() == {"detail": "failed runs are not supported"}
 
 
 @pytest.mark.parametrize(

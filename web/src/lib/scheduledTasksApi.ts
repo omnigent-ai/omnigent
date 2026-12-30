@@ -622,6 +622,17 @@ export async function listScheduledTaskRuns(id: string): Promise<ScheduledTaskRu
   return (body.runs ?? []).map(runFromWire);
 }
 
+export async function listRecentFailedRuns(
+  days: number,
+): Promise<{ runs: ScheduledTaskRun[]; truncated: boolean }> {
+  const res = await authenticatedFetch(`/v1/scheduled-tasks/failed-runs?days=${days}`);
+  const { runs, truncated } = await readJsonOrThrow<{
+    runs: ScheduledTaskRunWire[];
+    truncated: boolean;
+  }>(res);
+  return { runs: runs.map(runFromWire), truncated };
+}
+
 /** The outcomes a task's run counts are split by, in the order its chart stacks them. */
 export const RUN_OUTCOMES = ["succeeded", "failed", "skipped", "inProgress"] as const;
 
