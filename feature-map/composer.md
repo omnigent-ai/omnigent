@@ -139,6 +139,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
+- `project-system-prompt`: Project settings' **System prompt** (up to 8,000
+  characters) is added to the instructions of every session filed in that
+  project, for its owner only, behind `default_system_prompt`. Agents can't set it.
 - `project-factory-slack-links`: **Connections → Slack → Open** shows linked
   channels to project readers when Factory and beta storage are available.
   **Connection details** starts collapsed. Only the owner gets **Link channel**,
