@@ -1581,6 +1581,7 @@ export function AgentHarnessPicker({
   const cachedPreview = previewOnly ? readNewChatPickerCache(cacheKey) : null;
   const visibleCachedPreview =
     selectedUnavailable || modelCatalogUnavailable ? null : cachedPreview;
+  const visibleAgentText = visibleCachedPreview ? visibleCachedPreview.agentName : triggerAgentText;
   const resolvedPreview = useMemo<NewChatPickerPreview | null>(
     () =>
       selectedEntry &&
@@ -1969,12 +1970,7 @@ export function AgentHarnessPicker({
           disabled || disabledLabel !== undefined || previewOnly || (!hasAgents && !curated),
         "aria-busy": loading || undefined,
         label: disabledLabel ?? visibleCachedPreview?.label ?? triggerAccessibleName,
-        agent:
-          disabledLabel === undefined
-            ? visibleCachedPreview
-              ? visibleCachedPreview.agentName
-              : triggerAgentText
-            : undefined,
+        agent: disabledLabel === undefined ? visibleAgentText : undefined,
         model: disabledLabel ?? visibleCachedPreview?.model ?? triggerText,
         effort:
           disabledLabel === undefined
@@ -6873,10 +6869,8 @@ function NewChatLandingContent({
       : configuredAgentUnavailable
         ? "Agent unavailable"
         : "Select agent";
-  // Rows for the trigger's hover tooltip: the pick itself plus its model /
-  // effort / connection summary — the same union the session composer's pill
-  // tooltip shows. Rows only render for native-harness picks (a Model/Effort
-  // detail exists); a named agent adds the harness it runs on.
+  // Tooltip rows, as in the session composer's pill: the pick, the harness a
+  // named agent runs on, then model/effort/connection (native-harness picks only).
   const selectedAgentHarnessName =
     !smartRoutingHarnessSelected &&
     selectedAgent != null &&

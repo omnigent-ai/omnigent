@@ -621,8 +621,10 @@ describe("AgentHarnessPicker trigger for an agent on a harness", () => {
     expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent("Polly");
   });
 
+  const cacheKey = "omnigent:new-chat-picker:test-agent-name";
+  afterEach(() => writeNewChatPickerCache(cacheKey, null));
+
   it("keeps the agent name in the preview shown while the picker loads", () => {
-    const cacheKey = "omnigent:new-chat-picker:test-agent-name";
     const view = renderPicker({
       harnessEntries: [codex],
       agentEntries: [reviewer],
@@ -644,6 +646,5 @@ describe("AgentHarnessPicker trigger for an agent on a harness", () => {
     });
     expect(screen.getByTestId("new-chat-landing-agent-name-value")).toHaveTextContent("Reviewer");
     expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent("GPT-5.5");
-    writeNewChatPickerCache(cacheKey, null);
   });
 });
