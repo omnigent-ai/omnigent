@@ -4214,6 +4214,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 runner_router=deps.runner_router,
                 unattended=True,
                 observed_host=observed_host,
+                keyed_wake=_timer_wake_is_keyed(deps, task, conv),
             )
             if runner_client is None:
                 host_conn = (
@@ -5007,7 +5008,8 @@ def timer_fire_route_host_id(
     An unkeyed sandbox's tunnel usually connects to the workspace's default route, but a
     wake routed by the host's id moves it to the host's own route. So while the host is
     live, the firing follows its tunnel: it stays on a replica that holds it and otherwise
-    goes to the sandbox's other route. An offline sandbox wakes from the default route.
+    goes to the sandbox's other route. An offline sandbox wakes from its own route, keyed
+    by its id, so its tunnel comes up on the replica that fires it.
 
     :param host_store: The host store, or ``None`` when the deployment has none.
     :param host_registry: This replica's connected hosts, or ``None`` when not wired.
@@ -5029,6 +5031,26 @@ def timer_fire_route_host_id(
         return claimed
     if host is not None and host_is_live(host):
         return conv.host_id if claimed is None else None
+    # An unkeyed wake's tunnel may land on neither route's replica, so none would bind.
+    return conv.host_id if host is not None else None
+
+
+def _timer_wake_is_keyed(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> bool | None:
+    """Whether a timer's wake routes its session's host by the host's id.
+
+    A firing on the host's own route wakes the host keyed, so its tunnel comes up on the
+    replica that claimed the firing; ``None`` leaves the choice to the wake.
+    """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if (
+        task.kind == "timer"
+        and conv.host_id is not None
+        and task.host_id == conv.host_id
+        and deps.host_store is not None
+        and _deployment_is_sharded()
+    ):
+        return True
     return None
 
 
