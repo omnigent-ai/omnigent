@@ -292,7 +292,7 @@ jobs:
 
       - name: Install Claude Code CLI
         if: steps.plan.outputs.proceed == 'true' && steps.creds.outputs.available == 'true'
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@e104c361f14d5f0efe03775f2e74f1df863b2ab6
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@c22ccf2c777d16b576f23cc609403f10d02d700d
         with:
           harness: claude
 
