@@ -64,7 +64,8 @@ _HEALTH_TIMEOUT_S = 90.0
 # Only replica A uses this bootstrap. The fault file arms its store outage after
 # the real runner has reconnected to B: scope "conversation" fails every query on
 # the conversation engine (the metadata database stays readable); scope "reads"
-# fails SELECTs on both engines, as on a draining replica. The retire file names a
+# fails SELECTs on both engines, as on a draining replica; scope "none" never
+# faults and only records events. The retire file names a
 # runner whose tunnel A retires through its own registry (close 1001), standing
 # in for a deployment that rebalances runner tunnels across replicas. Debug
 # events (name + attributes) are mirrored to a JSONL file for assertions.
@@ -117,7 +118,7 @@ class BackendUnavailable(grpc.RpcError):
         return f"{self.code()}: {self.details()}"
 
 def faulted(connection, statement):
-    if not fault_file.exists():
+    if fault_scope == "none" or not fault_file.exists():
         return False
     if fault_scope == "conversation":
         return connection.engine.url == conversation_database
@@ -1006,3 +1007,85 @@ def test_server_retired_tunnel_handoff_does_not_fail_the_turn_when_store_reads_f
         assert not _FAILURE_SIGNATURE.search(replica_b.process_log.read_text())
     finally:
         replica_b.teardown()
+
+
+# Long enough for the relay to retry once; production keeps the 90 s liveness lease.
+_SHORT_DISCONNECT_GRACE_S = 8.0
+
+
+def test_runner_drop_rows_name_the_tunnel_close(
+    mock_llm_server_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-turn tunnel cut that outlasts the grace names its close code on the session's rows.
+
+    The relay and the per-runner timer race to fail the turn at the same deadline,
+    so the failure row may come from either; the relay's outcome row is always written.
+    """
+    monkeypatch.setenv("OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S", str(_SHORT_DISCONNECT_GRACE_S))
+    stack = _ReconnectStack(mock_llm_server_url, tmp_path, store_fault_scope="none")
+    stack.start()
+    proxy = stack.proxy
+    assert proxy is not None and stack.events_log is not None
+    try:
+        reset_mock_llm(mock_llm_server_url)
+        model = f"runner-close-cause-{uuid.uuid4().hex[:8]}"
+        configure_mock_llm(mock_llm_server_url, [{"text": _ANSWER, "block": True}], key=model)
+        agent_name = register_inline_agent(
+            stack.client,
+            name=model,
+            harness="openai-agents",
+            model=model,
+            profile="",
+            prompt="Return the configured answer.",
+            mock_llm_base_url=f"{mock_llm_server_url}/v1",
+        )
+        session_id = create_runner_bound_session(
+            stack.client, agent_name=agent_name, runner_id=stack.runner_id
+        )
+        _send_user_message(stack.client, session_id)
+        _poll_until(
+            lambda: _gate_pending(mock_llm_server_url),
+            timeout=60.0,
+            what="the real turn to block inside the mock LLM",
+        )
+
+        # Cut the live tunnel without a close frame and keep the runner out past the grace.
+        proxy.begin_blackout()
+
+        def rows(event: str) -> list[dict]:
+            assert stack.events_log is not None
+            return [
+                row
+                for row in map(json.loads, stack.events_log.read_text().splitlines())
+                if row["session_id"] == session_id and row["event"] == event
+            ]
+
+        _poll_until(
+            lambda: bool(rows("runner_stream_disconnected") and rows("session_turn_failed")),
+            timeout=_SHORT_DISCONNECT_GRACE_S + 60.0,
+            what="the server to give up on the lost runner and fail the turn",
+        )
+        [outcome] = rows("runner_stream_disconnected")
+        [failure] = rows("session_turn_failed")
+        assert failure["attributes"]["origin"] in (
+            "runner_disconnected_mid_turn",
+            "runner_offline_sweep",
+        ), failure
+        for row in (outcome, failure):
+            attributes = row["attributes"]
+            assert attributes.get("drop_close_code") == "1006", (
+                f"The {row['event']} row for {session_id} does not name the tunnel's close "
+                f"code, so the failure cannot be attributed to its drop.\nRow: {row}"
+            )
+            assert attributes["drop_close_reason_category"] == "abnormal", row
+            assert float(attributes["drop_connection_age_s"]) > 0, row
+        # Only log fields change: the user still sees the same failure.
+        assert failure["message"].endswith(": Runner disconnected unexpectedly."), failure
+        snapshot = _session_snapshot(stack.client, session_id)
+        assert snapshot.get("status") == "failed", json.dumps(snapshot)[:2000]
+    finally:
+        proxy.end_blackout()
+        release_mock_gate(mock_llm_server_url)
+        stack.teardown()

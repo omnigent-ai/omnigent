@@ -924,10 +924,28 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
         assert _linked(client, project) == third
         dl.close_debug_log_sink()
     audited = _tool_audit(rows)
+    assert len(audited) == 5
+    assert {a["project_id"] for a in audited} == {project}
+    # Calls refused before dispatch for invalid arguments aren't tagged; only successful
+    # links carry Space-change details.
+    audited = [a for a in audited if "space_id" in a]
     assert [(a["space_id"], a["previous_space_id"]) for a in audited] == [
         (first, ""),
         (second, first),
         (third, second),
+    ]
+    assert [
+        (
+            a["space_caller"],
+            a["space_link_target"],
+            a["space_link_action"],
+            a["space_link_changed"],
+        )
+        for a in audited
+    ] == [
+        ("agent", "factory_project", "link", "true"),
+        ("agent", "factory_project", "replace", "true"),
+        ("agent", "factory_project", "replace", "true"),
     ]
     assert {a["source_session_id"] for a in audited} == {lead[ORCHESTRATION_SOURCE_HEADER]}
 
@@ -1001,27 +1019,33 @@ async def test_a_session_with_more_grants_than_the_check_reads_is_refused(
 ) -> None:
     """Read-only grants fill the check's page budget without settling it: refused, and the
     read stops at the budget."""
+    from fastapi import Request
+
+    from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.factory import tools as factory_tools
     from omnigent.server.auth import LEVEL_READ
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
-    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
-    lead = await _with_turn(db_uri, lead)
+    client, project, lead, _store = await _lead_with_spaces(client_for, db_uri, tmp_path)
     session_id, _ = _session_of(lead)
+    factory = client._transport.app.state.factory
+    source = factory.conversation_store.get_conversation(session_id)
+    assert source is not None
+    caller = factory_tools.FactoryTools(factory)._caller(source, None)
+    request = Request({"type": "http", "app": client._transport.app})
+    call = factory_tools._Call(factory, caller, source, request)
     permissions = SqlAlchemyPermissionStore(db_uri)
     for number in range(201):
         reader = f"reader{number:03d}@example.test"
         permissions.ensure_user(reader)
         permissions.grant(reader, session_id, LEVEL_READ)
     monkeypatch.setattr(factory_tools, "_SESSION_GRANT_MAX_PAGES", 2)
-    with recorded_statements(db_uri) as statements:
-        failed, message = await _call(
-            client, lead, "home_space_set", parse_json=False, space_id=_space(store)
-        )
-    assert failed and "owner's alone" in message, message
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        with pytest.raises(OmnigentError, match="owner's alone") as refused:
+            factory_tools._require_owner_private_session(call, source, caller.project)
+    assert refused.value.code == ErrorCode.FORBIDDEN
     assert _linked(client, project) is None
-    # The gateway's own reads plus two pages of the check.
-    assert sum("FROM session_permissions" in sql for sql in statements) <= 6, statements
+    assert sum("FROM session_permissions" in sql for sql in statements) == 2, statements
 
 
 @pytest.mark.parametrize(

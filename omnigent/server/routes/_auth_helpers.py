@@ -43,6 +43,10 @@ from omnigent.server.permissions import (
     resolved_allows,
     resolved_level,
 )
+from omnigent.server.session_sharing import (
+    factory_session_policy_enabled,
+    project_policy_read_scope,
+)
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
@@ -154,6 +158,7 @@ def require_user(
     return user_id
 
 
+@project_policy_read_scope()
 def _require_access_sync(
     user_id: str | None,
     conversation_id: str,
@@ -351,6 +356,23 @@ class SessionAccess:
     user_grant_level: int | None = None
 
 
+def _with_live_root_level(
+    conv: Conversation,
+    level: int | None,
+    walked: dict[str, Conversation | None],
+    root_levels: dict[str, tuple[int | None, int | None]],
+) -> int | None:
+    """*level* on sub-agent *conv*, raised to the levels the check kept for its live root."""
+    root = conv
+    while root is not None and root.parent_conversation_id is not None:
+        root = walked.get(root.parent_conversation_id)
+    if root is None or root.id not in root_levels:
+        return level
+    levels = [found for found in (level, *root_levels[root.id]) if found is not None]
+    return max(levels, key=level_rank, default=None)
+
+
+@project_policy_read_scope()
 def require_access_and_level_sync(
     user_id: str | None,
     conversation_id: str,
@@ -439,6 +461,12 @@ def require_access_and_level_sync(
         if ancestry is not None:
             ancestry[conv.id] = conv
 
+        # A filed top-level session's own grants pass the store's Factory filter.
+        if conv.parent_conversation_id is None and conv.project_id is not None:
+            access = permission_store.filter_session_access(
+                user_id, conv.id, access, project_id=conv.project_id
+            )
+            level = resolved_level(access)
         via_project: int | None = None
         if conv.parent_conversation_id is None:
             # Top-level session: the access-governing grant lives on this same
@@ -454,6 +482,9 @@ def require_access_and_level_sync(
             # Sub-agent: access delegates to the parent chain. Defer to the
             # canonical recursive checker (its own reads); sub-agents are rare
             # and the parent's grants are a different conversation's rows.
+            gated = factory_session_policy_enabled() and not level_satisfies(level, LEVEL_OWNER)
+            walked = {} if ancestry is None and gated else ancestry
+            root_levels: dict[str, tuple[int | None, int | None]] = {}
             allowed = check_session_access(
                 user_id,
                 conv.parent_conversation_id,
@@ -461,8 +492,11 @@ def require_access_and_level_sync(
                 permission_store,
                 conversation_store,
                 label_keys=label_keys,
-                ancestry=ancestry,
+                ancestry=walked,
+                root_levels=root_levels if gated else None,
             )
+            if allowed and gated and walked is not None:
+                level = _with_live_root_level(conv, level, walked, root_levels)
         if allowed:
             report_authorized(user_id, conversation_id, required_level)
             return SessionAccess(

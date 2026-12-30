@@ -617,15 +617,31 @@ export async function getSpace(appId: string, signal?: AbortSignal): Promise<Spa
   return parseSpace(await spaceRequest(appPath(appId), { signal }));
 }
 
+export type SpaceCreateSource =
+  "new_dialog_custom" | "new_dialog_builtin_template" | "session_rail";
+
+export interface CreateSpaceOptions {
+  source?: SpaceCreateSource;
+  builtinTemplate?: string;
+}
+
 /**
  * Makes a private space. With a `description`, it is the build the viewer means to start: it
  * stays an unbuilt draft, listed as one, until a session takes it.
  */
-export async function createSpace(name: string, description?: string): Promise<Space> {
+export async function createSpace(
+  name: string,
+  description?: string,
+  options?: CreateSpaceOptions,
+): Promise<Space> {
+  const body: Record<string, unknown> = { name };
+  if (description !== undefined) body.description = description;
+  if (options?.source !== undefined) body.source = options.source;
+  if (options?.builtinTemplate !== undefined) body.builtin_template = options.builtinTemplate;
   return parseSpace(
     await spaceRequest(SPACES_PATH, {
       method: "POST",
-      body: JSON.stringify(description === undefined ? { name } : { name, description }),
+      body: JSON.stringify(body),
     }),
   );
 }

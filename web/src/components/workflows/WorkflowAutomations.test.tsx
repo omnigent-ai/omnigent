@@ -142,6 +142,25 @@ describe("WorkflowAutomations", () => {
     expect(within(trigger!).getByText(/^Last run failed/)).toHaveClass("text-status-red");
   });
 
+  it("labels an automation whose last run was skipped because its host was offline", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      automationResponse([
+        { ...DAILY, last_run_status: "skipped", last_run_error_code: "no_online_host" },
+        { ...ISSUE_TRIGGER, last_run_error_code: "host_offline" },
+      ]),
+    );
+    renderAutomations();
+    const [skipped, failed] = await screen.findAllByTestId("workflow-automation");
+
+    expect(within(skipped!).getByTestId("workflow-automation-host-offline")).toHaveTextContent(
+      "Host offline",
+    );
+    expect(within(skipped!).queryByText(/^Last run failed/)).toBeNull();
+    // A failed run keeps its red warning and gets no label.
+    expect(within(failed!).queryByTestId("workflow-automation-host-offline")).toBeNull();
+    expect(within(failed!).getByText(/^Last run failed/)).toHaveClass("text-status-red");
+  });
+
   it("keeps loaded rows through a failed refresh, and says when none loaded or none run it", async () => {
     const client = renderAutomations();
     expect(await screen.findAllByTestId("workflow-automation")).toHaveLength(4);
