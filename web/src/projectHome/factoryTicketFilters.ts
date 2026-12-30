@@ -1,7 +1,7 @@
 // A Factory board's ticket filters. The URL carries them, so Back and Forward restore them;
 // this viewer's last choice on a project is saved in this browser for a return that names none.
 
-import type { TicketActions, TicketGroup } from "@/lib/factoryApi";
+import { LEAD_IDENTITY_ID, type TicketActions, type TicketGroup } from "@/lib/factoryApi";
 import { readJson, writeJson } from "./factoryBoardLanes";
 
 export const TICKET_GROUP_LABELS: Record<TicketGroup, string> = {
@@ -26,8 +26,7 @@ const NEEDS_PARAM = "needs";
 const OWNER_PARAM = "owner";
 const KIND_PARAM = "kind";
 const ASSIGNEE_PARAM = "assignee";
-/** The Lead's API id, or another role's 32 hex digits; empty is No role. */
-const ASSIGNEE_ID = /^(?:orchestrator|[0-9a-f]{32})?$/;
+const ROLE_ID = /^[0-9a-f]{32}$/;
 
 /** Owner, then Kind, takes precedence until they combine with each other and with Assignee. */
 function compatibleFilters(filters: TicketFilters): TicketFilters {
@@ -39,8 +38,12 @@ function compatibleFilters(filters: TicketFilters): TicketFilters {
   };
 }
 
+/** The Lead's API id, or another role's 32 hex digits; empty is No role. */
 function parseAssignee(value: unknown): string | undefined {
-  return typeof value === "string" && ASSIGNEE_ID.test(value) ? value : undefined;
+  return typeof value === "string" &&
+    (value === "" || value === LEAD_IDENTITY_ID || ROLE_ID.test(value))
+    ? value
+    : undefined;
 }
 
 /** Keep temporary intersection restrictions together so they can be lifted together. */

@@ -1207,10 +1207,11 @@ async function ticketPage(
   };
 }
 
-const FILTER_NAMES: Partial<Record<TicketGroup, string>> = { kind: "Kind", assignee: "Assignee" };
+type LaneFilterGroup = Exclude<TicketGroup, "owner">;
+const FILTER_NAMES: Record<LaneFilterGroup, string> = { kind: "Kind", assignee: "Assignee" };
 
 /** A server that ignores a filter it doesn't know echoes none, so its page isn't the filtered one. */
-function lanesFiltered<T>(page: T, group: TicketGroup, value: string | undefined): T {
+function lanesFiltered<T>(page: T, group: LaneFilterGroup, value: string | undefined): T {
   if (value !== undefined) {
     const applied = page as { group?: unknown; value?: unknown };
     if (applied.group !== group || applied.value !== value)

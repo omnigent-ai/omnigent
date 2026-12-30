@@ -1516,6 +1516,9 @@ async def test_assignee_filter_lists_counts_and_lanes_by_role(
     assert {row["id"] for row in no_role["data"]} == {
         ticket for ticket, value, stage in eligible if value == "" and stage == "open"
     }
+    if scenario == "needs":
+        return
+    # Refusals don't depend on Needs, so one scenario covers them.
     for refused in (
         {"assignee": "Builder"},
         {"assignee": role, "kind": "bug"},

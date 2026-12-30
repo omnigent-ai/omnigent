@@ -213,7 +213,6 @@ const PROJECT_VIEWS: readonly ProjectView[] = ["", "home", "rules"];
 // A close before identity resolves must survive leaving the project.
 const pendingPanelClears = new Map<string, { ticket?: boolean; sessions?: ProjectView[] }>();
 
-/** The view a project URL's tab names; the Board has no tab. */
 /** A Kind or Assignee filter counts its one lane; the summary can't filter by either. */
 function laneFilterOf(actions: TicketActions): { group: TicketGroup; value: string } | null {
   if (actions.kind !== undefined) return { group: "kind", value: actions.kind };
@@ -221,6 +220,7 @@ function laneFilterOf(actions: TicketActions): { group: TicketGroup; value: stri
   return null;
 }
 
+/** The view a project URL's tab names; the Board has no tab. */
 function projectViewTab(tab: string | null): ProjectView {
   return tab === "home" || tab === "rules" ? tab : "";
 }
