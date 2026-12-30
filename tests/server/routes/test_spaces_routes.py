@@ -38,6 +38,7 @@ from omnigent.server.auth import (
     UnifiedAuthProvider,
 )
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.spaces import service as space_service
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -782,6 +783,34 @@ async def test_an_agent_pages_through_every_record_with_its_authors(
             break
     assert [item["id"] for item in read] == [f"record-{index:03d}" for index in range(10, 200)]
     assert all(item["authors"]["created_by"] == {"you": False, "name": BOB} for item in read)
+
+    # A last page the labels make too long gets a cursor too, and the rest still comes once.
+    before: str | None = None
+    while True:
+        listed = await client.post(
+            f"{base}/rpc", json=_rpc(space, "list", limit=20, cursor=before), headers=_as(ALICE)
+        )
+        if listed.json()["result"]["next_cursor"] is None:
+            break
+        before = listed.json()["result"]["next_cursor"]
+    tail = [item["id"] for item in listed.json()["result"]["items"]]
+    assert before is not None and len(tail) > 1
+    monkeypatch.setattr(space_service, "_AGENT_PAGE_BYTES", 2 * 1024)
+    read = []
+    cursor = before
+    while True:
+        page = await client.post(
+            f"{base}/rpc", json=_rpc(space, "list", limit=20, cursor=cursor), headers=agent
+        )
+        assert page.status_code == 200, page.text
+        if cursor == before:
+            assert 0 < len(page.json()["result"]["items"]) < len(tail)
+            assert page.json()["result"]["next_cursor"] is not None
+        read += page.json()["result"]["items"]
+        cursor = page.json()["result"]["next_cursor"]
+        if cursor is None:
+            break
+    assert [item["id"] for item in read] == tail
 
 
 async def test_an_agent_reads_no_spaces_once_its_session_is_shared_for_comment(

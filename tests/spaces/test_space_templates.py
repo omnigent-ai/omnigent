@@ -1165,13 +1165,14 @@ def test_a_space_made_before_origins_named_their_template_still_opens(spaces: Fi
     "damaged",
     [
         b"{not json",
-        # Readable records: one that names no template, and ones whose name or publisher is
-        # there but not a string, which a copy would otherwise keep as missing.
+        # Readable records, each otherwise intact: one whose template ID isn't a string, and
+        # ones whose name or publisher is there but not a string, which a copy would otherwise
+        # keep as missing.
         {"template_id": 7},
         {"template_name": ["Synthetic course"]},
         {"publisher": 7},
     ],
-    ids=["unreadable", "no-template", "name-not-text", "publisher-not-text"],
+    ids=["unreadable", "template-not-text", "name-not-text", "publisher-not-text"],
 )
 def test_a_space_with_a_damaged_origin_opens_but_is_not_copied(
     spaces: Fixture, damaged: bytes | dict
@@ -1186,7 +1187,8 @@ def test_a_space_with_a_damaged_origin_opens_but_is_not_copied(
         state = ImmutableDocumentStore(spaces.store.space_files(made["id"]), "code/state")
         current = state.get("template", "source")
         assert current is not None
-        value = damaged if "template_id" in damaged else {**current.value, **damaged}
+        value = {**current.value, **damaged}
+        assert isinstance(value.get("revision_id"), str)
         state.replace("template", "source", value, current.version, "damage", person(2))
     else:
         # Damage the stored file itself, below the service.
