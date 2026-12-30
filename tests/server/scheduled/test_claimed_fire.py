@@ -48,6 +48,7 @@ from omnigent.server.scheduled.fire import (
     ClaimedRunExecutor,
     FireDeps,
     RunnerConnectRateLimited,
+    build_run_now,
     timer_route_host_id,
 )
 from omnigent.server.scheduled.schedule import (
@@ -2684,22 +2685,13 @@ async def test_a_reminder_wakes_the_sandbox_its_session_runs_in(store, monkeypat
     send.assert_awaited_once()
 
 
-@pytest.mark.parametrize(
-    ("trigger", "resumed"),
-    [
-        ("scheduled", False),
-        ("persons_run_now", True),
-        ("agents_run_now", False),
-        ("retried_run_now", False),
-    ],
-)
-async def test_only_a_persons_own_run_now_resumes_a_sandbox_that_backs_off(
-    store, db_uri, monkeypatch, trigger, resumed
-) -> None:
-    """A person waiting on their Run now gets the one resume a message of theirs would.
+async def _sandbox_session_backing_off(
+    store: SqlAlchemyScheduledTaskStore, db_uri: str
+) -> SimpleNamespace:
+    """A continuing task whose session's sandbox is offline and has just failed to start.
 
-    Nobody waits on a scheduled run, a Run now made with an agent session's scoped
-    credentials, or a retry, so the relaunch backoff refuses them without a resume.
+    Its provider records each resume and fails it. Returns the claimed scheduled
+    occurrence, those resumes, the launch tracker and the fire deps.
     """
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.managed_hosts import (
@@ -2710,7 +2702,6 @@ async def test_only_a_persons_own_run_now_resumes_a_sandbox_that_backs_off(
     from omnigent.stores.host_store import HostStore
     from tests.server.helpers import FakeSandboxLauncher
 
-    _allow_input_policy(monkeypatch)
     claimed = _claim(
         store,
         max_retries=1,
@@ -2757,55 +2748,92 @@ async def test_only_a_persons_own_run_now_resumes_a_sandbox_that_backs_off(
         workspace=launch.workspace,
         conversation_id=_CONV_ID,
     )
-    # The session's sandbox has just failed to start.
     tracker = ManagedLaunchTracker()
     tracker.begin(_CONV_ID)
     tracker.fail(_CONV_ID, "the sandbox never connected")
     registry = HostRegistry()
     app_state = _wake_app_state(hosts, registry)
     app_state.sandbox_config, app_state.managed_launches = deployment, tracker
-    executor = ClaimedRunExecutor(
-        _deps(
-            store,
-            conversation_store=conversations,
-            host_store=hosts,
-            host_registry=registry,
-            sandbox_config=deployment,
-            managed_launches=tracker,
-            app_state=app_state,
-            startup_inputs=FakeStartupInputs(),
-        )
+    deps = _deps(
+        store,
+        conversation_store=conversations,
+        host_store=hosts,
+        host_registry=registry,
+        sandbox_config=deployment,
+        managed_launches=tracker,
+        app_state=app_state,
+        startup_inputs=FakeStartupInputs(),
     )
+    return SimpleNamespace(claimed=claimed, resumes=resumes, tracker=tracker, deps=deps)
+
+
+@pytest.mark.parametrize(
+    ("requester", "resumed"), [("person", True), ("agent", False), ("retry", False)]
+)
+async def test_only_a_persons_own_run_now_resumes_a_sandbox_that_backs_off(
+    store, db_uri, requester, resumed
+) -> None:
+    """A person waiting on their Run now gets the one resume a message of theirs would.
+
+    Nobody waits on a scheduled run, a Run now made with an agent session's scoped
+    credentials, or a retry, so the relaunch backoff refuses them without a resume.
+    """
+    session = await _sandbox_session_backing_off(store, db_uri)
+    claimed = session.claimed
+    executor = ClaimedRunExecutor(session.deps)
     leases = [claimed.lease]
     try:
         await asyncio.wait_for(executor.fire(claimed.task, claimed.lease), 10)
-        if trigger != "scheduled":
-            key = manual_trigger_key(_CONV_ID if trigger == "agents_run_now" else None)
-            if trigger == "retried_run_now":
-                key = retry_trigger_key(key)
-            now = int(claimed.clock.now())
-            requested = store.request_manual_run(
-                claimed.task, now=now, trigger_key=key, host_id=sandbox
-            )
-            assert requested is not None
-            pending = store.claim_pending_run(requested, now=now, lease_seconds=_LEASE_SECONDS)
-            assert pending is not None
-            leases.append(
-                StartupLease(
-                    store, pending[1], now=claimed.clock.now, lease_seconds=_LEASE_SECONDS
-                )
-            )
-            await asyncio.wait_for(executor.fire(pending[0], leases[-1]), 10)
+        key = manual_trigger_key(_CONV_ID if requester == "agent" else None)
+        if requester == "retry":
+            key = retry_trigger_key(key)
+        now = int(claimed.clock.now())
+        requested = store.request_manual_run(
+            claimed.task, now=now, trigger_key=key, host_id=claimed.lease.run.host_id
+        )
+        assert requested is not None
+        pending = store.claim_pending_run(requested, now=now, lease_seconds=_LEASE_SECONDS)
+        assert pending is not None
+        leases.append(
+            StartupLease(store, pending[1], now=claimed.clock.now, lease_seconds=_LEASE_SECONDS)
+        )
+        await asyncio.wait_for(executor.fire(pending[0], leases[-1]), 10)
     finally:
         await _drain_managed_launches()
 
     runs = [store.get_run(lease.run.id) for lease in leases]
-    assert [(run.status, run.error_code) for run in runs] == [("failed", "launch_failed")] * len(
-        leases
-    )
+    assert [(run.status, run.error_code) for run in runs] == [("failed", "launch_failed")] * 2
     # Only the person's Run now reached the provider, and its failure extends the backoff.
-    assert len(resumes) == (1 if resumed else 0)
-    backoff = tracker.unattended_backoff(_CONV_ID)
+    assert len(session.resumes) == (1 if resumed else 0)
+    backoff = session.tracker.unattended_backoff(_CONV_ID)
+    assert backoff is not None and backoff[0].failures == (2 if resumed else 1)
+    assert fire_mod._PERSON_WAITING.get() is False
+
+
+@pytest.mark.parametrize(("requester", "resumed"), [("person", True), ("agent", False)])
+async def test_only_a_persons_legacy_run_now_resumes_a_sandbox_that_backs_off(
+    store, db_uri, requester, resumed
+) -> None:
+    """Without automations v2, Run now's background fire still knows who is waiting."""
+    session = await _sandbox_session_backing_off(store, db_uri)
+    task = session.claimed.task
+    run_now = build_run_now(session.deps)
+    try:
+        started = await run_now(
+            task.workspace_id,
+            task.id,
+            authorized_session_id=_CONV_ID if requester == "agent" else None,
+        )
+        assert started is True
+        await asyncio.wait_for(asyncio.gather(*list(fire_mod._PENDING_FIRES)), 10)
+    finally:
+        await _drain_managed_launches()
+
+    runs, _ = store.list_runs(task.id)
+    manual = [run for run in runs if run.id != session.claimed.lease.run.id]
+    assert [(run.status, run.error_code) for run in manual] == [("failed", "launch_failed")]
+    assert len(session.resumes) == (1 if resumed else 0)
+    backoff = session.tracker.unattended_backoff(_CONV_ID)
     assert backoff is not None and backoff[0].failures == (2 if resumed else 1)
     assert fire_mod._PERSON_WAITING.get() is False
 
