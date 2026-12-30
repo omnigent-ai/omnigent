@@ -898,24 +898,7 @@ def test_a_publish_that_fails_only_in_clearing_its_pending_draft_still_succeeds(
 def test_only_the_owners_own_read_repairs_the_owner_a_template_names(spaces: Fixture) -> None:
     app = publish_template(spaces)
     spaces.access.share(app, 3, EDIT)
-    state = ImmutableDocumentStore(spaces.store.space_files(app["id"]), "code/state")
-
-    def named() -> str:
-        current = state.get("settings", "current")
-        assert current is not None
-        return current.value["owner_id"]
-
-    # As a publisher could write them, or as a move to another owner leaves them.
-    current = state.get("settings", "current")
-    assert current is not None
-    state.replace(
-        "settings",
-        "current",
-        {**current.value, "owner_id": person(3)},
-        current.version,
-        "forged",
-        person(3),
-    )
+    named = _name_another_owner(spaces, app)
     spaces.service(3).get(app["id"])
     assert named() == person(3)
     assert spaces.service(1).get(app["id"])["owner_id"] == person(1)
@@ -958,8 +941,16 @@ class CaseBlindAccess(GrantedAccess):
 
 
 def test_listing_templates_repairs_one_whose_settings_name_someone_else(spaces: Fixture) -> None:
+    from omnigent.stores.space_store.deadline import write_fence
+
     app = publish_template(spaces)
     named = _name_another_owner(spaces, app)
+
+    # Under a fence admitted for no one space (the owner-side cache's), the listing leaves the
+    # repair, a write to the space, to a request admitted for it, as listing spaces does.
+    with write_fence(60.0):
+        assert spaces.service(1).templates()["items"] == []
+    assert named() == person(3)
 
     # Not left out of its owner's templates until they open the space: the listing repairs it.
     items = spaces.service(1).templates()["items"]
