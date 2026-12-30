@@ -574,6 +574,8 @@ class FactoryRuntime:
         self.slack_reply_instructions: Callable[[Conversation, str, bool], str | None] | None = (
             None
         )
+        # Deployment-owned browser links; never derive an origin from a tool argument.
+        self.ticket_url: Callable[[Ticket], str | None] | None = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.scheduled_task_store = scheduled_task_store

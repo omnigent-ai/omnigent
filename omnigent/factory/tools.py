@@ -385,12 +385,15 @@ _RECEIPT_EVENT_KEYS = ("id", "position", "kind")
 def _write_receipt(result: Any) -> Any:
     """A board write's receipt: the ticket's identity and place, and the new comment's
     id and position. The ticket's description and state come from ``ticket_get``."""
+    ticket = result["ticket"] if isinstance(result, dict) and "comment" in result else result
+    receipt = {key: ticket[key] for key in _RECEIPT_TICKET_KEYS}
+    receipt["ticket_url"] = ticket.get("ticket_url")
     if isinstance(result, dict) and "comment" in result:
         return {
-            "ticket": {key: result["ticket"][key] for key in _RECEIPT_TICKET_KEYS},
+            "ticket": receipt,
             "comment": {key: result["comment"][key] for key in _RECEIPT_EVENT_KEYS},
         }
-    return {key: result[key] for key in _RECEIPT_TICKET_KEYS}
+    return receipt
 
 
 def _opener_item_id(
@@ -971,7 +974,8 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "ticket_get",
         "Read one ticket, with its open ask and completed_at: when it entered the end "
-        "stages it's in now, or null." + _SCOPE,
+        "stages it's in now, or null. ticket_url is its canonical browser link, or null "
+        "when trusted UI context or a stable ticket number is unavailable." + _SCOPE,
         _TicketRef,
         _in_thread(tickets.get_ticket, "ticket_id"),
     ),
@@ -1008,7 +1012,8 @@ TOOLS: tuple[_Tool, ...] = (
         "Source labels and approvals are not copied; the actual filer is recorded for audit. "
         "Ordinary approval rules use the chosen requester. "
         "Returns a receipt: the ticket's id, number, title, stage_id, labels and "
-        "last_position. ticket_get reads the whole ticket." + _SCOPE,
+        "last_position, plus ticket_url (canonical browser link, or null). "
+        "ticket_get reads the whole ticket." + _SCOPE,
         TicketCreate,
         _receipted(tickets.create_ticket, TicketCreateRequest),
     ),
@@ -1023,7 +1028,8 @@ TOOLS: tuple[_Tool, ...] = (
         "@mention of who decides; a plain comment raises no ask. "
         "Pass one-line choices without @ in ask_options; keep them readable in the question too. "
         "The asker is recorded for audit. Returns a receipt: the ticket's id, number, "
-        "title, stage_id, labels and last_position, plus ask (reason and responders, or null). "
+        "title, stage_id, labels and last_position, plus ticket_url (canonical browser link, "
+        "or null) and ask (reason and responders, or null). "
         "ticket_get reads the whole ticket." + _SCOPE,
         _TicketUpdate,
         _receipted(tickets.update_ticket, TicketUpdateRequest, "ticket_id", include_ask=True),

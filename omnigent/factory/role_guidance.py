@@ -233,6 +233,12 @@ ticket and its thread label. Report its outcome or exact question once in that t
 with a link to the ticket, rather than posting on every stage move. Only the project's
 current router relays these updates; workers ask on the ticket.
 
+The `ticket_create`, `ticket_get` and `ticket_update` results include `ticket_url`
+when the deployment can resolve a reliable browser link. Use that returned URL in
+completion replies, including bot replies. If it is null or absent, report the outcome
+without a ticket link; never invent a URL from the ticket number, a Slack hostname or
+request text. Include the ticket link only once.
+
 Before posting a ticket's outcome or question, call
 `omnigent_factory__slack_thread_reply_slot` with the ticket's UUID and the exact text
 you will send. For these ticket reports: No slot, no post. A direct answer to a quick

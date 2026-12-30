@@ -688,7 +688,22 @@ def _session_view(link: TicketSession) -> dict[str, Any]:
 
 
 def _shown(factory: FactoryRuntime, project: Project, ticket: Ticket) -> dict[str, Any]:
-    return ticket_view(ticket, _roles_for(factory, project, [ticket.labels]))
+    return {
+        **ticket_view(ticket, _roles_for(factory, project, [ticket.labels])),
+        "ticket_url": _ticket_url(factory, ticket),
+    }
+
+
+def _ticket_url(factory: FactoryRuntime, ticket: Ticket) -> str | None:
+    """Resolve a browser link only through the deployment's trusted UI context."""
+    if ticket.number is None or factory.ticket_url is None:
+        return None
+    try:
+        return factory.ticket_url(ticket)
+    except Exception:
+        # A missing link must not turn a published write into a retryable failure.
+        logger.warning("Could not resolve a Factory ticket link", exc_info=True)
+        return None
 
 
 def _with_ask(
@@ -1830,6 +1845,7 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
     )
     return {
         **ticket_view(ticket, _view_roles(caller.project, names, [ticket.labels])),
+        "ticket_url": _ticket_url(factory, ticket),
         "ask": ask.view(owner=caller.project.user_id) if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }

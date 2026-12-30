@@ -70,6 +70,60 @@ def service(store: Any, db_uri: str, project: str) -> Any:
         factory.close()
 
 
+@pytest.mark.parametrize("context", ["available", "unset", "missing", "failed"])
+@pytest.mark.parametrize("stage_id", ["open", "done"])
+def test_ticket_urls_in_reads_and_write_receipts(
+    service: Any, context: str, stage_id: str
+) -> None:
+    from omnigent.factory.tools import _write_receipt
+    from omnigent.planes.api import TicketReceipt, TicketUpdateReceipt
+
+    factory, owner = service
+    resolved = []
+
+    def ticket_url(ticket: ticket_store.Ticket) -> str | None:
+        resolved.append((ticket.project_id, ticket.id, ticket.number))
+        if context == "failed":
+            raise RuntimeError("UI context unavailable")
+        if context == "missing":
+            return None
+        return f"https://app.example.com/proxy/6767/projects/{ticket.project_id}/T-{ticket.number}"
+
+    if context != "unset":
+        factory.ticket_url = ticket_url
+    created = _write_receipt(tickets.create_ticket(factory, owner, title="Fix", stage_id=stage_id))
+    updated = _write_receipt(tickets.update_ticket(factory, owner, created["id"], title="Fixed"))
+    read = tickets.get_ticket(factory, owner, created["id"])
+    expected = (
+        f"https://app.example.com/proxy/6767/projects/{owner.project.id}/T-1"
+        if context == "available"
+        else None
+    )
+    assert [result["ticket_url"] for result in (created, updated, read)] == [expected] * 3
+    assert TicketReceipt.model_validate(created).ticket_url == expected
+    assert TicketUpdateReceipt.model_validate(updated).ticket_url == expected
+    assert resolved == ([(owner.project.id, created["id"], 1)] * 3 if context != "unset" else [])
+    assert "description" not in created and "description" not in updated
+    # A denied read cannot invoke the provider or disclose its workspace context.
+    with pytest.raises(OmnigentError):
+        tickets.get_ticket(factory, replace(owner, level=0), created["id"])
+    assert len(resolved) == (0 if context == "unset" else 3)
+
+
+def test_ticket_without_number_has_no_url(service: Any) -> None:
+    factory, owner = service
+    # Simulate a deployment where the existing ticket-number readiness gate is off.
+    factory._ticket_numbers_ready = lambda: False
+
+    def unexpected(ticket: ticket_store.Ticket) -> str:
+        pytest.fail("A ticket without a stable number cannot have a numbered UI link")
+
+    factory.ticket_url = unexpected
+    created = tickets.create_ticket(factory, owner, title="Unnumbered")
+    assert created["number"] is None and created["ticket_url"] is None
+    assert tickets.get_ticket(factory, owner, created["id"])["ticket_url"] is None
+
+
 @contextlib.contextmanager
 def queries(store: Any) -> Any:
     captured = []

@@ -735,15 +735,22 @@ async def test_ticket_events_pages_since_position(
     ],
     ids=["create", "update", "update-ask", "comment"],
 )
+@pytest.mark.parametrize("url_context", [False, True])
 async def test_write_tools_return_a_receipt_without_the_ticket_body(
     client_for: Any,  # noqa: F811
     db_uri: str,
     tool: str,
     arguments: dict[str, Any],
+    url_context: bool,
 ) -> None:
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    factory = client._transport.app.state.factory
+    if url_context:
+        factory.ticket_url = lambda ticket: (
+            f"https://app.example.com/projects/{ticket.project_id}/T-{ticket.number}"
+        )
     agent = _agent_in(db_uri, project_id)
     body = "Receipt body marker. " * 80
     failed, ticket = await _call(client, agent, "ticket_create", title="Receipt", description=body)
@@ -764,6 +771,12 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
         assert {"id", "position"} <= result["comment"].keys(), result
     failed, full = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
     assert not failed and full["description"] == body, full
+    expected_url = (
+        f"https://app.example.com/projects/{project_id}/T-{receipt['number']}"
+        if url_context
+        else None
+    )
+    assert receipt["ticket_url"] == full["ticket_url"] == expected_url
     # Update receipts expose routing from the write without returning the question text.
     if tool == "ticket_update":
         if "add_labels" in arguments:
