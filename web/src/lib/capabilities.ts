@@ -1158,6 +1158,13 @@ export function getCachedServerInfo(): ServerInfo | null {
   return cachedServerInfo;
 }
 
+/** Forget the cached server info so the next test starts as a cold boot. */
+export function resetServerInfoForTests(): void {
+  cachedServerInfo = null;
+  pendingServerInfo = null;
+  serverInfoUpdatedAt = 0;
+}
+
 /**
  * Whether Members can load here. Only a server that reports false, because it
  * mounts no user directory, rules it out. On a server that predates the field,

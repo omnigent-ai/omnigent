@@ -20,7 +20,7 @@ import {
   useNavigate,
   useParams,
 } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import type { ProjectSummary } from "@/hooks/useConversations";
@@ -30,7 +30,12 @@ import { TasksPage } from "@/pages/TasksPage";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/capabilities";
+import {
+  FALLBACK_SERVER_INFO,
+  resetServerInfoForTests,
+  resolveServerInfo,
+  type ServerInfo,
+} from "@/lib/capabilities";
 import {
   factoryKeys,
   type ConnectionRule,
@@ -1387,6 +1392,8 @@ async function mountPushBoard(
     agents_total_capped: false,
   };
   await resolveIdentity();
+  // Later tests in this file expect a cold server-info cache.
+  onTestFinished(resetServerInfoForTests);
   await resolveServerInfo(true);
   const mounted = mount(
     <Routes>
