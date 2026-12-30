@@ -64,8 +64,8 @@ def test_a_captured_create_is_verified_rather_than_read_from_stdout() -> None:
 
     ops = PULL_REQUESTS.shell_pr_operations([_segment("echo", "$pr"), captured])
 
-    assert ops[0] == ShellPrOp(tracks=True, creates=True, target=None, content_only=True)
-    [lookup] = [op for op in ops if op.creates and op.resolve_result is not None]
+    [lookup] = ops
+    assert lookup.creates
     assert isinstance(lookup.resolve_result, functools.partial)
     assert lookup.resolve_result.keywords["mixed"] is True
 

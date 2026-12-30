@@ -303,13 +303,18 @@ def _observe_without_metadata(monkeypatch: pytest.MonkeyPatch, command: str, std
     return {entry.url: entry.relationship for entry in SessionPrRegistry("conv_captured").list()}
 
 
-def test_a_captured_read_keeps_the_outer_commands_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gh: list[list[str]]
+@pytest.mark.parametrize(
+    "command,url",
+    [
+        ('PR=$(gh pr view --json url -q .url); gh pr edit "$PR" --add-label x', NEW),
+        ("pr=$(gh pr create --fill); gh pr edit --add-label x", OLD),
+    ],
+)
+def test_a_captured_command_keeps_the_outer_commands_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gh: list[list[str]], command: str, url: str
 ) -> None:
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
-    command = 'PR=$(gh pr view --json url -q .url); gh pr edit "$PR" --add-label x'
-    assert _observe_without_metadata(monkeypatch, command, f"{NEW}\n") == {NEW: "worked_on"}
-    assert _pr_lookups(gh) == []
+    assert _observe_without_metadata(monkeypatch, command, f"{url}\n") == {url: "worked_on"}
 
 
 @pytest.mark.parametrize(
@@ -347,6 +352,8 @@ def test_creates_inside_substitutions_record_the_printed_pr(
         'pr=$(gh pr create --fill) || echo "$pr"',
         "unused() { pr=$(gh pr create --fill); }\necho " + NEW,
         "echo $'it\\'s $(gh pr create --fill)'",
+        "false && pr=$(gh pr edit " + NEW + " --title x)\ntrue",
+        'echo "${x:-$(gh pr create --fill)}"',
     ],
 )
 def test_substitutions_without_a_create_record_nothing(

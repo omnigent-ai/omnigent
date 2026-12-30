@@ -471,6 +471,7 @@ def _substitution_bodies(command: str) -> list[str] | None:
     """
     bodies: list[str] = []
     quote: str | None = None
+    parameter_depth = 0
     heredocs: list[_Heredoc] = []
     index = 0
     while index < len(command):
@@ -480,7 +481,15 @@ def _substitution_bodies(command: str) -> list[str] | None:
             index += 1
         elif char == "\\":
             index += 2
+        elif command.startswith("${", index):
+            parameter_depth += 1
+            index += 2
+        elif char == "}" and parameter_depth:
+            parameter_depth -= 1
+            index += 1
         elif char == "`" or command.startswith("$(", index):
+            if parameter_depth:
+                return None
             if command.startswith("$((", index):
                 end = _arithmetic_end(command, index + 1)
                 body = None

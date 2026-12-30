@@ -626,7 +626,7 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
     )
     ops: list[ShellPrOp] = []
     for (tokens, field, projection), was_captured in zip(commands, captured, strict=True):
-        if was_captured and not _tracks_pr(tokens):
+        if was_captured:
             continue
         parse_result = None
         if field:
@@ -649,21 +649,24 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
                 tracks=_tracks_pr(tokens),
                 creates=_creates_pr(tokens),
                 target=_command_target(tokens),
-                # Captured stdout reaches the tool output only as the enclosing command prints it.
-                content_only=was_captured
-                or _content_only(tokens)
-                or (field is not None and not output_eligible),
+                content_only=_content_only(tokens) or (field is not None and not output_eligible),
                 parse_result=parse_result,
             )
         )
     from omnigent.runner.git_providers.github_created import created_lookup
     from omnigent.runner.git_providers.github_push import push_operation
 
-    if any(op.creates and op.target is None for op in ops):
-        # Reads beside a create make its printed URLs ambiguous; verify them instead.
+    create_capture_flags = [
+        was_captured
+        for (tokens, _, _), was_captured in zip(commands, captured, strict=True)
+        if _creates_pr(tokens) and _command_target(tokens) is None
+    ]
+    if create_capture_flags:
+        # Captured creates and reads make printed URLs ambiguous; verify them instead.
         ops.append(
             created_lookup(
-                mixed=any(not op.tracks or op.content_only for op in ops),
+                mixed=any(create_capture_flags)
+                or any(not op.tracks or op.content_only for op in ops),
                 excluded=explicit_targets,
                 excluded_numbers=frozenset(
                     number
