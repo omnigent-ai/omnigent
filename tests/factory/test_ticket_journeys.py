@@ -26,7 +26,7 @@ from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.stores.project_store.access import Grant, Page
 
 # Reuse the existing ASGI server fixtures.
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests._helpers.websocket import receive_json_before
 from tests.server.conftest import _first_party_origin_on_asgi as _first_party_origin_on_asgi
 from tests.server.conftest import mock_llm as mock_llm
@@ -3757,3 +3757,59 @@ async def test_priority_listing_pages_and_filter_refusals(board: Any) -> None:
         f"&stage_id={stage}&completed_since=0",
     ):
         await call("GET", "?order=priority" + filters, status=400)
+
+
+async def test_expected_position_guards_ticket_writes(board: Any, db_uri: str) -> None:
+    """Guards an intervening ask and assignee change from stale HTTP writes."""
+    call = board.request
+    _share(db_uri, board.project, LEVEL_EDIT)
+    created = await call("POST", title="Guarded work")
+    path = "/" + created["id"]
+    position = created["last_position"]
+    current = await call("PATCH", path, title="Current", expected_last_position=position)
+    posted = await call(
+        "POST",
+        path + "/comments",
+        text="Current comment",
+        expected_last_position=current["last_position"],
+    )
+    before_ask = posted["ticket"]["last_position"]
+    asked = await call(
+        "PATCH",
+        path,
+        add_labels=[{"key": "needs-human", "value": "Choose"}],
+        comment=f"@{BOB} Which option?",
+    )
+    assigned = await call("PATCH", path, add_labels=[{"key": "assignee", "value": BOB}])
+    assert asked["ask"] is not None
+    before = await call("GET", path)
+    events = (await call("GET", path + "/events"))["data"]
+    for method, suffix, body in (
+        ("POST", path + "/comments", {"text": "Old answer", "expected_last_position": before_ask}),
+        ("PATCH", path, {"comment": "Old answer", "expected_last_position": before_ask}),
+        ("PATCH", path, {"expected_last_position": before_ask}),
+        ("PATCH", path, {"expected_last_position": 0}),
+        ("POST", path + "/comments", {"text": "Old", "expected_last_position": 0}),
+    ):
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            await call(method, suffix, user=AS_BOB, status=409, **body)
+        assert not [sql for sql in statements if is_write_statement(sql)]
+    assert await call("GET", path) == before
+    assert (await call("GET", path + "/events"))["data"] == events
+    for invalid in (-1, 2**31, True, 1.0, "1"):
+        await call("PATCH", path, title="Invalid", expected_last_position=invalid, status=422)
+        await call(
+            "POST", path + "/comments", text="Invalid", expected_last_position=invalid, status=422
+        )
+    notifications = []
+    remove_listener = board.factory.on_ticket_events(notifications.append)
+    try:
+        unchanged = await call("PATCH", path, expected_last_position=assigned["last_position"])
+    finally:
+        remove_listener()
+    assert unchanged == before
+    assert notifications == []
+    assert (await call("GET", path + "/events"))["data"] == events
+    await call("POST", path + "/comments", text="Legacy comment")
+    legacy = await call("PATCH", path, title="Legacy edit")
+    assert legacy["title"] == "Legacy edit"
