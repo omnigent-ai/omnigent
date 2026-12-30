@@ -791,10 +791,18 @@ os_env:
 ```
 
 `auto` and an omitted `type` resolve identically. `type: null` and `type: none`
-both explicitly disable the sandbox. For the full set of sandbox options, how
-to share one policy across `sys_os_*` and terminals, and how to set up network
-egress rules, see the `sandbox:` examples below and the sandbox source under
-`omnigent/inner/`.
+both explicitly disable the sandbox. For a Databricks-provider `codex` agent,
+leaving `os_env` or `sandbox` unset still uses the platform sandbox and the
+signer's single model route. An explicit `none` or `null` runs without that
+Omnigent sandbox and connects directly using the configured gateway and
+auth command, or the Databricks profile fallback. The worker can access host
+credentials and network resources available to its user; any outer host sandbox
+still applies. `model_egress` and `executor.config.broker_gateway` require an
+active sandbox and cannot be combined with this direct route.
+
+For the full set of sandbox options, how to share one policy across `sys_os_*`
+and terminals, and how to set up network egress rules, see the `sandbox:`
+examples below and the sandbox source under `omnigent/inner/`.
 
 `sandbox.docker_build` is an experimental boolean request for Linux bwrap
 build support, and defaults to `false`. This release has no build engine:
