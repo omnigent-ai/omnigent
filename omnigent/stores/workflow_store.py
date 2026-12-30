@@ -138,7 +138,7 @@ class WorkflowStore:
         for value, (field, limit) in zip(stored, limits, strict=True):
             if len(value) > limit:
                 raise InvalidWorkflowError(
-                    f"{field}: {len(value)} stored bytes; the limit is {limit}"
+                    f"{field}: {len(value)} stored bytes after compression; the limit is {limit}"
                 )
         return stored
 
