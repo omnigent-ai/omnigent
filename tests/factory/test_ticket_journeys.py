@@ -3884,6 +3884,17 @@ async def test_priority_routes_keep_pages_markers_and_counts_aligned(
         assert next(row for row in counts["stages"] if row["id"] == "open")["count"] == len(
             expected
         )
+    for suffix, missing in (
+        ("/counts", ["group", "value"]),
+        ("/counts?group=owner", ["value"]),
+        ("/counts?value=example", ["group"]),
+    ):
+        detail = (await call("GET", suffix, status=422))["detail"]
+        assert isinstance(detail, list)
+        assert detail == [
+            {"type": "missing", "loc": ["query", name], "msg": "Field required", "input": None}
+            for name in missing
+        ]
     for endpoint, base in (
         ("", "stage_id=open&"),
         ("/summary", ""),

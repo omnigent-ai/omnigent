@@ -16,6 +16,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, model_validator
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
@@ -678,7 +679,19 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             )
             return {**page, **_priority_echo(priority)}
         if group is None or values is None:
-            raise HTTPException(422, "group and value are required without priority")
+            # Preserve FastAPI's missing-field response and validation audit attributes.
+            raise RequestValidationError(
+                [
+                    {
+                        "type": "missing",
+                        "loc": ("query", name),
+                        "msg": "Field required",
+                        "input": None,
+                    }
+                    for name, value in (("group", group), ("value", values))
+                    if value is None
+                ]
+            )
         page = await run(
             request,
             caller,
