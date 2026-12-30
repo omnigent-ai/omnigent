@@ -4,7 +4,7 @@ import { factoryKeys } from "@/lib/factoryApi";
 import { serve, mount, comment } from "@/projectHome/projectFileViewerTestUtils";
 import { encodePdfAnchor } from "./pdfCommentHelpers";
 import { useEffect, useRef, type ReactNode } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { FileContentResponse } from "@/hooks/useFileContent";
 
 vi.hoisted(() => {
@@ -98,6 +98,10 @@ const data: FileContentResponse = {
   bytes: 4,
 };
 const onSelect = () => {};
+
+beforeAll(async () => {
+  await import("./FileViewer");
+});
 
 afterEach(() => {
   cleanup();

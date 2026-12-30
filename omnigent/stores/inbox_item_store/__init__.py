@@ -44,7 +44,8 @@ class NewInboxItem:
     :param title: One-line summary.
     :param body_md: Markdown body.
     :param links: Evidence links; the first is the primary link.
-    :param actions: Agent-defined actions, each ``{"label": ..., "prompt": ...}``.
+    :param actions: Agent-defined actions, each ``{"label": ..., "prompt": ...}``
+        plus an optional ``"target"``.
     :param media: Validated rich-content blocks, possibly empty.
     :param primary_link: Canonical form of the first link, or ``None``.
     :param topic: Normalized topic slug.

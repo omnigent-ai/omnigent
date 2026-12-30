@@ -42,7 +42,9 @@ STEP_ID_MAX_CHARS = 64
 _STEP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 NOTE_BODY_MAX_BYTES = 4096
 PLAN_MAX_STEPS = 100
-PLAN_MAX_RAW_BYTES = 32 * 1024
+# A plan must also fit MAX_STORED_VALUE_BYTES once compressed, about 45 KiB of prose.
+# This cap keeps a whole plan within one agent tool result.
+PLAN_MAX_RAW_BYTES = 64 * 1024
 # A plan's name says its goal in a few words, e.g. "Cut GET /orders p95 by 20%". A
 # saved workflow's name, which a run's plan takes, is stored in a VARCHAR(80) column.
 PLAN_NAME_MAX_CHARS = 80

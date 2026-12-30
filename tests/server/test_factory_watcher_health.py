@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -10,8 +11,16 @@ import pytest
 
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.factory.beta.connection_rules import ConnectionRule
-from omnigent.factory.beta.watcher_health import GrantObservation, WatcherHealth, watcher_health
+from omnigent.factory.beta.watcher_health import (
+    MANAGER_OPERATION_TIMEOUT_SECONDS,
+    GrantObservation,
+    WatcherHealth,
+    manager_session_matches,
+    watcher_health,
+)
+from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from tests.server.test_factory_connection_rule_ownership import _rule
 
@@ -20,7 +29,7 @@ REPAIR = WatcherHealth("needs_repair", "repair_watcher")
 
 def watcher_prompt(rule: ConnectionRule) -> str:
     """A prompt whose trigger header names *rule*, as a Connections watcher's does."""
-    target = {"projectId": rule.project_id, "ruleId": rule.id, "generation": 1}
+    target = {"projectId": rule.project_id, "ruleId": rule.id}
     config = {"source": rule.provider, "factoryTarget": target}
     return f"<!-- omnigent-trigger v1 {json.dumps(config)} -->\nWatch"
 
@@ -63,25 +72,27 @@ def _health(
     task: ScheduledTask | None,
     session: Conversation | None,
     *,
-    project_agent_id: str | None = "example-agent",
     lead_started: bool = True,
     grant: GrantObservation = "ok",
     can_manage: bool = True,
-    task_owned: bool = True,
     task_has_grants: bool = False,
-    session_usable: bool = True,
+    session_usable: bool | None = None,
 ) -> WatcherHealth:
+    if session_usable is None:
+        # The route's continuation check includes this match.
+        target = f"{rule.project_id}:{rule.id}"
+        session_usable = task is not None and manager_session_matches(task, session, target=target)
     return watcher_health(
-        rule,
+        PROVIDERS[rule.provider],
+        {**rule.extra, **asdict(rule)},
         task,
         session,
-        project_agent_id=project_agent_id,
-        lead_started=lead_started,
-        grant=grant,
-        can_manage=can_manage,
-        task_owned=task_owned,
+        target=WatcherTarget(rule.project_id, rule.id, "connection_rule"),
+        lead_started=lambda: lead_started,
         task_has_grants=task_has_grants,
         session_usable=session_usable,
+        grant=grant,
+        can_manage=can_manage,
     )
 
 
@@ -95,9 +106,10 @@ def test_healthy_is_pure_and_ignores_unknown_grant(watcher: Any) -> None:
 
 
 @pytest.mark.parametrize("lead_started", [False, True])
-def test_missing_task_always_needs_repair(watcher: Any, lead_started: bool) -> None:
+def test_missing_task_needs_repair(watcher: Any, lead_started: bool) -> None:
     rule, _, _ = watcher
-    assert _health(rule, None, None, lead_started=lead_started) == REPAIR
+    expected = REPAIR if lead_started else replace(REPAIR, state="lead_not_started")
+    assert _health(rule, None, None, lead_started=lead_started) == expected
 
 
 @pytest.mark.parametrize(
@@ -108,13 +120,41 @@ def test_missing_task_always_needs_repair(watcher: Any, lead_started: bool) -> N
         {"prompt": "edited"},
         {"state": "deleted"},
         {"state": "completed"},
-        {"agent_id": "previous-project-agent"},
         {"session_id": None},
+        {"project_id": "example-project"},
     ],
 )
 def test_invalid_task_needs_repair(watcher: Any, changes: dict[str, Any]) -> None:
     rule, task, session = watcher
     assert _health(rule, replace(task, **changes), session) == REPAIR
+
+
+@pytest.mark.parametrize("held_by", ["no_task", "current", "displaced"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_an_operation_in_progress_is_starting_until_it_expires(
+    watcher: Any, held_by: str, expired: bool
+) -> None:
+    rule, task, session = watcher
+    started_at = int(time.time()) - (MANAGER_OPERATION_TIMEOUT_SECONDS if expired else 0)
+    rule = replace(rule, manager_operation={"token": "example", "started_at": started_at})
+    observed = {"no_task": None, "current": task, "displaced": replace(task, id="other")}[held_by]
+    health = _health(rule, observed, session if observed is not None else None)
+    if held_by == "displaced":
+        # An operation never hides a task the connection doesn't name.
+        assert health == REPAIR
+    elif expired:
+        reason = "A previous repair did not finish; click Repair. Polling is held."
+        assert health == replace(REPAIR, reason=reason)
+    else:
+        reason = "Repair is in progress; polling is held."
+        assert health == WatcherHealth("starting", reason=reason)
+
+
+def test_local_principal_owns_ownerless_watcher(watcher: Any) -> None:
+    rule, task, session = watcher
+    account = replace(rule.account_ref, principal_user_id=RESERVED_USER_LOCAL)
+    healthy = _health(replace(rule, account_ref=account), replace(task, user_id=None), session)
+    assert healthy == WatcherHealth("healthy")
 
 
 def test_header_must_name_this_rule(watcher: Any) -> None:
@@ -126,10 +166,8 @@ def test_header_must_name_this_rule(watcher: Any) -> None:
 @pytest.mark.parametrize(
     "observations",
     [
-        {"task_owned": False},
         {"task_has_grants": True},
         {"session_usable": False},
-        {"project_agent_id": None},
     ],
 )
 def test_external_safety_observations_need_repair(
@@ -176,7 +214,9 @@ def test_session_target_label(watcher: Any) -> None:
 def test_state_mismatch_needs_repair(watcher: Any, desired_state: str, task_state: str) -> None:
     rule, task, session = watcher
     rule = replace(rule, desired_state=desired_state)
-    assert _health(rule, replace(task, state=task_state), session) == REPAIR
+    paused = "This Jira watcher is paused; Repair in Connections resumes it."
+    expected = replace(REPAIR, reason=paused if task_state == "paused" else None)
+    assert _health(rule, replace(task, state=task_state), session) == expected
 
 
 def test_paused_precedes_lead_recovery(watcher: Any) -> None:
