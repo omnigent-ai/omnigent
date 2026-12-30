@@ -113,7 +113,11 @@ import {
   sessionGithubHosts,
   sessionPullRequestTarget,
 } from "@/lib/pullRequestReferences/reference";
-import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import {
+  type CodeHostPullRequest,
+  parseCodeHostPullRequestUrl,
+  pullRequestLinkParts,
+} from "@/lib/codeHosts";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
@@ -882,7 +886,12 @@ interface ChatPullRequestReferenceLook {
  * plain click opens the PR where the user chose; a side chat's links act for the side chat's own
  * session, which reaches the sidebar on screen through the opener its menu registers.
  */
-function WithChatPullRequestMenu({
+function WithChatPullRequestMenu(props: React.ComponentProps<typeof ChatPullRequestMenu>) {
+  if (!props.resolved && (!props.href || !pullRequestLinkParts(props.href))) return props.children;
+  return <ChatPullRequestMenu {...props} />;
+}
+
+function ChatPullRequestMenu({
   href,
   resolved = null,
   reference,

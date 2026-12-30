@@ -23,7 +23,7 @@ import queue
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
@@ -39,16 +39,22 @@ from pydantic import (
 )
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.utils import shared_read_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event
-from omnigent.entities import Conversation, ScheduledTask
+from omnigent.entities import Conversation, ResolvedAccess, ScheduledTask
 from omnigent.runtime import pending_elicitations
-from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.permissions import project_level, project_session_access_scope
 from omnigent.server.scheduled.schedule import (
     EVENT_TRIGGER_KEY_PREFIX,
     event_trigger_key,
     events_share_hosts,
     original_trigger_key,
+)
+from omnigent.server.session_sharing import (
+    factory_session_policy_enabled,
+    project_policy_read_scope,
 )
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -856,21 +862,62 @@ def _effective_owner(task: ScheduledTask) -> str:
 
 
 def _holds_grant(
-    wiring: _Wiring,
+    permission_store: PermissionStore,
     user_id: str,
     session_id: str,
     cache: dict[tuple[str, str], bool] | None = None,
+    *,
+    load_root: Callable[[], Conversation | None],
+    refresh_root: Callable[[], Conversation | None] | None = None,
 ) -> bool:
-    """Whether *user_id* has its own grant on the session: one indexed row.
+    """Whether *user_id* has its own grant on the root session *session_id*: one indexed row.
+
+    While Factory may be on, a grant short of ownership on a filed root also passes the
+    store's Factory filter; one the filter drops still holds if the project gives a level.
 
     :param cache: Answers already read while matching this one event, reused so
         several tasks of one owner read the grant once.
+    :param load_root: The root's row, loaded only for such a grant.
+    :param refresh_root: The root's stored row, for a *load_root* row captured before this
+        check; read only when that row names a live Factory project.
     """
-    assert wiring.permission_store is not None
     key = (user_id, session_id)
     if cache is not None and key in cache:
         return cache[key]
-    held = wiring.permission_store.get(user_id, session_id) is not None
+    gated = factory_session_policy_enabled()
+    # One checkout for the grant and its filter's reads, as an access check shares one.
+    with shared_read_scope() if gated else contextlib.nullcontext():
+        grant = permission_store.get(user_id, session_id)
+        held = grant is not None
+        if grant is not None and grant.level != LEVEL_OWNER and gated:
+            root = load_root()
+            if root is not None and root.project_id is not None:
+                # The filter and the project's level share one read of the project row.
+                with project_policy_read_scope():
+                    # A live project's access follows where the root is filed now.
+                    if refresh_root is not None and permission_store.factory_projects(
+                        [root.project_id]
+                    ):
+                        root = refresh_root()
+                    access = (
+                        None
+                        if root is None
+                        else permission_store.filter_session_access(
+                            user_id,
+                            session_id,
+                            ResolvedAccess(False, grant.level, None),
+                            project_id=root.project_id,
+                        )
+                    )
+                    # As an access check does, the project's level stands in for a dropped share.
+                    held = (
+                        access is not None
+                        and root is not None
+                        and (
+                            access.user_grant_level is not None
+                            or project_level(user_id, root, None) is not None
+                        )
+                    )
     if cache is not None:
         cache[key] = held
     return held
@@ -1222,6 +1269,19 @@ def _is_own_session(task: ScheduledTask, conversation: Conversation, root: Conve
     )
 
 
+@contextlib.contextmanager
+def _event_project_policy() -> Iterator[None]:
+    """Apply the live Factory session policy and the session access projects confer, as a
+    request does; the trigger worker has no request. Every subscriber shares one read of each
+    project, whose row is the same for every viewer."""
+    with (
+        project_session_access_scope(_wiring.factory_runtime if _wiring is not None else None),
+        project_policy_read_scope(),
+    ):
+        yield
+
+
+@_event_project_policy()
 def _record(event: SessionEvent, conversation: Conversation | None) -> None:
     wiring = _wiring
     if not enabled() or wiring is None:
@@ -1246,6 +1306,16 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
     projects: dict[str, str | None] = {}
     grants: dict[tuple[str, str], bool] = {}
     conversations: dict[str, Conversation | None] = {conv.id: conv, root.id: root}
+    stored: dict[str, Conversation | None] = {}
+
+    def stored_root() -> Conversation | None:
+        # A session moved since it was notified is checked where it is now, read once.
+        if root_id not in stored:
+            stored[root_id] = wiring.conversation_store.get_conversation(root_id, label_keys=())
+        return stored[root_id]
+
+    # Only a root notified with the event can be stale; the worker read any other.
+    refresh_root = stored_root if root is conversation else None
     for task, config in matched:
         if not enabled():
             return
@@ -1263,6 +1333,7 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
                 projects,
                 grants,
                 conversations,
+                refresh_root,
             )
         except Exception:
             # One task's failure (a store error, a bad row) must not cost later matches their run.
@@ -1287,6 +1358,7 @@ def _record_for_task(
     projects: dict[str, str | None] | None = None,
     grants: dict[tuple[str, str], bool] | None = None,
     conversations: dict[str, Conversation | None] | None = None,
+    refresh_root: Callable[[], Conversation | None] | None = None,
 ) -> None:
     continued_projects: dict[str, str | None] = {} if projects is None else projects
     held_grants: dict[tuple[str, str], bool] = {} if grants is None else grants
@@ -1305,7 +1377,12 @@ def _record_for_task(
         # Checked before the continued session is read, so an owner without access costs
         # no read of it.
         if wiring.permission_store is not None and not _holds_grant(
-            wiring, _effective_owner(task), root_id, held_grants
+            wiring.permission_store,
+            _effective_owner(task),
+            root_id,
+            held_grants,
+            load_root=lambda: root,
+            refresh_root=refresh_root,
         ):
             return False
         # Checked on every try, so a task rebound to another session is checked again.
@@ -1551,11 +1628,14 @@ def _enrich_session_entry(
         return entry
     if permission_store is not None:
         owner = owner_user_id or RESERVED_USER_LOCAL
-        key = (owner, _access_root_id(conv))
-        grants = {} if grant_cache is None else grant_cache
-        if key not in grants:
-            grants[key] = permission_store.get(*key) is not None
-        if not grants[key]:
+        access_root_id = _access_root_id(conv)
+        if not _holds_grant(
+            permission_store,
+            owner,
+            access_root_id,
+            grant_cache,
+            load_root=lambda: _cached_conversation(conversation_store, access_root_id, conv_cache),
+        ):
             return entry
     root = None
     if conv.project_id is None and (root_id := _access_root_id(conv)) != conv.id:
@@ -1751,6 +1831,7 @@ def render_event_prompt(
     return rendered
 
 
+@_event_project_policy()
 def render_events_prompt(
     prompt: str,
     trigger_keys: Sequence[str | None],

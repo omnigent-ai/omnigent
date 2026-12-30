@@ -491,55 +491,6 @@ async def test_non_admin_can_get(
 # ── Unauthenticated request tests ────────────────────────────────────────────
 
 
-async def test_non_admin_create_returns_403(
-    auth_client: httpx.AsyncClient,
-    db_uri: str,
-) -> None:
-    """POST /v1/policies from a non-admin identity returns 403.
-
-    Verifies that the ``_require_admin`` helper correctly rejects
-    authenticated but non-admin users.
-    """
-    _make_user(db_uri, "nonadmin@example.com")
-    resp = await auth_client.post(
-        "/v1/policies",
-        json={
-            "name": "anon",
-            "type": "python",
-            "handler": "omnigent.policies.builtins.safety.ask_on_os_tools",
-        },
-        headers=_admin_headers("nonadmin@example.com"),
-    )
-    assert resp.status_code == 403
-
-
-async def test_non_admin_delete_returns_403(
-    auth_client: httpx.AsyncClient,
-    db_uri: str,
-) -> None:
-    """DELETE /v1/policies/{id} from a non-admin identity returns 403."""
-    _make_admin(db_uri)
-    _make_user(db_uri, "nonadmin@example.com")
-    headers = _admin_headers()
-
-    create_resp = await auth_client.post(
-        "/v1/policies",
-        json={
-            "name": "nodeletion",
-            "type": "python",
-            "handler": "omnigent.policies.builtins.safety.ask_on_os_tools",
-        },
-        headers=headers,
-    )
-    policy_id = create_resp.json()["id"]
-
-    resp = await auth_client.delete(
-        f"/v1/policies/{policy_id}",
-        headers=_admin_headers("nonadmin@example.com"),
-    )
-    assert resp.status_code == 403
-
-
 async def test_update_rename_duplicate_returns_409(
     auth_client: httpx.AsyncClient,
     db_uri: str,

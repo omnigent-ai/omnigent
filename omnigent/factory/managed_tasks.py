@@ -9,13 +9,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from omnigent.factory.connectors.jira import browse_url
 from omnigent.factory.ticket_store import parse_id
 
 MAX_MANAGED_LOOKUPS = 500
 #: ``managed_by`` kind for a marked task whose ownership the server can't verify.
 UNVERIFIED = "unverified"
-#: Ends a watcher's failed-start reason; server code shows it too, outside the beta package.
-START_RETRY_ADVICE = "Use Repair to try again."
 _HEADER_PREFIX = "<!-- omnigent-trigger v1 "
 _HEADER = re.compile(r"<!-- omnigent-trigger v1 ([^\n]*) -->\n")
 # A manager's header is under 500 characters; a longer one is never decoded.
@@ -24,8 +23,24 @@ WatcherKind = Literal["slack_binding", "connection_rule"]
 
 
 @dataclass(frozen=True)
+class FirstLine:
+    """How a rule watcher's forward opens: "<name> <source><separator><number> <event> <url>"."""
+
+    #: Joins the source's readable name and the item's number, as "#" in "owner/repo#12".
+    separator: str
+    #: The readable source name's pattern, which a rule's save checks too.
+    source_pattern: str
+    #: The item's URL from the rule's stored scope, the item reference and its number.
+    url: Callable[[Mapping[str, Any], str, str], str | None]
+
+
+@dataclass(frozen=True)
 class ConnectionProvider:
-    """What differs between the providers a Factory connection can watch."""
+    """What differs between the providers a Factory connection can watch.
+
+    Not :class:`omnigent.server.connections_registry.ConnectionProvider`, which wires a
+    provider's account connections.
+    """
 
     #: The header's "source", which is also a rule's stored "provider".
     source: str
@@ -43,10 +58,21 @@ class ConnectionProvider:
     owner_path: tuple[str, ...]
     #: The audit stream for its watcher's lifecycle, if it has one.
     audit_stream: str | None
-    #: Has a Repair route in Connections.
-    repairable: bool = False
+    #: The MCP services its watcher's agent may load.
+    mcp_services: tuple[str, ...] = ()
     #: Whether its replies can post as the Omnigent bot instead of the Lead's account.
     bot_sender: bool = False
+    #: The source_scope field holding the source's readable name, for prompts and first lines.
+    source_name: str | None = None
+    #: How its watcher's forwards open, or None without a rule watcher.
+    first_line: FirstLine | None = None
+    #: How its watcher picks the Owner's account, as personal automations do.
+    account_instructions: str = ""
+    #: What its watcher reads for each event it handles, keyed by CAPABILITIES' event names.
+    poll_instructions: Mapping[str, str] = field(default_factory=dict, hash=False)
+    #: Whether this server runs its rules' watchers. Start, Repair and the fire refuse any
+    #: other provider's, and Resume leaves its watcher paused; stop and retire still run.
+    live: bool = False
 
     def owner(self, payload: Mapping[str, Any]) -> str | None:
         """The account a document's watcher runs as, or None when it isn't a string."""
@@ -56,7 +82,7 @@ class ConnectionProvider:
         return value if isinstance(value, str) else None
 
 
-def _rule(source: str, name: str) -> ConnectionProvider:
+def _rule(source: str, name: str, source_name: str, **details: Any) -> ConnectionProvider:
     return ConnectionProvider(
         source,
         name,
@@ -66,7 +92,36 @@ def _rule(source: str, name: str) -> ConnectionProvider:
         "manager_task_id",
         ("account_ref", "principal_user_id"),
         None,
+        source_name=source_name,
+        **details,
     )
+
+
+#: triggerTemplates.ts's GITHUB_ACCOUNT_INSTRUCTIONS, which personal GitHub automations follow.
+GITHUB_ACCOUNT_INSTRUCTIONS = (
+    "Before using GitHub.com, verify which authenticated account can access the target "
+    "repository. Prefer your GitHub tools when they have the required access. With the GitHub "
+    "CLI, inspect gh auth status --hostname github.com and use a read-only repository lookup "
+    "to verify access. If the active account is wrong, choose an already authenticated "
+    "account authorized for that repository and scope its token to each gh command with "
+    "GH_TOKEN, obtained from gh auth token --hostname github.com --user <account> without "
+    "printing or recording it. Do not use gh auth switch: changing shared CLI state can "
+    "disrupt other sessions. Keep the verified account for reads and writes; do not treat an "
+    "access failure as no matches. If no configured account has access, report the blocker "
+    "without attempting to grant access."
+)
+_GITHUB = FirstLine(
+    "#",
+    r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}",
+    lambda scope, _item, number: f"https://github.com/{scope['repository']}/issues/{number}",
+)
+_JIRA = FirstLine(
+    "-",
+    r"[A-Z][A-Z0-9_]{1,9}",
+    lambda scope, item, _number: (
+        browse_url(scope["site_url"], item) if isinstance(scope.get("site_url"), str) else None
+    ),
+)
 
 
 #: Every provider, keyed by source. Rule providers stay in the order responses list them.
@@ -82,13 +137,42 @@ PROVIDERS = {
             "created_manager_task_id",
             ("linked_by",),
             "slack_audit",
-            repairable=True,
+            mcp_services=("slack",),
             bot_sender=True,
         ),
-        _rule("jira", "Jira"),
-        _rule("linear", "Linear"),
-        _rule("github", "GitHub"),
-        _rule("pagerduty", "PagerDuty"),
+        _rule(
+            "jira",
+            "Jira",
+            "project",
+            first_line=_JIRA,
+            poll_instructions={
+                "issue_created": (
+                    "List the issues created in Jira project {source} since your check time, "
+                    "oldest first, reading every result page. In JQL, give that time as a "
+                    'minute offset such as created >= "-95m", rounded up, never as days, '
+                    "hours or a date."
+                )
+            },
+        ),
+        _rule("linear", "Linear", "team"),
+        _rule(
+            "github",
+            "GitHub",
+            "repository",
+            first_line=_GITHUB,
+            account_instructions=GITHUB_ACCOUNT_INSTRUCTIONS,
+            poll_instructions={
+                "issue_opened": (
+                    "Read the repository only by its id, {repository_id}: its name {source} is "
+                    "only a label. On the first run, look it up by that id with gh api "
+                    "repositories/{repository_id}. Each run, list the issues opened since your "
+                    "check time with gh api repositories/{repository_id}/issues, oldest first, "
+                    "reading every result page. Pull requests are not issues: leave them out."
+                )
+            },
+            live=True,
+        ),
+        _rule("pagerduty", "PagerDuty", "service"),
     )
 }
 SLACK = PROVIDERS["slack"]
@@ -96,6 +180,8 @@ SLACK = PROVIDERS["slack"]
 RULE_PROVIDERS = tuple(
     source for source, provider in PROVIDERS.items() if provider.kind == "connection_rule"
 )
+#: The rule providers whose rules may be saved and started.
+LIVE_RULE_PROVIDERS = tuple(source for source in RULE_PROVIDERS if PROVIDERS[source].live)
 _logger = logging.getLogger(__name__)
 
 
@@ -104,12 +190,12 @@ class WatcherTarget:
     project_id: str
     connection_id: str
     kind: WatcherKind
-    # The header's provider when it fits the kind; not part of the document's key.
+    # The header's provider; not part of the document's key.
     provider: str | None = field(default=None, compare=False)
 
 
-def watcher_target(prompt: str) -> WatcherTarget | None:
-    """Read a bounded header; the document, rather than its text, proves ownership."""
+def _header_settings(prompt: str) -> dict[str, Any] | None:
+    """The settings of *prompt*'s watcher header, read only within its bound."""
     if not prompt.startswith(_HEADER_PREFIX):
         return None
     end = prompt.find("\n", 0, _MAX_HEADER_CHARS)
@@ -125,25 +211,39 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
         config = json.loads(match[1])
     except (ValueError, TypeError):
         return None
-    if not isinstance(config, dict) or not isinstance(target := config.get("factoryTarget"), dict):
+    return config if isinstance(config, dict) else None
+
+
+def watcher_target(prompt: str) -> WatcherTarget | None:
+    """Read a bounded header; the document, rather than its text, proves ownership."""
+    config = _header_settings(prompt)
+    if config is None or not isinstance(target := config.get("factoryTarget"), dict):
         return None
-    source = config.get("source")
-    project = target.get("projectId")
+    source, project = config.get("source"), target.get("projectId")
     binding, rule = target.get("bindingId"), target.get("ruleId")
-    if binding is not None:
-        if source != "slack":
-            return None
-        connection, kind = binding, "slack_binding"
-    else:
-        connection, kind = rule, "connection_rule"
+    # A Slack link's header names its binding, and a rule's names the rule.
+    connection, kind = (rule, "connection_rule") if binding is None else (binding, "slack_binding")
+    provider = PROVIDERS.get(source) if isinstance(source, str) else None
+    if provider is None or provider.kind != kind:
+        return None
     if not isinstance(project, str) or not isinstance(connection, str):
         return None
     if parse_id(project) != project or parse_id(connection) != connection:
         return None
-    # A header's provider counts only for that provider's kind of watcher.
-    known = PROVIDERS.get(source) if isinstance(source, str) else None
-    provider = source if known is not None and known.kind == kind else None
-    return WatcherTarget(project, connection, kind, provider)
+    return WatcherTarget(project, connection, kind, provider.source)
+
+
+def watcher_scope(prompt: str) -> str | None:
+    """The channel or source *prompt*'s watcher header watches."""
+    config = _header_settings(prompt)
+    scope = config.get("scope") if config is not None else None
+    return scope if isinstance(scope, str) else None
+
+
+def watcher_header(config: Mapping[str, Any]) -> str:
+    """The header line :func:`watcher_target` reads, with markup characters escaped."""
+    text = json.dumps(config, separators=(",", ":"), ensure_ascii=False)
+    return _HEADER_PREFIX + text.replace("<", "\\u003c").replace(">", "\\u003e") + " -->\n"
 
 
 def is_connection_watcher(
@@ -159,6 +259,36 @@ def document_provider(kind: str, payload: Mapping[str, Any]) -> ConnectionProvid
     if len(candidates) == 1:
         return candidates[0]
     return next((p for p in candidates if p.source == payload.get("provider")), None)
+
+
+def target_provider(target: WatcherTarget) -> ConnectionProvider:
+    """The provider *target* names, or its kind's only provider."""
+    provider = PROVIDERS.get(target.provider) if target.provider else None
+    provider = provider or document_provider(target.kind, {})
+    if provider is None:
+        raise ValueError(f"A {target.kind} target names its provider")
+    return provider
+
+
+def first_line_text(
+    provider: ConnectionProvider, source: str, number: str, event: str, url: str
+) -> str:
+    """A forward's first line, which the prompt also writes with placeholders."""
+    if provider.first_line is None:
+        raise ValueError(f"{provider.name} has no rule watcher")
+    return f"{provider.name} {source}{provider.first_line.separator}{number} {event} {url}"
+
+
+def connection_label(provider: ConnectionProvider) -> str:
+    """How messages name one of *provider*'s connections, such as "Slack link"."""
+    return f"{provider.name} {provider.noun}"
+
+
+def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
+    """Why a watcher's first start gave up, for health and the fire path alike."""
+    return (
+        f"The {provider.name} manager's sandbox didn't start: {reason}. Use Repair to try again."
+    )
 
 
 def manager_mutation_guard(request: Any, task: Any, action: str) -> Callable[[Any], None] | None:

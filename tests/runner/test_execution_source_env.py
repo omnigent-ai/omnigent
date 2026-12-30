@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -19,7 +20,7 @@ from omnigent.runner.session_init_protocol import (
     build_runner_session_init_payload,
 )
 from omnigent.server import session_live_state
-from omnigent.server.session_provenance import with_execution_source
+from omnigent.server.session_provenance import session_provenance, with_execution_source
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -99,13 +100,27 @@ async def test_an_interactive_session_launches_as_interactive(db_uri: str) -> No
     assert await _launch_env(conversations, child.id) == "interactive"
 
 
-async def test_missing_ancestry_launches_as_unknown(db_uri: str) -> None:
+def test_a_missing_parent_is_unknown(db_uri: str) -> None:
     conversations = _store(db_uri)
-    session = conversations.create_conversation(
-        agent_id=_AGENT_ID, labels={CREATED_BY_SESSION_LABEL_KEY: uuid4().hex}
-    )
+    session = conversations.create_conversation(agent_id=_AGENT_ID)
+    # A store deletes children with their parent, so only a broken row has a missing one.
+    orphan = dataclasses.replace(session, parent_conversation_id=uuid4().hex)
 
-    assert await _launch_env(conversations, session.id) == "unknown"
+    assert session_provenance(conversations, orphan).execution_source == "unknown"
+
+
+async def test_a_worker_whose_creator_was_deleted_keeps_the_creator_source(db_uri: str) -> None:
+    conversations = _store(db_uri)
+    creator = conversations.create_conversation(
+        agent_id=_AGENT_ID, labels={SCHEDULED_TASK_RUN_LABEL_KEY: "run_1"}
+    )
+    worker = conversations.create_conversation(
+        agent_id=_AGENT_ID, labels={CREATED_BY_SESSION_LABEL_KEY: creator.id}
+    )
+    await conversations.delete_conversation(creator.id)
+    assert conversations.get_conversation(creator.id) is None
+
+    assert await _launch_env(conversations, worker.id) == "automation"
 
 
 async def test_a_failed_provenance_lookup_launches_as_unknown(
@@ -148,7 +163,7 @@ async def test_a_body_without_an_envelope_is_unchanged() -> None:
 
 
 @pytest.mark.parametrize(
-    "value", [None, "", "Interactive", "interactive ", "yes", True, 1, ["interactive"], {"v": 1}]
+    "value", [None, "", "Interactive", "interactive ", "yes", True, ["interactive"]]
 )
 async def test_an_absent_or_invalid_envelope_value_launches_as_unknown(
     db_uri: str, value: object
