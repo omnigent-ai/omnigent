@@ -342,6 +342,12 @@ async def session_init_payload_with_window(
     body = await with_session_instructions(
         payload, conversation, store_slots=store_slots, launch=launch, read=read
     )
+    from omnigent.factory.session_overlay import automation_session_launch_window
+
+    automation_window = automation_session_launch_window(conversation.labels or {})
+    if automation_window is not None:
+        launch.state = LaunchWindowState.RESOLVED
+        launch.auto_compact_window = automation_window
     return with_launch_window(body, launch)
 
 

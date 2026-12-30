@@ -212,9 +212,11 @@ from omnigent.runner.session_instructions import (
     claude_sdk_session_instructions,
     deliver_in_claim_order,
     forget_session_instructions,
+    latest_auto_compact_window,
     latest_session_instructions,
     latest_session_skills,
     mark_delivery_unresolved,
+    remember_auto_compact_window,
     remember_given_instructions,
     remember_pending_instructions,
     remember_sdk_session_instructions,
@@ -3688,6 +3690,7 @@ def create_runner_app(
             session_instructions=envelope.session_instructions,
         )
         remember_session_skills(session_id, envelope.session_skills)
+        remember_auto_compact_window(session_id, snapshot.labels)
         return _SessionInitContext(envelope=envelope)
 
     def _fresh_session_init_envelope(session_id: str) -> RunnerSessionInitEnvelope | None:
@@ -5032,6 +5035,7 @@ def create_runner_app(
                 session_instructions=envelope.session_instructions,
             )
             remember_session_skills(session_id, envelope.session_skills)
+            remember_auto_compact_window(session_id, envelope.snapshot.labels)
         return JSONResponse(
             status_code=response.status_code,
             content=json.loads(bytes(response.body)),
@@ -12520,6 +12524,20 @@ async def _ensure_session_subagent_router(
     )
 
 
+def _set_claude_sdk_auto_compact_window(env: dict[str, str], session_id: str | None) -> None:
+    """Pass an automation session's window to the Claude CLI, unless one is already set.
+
+    Read at spawn, so a changed window applies at the session's next start.
+    """
+    window = latest_auto_compact_window(session_id)
+    if window is None:
+        return
+    from omnigent.harnesses.claude_native.main import _CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV as name
+
+    if name not in env and not os.environ.get(name):
+        env[name] = str(window)
+
+
 def _build_spawn_env_from_spec(
     spec: AgentSpec,
     harness: str,
@@ -12634,6 +12652,7 @@ def _build_spawn_env_from_spec(
 
         if harness == "claude-sdk":
             env = _build_claude_sdk_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+            _set_claude_sdk_auto_compact_window(env, session_id)
         elif harness == "codex":
             env = _build_codex_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
             env["HARNESS_CODEX_SKILLS_DIR"] = (

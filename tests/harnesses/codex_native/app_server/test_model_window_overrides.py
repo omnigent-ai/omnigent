@@ -200,3 +200,26 @@ async def test_a_request_window_reaches_codex_only_for_an_identity_session(
     assert (
         "model_auto_compact_token_limit=120000" in (config.terminal_launch_args or [])
     ) is identity
+
+
+@pytest.mark.parametrize(
+    ("labels", "expected"),
+    [
+        # An automation run takes the server's window.
+        (
+            {"omnigent.scheduled_task_origin": "task_1", "omnigent.scheduled_task_run": "run_1"},
+            120_000,
+        ),
+        # A fork of a run keeps only the origin, and a person's continued session only the run.
+        ({"omnigent.scheduled_task_origin": "task_1"}, None),
+        ({"omnigent.scheduled_task_run": "run_1"}, None),
+    ],
+    ids=["automation-run", "fork-of-run", "person-continued"],
+)
+def test_only_an_automation_run_takes_the_servers_window(
+    labels: dict[str, str], expected: int | None
+) -> None:
+    from omnigent.stores.conversation_store import auto_compact_window_for_launch
+
+    window = auto_compact_window_for_launch(labels, requested_window=120_000, requested_off=False)
+    assert window == expected
