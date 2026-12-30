@@ -87,6 +87,7 @@ import {
   useProjectBoardSearchStore,
 } from "./ProjectHomeHeader";
 import { clearFactoryDraftsForTests } from "./factoryTicketDrafts";
+import { TICKET_ACTIVITY_ORDER_STORAGE_KEY } from "./ticketActivityOrder";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
@@ -1236,6 +1237,7 @@ afterEach(() => {
   clients.splice(0).forEach((client) => client.clear());
   clearFactoryDraftsForTests();
   localStorage.removeItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY);
+  localStorage.removeItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY);
   vi.unstubAllGlobals();
   vi.useRealTimers();
   expect(unhandled).toEqual([]);
@@ -3081,6 +3083,95 @@ it.each([
     expect(box).toHaveValue("Next draft");
   },
 );
+
+it("sorts activity newest first, loads earlier history below it and remembers the order", async () => {
+  const server = serve();
+  server.eventPageSize = 3;
+  const note = (position: number, text: string): TicketEvent => ({
+    ...comment(position, text),
+    session_id: "unbound-worker",
+    payload: { text, audience: "agents" },
+  });
+  server.events.push(
+    comment(1, "Second update"),
+    note(2, "First agent note"),
+    note(3, "Second agent note"),
+    comment(4, "Latest update"),
+  );
+  server.ticket.last_position = 4;
+  await resolveIdentity();
+  const user = userEvent.setup();
+  const activity = (
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={4}
+      viewerId={OWNER}
+    />
+  );
+  const positions = () =>
+    screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition);
+  const entry = (position: string) =>
+    screen
+      .getAllByTestId("factory-ticket-event")
+      .find((item) => item.dataset.ticketEventPosition === position)!;
+  const follows = (later: Element, earlier: Element) =>
+    (earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  const first = mount(activity);
+  await screen.findByText("Latest update");
+  expect(positions()).toEqual(["2", "3", "4"]);
+  expect(screen.getByTestId("factory-ticket-unread-divider").nextElementSibling).toBe(entry("4"));
+
+  await user.click(screen.getByRole("button", { name: "Sort activity: Oldest first" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Newest first" }));
+  // The agent-note fold keeps its header above its notes, which also run newest first.
+  expect(positions()).toEqual(["4", "3", "2"]);
+  const divider = screen.getByTestId("factory-ticket-unread-divider");
+  expect(divider).toHaveAccessibleName("Unread activity above");
+  expect(divider.previousElementSibling).toBe(entry("4"));
+  const loadEarlier = screen.getByRole("button", { name: "Load earlier activity" });
+  expect(follows(loadEarlier, entry("2"))).toBe(true);
+  fireEvent.click(loadEarlier);
+  expect(await screen.findByText("Initial report")).toBeVisible();
+  expect(positions()).toEqual(["4", "3", "2", "1", "0"]);
+  expect(localStorage.getItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY)).toBe("newest");
+
+  // A reload, like another ticket, opens newest first.
+  first.unmount();
+  mount(activity);
+  await screen.findByText("Latest update");
+  expect(positions()).toEqual(["4", "3", "2"]);
+  await user.click(screen.getByRole("button", { name: "Sort activity: Newest first" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Oldest first" }));
+  expect(positions()).toEqual(["2", "3", "4"]);
+  expect(follows(entry("2"), screen.getByRole("button", { name: "Load earlier activity" }))).toBe(
+    true,
+  );
+  expect(localStorage.getItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY)).toBeNull();
+});
+
+it("keeps oldest-first activity without a sort when the server can't page newest first", async () => {
+  localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
+  const server = serve();
+  server.events.push(comment(1, "Latest update"));
+  server.ticket.last_position = 1;
+  await resolveIdentity();
+  mount(
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={null}
+      viewerId={OWNER}
+    />,
+    undefined,
+    { ...INFO, factory_ticket_events_newest_first: false },
+  );
+  await screen.findByText("Latest update");
+  expect(
+    screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
+  ).toEqual(["0", "1"]);
+  expect(screen.queryByRole("button", { name: /^Sort activity/ })).toBeNull();
+});
 
 it.each(["missing", "cached", "refused"])(
   "reads activity, loads earlier history and follows an output link (%s harness)",
