@@ -215,6 +215,31 @@ async def test_default_project_delete_keeps_its_statements(client_for: Any, db_u
 
 
 @pytest.mark.asyncio
+async def test_flag_off_non_owner_project_delete_keeps_its_statements(
+    client_for: Any, db_uri: str
+) -> None:
+    from tests.server.test_factory_access import _factory_for
+
+    app, client = client_for("factory", auth_provider=UnifiedAuthProvider(source="header"))
+    owner = {"X-Forwarded-Email": OWNER}
+    project_id = await _create_project(client, headers=owner)
+    app.state.feature_flags = _factory_for(set(), "factory")
+    assert app.state.factory.may_be_enabled()
+    assert not app.state.factory.enabled_for(OWNER)
+    assert not app.state.factory.enabled_for(MANAGER)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        refused = await client.delete(
+            f"/v1/projects/{project_id}", headers={"X-Forwarded-Email": MANAGER}
+        )
+    assert refused.status_code == 404
+    # Ownership lookup and delete each read once; the Factory reader stays closed.
+    assert sum("FROM projects" in sql for sql in statements) == 2, statements
+    if get_or_create_engine(db_uri).dialect.name == "sqlite":
+        assert len(statements) == 7, statements
+    assert (await client.get(f"/v1/projects/{project_id}", headers=owner)).status_code == 200
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("features", ["", "factory"], ids=["flag-off", "flag-on"])
 @pytest.mark.parametrize("initially_ready", [False, True])
 @pytest.mark.parametrize("initially_sql_ready", [False, True])
@@ -760,16 +785,20 @@ async def test_owned_sweep_resumes_after_foreign_pages(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("disabled", [False, True])
-async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
+@pytest.mark.parametrize(
+    "disabled",
+    ["", "deployment", "project", "owner"],
+    ids=["on", "deployment-off", "project-off", "owner-off"],
+)
+async def test_a_manager_deletes_a_factory_project_only_while_factory_is_on(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     beta_doc_kind: str,
-    disabled: bool,
+    disabled: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Deleting a project is owner-only: it checks ``projects.user_id``, never MANAGE."""
+    """A person with Manage deletes a Factory project as its owner; off, only the owner can."""
     app = _app(
         db_uri,
         tmp_path,
@@ -788,15 +817,31 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
             SqlProjectShareProvider(db_uri).grant(project, MANAGER, LEVEL_MANAGE, actor=OWNER)
             assert app.state.project_access_provider.level(project, MANAGER) == LEVEL_MANAGE
 
-            refused = await client.delete(f"/v1/projects/{project_id}", headers=manager)
-            assert refused.status_code == 404
-            assert all(_factory_rows(db_uri, project_id).values())
-            cleanup_path = f"/v1/projects/{project_id}/tickets:delete-all"
             from omnigent.runner.identity import (
                 ORCHESTRATION_SOURCE_HEADER,
                 RUNNER_TUNNEL_TOKEN_HEADER,
             )
 
+            path = f"/v1/projects/{project_id}"
+            for headers, status in (
+                ({"X-Forwarded-Email": "member@example.com"}, 403),
+                ({"X-Forwarded-Email": "outsider@example.com"}, 404),
+                ({**manager, RUNNER_TUNNEL_TOKEN_HEADER: "agent"}, 403),
+            ):
+                assert (await client.delete(path, headers=headers)).status_code == status
+            refused = await client.delete(path, headers=manager)
+            assert refused.status_code == 409 and "tickets first" in refused.text
+            assert all(_factory_rows(db_uri, project_id).values())
+            # A grant on a project without Factory never lets a non-owner delete it.
+            plain_id = await _create_project(client, headers=owner)
+            plain = cast(Project, SqlAlchemyProjectStore(db_uri).get(plain_id, user_id=OWNER))
+            SqlProjectShareProvider(db_uri).grant(plain, MANAGER, LEVEL_MANAGE, actor=OWNER)
+            with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+                refused = await client.delete(f"/v1/projects/{plain_id}", headers=manager)
+            assert refused.status_code == 404
+            assert not any("project_shares" in sql for sql in statements)
+            assert (await client.get(f"/v1/projects/{plain_id}", headers=owner)).status_code == 200
+            cleanup_path = f"/v1/projects/{project_id}/tickets:delete-all"
             for source_header in (ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER):
                 refused = await client.post(
                     cleanup_path, headers={**owner, source_header: "agent"}
@@ -806,11 +851,20 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
                 cleanup_path, headers={"X-Forwarded-Email": "member@example.com"}
             )
             assert refused.status_code == 403
-            if disabled:
+            if disabled in ("deployment", "project"):
                 app.state.factory.settings.update(
                     project_id, actor_user_id=OWNER, changes={"enabled": False}
                 )
+            if disabled == "deployment":
                 app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            elif disabled == "owner":
+                from tests.server.test_factory_access import _factory_for
+
+                app.state.feature_flags = _factory_for({MANAGER}, "factory")
+            if disabled in ("project", "owner"):
+                assert app.state.factory.may_be_enabled()
+                assert app.state.factory.enabled_for(MANAGER)
+                assert app.state.factory.enabled_for(OWNER) is (disabled != "owner")
             from omnigent.server.auth import SharingMode
 
             for mode in (SharingMode.OFF, SharingMode.READ_ONLY):
@@ -823,8 +877,21 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
             cleared = await client.post(cleanup_path, headers=manager)
             assert cleared.status_code == 200 and cleared.json()["remaining"] == 0
             assert app.state.factory.project(project_id).config["factory"]["enabled"] is (
-                not disabled
+                disabled not in ("deployment", "project")
             )
+            if not disabled:
+                deleted = await client.delete(path, headers=manager)
+                assert deleted.status_code == 200, deleted.text
+                assert (await client.get(path, headers=owner)).status_code == 404
+                rows = _factory_rows(db_uri, project_id)
+                rows.pop("beta_factory_docs")
+                assert not any(rows.values())
+                return
+            with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+                refused = await client.delete(path, headers=manager)
+            assert refused.status_code == 404
+            assert (await client.get(path, headers=owner)).status_code == 200
+            assert not any(table in sql for sql in statements for table in FACTORY_TABLES)
             from omnigent.factory import share_provider
 
             monkeypatch.setattr(share_provider, "DELETE_BATCH", 2)
