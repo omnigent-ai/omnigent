@@ -712,7 +712,10 @@ def test_delivered_instructions_report_the_skill_listing_only_when_injected() ->
     manual_only = SkillSpec(
         name="deploy", description="Deploy to production.", content="body", model_invocable=False
     )
-    spec.skills = [SkillSpec(name="triage", description="Sort issues.", content="body"), manual_only]
+    spec.skills = [
+        SkillSpec(name="triage", description="Sort issues.", content="body"),
+        manual_only,
+    ]
     load_skill = [{"type": "function", "function": {"name": "load_skill"}}]
     listing = "Available skills (use the load_skill tool to load one):\n- triage: Sort issues."
 
