@@ -734,7 +734,9 @@ async def test_one_slack_channel_per_project(make: Any, concurrent: bool) -> Non
 
 
 @pytest.mark.asyncio
-async def test_team_projects_link_without_the_owner_sharing_pilot(make: Any) -> None:
+async def test_team_projects_link_without_the_owner_sharing_pilot(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A verified team's new links skip its owner's sharing pilot, and settings say so."""
     from omnigent.factory.team import FactoryTeam
 
@@ -758,11 +760,19 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(make: Any) -> 
     with pytest.raises(RuntimeError, match="team lookup failed"):
         await _link(client, project)
     assert _claim(app) is None
-    team = FactoryTeam("team-a", "team-principal@example.test", uuid.uuid4().hex)
+    principal = "team-principal@example.test"
+    team_host = _connect_manager_host(app, db_uri, monkeypatch, owner=principal)
+    lead = app.state.factory.live_router_session(app.state.factory.project(project))
+    app.state.factory.conversation_store.set_host_id(lead.id, team_host, workspace="/home/owner")
+    team = FactoryTeam("team-a", principal, team_host)
     app.state.factory.factory_team = lambda _project: team
     assert await available() is True
     linked = await _link(client, project)
     assert linked.status_code == 200, linked.text
+    # Fire stays owner-only, so a team-host pin needs repair.
+    reason = f"connected host {team_host!r} is not owned by the scheduled task owner"
+    found = linked.json()
+    assert (found["manager_state"], found["manager_reason"]) == ("needs_repair", reason)
 
     def stored() -> tuple[Any, ...]:
         links = app.state.factory.beta.list_docs(project, slack_link.BINDING_KIND, limit=2)
