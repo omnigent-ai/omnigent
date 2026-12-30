@@ -53,7 +53,7 @@ function TooltipProvider({
 // which a list of rows pays per tooltip. It mounts once the tooltip first opens instead.
 const TooltipOpenedContext = React.createContext(true);
 
-const TooltipCloseContext = React.createContext(() => {});
+const CancelPendingOpenContext = React.createContext(() => {});
 
 function Tooltip({
   open: openProp,
@@ -66,24 +66,30 @@ function Tooltip({
   const open = openProp ?? uncontrolledOpen;
   const [opened, setOpened] = React.useState(open);
   if (open && !opened) setOpened(true);
+  const requestedOpen = React.useRef(open);
   const handleOpenChange = React.useCallback(
     (next: boolean) => {
+      requestedOpen.current = next;
       if (openProp === undefined) setUncontrolledOpen(next);
       onOpenChange?.(next);
     },
     [openProp, onOpenChange],
   );
-  const close = React.useCallback(() => setUncontrolledOpen(false), []);
+  // Radix skips a close while its last rendered state is still closed, so an open that was
+  // requested but hasn't rendered yet is taken back here.
+  const cancelPendingOpen = React.useCallback(() => {
+    if (requestedOpen.current && !open) handleOpenChange(false);
+  }, [open, handleOpenChange]);
   return (
     <TooltipOpenedContext.Provider value={opened}>
-      <TooltipCloseContext.Provider value={close}>
+      <CancelPendingOpenContext.Provider value={cancelPendingOpen}>
         <TooltipPrimitive.Root
           data-slot="tooltip"
           open={open}
           onOpenChange={handleOpenChange}
           {...props}
         />
-      </TooltipCloseContext.Provider>
+      </CancelPendingOpenContext.Provider>
     </TooltipOpenedContext.Provider>
   );
 }
@@ -94,7 +100,7 @@ const TooltipTrigger = React.forwardRef<
   React.ElementRef<typeof TooltipPrimitive.Trigger>,
   React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Trigger>
 >(function TooltipTrigger({ onClick, ...props }, ref) {
-  const close = React.useContext(TooltipCloseContext);
+  const cancelPendingOpen = React.useContext(CancelPendingOpenContext);
   return (
     <TooltipPrimitive.Trigger
       ref={ref}
@@ -102,8 +108,7 @@ const TooltipTrigger = React.forwardRef<
       {...props}
       onClick={(event) => {
         onClick?.(event);
-        // Radix skips the close when the click lands before a just-requested open has rendered.
-        if (!event.defaultPrevented) close();
+        if (!event.defaultPrevented) cancelPendingOpen();
       }}
     />
   );
