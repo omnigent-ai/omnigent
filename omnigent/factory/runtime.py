@@ -480,7 +480,7 @@ def _log_factory_cost(
         return
     _logger.info(
         "factory turn priced",
-        # The sink drops None attributes, such as a turn priced without token counts.
+        # The sink drops None attributes, such as counts a cost-only native report lacks.
         extra=debug_event(
             "factory_cost",
             session_id=conversation.id,

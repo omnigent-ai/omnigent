@@ -474,7 +474,7 @@ async def test_native_cost_report_notifies_only_once_its_write_commits(
 
 
 @pytest.mark.asyncio
-async def test_native_cost_report_logs_its_token_growth_and_role(
+async def test_native_cost_reports_log_token_growth_only_when_they_carry_tokens(
     make: Any, db_uri: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     from omnigent.server.routes._sessions.orchestration import _persist_native_cumulative_usage
@@ -501,20 +501,22 @@ async def test_native_cost_report_logs_its_token_growth_and_role(
     _persist_native_cumulative_usage(
         session_id, {**report, **later, "cumulative_output_tokens": 150}, conversations
     )
+    # A cost-only report, as claude-native sends, logs its cost without token counts.
+    _persist_native_cumulative_usage(
+        session_id, {"model": "example-model", "cumulative_cost_usd": 1.0}, conversations
+    )
     assert session_hooks.flush_session_hooks()
-    [(logged_session_id, attributes)] = _factory_cost_events(caplog)
-    assert logged_session_id == session_id
-    assert attributes["cost_usd"] == pytest.approx(0.5)
-    assert {key: attributes[key] for key in attributes if key != "cost_usd"} == {
+    ids = {
         "project_id": conversations.get_conversation(session_id).project_id,
         "root_session_id": session_id,
         "identity_id": identity_id,
-        "model": "example-model",
-        "input_tokens": 1400,
-        "output_tokens": 100,
-        "cache_read_input_tokens": 600,
-        "cache_creation_input_tokens": 0,
     }
+    tokens = {"model": "example-model", "input_tokens": 1400, "output_tokens": 100}
+    tokens.update(cache_read_input_tokens=600, cache_creation_input_tokens=0)
+    assert _factory_cost_events(caplog) == [
+        (session_id, {**ids, "cost_usd": pytest.approx(0.5), **tokens}),
+        (session_id, {**ids, "cost_usd": pytest.approx(0.25)}),
+    ]
 
 
 @pytest.mark.asyncio

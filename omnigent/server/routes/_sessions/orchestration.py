@@ -2966,20 +2966,21 @@ def _persist_native_cumulative_usage(
     # Non-negative by the monotonic clamp above; ``max(0.0, ...)`` keeps the
     # daily rollup from ever being clawed back even if that invariant changes.
     # One transaction for the usage and the daily rollup: one commit per report.
-    growth = {key: max(0, int(current.get(key, 0) or 0) - old_tokens[key]) for key in old_tokens}
-    _set_usage_and_record_daily_cost(
-        session_id,
-        conv,
-        current,
-        max(0.0, new_cost - old_cost),
-        conversation_store,
-        TurnTokens(
+    # Cost-only reports (claude-native, kiro-native) carry no token counts to hand on.
+    tokens: TurnTokens | None = None
+    if has_tokens:
+        growth = {
+            key: max(0, int(current.get(key, 0) or 0) - old_tokens[key]) for key in old_tokens
+        }
+        tokens = TurnTokens(
             model_name if isinstance(model_name, str) and model_name else None,
             growth["input_tokens"],
             growth["output_tokens"],
             growth["cache_read_input_tokens"],
             growth["cache_creation_input_tokens"],
-        ),
+        )
+    _set_usage_and_record_daily_cost(
+        session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store, tokens
     )
     return _priced_cost_for_display(current)
 
