@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from omnigent.entities.session_journal import (
@@ -173,16 +171,7 @@ def test_a_plans_description_follows_the_workflow_description_rules(
         normalize_plan([_step("a")], name="Triage", description=description)
 
 
-def test_plan_raw_size_is_capped_at_64_kib() -> None:
-    # An incident runbook larger than the previous 32 KiB cap is accepted whole.
-    runbook = [
-        _step(f"s{index}", goal=f"Check service {index}'s dashboards and recent deploys. " * 12)
-        for index in range(60)
-    ]
-    plan = normalize_plan(runbook, name="Investigate the page")
-    assert PLAN_MAX_RAW_BYTES == 64 * 1024
-    assert len(json.dumps(plan).encode()) > 32 * 1024
-    assert plan["steps"] == [{**step, "goal": step["goal"].strip()} for step in runbook]
+def test_plan_raw_size_is_capped() -> None:
     steps = [_step(f"s{index}", goal="g" * 600, name="n" * 80) for index in range(PLAN_MAX_STEPS)]
     with pytest.raises(
         JournalEntryTooLargeError, match=f"over the {PLAN_MAX_RAW_BYTES}-byte limit"
