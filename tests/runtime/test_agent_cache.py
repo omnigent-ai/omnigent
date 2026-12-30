@@ -1049,7 +1049,7 @@ def test_replace_survives_a_load_of_the_new_revision_during_the_swap(
     cache_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A reader that already sees the new revision can't publish into the middle of a swap."""
+    """A reader that publishes the new revision in the middle of a swap doesn't break it."""
     _store_bundle(artifact_store, "agent/v1")
     cache = AgentCache(artifact_store, cache_dir)
     workdir = cache.load("agent", "agent/v1").workdir
@@ -1059,19 +1059,21 @@ def test_replace_survives_a_load_of_the_new_revision_during_the_swap(
         {"config.yaml": _MINIMAL_CONFIG.replace("test-agent", "updated")},
     )
     real_rename = Path.rename
-    readers: list[concurrent.futures.Future[LoadedAgent]] = []
+    reads: list[LoadedAgent] = []
 
     def read_before_publish(source: Path, target: Path) -> Path:
-        if target == workdir and not readers:
-            readers.append(pool.submit(cache.load, "agent", "agent/v2"))
-            concurrent.futures.wait(readers, timeout=0.5)
+        if target == workdir:
+            monkeypatch.setattr(Path, "rename", real_rename)
+            reads.append(cache.load("agent", "agent/v2"))
         return real_rename(source, target)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        monkeypatch.setattr(Path, "rename", read_before_publish)
-        replaced = cache.replace("agent", "agent/v2", bundle)
-        [reader] = readers
-        assert reader.result(timeout=10).spec.name == replaced.spec.name == "updated"
+    monkeypatch.setattr(Path, "rename", read_before_publish)
+    replaced = cache.replace("agent", "agent/v2", bundle)
+
+    [read] = reads
+    assert read.spec.name == replaced.spec.name == "updated"
+    assert read.workdir == replaced.workdir == workdir
+    assert [p.name for p in (cache_dir / ".staging").iterdir()] == ["repair.lock"]
 
 
 @pytest.mark.parametrize("error_number", [errno.EXDEV, errno.EACCES, errno.ENOSPC])

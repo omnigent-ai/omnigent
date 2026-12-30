@@ -292,8 +292,8 @@ class AgentCache:
         replacing the disk directory and updating the in-memory spec.
         Restores the previous directory if publication fails; if rollback
         also fails, retains the backup path in the error's notes.
-        A concurrent :meth:`load` waits for the disk swap, but callers must
-        coordinate replacement with other use of the working directory.
+        A concurrent :meth:`load` that rebuilds this agent can't break the swap, but
+        callers must coordinate replacement with other use of the working directory.
 
         :param agent_id: Unique agent identifier,
             e.g. ``"ag_abc123"``.
@@ -330,7 +330,10 @@ class AgentCache:
                     try:
                         staging_dir.rename(workdir)
                     except OSError as publish_error:
-                        if backup_dir is not None:
+                        if _published_location(workdir) == bundle_location:
+                            # A reader of the new revision published it first; use its bundle.
+                            spec = self._load_spec(workdir, expand_env=expand_env)
+                        elif backup_dir is not None:
                             try:
                                 (backup_dir / "previous").rename(workdir)
                             except OSError as restore_error:
@@ -340,7 +343,9 @@ class AgentCache:
                                 )
                                 # Surface failed recovery, keeping the publish error as its cause.
                                 raise restore_error from publish_error
-                        raise
+                            raise
+                        else:
+                            raise
                     published = True
                 finally:
                     # A failed rollback retains its backup for manual recovery/cleanup.
@@ -424,10 +429,8 @@ class AgentCache:
             )
             (staging_dir / _LOCATION_MARKER).write_text(bundle_location, encoding="utf-8")
             workdir = self._cache_path(agent_id)
-            publish_lock = contextlib.nullcontext() if repairing else self._repair_lock()
             try:
-                with publish_lock:
-                    staging_dir.rename(workdir)
+                staging_dir.rename(workdir)
             except OSError as exc:
                 if exc.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
                     raise
