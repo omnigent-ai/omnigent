@@ -43,7 +43,7 @@ export function projectSessionPanelSearch(sessionId: string): string {
   return `?${new URLSearchParams({ [PROJECT_PANEL_SESSION_PARAM]: sessionId })}`;
 }
 
-/** The board search with a team session open and conflicting side surfaces closed. */
+/** The search with a team session open beside the current view and conflicting side surfaces closed. */
 export function projectBoardSessionPanelSearch(search: URLSearchParams, sessionId: string): string {
   const next = new URLSearchParams(search);
   next.set(PROJECT_PANEL_SESSION_PARAM, sessionId);
@@ -78,6 +78,19 @@ export function previousPanelSession(state: unknown): string | null {
 /** *state* noting that the side panel moved to this entry from *sessionId*. */
 export function withPreviousPanelSession(state: unknown, sessionId: string) {
   return { ...stateRecord(state), [PREVIOUS_PANEL_SESSION_STATE]: sessionId };
+}
+
+const RESTORED_VIEW_STATE = "restoredView";
+
+/** For an entry that reopened a remembered view: the ticket it reopened, or "" for none. */
+export function restoredView(state: unknown): string | null {
+  const ticketId = stateRecord(state)[RESTORED_VIEW_STATE];
+  return typeof ticketId === "string" ? ticketId : null;
+}
+
+/** *state* noting that this entry reopened a remembered view, with *ticketId* if any. */
+export function withRestoredView(state: unknown, ticketId: string | null) {
+  return { ...stateRecord(state), [RESTORED_VIEW_STATE]: ticketId ?? "" };
 }
 
 const TEAM_EDITOR_RETURN_STATE = "teamEditorReturn";
@@ -140,7 +153,6 @@ const SESSION_PANEL_CLOSES = [
   PROJECT_PANEL_CHAT_PARAM,
   "event",
   PROJECT_TOOL_PARAM,
-  "tab",
 ];
 
 /** Whether side-panel state changed while a project session was resolving. */
@@ -148,7 +160,7 @@ export function sessionPanelSurfaceChanged(
   before: URLSearchParams,
   after: URLSearchParams,
 ): boolean {
-  return [PROJECT_PANEL_SESSION_PARAM, ...SESSION_PANEL_CLOSES].some(
+  return [PROJECT_PANEL_SESSION_PARAM, ...SESSION_PANEL_CLOSES, "tab"].some(
     (key) => before.get(key) !== after.get(key),
   );
 }

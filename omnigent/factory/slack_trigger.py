@@ -12,15 +12,6 @@ if TYPE_CHECKING:
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.managed_tasks import watcher_target
 
-
-def factory_target(prompt: str) -> tuple[str, str] | None:
-    """The project and binding ids of a Slack link's watcher header."""
-    target = watcher_target(prompt)
-    if target is None or target.kind != "slack_binding":
-        return None
-    return target.project_id, target.connection_id
-
-
 #: Added to each run of a Factory Slack manager, so its saved prompt stays unchanged.
 MANAGER_SENDER_FACTS_NOTE = (
     "<omnigent-slack-sender-facts>\n"
@@ -72,5 +63,5 @@ class ManagerHostUnavailableError(OmnigentError):
 
 
 def manager_marker_policy(prompt: str, operation: Literal["private"]) -> bool:
-    """Keep saved Slack manager continuations private during rollback."""
-    return operation == "private" and factory_target(prompt) is not None
+    """Keep saved watcher continuations private during rollback."""
+    return operation == "private" and watcher_target(prompt) is not None

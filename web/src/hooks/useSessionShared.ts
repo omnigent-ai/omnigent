@@ -29,7 +29,8 @@ export function useSessionShared(sessionId: string | null, projectId?: string | 
     queryKey: ["project", project],
     queryFn: () => getProject(project!),
     enabled: projectSharingEnabled,
-    staleTime: Infinity,
+    // Factory-off reads refresh on remount so a later opt-in and share can still show labels.
+    staleTime: (query) => (query.state.data?.config?.factory?.enabled === true ? Infinity : 0),
     retry: false,
   });
   const ownerCanPost = projectRead.data?.shared === true;
@@ -39,7 +40,12 @@ export function useSessionShared(sessionId: string | null, projectId?: string | 
     queryFn: ({ pageParam }) => listFactoryShares(project!, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
-    enabled: projectSharingEnabled && !projectRead.isPending && !ownerCanPost,
+    enabled:
+      projectSharingEnabled &&
+      !projectRead.isPending &&
+      // A failed project read must not hide sharing the share rows can still show.
+      (projectRead.isError || projectRead.data?.config?.factory?.enabled === true) &&
+      !ownerCanPost,
     staleTime: Infinity,
     retry: false,
   });

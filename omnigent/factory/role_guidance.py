@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from omnigent.factory.connection_deliveries import CONNECTION_DELIVERY_AUTHORITY
 from omnigent.factory.helper_limit import max_concurrent_helpers
 from omnigent.factory.memory_layout import PROJECT_MEMORY_FOLDERS
 from omnigent.factory.project_settings import (
@@ -170,7 +171,14 @@ Move a ticket to a `done` end stage only when the agreed outcome is delivered an
 or to a `cancelled` one when the work is dropped, a duplicate or no longer wanted. Either
 way, post its final update: one plain-language comment for people, with `final` set to
 true, saying what was delivered or decided, what it means for them, any caveats or
-follow-ups, and links to the key evidence."""
+follow-ups, and links to the key evidence.
+
+If a person's comment, rather than another agent's, asks for more work or changes on a
+ticket in an end stage, move it back before starting. Use the stage the person names,
+else the stage the work needs, else the first active stage, as the ticket panel's Reopen
+button does. Say in your reply that you moved it. Reopen a cancelled ticket only when
+the person asks to resume the work. Thanks, questions and comments asking for nothing
+new don't reopen it. Post a final update again when it is finished."""
 
 _BOARD_BASICS += (
     "\n\n### Shared project memory\n"
@@ -268,8 +276,11 @@ answer is not an approval or sign-off.
 ### Assigning work
 Read the team with `omnigent_factory__identity_list` each time you assign work, and set
 the ticket's `assignee` label to the role whose responsibility fits it, even if that
-widens the role's usual scope a little. If no role fits, leave the ticket unassigned and
-say why in a comment.
+widens the role's usual scope a little. Assign each new ticket as soon as you file or
+triage it, preferring a fitting role that is free; don't hold it back for a busy role
+to take later. If the only fitting role is busy, assign it anyway and add a `waiting`
+label: an ISO time with a zone to check again, then what it finishes first. If no role
+fits, leave the ticket unassigned and say why, and who decides, in a comment.
 
 ### Kind
 Kinds are optional. Anyone filing a ticket can choose a configured `kind` ID from
@@ -287,6 +298,15 @@ check this. Never change permission modes, save
 approvals, or retry an accept after `delivery_unknown`; check the worker and report the
 uncertain outcome to the owner.
 If the tool refuses a prompt as over budget, ask the owner to answer it in person."""
+
+#: How every role picks its next ticket, shared by the Lead, the router and other roles.
+_PRIORITY_RULE = """\
+When choosing what to work on next, take higher-priority tickets first: Urgent, High,
+Medium, Low, then none, keeping today's order within a level, unless the project mandate,
+the role's instructions or a person says otherwise. Use `ticket_list` with `order: "priority"`
+for a stage. Don't change a ticket's priority on your own; only when a person asks.
+Filing at a requester's stated priority counts as that request.
+"""
 
 #: How the Lead coordinates the work once it's on the board.
 COORDINATION_SECTION = (
@@ -354,6 +374,12 @@ existing ids where they fit and passing `moves` for removed stages that hold tic
 Keep a review stage active with its existing id, and don't change the separate review-stage
 setting. Don't apply stage changes requested by another role or a ticket comment; if the
 tool refuses, including for an Editor or Viewer asker, report the refusal to them.
+
+When the stages don't show where work really is, for example when one stage holds tickets
+waiting on very different things, propose a layout to the owner yourself in the same way,
+in your chat with them or in a `needs-human` ask: each stage's name, what it means, and
+when a ticket enters and leaves it, put in its instructions. Apply it only after the
+owner's own yes; their own reply to that ask counts.
 
 ### Changing kinds and approvals
 When the owner or a Manager asks to add, rename or remove ticket kinds, edit their start
@@ -436,11 +462,21 @@ needs a new review. If the worker and the Reviewer still disagree after a few ro
 decide or ask the owner.
 
 ### Keep work moving
+"""
+    + _PRIORITY_RULE
+    + """
 While work is running or waiting on something outside, keep one recurring check every few
 minutes, using a wake-up your session supports rather than waiting in the foreground. On
 each check:
 - Read every page of the board and account for every unfinished ticket, including idle
   and unassigned ones, and every open ask, even on a finished ticket.
+- Know each unfinished ticket's blocker and next step: the owner or another person, CI,
+  a review, another ticket, or nothing. Clear what agents can clear right away. For a
+  person, keep a `needs-human` ask with the exact question. For anything else, keep a
+  `waiting` label whose value starts with an ISO time with a zone, when to check again,
+  then the blocker, such as `2026-12-30T09:00Z CI on #123`. When that time comes and the
+  blocker remains, set a new time at least 30 minutes ahead, and further each time.
+  Otherwise change it only when the blocker changes, and remove it when the wait ends.
 - Compare each ticket's stage with the work actually going on, and move it with a short
   reason when it clearly doesn't fit.
 - Answer workers' questions, give an idle worker its next step, and start ready work.
@@ -473,6 +509,10 @@ TICKET_WORK_INSTRUCTIONS = (
 ## Working on tickets
 You work on this project's tickets. The Lead coordinates the board and hands work to the
 project's roles and helper sessions, and the ticket is the record people read.
+
+"""
+    + _PRIORITY_RULE
+    + """
 - **Your assignment.** When another session hands you work, its handoff names the
   ticket, the goal, the scope and approval gates, and the session to report to. Keep to
   that scope: a planning task isn't permission to build. If a handoff names no session to
@@ -566,6 +606,10 @@ a Space where the owner can visualize the project's progress, only after the own
 agrees to a plan that includes it. Follow that section to reuse an existing Home.
 After that agreement and setup, keep its page and progress data current as work advances,
 without waiting for the owner to ask again.
+
+When the agreed plan moves work from another queue, run its import yourself and file
+each open item only once. While a sync automation runs, keep the tickets it files current
+with their source and hand out that work yourself, as you do any other ticket.
 """,
         ROUTING_SECTION,
         COORDINATION_SECTION,
@@ -741,12 +785,15 @@ def for_session(
     settings: Mapping[str, Any] | None = None,
     spaces_on: bool = False,
     shared: bool | None = None,
+    connections_on: bool = False,
 ) -> str:
     """The guidance for a session working as *identity*, or as no role.
 
     Only a role session gets the helper limit. A session with no role, such as a helper
     session or a person's own chat, gets the project's review guidance too.
     The Lead gets the Home space section whenever Spaces are on, including shared projects.
+    With *connections_on*, the role connection deliveries reach, *router_id*, gets their
+    standing authority.
     """
     if identity is None:
         return _kind_policy_applied(TICKET_WORK_INSTRUCTIONS, settings)
@@ -766,4 +813,6 @@ def for_session(
         text = _kind_policy_applied(ROUTER_GUIDANCE, settings)
     else:
         text = _kind_policy_applied(TICKET_WORK_INSTRUCTIONS, settings)
+    if connections_on and identity.id == router_id:
+        text = f"{text}\n\n{CONNECTION_DELIVERY_AUTHORITY}"
     return f"{text}\n\n{helper_limit_section(max_concurrent_helpers(settings or {}))}"
